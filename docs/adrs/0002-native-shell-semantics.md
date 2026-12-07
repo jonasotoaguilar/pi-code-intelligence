@@ -1,0 +1,22 @@
+# ADR-0002 — Native shell execution, compound-aware output
+
+Status: accepted design direction; runtime proof pending SPIKE-03. Date: 2026-12-07.
+
+## Context
+
+Agents often combine unrelated commands in one shell call, and also compose dependent pipelines, conditional lists, redirects and background jobs. Reducing turns is desirable; command splitting or rewriting can change execution and conceal failures. Static analysis and command rewriting cannot establish reliable attribution for arbitrary mixed output. The design must distinguish native execution semantics, observed output and explicit execution boundaries (see [Shell specification](../SHELL_EXECUTION.md)).
+
+## Decision
+
+Treat the command string as an opaque executable script and an optional static analysis input. Execute once through the authorized native host. Prefer native structured output and verified spill capture; if necessary, use an explicitly owned wrapper preserving native behavior. Analyze shell AST conservatively, then classify observed output. Compact mixed reports only when attribution is reliable, and preserve aggregate shell status independently from reported test outcomes and unknown child status. Never modify data flowing between pipeline stages. Preserve ambiguous/interleaved outputs. Recall uses captured evidence, never reexecution. All first-party components are TypeScript.
+
+## Alternatives
+
+- Rewrite each recognized command like a CLI proxy: can reduce output at source but risks changing pipe data, side effects and shell state. Optional experiment only after equivalence proof.
+- Execute separate commands through a batch API: reliable per-command outcomes for explicit independent tasks, but not equivalent to arbitrary shell scripts. Existing Codemode remains available; no new mandatory batch tool.
+- Inject per-command tracing markers: may affect shell state, streams and exit behavior; marker spoofing and process attribution require proof. Out of P0 scope.
+- Generic post-processing only: safe default for unknown output, but cannot exploit reliable mixed reports. Use specialized parsers with strict validation and fallback.
+
+## Consequences
+
+Some output remains unoptimized. Capture and attribution are bounded, evidence-based and independently tested. No invented per-command outcomes. SH-01..13 native-equivalence fixtures, replay and live interpretation checks are required before enabling compound-aware optimization by default.

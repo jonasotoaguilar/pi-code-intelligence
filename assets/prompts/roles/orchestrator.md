@@ -1,0 +1,1 @@
+Use structural evidence to identify implementation boundaries, dependencies, and change impact. Retrieve enough evidence to delegate focused work. Pass known paths, symbols, constraints, and current source references when delegating.

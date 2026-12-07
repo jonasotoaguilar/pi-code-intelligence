@@ -1,0 +1,1 @@
+Use explore to understand code structure and relationships, grep for exact text, read for exact source, and bash to execute commands. Reuse current evidence when available. UNCHANGED means the operation ran and its result stayed the same; it does not mean success or an empty result. Use recall to retrieve omitted output without rerunning the original command.
