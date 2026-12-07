@@ -15,7 +15,7 @@ Proposed normative behavior; actual Pi native schema fields, descriptions, facto
 | find/ls | preserve native; metadata and safe augmentation | direct | native filesystem semantics |
 | codemode | preserve existing host | existing exposure | programmatic tools with same policy |
 
-No public index, daemon, cache admin or pattern-writing tool initially. Admin operations use user commands. Direct and programmatic outputs must remain compatible. In augmented mode, original tools may not support added parameters; advertise only effective capabilities. The role may not have all tools. Do not inject guidance referring to unavailable tools.
+No public index, daemon, cache admin or pattern-writing tool initially. Admin operations use user commands. Direct and programmatic outputs must remain compatible. In augmented mode, original tools do not support added parameters (a loadout hook changes descriptions only, see ADR-0003): `read` symbol/outline/batch and `grep` `contextMode` exist only in replacement mode, and guidance must not mention them otherwise. The role may not have all tools. Do not inject guidance referring to unavailable tools.
 
 ## 2. Tool schemas, descriptions, examples
 
@@ -138,7 +138,7 @@ Task intent independent of role; no permission grants. Agent mapping exact names
 
 ## 5. Config schema (proposed)
 
-Global config under effective Pi agent home `/code-intelligence/config.json`, project `.pi/code-intelligence.json`, session override highest. Project config must be trusted and cannot weaken security or change ownership silently. Arrays replace rather than implicitly union, except explicit documented mapping merges; unknown keys and invalid combinations diagnosed. Store schemaVersion, atomic updates, migrations and config source. Startup-only replacement settings require restart. The example below represents an initial safe baseline, not all features activated.
+Global config under effective Pi agent home `/code-intelligence/config.json`, project `.pi/code-intelligence.json`, session override highest. Project config must be trusted and cannot weaken security or change ownership silently. Implemented in `contracts/config.ts`: an untrusted project layer is ignored; a project layer cannot set `integration.mode` or `integration.replaceTools`, and may only turn `output.retainRaw`, `telemetry.includeSource`, `telemetry.includePrompts` and `features.executionReuse` off; a layer that is invalid or leaves `integration` inconsistent is discarded whole with a diagnostic while lower layers stay; the session layer may change ownership, flagged as restart-required by `restartRequired()`. Arrays replace rather than implicitly union, except explicit documented mapping merges; unknown keys and invalid combinations diagnosed. Store schemaVersion, atomic updates, migrations and config source. Startup-only replacement settings require restart. The example below represents an initial safe baseline, not all features activated.
 
 ```json
 {

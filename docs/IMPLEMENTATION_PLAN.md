@@ -1,6 +1,6 @@
 # Implementation plan and requirement traceability
 
-All tasks below are **pending**. This handoff contains design documentation, not an implemented plugin. Execute against the actual repository and pinned runtimes. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Technical spec](TECHNICAL_SPEC.md), [Contracts](../contracts/TOOL_CONTRACTS.md), [Methodology](METHODOLOGY.md), [Benchmarks](BENCHMARKS.md). P0 core, P1 planned expansion, EXP conditional. Never silently remove a requirement. No Rust or external graph implementation in this plan.
+Task status is tracked in section 11; items not listed there are **pending**. The package is scaffolded (SPIKE-01 static part, F01, F02 done); no retrieval, output or storage feature exists yet. Execute against the actual repository and pinned runtimes. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Technical spec](TECHNICAL_SPEC.md), [Contracts](../contracts/TOOL_CONTRACTS.md), [Methodology](METHODOLOGY.md), [Benchmarks](BENCHMARKS.md). P0 core, P1 planned expansion, EXP conditional. Never silently remove a requirement. No Rust or external graph implementation in this plan.
 
 ## 1. Dependency map
 
@@ -126,4 +126,25 @@ If live benchmarks cannot be run, ship only a clearly labeled development/experi
 
 ## 10. Status and traceability
 
-All statuses pending. Update each item with commit, requirement IDs, test command/result, benchmark reference, deviations and next work. Requirement coverage is encoded in tables above. Before P0/P1 release, check every requirement has implementation/test evidence or explicit open/blocking issue. For additional tasks use IDs derived from the parent work item (e.g. O04a), not anonymous TODOs. Use one local `docs/adrs/NNNN-*.md` per accepted change. Do not add a large separate task-management system.
+Statuses are recorded in section 11. Update each item with commit, requirement IDs, test command/result, benchmark reference, deviations and next work. Requirement coverage is encoded in tables above. Before P0/P1 release, check every requirement has implementation/test evidence or explicit open/blocking issue. For additional tasks use IDs derived from the parent work item (e.g. O04a), not anonymous TODOs. Use one local `docs/adrs/NNNN-*.md` per accepted change. Do not add a large separate task-management system.
+
+## 11. Progress and review corrections
+
+Evidence per item; a status here is true only with a command result behind it.
+
+| Item | Status | Evidence |
+|---|---|---|
+| SPIKE-01 (static) | done | [ADR-0003](adrs/0003-pi-1-8-host-contract.md): signatures and matrix read from the installed Pi 1.8.0 |
+| SPIKE-01 (runtime) | done for load + command | `npm run smoke:pack` loads the extension in a real `pi --mode rpc` and runs `/code-intelligence doctor` without a model; same-name collision order is still unobserved |
+| F01 | done | typecheck, `node --test`, `check:boundaries` and `smoke:pack` pass |
+| F02 | done (pure contract) | 28 config tests; file loading and the host trust signal are deferred to P03 |
+| SPIKE-02..06, F03..F06 and later | pending | none |
+
+Corrections adopted after reviewing this plan against the installed runtime:
+
+1. **A-02/A-03 depend on replacement.** `prepareLoadout` cannot add parameters ([ADR-0003](adrs/0003-pi-1-8-host-contract.md)), so `read` symbol/outline/batch and `grep` `contextMode` exist only when this package registers the same-name tool. Under the default `augmented` mode they are unavailable. The open decision (default to replacement for `read`/`grep`, or move these capabilities into `explore`) is resolved in A02 with a benchmark-backed choice; until then do not advertise them in augmented mode.
+2. **Minimum valuable P0 cut.** Order the first usable release as: `explore` (W01-A01), bash result adapters for Git and test runners with `recall` and the blob store (F04, O01-O03), then profiles. Result deltas and visibility (O04-O06), prefetch (E03) and handoff (X03) stay behind SPIKE-04: if visibility cannot be proven, they remain disabled.
+3. **Storage.** Use the built-in `node:sqlite` rather than a native module; F04 must confirm it is available unflagged on the Node floor (22.19) or raise the floor.
+4. **Pinned toolchain.** TypeScript 7.0.2, `typebox` 1.3.27 (the host's version), Node `>=22.19.0`. These are recorded in `package.json` and the lockfile.
+5. **Benchmark citations** are author-reported results; B01 pins dataset versions and splits before any number is quoted, and model IDs are resolved against the provider rather than assumed.
+6. **Bash exit code.** Hooks receive `isError` and `details.fullOutputPath`, not an exit code (ADR-0003). SPIKE-03 must establish empirically where the exit code is observable before any adapter reports one.
