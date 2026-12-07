@@ -1,0 +1,308 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  DEFAULT_CONFIG,
+  resolveConfig,
+  restartRequired,
+  validateConfigLayer,
+} from "../../../contracts/config.ts";
+
+const resolve = (input: Parameters<typeof resolveConfig>[0] = { projectTrusted: true }) =>
+  resolveConfig(input);
+
+describe("DEFAULT_CONFIG", () => {
+  it("is the documented safe baseline", () => {
+    assert.deepEqual(DEFAULT_CONFIG, {
+      schemaVersion: 1,
+      integration: { mode: "augmented", replaceTools: [] },
+      providers: { structural: "codegraph", textual: "ripgrep" },
+      features: {
+        augmentation: true,
+        prefetch: false,
+        failureRetrieval: false,
+        changeRetrieval: false,
+        incrementalResults: false,
+        deduplication: false,
+        handoff: false,
+        indexSeeding: false,
+        executionReuse: false,
+      },
+      output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
+      prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
+      roles: { default: "default", routing: {} },
+      modelProfiles: { default: "universal", routing: {} },
+      telemetry: { enabled: true, includeSource: false, includePrompts: false },
+    });
+  });
+
+  it("is not shared with resolved configurations", () => {
+    const first = resolve();
+    first.config.features.prefetch = true;
+    first.config.integration.replaceTools.push("read");
+    first.config.roles.routing["x"] = "worker";
+    assert.equal(DEFAULT_CONFIG.features.prefetch, false);
+    assert.deepEqual(DEFAULT_CONFIG.integration.replaceTools, []);
+    assert.deepEqual(DEFAULT_CONFIG.roles.routing, {});
+    assert.equal(resolve().config.features.prefetch, false);
+  });
+});
+
+describe("validateConfigLayer", () => {
+  it("accepts a partial layer", () => {
+    const result = validateConfigLayer({ features: { prefetch: true } });
+    assert.equal(result.ok, true);
+  });
+
+  it("reports an unknown key with its path", () => {
+    const result = validateConfigLayer({ features: { teleport: true } });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.ok(result.diagnostics.some((d) => d.code === "unknown-key" && d.path === "features.teleport"));
+  });
+
+  it("reports an unknown top-level key", () => {
+    const result = validateConfigLayer({ surprise: 1 });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.ok(result.diagnostics.some((d) => d.code === "unknown-key" && d.path === "surprise"));
+  });
+
+  it("rejects wrong types and out-of-range values with the offending path", () => {
+    for (const [layer, path] of [
+      [{ features: { prefetch: "yes" } }, "features.prefetch"],
+      [{ output: { retentionDays: 0 } }, "output.retentionDays"],
+      [{ output: { maxDeltaChain: 1.5 } }, "output.maxDeltaChain"],
+      [{ output: { maxStoreMiB: -1 } }, "output.maxStoreMiB"],
+    ] as const) {
+      const result = validateConfigLayer(layer);
+      assert.equal(result.ok, false, JSON.stringify(layer));
+      if (result.ok) continue;
+      assert.ok(
+        result.diagnostics.some((d) => d.code === "invalid" && d.path === path),
+        `${JSON.stringify(layer)} -> ${JSON.stringify(result.diagnostics)}`,
+      );
+    }
+  });
+
+  it("does not offer the experimental aggressive output mode", () => {
+    assert.equal(validateConfigLayer({ output: { mode: "aggressive" } }).ok, false);
+    for (const mode of ["raw", "safe", "adaptive"]) {
+      assert.equal(validateConfigLayer({ output: { mode } }).ok, true, mode);
+    }
+  });
+
+  it("rejects schema versions it cannot read", () => {
+    const result = validateConfigLayer({ schemaVersion: 2 });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.ok(result.diagnostics.some((d) => d.code === "unsupported-version"));
+  });
+
+  it("rejects non-object input", () => {
+    for (const raw of [null, undefined, 3, "x", []]) {
+      assert.equal(validateConfigLayer(raw).ok, false, String(raw));
+    }
+  });
+
+  it("only allows native tools to be replaced, once each", () => {
+    assert.equal(validateConfigLayer({ integration: { replaceTools: ["explore"] } }).ok, false);
+    assert.equal(validateConfigLayer({ integration: { replaceTools: ["read", "read"] } }).ok, false);
+    assert.equal(validateConfigLayer({ integration: { replaceTools: ["read", "grep", "bash"] } }).ok, true);
+  });
+
+  it("rejects routing keys that could pollute object prototypes", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const raw = JSON.parse(`{"roles":{"routing":{"${key}":"worker"}}}`);
+      const result = validateConfigLayer(raw);
+      assert.equal(result.ok, false, key);
+    }
+  });
+
+  it("does not mutate its input", () => {
+    const raw = { features: { prefetch: true }, roles: { routing: { a: "worker" } } };
+    const copy = structuredClone(raw);
+    validateConfigLayer(raw);
+    assert.deepEqual(raw, copy);
+  });
+});
+
+describe("resolveConfig precedence", () => {
+  it("applies default < global < project < session and records the source of each value", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { output: { retentionDays: 14, maxStoreMiB: 256 }, features: { prefetch: true } },
+      project: { output: { retentionDays: 30 } },
+      session: { output: { retentionDays: 1 } },
+    });
+    assert.equal(result.config.output.retentionDays, 1);
+    assert.equal(result.config.output.maxStoreMiB, 256);
+    assert.equal(result.config.features.prefetch, true);
+    assert.equal(result.config.output.maxDeltaChain, 3);
+    assert.equal(result.sources["output.retentionDays"], "session");
+    assert.equal(result.sources["output.maxStoreMiB"], "global");
+    assert.equal(result.sources["features.prefetch"], "global");
+    assert.equal(result.sources["output.maxDeltaChain"], "default");
+    assert.deepEqual(result.diagnostics, []);
+  });
+
+  it("replaces arrays instead of uniting them", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { integration: { mode: "replacement", replaceTools: ["read", "grep"] } },
+      session: { integration: { replaceTools: ["bash"] } },
+    });
+    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
+    assert.equal(result.sources["integration.replaceTools"], "session");
+    assert.equal(result.sources["integration.mode"], "global");
+  });
+
+  it("merges routing mappings by key, higher layers winning per key", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { roles: { routing: { alpha: "worker", beta: "explorer" } } },
+      project: { roles: { routing: { beta: "verify", gamma: "orchestrator" } } },
+    });
+    assert.deepEqual(result.config.roles.routing, { alpha: "worker", beta: "verify", gamma: "orchestrator" });
+    assert.equal(result.sources["roles.routing.alpha"], "global");
+    assert.equal(result.sources["roles.routing.beta"], "project");
+  });
+
+  it("does not mutate layer inputs", () => {
+    const global = { integration: { mode: "replacement", replaceTools: ["read"] } };
+    const copy = structuredClone(global);
+    const config = resolve({ projectTrusted: true, global }).config;
+    config.integration.replaceTools.push("grep");
+    assert.deepEqual(global, copy);
+  });
+});
+
+describe("resolveConfig project layer safety", () => {
+  it("ignores an untrusted project layer entirely and says so", () => {
+    const result = resolve({ projectTrusted: false, project: { output: { retentionDays: 99 } } });
+    assert.equal(result.config.output.retentionDays, 7);
+    assert.ok(result.diagnostics.some((d) => d.layer === "project" && d.code === "untrusted"));
+  });
+
+  it("never lets a project change tool ownership, but still applies its other keys", () => {
+    const result = resolve({
+      projectTrusted: true,
+      project: {
+        integration: { mode: "replacement", replaceTools: ["read"] },
+        output: { retentionDays: 3 },
+      },
+    });
+    assert.equal(result.config.integration.mode, "augmented");
+    assert.deepEqual(result.config.integration.replaceTools, []);
+    assert.equal(result.config.output.retentionDays, 3);
+    const protectedPaths = result.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort();
+    assert.deepEqual(protectedPaths, ["integration.mode", "integration.replaceTools"]);
+  });
+
+  it("lets a project tighten privacy settings but not loosen them", () => {
+    const loosen = resolve({
+      projectTrusted: true,
+      project: {
+        output: { retainRaw: true },
+        telemetry: { includeSource: true, includePrompts: true },
+        features: { executionReuse: true },
+      },
+    });
+    assert.equal(loosen.config.output.retainRaw, false);
+    assert.equal(loosen.config.telemetry.includeSource, false);
+    assert.equal(loosen.config.telemetry.includePrompts, false);
+    assert.equal(loosen.config.features.executionReuse, false);
+    assert.equal(loosen.diagnostics.filter((d) => d.code === "protected").length, 4);
+
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { telemetry: { includeSource: true }, output: { retainRaw: true } },
+      project: { telemetry: { includeSource: false }, output: { retainRaw: false } },
+    });
+    assert.equal(tighten.config.telemetry.includeSource, false);
+    assert.equal(tighten.config.output.retainRaw, false);
+    assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("allows the session layer to change ownership and privacy (explicit user intent)", () => {
+    const result = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: ["read"] }, output: { retainRaw: true } },
+    });
+    assert.equal(result.config.integration.mode, "replacement");
+    assert.equal(result.config.output.retainRaw, true);
+    assert.deepEqual(result.diagnostics, []);
+  });
+});
+
+describe("resolveConfig invalid and conflicting layers", () => {
+  it("ignores an invalid layer as a whole instead of applying part of it", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { features: { prefetch: true }, output: { retentionDays: -5 } },
+    });
+    assert.equal(result.config.features.prefetch, false);
+    assert.equal(result.config.output.retentionDays, 7);
+    assert.ok(result.diagnostics.some((d) => d.layer === "global" && d.code === "invalid"));
+  });
+
+  it("rejects a layer whose replaceTools conflict with a non-replacement mode", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { integration: { replaceTools: ["read"] }, output: { retentionDays: 20 } },
+    });
+    assert.deepEqual(result.config.integration.replaceTools, []);
+    assert.equal(result.config.output.retentionDays, 7);
+    assert.ok(result.diagnostics.some((d) => d.layer === "global" && d.code === "conflict"));
+  });
+
+  it("rejects replacement mode without any tool to replace", () => {
+    const result = resolve({ projectTrusted: true, session: { integration: { mode: "replacement" } } });
+    assert.equal(result.config.integration.mode, "augmented");
+    assert.ok(result.diagnostics.some((d) => d.layer === "session" && d.code === "conflict"));
+  });
+
+  it("accepts mode and replaceTools set together in one layer", () => {
+    const result = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: ["read", "grep", "bash"] } },
+    });
+    assert.equal(result.config.integration.mode, "replacement");
+    assert.deepEqual(result.config.integration.replaceTools, ["read", "grep", "bash"]);
+    assert.deepEqual(result.diagnostics, []);
+  });
+
+  it("keeps lower valid layers when a higher layer is rejected", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { output: { retentionDays: 14 } },
+      session: { output: { mode: "aggressive" } },
+    });
+    assert.equal(result.config.output.retentionDays, 14);
+    assert.equal(result.config.output.mode, "safe");
+    assert.ok(result.diagnostics.some((d) => d.layer === "session"));
+  });
+
+  it("returns the defaults when no layer is given", () => {
+    const result = resolve();
+    assert.deepEqual(result.config, DEFAULT_CONFIG);
+    assert.deepEqual(result.diagnostics, []);
+  });
+});
+
+describe("restartRequired", () => {
+  it("lists startup-only settings that differ", () => {
+    const before = resolve().config;
+    const after = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: ["read"] } },
+    }).config;
+    assert.deepEqual(restartRequired(before, after), ["integration.mode", "integration.replaceTools"]);
+  });
+
+  it("is empty when only live settings differ", () => {
+    const before = resolve().config;
+    const after = resolve({ projectTrusted: true, session: { output: { mode: "adaptive" } } }).config;
+    assert.deepEqual(restartRequired(before, after), []);
+  });
+});
