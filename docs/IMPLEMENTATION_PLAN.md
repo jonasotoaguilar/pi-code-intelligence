@@ -142,9 +142,40 @@ Evidence per item; a status here is true only with a command result behind it.
 
 Corrections adopted after reviewing this plan against the installed runtime:
 
-1. **A-02/A-03 depend on replacement.** `prepareLoadout` cannot add parameters ([ADR-0003](adrs/0003-pi-1-8-host-contract.md)), so `read` symbol/outline/batch and `grep` `contextMode` exist only when this package registers the same-name tool. Under the default `augmented` mode they are unavailable. The open decision (default to replacement for `read`/`grep`, or move these capabilities into `explore`) is resolved in A02 with a benchmark-backed choice; until then do not advertise them in augmented mode.
-2. **Minimum valuable P0 cut.** Order the first usable release as: `explore` (W01-A01), bash result adapters for Git and test runners with `recall` and the blob store (F04, O01-O03), then profiles. Result deltas and visibility (O04-O06), prefetch (E03) and handoff (X03) stay behind SPIKE-04: if visibility cannot be proven, they remain disabled.
+1. **A-02/A-03 depend on replacement.** `prepareLoadout` cannot add parameters ([ADR-0003](adrs/0003-pi-1-8-host-contract.md)), so `read` symbol/outline/batch and `grep` `contextMode` exist only when this package registers the same-name tool. Under the default `augmented` mode they are unavailable. Decision: native `read` and `grep` stay untouched through the early gate (section 12); `explore` returns exact source. Same-name replacement is a later, bounded compatibility probe (SPIKE-05) and is adopted only if it earns its place in measurements. Until then do not advertise these capabilities in augmented mode.
+2. **Minimum valuable P0 cut.** Superseded by the early gate in section 12. Result deltas and visibility (O04-O06), prefetch (E03) and handoff (X03) stay behind SPIKE-04: if visibility cannot be proven, they remain disabled.
 3. **Storage.** Use the built-in `node:sqlite` rather than a native module; F04 must confirm it is available unflagged on the Node floor (22.19) or raise the floor.
 4. **Pinned toolchain.** TypeScript 7.0.2, `typebox` 1.3.27 (the host's version), Node `>=22.19.0`. These are recorded in `package.json` and the lockfile.
 5. **Benchmark citations** are author-reported results; B01 pins dataset versions and splits before any number is quoted, and model IDs are resolved against the provider rather than assumed.
 6. **Bash exit code.** Hooks receive `isError` and `details.fullOutputPath`, not an exit code (ADR-0003). SPIKE-03 must establish empirically where the exit code is observable before any adapter reports one.
+
+## 12. Early evidence gate (G0)
+
+Purpose: test the value hypothesis before building the rest of P0. Items outside the gate slice stay pending until the gate is passed or the scope is revised; nothing is removed from the plan.
+
+**Gate slice**, each part behind its own flag, native `read`/`grep` untouched, deltas off:
+
+- `explore({query, scope?})`: bounded CodeGraph retrieval, literal fallback, verified current source, explicit partial coverage.
+- `recall`: bounded, per-session and per-workspace access; never advertised when storage failed.
+- Bash: native observation (hook-only if SPIKE-03 allows), adapters for Git log/status and one test runner, raw fallback, whole-script execution once.
+- Config and `doctor` (done), local telemetry.
+- Minimal isolation from SPIKE-06, moved ahead of the gate: checkout identity, scoped access, current-source validation, lazy indexing, bounded query timeout, stale or missing provider fallback. Seeding, shared caches and lease/GC machinery stay deferred.
+
+**Order:** SPIKE-03 and SPIKE-02 in parallel, then the isolation subset, then `explore`, then adapters with `recall`, then offline replay, then the live pilot. SPIKE-04 and SPIKE-05 are bounded compatibility probes only. Deferred past the gate: deltas and the visibility engine, prefetch, handoff, index seeding, shared cache, architecture intelligence.
+
+**Stage A, no paid inference.** Fixtures on the pinned host; replay of 30-50 recorded or synthetic outputs with gold assertions for status, counts, failures and recovery; 12-20 structural and literal queries with verified evidence (include config files, protocol strings, unindexed files, no-result cases, cold and warm index); a scripted fake provider for tool exposure, outgoing payload and recall. Replay does not establish end-to-end savings.
+
+**Stage B, live pilot, only after the owner approves a budget and an attempt cap.** Same model, provider and reasoning setting in every arm; fresh worktree and session per run; identical prompts, limits and independent verifier.
+
+| Arm | Configuration |
+|---|---|
+| A | Native Pi |
+| B | A plus conventional CodeGraph tools |
+| C | A plus unified `explore` |
+| D | C plus Git/test adapters and `recall` |
+
+First screen: 8 tasks x 4 arms = 32 runs, one per cell. This is a screen, not a statistical claim; confirm the strongest and most uncertain arms on held-out tasks. Report success, turns, direct/nested/backend calls, command executions, time to first edit, wall time including index preparation, cache read/write and uncached input, output and reasoning tokens, and cost or a labeled usage proxy.
+
+**Provisional decision rules (owner to approve):** zero optimizer-caused invariant violations; at least 10% better cost per verified success or latency per successful task, without material loss in the other metric and not driven by one outlier. Attribution compares A to B to C to D: keep only the parts that win, and narrow or stop only the affected feature on a no-go. An inconclusive result promotes no default.
+
+**SPIKE-03 pass criteria:** on the pinned host, fixtures prove status and completeness for supported commands (exit 0, 1, 127; no output; large output across the display, structured and spill limits; spill failure; timeout; cancellation; multi-command, pipeline, redirect and parallel scripts; Unicode; concurrent calls; Codemode), execution count and side effects match native Pi, and unknown or partial results are labeled as such.
