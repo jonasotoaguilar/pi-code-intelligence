@@ -21,7 +21,7 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - T12 (S2,S5,S7) Validate runner against a real `pi --mode rpc` host with a faux provider; check arm B tool-name behavior. DONE, verified by parent (704 unit, 117 integration, live refusals exit 2). Commit: 80be3d7
 - T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. DONE, verified by parent (711 unit, 17 benchmarks-agents integration, no lib imports, no auto-init). Gap found: runner does not index arm B cell worktrees (see T15). Commit: e72f3ba
 - T14 (S9,S2,S5) SPIKE-04 context visibility probe and ADR-0010. Commit: pending
-- T15 (S1,S8) Runner prepares the CodeGraph index for arm B cells and counts it in wall time. Commit: pending
+- T15 (S1,S8) Runner prepares the CodeGraph index for arm B cells and counts it in wall time. DONE, verified by parent (726 unit, 20 benchmarks-agents integration, boundaries 0, dry-run 0, unapproved 2); two T13 assertions updated by the parent for the new behavior. Commit: 0b0f5dc
 
 ## Log
 
