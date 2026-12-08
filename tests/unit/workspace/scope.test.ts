@@ -219,3 +219,17 @@ test("a dangling symlink whose target stays inside the read root is reported as 
     tree.cleanup();
   }
 });
+
+test("denies a symlink loop instead of looking for a missing file", async () => {
+  const tree = makeTempTree();
+  try {
+    symlinkSync(tree.path("loop-b"), tree.path("loop-a"));
+    symlinkSync(tree.path("loop-a"), tree.path("loop-b"));
+    const result = await resolveReadablePath(scopeFor([tree.root]), workspaceFor(tree.root), "loop-a");
+    assert.equal(result.status, "denied");
+    assert.ok(result.status === "denied");
+    assert.equal(result.reason, "symlink-escape");
+  } finally {
+    tree.cleanup();
+  }
+});
