@@ -1,0 +1,6 @@
+{
+  "protocol": "x-gw/2.3",
+  "route": "/v2/session/refresh",
+  "retryBudget": 3,
+  "sessionTtlSeconds": 900
+}

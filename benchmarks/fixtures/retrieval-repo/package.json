@@ -1,0 +1,7 @@
+{
+  "name": "pi-gateway-fixture",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "Synthetic fixture for the Stage A retrieval benchmark. Test data, not package code."
+}

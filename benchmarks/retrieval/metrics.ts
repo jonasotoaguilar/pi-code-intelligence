@@ -1,0 +1,262 @@
+import type { GoldRange, GoldRelation, RetrievedItem } from "./types.ts";
+
+/**
+ * Pure retrieval metrics (BENCHMARKS §5).
+ *
+ * File level and range level are computed separately, an item counts for a gold range when the
+ * two ranges overlap in the same file, and the token-budgeted variant walks the arm's own order
+ * until the shared budget is spent. Nothing here is arm-specific.
+ */
+
+export interface LevelScore {
+  readonly recallAt5: number;
+  readonly recallAt10: number;
+  readonly recallAtBudget: number;
+  readonly precisionAt10: number;
+  readonly mrr: number;
+}
+
+export interface QueryScore {
+  readonly files: LevelScore;
+  readonly ranges: LevelScore;
+  /** Recall milestones reported by BENCHMARKS §5 as diagnostics, not as the headline. */
+  readonly recallAt24: number;
+  readonly rangeRecallAt24: number;
+}
+
+/** Estimated model-visible tokens: bytes/4, labeled an estimate wherever it is shown. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+}
+
+function sameFile(item: RetrievedItem, range: GoldRange): boolean {
+  return item.file === range.file;
+}
+
+/** Inclusive overlap in one file: a symbol body and a one-line text hit both match. */
+export function overlapsGold(item: RetrievedItem, range: GoldRange): boolean {
+  return sameFile(item, range) && item.startLine <= range.endLine && item.endLine >= range.startLine;
+}
+
+export function matchedRanges(item: RetrievedItem, gold: readonly GoldRange[]): GoldRange[] {
+  return gold.filter((range) => overlapsGold(item, range));
+}
+
+export function matchedFiles(item: RetrievedItem, gold: readonly GoldRange[]): string[] {
+  return gold.filter((range) => sameFile(item, range)).map((range) => range.file);
+}
+
+/** `relevant gold items in top k / total gold` at file level. */
+export function recallFiles(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const total = new Set(gold.map((range) => range.file)).size;
+  if (total === 0) {
+    return 0;
+  }
+  const found = new Set<string>();
+  for (const item of items.slice(0, k)) {
+    for (const file of matchedFiles(item, gold)) {
+      found.add(file);
+    }
+  }
+  return found.size / total;
+}
+
+/** `relevant gold items in top k / total gold` at range level. */
+export function recallRanges(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  if (gold.length === 0) {
+    return 0;
+  }
+  let found = 0;
+  for (const range of gold) {
+    const hit = items.slice(0, k).some((item) => overlapsGold(item, range));
+    if (hit) {
+      found += 1;
+    }
+  }
+  return found / gold.length;
+}
+
+/** `relevant retrieved / retrieved count` at range level, over the first k items. */
+export function precisionRanges(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const considered = items.slice(0, k);
+  if (considered.length === 0) {
+    return 0;
+  }
+  const relevant = considered.filter((item) => matchedRanges(item, gold).length > 0).length;
+  return relevant / considered.length;
+}
+
+/** `relevant retrieved / retrieved count` at file level, over distinct files in the first k items. */
+export function precisionFiles(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const files: string[] = [];
+  for (const item of items.slice(0, k)) {
+    if (!files.includes(item.file)) {
+      files.push(item.file);
+    }
+  }
+  if (files.length === 0) {
+    return 0;
+  }
+  const goldFiles = new Set(gold.map((range) => range.file));
+  return files.filter((file) => goldFiles.has(file)).length / files.length;
+}
+
+/** Mean reciprocal rank of the first item that matches any gold evidence; 0 when none does. */
+export function reciprocalRank(items: readonly RetrievedItem[], gold: readonly GoldRange[], level: "file" | "range"): number {
+  for (const [index, item] of items.entries()) {
+    const hit = level === "file" ? matchedFiles(item, gold).length > 0 : matchedRanges(item, gold).length > 0;
+    if (hit) {
+      return 1 / (index + 1);
+    }
+  }
+  return 0;
+}
+
+/** The prefix of the arm's order whose cumulative estimated cost stays inside the budget. */
+export function budgetedPrefix(items: readonly RetrievedItem[], budget: number): RetrievedItem[] {
+  const kept: RetrievedItem[] = [];
+  let spent = 0;
+  for (const item of items) {
+    if (kept.length > 0 && spent + item.cost > budget) {
+      break;
+    }
+    spent += item.cost;
+    kept.push(item);
+  }
+  return kept;
+}
+
+function levelScore(items: readonly RetrievedItem[], gold: readonly GoldRange[], budget: number, level: "file" | "range"): LevelScore {
+  const recall = level === "file" ? recallFiles : recallRanges;
+  const precision = level === "file" ? precisionFiles : precisionRanges;
+  const budgeted = budgetedPrefix(items, budget);
+  return {
+    recallAt5: recall(items, gold, 5),
+    recallAt10: recall(items, gold, 10),
+    recallAtBudget: recall(budgeted, gold, budgeted.length),
+    precisionAt10: precision(items, gold, 10),
+    mrr: reciprocalRank(items, gold, level),
+  };
+}
+
+export function scoreQuery(
+  items: readonly RetrievedItem[],
+  gold: readonly GoldRange[],
+  budget: number,
+): QueryScore {
+  return {
+    files: levelScore(items, gold, budget, "file"),
+    ranges: levelScore(items, gold, budget, "range"),
+    recallAt24: recallFiles(items, gold, 24),
+    rangeRecallAt24: recallRanges(items, gold, 24),
+  };
+}
+
+/**
+ * Relation precision: of the relation-typed items an arm returned, how many name a verified
+ * caller/callee pair. An arm that returns no relation-typed evidence is reported as `undefined`
+ * instead of a fabricated zero.
+ */
+export function relationPrecision(
+  items: readonly RetrievedItem[],
+  relations: readonly GoldRelation[],
+): { readonly returned: number; readonly correct: number; readonly precision: number | undefined } {
+  const relationItems = items.filter((item) => item.relation !== undefined);
+  if (relationItems.length === 0) {
+    return { returned: 0, correct: 0, precision: undefined };
+  }
+  const correct = relationItems.filter((item) =>
+    relations.some(
+      (relation) =>
+        relation.callerFile === item.file &&
+        item.startLine <= relation.callerEndLine &&
+        item.endLine >= relation.callerStartLine &&
+        (item.symbol === undefined || item.symbol === relation.callerSymbol),
+    ),
+  ).length;
+  return { returned: relationItems.length, correct, precision: correct / relationItems.length };
+}
+
+export function relationRecall(
+  items: readonly RetrievedItem[],
+  relations: readonly GoldRelation[],
+): number {
+  if (relations.length === 0) {
+    return 0;
+  }
+  const found = relations.filter((relation) =>
+    items.some(
+      (item) =>
+        item.relation !== undefined &&
+        relation.callerFile === item.file &&
+        item.startLine <= relation.callerEndLine &&
+        item.endLine >= relation.callerStartLine &&
+        (item.symbol === undefined || item.symbol === relation.callerSymbol),
+    ),
+  ).length;
+  return found / relations.length;
+}
+
+/** Items that name a declared near-miss symbol (for example the deprecated duplicate). */
+export function distractorHits(items: readonly RetrievedItem[], distractors: readonly string[]): number {
+  return items.filter((item) => item.symbol !== undefined && distractors.includes(item.symbol)).length;
+}
+
+/**
+ * Abstention scoring (BENCHMARKS §5: "for no-gold assess correct abstention separately").
+ * A gold query that returns nothing is a miss, not an abstention, so it is `not-applicable`.
+ */
+export function abstentionOutcome(
+  expectAbstain: boolean,
+  returnedItems: number,
+): "correct" | "false-abstention" | "false-positive" | "not-applicable" {
+  if (!expectAbstain) {
+    return returnedItems === 0 ? "false-abstention" : "not-applicable";
+  }
+  return returnedItems === 0 ? "correct" : "false-positive";
+}
+
+export function average(values: readonly number[]): number {
+  if (values.length === 0) {
+    return 0;
+  }
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+export function percentile(values: readonly number[], fraction: number): number {
+  if (values.length === 0) {
+    return 0;
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
+  return sorted[index] ?? 0;
+}
+
+/**
+ * Mean of repeated scorings of the same query and arm.
+ *
+ * The textual baseline is scored once per repetition because ripgrep's parallel traversal order
+ * changes which hits fill the first k slots; the reported figure is the mean over those runs, not
+ * one lucky ordering.
+ */
+export function meanScores(scores: readonly QueryScore[]): QueryScore {
+  const meanOf = (pick: (score: QueryScore) => number): number => average(scores.map(pick));
+  return {
+    files: {
+      recallAt5: meanOf((score) => score.files.recallAt5),
+      recallAt10: meanOf((score) => score.files.recallAt10),
+      recallAtBudget: meanOf((score) => score.files.recallAtBudget),
+      precisionAt10: meanOf((score) => score.files.precisionAt10),
+      mrr: meanOf((score) => score.files.mrr),
+    },
+    ranges: {
+      recallAt5: meanOf((score) => score.ranges.recallAt5),
+      recallAt10: meanOf((score) => score.ranges.recallAt10),
+      recallAtBudget: meanOf((score) => score.ranges.recallAtBudget),
+      precisionAt10: meanOf((score) => score.ranges.precisionAt10),
+      mrr: meanOf((score) => score.ranges.mrr),
+    },
+    recallAt24: meanOf((score) => score.recallAt24),
+    rangeRecallAt24: meanOf((score) => score.rangeRecallAt24),
+  };
+}
