@@ -38,8 +38,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/unit/",
-    "test:integration": "node --test tests/integration/",
+    "test": "node --test 'tests/unit/**/*.test.ts'",
+    "test:integration": "node --test 'tests/integration/**/*.test.ts'",
     "check:boundaries": "node scripts/check-boundaries.ts",
     "smoke:pack": "node scripts/smoke-pack.ts"
   },
