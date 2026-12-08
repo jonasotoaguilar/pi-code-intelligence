@@ -1,6 +1,6 @@
 # Implementation plan and requirement traceability
 
-Task status is tracked in section 11; items not listed there are **pending**. The package is scaffolded (SPIKE-01 static part, F01, F02 done); no retrieval, output or storage feature exists yet. Execute against the actual repository and pinned runtimes. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Technical spec](TECHNICAL_SPEC.md), [Contracts](../contracts/TOOL_CONTRACTS.md), [Methodology](METHODOLOGY.md), [Benchmarks](BENCHMARKS.md). P0 core, P1 planned expansion, EXP conditional. Never silently remove a requirement. No Rust or external graph implementation in this plan.
+Task status is tracked in section 11; items not listed there are **pending**. The package is scaffolded, and section 11 records the spikes and foundation items that have command evidence; the parts of retrieval, output and storage that the gate slice still needs are not complete. Execute against the actual repository and pinned runtimes. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Technical spec](TECHNICAL_SPEC.md), [Contracts](../contracts/TOOL_CONTRACTS.md), [Methodology](METHODOLOGY.md), [Benchmarks](BENCHMARKS.md). P0 core, P1 planned expansion, EXP conditional. Never silently remove a requirement. No Rust or external graph implementation in this plan.
 
 ## 1. Dependency map
 
@@ -10,9 +10,12 @@ flowchart TD
     F --> B[Baseline instrumentation / replay]
     F --> W[Workspace + provider]
     W --> A[Explore + read/grep]
+    W --> K[Knowledge provider: docs and config]
+    K --> A
     F --> O[Output + recall]
     O --> D[Context visibility + deltas]
     A --> E[Ranking + augmentation]
+    K --> E
     D --> E
     E --> P[Profiles + prefetch + failure evidence]
     B --> G[P0 evaluation / release]
@@ -24,6 +27,8 @@ flowchart TD
 
 Each slice is a deployable/testable increment. Work in dependency order but parallelize isolated modules once contracts are agreed. Do not wait to instrument until the end. Output normalization and provider retrieval can proceed independently after foundation. Do not activate experimental behavior just because implemented.
 
+The non-code capability (documentation and configuration retrieval, E-12..E-15) follows the same edges instead of forming a tail phase: it depends on the workspace identity and scope guard (`W01`), adds a provider beside the existing adapters (`W03`), appears as a selector in `explore` (`A01`) and as selectors in the owned `read` (`A02`), and extends routing, fusion and annotation (`E01`, `E02`). Its evaluation reuses the `B01` fixture and replay infrastructure and adds a separately budgeted paired pilot (`B03a`). No item in that chain is authorized by this amendment alone: each stays behind the core gate (section 12) or is delivered as an independently disabled increment after the core result is positive.
+
 ## 2. Technical spikes — executable proofs before feature development
 
 | ID | Task and acceptance evidence | Requirements |
@@ -34,8 +39,11 @@ Each slice is a deployable/testable increment. Work in dependency order but para
 | SPIKE-04 | Prove additive system sections with other extensions, forced prompt fallback, task custom message, context visibility after compaction/branch changes/pruning/parallel calls. Inspect provider payload using fake model; if uncertain disable deltas. | P-01..04, E-06, O-05, O-11 |
 | SPIKE-05 | Gentle Shell pinned config, quiet-tools collision, approved disable/replace procedure, overlay precedence, child RPC propagation, role identity/task metadata. Test allowed vs denied tools including internal backend. | A-09..11, W-07, P-02 |
 | SPIKE-06 | Workspace concurrency and SQLite/storage: two dirty worktrees, same-checkout sessions, lock abort, stale lease, crash, no global daemon stop; investigate documented seeding/snapshot support, record rebuild fallback. | W-01..06 |
+| SPIKE-07 | Non-code retrieval capability validation: run beside provider capability validation, small, no paid runs, no network. Exact questions: (a) which non-code files does the installed CodeGraph 1.6.5 index or report — `files`, `status` and `query` against Markdown, JSON, YAML and TOML fixtures — and with which node kinds, so coverage is measured instead of assumed; (b) is a bounded on-demand Markdown parser feasible in TypeScript for ATX and Setext headings, fences, frontmatter, CRLF, duplicate headings and heading-free files, and does JSON parsing plus source slicing yield verified ranges for escaped pointers, arrays and duplicate keys; (c) which YAML/TOML option exists without a new heavy dependency (an existing dependency, a small parser, or line-aware key extraction), and how does it behave with duplicate keys, anchors, aliases and unsafe tags; (d) is SQLite FTS5 available in `node:sqlite` on Node 22.19, 22.23.4 and 26.8.1 — create and query an FTS5 table, record compile options and the observed result; (e) how does the current English-only intent resolver behave on non-English fixtures, and does script-agnostic identifier/path/extension/key extraction recover the same terms as the English equivalent. Evidence: fixture files, commands, observed output, recorded gaps and the chosen fallback per format; no document may assert an FTS5 or parser capability this spike did not observe. | E-12..E-15, A-02, A-03, E-11, B-07 |
 
 Spike output: minimal test/fixture, command output, observed vs expected behavior, limitations, ADR for choices, compatibility matrix. Unsupported optional API => supported fallback; required behavior impossible => stop affected item and document, do not invent an API or fork silently. Confirm licensing and distribution. Spikes can use test doubles for model calls, but must exercise actual host/tool APIs. No paid model runs until requested/authorized.
+
+Ordering justification for the non-code amendment: the provider cannot be built before checkout identity, scope and source verification exist (`W01`), so it sits in the provider slice rather than in a new phase. The selector cannot be published before the provider can answer, and `explore` metadata must not change while the feature is disabled, so it follows the provider inside `A01`. Routing and fusion must stay one mechanism, so resource pools are added to the existing `E01` ranking work instead of a second ranker. The evaluation needs the offline fixture and replay infrastructure from `B01`, which is why it is scheduled there with its own pilot ID, and why its live part needs a separately approved budget: the core pilot's approval does not cover it. SPIKE-07 is small on purpose: each of its five questions can invalidate a design choice (CodeGraph coverage, parser feasibility, a dependency, FTS5 availability, multilingual routing), and it costs no model call.
 
 ## 3. Core foundation and baseline
 
@@ -45,7 +53,7 @@ Spike output: minimal test/fixture, command output, observed vs expected behavio
 | F02 | Define runtime validated contracts, feature/config schemas, effective precedence and startup ownership settings. Unit tests invalid config and no unsafe project override. | F01 | P-05,A-09,A-11 |
 | F03 | Composition root + injected host/provider/storage ports, lifecycle, cancellation/deadlines, policy guard. No services in factory, reload/shutdown tests. | F02 | A-11,W-03,W-07 |
 | F04 | SQLite migrations + bounded blob store with access checks, opt-in raw retention, atomic writes and GC primitives. Test crash/expiry/denied access. | F03,SPIKE-06 | W-06,O-06,O-12 |
-| F05 | Telemetry schema and local metrics, correlation IDs, nested call accounting, opt-out and redaction tests. Capture baseline operation counts and output bytes without optimizing. | F03 | B-01,O-08 |
+| F05 | Telemetry schema and local metrics, correlation IDs, nested call accounting, opt-out and redaction tests. Capture baseline operation counts and output bytes without optimizing. When non-code retrieval runs, the same events also count calls and extracted units per provider and content kind, structured-versus-fallback extraction, annotation and omission decisions with their reason, conflicts reported and (if it exists) index hits and misses; these counters are added to the existing schema, not to a second metrics path. | F03 | B-01,O-08,E-12 |
 | F06 | RPC fake provider/test harness, package install smoke and fixture repositories. Replay parser for saved sessions and normalized outputs; no unsafe commands replayed. | F05 | B-02,B-03,B-04 |
 
 Exit: native Pi baseline captured, repeatable fixture runner without network/credentials, all POC decisions recorded. Live baseline tasks pending authorization; do not mark paid results complete without runs.
@@ -56,9 +64,9 @@ Exit: native Pi baseline captured, repeatable fixture runner without network/cre
 |---|---|---|---|
 | W01 | Canonical workspace identity for Git/non-Git, distinct dirty worktrees, cwd per invocation. Test symlink escapes and duplicate paths. | F03 | W-01,A-11 |
 | W02 | Provider lifecycle/status/sync/leases, freshness check and lazy warm-up. Test external edit, rename, delete, detached HEAD, missing provider and timeouts. | W01,F04,SPIKE-02/06 | W-02,W-03 |
-| W03 | CodeGraph adapter chosen transport, exact evidence/provenance and partial results; Git/ripgrep/filesystem ports. Contract fixture verifies symbols and literal fallback. | W02 | E-01,E-02 |
-| A01 | Register Explore minimal schema and direct/Codemode calls. Retrieve exact source, rank primary/contract/test/relationship candidates, bounded expansion and no-match/partial fallback. | W03 | A-01,A-07,E-03,E-04 |
-| A02 | Implement metadata/loadout, owner-aware mode, effective tool inspection; explicit Read/Grep replacements preserve native contracts and add symbol/outline/batch and grouped contextual modes. Validate valid/invalid native calls. | A01,SPIKE-01/05 | A-02,A-03,A-09,A-10 |
+| W03 | CodeGraph adapter chosen transport, exact evidence/provenance and partial results; Git/ripgrep/filesystem ports. Contract fixture verifies symbols and literal fallback. Also, after the core gate: the knowledge provider of `lib/providers/knowledge/**` — bounded discovery over the existing ignore policy, on-demand extraction of Markdown, JSON, YAML and TOML units with verified spans and line fallback, typed `unsupported`/`partial`/`stale` states and no execution or fetch (E-12, E-15). | W02, SPIKE-07 | E-01,E-02,E-12,E-15 |
+| A01 | Register Explore minimal schema and direct/Codemode calls. Retrieve exact source, rank primary/contract/test/relationship candidates, bounded expansion and no-match/partial fallback. After the core gate and once the knowledge provider answers: declare the optional `content` selector only when `features.knowledgeRetrieval` is enabled, let an explicit kind restrict primary evidence and provider calls, and keep the shipped schema, description and results byte-identical while the flag is off (A-01 extension, E-13). | W03 | A-01,A-07,E-03,E-04,E-12,E-13 |
+| A02 | Implement metadata/loadout, owner-aware mode, effective tool inspection; explicit Read/Grep replacements preserve native contracts and add symbol/outline/batch and grouped contextual modes. Validate valid/invalid native calls. After the core gate, in the same owned replacement: `read` `section` (Markdown, duplicate headings by ancestry) and `key` (JSON Pointer for JSON, documented path for YAML/TOML) return exact current bytes and reject ambiguous combinations, and an augmented-mode result only names a precise location (A-02 extension, E-12); `grep` annotations follow the A-03 extension. | A01,SPIKE-01/05 | A-02,A-03,A-09,A-10,E-12 |
 | A03 | Preserve edit/write/find/ls, invalidation hooks after actual mutations, metadata/safe enrichment. Test failed/partial edits and no change to native semantics. | A02 | A-05,A-06,W-02 |
 | A04 | Compatibility adapter optional, overlay/child metadata and role mapping. Run native and Gentle Shell augmented and authorized replacement fixtures. | A02,SPIKE-05 | A-07,A-09,A-11,W-07 |
 
@@ -81,8 +89,8 @@ Exit: every supported parser fixture preserves current status and relevant error
 
 | ID | Work item / definition of done | Depends on | Reqs |
 |---|---|---|---|
-| E01 | Task-aware deterministic ranking/fusion and adaptive expansion; production/test/contract ranking fixtures, strings and ambiguity fallback, budgets/cancellation. | A01 | E-02..04 |
-| E02 | Selective auto-augmentation of read/grep/Bash search; avoid duplicate processing, preserve native content and programmatic schema. Replay compare next-action evidence. | E01,O02 | E-05,A-04 |
+| E01 | Task-aware deterministic ranking/fusion and adaptive expansion; production/test/contract ranking fixtures, strings and ambiguity fallback, budgets/cancellation. After the core gate, the same ranking extends to resource kinds: a separate candidate pool per content kind fused by rank only with per-kind reserved slots, the four-step routing (explicit selection, deterministic signals, bounded preliminary searches, observable-signal expansion) and novelty signals (E-02/E-03 extensions, E-13). Derived item `E01b`: multilingual routing — extract script-agnostic identifiers, paths, extensions, file names and keys first, demote the English stopword and question-word tables to an optional refinement of Latin-script prose, keep any language detection as a reporting hint, and validate on multilingual fixtures before claiming support. Until `E01b` is done, non-English behaviour is a documented limitation. | A01 | E-02..04,E-12,E-13,E-14 |
+| E02 | Selective auto-augmentation of read/grep/Bash search; avoid duplicate processing, preserve native content and programmatic schema. Replay compare next-action evidence. After the core gate: annotate document matches with heading ancestry and configuration matches with verified key paths, add at most one short related constraint when it carries a documented requirement the code does not, never hide a match and reuse the existing conservative command classification for Bash (E-02/E-05 extensions, A-03 extension). | E01,O02 | E-05,A-03,A-04,E-12,E-14 |
 | P01 | Role resolver, policy resolver independent of prompt, model mapping universal/explicit/concise, private asset loading. | F02,SPIKE-04/05 | P-02..04 |
 | P02 | Prompt composition using safe additive sections, flag and config, effective prompt diagnostics. Tests disabled/forced/other extensions and stable cache prefix. | P01 | P-01 |
 | E03 | Scoped task prefetch using paths/symbols/role, bounded and once-per-task, no unnecessary prompt injection; test first provider request actually contains evidence. | E02,P01 | E-06 |
@@ -95,9 +103,10 @@ Exit: all P0 features implemented or documented blocked, hard invariants pass, o
 
 | ID | Work item / definition of done | Reqs |
 |---|---|---|
-| B01 | Infrastructure and retrieval/replay experiments, published fixture report with exact versions, candidate quality and resource measurements. | B-01..03 |
+| B01 | Infrastructure and retrieval/replay experiments, published fixture report with exact versions, candidate quality and resource measurements. After the core gate the same infrastructure carries the non-code fixtures (code-only, docs-only, config-only, mixed, ambiguous, contradictory, long and repetitive, adversarially irrelevant README crowding, parser failure, no-match, worktree mutation, multilingual) and reports retrieval recall@k, span accuracy, required-evidence coverage, routing precision, redundancy, provider calls and latency per content kind (B-07). | B-01..03,E-12..E-14 |
 | B02 | Interface microbench (schema, descriptions, output, errors, deltas, prompts) across economical/frontier models when authorized, holdout and ablations. | B-05,A-10,P-04 |
 | B03 | Paired agent runs versus vanilla and conventional graph, output versus a separately evaluated external optimizer baseline, compare cost/success/latency, include cache. | B-04 |
+| B03a | Paired non-code retrieval pilot (B-07) with arms K0 (code-only Explore baseline), K1 (explicit selection, default `code`), K2 (adaptive `auto`) and K3 (always `all`), same model, prompts, limits and independent verifier, with arm order rotated. Depends on B01, E01, E02, A01 and A02. Runs only after the owner approves this pilot's own budget and attempt cap; the core pilot approval does not cover it. Predefined thresholds and decision rules are in [Benchmarks §10](BENCHMARKS.md). No paid run, no promotion of `auto`, and no index enablement without it. | B-07,B-01,B-03,B-04 |
 | B04 | Run full regression suite, package smoke, security/compatibility tests, docs and changelog, select defaults using gates. Document actual limitations and no measured claim without data. | all P0 |
 
 If live benchmarks cannot be run, ship only a clearly labeled development/experimental build with conservative defaults; don't claim achieved efficiency targets.
@@ -127,6 +136,8 @@ If live benchmarks cannot be run, ship only a clearly labeled development/experi
 ## 10. Status and traceability
 
 Statuses are recorded in section 11. Update each item with commit, requirement IDs, test command/result, benchmark reference, deviations and next work. Requirement coverage is encoded in tables above. Before P0/P1 release, check every requirement has implementation/test evidence or explicit open/blocking issue. For additional tasks use IDs derived from the parent work item (e.g. O04a), not anonymous TODOs. Use one local `docs/adrs/NNNN-*.md` per accepted change. Do not add a large separate task-management system.
+
+Traceability for the non-code amendment: E-12 is carried by SPIKE-07, W03, A01 and A02; E-13 by E01 and E01b; E-14 by E01 and E02; E-15 by W03 and SPIKE-07; the A-01/A-02/A-03 extensions by A01, A02 and E02; E-11's index only by SPIKE-07 question (d) and by nothing else until B03a reports; B-07 by B01 and B03a. No requirement in this amendment is satisfied by documentation alone, and no status in section 11 changes because of it.
 
 ## 11. Progress and review corrections
 
@@ -182,6 +193,8 @@ First screen: 8 tasks x 4 arms = 32 runs, one per cell. This is a screen, not a 
 **Provisional decision rules (owner to approve):** zero optimizer-caused invariant violations; at least 10% better cost per verified success or latency per successful task, without material loss in the other metric and not driven by one outlier. Attribution compares A to B to C to D: keep only the parts that win, and narrow or stop only the affected feature on a no-go. An inconclusive result promotes no default.
 
 **SPIKE-03 pass criteria:** on the pinned host, fixtures prove status and completeness for supported commands (exit 0, 1, 127; no output; large output across the display, structured and spill limits; spill failure; timeout; cancellation; multi-command, pipeline, redirect and parallel scripts; Unicode; concurrent calls; Codemode), execution count and side effects match native Pi, and unknown or partial results are labeled as such.
+
+**Where the non-code amendment sits relative to this gate.** Nothing above changes. Documentation and configuration retrieval (E-12..E-15) is a P1 capability that does not enter the gate slice and cannot justify expanding it: the gate slice, its arms, its budgets and its decision rules stay exactly as written. During the gate only compatible interfaces may be prepared — the provider port shape, the pool-separation and reserved-slot parameters of the existing ranker, and the config keys — and none of them is enabled or advertised. Implementation begins after the gate is positive, as an independently disabled increment (`features.knowledgeRetrieval` off), or stops with the gate. If the core gate fails, a separately measured documentation benefit is evidence for a scope decision by the owner, never a substitute for fixing or stopping the core. The SPIKE-07 questions may be answered before or during the gate because they cost no model call, but a negative answer (no FTS5, unusable parser ranges) only removes a design option; it does not change the gate.
 
 Corrections from SPIKE-02 and SPIKE-03 (the section 12 gate is unchanged):
 

@@ -107,3 +107,55 @@ Future runner writes JSONL events and Markdown report (all runner code `.ts`). P
 ## 9. Compound shell evaluation
 
 Run the [SH-01..13 fixture suite](SHELL_EXECUTION.md#6-acceptance-fixtures-and-methodology) before evaluating shell output changes. Compare native Pi, an optional external command-output optimizer in isolation, safe native post-execution shaping and compound-aware shaping. Stratify by simple, pipeline, sequential independent batch, conditional, mixed and opaque/parallel scripts. Record original command identity, aggregate exit, observable child report status, process count, side effects, capture completeness, attribution precision, opaque fallback rate, rendered tokens, recall/reexecution and interpretation accuracy. Zero incorrect per-child statuses, changed pipeline data, lost failures or unauthorized operations. Replay recorded outputs only; never execute arbitrary archived scripts.
+
+## 10. Non-code retrieval evaluation
+
+Status: protocol only. Nothing here has been run, and the current measured evidence covers code retrieval on a synthetic fixture ([Stage A](../benchmarks/reports/stage-a.md), [rerun](../benchmarks/reports/stage-a-rerun.md)); there is no document or configuration measurement yet. Every expected benefit in this section is a hypothesis. Studies that report documentation effects in other settings are author-reported, are not reproduced here and are not project results.
+
+This experiment answers [B-07](../PRD.md): does retrieving documentation and configuration alongside code improve verified task outcomes without crowding out code, and which selection strategy should be the default? It is a paired comparison of four policies on the same tasks, not a test of a retrieval library.
+
+### 10.1 Offline layer (no model, no network, no cost)
+
+Pinned, disposable fixture repositories with manually verified gold spans. Each fixture is committed with its gold annotation; a returned span counts only when its bytes match the annotated bytes exactly.
+
+| Fixture | What it must discriminate |
+|---|---|
+| code-only | a code answer with no documentary appendix; documentation provider not called for a structural query |
+| docs-only | a documentation answer with the structural provider unavailable or uninitialized |
+| config-only | a configuration property answer with no code definition to lean on |
+| mixed | the same request needing an implementation, a documented constraint and a setting |
+| ambiguous | a query whose kind is undecidable from signals alone; preliminary-search evidence recorded |
+| contradictory | documentation and code that disagree; both locations surfaced, no resolution |
+| long and repetitive | duplicate headings, large sections and repeated tables; selection stays bounded and duplicate-headed sections are disambiguated by ancestry |
+| adversarial README | a large, plausible, irrelevant README that would crowd out the right file if pools were merged |
+| parser failure | malformed Markdown/YAML/JSON; exact-text fallback or typed unsupported, no fabricated structure |
+| no-match | neither kind has evidence; abstention, not a near-miss excerpt |
+| worktree mutation | edit, delete and rename between calls, plus two worktrees holding different content at the same path |
+| multilingual | identical identifiers/paths/keys with non-English prompts, including a non-Latin script |
+
+Metrics per arm and per fixture class, never pooled across classes without also reporting per-class values: retrieval recall@k at section and property level; span accuracy (byte-exact spans / returned spans); required-evidence coverage (golds present inside the shared budget); routing precision and recall (non-code retrieved when needed, withheld when not); redundancy (repeated comparable excerpts, and omission decisions with an incorrect omitted evidence count that must be zero); excerpt size and model-visible tokens; provider calls per kind; latency including parsing; fallback and unsupported rates; conflicts reported and conflicts resolved (must be zero). Isolation, traversal, symlink, oversized, binary, unsafe-tag and secret fixtures are integrity checks, not scores: any failure is a hard stop.
+
+### 10.2 Live layer (paired pilot, separate approval)
+
+| Arm | Policy |
+|---|---|
+| K0 | Current `explore` code-only baseline; native Grep/Read untouched |
+| K1 | Explicit content selection with default `code`, same explicit overrides |
+| K2 | Adaptive default `auto` |
+| K3 | Always search all eligible kinds within the same output budget |
+
+Hold model, reasoning setting, task prompts, other tools, snapshots, permissions, timeouts and output budgets constant; pin versions and the enabled feature set; rotate arm order and separate warm from cold cache conditions. Start with 12 tasks across the fixture classes above × 4 arms = 48 runs, one repetition; this is a direction-finding screen, not a non-inferiority claim. Run only after the owner approves **this pilot's own** budget and attempt cap: the approval for the core gate pilot does not extend to it. Include the actual economical worker model first; add a different model family only if the pilot supports further work. Provider-local token estimates are never reported as billed tokens.
+
+Task classes: documentation-dependent question, configuration-dependent question, code-only implementation, mixed contract-plus-code, conflicting evidence, and a non-code question asked in a non-English language. Correctness is verified by deterministic acceptance checks and an independent check of the produced change, never by model self-report.
+
+Recorded per run: verified success; required-document and required-setting recall; incorrect constraint interpretation; tool calls, nested calls and turns; time to useful evidence; input, cached/uncached input, output and reasoning tokens where reported; billed cost per verified success including failed attempts; total latency and parsing overhead; unnecessary excerpts and the follow-up calls they cause.
+
+### 10.3 Thresholds and decision rules (pre-registered before any paid run)
+
+- Hard gates: zero integrity, access, isolation, stale-span or fabricated-structure failures; no material correctness regression (success non-inferiority margin 5 percentage points by task class, paired); no evidence of a misread constraint.
+- Utility: a positive paired effect on cost per verified success **or** time to useful evidence on documentation- and configuration-dependent tasks, with the other primary metric not materially worse.
+- Overhead: on code-only tasks, no material increase in turns, tokens or latency. K3 is expected to fail this rule; if it does not, the pilot is inconclusive rather than supportive.
+- Promotion: `auto` (K2) becomes the default only if it is not materially worse than K1 on non-code tasks and not worse than K0 on code-only tasks. If K2 adds noise or misses relevant documentation, keep explicit selection as the default. If K3 adds no benefit over K2, always-on mixed retrieval is not enabled. If a persistent index adds no measured benefit over on-demand extraction, it is not built.
+- A small pilot is directional: an interval that crosses the unacceptable-loss margin keeps the feature opt-in and schedules more evidence, never a default.
+
+Report structure follows §8, with per-class paired differences and the arm the recommendation concerns. Cite external studies only as author-reported context, with the requirement to verify the source before quoting any number.

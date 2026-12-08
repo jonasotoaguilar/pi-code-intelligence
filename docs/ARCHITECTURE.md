@@ -53,7 +53,7 @@ pi-code-intelligence/
 │   │   ├── ui/
 │   │   └── compatibility/gentle-shell/
 │   ├── intelligence/
-│   │   ├── intent/
+│   │   ├── intent/              # query and resource-kind routing
 │   │   ├── retrieval/
 │   │   ├── ranking/
 │   │   ├── prefetch/
@@ -82,6 +82,12 @@ pi-code-intelligence/
 │   ├── providers/
 │   │   ├── codegraph/
 │   │   ├── ripgrep/
+│   │   ├── knowledge/           # documentation and configuration retrieval
+│   │   │   ├── discovery/
+│   │   │   ├── documents/
+│   │   │   ├── configuration/
+│   │   │   ├── parsing/
+│   │   │   └── index/           # EXP: only if profiling justifies it
 │   │   ├── git/
 │   │   └── filesystem/
 │   ├── workspace/
@@ -133,6 +139,7 @@ flowchart TB
     Host --> App
     App --> Policy[Profiles and configuration]
     App --> Evidence[Adaptive Evidence Engine]
+    Evidence --> Router[Resource-kind routing: code, docs, config]
     App --> Shell[Shell analysis and capture policy]
     Shell --> Output[Output Engine]
     App --> Output
@@ -141,6 +148,7 @@ flowchart TB
     Evidence --> Ports[Provider contracts]
     Ports --> CG[CodeGraph adapter]
     Ports --> RG[Ripgrep adapter]
+    Ports --> KN[Knowledge provider: docs and config]
     Ports --> Git[Git adapter]
     Ports --> FS[Filesystem adapter]
     Output --> Context
@@ -165,6 +173,34 @@ flowchart TB
 | tests/benchmarks | public contracts/modules, test support | production code importing test fixtures |
 
 Core functions accept a `RequestContext` with authorized workspace scope, deadline, cancellation and provenance, rather than a Pi context. Adapters translate host signals. Prefer pure parsers, comparators and ranking functions; keep IO behind narrow interfaces. Enforce dependency direction through an import-boundary check in CI. One runtime per Pi session, not one global mutable runtime for all repositories.
+
+### 3.1 Provider and resource-kind routing
+
+Documentation and configuration retrieval is part of the Adaptive Evidence Engine, not a second system ([ADR-0008](adrs/0008-document-and-configuration-retrieval.md)). It adds one provider and one routing step inside the existing modules; no new top-level engine, agent-facing tool or graph is created.
+
+| Concern | Module (existing unless marked) | Boundary rule |
+|---|---|---|
+| Resource-kind routing | `lib/intelligence/intent/` (extend the existing pure resolver with resource signals) | contracts and pure utilities only; no IO, no provider call |
+| Orchestration, pool separation, budgets | `lib/intelligence/retrieval/` (extend the current pipeline) | depends on provider ports, not on a provider implementation |
+| Fusion and reserved slots | `lib/intelligence/ranking/` (`rrf.ts`, `select.ts`) | pure; rank positions only, never raw provider scores |
+| Documentation and configuration retrieval | `lib/providers/knowledge/**` (**new provider**) | contracts, controlled process/file adapters; returns evidence, never renders or calls Pi |
+| Scope, canonical paths, byte verification | `lib/workspace/scope.ts`, `lib/workspace/source.ts` | unchanged; the knowledge provider goes through them |
+| Freshness, visibility, telemetry | `lib/workspace/source.ts` (byte verification), `lib/context/recall/` (session store), `lib/storage/repositories/telemetry.ts` | reused; the provider reports content hashes and never owns freshness |
+
+```mermaid
+flowchart LR
+    Q[Explore or augmented tool request] --> S[Explicit content selection]
+    S --> D[Deterministic resource signals]
+    D --> E{Bounded preliminary evidence?}
+    E -- ambiguous --> P[Provider choice from retrieved candidates]
+    E -- sufficient --> K[Selected providers]
+    P --> K
+    K --> Pool[Separate candidate pool per content kind]
+    Pool --> F[Existing fusion, reserved slots, budgets]
+    F --> X[Adaptive expansion on observable signals]
+```
+
+The knowledge provider is a peer of the CodeGraph and ripgrep adapters behind the same port style, not a wrapper around them: it discovers eligible non-code resources, extracts exact spans on demand, and reports `no-matches`, `unsupported`, `denied`, `timeout`, `partial` and `stale` the same way the existing adapters do. Code, documentation and configuration candidates stay in separate pools until composition, so a long README cannot outrank an implementation and a code-heavy repository cannot bury a direct documentation answer. Discovery and extraction use the existing scope guard and ignore policy; nothing in this provider starts a daemon, fetches a URL or evaluates repository content.
 
 ## 4. Package discovery and build contract
 
@@ -240,6 +276,6 @@ Authorization is fail-closed; optimization is fail-safe. Repository contents, ou
 
 ## 7. Architectural decisions and evolution
 
-The accepted initial decisions are in [ADR-0001](adrs/0001-typescript-modular-extension.md) and [ADR-0002](adrs/0002-native-shell-semantics.md). Use one ADR per significant departure, including alternatives, actual evidence, risks and reversibility. If CodeGraph exposes insufficient evidence, first test its programmatic API and alternate providers. Build a native structural engine only after a documented benchmark and explicit scope approval. A TypeScript service/worker may be introduced for process isolation if measured; it is not the initial architecture. Rust is deliberately excluded from this implementation handoff.
+The accepted initial decisions are in [ADR-0001](adrs/0001-typescript-modular-extension.md) and [ADR-0002](adrs/0002-native-shell-semantics.md). Use one ADR per significant departure, including alternatives, actual evidence, risks and reversibility. If CodeGraph exposes insufficient evidence, first test its programmatic API and alternate providers. Build a native structural engine only after a documented benchmark and explicit scope approval. A TypeScript service/worker may be introduced for process isolation if measured; it is not the initial architecture. Rust is deliberately excluded from this implementation handoff. [ADR-0008](adrs/0008-document-and-configuration-retrieval.md) records the non-code retrieval decision: one tool with a content selector, an internal provider, on-demand extraction first and a conditional per-checkout index.
 
 Shell is a host-independent advisory subsystem; see [Shell execution](SHELL_EXECUTION.md). Never turn a parsed script into separate processes. The Pi adapter executes once; shell observations feed evidence and output engines through contracts.

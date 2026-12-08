@@ -91,3 +91,24 @@ For each change capture examples of ignored tools, invalid parameters, misunders
 Work items should be small enough to review and independently test; avoid arbitrary line limits unless project evidence warrants one. Separate changes to public contracts, implementation and benchmark fixtures when useful. Use Git worktrees for independent work, not concurrent edits to the same files. Parallel tasks have explicit allowed edit surfaces and interfaces; revalidate after integration. Review changes for correctness, security/privacy, resilience, maintainability and test quality. Verify independent evidence; do not trust agent conclusions. The plugin is not a new automatic reviewer or test selection engine.
 
 A task is done when requirement IDs are addressed, relevant tests actually pass, safety invariants hold, docs/contracts are updated, measurements are attached if required, deviations documented, and no unsupported claims remain. Report commands, test outcomes, known issues and next unblocked item. If a gate fails, fix or leave feature disabled; do not skip quality checks. Keep local telemetry opt-out and bounded; external data disclosure requires explicit permission.
+
+## 6. Non-code retrieval validation
+
+Documentation and configuration retrieval (E-12..E-15) follows the same cycle with one extra rule: the capability is a hypothesis until a local experiment measures it. Published studies that report effects of documentation access on coding tasks are author-reported, were not reproduced here, and are never presented as this project's results, KPIs or evidence that a default is correct. No external number is quoted without its dataset version and scoring path being pinned first.
+
+| Stage | What it can establish | What it cannot |
+|---|---|---|
+| SPIKE-07 capability probe | Installed CodeGraph coverage of non-code files, parser feasibility and verified ranges, FTS5 availability in the actual Node runtime, current multilingual routing behaviour | Any utility, any default, any claim about model behaviour |
+| Offline fixtures and replay | Span accuracy against real bytes, classification and routing precision on pinned snapshots, fallbacks, budgets, isolation, redundancy, provider calls and latency | Whether a model chooses or understands the evidence differently |
+| Interface microtasks | Whether a description, selector or excerpt is understood, including a non-English query and a duplicate-heading selector | End-task value |
+| Paired live pilot (`B03a`) | Cost per verified success, turns, tokens, latency and correctness with and without non-code evidence, per task class | Proof for an arm the pilot did not test, or a default for another model family |
+
+Discipline specific to this capability:
+
+- Fixtures are committed and pinned, and gold annotations are verified against the fixture bytes before any rule is tuned on them. Held-out fixtures are written after the first report and scored once.
+- Every returned span is asserted byte-exact, not merely present; a section or property that cannot be located in the source is a failure, not a partial pass.
+- Routing is measured in both directions: evidence retrieved when the task needed it, and evidence withheld when the task was code-only. An arm that attaches documentation to every code query fails the crowding fixture even if recall is high.
+- Conflicts are asserted as evidence: a contradictory documentation/code pair must surface both locations and must not assert a resolution.
+- Multilingual fixtures use non-English prompts with unchanged identifiers, paths and keys, and assert the same evidence as the English equivalent. Until `E01b` is implemented the expected result is a documented limitation, and a test that encodes the limitation is honest; a test that claims support is not.
+- Capability and hypothesis are labelled separately in every report: verified means observed on the pinned host with a command and a result, hypothesis means an expected benefit, experimental means implemented but not enabled.
+- A negative SPIKE-07 answer removes a design option (for example no FTS5, or no reliable YAML ranges) and is reported as a limitation, not worked around with a fabricated parser.
