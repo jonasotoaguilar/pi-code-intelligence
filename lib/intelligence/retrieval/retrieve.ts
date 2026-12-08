@@ -1,0 +1,866 @@
+import { relative } from "node:path";
+
+import type { Evidence, Outcome, StaleLocation } from "../../../contracts/evidence.ts";
+import type { StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
+import type { RequestContext } from "../../../contracts/workspace.ts";
+import type {
+  ExploreGroup,
+  ExploreItem,
+  ExploreProviderReport,
+  ExploreResult,
+} from "../../../contracts/tools.ts";
+import { resolveIntent, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
+import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
+import { dedupeCandidates, selectGroups } from "../ranking/select.ts";
+import { readSourceRange } from "../../workspace/source.ts";
+import { resolveReadablePath } from "../../workspace/scope.ts";
+import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
+import type { Candidate } from "./candidates.ts";
+
+/**
+ * The one bounded retrieval call behind `explore`.
+ *
+ * CodeGraph answers when the index is ready, ripgrep answers literal-looking queries always and
+ * stands in for everything when the graph cannot, expansion is bounded and only happens while an
+ * observable gap exists, and every returned range is verified against current bytes. Nothing here
+ * throws: a provider failure is a limitation reported next to whatever evidence exists.
+ */
+
+export const STRUCTURAL_PROVIDER_NAME = "codegraph";
+export const TEXTUAL_PROVIDER_NAME = "ripgrep";
+
+export interface ExploreRetrievalDeps {
+  readonly structural?: StructuralProvider;
+  readonly textual?: TextSearchProvider;
+  /** True when the composed structural provider may create an index lazily. */
+  readonly lazyIndex?: boolean;
+  /** Bound of that lazy creation, for the limitation text. */
+  readonly lazyIndexMs?: number;
+  readonly budgets?: Partial<ExploreBudgets>;
+  readonly now?: () => number;
+}
+
+export interface ExploreRequest {
+  readonly query: string;
+  readonly scope?: string;
+  readonly ctx: RequestContext;
+}
+
+interface State {
+  readonly limits: string[];
+  readonly unresolved: string[];
+  readonly stale: StaleLocation[];
+  readonly providers: ExploreProviderReport[];
+  readonly candidates: Map<string, Candidate>;
+  readonly lists: RankedInput[];
+  truncated: boolean;
+}
+
+function emptyState(): State {
+  return {
+    limits: [],
+    unresolved: [],
+    stale: [],
+    providers: [],
+    candidates: new Map(),
+    lists: [],
+    truncated: false,
+  };
+}
+
+function baseResult(
+  request: ExploreRequest,
+  intent: ResolvedIntent,
+  budgets: ExploreBudgets,
+  state: State,
+  outcome: ExploreResult["outcome"],
+  estimatedTokens = 0,
+  message?: string,
+): ExploreResult {
+  const unresolved = [...new Set(state.unresolved)];
+  const limits = [...new Set(state.limits)];
+  const known = outcome === "found" || outcome === "empty";
+  const completeness = known
+    ? limits.length === 0 && unresolved.length === 0 && state.stale.length === 0 && !state.truncated
+      ? "complete-within-scope"
+      : "partial"
+    : "unknown";
+  return {
+    outcome,
+    query: request.query,
+    ...(request.scope === undefined ? {} : { scope: request.scope }),
+    intent: {
+      shape: intent.shape,
+      mode: intent.mode,
+      ...(intent.ambiguities.length === 0 ? {} : { ambiguous: true }),
+    },
+    groups: [],
+    coverage: {
+      completeness,
+      unresolved,
+      limits,
+      providers: [...state.providers],
+      estimatedTokens,
+      truncated: state.truncated,
+      deadlineMs: budgets.deadlineMs,
+    },
+    ...(message === undefined ? {} : { message }),
+  };
+}
+
+/** Outcomes that explain a gap without carrying a value, plus the valued ones. */
+function terminalMessage(outcome: Outcome<unknown>): string | undefined {
+  switch (outcome.status) {
+    case "unsupported":
+      return `unsupported capability: ${outcome.capability}`;
+    case "denied":
+      return `denied: ${outcome.reason}`;
+    case "timeout":
+      return `timeout after ${String(outcome.deadlineMs)} ms`;
+    case "cancelled":
+      return "cancelled";
+    case "backend-failure":
+      return `backend failure (${outcome.reason}): ${outcome.detail}`;
+    default:
+      return undefined;
+  }
+}
+
+function setProvider(state: State, report: ExploreProviderReport): void {
+  const existing = state.providers.findIndex((provider) => provider.role === report.role);
+  const next = report;
+  if (existing === -1) {
+    state.providers.push(next);
+  } else {
+    state.providers[existing] = next;
+  }
+}
+
+function candidateFrom(
+  evidence: Evidence,
+  provider: string,
+  operation: string,
+  rank: number,
+  depth: number,
+  direction?: Candidate["direction"],
+): Candidate | undefined {
+  const ref = evidence.refs[0];
+  if (ref === undefined) {
+    return undefined;
+  }
+  const base = {
+    id: evidence.id,
+    provider,
+    operation,
+    relativePath: ref.relativePath,
+    startLine: ref.startLine,
+    endLine: ref.endLine,
+    confidence: evidence.confidence,
+    freshness: evidence.freshness,
+    contentHash: ref.contentHash,
+    rank,
+    depth,
+  } as const;
+  switch (evidence.kind) {
+    case "symbol":
+      return {
+        ...base,
+        kind: "symbol",
+        symbol: evidence.name,
+        symbolKind: evidence.symbolKind,
+        ...(evidence.signature === undefined ? {} : { signature: evidence.signature }),
+      };
+    case "source":
+      return { ...base, kind: "source", ...(ref.symbol === undefined ? {} : { symbol: ref.symbol }) };
+    case "relation":
+      return {
+        ...base,
+        kind: "relation",
+        relation: evidence.relation,
+        direction: direction ?? "callers",
+        symbol: direction === "callees" ? evidence.to : evidence.from,
+        relatedSymbol: direction === "callees" ? evidence.from : evidence.to,
+      };
+    case "text-match":
+      return { ...base, kind: "text-match", preview: evidence.preview };
+    default:
+      return undefined;
+  }
+}
+
+function collectEvidence(
+  state: State,
+  items: readonly Evidence[],
+  provider: string,
+  operation: string,
+  depth: number,
+  direction?: Candidate["direction"],
+): string[] {
+  const ids: string[] = [];
+  for (const [index, evidence] of items.entries()) {
+    const candidate = candidateFrom(evidence, provider, operation, index, depth, direction);
+    if (candidate === undefined || state.candidates.has(candidate.id)) {
+      ids.push(evidence.id);
+      continue;
+    }
+    state.candidates.set(candidate.id, candidate);
+    ids.push(candidate.id);
+  }
+  return ids;
+}
+
+function insideScope(relativePath: string, prefix: string | undefined): boolean {
+  if (prefix === undefined) {
+    return true;
+  }
+  return relativePath === prefix || relativePath.startsWith(`${prefix}/`);
+}
+
+function textPatterns(
+  intent: ResolvedIntent,
+  query: string,
+  budgets: ExploreBudgets,
+): Array<{ pattern: string; mode: "literal" }> {
+  const patterns: string[] = [];
+  if (intent.shape === "literal" && intent.literal !== undefined) {
+    patterns.push(intent.literal);
+  } else if (intent.shape === "file-path" || intent.shape === "stack-trace") {
+    patterns.push(intent.path ?? query);
+  } else {
+    patterns.push(...intent.terms);
+  }
+  return [...new Set(patterns.filter((pattern) => pattern.trim().length > 0))]
+    .slice(0, budgets.maxTerms)
+    .map((pattern) => ({ pattern, mode: "literal" as const }));
+}
+
+export async function retrieveExploration(
+  request: ExploreRequest,
+  deps: ExploreRetrievalDeps = {},
+): Promise<ExploreResult> {
+  const budgets = mergeBudgets(deps.budgets);
+  const now = deps.now ?? Date.now;
+  const state = emptyState();
+  const intent = resolveIntent(request.query);
+  const startedAt = now();
+  const deadlineAt = startedAt + Math.min(request.ctx.deadlineMs, budgets.deadlineMs);
+  const remaining = (): number => deadlineAt - now();
+
+  const finish = (outcome: ExploreResult["outcome"], message?: string): ExploreResult =>
+    baseResult(request, intent, budgets, state, outcome, 0, message);
+
+  try {
+    if (request.ctx.signal.aborted) {
+      return finish("cancelled", "the call was cancelled before retrieval started");
+    }
+
+    let ctx = request.ctx;
+    let scopePrefix: string | undefined = request.scope === undefined ? undefined : request.scope;
+    if (request.scope !== undefined) {
+      const guarded = await resolveReadablePath(request.ctx.authorizedScope, request.ctx.workspace, request.scope);
+      if (guarded.status === "denied") {
+        state.unresolved.push(`${request.scope}: ${guarded.detail}`);
+        return finish("denied", `scope "${request.scope}" is not readable (${guarded.reason})`);
+      }
+      const asRelative = relative(request.ctx.workspace.root, guarded.realPath);
+      scopePrefix = asRelative === "" ? undefined : asRelative;
+      ctx = {
+        ...request.ctx,
+        authorizedScope: { ...request.ctx.authorizedScope, readRoots: [guarded.realPath] },
+      };
+    }
+
+    if (remaining() <= 0) {
+      state.limits.push(`time-budget:exhausted:${String(budgets.deadlineMs)}ms`);
+      return finish("timeout", `the ${String(budgets.deadlineMs)} ms retrieval budget was already spent`);
+    }
+
+    const phaseContext = (): RequestContext => ({ ...ctx, deadlineMs: Math.max(1, remaining()) });
+
+    // ---- structural -------------------------------------------------------
+    let structuralUsable = false;
+    if (deps.structural === undefined) {
+      setProvider(state, {
+        name: STRUCTURAL_PROVIDER_NAME,
+        role: "structural",
+        status: "skipped",
+        detail: "no structural provider is composed",
+      });
+    } else {
+      const structural = deps.structural;
+      const opened = await safeCall(() => structural.open(phaseContext()));
+      if (opened.status === "failed") {
+        setProvider(state, {
+          name: STRUCTURAL_PROVIDER_NAME,
+          role: "structural",
+          status: "failed",
+          detail: opened.error,
+        });
+        state.limits.push(`structural-error:${opened.error}`);
+      } else {
+        const open = opened.value;
+        switch (open.status) {
+          case "ready":
+            structuralUsable = true;
+            setProvider(state, { name: STRUCTURAL_PROVIDER_NAME, role: "structural", status: "answered" });
+            break;
+          case "dirty":
+            structuralUsable = true;
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "answered",
+              detail: "the index reports pending changes",
+            });
+            state.limits.push("index-dirty");
+            break;
+          case "degraded":
+            structuralUsable = true;
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "answered",
+              detail: open.detail,
+            });
+            state.limits.push(`index-degraded:${open.detail}`);
+            break;
+          case "missing":
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "not-initialized",
+              detail: open.detail,
+            });
+            state.limits.push("structural-index-not-initialized");
+            if (deps.lazyIndex === true) {
+              state.limits.push(`lazy-index-attempt:${String(deps.lazyIndexMs ?? budgets.lazyInitMs)}ms`);
+            }
+            state.unresolved.push("the structural index is not initialized; text evidence only");
+            break;
+          case "unavailable":
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "unavailable",
+              detail: open.detail,
+            });
+            state.limits.push(`structural-provider-unavailable:${open.detail}`);
+            state.unresolved.push(`the structural provider is unavailable: ${open.detail}`);
+            break;
+          case "failed":
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "failed",
+              detail: open.detail,
+            });
+            state.limits.push(`structural-failed:${open.detail}`);
+            break;
+        }
+      }
+    }
+
+    if (request.ctx.signal.aborted) {
+      return finish("cancelled", "the call was cancelled during structural retrieval");
+    }
+
+    if (structuralUsable && deps.structural !== undefined && wantsStructural(intent)) {
+      const structural = deps.structural;
+      let asked = 0;
+      let found = 0;
+      let terminal = false;
+      for (const term of intent.terms.slice(0, budgets.maxTerms)) {
+        if (remaining() <= 0) {
+          state.limits.push("time-budget:exhausted");
+          break;
+        }
+        const outcome = await safeCall(() =>
+          structural.search(phaseContext(), { term, limit: budgets.initialCandidates }),
+        );
+        if (outcome.status === "failed") {
+          state.limits.push(`structural-error:${outcome.error}`);
+          setProvider(state, {
+            name: STRUCTURAL_PROVIDER_NAME,
+            role: "structural",
+            status: "failed",
+            detail: outcome.error,
+          });
+          terminal = true;
+          break;
+        }
+        asked += 1;
+        const value = outcome.value;
+        if (value.status === "cancelled") {
+          return finish("cancelled", "the structural query was cancelled");
+        }
+        if (value.status === "timeout") {
+          state.limits.push(`structural-timeout:${String(value.deadlineMs)}`);
+          setProvider(state, {
+            name: STRUCTURAL_PROVIDER_NAME,
+            role: "structural",
+            status: "timeout",
+            detail: `after ${String(value.deadlineMs)} ms`,
+          });
+          terminal = true;
+          break;
+        }
+        const message = terminalMessage(value);
+        if (message !== undefined) {
+          state.limits.push(`structural-${value.status}:${message}`);
+          if (value.status === "backend-failure" && value.reason === "missing-index") {
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "not-initialized",
+              detail: value.detail,
+            });
+          } else if (value.status === "backend-failure" && value.reason === "missing-backend") {
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: "unavailable",
+              detail: value.detail,
+            });
+          } else {
+            setProvider(state, {
+              name: STRUCTURAL_PROVIDER_NAME,
+              role: "structural",
+              status: value.status === "unsupported" ? "unsupported" : value.status === "denied" ? "denied" : "failed",
+              detail: message,
+            });
+          }
+          structuralUsable = false;
+          terminal = true;
+          break;
+        }
+        if (value.status !== "unsupported" && "value" in value) {
+          for (const limit of value.value.limits) {
+            state.limits.push(limit);
+          }
+          for (const entry of value.value.unresolved) {
+            state.unresolved.push(entry);
+          }
+          if (value.status === "stale") {
+            for (const stale of value.stale) {
+              state.stale.push(stale);
+              state.limits.push(`stale:${stale.relativePath}:${stale.reason}`);
+            }
+          }
+          const items = value.value.items.filter((item) =>
+            item.refs.every((ref) => insideScope(ref.relativePath, scopePrefix)),
+          );
+          if (items.length < value.value.items.length) {
+            state.limits.push(`scope-filtered:${scopePrefix ?? ""}`);
+          }
+          found += items.length;
+          const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "query --json", 0);
+          if (ids.length > 0) {
+            state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${term}`, ids });
+          }
+        }
+      }
+      if (asked > 0 && !terminal) {
+        setProvider(state, {
+          name: STRUCTURAL_PROVIDER_NAME,
+          role: "structural",
+          status: found > 0 ? "answered" : "no-matches",
+          ...(found > 0 ? {} : { detail: "no symbol matched the query" }),
+        });
+      }
+    }
+
+    if (request.ctx.signal.aborted) {
+      return finish("cancelled", "the call was cancelled before textual retrieval");
+    }
+
+    // ---- textual ----------------------------------------------------------
+    const wantsText = intent.mode !== "structural" || !structuralUsable || state.candidates.size === 0;
+    if (deps.textual === undefined) {
+      setProvider(state, {
+        name: TEXTUAL_PROVIDER_NAME,
+        role: "textual",
+        status: "skipped",
+        detail: "no textual provider is composed",
+      });
+    } else if (!wantsText) {
+      setProvider(state, {
+        name: TEXTUAL_PROVIDER_NAME,
+        role: "textual",
+        status: "skipped",
+        detail: "structural evidence answered the query",
+      });
+    } else {
+      if (intent.mode === "structural" && !structuralUsable) {
+        state.limits.push("text-fallback:structural-unavailable");
+      }
+      const textual = deps.textual;
+      let asked = 0;
+      let found = 0;
+      let terminal = false;
+      for (const pattern of textPatterns(intent, request.query, budgets)) {
+        if (remaining() <= 0) {
+          state.limits.push("time-budget:exhausted");
+          break;
+        }
+        const outcome = await safeCall(() =>
+          textual.search(phaseContext(), {
+            pattern: pattern.pattern,
+            mode: pattern.mode,
+            maxMatches: budgets.initialCandidates,
+            ...(scopePrefix === undefined ? {} : { paths: [scopePrefix] }),
+          }),
+        );
+        if (outcome.status === "failed") {
+          state.limits.push(`textual-error:${outcome.error}`);
+          setProvider(state, {
+            name: TEXTUAL_PROVIDER_NAME,
+            role: "textual",
+            status: "failed",
+            detail: outcome.error,
+          });
+          break;
+        }
+        asked += 1;
+        const value = outcome.value;
+        if (value.status === "cancelled") {
+          return finish("cancelled", "the textual query was cancelled");
+        }
+        if (value.status === "timeout") {
+          state.limits.push(`textual-timeout:${String(value.deadlineMs)}`);
+          setProvider(state, {
+            name: TEXTUAL_PROVIDER_NAME,
+            role: "textual",
+            status: "timeout",
+            detail: `after ${String(value.deadlineMs)} ms`,
+          });
+          terminal = true;
+          break;
+        }
+        const message = terminalMessage(value);
+        if (message !== undefined) {
+          state.limits.push(`textual-${value.status}:${message}`);
+          setProvider(state, {
+            name: TEXTUAL_PROVIDER_NAME,
+            role: "textual",
+            status:
+              value.status === "backend-failure"
+                ? value.reason === "missing-backend"
+                  ? "unavailable"
+                  : "failed"
+                : value.status === "denied"
+                  ? "denied"
+                  : "failed",
+            detail: message,
+          });
+          terminal = true;
+          break;
+        }
+        if (value.status !== "unsupported" && "value" in value) {
+          for (const limit of value.value.limits) {
+            state.limits.push(limit);
+          }
+          for (const entry of value.value.unresolved) {
+            state.unresolved.push(entry);
+          }
+          const items = value.value.items.filter((item) =>
+            item.refs.every((ref) => insideScope(ref.relativePath, scopePrefix)),
+          );
+          if (items.length < value.value.items.length) {
+            state.limits.push(`scope-filtered:${scopePrefix ?? ""}`);
+          }
+          found += items.length;
+          const ids = collectEvidence(state, items, TEXTUAL_PROVIDER_NAME, "rg --json", 0);
+          if (ids.length > 0) {
+            state.lists.push({ source: `${TEXTUAL_PROVIDER_NAME}:${pattern.pattern}`, ids });
+          }
+        }
+      }
+      if (asked > 0 && !terminal) {
+        setProvider(state, {
+          name: TEXTUAL_PROVIDER_NAME,
+          role: "textual",
+          status: found > 0 ? "answered" : "no-matches",
+          ...(found > 0 ? {} : { detail: "no text matched the query" }),
+        });
+      }
+    }
+
+    // ---- bounded expansion ------------------------------------------------
+    const expanded = await expand(deps, ctx, phaseContext, state, intent, budgets, remaining, deadlineAt, now);
+    if (expanded === "cancelled") {
+      return finish("cancelled", "the call was cancelled during expansion");
+    }
+
+    // ---- verification, ranking and shaping --------------------------------
+    const fused = reciprocalRankFusion(state.lists);
+    const ordered = fused.flatMap((entry) => {
+      const candidate = state.candidates.get(entry.id);
+      return candidate === undefined ? [] : [candidate];
+    });
+    const positioned = ordered.map((candidate, index) => ({ ...candidate, order: index }));
+    const deduped = dedupeCandidates(positioned);
+    const verified: Candidate[] = [];
+    for (const candidate of deduped) {
+      const read = await readSourceRange(ctx, {
+        relativePath: candidate.relativePath,
+        startLine: candidate.startLine,
+        endLine: candidate.endLine,
+        expectedContentHash: candidate.contentHash,
+        ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+      });
+      if (read.status === "verified" || read.status === "partial") {
+        verified.push(candidate);
+        continue;
+      }
+      if (read.status === "stale") {
+        state.stale.push(read.stale);
+        state.limits.push(`stale:${read.stale.relativePath}:${read.stale.reason}`);
+        continue;
+      }
+      if (read.status === "missing") {
+        state.limits.push(`missing:${candidate.relativePath}`);
+        continue;
+      }
+      state.unresolved.push(`${candidate.relativePath}: ${read.reason}`);
+      state.limits.push(`denied:${candidate.relativePath}`);
+    }
+
+    if (request.ctx.signal.aborted) {
+      return finish("cancelled", "the call was cancelled before shaping");
+    }
+
+    const selection = selectGroups(verified, {
+      terms: intent.terms,
+      primarySlots: budgets.primarySlots,
+      perGroupLimit: budgets.perGroupLimit,
+    });
+
+    let estimated = 0;
+    let shown = 0;
+    let snippets = 0;
+    const groups: ExploreGroup[] = [];
+    let stop = false;
+    for (const group of selection.groups) {
+      const items: ExploreItem[] = [];
+      for (const candidate of group.items) {
+        if (shown >= budgets.maxItems) {
+          state.truncated = true;
+          state.limits.push(`item-budget:${String(budgets.maxItems)}`);
+          stop = true;
+          break;
+        }
+        let snippet: string | undefined;
+        let snippetTruncated: boolean | undefined;
+        if (group.group === "primary" && snippets < budgets.snippetMaxItems) {
+          const endLine = Math.min(candidate.endLine, candidate.startLine + budgets.snippetMaxLines - 1);
+          const read = await readSourceRange(ctx, {
+            relativePath: candidate.relativePath,
+            startLine: candidate.startLine,
+            endLine,
+            expectedContentHash: candidate.contentHash,
+            ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+          });
+          if (read.status === "verified" || read.status === "partial") {
+            snippet = read.text;
+            snippets += 1;
+            if (read.status === "partial") {
+              snippetTruncated = true;
+              state.limits.push(read.limit);
+            } else if (endLine < candidate.endLine) {
+              snippetTruncated = true;
+            }
+          } else if (read.status === "stale") {
+            state.stale.push(read.stale);
+            state.limits.push(`stale:${read.stale.relativePath}:${read.stale.reason}`);
+            continue;
+          } else if (read.status === "missing" || read.status === "denied") {
+            continue;
+          }
+        }
+        const cost = snippet === undefined ? LOCATION_TOKEN_COST : Math.ceil(Buffer.byteLength(snippet, "utf8") / 4);
+        if (estimated + cost > budgets.maxModelTokens && shown > 0) {
+          state.truncated = true;
+          state.limits.push(`token-budget:${String(budgets.maxModelTokens)}`);
+          stop = true;
+          break;
+        }
+        estimated += cost;
+        shown += 1;
+        items.push({
+          group: group.group,
+          kind: candidate.kind,
+          relativePath: candidate.relativePath,
+          startLine: candidate.startLine,
+          endLine: candidate.endLine,
+          ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+          ...(candidate.signature === undefined ? {} : { signature: candidate.signature }),
+          ...(candidate.relatedSymbol === undefined ? {} : { relatedSymbol: candidate.relatedSymbol }),
+          ...(snippet === undefined ? {} : { snippet }),
+          ...(snippetTruncated === undefined ? {} : { snippetTruncated }),
+          provenance: { provider: candidate.provider, operation: candidate.operation },
+          confidence: candidate.confidence,
+          // The item is only shown when its own range verified, so its freshness is its own.
+          freshness: candidate.freshness,
+        });
+      }
+      if (items.length > 0) {
+        groups.push({ group: group.group, label: group.label, items });
+      }
+      if (stop) {
+        break;
+      }
+    }
+
+    const result = baseResult(
+      request,
+      intent,
+      budgets,
+      state,
+      groups.length > 0 ? "found" : "empty",
+      estimated,
+      groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage",
+    );
+    return { ...result, groups };
+  } catch (error) {
+    state.limits.push(`internal-error:${error instanceof Error ? error.message : String(error)}`);
+    return finish("error", "the retrieval pipeline failed; no evidence is claimed");
+  }
+}
+
+/** Wraps a provider call so an exception becomes a reported limitation. */
+async function safeCall<T>(call: () => Promise<T>): Promise<{ status: "ok"; value: T } | { status: "failed"; error: string }> {
+  try {
+    return { status: "ok", value: await call() };
+  } catch (error) {
+    return { status: "failed", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Depth one: callers of the ranked primary definitions. Depth two happens only when depth one
+ * produced an observably ambiguous edge, and only inside the extra retrieval budget.
+ */
+async function expand(
+  deps: ExploreRetrievalDeps,
+  ctx: RequestContext,
+  phaseContext: () => RequestContext,
+  state: State,
+  intent: ResolvedIntent,
+  budgets: ExploreBudgets,
+  remaining: () => number,
+  deadlineAt: number,
+  now: () => number,
+): Promise<"ok" | "cancelled"> {
+  const structural = deps.structural;
+  if (structural === undefined || remaining() <= 0) {
+    return "ok";
+  }
+  const initialIds = [...state.candidates.keys()];
+  if (initialIds.length === 0) {
+    return "ok";
+  }
+  const targets = selectGroups(
+    initialIds.flatMap((id) => {
+      const candidate = state.candidates.get(id);
+      return candidate === undefined ? [] : [candidate];
+    }),
+    { terms: intent.terms, primarySlots: budgets.primarySlots, perGroupLimit: budgets.perGroupLimit },
+  )
+    .groups.find((group) => group.group === "primary")
+    ?.items.slice(0, budgets.expansionTargets);
+
+  const expansionDeadline = Math.min(deadlineAt, now() + budgets.extraRetrievalMs);
+  const canExpand = (): boolean => now() < expansionDeadline && remaining() > 0 && !ctx.signal.aborted;
+
+  let ambiguous: Candidate | undefined;
+  for (const target of targets ?? []) {
+    if (!canExpand()) {
+      break;
+    }
+    const symbol = (target.symbol ?? "").split(/\.|::/).at(-1) ?? "";
+    if (symbol.length === 0) {
+      continue;
+    }
+    const outcome = await safeCall(() =>
+      structural.relationships(phaseContext(), {
+        direction: "callers",
+        symbol,
+        limit: budgets.expansionLimit,
+      }),
+    );
+    if (outcome.status === "failed") {
+      state.limits.push(`structural-error:${outcome.error}`);
+      continue;
+    }
+    const value = outcome.value;
+    if (value.status === "cancelled") {
+      return "cancelled";
+    }
+    const message = terminalMessage(value);
+    if (message !== undefined) {
+      state.limits.push(`structural-relations:${message}`);
+      continue;
+    }
+    if (value.status === "unsupported" || !("value" in value)) {
+      continue;
+    }
+    for (const limit of value.value.limits) {
+      state.limits.push(limit);
+    }
+    if (value.status === "stale") {
+      for (const stale of value.stale) {
+        state.stale.push(stale);
+        state.limits.push(`stale:${stale.relativePath}:${stale.reason}`);
+      }
+    }
+    const items = value.value.items.filter((item) => item.kind === "relation");
+    const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "callers --json", 1, "callers");
+    if (ids.length > 0) {
+      state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:callers:${symbol}`, ids });
+    }
+    for (const id of ids) {
+      const candidate = state.candidates.get(id);
+      if (ambiguous === undefined && candidate?.confidence === "ambiguous") {
+        ambiguous = candidate;
+      }
+    }
+  }
+
+  if (ambiguous === undefined || !canExpand()) {
+    return "ok";
+  }
+  const symbol = (ambiguous.symbol ?? "").split(/\.|::/).at(-1) ?? "";
+  if (symbol.length === 0) {
+    return "ok";
+  }
+  const outcome = await safeCall(() =>
+    structural.relationships(phaseContext(), {
+      direction: "callers",
+      symbol,
+      limit: budgets.expansionLimit,
+    }),
+  );
+  state.limits.push("expansion-depth:2");
+  if (outcome.status === "failed") {
+    state.limits.push(`structural-error:${outcome.error}`);
+    return "ok";
+  }
+  const value = outcome.value;
+  if (value.status === "cancelled") {
+    return "cancelled";
+  }
+  const message = terminalMessage(value);
+  if (message !== undefined) {
+    state.limits.push(`structural-relations:${message}`);
+    return "ok";
+  }
+  if (value.status === "unsupported" || !("value" in value)) {
+    return "ok";
+  }
+  const items = value.value.items.filter((item) => item.kind === "relation");
+  const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "callers --json", 2, "callers");
+  if (ids.length > 0) {
+    state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:callers:${symbol}:depth2`, ids });
+  }
+  return "ok";
+}
