@@ -138,7 +138,10 @@ Evidence per item; a status here is true only with a command result behind it.
 | SPIKE-01 (runtime) | done for load + command | `npm run smoke:pack` loads the extension in a real `pi --mode rpc` and runs `/code-intelligence doctor` without a model; same-name collision order is still unobserved |
 | F01 | done | typecheck, `node --test`, `check:boundaries` and `smoke:pack` pass |
 | F02 | done (pure contract) | 28 config tests; file loading and the host trust signal are deferred to P03 |
-| SPIKE-02..06, F03..F06 and later | pending | none |
+| SPIKE-03 | done | [ADR-0004](adrs/0004-bash-capture.md): 22 real-host cases against native `/bin/bash`; hook-only observation suffices, no owned bash wrapper in P0 |
+| SPIKE-02 | done | [ADR-0005](adrs/0005-codegraph-transport.md): CLI JSON subcommands chosen; MCP rejected (prose only, leaves a daemon); programmatic API is the alternative |
+| F04 | done | `node:sqlite` migrations, scoped repositories, bounded blob store: 28 tests, green on Node 26.8.1 and 22.23.4; Node 22.19 itself not observed |
+| SPIKE-04..06, F03, F05, F06 and later | pending | none |
 
 Corrections adopted after reviewing this plan against the installed runtime:
 
