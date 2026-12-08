@@ -84,6 +84,30 @@ test("time to first edit is measured from the prompt to the first edit or write"
   assert.equal(metrics.wallTimeMs, 10_000);
 });
 
+test("index preparation is added to the wall time and kept as its own field", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    indexPrepMs: 2_500,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.indexPrepMs, 2_500);
+  assert.equal(metrics.wallTimeMs, 12_500);
+  assert.equal(metrics.timeToFirstEditMs, 900, "the preparation happens before the prompt is accepted");
+});
+
+test("an arm that needs no index reports zero preparation", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.indexPrepMs, 0);
+  assert.equal(metrics.wallTimeMs, 10_000);
+});
+
 test("time to first edit is absent when the run never edits", () => {
   const metrics = extractMetrics({
     records: [observed("tool_execution_start", 1_500, { toolCallId: "call_1", toolName: "read" })],

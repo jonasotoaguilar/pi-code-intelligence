@@ -1,14 +1,27 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { HISTORY } from "../../../../benchmarks/agents/corpus/history.ts";
 import {
   FIXTURE_DIR,
   assertTempPath,
   materializeFixture,
+  prepareCodegraphIndex,
 } from "../../../../benchmarks/agents/workspace.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 
@@ -118,4 +131,151 @@ test("the committed fixture has no answer file and every task id is unique", () 
   const ids = TASKS.map((task) => task.id);
   assert.equal(new Set(ids).size, ids.length);
   assert.equal(existsSync(join(FIXTURE_DIR, "answer.json")), false);
+});
+
+interface CliStub {
+  /** Directory that holds the stub binary; prepend it to `PATH`. */
+  readonly bin: string;
+  /** Absolute path of the file the stub writes its argument vector to. */
+  readonly argv: string;
+  /** Absolute path of the file the stub writes its working directory to. */
+  readonly cwdFile: string;
+  /** Absolute path of the file the stub writes its `HOME` to. */
+  readonly homeFile: string;
+}
+
+/** A `codegraph` shell stub that records its argument vector, cwd and `HOME`, then runs `body`. */
+function makeStub(t: TestContext, body: string): CliStub {
+  const root = mkdtempSync(join(tmpdir(), "cg-init-stub-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  assertTempPath(root);
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const argv = join(root, "argv.txt");
+  const cwdFile = join(root, "cwd.txt");
+  const homeFile = join(root, "home.txt");
+  const script = [
+    "#!/bin/sh",
+    `printf '%s\\n' "$@" > '${argv}'`,
+    `pwd > '${cwdFile}'`,
+    `printf '%s\\n' "$HOME" > '${homeFile}'`,
+    body,
+    "",
+  ].join("\n");
+  writeFileSync(join(bin, "codegraph"), script);
+  chmodSync(join(bin, "codegraph"), 0o755);
+  return { bin, argv, cwdFile, homeFile };
+}
+
+/** A fresh cell worktree: a temp directory, as the fixture copy is. */
+function tempWorktree(t: TestContext): string {
+  const worktree = mkdtempSync(join(tmpdir(), "cg-init-worktree-"));
+  t.after(() => {
+    rmSync(worktree, { recursive: true, force: true });
+  });
+  assertTempPath(worktree);
+  return worktree;
+}
+
+async function withPath<T>(bin: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env["PATH"];
+  process.env["PATH"] = `${bin}:${previous ?? ""}`;
+  try {
+    return await run();
+  } finally {
+    restorePath(previous);
+  }
+}
+
+/** A `PATH` that only holds this directory, for the missing-binary case. */
+async function withPathOnly<T>(directory: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env["PATH"];
+  process.env["PATH"] = directory;
+  try {
+    return await run();
+  } finally {
+    restorePath(previous);
+  }
+}
+
+function restorePath(previous: string | undefined): void {
+  if (previous === undefined) {
+    delete process.env["PATH"];
+  } else {
+    process.env["PATH"] = previous;
+  }
+}
+
+function readFileOrEmpty(path: string): string {
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+}
+
+test("the index preparation runs one bounded `codegraph init -y` in the cell worktree", async (t) => {
+  const stub = makeStub(t, "mkdir -p .codegraph");
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  assert.equal(preparation.failure, undefined);
+  assert.ok(typeof preparation.ms === "number" && preparation.ms >= 0);
+  assert.deepEqual(readFileOrEmpty(stub.argv).split("\n"), ["init", "-y", "."]);
+  assert.equal(realpathSync(readFileOrEmpty(stub.cwdFile)), realpathSync(worktree));
+});
+
+test("the index preparation uses an isolated HOME and removes it afterwards", async (t) => {
+  const stub = makeStub(t, "mkdir -p .codegraph");
+  const worktree = tempWorktree(t);
+  await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  const home = readFileOrEmpty(stub.homeFile);
+  assert.ok(home.length > 0, "the CLI received a HOME");
+  assert.notEqual(home, process.env["HOME"], "the user's real home is never the CLI's home");
+  assertTempPath(home);
+  assert.equal(existsSync(home), false, "the isolated home is removed after the call");
+});
+
+test("a CLI failure is reported as a preparation failure with its reason", async (t) => {
+  const stub = makeStub(t, "echo 'cannot index this' >&2; exit 1");
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /exited with 1/);
+  assert.match(preparation.failure, /cannot index this/);
+  assert.ok(preparation.ms >= 0);
+});
+
+test("a CLI that fails to start is a preparation failure naming the binary", async (t) => {
+  const empty = mkdtempSync(join(tmpdir(), "cg-init-empty-bin-"));
+  t.after(() => {
+    rmSync(empty, { recursive: true, force: true });
+  });
+  const worktree = tempWorktree(t);
+  const preparation = await withPathOnly(empty, () => prepareCodegraphIndex(worktree));
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /not installed or not on PATH/);
+});
+
+test("a CLI that never answers is stopped at the preparation timeout", async (t) => {
+  const stub = makeStub(t, "exec sleep 30");
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree, { timeoutMs: 100 }));
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /did not finish within 100 ms and was stopped/);
+});
+
+test("a CLI that reports success without an index is a preparation failure", async (t) => {
+  const stub = makeStub(t, "exit 0");
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /created no \.codegraph directory/);
+});
+
+test("the index preparation refuses a worktree outside the OS temp directory", async () => {
+  await assert.rejects(
+    prepareCodegraphIndex(FIXTURE_DIR),
+    /refusing to touch a path outside the OS temp directory/,
+  );
 });

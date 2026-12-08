@@ -76,9 +76,28 @@ from `lib/`, does no ranking and no source verification, and returns the CLI's o
 - No daemon or lock: `init`, `query`, `callers` and `impact` in a temp copy left only
   `codegraph.db*` and `.codegraph/.gitignore` behind, as ADR-0005 records for the CLI transport.
   Nothing reads or stops any other `.codegraph` directory.
-- The runner does not index a cell worktree: every cell starts from an unindexed copy, so arm B
-  answers with the missing-index explanation there. Index preparation is not part of the runner
-  yet, so a live run's wall time would not include it.
+- The tools never index anything themselves; the runner prepares the cell's index before the host
+  starts (see [Index preparation](#index-preparation-for-arm-b)).
+
+### Index preparation for arm B
+
+Arms C and D index lazily inside the session (`explore` runs one bounded `codegraph init`, ADR-0007),
+so that time is already part of their cell. Arm B's tools do not, so before the runner starts the
+host for an arm B cell it builds the index in that cell's own worktree:
+
+| Aspect | Value |
+|---|---|
+| Command | `codegraph init -y .` — argument array, no shell, `cwd` = the cell worktree |
+| Bound | 120 s hard timeout, stdin closed, output capped |
+| Environment | `PATH` inherited; `HOME` and `TMPDIR` point at a fresh temp directory removed afterwards; `DO_NOT_TRACK=1`, `NO_COLOR=1`, `LC_ALL=C` |
+| Recorded | `indexPrepMs` (its own field) and added to `wallTimeMs` |
+| Failure | the cell is `error` with the reason (exit code, missing binary, timeout, or no `.codegraph` afterwards); the host is never started and there is no retry |
+| Other arms | A, C and D run no preparation and report `indexPrepMs: 0` |
+
+Only the arm whose `externalProvider` supplies its tools (arm B) is prepared, and the worktree is a
+`mkdtemp` copy that passed `assertTempPath`, so the committed fixture and any other project's
+`.codegraph` are never indexed. The preparation is an injected dependency of the runner, so the unit
+tests need no CLI at all.
 
 ## Corpus
 
@@ -114,7 +133,8 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   `parentToolCallId`), `backendCalls` (calls to the arm's retrieval tools), `commandExecutions`
   (`bash` calls), `toolCallsByName`;
 - `timeToFirstEditMs` (prompt to the first `edit`/`write`), `wallTimeMs` (prompt accepted through
-  `agent_settled`, so index preparation is included);
+  `agent_settled`, plus `indexPrepMs`), and `indexPrepMs` itself (the arm B index preparation, 0 for
+  every other arm);
 - token usage from assistant messages, replaced by `get_session_stats` totals when the host
   reports them (those include nested tool usage): uncached input, output, cache read/write,
   reasoning (a subset of output) and total, plus `usageSource` and `costSource`;
@@ -171,6 +191,14 @@ and no existing `.codegraph` directory is indexed or mutated. The child environm
 session. Each arm's flags are written as that agent directory's global configuration layer
 (`code-intelligence/config.json`).
 
+An arm B cell carries a `.codegraph` directory created by the runner inside that copy. The CLI gets
+its own `HOME` in a temp directory (removed afterwards), so it cannot read or write the user's real
+home. Verification is blind to the index in both directions: it compares only the task's named
+protected paths (`tests/`, `src/`, `config/`, `codegraph.json`) — which `codegraph init` leaves byte
+for byte alone — and the probes read `.ts` files and the git log, so a `.codegraph` database cannot
+make a verifier fail or pass wrongly. `tests/unit/benchmarks/agents/verify.test.ts` pins that with an
+index whose bytes contain the symbols the probes look for.
+
 ## Tests and what they do not cover
 
 ```bash
@@ -188,6 +216,12 @@ Arm B's extension is unit-tested with a stub `codegraph` earlier on `PATH`
 (`tests/unit/benchmarks/agents/extensions/codegraph-tools.test.ts`): the argument vector of each
 subcommand, bounded parameters, the truncation marker, the 5 s stop, the unindexed explanation
 (which never runs `init`) and the missing-binary result, with no index and no real process tree.
+
+The index preparation is unit-tested the same way (`workspace.test.ts`): the exact argument vector
+and cwd, the isolated `HOME` and its removal, a failed exit with its reason, a missing binary, the
+timeout and a CLI that reports success without creating `.codegraph`. `runner.test.ts` proves that
+only arm B asks for preparation, that its duration is added to the wall time, and that a failed
+preparation is an error cell that never launches the host.
 
 ```bash
 node --test 'tests/integration/benchmarks-agents/**/*.test.ts'
@@ -240,13 +274,16 @@ What the real host proves:
    indexed with `codegraph init` the host declares all three tools and each scripted call returns
    that CLI's text with real `path:line` hits; an unindexed copy is explained and left untouched;
    oversized output is cut with `[codegraph output truncated]`; a CLI that never answers is stopped
-   at the 5 s bound; and the full arm B cell passes the declared-tool guard, still reporting the
-   unindexed cell worktree honestly.
+   at the 5 s bound; and the full arm B cell passes the declared-tool guard.
+7. Arm B's index preparation runs for real (`arm-b-index-prep.test.ts`): the runner indexes the cell
+   worktree with the installed CLI before the host starts, the declared tools answer from that index
+   with real `path:line` hits in a verified cell, `indexPrepMs` is greater than zero and no larger
+   than the reported wall time, a CLI that fails turns the cell into an `error` without launching the
+   host, and arms A, C and D never touch the CLI.
 
 `PI_BENCH_PI_BIN` overrides the host binary the suite uses.
 
 **Still unverified:** a real model or provider (paid), provider-billed cost and reasoning splits, a
 provider whose billed cost the host cannot confirm, real latency (time to first edit, wall time,
-index preparation inside a cell), arm B against a pre-indexed cell worktree (the runner does not
-prepare one), CodeGraph CLI versions other than 1.6.5, Pi versions other than the pinned 1.8.0, and
-the kill escalation against a real host (which honours the abort).
+index preparation on a large repository), CodeGraph CLI versions other than 1.6.5, Pi versions other
+than the pinned 1.8.0, and the kill escalation against a real host (which honours the abort).

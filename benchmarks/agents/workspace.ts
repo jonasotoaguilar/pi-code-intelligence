@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { HISTORY } from "./corpus/history.ts";
+import type { IndexPreparation } from "./types.ts";
 
 /**
  * Disposable materialization of the pilot fixture, including its scripted git history.
@@ -136,4 +137,94 @@ export async function materializeFixture(): Promise<MaterializedFixture> {
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+/** The CodeGraph CLI the preparation runs; resolved from `PATH`. */
+const CODEGRAPH_CLI = "codegraph";
+
+/** The one invocation form an init needs: non-interactive, on the current directory. */
+const CODEGRAPH_INIT_ARGS = ["init", "-y", "."] as const;
+
+/** The directory the CLI creates inside an indexed project. */
+const CODEGRAPH_DIRECTORY = ".codegraph";
+
+/** Hard bound for one index preparation; a cold index of the fixture takes about a second. */
+const INDEX_PREP_TIMEOUT_MS = 120_000;
+
+const INDEX_PREP_HOME_PREFIX = "pi-pilot-codegraph-home-";
+const INDEX_PREP_MAX_OUTPUT_BYTES = 64 * 1024;
+const MAX_REPORTED_REASON_CHARS = 2_000;
+
+export interface IndexPreparationOptions {
+  /** Test seam; the runner uses {@link INDEX_PREP_TIMEOUT_MS}. */
+  readonly timeoutMs?: number;
+}
+
+function reason(result: { readonly stderr: string; readonly stdout: string }): string {
+  const detail = result.stderr.trim().length > 0 ? result.stderr.trim() : result.stdout.trim();
+  return detail.slice(0, MAX_REPORTED_REASON_CHARS);
+}
+
+/**
+ * Builds the CodeGraph index an arm's tools answer from, inside a fresh cell worktree.
+ *
+ * One `codegraph init -y` runs with the worktree as cwd, an argument array (never a shell string),
+ * a hard timeout, stdin closed and the telemetry opt-out, so an init cannot prompt, hang or write
+ * anything home. `HOME` and `TMPDIR` point at a fresh directory inside the OS temp directory that
+ * is removed afterwards, so the CLI never reads or writes the user's real home.
+ *
+ * The worktree must be a copy this module created: `assertTempPath` refuses any other path, so the
+ * committed fixture and every other project's `.codegraph` directory are never indexed. Failure is
+ * reported as a {@link IndexPreparation.failure} with the measured cost, because a cell that cannot
+ * be indexed is an error cell and a runner must not lose the time it spent.
+ */
+export async function prepareCodegraphIndex(
+  worktree: string,
+  options: IndexPreparationOptions = {},
+): Promise<IndexPreparation> {
+  assertTempPath(worktree);
+  const home = mkdtempSync(join(tmpdir(), INDEX_PREP_HOME_PREFIX));
+  assertTempPath(home);
+  try {
+    const env = {
+      ...inheritedEnv(),
+      HOME: home,
+      TMPDIR: home,
+      DO_NOT_TRACK: "1",
+      NO_COLOR: "1",
+      LC_ALL: "C",
+    };
+    const result = await createCommandRunner({ baseEnv: env }).run(CODEGRAPH_CLI, {
+      args: [...CODEGRAPH_INIT_ARGS],
+      cwd: worktree,
+      timeoutMs: options.timeoutMs ?? INDEX_PREP_TIMEOUT_MS,
+      maxOutputBytes: INDEX_PREP_MAX_OUTPUT_BYTES,
+    });
+    const ms = Math.max(0, Math.round(result.durationMs));
+    if (result.spawnErrorCode === "ENOENT") {
+      return { ms, failure: `\`${CODEGRAPH_CLI}\` is not installed or not on PATH` };
+    }
+    if (result.spawnErrorCode !== undefined) {
+      return { ms, failure: `\`${CODEGRAPH_CLI}\` could not be started (${result.spawnErrorCode})` };
+    }
+    if (result.timedOut) {
+      return {
+        ms,
+        failure: `\`${CODEGRAPH_CLI} init\` did not finish within ${String(options.timeoutMs ?? INDEX_PREP_TIMEOUT_MS)} ms and was stopped`,
+      };
+    }
+    if (result.exitCode !== 0) {
+      const detail = reason(result);
+      return {
+        ms,
+        failure: `\`${CODEGRAPH_CLI} init\` exited with ${String(result.exitCode)}${detail.length === 0 ? "" : `: ${detail}`}`,
+      };
+    }
+    if (!existsSync(join(worktree, CODEGRAPH_DIRECTORY))) {
+      return { ms, failure: `\`${CODEGRAPH_CLI} init\` reported success but created no ${CODEGRAPH_DIRECTORY} directory in ${worktree}` };
+    }
+    return { ms };
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 }

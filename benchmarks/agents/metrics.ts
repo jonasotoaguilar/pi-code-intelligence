@@ -9,12 +9,20 @@ import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./type
  * from assistant `message_end` records and is replaced by the session totals when the host
  * reports them, because those include nested tool usage. Nothing here estimates tokens: when the
  * provider reports no usage the metrics say so instead of inventing a number.
+ *
+ * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
+ * for before that window opened, which is also kept as its own field.
  */
 
 export interface MetricInput {
   readonly records: readonly ObservedRecord[];
   readonly startedAtMs: number;
   readonly finishedAtMs: number;
+  /**
+   * Index preparation that happened before `startedAtMs` and is added to the wall time, so the
+   * reported duration covers the whole cell instead of hiding the preparation.
+   */
+  readonly indexPrepMs?: number;
   readonly backendTools: readonly string[];
 }
 
@@ -192,7 +200,8 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     backendCalls,
     commandExecutions,
     timeToFirstEditMs,
-    wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs),
+    wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
+    indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",

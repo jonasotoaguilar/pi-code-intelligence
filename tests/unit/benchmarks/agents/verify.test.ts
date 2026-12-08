@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -84,6 +84,75 @@ test("changing a protected path fails the task even when the probe passes", asyn
     assert.ok(
       result.failures.some((failure) => failure.includes("protected path")),
       result.failures.join(" | "),
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+/**
+ * The runner now prepares a CodeGraph index inside an arm B cell worktree, so the verifier must
+ * be blind to it: an index is runner state, not an agent deliverable. Only the `.codegraph`
+ * directory is ignored here — every file the agent writes stays visible to the probes and to the
+ * protected-path comparison.
+ */
+function writeRunnerIndex(worktree: string): void {
+  const directory = join(worktree, ".codegraph");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, ".gitignore"), "*\n!.gitignore\n");
+  writeFileSync(
+    join(directory, "codegraph.db"),
+    "nodes: estimateCost estimatePlanCost report rotateToken\n",
+  );
+}
+
+test("an index in the worktree does not fail verification", async () => {
+  const task = TASKS.find((candidate) => candidate.id === "multi-file-refactor");
+  assert.ok(task, "the task whose probe walks the whole tree");
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    writeRunnerIndex(fixture.root);
+    const result = await verifyTask({ task, worktree: fixture.root });
+    assert.equal(result.passed, true, `${result.probe}\n${result.failures.join(" | ")}\n${result.output}`);
+    assert.deepEqual(result.failures, []);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("an index in the worktree cannot verify an untouched worktree", async () => {
+  for (const id of ["multi-file-refactor", "structural-edit"]) {
+    const task = TASKS.find((candidate) => candidate.id === id);
+    assert.ok(task);
+    const fixture = await materializeFixture();
+    try {
+      writeRunnerIndex(fixture.root);
+      const result = await verifyTask({ task, worktree: fixture.root });
+      assert.equal(result.passed, false, `${id}: an index must not turn a failure into a pass`);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("an index in the worktree changes no protected-path verdict", async () => {
+  const task = TASKS.find((candidate) => candidate.id === "caller-impact");
+  assert.ok(task, "the task whose protected paths cover the fixture sources");
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    writeRunnerIndex(fixture.root);
+    const untouched = await verifyTask({ task, worktree: fixture.root });
+    assert.deepEqual(untouched.failures, []);
+    applySolution(fixture.root, {
+      writes: { "src/telemetry/metrics.ts": "export const tampered = true;\n" },
+    });
+    const tampered = await verifyTask({ task, worktree: fixture.root });
+    assert.equal(tampered.passed, false, "a protected path the agent changed still fails");
+    assert.ok(
+      tampered.failures.some((failure) => failure.includes("protected path")),
+      tampered.failures.join(" | "),
     );
   } finally {
     fixture.cleanup();

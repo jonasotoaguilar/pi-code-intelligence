@@ -15,7 +15,7 @@ import {
   type PilotDependencies,
   type PilotOptions,
 } from "../../../../benchmarks/agents/runner.ts";
-import type { AgentTask } from "../../../../benchmarks/agents/types.ts";
+import type { AgentTask, IndexPreparation } from "../../../../benchmarks/agents/types.ts";
 import { createFakeLauncher } from "./support/fake-rpc.ts";
 
 /**
@@ -80,6 +80,8 @@ function statsResponse(costTotal: number): RpcRecord {
 interface Harness {
   readonly deps: PilotDependencies;
   readonly launches: ReturnType<typeof createFakeLauncher>["launches"];
+  /** Every index preparation the runner asked for, in order. */
+  readonly prepCalls: string[];
 }
 
 function harness(
@@ -87,12 +89,14 @@ function harness(
     readonly records?: (message: string, call: number) => readonly RpcRecord[];
     readonly stats?: (call: number) => RpcRecord | undefined;
     readonly verified?: boolean;
+    readonly indexPrep?: (worktree: string) => Promise<IndexPreparation>;
   } = {},
 ): Harness {
   const { launch, launches } = createFakeLauncher({
     prompt: options.records ?? happyPath,
     stats: options.stats ?? (() => statsResponse(0.4)),
   });
+  const prepCalls: string[] = [];
   let clock = 1_000;
   const deps: PilotDependencies = {
     now: () => {
@@ -115,6 +119,10 @@ function harness(
         },
       };
     },
+    indexPrep: async (worktree) => {
+      prepCalls.push(worktree);
+      return options.indexPrep === undefined ? { ms: 0 } : options.indexPrep(worktree);
+    },
     launch,
     verify: async (verifiedTask) => ({
       passed: options.verified ?? true,
@@ -124,7 +132,7 @@ function harness(
       output: "",
     }),
   };
-  return { deps, launches };
+  return { deps, launches, prepCalls };
 }
 
 function outDirFor(t: TestContext): string {
@@ -412,4 +420,61 @@ test("a declared tool set that covers the arm keeps the cell verified", async (t
   const summary = await runPilot(pilot, deps);
   assert.equal(summary.cells[0]?.outcome, "verified-pass");
   assert.deepEqual(summary.cells[0]?.errors, []);
+});
+
+test("only the arm whose tools come from the CodeGraph CLI prepares an index", async (t) => {
+  const { deps, prepCalls } = harness({ indexPrep: async () => ({ ms: 4_000 }) });
+  const pilot = fourCellOptions(t);
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(prepCalls.length, 1, "arms A, C and D read the filesystem or index lazily through explore");
+  assert.ok(prepCalls[0]?.endsWith("/worktree"), prepCalls[0] ?? "no worktree");
+  for (const arm of ARMS) {
+    const metrics = readCell(pilot.outDir, task().id, arm.id).metrics as Record<string, number>;
+    assert.equal(metrics.indexPrepMs, arm.id === "B" ? 4_000 : 0, `${arm.id} index preparation`);
+    assert.equal(summary.cells.length, 4);
+  }
+});
+
+test("index preparation time is added to the reported wall time", async (t) => {
+  const armB = ARMS.find((candidate) => candidate.id === "B");
+  assert.ok(armB);
+  const { deps } = harness({ indexPrep: async () => ({ ms: 4_000 }) });
+  const pilot = fourCellOptions(t, {
+    plan: buildPlan({ tasks: [task()], arms: [armB], model: MODEL }),
+    maxAttempts: 1,
+  });
+  await runPilot(pilot, deps);
+
+  const metrics = readCell(pilot.outDir, task().id, "B").metrics as Record<string, number>;
+  assert.equal(metrics.indexPrepMs, 4_000);
+  assert.ok(
+    (metrics.wallTimeMs ?? 0) >= 4_000,
+    `wall time includes the preparation, got ${String(metrics.wallTimeMs)} ms`,
+  );
+});
+
+test("a failed index preparation is an error cell and never launches the host", async (t) => {
+  const armB = ARMS.find((candidate) => candidate.id === "B");
+  assert.ok(armB);
+  const { deps, launches } = harness({
+    indexPrep: async () => ({ ms: 120_000, failure: "`codegraph init` did not finish within 120000 ms and was stopped" }),
+  });
+  const pilot = fourCellOptions(t, {
+    plan: buildPlan({ tasks: [task()], arms: [armB], model: MODEL }),
+    maxAttempts: 1,
+  });
+  const summary = await runPilot(pilot, deps);
+
+  const cell = summary.cells[0];
+  assert.ok(cell !== undefined);
+  assert.equal(launches.length, 0, "an unindexed arm B cell would measure nothing, so it is not run");
+  assert.equal(cell.outcome, "error");
+  assert.match(cell.errors[0] ?? "", /index preparation failed/);
+  assert.match(cell.errors[0] ?? "", /did not finish within 120000 ms/);
+  assert.equal(cell.verifier.passed, false);
+  assert.equal(cell.metrics.indexPrepMs, 120_000, "the time the failed preparation cost stays visible");
+  assert.equal(cell.metrics.wallTimeMs, 120_000, "no prompt was accepted, so the cell paid only for preparation");
+  assert.equal(summary.exitCode, 3, "an error cell reports no usage, so the existing dollar-cap rule stops the run");
+  assert.equal(summary.stopped, "budget");
 });

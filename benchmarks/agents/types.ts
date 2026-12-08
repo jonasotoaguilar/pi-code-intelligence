@@ -7,6 +7,17 @@ import type { RpcRecord } from "./rpc.ts";
 
 export type ArmId = "A" | "B" | "C" | "D";
 
+/**
+ * Outcome of preparing the CodeGraph index an arm's tools answer from.
+ * A failure is reported, never thrown, so its cost stays visible in the cell result.
+ */
+export interface IndexPreparation {
+  /** Time the preparation took, including a timeout or a failed start. */
+  readonly ms: number;
+  /** Why no usable index was created; absent when preparation succeeded. */
+  readonly failure?: string;
+}
+
 /** The three gate-slice features. Each arm turns on exactly the ones it measures. */
 export interface ArmFeatures {
   readonly explore: boolean;
@@ -106,8 +117,13 @@ export interface CellMetrics {
   readonly backendCalls: number;
   readonly commandExecutions: number;
   readonly timeToFirstEditMs: number | undefined;
-  /** Prompt accepted through the final settle, including index preparation. */
+  /** Prompt accepted through the final settle, plus index preparation. */
   readonly wallTimeMs: number;
+  /**
+   * Time the runner spent building the arm's CodeGraph index before the prompt was accepted.
+   * Always present; zero for every arm that needs no index (A, C and D).
+   */
+  readonly indexPrepMs: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
   readonly usage: TokenUsage;
   readonly usageSource: UsageSource;

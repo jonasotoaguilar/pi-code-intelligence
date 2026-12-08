@@ -288,8 +288,10 @@ test("arm B stays a measured cell with the real extension and passes the declare
     assert.ok(active.includes(name), `${name} active: ${active.join(",")}`);
   }
 
-  // The cell's own worktree has no index, and the extension says so instead of inventing one.
+  // The runner prepared this cell's worktree before the host started, so the answer comes from
+  // a real index instead of the missing-index explanation.
+  assert.ok(cell.metrics.indexPrepMs > 0, "the runner measured the index preparation");
   const query = single(result.observations, "codegraph_query");
   assert.equal(query.isError, false);
-  assert.match(query.text ?? "", /not initialized/i);
+  assert.doesNotMatch(query.text ?? "", /not initialized/i);
 });

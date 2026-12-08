@@ -26,12 +26,15 @@ import {
   type HostRuntime,
   type Scratch,
 } from "./support/host.ts";
+import { SKIP_CODEGRAPH, codegraphVersion } from "./support/codegraph-extension.ts";
 
 const scratch: Scratch[] = [];
 let host: HostRuntime | undefined;
+let cli: string | undefined;
 
 before(() => {
   host = findHost();
+  cli = codegraphVersion();
 });
 
 after(() => {
@@ -46,11 +49,21 @@ function requireHost(t: { skip: (message: string) => void }): HostRuntime {
   return host;
 }
 
+/** Arm B cells always run the real index preparation, so these cases need the CLI. */
+function cliAvailable(t: { skip: (message: string) => void }): boolean {
+  if (cli === undefined) {
+    t.skip(SKIP_CODEGRAPH);
+    return false;
+  }
+  return true;
+}
+
 const ANSWER = '{"found": false}\n';
 const STAND_IN_EXTENSION = fileURLToPath(new URL("./support/codegraph-extension.ts", import.meta.url));
 
 test("an extension that registers nothing makes the cell an error", async (t) => {
   const runtime = requireHost(t);
+  if (!cliAvailable(t)) return;
   const root = makeScratch("pi-bench-arm-b-missing-");
   scratch.push(root);
   const empty = root.path("empty-extension.ts");
@@ -103,6 +116,7 @@ test("an extension that registers nothing makes the cell an error", async (t) =>
 
 test("an extension that registers the tools keeps arm B a valid, measured cell", async (t) => {
   const runtime = requireHost(t);
+  if (!cliAvailable(t)) return;
   const root = makeScratch("pi-bench-arm-b-standin-");
   scratch.push(root);
 

@@ -8,7 +8,7 @@ import { TASKS } from "./corpus/tasks.ts";
 import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
 import { buildPlan, evaluateLaunch, formatPlan, type LaunchDecision, type LaunchOptions } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
-import { assertTempPath, materializeFixture } from "./workspace.ts";
+import { assertTempPath, materializeFixture, prepareCodegraphIndex } from "./workspace.ts";
 import { verifyTask } from "./verify.ts";
 import type {
   AgentTask,
@@ -16,6 +16,7 @@ import type {
   CellMetrics,
   CellOutcome,
   CellResult,
+  IndexPreparation,
   ObservedRecord,
   PilotAggregate,
   PilotStop,
@@ -37,6 +38,12 @@ import type {
  * counter is incremented before a cell starts and the run hard-stops when it is exhausted or the
  * budget is spent. The unit tests drive this file through a fake RPC child; the real `pi` path is
  * only used by an approved live run.
+ *
+ * An arm whose tools are supplied by the external CodeGraph provider (arm B) needs an index in its
+ * cell worktree, so the runner builds one there before it starts the host, records how long that
+ * took and adds it to the cell's wall time. Every other arm needs none: native tools read the
+ * filesystem, and `explore` creates its own index lazily inside the session, where that time is
+ * already part of the cell.
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -62,6 +69,11 @@ export interface PilotDependencies {
   readonly now: () => number;
   readonly hostVersion: () => string;
   readonly prepare: (cell: { readonly task: AgentTask; readonly arm: ArmDefinition }) => Promise<PreparedRun>;
+  /**
+   * Builds the CodeGraph index an arm's tools answer from, inside the fresh cell worktree.
+   * Injected so unit tests never start the CLI; the production one is `prepareCodegraphIndex`.
+   */
+  readonly indexPrep: (worktree: string) => Promise<IndexPreparation>;
   readonly launch: (launch: RpcLaunch) => RpcChild;
   readonly verify: (task: AgentTask, worktree: string) => Promise<VerifierResult>;
 }
@@ -136,6 +148,7 @@ function emptyMetrics(): CellMetrics {
     commandExecutions: 0,
     timeToFirstEditMs: undefined,
     wallTimeMs: 0,
+    indexPrepMs: 0,
     toolCallsByName: {},
     usage: {
       input: 0,
@@ -186,6 +199,15 @@ interface CellRun {
   readonly runId: string;
 }
 
+/**
+ * Whether the arm's tools answer from a CodeGraph index the cell must already have. Exactly the arm
+ * whose tools come from the external CodeGraph provider needs one; a lazy `explore` index is built
+ * inside the host and is already counted in that cell's wall time.
+ */
+function needsCodegraphIndex(arm: ArmDefinition): boolean {
+  return arm.externalProvider !== undefined;
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
@@ -199,10 +221,22 @@ async function runCell(
   let verifier = unverified(task, "not verified");
   const errors: string[] = [];
   let prepared: PreparedRun | undefined;
+  let indexPrepMs = 0;
 
   try {
     prepared = await deps.prepare({ task, arm });
+    if (needsCodegraphIndex(arm)) {
+      const preparation = await deps.indexPrep(prepared.worktree);
+      indexPrepMs = preparation.ms;
+      if (preparation.failure !== undefined) {
+        // Without an index this cell would only collect "not initialized" answers, so it stops here
+        // as an error instead of being recorded as a measured run. There is no retry.
+        throw new Error(`CodeGraph index preparation failed: ${preparation.failure}`);
+      }
+    }
     writeAgentConfig(prepared.agentDir, arm);
+    // The prompt window opens after preparation; its duration is added back into the wall time.
+    const promptAtMs = deps.now();
     const child = deps.launch({
       command: options.env[PI_BIN_ENV] ?? DEFAULT_PI_BIN,
       args: rpcArguments(options, arm, prepared.agentDir),
@@ -318,8 +352,9 @@ async function runCell(
     metrics = withSessionStats(
       extractMetrics({
         records,
-        startedAtMs,
+        startedAtMs: promptAtMs,
         finishedAtMs,
+        indexPrepMs,
         backendTools: arm.backendTools,
       }),
       stats,
@@ -333,6 +368,8 @@ async function runCell(
     finishedAtMs = deps.now();
     errors.push(error instanceof Error ? error.message : String(error));
     outcome = "error";
+    // A cell that never accepted a prompt reports exactly the preparation it paid for.
+    metrics = { ...emptyMetrics(), indexPrepMs, wallTimeMs: indexPrepMs };
   } finally {
     prepared?.cleanup();
   }
@@ -648,6 +685,7 @@ export function createLiveDependencies(): PilotDependencies {
       };
     },
     launch: spawnRpcChild,
+    indexPrep: (worktree) => prepareCodegraphIndex(worktree),
     verify: (task, worktree) => verifyTask({ task, worktree }),
   };
 }
