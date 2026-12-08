@@ -4,6 +4,10 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 ## Specs
 
+- S8: Plan W01: "Canonical workspace identity for Git/non-Git, distinct dirty worktrees, cwd per invocation. Test symlink escapes and duplicate paths." Plan W02 (gate subset): provider status, freshness check, lazy warm-up, bounded timeouts; "Test external edit, rename, delete, detached HEAD, missing provider and timeouts." Plan W03: "CodeGraph adapter chosen transport, exact evidence/provenance and partial results; Git/ripgrep/filesystem ports. Contract fixture verifies symbols and literal fallback."
+- S9: TECHNICAL_SPEC §1.2: "Resolve and verify real paths, reject escapes/symlink traversal across denied roots; do not treat edit allowlists as read grants. Unknown private provider access is denied or falls back to host-authorized operations." DATA_CONTRACTS: "Content hash validates exact source; graph location is a hint until source is verified. Worktree identity is not branch name." "Capability false yields typed unsupported result, not fabricated empty. Distinguish no matches, unsupported, stale, denied, timeout, partial, cancelled and backend failure."
+- S10: ADR-0005 decision: CodeGraph CLI JSON subcommands only; sync before a query when `status` reports pending changes, a non-complete index or a rebuild in progress; verify every returned range against current bytes.
+
 - S6: Plan F04: "SQLite migrations + bounded blob store with access checks, opt-in raw retention, atomic writes and GC primitives. Test crash/expiry/denied access." DATA_CONTRACTS storage section: separate DB from CodeGraph, unique constraints, transactions, bounded busy timeout, atomic temp+rename blobs with verified hash, never delete unrelated files, no secrets by default.
 - S7: ADR-0003 decision 3: use built-in `node:sqlite`; verify unflagged on the Node floor (22.19) — Node 22.23.4 is installed via mise for this.
 
@@ -18,6 +22,7 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - T1 (S2,S4,S5) SPIKE-03 bash capture on installed Pi 1.8.0 → docs/adrs/0004-bash-capture.md + tests/integration/shell. DONE, 22/22 real-host cases, verified by parent. Commit: 345dece
 - T2 (S3,S4) SPIKE-02 CodeGraph transport → docs/adrs/0005-codegraph-transport.md + tests/integration/codegraph. DONE, 22/22, CLI chosen, verified by parent. Commit: bf8fdb0
 - T3 (S6,S7) F04 — SQLite migrations + bounded blob store (node:sqlite) → lib/storage + tests/unit/storage. DONE, 28 tests, 76/76 unit on Node 26 and 22.23.4, verified by parent. Commit: 5084ceb
+- T5 (S8,S9,S10) Workspace identity, scoped source verification, ripgrep + CodeGraph CLI providers (W01/W02/W03 gate subset) → lib/workspace, lib/providers, contracts/{workspace,evidence}.ts. Commit: pending
 - T4 Live pilot (Stage B): blocked until explore + adapters + recall exist and the owner sets a hard budget and attempt cap. Model: opencode-go / deepseek-v4.1-flash, thinking high (from the user's Pi settings).
 
 ## Log
