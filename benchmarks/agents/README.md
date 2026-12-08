@@ -25,14 +25,15 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | Arm | Configuration | Extension | Extra tools |
 |---|---|---|---|
 | A | native Pi | none | none |
-| B | A plus conventional CodeGraph tools | **external, not bundled** | `codegraph_query`, `codegraph_callers`, `codegraph_impact` |
+| B | A plus conventional CodeGraph tools | `benchmarks/agents/extensions/codegraph-tools.ts` (benchmark only, not packaged) | `codegraph_query`, `codegraph_callers`, `codegraph_impact` |
 | C | A plus unified `explore` | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-Arm B needs an external Pi extension that wraps the `codegraph` CLI and registers those three
-tool names. Nothing is installed, downloaded or vendored by this repository: the runner refuses to
-start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is set. Native `read`
-and `grep` stay untouched in every arm; no arm uses replacement mode.
+Arm B needs a Pi extension that wraps the installed `codegraph` CLI and registers those three
+tool names. The benchmark's own one lives in this repository as
+`benchmarks/agents/extensions/codegraph-tools.ts`; nothing is installed, downloaded or vendored.
+The runner refuses to start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is
+set. Native `read` and `grep` stay untouched in every arm; no arm uses replacement mode.
 
 `--tools` is an allowlist over tools that are already registered. On Pi 1.8.0 a name that no loaded
 extension registers is dropped silently: the host exits 0, prints no warning, and simply never
@@ -40,8 +41,44 @@ declares that tool to the model. A model that still asks for it receives a `Tool
 error result, but the stream reports it as a tool execution, so the arm would appear to make a
 backend call that never happened. The runner therefore reads the tool set the host declares in its
 leading system message and, when an arm's declared tool is missing, records the cell as `error`
-and aborts it (see [Real-host validation](#real-host-validation)). An external extension is only
+and aborts it (see [Real-host validation](#real-host-validation)). An extension is only
 useful once the host actually declares its tools; the environment variable alone is not proof.
+
+### Arm B's extension
+
+`benchmarks/agents/extensions/codegraph-tools.ts` is a thin pass-through, so arm B measures a
+conventional CodeGraph tool surface and not this package's `explore` pipeline: it imports nothing
+from `lib/`, does no ranking and no source verification, and returns the CLI's own text.
+
+| Tool | CLI invocation (cwd = session workspace) |
+|---|---|
+| `codegraph_query` | `codegraph query <term> -p <cwd> [-l <limit>]` |
+| `codegraph_callers` | `codegraph callers <symbol> -p <cwd> [-l <limit>]` |
+| `codegraph_impact` | `codegraph impact <symbol> -p <cwd> [-d <depth>]` |
+
+- Runs `codegraph` from `PATH` with an argument array (never a shell string), the session workspace
+  as `cwd`, and a minimal environment (`PATH`, `HOME`, `TMPDIR`, `TMP`, `LANG`, `LC_ALL`) plus
+  `NO_COLOR=1` and `DO_NOT_TRACK=1`, so a call makes no network request.
+- Returns the CLI's own text: stdout, and a `[codegraph stderr]` block when the CLI warned (for
+  example about a file that changed on disk after indexing). Plain text, not JSON: the baseline is
+  the human-readable CLI, and nothing here parses the payloads `lib/providers/codegraph.ts` relies on.
+- Bounded: a search term or symbol is at most 200 characters, `-l` at most 1000, `-d` at most 10,
+  output at most 8 KiB (cut with `[codegraph output truncated]`), and one call is stopped with
+  `SIGKILL` after 5 s.
+- It never initializes, syncs or writes the project. Without an index the CLI exits 1 with
+  `✗ CodeGraph not initialized in <dir>`, and the tool answers with that explanation plus the
+  `codegraph init` command the model could run itself — the arm measures that decision instead of
+  hiding it, and a missing binary or a timeout is an error result instead.
+- Observed shape with CLI 1.6.5 on the fixture: `Search Results for "estimateCost":` (query),
+  `Callers of "estimateCost" (4):` (callers), `Impact of changing "estimateCost" — 5 affected
+  symbols:` (impact), each hit carrying `path:line`. Warm query ~100 ms; `init` on the 13-file
+  fixture ~0.5 s.
+- No daemon or lock: `init`, `query`, `callers` and `impact` in a temp copy left only
+  `codegraph.db*` and `.codegraph/.gitignore` behind, as ADR-0005 records for the CLI transport.
+  Nothing reads or stops any other `.codegraph` directory.
+- The runner does not index a cell worktree: every cell starts from an unindexed copy, so arm B
+  answers with the missing-index explanation there. Index preparation is not part of the runner
+  yet, so a live run's wall time would not include it.
 
 ## Corpus
 
@@ -147,6 +184,11 @@ network and no credentials. `rpc.ts` framing (LF only, CRLF, partial chunks, ign
 is unit-tested too. Probe files under `corpus/probes` run under Node's type stripping and are not
 part of `tsc --noEmit`.
 
+Arm B's extension is unit-tested with a stub `codegraph` earlier on `PATH`
+(`tests/unit/benchmarks/agents/extensions/codegraph-tools.test.ts`): the argument vector of each
+subcommand, bounded parameters, the truncation marker, the 5 s stop, the unindexed explanation
+(which never runs `init`) and the missing-binary result, with no index and no real process tree.
+
 ```bash
 node --test 'tests/integration/benchmarks-agents/**/*.test.ts'
 ```
@@ -191,12 +233,20 @@ What the real host proves:
 4. One full cell per arm A, C and D verifies on the fixture worktree: the scripted tool calls write
    `answer.json`, the corpus probe passes, and the host declares/no-declares `explore` and `recall`
    exactly as each arm requires (arm A has neither).
-5. Arm B's `--tools` behaviour is recorded above; a correctly registering external extension keeps
-   arm B valid, and a missing one produces an `error` cell instead of a measured one.
+5. Arm B's `--tools` behaviour is recorded above; a correctly registering extension keeps arm B a
+   measured cell, and a missing one produces an `error` cell instead of a measured one.
+6. Arm B's own extension runs against the installed CLI
+   (`tests/integration/benchmarks-agents/arm-b-extension.test.ts`): on a scratch copy of the fixture
+   indexed with `codegraph init` the host declares all three tools and each scripted call returns
+   that CLI's text with real `path:line` hits; an unindexed copy is explained and left untouched;
+   oversized output is cut with `[codegraph output truncated]`; a CLI that never answers is stopped
+   at the 5 s bound; and the full arm B cell passes the declared-tool guard, still reporting the
+   unindexed cell worktree honestly.
 
 `PI_BENCH_PI_BIN` overrides the host binary the suite uses.
 
 **Still unverified:** a real model or provider (paid), provider-billed cost and reasoning splits, a
 provider whose billed cost the host cannot confirm, real latency (time to first edit, wall time,
-index preparation), arm B's actual external CodeGraph extension, Pi versions other than the pinned
-1.8.0, and the kill escalation against a real host (which honours the abort).
+index preparation inside a cell), arm B against a pre-indexed cell worktree (the runner does not
+prepare one), CodeGraph CLI versions other than 1.6.5, Pi versions other than the pinned 1.8.0, and
+the kill escalation against a real host (which honours the abort).

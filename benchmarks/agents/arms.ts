@@ -6,11 +6,11 @@ import type { ArmDefinition, ArmId } from "./types.ts";
  * extension flags (`features.explore`, `features.recall`, `features.outputShaping`) and the tool
  * list; model, provider, reasoning, prompts and limits stay identical.
  *
- * Arm B's conventional CodeGraph tools are **not** part of this package. They must be supplied by
- * an external Pi extension that wraps the `codegraph` CLI (`query`, `callers`, `impact`) and
- * registers them under the names below. The runner refuses to start arm B until
- * `PI_PILOT_CODEGRAPH_EXTENSION` points at that extension's entry point; nothing is installed,
- * downloaded or bundled here.
+ * Arm B's conventional CodeGraph tools are **not** part of this package. For the benchmark they are
+ * supplied by `benchmarks/agents/extensions/codegraph-tools.ts`, a thin pass-through to the
+ * installed `codegraph` CLI (`query`, `callers`, `impact`) that registers the names below. The
+ * runner refuses to start arm B until `PI_PILOT_CODEGRAPH_EXTENSION` points at an extension; the
+ * repository installs and downloads nothing.
  */
 
 export const CODEGRAPH_EXTENSION_ENV = "PI_PILOT_CODEGRAPH_EXTENSION";
@@ -47,9 +47,10 @@ const CONVENTIONAL: ArmDefinition = {
     envVar: CODEGRAPH_EXTENSION_ENV,
     toolNames: CONVENTIONAL_CODEGRAPH_TOOLS,
     requirement:
-      "An external Pi extension wrapping the codegraph CLI (query, callers, impact) and registering " +
-      "codegraph_query, codegraph_callers and codegraph_impact. Set " +
-      `${CODEGRAPH_EXTENSION_ENV} to its entry point; the pilot installs nothing.`,
+      "An extension wrapping the installed codegraph CLI (query, callers, impact) and registering " +
+      "codegraph_query, codegraph_callers and codegraph_impact. For the benchmark, point " +
+      `${CODEGRAPH_EXTENSION_ENV} at benchmarks/agents/extensions/codegraph-tools.ts; the pilot ` +
+      "installs nothing.",
   },
 };
 
