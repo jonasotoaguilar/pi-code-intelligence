@@ -152,7 +152,13 @@ Evidence per item; a status here is true only with a command result behind it.
 | SPIKE-03 | done | [ADR-0004](adrs/0004-bash-capture.md): 22 real-host cases against native `/bin/bash`; hook-only observation suffices, no owned bash wrapper in P0 |
 | SPIKE-02 | done | [ADR-0005](adrs/0005-codegraph-transport.md): CLI JSON subcommands chosen; MCP rejected (prose only, leaves a daemon); programmatic API is the alternative |
 | F04 | done | `node:sqlite` migrations, scoped repositories, bounded blob store: 28 tests, green on Node 26.8.1 and 22.23.4; Node 22.19 itself not observed |
-| SPIKE-04..06, F03, F05, F06 and later | pending | none |
+| W01, W02, W03 (gate subset, minimal SPIKE-06 isolation) | done for the gate slice | workspace identity, scoped current-source verification, ripgrep and CodeGraph CLI providers (`072b4ad`, hardened by `efb4591` and `89825a5` for dangling-symlink and symlink-loop escapes); leases, seeding and shared caches stay deferred |
+| O01 (gate subset), bash hook, `recall`, A-08 | done behind flags | classifier, Git log/status and Vitest adapters (`585d3a8`); hook, scoped recall and owner-only session store (`d952f8f`, `05999ca`, [ADR-0006](adrs/0006-session-recall-store.md)); flags `features.explore\|recall\|outputShaping` default off, tighten-only for projects (`cbb7589`) |
+| `explore` (A01/E01 gate subset) | done behind flag | intent resolver, hybrid retrieval, RRF, verified source, honest fallback (`6a085fd`, `17e5a69`, [ADR-0007](adrs/0007-explore-retrieval.md)); two provider defects fixed (`cb66717`) |
+| Stage A (offline, no paid inference) | done | [stage-a.md](../benchmarks/reports/stage-a.md) and [stage-a-rerun.md](../benchmarks/reports/stage-a-rerun.md): synthetic single-repo, single-language fixture, bytes/4 token estimate, no model evidence; fixes `95737d8`; residual losses q14 and q08 recorded |
+| SPIKE-05 | done as a bounded probe | [ADR-0009](adrs/0009-gentle-shell-compatibility.md): 23 real-host fixtures against the pinned Gentle Shell checkout; same-name `read`/`grep` replacement is unsafe to adopt on Gentle Shell today (load-time collision is fatal); the full 33-extension stack, interactive TUI and a model-driven child spawn were not observed |
+| Stage B infrastructure (`benchmarks/agents`) | done, never run live | runner, four arms, 8-task corpus with independent verifiers, attempt and budget guards; the real `pi --mode rpc` path is covered only by a fake double; no live run without the owner's hard budget and attempt cap |
+| SPIKE-04, SPIKE-06 (full), SPIKE-07, F03, F05, F06 and later | pending | none |
 
 Corrections adopted after reviewing this plan against the installed runtime:
 
