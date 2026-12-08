@@ -19,11 +19,13 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. DONE, verified by parent (700 unit, 106 integration, dry-run exit 0, live refusals exit 2). Commit: 510c27a
 - T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. DONE, verified by parent (23 compat pass, 23 skip cleanly without checkout). Verdict: same-name read/grep replacement UNSAFE on Gentle Shell today. Commit: 7eff289
 - T12 (S2,S5,S7) Validate runner against a real `pi --mode rpc` host with a faux provider; check arm B tool-name behavior. DONE, verified by parent (704 unit, 117 integration, live refusals exit 2). Commit: 80be3d7
-- T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. Commit: pending
+- T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. DONE, verified by parent (711 unit, 17 benchmarks-agents integration, no lib imports, no auto-init). Gap found: runner does not index arm B cell worktrees (see T15). Commit: e72f3ba
 - T14 (S9,S2,S5) SPIKE-04 context visibility probe and ADR-0010. Commit: pending
+- T15 (S1,S8) Runner prepares the CodeGraph index for arm B cells and counts it in wall time. Commit: pending
 
 ## Log
 
 - L1: user: "con el plan actualizado, continua con la implementacion del proyecto"
 - L2: owner answers recorded as S6; the paid pilot is NOT started. Caps are 40 attempts max or 5 USD max; the plan needs 32 attempts, leaving 8 spare, and the USD cap is unenforceable when a provider reports no cost.
 - L3: owner confirmed option A for arm B and delegated ordering ("puedes tomar decision tu, no pares"); T13 and T14 launched in parallel with disjoint surfaces; paid pilot still off.
+- L4: T13 review found the runner never indexes a cell worktree, so arm B would answer 'not initialized' and measure nothing; T15 fixes it (S1 requires wall time including index preparation).
