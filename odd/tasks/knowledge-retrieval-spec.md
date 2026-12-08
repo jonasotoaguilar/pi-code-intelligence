@@ -21,7 +21,7 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Doc
 
 ## Tasks
 
-- T1 (S1-S14) Reconcile all canonical docs per the specs above. Commit: pending
+- T1 (S1-S14) Reconcile all canonical docs per the specs above. DONE, verified by parent (sections 11 and 12 original text preserved, no private-source mentions, IDs unique). Commit: 33099de
 
 ## Log
 
