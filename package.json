@@ -41,7 +41,9 @@
     "test": "node --test 'tests/unit/**/*.test.ts'",
     "test:integration": "node --test 'tests/integration/**/*.test.ts'",
     "check:boundaries": "node scripts/check-boundaries.ts",
-    "smoke:pack": "node scripts/smoke-pack.ts"
+    "smoke:pack": "node scripts/smoke-pack.ts",
+    "bench:agents": "node benchmarks/agents/runner.ts",
+    "bench:agents:plan": "node benchmarks/agents/runner.ts --dry-run --model example/model"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

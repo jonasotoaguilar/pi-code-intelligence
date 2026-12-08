@@ -1,0 +1,10 @@
+{
+  "gateway": {
+    "protocolVersion": "pipe/2.4",
+    "headerName": "x-pipe-dispatch"
+  },
+  "limits": {
+    "maxStages": 16,
+    "retryAttempts": 3
+  }
+}

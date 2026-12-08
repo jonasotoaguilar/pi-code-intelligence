@@ -1,0 +1,10 @@
+{
+  "name": "pipeline-fixture",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "Synthetic fixture for the Stage B pilot. Test data, not package code.",
+  "scripts": {
+    "test": "node --test 'tests/**/*.test.ts'"
+  }
+}

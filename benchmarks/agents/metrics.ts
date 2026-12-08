@@ -1,0 +1,191 @@
+import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./types.ts";
+
+/**
+ * Metric extraction from the RPC event stream, per IMPLEMENTATION_PLAN §12 and BENCHMARKS §5.
+ *
+ * Counts come from the documented session events: `turn_start` is one turn, each
+ * `tool_execution_start` is one tool call (nested when it carries `parentToolCallId`), `bash`
+ * calls are command executions, and the arm's backend tools are the retrieval calls. Usage comes
+ * from assistant `message_end` records and is replaced by the session totals when the host
+ * reports them, because those include nested tool usage. Nothing here estimates tokens: when the
+ * provider reports no usage the metrics say so instead of inventing a number.
+ */
+
+export interface MetricInput {
+  readonly records: readonly ObservedRecord[];
+  readonly startedAtMs: number;
+  readonly finishedAtMs: number;
+  readonly backendTools: readonly string[];
+}
+
+interface UsageAccumulator {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  reasoningReported: boolean;
+  total: number;
+  cost: number;
+  costFromProvider: boolean;
+  reported: boolean;
+}
+
+function numberAt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function objectAt(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function stringAt(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): void {
+  const input = numberAt(usage["input"]);
+  const output = numberAt(usage["output"]);
+  const cacheRead = numberAt(usage["cacheRead"]);
+  const cacheWrite = numberAt(usage["cacheWrite"]);
+  const total = numberAt(usage["totalTokens"]);
+  if (input === undefined && output === undefined && total === undefined) {
+    return;
+  }
+  target.reported = true;
+  target.input += input ?? 0;
+  target.output += output ?? 0;
+  target.cacheRead += cacheRead ?? 0;
+  target.cacheWrite += cacheWrite ?? 0;
+  target.total += total ?? (input ?? 0) + (output ?? 0);
+  const reasoning = numberAt(usage["reasoning"]);
+  if (reasoning !== undefined) {
+    target.reasoningReported = true;
+    target.reasoning += reasoning;
+  }
+  const cost = objectAt(usage["cost"]);
+  if (cost !== undefined) {
+    target.cost += numberAt(cost["total"]) ?? 0;
+    if (cost["totalFromProvider"] === true) {
+      target.costFromProvider = true;
+    }
+  }
+}
+
+export function extractMetrics(input: MetricInput): CellMetrics {
+  const usage: UsageAccumulator = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: 0,
+    reasoningReported: false,
+    total: 0,
+    cost: 0,
+    costFromProvider: false,
+    reported: false,
+  };
+  const toolCallsByName: Record<string, number> = {};
+  let turns = 0;
+  let directToolCalls = 0;
+  let nestedToolCalls = 0;
+  let backendCalls = 0;
+  let commandExecutions = 0;
+  let timeToFirstEditMs: number | undefined;
+
+  for (const observed of input.records) {
+    const record = observed.record;
+    switch (record.type) {
+      case "turn_start":
+        turns += 1;
+        break;
+      case "tool_execution_start": {
+        const toolName = stringAt(record["toolName"]) ?? "unknown";
+        toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
+        if (stringAt(record["parentToolCallId"]) === undefined) {
+          directToolCalls += 1;
+        } else {
+          nestedToolCalls += 1;
+        }
+        if (input.backendTools.includes(toolName)) {
+          backendCalls += 1;
+        }
+        if (toolName === "bash") {
+          commandExecutions += 1;
+        }
+        if (timeToFirstEditMs === undefined && (toolName === "edit" || toolName === "write")) {
+          timeToFirstEditMs = Math.max(0, observed.atMs - input.startedAtMs);
+        }
+        break;
+      }
+      case "message_end": {
+        const message = objectAt(record["message"]);
+        if (message !== undefined && stringAt(message["role"]) === "assistant") {
+          const reported = objectAt(message["usage"]);
+          if (reported !== undefined) {
+            accumulate(usage, reported);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const totals: TokenUsage = {
+    input: usage.input,
+    output: usage.output,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    reasoning: usage.reasoningReported ? usage.reasoning : undefined,
+    total: usage.total,
+    costUsd: usage.reported ? usage.cost : undefined,
+  };
+  const costSource: CostSource = usage.reported
+    ? usage.costFromProvider
+      ? "provider-billed"
+      : "catalog-estimate"
+    : "unreported";
+
+  return {
+    turns,
+    directToolCalls,
+    nestedToolCalls,
+    backendCalls,
+    commandExecutions,
+    timeToFirstEditMs,
+    wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs),
+    toolCallsByName,
+    usage: totals,
+    usageSource: usage.reported ? "message-usage" : "unreported",
+    costSource,
+  };
+}
+
+/** Session totals include nested tool usage, so they replace the per-message sums when present. */
+export function withSessionStats(metrics: CellMetrics, stats: unknown): CellMetrics {
+  const data = objectAt(stats);
+  const tokens = data === undefined ? undefined : objectAt(data["tokens"]);
+  const total = tokens === undefined ? undefined : numberAt(tokens["total"]);
+  if (tokens === undefined || total === undefined) {
+    return metrics;
+  }
+  const cost = data === undefined ? undefined : numberAt(data["cost"]);
+  return {
+    ...metrics,
+    usage: {
+      input: numberAt(tokens["input"]) ?? 0,
+      output: numberAt(tokens["output"]) ?? 0,
+      cacheRead: numberAt(tokens["cacheRead"]) ?? 0,
+      cacheWrite: numberAt(tokens["cacheWrite"]) ?? 0,
+      reasoning: metrics.usage.reasoning,
+      total,
+      costUsd: cost,
+    },
+    usageSource: "session-stats",
+    costSource: "session-total",
+  };
+}
