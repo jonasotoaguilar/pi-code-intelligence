@@ -1,9 +1,10 @@
 # Stage B pilot: arms, corpus and runner
 
 Infrastructure for the live pilot described in [IMPLEMENTATION_PLAN §12 Stage B](../../docs/IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0):
-8 tasks x 4 arms = 32 runs, one run per cell. **Nothing here has been run against a model.** The
-run phase needs the owner's budget and attempt cap; this directory only builds and tests the
-machinery.
+8 tasks x 4 arms = 32 runs, one run per cell. **Nothing here has been run against a paid model.**
+The run phase needs the owner's budget and attempt cap; this directory builds the machinery and
+validates it against a real host with a scripted, offline provider (see
+[Real-host validation](#real-host-validation)).
 
 ```bash
 # Plan only: prints the 32 cells and exits 0 without starting a process.
@@ -32,6 +33,15 @@ Arm B needs an external Pi extension that wraps the `codegraph` CLI and register
 tool names. Nothing is installed, downloaded or vendored by this repository: the runner refuses to
 start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is set. Native `read`
 and `grep` stay untouched in every arm; no arm uses replacement mode.
+
+`--tools` is an allowlist over tools that are already registered. On Pi 1.8.0 a name that no loaded
+extension registers is dropped silently: the host exits 0, prints no warning, and simply never
+declares that tool to the model. A model that still asks for it receives a `Tool <name> not found`
+error result, but the stream reports it as a tool execution, so the arm would appear to make a
+backend call that never happened. The runner therefore reads the tool set the host declares in its
+leading system message and, when an arm's declared tool is missing, records the cell as `error`
+and aborts it (see [Real-host validation](#real-host-validation)). An external extension is only
+useful once the host actually declares its tools; the environment variable alone is not proof.
 
 ## Corpus
 
@@ -132,13 +142,61 @@ node --test 'tests/unit/benchmarks/agents/**/*.test.ts'
 
 The fake RPC child (`tests/unit/benchmarks/agents/support/fake-rpc.ts`) answers `prompt` and
 `get_session_stats` with a scripted event stream, so arm wiring, metric extraction, the
-budget/attempt guards and the result files are tested with no process, no network and no
-credentials. `rpc.ts` framing (LF only, CRLF, partial chunks, ignored diagnostics) is unit-tested
-too.
+budget/attempt guards, the declared-tool guard and the result files are tested with no process, no
+network and no credentials. `rpc.ts` framing (LF only, CRLF, partial chunks, ignored diagnostics)
+is unit-tested too. Probe files under `corpus/probes` run under Node's type stripping and are not
+part of `tsc --noEmit`.
 
-**Not covered by the unit suite:** the real `pi --mode rpc` path (`spawnRpcChild`), a real
-model/provider, and the escalation that kills a host which ignores the wall-clock abort (it only
-fires after the whole time limit). They are exercised only by an approved live run, so the first
-approved run must be checked for handshake, settle and abort behaviour before the screen is
-trusted. Probe files under
-`corpus/probes` run under Node's type stripping and are not part of `tsc --noEmit`.
+```bash
+node --test 'tests/integration/benchmarks-agents/**/*.test.ts'
+```
+
+## Real-host validation
+
+The integration suite drives the runner's production cell path against the repository's pinned Pi
+1.8.0 bundle: `runPilot` with `createLiveDependencies` (real fixture worktree, isolated
+`--agent-dir`, real verifier) and the real `spawnRpcChild`. A launcher script installed as `PI_BIN`
+adds the scripted provider extension (`tests/integration/benchmarks-agents/support/faux-extension.ts`)
+and execs the host; the plan's model is `faux-1` with `--provider faux`. The child environment is
+built from scratch instead of inherited: only `PATH` comes from the parent, `HOME`/`TMPDIR` point
+into the scratch root, `PI_OFFLINE=1` is set, and no provider key or auth file is present. The faux
+provider resolves in-process, so a run cannot reach a paid provider. The live approval variable
+`PI_CI_PILOT_APPROVED` is never set: the tests call `runPilot` directly, and the CLI guard itself
+stays covered by the unit tests.
+
+What the real host proves:
+
+1. `spawnRpcChild` with the runner's arguments (`--mode rpc`, `--no-session`, `--agent-dir`,
+   `--model`, `--provider`, `--thinking`, `--tools`, `-e`) starts Pi 1.8.0; `prompt` answers
+   `success: true` with `disposition: "started"`, `agent_settled` arrives, `get_session_stats`
+   answers, and the agent directory and worktree are removed afterwards.
+2. Metrics are extracted from the real stream: `turns` counts `turn_start`, tool calls are counted
+   per name, and the session totals replace the per-message sums. Observed usage fields per
+   assistant message: `input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens` and
+   `cost { input, output, cacheRead, cacheWrite, total }`. `reasoning` is absent when the provider
+   reports no breakdown (the metric stays `undefined`), and `cost.totalFromProvider` is absent for
+   a catalog estimate. `get_session_stats` adds `contextUsage` and a `cost`; the runner labels that
+   `usageSource: "session-stats"` / `costSource: "session-total"`. The scripted provider's session
+   `cost` is a numeric catalog estimate of 0, so `costSource` is never `unreported` when the host
+   answers; that branch only appears when no stats response arrives at all.
+   A model-issued `tool_execution_start` carries only `toolCallId`, `toolName` and `args`: it has no
+   `parentToolCallId`, so `nestedToolCalls` stays 0 unless a tool calls another tool through
+   `ctx.executeTool()` (none of the arms do).
+3. The limit paths stop a real host mid-run. An abort is sent on the first `turn_start` past
+   `maxTurns` (the counted turns can include the turn in progress), and at the wall-clock limit.
+   Pi answers `abort` with `success: true`, a running `bash` tool ends with `Command aborted`, and
+   the run settles with `agent_settled { aborted: true }` well inside the 5 s escalation window.
+   The escalation (SIGKILL when the host ignores the abort) is proven with a deliberately stubborn
+   process, because a compliant host never reaches it.
+4. One full cell per arm A, C and D verifies on the fixture worktree: the scripted tool calls write
+   `answer.json`, the corpus probe passes, and the host declares/no-declares `explore` and `recall`
+   exactly as each arm requires (arm A has neither).
+5. Arm B's `--tools` behaviour is recorded above; a correctly registering external extension keeps
+   arm B valid, and a missing one produces an `error` cell instead of a measured one.
+
+`PI_BENCH_PI_BIN` overrides the host binary the suite uses.
+
+**Still unverified:** a real model or provider (paid), provider-billed cost and reasoning splits, a
+provider whose billed cost the host cannot confirm, real latency (time to first edit, wall time,
+index preparation), arm B's actual external CodeGraph extension, Pi versions other than the pinned
+1.8.0, and the kill escalation against a real host (which honours the abort).

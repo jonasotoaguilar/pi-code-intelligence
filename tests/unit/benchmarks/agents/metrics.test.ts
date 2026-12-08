@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { extractMetrics, withSessionStats } from "../../../../benchmarks/agents/metrics.ts";
+import { declaredTools, extractMetrics, withSessionStats } from "../../../../benchmarks/agents/metrics.ts";
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
 import type { ObservedRecord } from "../../../../benchmarks/agents/types.ts";
 
@@ -184,4 +184,19 @@ test("a session stats response without tokens leaves the message usage intact", 
   const merged = withSessionStats(metrics, {});
   assert.equal(merged.usageSource, "message-usage");
   assert.equal(merged.usage.total, 180);
+});
+
+function systemMessage(tools: readonly string[]): ObservedRecord {
+  return observed("message_end", 1_050, {
+    message: { role: "system", content: "", toolsAdded: tools.map((name) => ({ name })) },
+  });
+}
+
+test("the declared tool set is read from the leading system message", () => {
+  const records = [systemMessage(["read", "write", "explore"]), assistantUsage(usageRecord())];
+  assert.deepEqual(declaredTools(records), ["read", "write", "explore"]);
+});
+
+test("a stream without a system message has no declared tool set", () => {
+  assert.equal(declaredTools([assistantUsage(usageRecord())]), undefined);
 });

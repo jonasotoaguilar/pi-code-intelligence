@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { ARMS, armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { TASKS } from "./corpus/tasks.ts";
-import { extractMetrics, withSessionStats } from "./metrics.ts";
+import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
 import { buildPlan, evaluateLaunch, formatPlan, type LaunchDecision, type LaunchOptions } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
 import { assertTempPath, materializeFixture } from "./workspace.ts";
@@ -213,6 +213,8 @@ async function runCell(
     const records: ObservedRecord[] = [];
     let turns = 0;
     let limit: "turn-limit" | "wall-clock-limit" | undefined;
+    let missingTools: readonly string[] | undefined;
+    let toolsChecked = false;
     let settled = false;
     let settleResolve: (() => void) | undefined;
     const settlePromise = new Promise<void>((resolveSettle) => {
@@ -230,6 +232,26 @@ async function runCell(
 
     child.onRecord((record) => {
       records.push({ record, atMs: deps.now() });
+      // Pi drops a `--tools` name no extension registers and says nothing about it. The system
+      // message is where the host declares what the model can really call, so a cell whose arm
+      // declares a missing tool is aborted at once rather than measured as if the arm had run.
+      if (record.type === "message_end" && !toolsChecked) {
+        const declared = declaredTools(records);
+        if (declared !== undefined) {
+          toolsChecked = true;
+          const missing = arm.tools.filter((tool) => !declared.includes(tool));
+          if (missing.length > 0) {
+            missingTools = missing;
+            errors.push(
+              `the host did not declare ${missing.join(", ")} to the model; Pi ignores --tools ` +
+                "names that no extension registers, so this cell cannot measure the arm",
+            );
+            if (!settled) {
+              child.send({ id: "abort-tools", type: "abort" });
+            }
+          }
+        }
+      }
       if (record.type === "turn_start") {
         turns += 1;
         if (turns > task.limits.maxTurns && limit === undefined) {
@@ -303,7 +325,10 @@ async function runCell(
       stats,
     );
     verifier = await deps.verify(task, prepared.worktree);
-    outcome = limit ?? (verifier.passed ? "verified-pass" : "verified-fail");
+    outcome =
+      missingTools !== undefined
+        ? "error"
+        : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
     finishedAtMs = deps.now();
     errors.push(error instanceof Error ? error.message : String(error));

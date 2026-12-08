@@ -369,3 +369,47 @@ test("a dry run prints the plan and exits zero without launching anything", asyn
   assert.ok(text.includes("32 cells"), text);
   assert.ok(text.includes(MODEL), text);
 });
+
+function systemMessage(tools: readonly string[]): RpcRecord {
+  return {
+    type: "message_end",
+    message: { role: "system", content: "", toolsAdded: tools.map((name) => ({ name })) },
+  };
+}
+
+test("an arm tool the host did not declare makes the cell an error and aborts it", async (t) => {
+  const armC = ARMS.find((candidate) => candidate.id === "C");
+  assert.ok(armC);
+  const { deps, launches } = harness({
+    records: () => [systemMessage(["read", "write"]), { type: "agent_settled", aborted: true }],
+  });
+  const pilot = fourCellOptions(t, {
+    plan: buildPlan({ tasks: [task()], arms: [armC], model: MODEL }),
+    maxAttempts: 1,
+  });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "error");
+  assert.match(summary.cells[0]?.errors[0] ?? "", /explore/);
+  assert.ok(
+    launches[0]?.child.sends.some(
+      (command) => (command as { id?: string }).id === "abort-tools" && (command as { type?: string }).type === "abort",
+    ),
+    "the invalid cell is aborted",
+  );
+});
+
+test("a declared tool set that covers the arm keeps the cell verified", async (t) => {
+  const armC = ARMS.find((candidate) => candidate.id === "C");
+  assert.ok(armC);
+  const { deps } = harness({
+    records: () => [systemMessage([...armC.tools]), { type: "agent_settled", aborted: false }],
+  });
+  const pilot = fourCellOptions(t, {
+    plan: buildPlan({ tasks: [task()], arms: [armC], model: MODEL }),
+    maxAttempts: 1,
+  });
+  const summary = await runPilot(pilot, deps);
+  assert.equal(summary.cells[0]?.outcome, "verified-pass");
+  assert.deepEqual(summary.cells[0]?.errors, []);
+});

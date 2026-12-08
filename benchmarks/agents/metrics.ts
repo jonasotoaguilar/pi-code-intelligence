@@ -74,6 +74,41 @@ function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): v
   }
 }
 
+/**
+ * The tool names the host declared to the model in its leading system message.
+ *
+ * `--tools` is an allowlist over registered tools: Pi silently drops a name that no extension
+ * registers, so this declaration is the only in-band record of what the model can actually call.
+ * Returns `undefined` when the stream carries no system message.
+ */
+export function declaredTools(records: readonly ObservedRecord[]): string[] | undefined {
+  for (const observed of records) {
+    if (observed.record.type !== "message_end") {
+      continue;
+    }
+    const message = objectAt(observed.record["message"]);
+    if (message === undefined || stringAt(message["role"]) !== "system") {
+      continue;
+    }
+    const added = message["toolsAdded"];
+    if (!Array.isArray(added)) {
+      continue;
+    }
+    const names: string[] = [];
+    for (const tool of added) {
+      const entry = objectAt(tool);
+      const name = entry === undefined ? undefined : stringAt(entry["name"]);
+      if (name !== undefined) {
+        names.push(name);
+      }
+    }
+    if (names.length > 0) {
+      return names;
+    }
+  }
+  return undefined;
+}
+
 export function extractMetrics(input: MetricInput): CellMetrics {
   const usage: UsageAccumulator = {
     input: 0,
