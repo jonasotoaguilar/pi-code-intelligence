@@ -27,6 +27,9 @@ describe("DEFAULT_CONFIG", () => {
         handoff: false,
         indexSeeding: false,
         executionReuse: false,
+        explore: false,
+        recall: false,
+        outputShaping: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
@@ -214,6 +217,18 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(loosen.config.features.executionReuse, false);
     assert.equal(loosen.diagnostics.filter((d) => d.code === "protected").length, 4);
 
+    const gateArm = resolve({
+      projectTrusted: true,
+      project: { features: { explore: true, recall: true, outputShaping: true } },
+    });
+    assert.equal(gateArm.config.features.explore, false);
+    assert.equal(gateArm.config.features.recall, false);
+    assert.equal(gateArm.config.features.outputShaping, false);
+    assert.deepEqual(
+      gateArm.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.explore", "features.outputShaping", "features.recall"],
+    );
+
     const tighten = resolve({
       projectTrusted: true,
       global: { telemetry: { includeSource: true }, output: { retainRaw: true } },
@@ -222,6 +237,18 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.telemetry.includeSource, false);
     assert.equal(tighten.config.output.retainRaw, false);
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a session layer turn the gate arms on", () => {
+    const result = resolve({
+      projectTrusted: true,
+      session: { features: { explore: true, recall: true, outputShaping: true } },
+    });
+    assert.equal(result.config.features.explore, true);
+    assert.equal(result.config.features.recall, true);
+    assert.equal(result.config.features.outputShaping, true);
+    assert.equal(result.sources["features.recall"], "session");
+    assert.deepEqual(result.diagnostics, []);
   });
 
   it("allows the session layer to change ownership and privacy (explicit user intent)", () => {

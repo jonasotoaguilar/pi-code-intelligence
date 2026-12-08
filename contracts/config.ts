@@ -41,6 +41,10 @@ const features = Type.Object(
     handoff: Type.Boolean(),
     indexSeeding: Type.Boolean(),
     executionReuse: Type.Boolean(),
+    // Gate arms: each one is turned on explicitly, never inherited from another feature.
+    explore: Type.Boolean(),
+    recall: Type.Boolean(),
+    outputShaping: Type.Boolean(),
   },
   strict,
 );
@@ -113,6 +117,9 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     handoff: false,
     indexSeeding: false,
     executionReuse: false,
+    explore: false,
+    recall: false,
+    outputShaping: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
@@ -147,6 +154,9 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "telemetry.includeSource",
   "telemetry.includePrompts",
   "features.executionReuse",
+  "features.explore",
+  "features.recall",
+  "features.outputShaping",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
