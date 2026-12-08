@@ -62,8 +62,9 @@ const SymbolRefSchema = Type.Object({
   language: Type.Optional(Type.String()),
 });
 
+// The top-level `callers`/`callees` arrays of codegraph 1.6.5 carry no node id; the nested ones do.
 const RelationEntrySchema = Type.Object({
-  id: Type.String(),
+  id: Type.Optional(Type.String()),
   name: Type.String(),
   kind: Type.Optional(Type.String()),
   filePath: Type.String(),

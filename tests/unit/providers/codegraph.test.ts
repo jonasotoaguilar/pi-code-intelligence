@@ -333,6 +333,50 @@ test("search verifies every returned range against current bytes", async () => {
   }
 });
 
+test("a file node ending one line past the last line is verified as the whole file, nothing looser", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const lines = FORMAT.split("\n").length - 1;
+    const fileNode = (endLine: number, kind = "file") => ({
+      id: `${kind}:format`,
+      kind,
+      name: "format.ts",
+      qualifiedName: "format.ts",
+      filePath: "src/format.ts",
+      language: "typescript",
+      startLine: 1,
+      endLine,
+      startColumn: 1,
+      endColumn: 1,
+      isExported: false,
+    });
+    const search = async (node: Record<string, unknown>) =>
+      createCodegraphProvider({
+        runner: cliRunner({
+          status: () => commandResult({ stdout: statusPayload() }),
+          query: () => commandResult({ stdout: queryPayload([node]) }),
+        }),
+      }).search(contextFor(tree.root), { term: "format", limit: 5 });
+
+    // Codegraph 1.6.5 counts the empty line after the final newline for file nodes.
+    const quirk = await search(fileNode(lines + 1));
+    assert.equal(quirk.status, "ok");
+    assert.ok(quirk.status === "ok");
+    const refs = record(quirk.value.items[0])["refs"] as Array<Record<string, unknown>>;
+    assert.equal(refs[0]?.["startLine"], 1);
+    assert.equal(refs[0]?.["endLine"], lines);
+
+    const further = await search(fileNode(lines + 2));
+    assert.equal(further.status, "stale", "two lines past the end is a real mismatch");
+
+    const symbol = await search(fileNode(lines + 1, "function"));
+    assert.equal(symbol.status, "stale", "only file nodes get the one-line allowance");
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("a symbol whose file changed is stale and never serves the old range", async () => {
   const tree = makeTempTree();
   try {
@@ -484,6 +528,50 @@ test("relationships map to verified call edges", async () => {
     const refs = relation["refs"] as Array<Record<string, unknown>>;
     assert.equal(refs[0]?.["startLine"], 8);
     assert.equal(refs[0]?.["contentHash"], sha256Hex(FORMAT));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("top-level relation entries without an id are accepted and keep their own relation kind", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    // Shape observed from codegraph 1.6.5: the top-level `callers` array has no `id` and may
+    // contain a file entry that only imports the symbol.
+    const topLevel = JSON.stringify({
+      symbol: "Format.Price",
+      targets: [PRICE_DEFINITION],
+      ambiguous: false,
+      aggregation: "definition",
+      filteredOut: false,
+      definitions: [{ definition: PRICE_DEFINITION, roots: ["method:Format.Price"], total: 2, limit: 10, truncated: false }],
+      callers: [
+        { name: "report", kind: "function", filePath: "src/format.ts", startLine: 7, relationships: ["calls"], lines: [8], recursive: false },
+        { name: "format.ts", kind: "file", filePath: "src/format.ts", startLine: 1, relationships: ["imports"], lines: [1], recursive: false },
+      ],
+      total: 2,
+      limit: 10,
+      truncated: false,
+    });
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        callers: () => commandResult({ stdout: topLevel }),
+      }),
+    });
+
+    const callers = await provider.relationships(contextFor(tree.root), { direction: "callers", symbol: "Format.Price" });
+    assert.equal(callers.status, "ok");
+    assert.ok(callers.status === "ok");
+    assert.equal(callers.value.items.length, 2);
+    const [call, imported] = callers.value.items.map(record);
+    assert.equal(call?.["relation"], "calls");
+    assert.equal(call?.["from"], "report");
+    assert.equal(imported?.["relation"], "references");
+    assert.equal(imported?.["from"], "format.ts");
+    const ids = callers.value.items.map((item) => item.id);
+    assert.equal(new Set(ids).size, 2, "evidence ids stay unique without a node id");
   } finally {
     tree.cleanup();
   }

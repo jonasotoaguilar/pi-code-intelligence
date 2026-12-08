@@ -415,13 +415,23 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
 
       for (const hit of parsed.value) {
         const node = hit.node;
-        const read = await readSourceRange(ctx, {
+        const request = {
           relativePath: node.filePath,
           startLine: node.startLine,
           endLine: node.endLine,
           symbol: node.name,
           ...(generation === undefined ? {} : { indexGeneration: generation }),
-        });
+        };
+        let read = await readSourceRange(ctx, request);
+        if (
+          // codegraph 1.6.5 counts the empty line after the final newline in file nodes only.
+          node.kind === "file" &&
+          read.status === "stale" &&
+          read.stale.reason === "range-out-of-bounds" &&
+          node.endLine > node.startLine
+        ) {
+          read = await readSourceRange(ctx, { ...request, endLine: node.endLine - 1 });
+        }
         if (read.status === "denied") {
           unresolved.push(`${node.filePath}: ${read.reason}`);
           gaps.push(`denied:${node.filePath}`);
@@ -570,13 +580,24 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
           continue;
         }
 
-        const edge = edges.find((candidate) =>
-          query.direction === "callers" ? candidate.source === entry.id : candidate.target === entry.id,
-        );
-        const relation = edge?.kind === "calls" || edge === undefined ? "calls" : "references";
+        const edge =
+          entry.id === undefined
+            ? undefined
+            : edges.find((candidate) =>
+                query.direction === "callers" ? candidate.source === entry.id : candidate.target === entry.id,
+              );
+        // Without an edge, the entry's own relationship list says whether it calls or only imports.
+        const relation =
+          edge !== undefined
+            ? edge.kind === "calls"
+              ? "calls"
+              : "references"
+            : entry.relationships === undefined || entry.relationships.includes("calls")
+              ? "calls"
+              : "references";
         const confidence = payload.ambiguous ? "ambiguous" : "inferred";
         items.push({
-          id: `codegraph:${query.direction}:${entry.id}:${line}`,
+          id: `codegraph:${query.direction}:${entry.id ?? `${entry.filePath}:${entry.name}`}:${line}`,
           kind: "relation",
           provenance: provenance(`${query.direction} --json`, prepared.index),
           confidence,
