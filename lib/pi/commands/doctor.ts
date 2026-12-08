@@ -13,7 +13,7 @@ export const COMMAND_NAME = "code-intelligence";
 export const DOCTOR_ARGUMENT = "doctor";
 
 const COMMAND_DESCRIPTION =
-  "Report Pi host capabilities and package version (read-only diagnostics)";
+  "Report Pi host capabilities, feature flags and store state (read-only diagnostics)";
 
 const PACKAGE_MANIFEST_URL = new URL("../../../package.json", import.meta.url);
 
@@ -38,26 +38,84 @@ export function readPackageVersion(): string {
   return cachedVersion;
 }
 
+/** Read-only store state: `not-opened` means the feature is off, not that storage failed. */
+export interface DoctorStorageState {
+  status: "opened" | "unavailable" | "not-opened";
+  reason?: string;
+}
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
+  /** Active gate arms; omitted keeps the report to host capabilities only. */
+  features?: Record<string, boolean>;
+  storage?: DoctorStorageState;
+}
+
+/** Live state the command reads at call time; never cached, never mutating. */
+export interface DoctorDeps {
+  features(): Record<string, boolean>;
+  storage(): DoctorStorageState;
 }
 
 /** Plain-text doctor report: package version plus one line per documented host capability. */
-export function formatDoctorReport({ version, capabilities }: DoctorReport): string {
+export function formatDoctorReport({ version, capabilities, features, storage }: DoctorReport): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`, "host capabilities:"];
   for (const name of HOST_CAPABILITIES) {
     lines.push(`  ${name}: ${capabilities[name] ? "present" : "absent"}`);
   }
+  if (features !== undefined) {
+    lines.push("feature flags:");
+    for (const [name, enabled] of Object.entries(features).sort(([left], [right]) => left.localeCompare(right))) {
+      lines.push(`  ${name}: ${enabled ? "on" : "off"}`);
+    }
+  }
+  if (storage !== undefined) {
+    lines.push(storageLine(storage));
+  }
   return lines.join("\n");
 }
 
+function storageLine(storage: DoctorStorageState): string {
+  switch (storage.status) {
+    case "opened":
+      return "recall store: opened";
+    case "unavailable":
+      return `recall store: unavailable (${storage.reason ?? "unknown reason"})`;
+    case "not-opened":
+      return "recall store: not opened (recall is off, nothing was stored)";
+  }
+}
+
 function usageText(): string {
-  return `/${COMMAND_NAME} ${DOCTOR_ARGUMENT} — report Pi host capabilities and package version`;
+  return `/${COMMAND_NAME} ${DOCTOR_ARGUMENT} — report Pi host capabilities, feature flags and store state`;
+}
+
+/** Live state, or the honest fallback when the runtime cannot answer. */
+function safeReport(deps: DoctorDeps | undefined): { features?: Record<string, boolean>; storage?: DoctorStorageState } {
+  if (deps === undefined) {
+    return {};
+  }
+  let features: Record<string, boolean> | undefined;
+  let storage: DoctorStorageState;
+  try {
+    features = deps.features();
+  } catch {
+    features = undefined;
+  }
+  try {
+    storage = deps.storage();
+  } catch {
+    storage = { status: "not-opened" };
+  }
+  return { ...(features === undefined ? {} : { features }), storage };
 }
 
 /** Register the `code-intelligence` command. Registers a handler only; no I/O here. */
-export function registerDoctorCommand(pi: Pick<ExtensionAPI, "registerCommand">): void {
+export function registerDoctorCommand(
+  pi: Pick<ExtensionAPI, "registerCommand">,
+  deps?: DoctorDeps,
+): void {
   pi.registerCommand(COMMAND_NAME, {
     description: COMMAND_DESCRIPTION,
     handler: async (args, ctx) => {
@@ -71,6 +129,7 @@ export function registerDoctorCommand(pi: Pick<ExtensionAPI, "registerCommand">)
         formatDoctorReport({
           version: readPackageVersion(),
           capabilities: detectHostCapabilities(pi),
+          ...safeReport(deps),
         }),
         "info",
       );

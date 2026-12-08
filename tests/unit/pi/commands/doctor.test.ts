@@ -126,3 +126,81 @@ test("an unknown or missing argument explains the supported arguments", async ()
 test("readPackageVersion reads this package's manifest version", () => {
   assert.match(readPackageVersion(), /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 });
+
+test("formatDoctorReport lists the active feature flags and the recall store state", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false, recall: true, outputShaping: true },
+    storage: { status: "opened" },
+  });
+  const lines = report.split("\n");
+
+  assert.deepEqual(lines.slice(-5), [
+    "feature flags:",
+    "  explore: off",
+    "  outputShaping: on",
+    "  recall: on",
+    "recall store: opened",
+  ]);
+});
+
+test("a store that could not be opened is reported with its reason and no bytes are claimed", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { recall: true },
+    storage: { status: "unavailable", reason: "database-open-failed" },
+  });
+
+  assert.match(report, /^recall store: unavailable \(database-open-failed\)$/m);
+});
+
+test("the recall store line distinguishes a disabled feature from an unavailable store", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { recall: false },
+    storage: { status: "not-opened" },
+  });
+
+  assert.match(report, /^recall store: not opened \(recall is off, nothing was stored\)$/m);
+});
+
+test("the doctor command reports the live feature flags and store state", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: false, recall: true, outputShaping: true }),
+    storage: () => ({ status: "opened" }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.equal(messages.length, 1);
+  assert.match(messages[0] ?? "", /^feature flags:$/m);
+  assert.match(messages[0] ?? "", /^  recall: on$/m);
+  assert.match(messages[0] ?? "", /^recall store: opened$/m);
+});
+
+test("the doctor command never throws when the live state cannot be read", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => {
+      throw new Error("no runtime");
+    },
+    storage: () => {
+      throw new Error("no runtime");
+    },
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.equal(messages.length, 1);
+  assert.match(messages[0] ?? "", /^recall store: not opened/m);
+});
