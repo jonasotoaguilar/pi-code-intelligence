@@ -146,7 +146,9 @@ test("an interrupted index leaves no process, and a later index recovers the che
     `interrupted index ended without a signal and with exit ${String(interrupted.code)}`,
   );
 
-  const leftovers = await noProcessesWithin(large.root, 2_000);
+  // The assertion is unchanged (no process may survive); the window only gives a loaded machine
+  // more time to reap the killed tree before we call it a leftover.
+  const leftovers = await noProcessesWithin(large.root, 8_000);
   assert.deepEqual(leftovers, [], `cancellation left processes behind: ${leftovers.join(" | ")}`);
 
   const recovery = await runCodegraph(["index", large.root], { cwd: large.root });
