@@ -15,9 +15,9 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 ## Tasks
 
-- T1 (S2,S4,S5) SPIKE-03 bash capture on installed Pi 1.8.0 → docs/adrs/0004-bash-capture.md + tests/integration/shell. Commit: pending
-- T2 (S3,S4) SPIKE-02 CodeGraph transport → docs/adrs/0005-codegraph-transport.md + tests/integration/codegraph. Commit: pending
-- T3 (S6,S7) F04 — SQLite migrations + bounded blob store (node:sqlite) → lib/storage + tests/unit/storage. Commit: pending
+- T1 (S2,S4,S5) SPIKE-03 bash capture on installed Pi 1.8.0 → docs/adrs/0004-bash-capture.md + tests/integration/shell. DONE, 22/22 real-host cases, verified by parent. Commit: 345dece
+- T2 (S3,S4) SPIKE-02 CodeGraph transport → docs/adrs/0005-codegraph-transport.md + tests/integration/codegraph. DONE, 22/22, CLI chosen, verified by parent. Commit: bf8fdb0
+- T3 (S6,S7) F04 — SQLite migrations + bounded blob store (node:sqlite) → lib/storage + tests/unit/storage. DONE, 28 tests, 76/76 unit on Node 26 and 22.23.4, verified by parent. Commit: 5084ceb
 - T4 Live pilot (Stage B): blocked until explore + adapters + recall exist and the owner sets a hard budget and attempt cap. Model: opencode-go / deepseek-v4.1-flash, thinking high (from the user's Pi settings).
 
 ## Log
@@ -27,3 +27,4 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 - L3: user: "apruevo el gasto de tokens, tengo configurado deepseek como default en pi, es barato. Asi que comienza con la implementacion" (spend approved in principle; hard budget and attempt cap still to be set before Stage B).
 - L4: user: "los agentes pase a pararlo, reanudalos" — the first SPIKE-02/03 workers died with 0 tool calls when the parent process terminated; relaunched.
+- L5: user: "cuando terminen los subagentes paras, reanudare luego", then "continua". Parent verified all three results (typecheck, 76 unit, 44 integration, 0 boundary violations) and committed them separately; test scripts switched to globs (36c14ba).

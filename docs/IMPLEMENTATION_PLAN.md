@@ -150,7 +150,7 @@ Corrections adopted after reviewing this plan against the installed runtime:
 3. **Storage.** Use the built-in `node:sqlite` rather than a native module; F04 must confirm it is available unflagged on the Node floor (22.19) or raise the floor.
 4. **Pinned toolchain.** TypeScript 7.0.2, `typebox` 1.3.27 (the host's version), Node `>=22.19.0`. These are recorded in `package.json` and the lockfile.
 5. **Benchmark citations** are author-reported results; B01 pins dataset versions and splits before any number is quoted, and model IDs are resolved against the provider rather than assumed.
-6. **Bash exit code.** Hooks receive `isError` and `details.fullOutputPath`, not an exit code (ADR-0003). SPIKE-03 must establish empirically where the exit code is observable before any adapter reports one.
+6. **Bash exit code (resolved by SPIKE-03, [ADR-0004](adrs/0004-bash-capture.md)).** The native structured output includes `exit_code` for completed calls and hooks receive `structuredContent` (ADR-0003), so no wrapper is needed. Timeout and abort reach `tool_result` as errors without structured status; adapters report exit status as unknown whenever the field is absent.
 
 ## 12. Early evidence gate (G0)
 
@@ -182,3 +182,9 @@ First screen: 8 tasks x 4 arms = 32 runs, one per cell. This is a screen, not a 
 **Provisional decision rules (owner to approve):** zero optimizer-caused invariant violations; at least 10% better cost per verified success or latency per successful task, without material loss in the other metric and not driven by one outlier. Attribution compares A to B to C to D: keep only the parts that win, and narrow or stop only the affected feature on a no-go. An inconclusive result promotes no default.
 
 **SPIKE-03 pass criteria:** on the pinned host, fixtures prove status and completeness for supported commands (exit 0, 1, 127; no output; large output across the display, structured and spill limits; spill failure; timeout; cancellation; multi-command, pipeline, redirect and parallel scripts; Unicode; concurrent calls; Codemode), execution count and side effects match native Pi, and unknown or partial results are labeled as such.
+
+Corrections from SPIKE-02 and SPIKE-03 (the section 12 gate is unchanged):
+
+7. **CodeGraph transport is the CLI, not MCP.** `explore` and `node` have no JSON mode, so our `explore` composes `query`, `context`, `callers`, `callees` and `impact` plus local reads; prose is never parsed into edges. Readiness comes from `status --json` `initialized` (it exits 0 on an unindexed project). Sync before a query when `status` reports pending changes, a non-complete index or a rebuild in progress, because `query` serves deleted or renamed symbols until then. Every returned range is checked against current bytes before it becomes a `SourceRef`.
+8. **Bash facts.** `structuredContent.exit_code` is present and correct for every completed call and absent when the tool throws (timeout, abort); `details.truncation` is display-only and does not mean data loss.
+9. **Test runner.** Unit and integration scripts use globs because `node --test <dir>` fails on Node 22.
