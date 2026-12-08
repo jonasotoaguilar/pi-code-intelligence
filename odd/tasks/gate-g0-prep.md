@@ -12,8 +12,8 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 ## Tasks
 
-- T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. Commit: pending
-- T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. Commit: pending
+- T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. DONE, verified by parent (700 unit, 106 integration, dry-run exit 0, live refusals exit 2). Commit: 510c27a
+- T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. DONE, verified by parent (23 compat pass, 23 skip cleanly without checkout). Verdict: same-name read/grep replacement UNSAFE on Gentle Shell today. Commit: 7eff289
 
 ## Log
 
