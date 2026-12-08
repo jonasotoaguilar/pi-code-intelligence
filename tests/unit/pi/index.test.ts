@@ -46,6 +46,12 @@ async function enableGateArms(agentDir: string): Promise<void> {
   await writeFile(path, JSON.stringify({ features: { recall: true, outputShaping: true } }), "utf8");
 }
 
+async function enableExplore(agentDir: string): Promise<void> {
+  const path = join(agentDir, "code-intelligence", "config.json");
+  await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+  await writeFile(path, JSON.stringify({ features: { explore: true } }), "utf8");
+}
+
 interface RegisteredTool {
   name: string;
   execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<Record<string, unknown>>;
@@ -88,6 +94,44 @@ describe("extension wiring", () => {
     assert.match(notifications.at(-1) ?? "", /^recall store: not opened \(recall is off, nothing was stored\)$/m);
     assert.match(notifications.at(-1) ?? "", /^  recall: off$/m);
     assert.equal(await exists(join(cwd, "code-intelligence")), false);
+  });
+
+  test("with the explore arm off no explore tool appears", async () => {
+    const { host, ctx } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      [],
+    );
+  });
+
+  test("with the explore arm on the explore tool is registered once, read-only and gated", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      ["explore"],
+    );
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    assert.match(String((tool as unknown as { description: string }).description), /Find code implementations/);
+    const parameters = (tool as unknown as { parameters: { required?: string[]; properties?: Record<string, unknown> } }).parameters;
+    assert.deepEqual(parameters.required, ["query"]);
+    assert.deepEqual(Object.keys(parameters.properties ?? {}).sort(), ["query", "scope"]);
+
+    // A second session start must not register the tool twice.
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "explore").length, 1);
+  });
+
+  test("doctor states the explore flag without probing when explore is off", async () => {
+    const { host, ctx, notifications } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^  explore: off$/m);
+    assert.match(notifications.at(-1) ?? "", /^explore: off \(flag off; provider not probed\)$/m);
   });
 
   test("with recall on, a truncated display gains one recall line and the tool returns the stored lines", async () => {

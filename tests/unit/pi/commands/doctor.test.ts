@@ -7,6 +7,7 @@ import {
   formatDoctorReport,
   readPackageVersion,
   registerDoctorCommand,
+  type DoctorExploreState,
 } from "../../../../lib/pi/commands/doctor.ts";
 import {
   detectHostCapabilities,
@@ -202,5 +203,81 @@ test("the doctor command never throws when the live state cannot be read", async
   await handler(DOCTOR_ARGUMENT, ctx);
 
   assert.equal(messages.length, 1);
+  assert.match(messages[0] ?? "", /^recall store: not opened/m);
+});
+
+test("formatDoctorReport states explore off without probing a provider", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    explore: { enabled: false },
+  });
+  assert.match(report, /^explore: off \(flag off; provider not probed\)$/m);
+  assert.doesNotMatch(report, /explore index/);
+});
+
+test("formatDoctorReport states the explore flag, provider readiness and index state", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: { enabled: true, provider: { status: "ready", indexState: "ready" } },
+  });
+  assert.match(report, /^explore: on \(codegraph: ready; index: ready\)$/m);
+});
+
+test("an unavailable or uninitialized provider is named with its reason", () => {
+  const unavailable: DoctorExploreState = {
+    enabled: true,
+    provider: { status: "unavailable", detail: "codegraph is not installed on PATH" },
+  };
+  const missing: DoctorExploreState = {
+    enabled: true,
+    provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+  };
+  assert.match(
+    formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: unavailable }),
+    /^explore: on \(codegraph: unavailable — codegraph is not installed on PATH\)$/m,
+  );
+  assert.match(
+    formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: missing }),
+    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+  );
+});
+
+test("the doctor command reports live explore state alongside the store", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: true, recall: true, outputShaping: true }),
+    storage: () => ({ status: "opened" }),
+    explore: async () => ({ enabled: true, provider: { status: "ready", indexState: "ready" } }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.match(messages[0] ?? "", /^explore: on \(codegraph: ready; index: ready\)$/m);
+  assert.match(messages[0] ?? "", /^recall store: opened$/m);
+});
+
+test("a doctor explore probe that throws is reported without breaking the report", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: true }),
+    storage: () => ({ status: "not-opened" }),
+    explore: async () => {
+      throw new Error("probe exploded");
+    },
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.match(messages[0] ?? "", /^explore: unknown \(status could not be read\)$/m);
   assert.match(messages[0] ?? "", /^recall store: not opened/m);
 });

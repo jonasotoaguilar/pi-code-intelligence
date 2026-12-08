@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
 import { DEFAULT_CONFIG, type Config } from "../../../../contracts/config.ts";
+import type { CommandRequest, CommandResult } from "../../../../contracts/ports.ts";
 import { openRecallRuntime } from "../../../../lib/pi/recall/runtime.ts";
+import { workspaceIdFor } from "../../../../lib/workspace/identity.ts";
+import { commandResult, scriptedRunner } from "../../workspace/support.ts";
 import { sessionDirectory } from "../../../../lib/context/recall/session-store.ts";
 
 const roots: string[] = [];
@@ -31,16 +34,27 @@ function config(overrides: Partial<Config["output"]> = {}): Config {
 
 const fixedRandom = (seed: number) => () => Uint8Array.of(seed, seed + 1, seed + 2, seed + 3);
 
-async function open(dir: string, options: { sessionId?: string; retainRaw?: boolean; random?: () => Uint8Array } = {}) {
-  const result = openRecallRuntime({
+type Runner = (command: string, request: CommandRequest) => CommandResult | Promise<CommandResult>;
+
+async function open(
+  dir: string,
+  options: {
+    sessionId?: string;
+    retainRaw?: boolean;
+    random?: () => Uint8Array;
+    cwd?: string;
+    runner?: Runner;
+  } = {},
+) {
+  return await openRecallRuntime({
     agentDir: dir,
-    cwd: join(dir, "project"),
+    cwd: options.cwd ?? join(dir, "project"),
     sessionId: options.sessionId ?? "session-a",
     branchId: "branch-1",
     config: config(options.retainRaw === true ? { retainRaw: true } : {}),
     random: options.random ?? fixedRandom(3),
+    ...(options.runner === undefined ? {} : { runner: scriptedRunner(options.runner) }),
   });
-  return result;
 }
 
 describe("openRecallRuntime", () => {
@@ -219,6 +233,106 @@ describe("openRecallRuntime", () => {
     assert.equal(opened.status, "opened");
     if (opened.status !== "opened") return;
     opened.runtime.close();
+    opened.runtime.close();
+  });
+});
+
+describe("workspace identity", () => {
+  test("the workspace id is the canonical checkout identity, not an ad-hoc cwd hash", async () => {
+    const dir = await agentDir();
+    const project = join(dir, "project");
+    await mkdir(project, { recursive: true });
+    const commonDir = join(dir, "git-common");
+    const opened = await open(dir, {
+      cwd: project,
+      runner: (command) =>
+        command === "git"
+          ? commandResult({ stdout: `${project}\n${commonDir}\n${join(dir, "git-dir")}\n` })
+          : commandResult({ exitCode: 1 }),
+    });
+    assert.equal(opened.status, "opened");
+    if (opened.status !== "opened") return;
+
+    assert.equal(opened.runtime.scope.workspaceId, workspaceIdFor(project, commonDir));
+    const record = opened.runtime.storage.workspaces.byId(opened.runtime.scope.workspaceId);
+    assert.equal(record.status, "found");
+    if (record.status === "found") {
+      assert.equal(record.value.root, project);
+      assert.equal(record.value.gitCommonDir, commonDir);
+    }
+    opened.runtime.close();
+  });
+
+  test("two linked worktrees are two workspaces even with identical content", async () => {
+    const dir = await agentDir();
+    const first = join(dir, "alpha");
+    const second = join(dir, "beta");
+    const commonDir = join(dir, "git-common");
+    await mkdir(first, { recursive: true });
+    await mkdir(second, { recursive: true });
+    for (const path of [first, second]) {
+      await writeFile(join(path, "session.ts"), "export const a = 1;\n", "utf8");
+    }
+    const runnerFor = (root: string): Runner => (command) =>
+      command === "git"
+        ? commandResult({ stdout: `${root}\n${commonDir}\n${join(dir, "git-dir")}\n` })
+        : commandResult({ exitCode: 1 });
+
+    const alpha = await open(dir, { cwd: first, sessionId: "session-alpha", runner: runnerFor(first) });
+    const beta = await open(dir, { cwd: second, sessionId: "session-beta", runner: runnerFor(second) });
+    assert.equal(alpha.status, "opened");
+    assert.equal(beta.status, "opened");
+    if (alpha.status !== "opened" || beta.status !== "opened") return;
+
+    assert.equal(alpha.runtime.scope.workspaceId, workspaceIdFor(first, commonDir));
+    assert.equal(beta.runtime.scope.workspaceId, workspaceIdFor(second, commonDir));
+    assert.notEqual(alpha.runtime.scope.workspaceId, beta.runtime.scope.workspaceId);
+    alpha.runtime.close();
+    beta.runtime.close();
+  });
+
+  test("a root keeps the id it already owns when Git becomes available later", async () => {
+    const dir = await agentDir();
+    const project = join(dir, "project");
+    await mkdir(project, { recursive: true });
+
+    const first = await open(dir, {
+      cwd: project,
+      sessionId: "session-plain",
+      runner: (command) => (command === "git" ? commandResult({ exitCode: 128 }) : commandResult({ exitCode: 1 })),
+    });
+    assert.equal(first.status, "opened");
+    if (first.status !== "opened") return;
+    const plainId = first.runtime.scope.workspaceId;
+    assert.equal(plainId, workspaceIdFor(project));
+    first.runtime.close();
+
+    const commonDir = join(dir, "git-common");
+    const second = await open(dir, {
+      cwd: project,
+      sessionId: "session-git",
+      runner: (command) =>
+        command === "git"
+          ? commandResult({ stdout: `${project}\n${commonDir}\n${join(dir, "git-dir")}\n` })
+          : commandResult({ exitCode: 1 }),
+    });
+    assert.equal(second.status, "opened");
+    if (second.status !== "opened") return;
+    assert.equal(second.runtime.scope.workspaceId, plainId, "the stored root keeps its identity");
+    second.runtime.close();
+  });
+
+  test("outside a Git repository the identity is still the canonical directory", async () => {
+    const dir = await agentDir();
+    const project = join(dir, "project");
+    await mkdir(project, { recursive: true });
+    const opened = await open(dir, {
+      cwd: project,
+      runner: (command) => (command === "git" ? commandResult({ exitCode: 128, stderr: "not a git repository" }) : commandResult({ exitCode: 1 })),
+    });
+    assert.equal(opened.status, "opened");
+    if (opened.status !== "opened") return;
+    assert.equal(opened.runtime.scope.workspaceId, workspaceIdFor(project));
     opened.runtime.close();
   });
 });

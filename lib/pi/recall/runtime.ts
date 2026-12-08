@@ -1,10 +1,9 @@
 import { mkdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import type { Config } from "../../../contracts/config.ts";
-import type { StorageScope } from "../../../contracts/ports.ts";
+import type { CommandRunner, StorageScope } from "../../../contracts/ports.ts";
 import { createRecallIdAllocator } from "../../context/recall/ids.ts";
-import { sha256Hex } from "../../context/recall/hash.ts";
 import { createRecallService, type RecallService } from "../../context/recall/service.ts";
 import {
   createSessionBlobStore,
@@ -12,6 +11,8 @@ import {
   type SessionSweepReport,
 } from "../../context/recall/session-store.ts";
 import { openStorage, type OpenedStorage } from "../../storage/index.ts";
+import { createCommandRunner } from "../../providers/exec.ts";
+import { resolveWorkspaceIdentity, workspaceIdFor } from "../../workspace/identity.ts";
 
 /**
  * Composition of the session recall runtime: one SQLite database for captured result rows, one
@@ -66,20 +67,11 @@ export interface OpenRecallRuntimeInput {
   sessionId: string;
   branchId: string;
   config: Config;
-  /** Injected in tests so ids are deterministic. */
+  /** Injected in tests so ids are deterministic and no process is started. */
   random?: () => Uint8Array;
   now?: () => Date;
-}
-
-/** Workspace id from the canonical checkout root: the same path is always one workspace. */
-export function workspaceIdFor(cwd: string): string {
-  let root = cwd;
-  try {
-    root = realpathSync(cwd);
-  } catch {
-    // An unresolvable cwd is still a stable string; the store's unique root check stays in SQLite.
-  }
-  return `ws-${sha256Hex(new Uint8Array(Buffer.from(root, "utf8"))).slice(0, 32)}`;
+  /** Process runner used to resolve the Git identity; defaults to the real one. */
+  runner?: CommandRunner;
 }
 
 function canonicalRoot(cwd: string): string {
@@ -90,7 +82,29 @@ function canonicalRoot(cwd: string): string {
   }
 }
 
-export function openRecallRuntime(input: OpenRecallRuntimeInput): OpenRecallRuntimeResult {
+/**
+ * Workspace identity comes from `lib/workspace/identity.ts` so `explore` and `recall` agree on it:
+ * the id hashes the canonical checkout root and the shared Git common directory. A cwd that
+ * cannot be resolved falls back to its absolute path, which keeps the row stable without inventing
+ * a checkout.
+ */
+async function resolveIdentity(
+  cwd: string,
+  runner: CommandRunner,
+): Promise<{ id: string; root: string; gitCommonDir?: string; gitDir?: string; head?: string }> {
+  try {
+    const resolution = await resolveWorkspaceIdentity({ cwd, runner });
+    if (resolution.status === "resolved") {
+      return resolution.workspace;
+    }
+  } catch {
+    // An identity failure must not make the recall store unavailable; the directory is enough.
+  }
+  const root = canonicalRoot(resolve(cwd));
+  return { id: workspaceIdFor(root), root };
+}
+
+export async function openRecallRuntime(input: OpenRecallRuntimeInput): Promise<OpenRecallRuntimeResult> {
   const root = join(input.agentDir, "code-intelligence", "recall");
   const paths: RecallRuntimePaths = {
     root,
@@ -118,14 +132,25 @@ export function openRecallRuntime(input: OpenRecallRuntimeInput): OpenRecallRunt
   }
   const storage = opened.storage;
 
+  const resolved = await resolveIdentity(input.cwd, input.runner ?? createCommandRunner());
+  // A canonical root is owned by exactly one id. If Git availability changed since this root was
+  // first stored, the stored id wins so the rows already written for it stay readable.
+  const stored = storage.workspaces.byRoot(resolved.root);
+  const identity = stored.status === "found" ? { ...resolved, id: stored.value.id } : resolved;
   const scope: RecallScope = {
-    workspaceId: workspaceIdFor(input.cwd),
+    workspaceId: identity.id,
     sessionId: input.sessionId,
     branchId: input.branchId,
   };
 
   // Provenance rows are prerequisites: tool results reference both.
-  const workspace = storage.workspaces.register({ id: scope.workspaceId, root: canonicalRoot(input.cwd) });
+  const workspace = storage.workspaces.register({
+    id: scope.workspaceId,
+    root: identity.root,
+    ...(identity.gitCommonDir === undefined ? {} : { gitCommonDir: identity.gitCommonDir }),
+    ...(identity.gitDir === undefined ? {} : { gitDir: identity.gitDir }),
+    ...(identity.head === undefined ? {} : { head: identity.head }),
+  });
   if (workspace.status !== "found") {
     storage.close();
     return { status: "unavailable", reason: "workspace-registration-failed", detail: workspace.status };

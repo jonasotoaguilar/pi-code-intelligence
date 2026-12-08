@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import type { IndexState } from "../../../contracts/evidence.ts";
 import {
   detectHostCapabilities,
   HOST_CAPABILITIES,
@@ -44,23 +45,67 @@ export interface DoctorStorageState {
   reason?: string;
 }
 
+/**
+ * Read-only explore state: whether the flag is on, what a bounded provider probe observed, and
+ * the index state that probe read (`status --json` reports the last indexed state).
+ */
+export interface DoctorExploreState {
+  enabled: boolean;
+  provider?: {
+    status: "ready" | "dirty" | "degraded" | "missing" | "unavailable" | "failed";
+    detail?: string;
+    indexState?: IndexState;
+  };
+}
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
   /** Active gate arms; omitted keeps the report to host capabilities only. */
   features?: Record<string, boolean>;
   storage?: DoctorStorageState;
+  explore?: DoctorExploreState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
 export interface DoctorDeps {
   features(): Record<string, boolean>;
   storage(): DoctorStorageState;
+  /** Optional: a bounded read-only probe of the structural provider. */
+  explore?(cwd: string): DoctorExploreState | Promise<DoctorExploreState>;
+}
+
+function exploreLine(explore: DoctorExploreState | undefined): string {
+  if (explore === undefined) {
+    return "explore: unknown (status could not be read)";
+  }
+  if (!explore.enabled) {
+    return "explore: off (flag off; provider not probed)";
+  }
+  const provider = explore.provider;
+  if (provider === undefined) {
+    return "explore: on (no structural provider configured)";
+  }
+  const label = provider.status === "missing" ? "not-initialized" : provider.status;
+  const index = provider.indexState === undefined ? "" : `; index: ${provider.indexState}`;
+  const detail = provider.detail === undefined ? "" : ` — ${provider.detail}`;
+  return `explore: on (codegraph: ${label}${index}${detail})`;
 }
 
 /** Plain-text doctor report: package version plus one line per documented host capability. */
-export function formatDoctorReport({ version, capabilities, features, storage }: DoctorReport): string {
-  const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`, "host capabilities:"];
+export function formatDoctorReport({
+  version,
+  capabilities,
+  features,
+  storage,
+  explore,
+  exploreUnreadable,
+}: DoctorReport & { exploreUnreadable?: boolean }): string {
+  const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
+  if (explore !== undefined || exploreUnreadable === true) {
+    lines.push(exploreLine(exploreUnreadable === true ? undefined : explore));
+  }
+  lines.push("host capabilities:");
   for (const name of HOST_CAPABILITIES) {
     lines.push(`  ${name}: ${capabilities[name] ? "present" : "absent"}`);
   }
@@ -91,8 +136,15 @@ function usageText(): string {
   return `/${COMMAND_NAME} ${DOCTOR_ARGUMENT} — report Pi host capabilities, feature flags and store state`;
 }
 
+interface SafeReport {
+  features?: Record<string, boolean>;
+  storage?: DoctorStorageState;
+  explore?: DoctorExploreState;
+  exploreUnreadable?: boolean;
+}
+
 /** Live state, or the honest fallback when the runtime cannot answer. */
-function safeReport(deps: DoctorDeps | undefined): { features?: Record<string, boolean>; storage?: DoctorStorageState } {
+async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<SafeReport> {
   if (deps === undefined) {
     return {};
   }
@@ -108,7 +160,20 @@ function safeReport(deps: DoctorDeps | undefined): { features?: Record<string, b
   } catch {
     storage = { status: "not-opened" };
   }
-  return { ...(features === undefined ? {} : { features }), storage };
+  let explore: DoctorExploreState | undefined;
+  let exploreUnreadable = false;
+  try {
+    explore = deps.explore === undefined ? undefined : await deps.explore(cwd);
+  } catch {
+    explore = undefined;
+    exploreUnreadable = true;
+  }
+  return {
+    ...(features === undefined ? {} : { features }),
+    storage,
+    ...(explore === undefined ? {} : { explore }),
+    ...(exploreUnreadable ? { exploreUnreadable } : {}),
+  };
 }
 
 /** Register the `code-intelligence` command. Registers a handler only; no I/O here. */
@@ -129,7 +194,7 @@ export function registerDoctorCommand(
         formatDoctorReport({
           version: readPackageVersion(),
           capabilities: detectHostCapabilities(pi),
-          ...safeReport(deps),
+          ...(await safeReport(deps, ctx.cwd)),
         }),
         "info",
       );
