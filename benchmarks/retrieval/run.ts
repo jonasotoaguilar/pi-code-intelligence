@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { assertTempPath, materializeFixture, run as runCommand, type Materialized } from "./fixture.ts";
-import { QUERIES, fixtureDigest, goldDigest } from "./gold.ts";
+import { QUERIES, HELDOUT_QUERIES, fixtureDigest, goldDigest, heldoutDigest } from "./gold.ts";
 import { abstained, armAExtractions, createArmC, runArmA, runArmB, type Extraction } from "./arms.ts";
 import {
   average,
@@ -26,7 +26,10 @@ import type { ArmOutput, GoldQuery, RetrievedItem } from "./types.ts";
  * arm. Every copy the runner creates is removed before it exits.
  *
  * Usage:
- *   node benchmarks/retrieval/run.ts [--out <dir>] [--warm <n>] [--only <substring>]
+ *   node benchmarks/retrieval/run.ts [--out <dir>] [--warm <n>] [--only <substring>] [--group <corpus>]
+ *
+ * `--group` selects one corpus: `pinned` (the twenty Stage A queries, the default), `heldout`
+ * (the five queries written after the report) or `all`. Corpora are scored separately.
  */
 
 const BUDGET_TOKENS = 2_000;
@@ -71,10 +74,13 @@ interface ArmSummary {
   readonly warmP95: number;
 }
 
-function parseArgs(argv: readonly string[]): { out: string; warm: number; only?: string } {
+type Corpus = "pinned" | "heldout" | "all";
+
+function parseArgs(argv: readonly string[]): { out: string; warm: number; only?: string; group: Corpus } {
   let out: string | undefined;
   let warm = DEFAULT_WARM_RUNS;
   let only: string | undefined;
+  let group: Corpus = "pinned";
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
@@ -91,12 +97,25 @@ function parseArgs(argv: readonly string[]): { out: string; warm: number; only?:
     if (arg === "--only" && value !== undefined) {
       only = value;
       index += 1;
+      continue;
+    }
+    if (arg === "--group" && value !== undefined) {
+      if (value === "pinned" || value === "heldout" || value === "all") {
+        group = value;
+      } else {
+        throw new Error(`unknown --group ${value}; expected pinned, heldout or all`);
+      }
+      index += 1;
     }
   }
   const outDir = out === undefined ? mkdtempSync(join(tmpdir(), "pi-t8-retrieval-")) : resolve(out);
   assertTempPath(outDir);
   mkdirSync(outDir, { recursive: true });
-  return { out: outDir, warm: Number.isFinite(warm) && warm >= 1 ? Math.floor(warm) : DEFAULT_WARM_RUNS, ...(only === undefined ? {} : { only }) };
+  return { out: outDir, warm: Number.isFinite(warm) && warm >= 1 ? Math.floor(warm) : DEFAULT_WARM_RUNS, ...(only === undefined ? {} : { only }), group };
+}
+
+function corpusQueries(corpus: Corpus): readonly GoldQuery[] {
+  return corpus === "heldout" ? HELDOUT_QUERIES : corpus === "all" ? [...QUERIES, ...HELDOUT_QUERIES] : QUERIES;
 }
 
 function sameItems(left: readonly RetrievedItem[], right: readonly RetrievedItem[]): boolean {
@@ -292,7 +311,8 @@ async function coldStratum(
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const queries = args.only === undefined ? QUERIES : QUERIES.filter((query) => query.id.includes(args.only ?? ""));
+  const corpus = corpusQueries(args.group);
+  const queries = args.only === undefined ? corpus : corpus.filter((query) => query.id.includes(args.only ?? ""));
   if (queries.length === 0) {
     throw new Error(`no query matches --only ${String(args.only)}`);
   }
@@ -452,6 +472,8 @@ async function main(): Promise<void> {
       environment,
       fixtureDigest: fixtureDigest(),
       goldDigest: goldDigest(),
+      heldoutDigest: heldoutDigest(),
+      corpus: args.group,
       budgetTokens: BUDGET_TOKENS,
       warmRunsPerQuery: args.warm,
       queries: queries.length,
@@ -631,6 +653,8 @@ async function main(): Promise<void> {
     `- git: ${environment.git}`,
     `- fixture sha256: ${fixtureDigest()}`,
     `- gold sha256: ${goldDigest()}`,
+    `- held-out sha256: ${heldoutDigest()}`,
+    `- corpus: ${args.group}`,
     `- token budget: ${String(BUDGET_TOKENS)} estimated tokens (bytes/4) per arm and query`,
     `- warm runs per query per arm: ${String(args.warm)}; cold index builds: ${String(coldIndexBuilds)}`,
     `- runner wall time: ${String(Math.round(wallMs / 1000))} s`,
@@ -686,7 +710,7 @@ async function main(): Promise<void> {
   writeFileSync(
     join(args.out, "manifest.json"),
     `${JSON.stringify(
-      { environment, fixtureDigest: fixtureDigest(), goldDigest: goldDigest(), wallMs, queries: queries.length, warmRunsPerQuery: args.warm },
+      { environment, fixtureDigest: fixtureDigest(), goldDigest: goldDigest(), heldoutDigest: heldoutDigest(), corpus: args.group, wallMs, queries: queries.length, warmRunsPerQuery: args.warm },
       null,
       2,
     )}\n`,

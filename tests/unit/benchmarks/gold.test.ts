@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { FIXTURE_DIR, fixtureFileList } from "../../../benchmarks/retrieval/fixture.ts";
-import { QUERIES } from "../../../benchmarks/retrieval/gold.ts";
+import { QUERIES, HELDOUT_QUERIES, ALL_QUERIES } from "../../../benchmarks/retrieval/gold.ts";
 
 /**
  * The gold corpus cannot rot: every range is checked against the fixture bytes, every anchor must
@@ -19,10 +19,19 @@ function lines(relativePath: string): string[] {
 const FILES = new Set(fixtureFileList());
 
 describe("gold corpus shape", () => {
-  it("has 16 to 20 queries with distinct ids", () => {
+  it("has 16 to 20 pinned queries with distinct ids", () => {
     assert.ok(QUERIES.length >= 16 && QUERIES.length <= 20, `expected 16-20 queries, found ${String(QUERIES.length)}`);
-    const ids = new Set(QUERIES.map((query) => query.id));
-    assert.equal(ids.size, QUERIES.length);
+    const ids = new Set(ALL_QUERIES.map((query) => query.id));
+    assert.equal(ids.size, ALL_QUERIES.length);
+  });
+
+  it("keeps a separate five-query held-out corpus", () => {
+    assert.equal(HELDOUT_QUERIES.length, 5);
+    assert.ok(HELDOUT_QUERIES.every((query) => query.id.startsWith("h")), "held-out ids are marked");
+    assert.ok(
+      HELDOUT_QUERIES.some((query) => query.expectAbstain),
+      "the held-out group keeps a no-gold case",
+    );
   });
 
   it("covers every task group the fixture was built for", () => {
@@ -54,7 +63,7 @@ describe("gold corpus shape", () => {
   });
 
   it("states a rationale for every query and has gold where abstention is not expected", () => {
-    for (const query of QUERIES) {
+    for (const query of ALL_QUERIES) {
       assert.ok(query.rationale.trim().length >= 40, `${query.id} needs a real rationale`);
       assert.ok(query.query.trim().length > 0);
       if (!query.expectAbstain) {
@@ -66,7 +75,7 @@ describe("gold corpus shape", () => {
 
 describe("gold ranges are verified against the fixture bytes", () => {
   it("names only files that exist in the committed fixture", () => {
-    for (const query of QUERIES) {
+    for (const query of ALL_QUERIES) {
       for (const range of [...query.gold]) {
         assert.ok(FILES.has(range.file), `${query.id} points at a missing file: ${range.file}`);
       }
@@ -77,7 +86,7 @@ describe("gold ranges are verified against the fixture bytes", () => {
   });
 
   it("keeps every range inside its file and its anchor inside the range", () => {
-    for (const query of QUERIES) {
+    for (const query of ALL_QUERIES) {
       for (const range of query.gold) {
         const file = lines(range.file);
         assert.ok(range.startLine >= 1, `${query.id}: startLine below 1 in ${range.file}`);
@@ -96,7 +105,7 @@ describe("gold ranges are verified against the fixture bytes", () => {
   });
 
   it("verifies that every relation names a real caller symbol at its caller range", () => {
-    for (const query of QUERIES) {
+    for (const query of ALL_QUERIES) {
       for (const relation of query.relations) {
         const file = lines(relation.callerFile);
         const body = file.slice(relation.callerStartLine - 1, relation.callerEndLine).join("\n");
@@ -112,7 +121,7 @@ describe("gold ranges are verified against the fixture bytes", () => {
   });
 
   it("points every impact query at a real relation set", () => {
-    for (const query of QUERIES.filter((candidate) => candidate.group === "impact")) {
+    for (const query of ALL_QUERIES.filter((candidate) => candidate.group === "impact")) {
       assert.ok(query.relations.length > 0, `${query.id} is an impact query without verified relations`);
     }
   });

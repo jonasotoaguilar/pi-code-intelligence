@@ -458,6 +458,140 @@ export const QUERIES: readonly GoldQuery[] = [
   },
 ];
 
+/**
+ * Held-out corpus: five queries written after the Stage A report, never used to tune a rule.
+ * They keep the same gold discipline (verified range, anchor inside the range, a rationale) and
+ * a different mix of shapes from the pinned twenty, so an improvement here is not a re-fit to
+ * the original corpus. The runner scores them on their own (`--group heldout`).
+ */
+export const HELDOUT_QUERIES: readonly GoldQuery[] = [
+  {
+    id: "h01-qualified-method",
+    group: "locate",
+    query: "TokenStore.put",
+    rationale:
+      "A qualified method name: the contract declares it and the in-memory store implements it in " +
+      "an object literal. Both ranges are the authoritative evidence for `TokenStore.put`.",
+    gold: [
+      { file: "contracts/session.ts", startLine: 9, endLine: 9, anchor: "put(token: string): void;" },
+      {
+        file: "src/session/token-store.ts",
+        startLine: 7,
+        endLine: 9,
+        anchor: "put(token: string): void {",
+      },
+    ],
+    relations: [],
+    distractors: [],
+    expectAbstain: false,
+  },
+  {
+    id: "h02-identifier-in-question",
+    group: "natural-language",
+    query: "Within the gateway, which file defines the function rotateToken and how is it implemented?",
+    rationale:
+      "The question names one identifier (`rotateToken`); the answer is its definition, not the " +
+      "generic words of the question and not the files that import it.",
+    gold: [
+      {
+        file: "src/session/token.ts",
+        startLine: 7,
+        endLine: 11,
+        anchor: "export function rotateToken(token: string): string {",
+      },
+    ],
+    relations: [],
+    distractors: [],
+    expectAbstain: false,
+  },
+  {
+    id: "h03-literal-audit-tag",
+    group: "literal",
+    query: '"x-gw-audit/1"',
+    rationale:
+      "An on-disk wire tag with a slash and a hyphen: it is a constant, not a symbol name, and it " +
+      "is declared once in src/audit/format.ts.",
+    gold: [
+      {
+        file: "src/audit/format.ts",
+        startLine: 4,
+        endLine: 4,
+        anchor: 'export const AUDIT_TAG = "x-gw-audit/1";',
+      },
+    ],
+    relations: [],
+    distractors: [],
+    expectAbstain: false,
+  },
+  {
+    id: "h04-caller-question-aliased",
+    group: "impact",
+    query: "Who calls refreshSession?",
+    rationale:
+      "The same four real call edges as q09: three production callers and the test that imports " +
+      "the function under the alias `refresh`. The aliased call is verified source evidence even " +
+      "though the graph does not resolve it.",
+    gold: [
+      requireSession,
+      refreshHandler,
+      {
+        file: "src/legacy/compat.ts",
+        startLine: 5,
+        endLine: 7,
+        anchor: "export function legacyRefresh(state: SessionState): SessionState {",
+      },
+      { file: "tests/session/refresh.test.ts", startLine: 4, endLine: 8, anchor: 'it("refreshes a valid session", () => {' },
+    ],
+    relations: [
+      {
+        callerFile: "src/server/middleware.ts",
+        callerStartLine: 10,
+        callerEndLine: 16,
+        callerSymbol: "requireSession",
+        calleeSymbol: "refreshSession",
+      },
+      {
+        callerFile: "src/gateway/handlers.ts",
+        callerStartLine: 7,
+        callerEndLine: 10,
+        callerSymbol: "refreshHandler",
+        calleeSymbol: "refreshSession",
+      },
+      {
+        callerFile: "src/legacy/compat.ts",
+        callerStartLine: 5,
+        callerEndLine: 7,
+        callerSymbol: "legacyRefresh",
+        calleeSymbol: "refreshSession",
+      },
+      {
+        callerFile: "tests/session/refresh.test.ts",
+        callerStartLine: 4,
+        callerEndLine: 8,
+        callerSymbol: "refreshes a valid session",
+        calleeSymbol: "refreshSession",
+      },
+    ],
+    distractors: [],
+    expectAbstain: false,
+  },
+  {
+    id: "h05-no-gold-oauth",
+    group: "no-gold",
+    query: "Where is the OAuth device grant implemented?",
+    rationale:
+      "The fixture has no OAuth or device-grant code, so any evidence returned is a false positive " +
+      "and the correct answer is an explicit abstention.",
+    gold: [],
+    relations: [],
+    distractors: [],
+    expectAbstain: true,
+  },
+];
+
+/** Every query the benchmark knows, pinned corpus first, held-out corpus second. */
+export const ALL_QUERIES: readonly GoldQuery[] = [...QUERIES, ...HELDOUT_QUERIES];
+
 /** Stable hash of the whole fixture: sorted relative paths plus bytes, in that order. */
 export function fixtureDigest(): string {
   const hash = createHash("sha256");
@@ -473,6 +607,11 @@ export function fixtureDigest(): string {
 /** Stable hash of the gold corpus, so a report can name the exact evidence it scored against. */
 export function goldDigest(): string {
   return createHash("sha256").update(JSON.stringify(QUERIES)).digest("hex");
+}
+
+/** Stable hash of the held-out corpus, scored separately from the pinned twenty. */
+export function heldoutDigest(): string {
+  return createHash("sha256").update(JSON.stringify(HELDOUT_QUERIES)).digest("hex");
 }
 
 export function queryById(id: string): GoldQuery | undefined {

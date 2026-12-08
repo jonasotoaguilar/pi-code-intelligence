@@ -12,7 +12,13 @@ node benchmarks/retrieval/run.ts --warm 10 --out "$(mktemp -d)/retrieval"
 
 `--out` defaults to a fresh temp directory; the runner writes `results.jsonl`, `report.md` and
 `manifest.json` there and prints the report. `--only <substring>` narrows the run to matching
-query ids, and `--warm <n>` sets the warm repetitions per query (default 10).
+query ids, `--warm <n>` sets the warm repetitions per query (default 10), and `--group` selects
+one corpus: `pinned` (the twenty Stage A queries, the default), `heldout` (the five queries
+written after the Stage A report) or `all`. Corpora are always scored separately.
+
+```bash
+node benchmarks/retrieval/run.ts --group heldout --warm 10 --out "$(mktemp -d)/heldout"
+```
 
 The runner only ever measures disposable copies of `benchmarks/fixtures/retrieval-repo` created
 with `mkdtemp` under the OS temp directory, behind `assertTempPath`. It never reads, indexes or
@@ -38,7 +44,8 @@ config, JSON and Markdown) built for this measurement, per BENCHMARKS §2:
 
 ## Gold
 
-`gold.ts` holds 20 queries across the BENCHMARKS §2 groups (locate, literal, flow, impact,
+`gold.ts` holds the pinned 20 queries plus a separate `HELDOUT_QUERIES` group of five written
+after the Stage A report and never used to tune a rule. The pinned queries cover the BENCHMARKS §2 groups (locate, literal, flow, impact,
 code2test, ambiguous symbol, config/protocol string, stack trace, natural language, no-gold) and
 each query states why its evidence is the answer. Every range is a file plus inclusive lines and
 an anchor string. `tests/unit/benchmarks/gold.test.ts` re-reads the fixture bytes and fails if a
