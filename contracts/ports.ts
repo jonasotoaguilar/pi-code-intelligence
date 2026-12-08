@@ -1,3 +1,22 @@
+import type {
+  EvidenceOutcome,
+  ImpactQuery,
+  IndexStatus,
+  Outcome,
+  ProviderCapabilities,
+  ProviderOpenResult,
+  RelationQuery,
+  SourceReadOutcome,
+  SourceRef,
+  SourceRequest,
+  SymbolQuery,
+  SyncResult,
+  TextCapabilities,
+  TextSearchQuery,
+  UnsupportedOutcome,
+} from "./evidence.ts";
+import type { RequestContext } from "./workspace.ts";
+
 /**
  * Narrow storage ports the core may depend on.
  *
@@ -231,3 +250,78 @@ export interface StorageOptions {
 export type StorageOpenResult =
   | { status: "opened"; storage: StoragePort; report: StorageReport }
   | { status: "unavailable"; reason: string; detail?: string };
+
+// ---------------------------------------------------------------------------
+// Provider ports
+// ---------------------------------------------------------------------------
+
+/**
+ * One controlled external process: an explicit command, an argument array, an
+ * explicit cwd and a bound. No shell, no ambient cwd, no inherited `GIT_*`.
+ */
+export interface CommandRequest {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly maxOutputBytes?: number;
+  /** Added on top of the runner's minimal inherited environment. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface CommandResult {
+  /** `null` when the process was killed or never started. */
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly truncated: boolean;
+  /** Spawn failure code such as `ENOENT` when the binary is absent. */
+  readonly spawnErrorCode?: string;
+}
+
+/** Injected so providers are testable with a fake runner and killable for real. */
+export interface CommandRunner {
+  run(command: string, request: CommandRequest): Promise<CommandResult>;
+}
+
+/** Structural graph provider (CodeGraph CLI in the current transport). */
+export interface StructuralProvider {
+  capabilities(): ProviderCapabilities;
+  /** Classifies the index state; never initializes a project on its own. */
+  open(ctx: RequestContext): Promise<ProviderOpenResult>;
+  search(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome>;
+  inspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome>;
+  relationships(ctx: RequestContext, query: RelationQuery): Promise<EvidenceOutcome>;
+  impact(ctx: RequestContext, query: ImpactQuery): Promise<EvidenceOutcome>;
+  status(ctx: RequestContext): Promise<Outcome<IndexStatus>>;
+  synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>>;
+  /** No transport here can export a consistent snapshot; typed unsupported. */
+  snapshot(ctx: RequestContext): Promise<UnsupportedOutcome>;
+  close(): Promise<void>;
+}
+
+/** Exact text search (ripgrep) with its native no-match semantics preserved. */
+export interface TextSearchProvider {
+  capabilities(): TextCapabilities;
+  search(ctx: RequestContext, query: TextSearchQuery): Promise<EvidenceOutcome>;
+  close(): Promise<void>;
+}
+
+/** Authoritative current bytes with scope checks and line/hash verification. */
+export interface SourceReadOptions {
+  /** Maximum range size; a longer range is reported as `partial`, never silently cut. */
+  readonly maxLines?: number;
+}
+
+export interface SourceProvider {
+  readSource(
+    ctx: RequestContext,
+    request: SourceRequest,
+    options?: SourceReadOptions,
+  ): Promise<SourceReadOutcome>;
+}
+

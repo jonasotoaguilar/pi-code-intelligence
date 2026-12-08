@@ -1,0 +1,584 @@
+/**
+ * CodeGraph CLI provider (ADR-0005).
+ *
+ * The provider speaks JSON subcommands only, syncs before a query when
+ * `status --json` reports work, treats "rebuild in progress" as staleness
+ * rather than an error, validates every payload before use, and verifies every
+ * returned range against current bytes before publishing a SourceRef.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  commandResult,
+  contextFor,
+  makeTempTree,
+  record,
+  scriptedRunner,
+  sha256Hex,
+  type ScriptedRunner,
+} from "../workspace/support.ts";
+import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
+
+const FORMAT = `export class Format {
+  static Price(cents: number): string {
+    return (cents / 100).toFixed(2);
+  }
+}
+
+export function report(cents: number): string {
+  const rendered = Format.Price(cents);
+  return \`Total: \${rendered}\`;
+}
+`;
+
+const REPORT_NODE = {
+  id: "function:report",
+  kind: "function",
+  name: "report",
+  qualifiedName: "report",
+  filePath: "src/format.ts",
+  language: "typescript",
+  startLine: 7,
+  endLine: 10,
+  startColumn: 1,
+  endColumn: 2,
+  signature: "(cents: number): string",
+  isExported: true,
+};
+
+const PRICE_DEFINITION = {
+  id: "method:Format.Price",
+  name: "Price",
+  kind: "method",
+  filePath: "src/format.ts",
+  startLine: 2,
+  qualifiedName: "Format.Price",
+  language: "typescript",
+};
+
+interface StatusInit {
+  initialized?: boolean;
+  pending?: { added: number; modified: number; removed: number };
+  rebuildInProgress?: boolean;
+  state?: string;
+  languages?: string[];
+  reindexRecommended?: boolean;
+  parseErrors?: number;
+}
+
+function statusPayload(init: StatusInit = {}): string {
+  return JSON.stringify({
+    initialized: init.initialized ?? true,
+    version: "1.6.5",
+    projectPath: "/tmp/project",
+    lastIndexed: "2026-01-01T00:00:00.000Z",
+    fileCount: 1,
+    nodeCount: 2,
+    edgeCount: 1,
+    languages: init.languages ?? ["typescript"],
+    pendingChanges: init.pending ?? { added: 0, modified: 0, removed: 0 },
+    rebuildInProgress: init.rebuildInProgress ?? false,
+    index: {
+      builtWithVersion: "1.6.5",
+      state: init.state ?? "complete",
+      reindexRecommended: init.reindexRecommended ?? false,
+      filesWithParseErrors: init.parseErrors ?? 0,
+      filesNeedingReindex: 0,
+    },
+  });
+}
+
+function queryPayload(nodes: readonly Record<string, unknown>[]): string {
+  return JSON.stringify(nodes.map((node) => ({ node, score: 1 })));
+}
+
+function relationPayload(direction: "callers" | "callees"): string {
+  const entry = {
+    id: "function:report",
+    name: "report",
+    kind: "function",
+    filePath: "src/format.ts",
+    startLine: 7,
+    relationships: ["calls"],
+    lines: [8],
+    recursive: false,
+  };
+  return JSON.stringify({
+    symbol: "Format.Price",
+    targets: [PRICE_DEFINITION],
+    ambiguous: false,
+    aggregation: "definition",
+    filteredOut: false,
+    definitions: [
+      {
+        definition: PRICE_DEFINITION,
+        roots: ["method:Format.Price"],
+        [direction]: [entry],
+        edges: [
+          {
+            source: direction === "callers" ? "function:report" : "method:Format.Price",
+            target: direction === "callers" ? "method:Format.Price" : "function:report",
+            kind: "calls",
+            metadata: { confidence: 1, resolvedBy: "qualified-name", refName: "Format.Price" },
+            line: 8,
+            column: 20,
+          },
+        ],
+        total: 1,
+        limit: 10,
+        truncated: false,
+      },
+    ],
+    total: 1,
+    limit: 10,
+    truncated: false,
+  });
+}
+
+function impactPayload(): string {
+  return JSON.stringify({
+    symbol: "Format.Price",
+    depth: 2,
+    targets: [PRICE_DEFINITION],
+    ambiguous: false,
+    definitions: [
+      {
+        definition: PRICE_DEFINITION,
+        roots: ["method:Format.Price"],
+        nodeCount: 2,
+        edgeCount: 1,
+        affected: [{ id: "function:report", name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 }],
+        edges: [{ source: "method:Format.Price", target: "function:report", kind: "calls", line: 8, column: 20 }],
+      },
+    ],
+    nodeCount: 2,
+    edgeCount: 1,
+    affected: [{ id: "function:report", name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 }],
+    truncated: false,
+  });
+}
+
+type Verb = "status" | "query" | "callers" | "callees" | "impact" | "sync" | "init";
+
+/** Answers each CLI verb from a mutable table and records the exact calls. */
+function cliRunner(answers: Partial<Record<Verb, () => ReturnType<typeof commandResult>>>): ScriptedRunner {
+  return scriptedRunner((_command, request) => {
+    const [verb] = request.args;
+    const answer = verb === undefined ? undefined : answers[verb as Verb];
+    if (answer === undefined) {
+      throw new Error(`unexpected codegraph call: ${request.args.join(" ")}`);
+    }
+    return answer();
+  });
+}
+
+function verbOf(runner: ScriptedRunner, index: number): string | undefined {
+  return runner.calls[index]?.request.args[0];
+}
+
+test("capabilities are honest about the transport", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const provider = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ stdout: statusPayload() }) }),
+    });
+
+    assert.deepEqual(provider.capabilities(), {
+      search: true,
+      inspect: true,
+      relationships: true,
+      impact: true,
+      sync: true,
+      consistentSnapshot: false,
+      cancellation: true,
+      languages: [],
+    });
+
+    await provider.open(contextFor(tree.root));
+    assert.deepEqual(provider.capabilities().languages, ["typescript"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("open classifies a ready index with one status call and never initializes", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({ status: () => commandResult({ stdout: statusPayload() }) });
+    const provider = createCodegraphProvider({ runner });
+    const opened = await provider.open(contextFor(tree.root));
+
+    assert.equal(opened.status, "ready");
+    assert.ok(opened.status === "ready");
+    assert.equal(opened.index.state, "ready");
+    assert.equal(opened.index.counts?.files, 1);
+    assert.deepEqual(opened.index.languages, ["typescript"]);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+    assert.deepEqual(runner.calls[0]?.request.args, ["status", "--json", tree.root]);
+    assert.equal(runner.calls[0]?.request.cwd, tree.root);
+    assert.equal(runner.calls[0]?.command, "codegraph");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("open reports dirty, degraded and missing indexes distinctly", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const dirty = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ stdout: statusPayload({ pending: { added: 0, modified: 1, removed: 0 } }) }) }),
+    });
+    assert.equal((await dirty.open(contextFor(tree.root))).status, "dirty");
+
+    const rebuilding = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ stdout: statusPayload({ rebuildInProgress: true, state: "indexing" }) }) }),
+    });
+    const degraded = await rebuilding.open(contextFor(tree.root));
+    assert.equal(degraded.status, "degraded");
+    assert.ok(degraded.status === "degraded");
+    assert.match(degraded.detail, /rebuild|indexing/);
+
+    const missingRunner = cliRunner({ status: () => commandResult({ stdout: statusPayload({ initialized: false }) }) });
+    const missing = createCodegraphProvider({ runner: missingRunner });
+    const missingOpen = await missing.open(contextFor(tree.root));
+    assert.equal(missingOpen.status, "missing");
+    assert.deepEqual(missingRunner.calls.map((call) => call.request.args[0]), ["status"], "open must never index on its own");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an absent binary is unavailable and an unparseable status is failed", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const absent = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ exitCode: null, spawnErrorCode: "ENOENT" }) }),
+    });
+    const unavailable = await absent.open(contextFor(tree.root));
+    assert.equal(unavailable.status, "unavailable");
+    assert.ok(unavailable.status === "unavailable");
+    assert.match(unavailable.detail, /codegraph/);
+
+    const garbage = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ stdout: "not json at all" }) }),
+    });
+    const failed = await garbage.open(contextFor(tree.root));
+    assert.equal(failed.status, "failed");
+    assert.ok(failed.status === "failed");
+    assert.match(failed.detail, /invalid/i);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("lazy indexing only happens when the option allows it", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let initialized = false;
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized }) }),
+      init: () => {
+        initialized = true;
+        return commandResult({ stdout: "" });
+      },
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true });
+    const opened = await provider.open(contextFor(tree.root));
+
+    assert.equal(opened.status, "ready");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "init", "status"]);
+    assert.deepEqual(runner.calls[1]?.request.args, ["init", "-y", tree.root]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("search verifies every returned range against current bytes", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report", limit: 5 });
+
+    assert.equal(outcome.status, "ok");
+    assert.ok(outcome.status === "ok");
+    assert.equal(outcome.value.items.length, 1);
+    const item = record(outcome.value.items[0]);
+    assert.equal(item["kind"], "symbol");
+    assert.equal(item["name"], "report");
+    assert.equal(item["symbolKind"], "function");
+    assert.equal(item["freshness"], "current");
+    const refs = item["refs"] as Array<Record<string, unknown>>;
+    assert.equal(refs[0]?.["relativePath"], "src/format.ts");
+    assert.equal(refs[0]?.["startLine"], 7);
+    assert.equal(refs[0]?.["endLine"], 10);
+    assert.equal(refs[0]?.["contentHash"], sha256Hex(FORMAT));
+    assert.equal(outcome.value.completeness, "complete-within-scope");
+
+    assert.deepEqual(runner.calls[1]?.request.args, ["query", "report", "-j", "-l", "5", "-p", tree.root]);
+    assert.equal(runner.calls[1]?.request.cwd, tree.root);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a symbol whose file changed is stale and never serves the old range", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", "export function shrink(): void {}\n");
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+      }),
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "stale");
+    assert.ok(outcome.status === "stale");
+    assert.deepEqual(outcome.value.items, []);
+    assert.equal(outcome.stale.length, 1);
+    assert.equal(outcome.stale[0]?.relativePath, "src/format.ts");
+    assert.equal(outcome.stale[0]?.reason, "range-out-of-bounds");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an empty answer is no-matches, not an error", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        query: () => commandResult({ stdout: "[]" }),
+      }),
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "absent" });
+    assert.equal(outcome.status, "no-matches");
+    assert.ok(outcome.status === "no-matches");
+    assert.deepEqual(outcome.value.items, []);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an uninitialized index is a typed missing-index, not an empty result", async () => {
+  const tree = makeTempTree();
+  try {
+    const runner = cliRunner({ status: () => commandResult({ stdout: statusPayload({ initialized: false }) }) });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "missing-index");
+    assert.match(outcome.detail, /not initialized/);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a dirty index is synced before the query and the second status decides", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let statusCalls = 0;
+    const runner = cliRunner({
+      status: () => {
+        statusCalls += 1;
+        return commandResult({
+          stdout: statusPayload({ pending: statusCalls === 1 ? { added: 0, modified: 1, removed: 0 } : { added: 0, modified: 0, removed: 0 } }),
+        });
+      },
+      sync: () => commandResult({ stdout: "" }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "ok");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "sync", "status", "query"]);
+    assert.deepEqual(runner.calls[1]?.request.args, ["sync", tree.root]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a failed sync is a limit on the evidence, never a blocked answer", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ pending: { added: 0, modified: 1, removed: 0 } }) }),
+      sync: () => commandResult({ exitCode: 1, stderr: "sync failed" }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("sync-failed")));
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("index-dirty")));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a rebuild in progress is staleness, not an error", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ rebuildInProgress: true, state: "indexing" }) }),
+      sync: () => commandResult({ exitCode: 1, stderr: "rebuild running" }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("rebuild-in-progress")));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("relationships map to verified call edges", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        callers: () => commandResult({ stdout: relationPayload("callers") }),
+        callees: () => commandResult({ stdout: relationPayload("callees") }),
+      }),
+    });
+
+    const callers = await provider.relationships(contextFor(tree.root), { direction: "callers", symbol: "Format.Price" });
+    assert.equal(callers.status, "ok");
+    assert.ok(callers.status === "ok");
+    const relation = record(callers.value.items[0]);
+    assert.equal(relation["kind"], "relation");
+    assert.equal(relation["relation"], "calls");
+    assert.equal(relation["from"], "report");
+    assert.equal(relation["to"], "Format.Price");
+    const refs = relation["refs"] as Array<Record<string, unknown>>;
+    assert.equal(refs[0]?.["startLine"], 8);
+    assert.equal(refs[0]?.["contentHash"], sha256Hex(FORMAT));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("impact is coarse, symbol-level and labeled as such", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      impact: () => commandResult({ stdout: impactPayload() }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.impact(contextFor(tree.root), { symbol: "Format.Price", depth: 2 });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.value.limits.includes("impact-symbol-level"));
+    assert.ok(outcome.value.limits.includes("impact-depth:2"));
+    const item = record(outcome.value.items[0]);
+    const refs = item["refs"] as Array<Record<string, unknown>>;
+    assert.equal(refs[0]?.["startLine"], refs[0]?.["endLine"]);
+    assert.equal(refs[0]?.["contentHash"], sha256Hex(FORMAT));
+    assert.deepEqual(runner.calls[1]?.request.args, ["impact", "Format.Price", "-j", "-d", "2", "-p", tree.root]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("invalid payload shapes are backend failures", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        query: () => commandResult({ stdout: JSON.stringify([{ node: { name: "report" } }]) }),
+      }),
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "invalid-response");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an absent backend, an aborted call and an impossible snapshot keep their own status", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const absent = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ exitCode: null, spawnErrorCode: "ENOENT" }) }),
+    });
+    const missing = await absent.search(contextFor(tree.root), { term: "report" });
+    assert.ok(missing.status === "backend-failure");
+    assert.equal(missing.reason, "missing-backend");
+
+    const aborted = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ exitCode: null, cancelled: true }) }),
+    });
+    const cancelled = await aborted.search(contextFor(tree.root), { term: "report" });
+    assert.equal(cancelled.status, "cancelled");
+
+    const provider = createCodegraphProvider({
+      runner: cliRunner({ status: () => commandResult({ stdout: statusPayload() }) }),
+    });
+    const snapshot = await provider.snapshot(contextFor(tree.root));
+    assert.equal(snapshot.status, "unsupported");
+    assert.equal(snapshot.capability, "consistentSnapshot");
+    await provider.close();
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a timed-out status call reports the deadline it hit", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = scriptedRunner((_command, request) => {
+      assert.ok(request.timeoutMs <= 400);
+      return commandResult({ exitCode: null, timedOut: true });
+    });
+    const provider = createCodegraphProvider({ runner, statusTimeoutMs: 300 });
+    const outcome = await provider.status(contextFor(tree.root, { deadlineMs: 400 }));
+
+    assert.equal(outcome.status, "timeout");
+    assert.ok(outcome.status === "timeout");
+    assert.equal(outcome.deadlineMs, 400);
+    assert.ok(verbOf(runner, 0) === "status");
+  } finally {
+    tree.cleanup();
+  }
+});
