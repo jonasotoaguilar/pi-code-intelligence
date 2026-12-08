@@ -4,6 +4,8 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 ## Specs
 
+- S11: Plan O01 (gate subset): "Classification and semantic adapters: Git log/status, [one test runner]... Unknown/compound fallback; ... Preserve counts and exact failures." PRD O-01: "Preserve exact code, anchors, diagnostics, status, counts and order-sensitive content. Unknown format falls back." O-02: "Separate execution outcome, content state, completeness and provenance. Never equate `UNCHANGED` with empty results or success. A failed unchanged test remains failed." O-12: "on parser or optimizer failure, return available original data and correct state." SHELL_EXECUTION §2: "execute the requested script once, unchanged, and optimize only evidence delivered after execution"; compound scripts, pipelines, redirections and anything ambiguous stay opaque.
+
 - S8: Plan W01: "Canonical workspace identity for Git/non-Git, distinct dirty worktrees, cwd per invocation. Test symlink escapes and duplicate paths." Plan W02 (gate subset): provider status, freshness check, lazy warm-up, bounded timeouts; "Test external edit, rename, delete, detached HEAD, missing provider and timeouts." Plan W03: "CodeGraph adapter chosen transport, exact evidence/provenance and partial results; Git/ripgrep/filesystem ports. Contract fixture verifies symbols and literal fallback."
 - S9: TECHNICAL_SPEC §1.2: "Resolve and verify real paths, reject escapes/symlink traversal across denied roots; do not treat edit allowlists as read grants. Unknown private provider access is denied or falls back to host-authorized operations." DATA_CONTRACTS: "Content hash validates exact source; graph location is a hint until source is verified. Worktree identity is not branch name." "Capability false yields typed unsupported result, not fabricated empty. Distinguish no matches, unsupported, stale, denied, timeout, partial, cancelled and backend failure."
 - S10: ADR-0005 decision: CodeGraph CLI JSON subcommands only; sync before a query when `status` reports pending changes, a non-complete index or a rebuild in progress; verify every returned range against current bytes.
@@ -23,6 +25,7 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - T2 (S3,S4) SPIKE-02 CodeGraph transport → docs/adrs/0005-codegraph-transport.md + tests/integration/codegraph. DONE, 22/22, CLI chosen, verified by parent. Commit: bf8fdb0
 - T3 (S6,S7) F04 — SQLite migrations + bounded blob store (node:sqlite) → lib/storage + tests/unit/storage. DONE, 28 tests, 76/76 unit on Node 26 and 22.23.4, verified by parent. Commit: 5084ceb
 - T5 (S8,S9,S10) Workspace identity, scoped source verification, ripgrep + CodeGraph CLI providers (W01/W02/W03 gate subset) → lib/workspace, lib/providers, contracts/{workspace,evidence}.ts. Commit: pending
+- T7a (S11,S4) Pure output engine: conservative shell classification, Git log/status and Vitest adapters, rendering, integrity → lib/shell, lib/output, contracts/{shell,results}.ts. Commit: pending
 - T4 Live pilot (Stage B): blocked until explore + adapters + recall exist and the owner sets a hard budget and attempt cap. Model: opencode-go / deepseek-v4.1-flash, thinking high (from the user's Pi settings).
 
 ## Log
