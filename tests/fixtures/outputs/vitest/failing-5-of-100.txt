@@ -1,0 +1,108 @@
+
+ RUN  v5.1.2 /workspace/failing
+
+ ❯ src/suite-1.test.ts (20 tests | 1 failed) 8ms
+   × case 1-07 rejects expired sessions 4ms
+ ❯ src/suite-5.test.ts (20 tests | 1 failed) 6ms
+   × case 5-18 resolves the token 2ms
+ ❯ src/suite-2.test.ts (20 tests | 1 failed) 11ms
+   × case 2-13 compares records 7ms
+ ❯ src/suite-3.test.ts (20 tests | 1 failed) 8ms
+   × case 3-09 throws on invalid input 3ms
+ ❯ src/suite-4.test.ts (20 tests | 1 failed) 8ms
+   × case 4-02 builds the greeting 4ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 5 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/suite-1.test.ts > case 1-07 rejects expired sessions
+AssertionError: expected 200 to be 401 // Object.is equality
+
+- Expected
++ Received
+
+- 401
++ 200
+
+ ❯ src/suite-1.test.ts:13:27
+     11| test("case 1-07 rejects expired sessions", () => {
+     12|   const response = { status: 200, body: { user: "guest" } };
+     13|   expect(response.status).toBe(401);
+       |                           ^
+     14| });
+     15| test("case 1-08 passes", () => { expect(cases[7]).toBe(7); });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/5]⎯
+
+ FAIL  src/suite-2.test.ts > case 2-13 compares records
+AssertionError: expected { id: 2, state: 'open', tags: [ 'a' ] } to deeply equal { id: 2, state: 'closed', …(1) }
+
+- Expected
++ Received
+
+  {
+    "id": 2,
+-   "state": "closed",
++   "state": "open",
+    "tags": [
+      "a",
+-     "b",
+    ],
+  }
+
+ ❯ src/suite-2.test.ts:19:18
+     17| test("case 2-13 compares records", () => {
+     18|   const actual = { id: 2, state: "open", tags: ["a"] };
+     19|   expect(actual).toEqual({ id: 2, state: "closed", tags: ["a", "b"] });
+       |                  ^
+     20| });
+     21| test("case 2-14 passes", () => { expect(cases[13]).toBe(13); });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/5]⎯
+
+ FAIL  src/suite-3.test.ts > case 3-09 throws on invalid input
+Error: empty token
+ ❯ parse src/suite-3.test.ts:14:54
+     12| test("case 3-08 passes", () => { expect(cases[7]).toBe(7); });
+     13| test("case 3-09 throws on invalid input", () => {
+     14|   const parse = (value) => { if (value === "") throw new Error("empty …
+       |                                                      ^
+     15|   parse("");
+     16| });
+ ❯ src/suite-3.test.ts:15:3
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/5]⎯
+
+ FAIL  src/suite-4.test.ts > case 4-02 builds the greeting
+AssertionError: expected 'hello' to be 'hello world' // Object.is equality
+
+Expected: "hello world"
+Received: "hello"
+
+ ❯ src/suite-4.test.ts:8:20
+      6| test("case 4-02 builds the greeting", () => {
+      7|   const greeting = "hello";
+      8|   expect(greeting).toBe("hello world");
+       |                    ^
+      9| });
+     10| test("case 4-03 passes", () => { expect(cases[2]).toBe(2); });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/5]⎯
+
+ FAIL  src/suite-5.test.ts > case 5-18 resolves the token
+Error: token store unavailable
+ ❯ load src/suite-5.test.ts:23:36
+     21| test("case 5-17 passes", () => { expect(cases[16]).toBe(16); });
+     22| test("case 5-18 resolves the token", async () => {
+     23|   const load = async () => { throw new Error("token store unavailable"…
+       |                                    ^
+     24|   await load();
+     25| });
+ ❯ src/suite-5.test.ts:24:9
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/5]⎯
+
+
+ Test Files  5 failed (5)
+      Tests  5 failed | 95 passed (100)
+   Start at  22:40:25
+   Duration  137ms (transform 38%, import 31%, tests 22%, worker 9%)
