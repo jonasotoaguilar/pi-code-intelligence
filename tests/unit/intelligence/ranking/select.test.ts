@@ -242,4 +242,104 @@ describe("grouping, primary reservation and dedup", () => {
       ["primary", "caller"],
     );
   });
+
+  test("a containing name never takes a primary slot when an exact match exists", () => {
+    const containing = candidate({
+      id: "containing",
+      relativePath: "src/session/refresh-legacy.ts",
+      symbol: "refreshSessionLegacy",
+      rank: 0,
+    });
+    const exact = candidate({ id: "exact", relativePath: "src/session/refresh.ts", symbol: "refreshSession", rank: 1 });
+    const selection = selectGroups([containing, exact], { terms: TERMS, primarySlots: 3 });
+
+    const primary = selection.groups.find((group) => group.group === "primary");
+    assert.deepEqual(primary?.items.map((item) => item.id), ["exact"]);
+    assert.equal(primary?.label, "Primary implementation");
+    assert.ok(
+      selection.groups.some(
+        (group) => group.group === "reference" && group.items.some((item) => item.id === "containing"),
+      ),
+      "the containing name stays visible as a related definition",
+    );
+  });
+
+  test("an exact match wins the primary order even when fusion ranked the container first", () => {
+    const containing = candidate({ id: "a-containing", relativePath: "src/a.ts", symbol: "refreshSessionHelper", rank: 0 });
+    const exact = candidate({ id: "z-exact", relativePath: "src/z.ts", symbol: "refreshSession", rank: 1 });
+    const selection = selectGroups([containing, exact], { terms: TERMS, primarySlots: 3 });
+    assert.deepEqual(
+      selection.groups.find((group) => group.group === "primary")?.items.map((item) => item.id),
+      ["z-exact"],
+    );
+  });
+
+  test("a case-insensitive exact match is still exact", () => {
+    const selection = selectGroups([candidate({ id: "ci", relativePath: "src/a.ts", symbol: "RefreshSession" })], {
+      terms: ["refreshSession"],
+    });
+    assert.equal(selection.groups[0]?.group, "primary");
+    assert.equal(selection.groups[0]?.label, "Primary implementation");
+  });
+
+  test("without an exact match the closest names stay primary and are labeled inexact", () => {
+    const selection = selectGroups(
+      [candidate({ id: "near", relativePath: "src/a.ts", symbol: "refreshSessionLegacy" })],
+      { terms: ["refreshSession"] },
+    );
+    const primary = selection.groups.find((group) => group.group === "primary");
+    assert.deepEqual(primary?.items.map((item) => item.id), ["near"]);
+    assert.match(primary?.label ?? "", /inexact/i);
+  });
+
+  test("import and file nodes are locations, never primary implementations", () => {
+    const imported = candidate({
+      id: "import",
+      relativePath: "src/session/refresh.ts",
+      startLine: 1,
+      endLine: 1,
+      symbol: "../session/refresh.ts",
+      symbolKind: "import",
+    });
+    const fileNode = candidate({
+      id: "file",
+      relativePath: "src/session/refresh.ts",
+      startLine: 1,
+      endLine: 13,
+      symbol: "refresh.ts",
+      symbolKind: "file",
+    });
+    const selection = selectGroups([imported, fileNode], { terms: ["refresh.ts"], primarySlots: 3 });
+    assert.equal(selection.groups.some((group) => group.group === "primary"), false);
+  });
+
+  test("a caller relation overlapping a kept symbol range is not hidden by dedup", () => {
+    const definition = candidate({
+      id: "definition",
+      relativePath: "src/legacy/compat.ts",
+      startLine: 5,
+      endLine: 7,
+      symbol: "legacyRefresh",
+      rank: 0,
+    });
+    const call = candidate({
+      id: "call",
+      relativePath: "src/legacy/compat.ts",
+      startLine: 5,
+      endLine: 7,
+      kind: "relation",
+      relation: "calls",
+      direction: "callers",
+      symbol: "legacyRefresh",
+      relatedSymbol: "refreshSession",
+      rank: 1,
+    });
+
+    const deduped = dedupeCandidates([definition, call]);
+    assert.equal(deduped.length, 2, "the relation evidence survives the overlapping definition");
+    assert.deepEqual(
+      deduped.map((item) => item.kind),
+      ["symbol", "relation"],
+    );
+  });
 });

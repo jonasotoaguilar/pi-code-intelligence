@@ -9,13 +9,13 @@ import type {
   ExploreProviderReport,
   ExploreResult,
 } from "../../../contracts/tools.ts";
-import { resolveIntent, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
+import { resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
 import { dedupeCandidates, selectGroups } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
-import type { Candidate } from "./candidates.ts";
+import { bareSymbolName, type Candidate } from "./candidates.ts";
 
 /**
  * The one bounded retrieval call behind `explore`.
@@ -163,6 +163,11 @@ function candidateFrom(
   } as const;
   switch (evidence.kind) {
     case "symbol":
+      // An import or file node names a location, not a definition: it is a reference and is
+      // never rendered as a symbol or given a primary slot.
+      if (evidence.symbolKind === "import" || evidence.symbolKind === "file") {
+        return { ...base, kind: "source" };
+      }
       return {
         ...base,
         kind: "symbol",
@@ -173,6 +178,11 @@ function candidateFrom(
     case "source":
       return { ...base, kind: "source", ...(ref.symbol === undefined ? {} : { symbol: ref.symbol }) };
     case "relation":
+      // The provider marks an import-only entry as `references`: a location that mentions the
+      // symbol, not a call edge and not a caller.
+      if (evidence.relation === "references") {
+        return { ...base, kind: "source" };
+      }
       return {
         ...base,
         kind: "relation",
@@ -369,7 +379,7 @@ export async function retrieveExploration(
       let asked = 0;
       let found = 0;
       let terminal = false;
-      for (const term of intent.terms.slice(0, budgets.maxTerms)) {
+      for (const term of structuralLookupTerms(intent).slice(0, budgets.maxTerms)) {
         if (remaining() <= 0) {
           state.limits.push("time-budget:exhausted");
           break;
@@ -597,7 +607,13 @@ export async function retrieveExploration(
       const candidate = state.candidates.get(entry.id);
       return candidate === undefined ? [] : [candidate];
     });
-    const positioned = ordered.map((candidate, index) => ({ ...candidate, order: index }));
+    // A literal, path or glob intent answers with its text hits first; structural context is
+    // evidence around that answer, never something that displaces it.
+    const textLeading = intent.shape === "literal" || intent.shape === "file-path" || intent.shape === "glob";
+    const displayOrder = textLeading
+      ? [...ordered.filter((candidate) => candidate.kind === "text-match"), ...ordered.filter((candidate) => candidate.kind !== "text-match")]
+      : ordered;
+    const positioned = displayOrder.map((candidate, index) => ({ ...candidate, order: index }));
     const deduped = dedupeCandidates(positioned);
     const verified: Candidate[] = [];
     for (const candidate of deduped) {
@@ -633,6 +649,7 @@ export async function retrieveExploration(
       terms: intent.terms,
       primarySlots: budgets.primarySlots,
       perGroupLimit: budgets.perGroupLimit,
+      textFirst: textLeading,
     });
 
     let estimated = 0;
@@ -737,8 +754,10 @@ async function safeCall<T>(call: () => Promise<T>): Promise<{ status: "ok"; valu
 }
 
 /**
- * Depth one: callers of the ranked primary definitions. Depth two happens only when depth one
- * produced an observably ambiguous edge, and only inside the extra retrieval budget.
+ * Bounded expansion. Depth one follows the callers of the ranked primary definitions, and for a
+ * flow question also their callees. Depth two happens only on an observable gap (a callee whose
+ * definition is not in the answer, or an ambiguous edge) and only inside the extra-time window.
+ * A window that closes is reported as `expansion-window:<ms>`; evidence already collected stays.
  */
 async function expand(
   deps: ExploreRetrievalDeps,
@@ -759,38 +778,57 @@ async function expand(
   if (initialIds.length === 0) {
     return "ok";
   }
-  const targets = selectGroups(
-    initialIds.flatMap((id) => {
-      const candidate = state.candidates.get(id);
-      return candidate === undefined ? [] : [candidate];
-    }),
-    { terms: intent.terms, primarySlots: budgets.primarySlots, perGroupLimit: budgets.perGroupLimit },
-  )
-    .groups.find((group) => group.group === "primary")
-    ?.items.slice(0, budgets.expansionTargets);
+  // Expansion follows the same fused order the answer will use, never the provider insertion
+  // order, so the two targets and their sequence are deterministic for identical evidence.
+  const ranked = reciprocalRankFusion(state.lists).flatMap((entry, index) => {
+    const candidate = state.candidates.get(entry.id);
+    return candidate === undefined ? [] : [{ ...candidate, order: index }];
+  });
+  const targets =
+    selectGroups(ranked, {
+      terms: intent.terms,
+      primarySlots: budgets.primarySlots,
+      perGroupLimit: budgets.perGroupLimit,
+    })
+      .groups.find((group) => group.group === "primary")
+      ?.items.slice(0, budgets.expansionTargets) ?? [];
+  if (targets.length === 0) {
+    return "ok";
+  }
 
   const expansionDeadline = Math.min(deadlineAt, now() + budgets.extraRetrievalMs);
-  const canExpand = (): boolean => now() < expansionDeadline && remaining() > 0 && !ctx.signal.aborted;
+  const outOfWindow = (): boolean => now() >= expansionDeadline;
+  const reportWindow = (): void => {
+    state.limits.push(`expansion-window:${String(budgets.extraRetrievalMs)}ms`);
+  };
+  if (ctx.signal.aborted) {
+    return "cancelled";
+  }
+  if (remaining() <= 0 || outOfWindow()) {
+    reportWindow();
+    return "ok";
+  }
 
+  const flow = intent.task === "flow";
   let ambiguous: Candidate | undefined;
-  for (const target of targets ?? []) {
-    if (!canExpand()) {
-      break;
-    }
-    const symbol = (target.symbol ?? "").split(/\.|::/).at(-1) ?? "";
-    if (symbol.length === 0) {
-      continue;
-    }
+  const callees: Candidate[] = [];
+
+  const collect = async (
+    direction: "callers" | "callees",
+    symbol: string,
+    depth: number,
+    operation: string,
+  ): Promise<"ok" | "cancelled"> => {
     const outcome = await safeCall(() =>
       structural.relationships(phaseContext(), {
-        direction: "callers",
+        direction,
         symbol,
         limit: budgets.expansionLimit,
       }),
     );
     if (outcome.status === "failed") {
       state.limits.push(`structural-error:${outcome.error}`);
-      continue;
+      return "ok";
     }
     const value = outcome.value;
     if (value.status === "cancelled") {
@@ -799,10 +837,10 @@ async function expand(
     const message = terminalMessage(value);
     if (message !== undefined) {
       state.limits.push(`structural-relations:${message}`);
-      continue;
+      return "ok";
     }
     if (value.status === "unsupported" || !("value" in value)) {
-      continue;
+      return "ok";
     }
     for (const limit of value.value.limits) {
       state.limits.push(limit);
@@ -814,53 +852,84 @@ async function expand(
       }
     }
     const items = value.value.items.filter((item) => item.kind === "relation");
-    const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "callers --json", 1, "callers");
+    const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, operation, depth, direction);
     if (ids.length > 0) {
-      state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:callers:${symbol}`, ids });
+      const suffix = depth > 1 ? ":depth2" : "";
+      state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${direction}:${symbol}${suffix}`, ids });
     }
     for (const id of ids) {
       const candidate = state.candidates.get(id);
-      if (ambiguous === undefined && candidate?.confidence === "ambiguous") {
+      if (candidate === undefined) {
+        continue;
+      }
+      if (ambiguous === undefined && candidate.confidence === "ambiguous") {
         ambiguous = candidate;
+      }
+      if (direction === "callees" && candidate.kind === "relation") {
+        callees.push(candidate);
+      }
+    }
+    return "ok";
+  };
+
+  // A flow question asks how execution travels, so the forward path gets the bounded window
+  // first; callers fill in afterwards. Other intents only ever ask for callers.
+  const directions: ReadonlyArray<"callers" | "callees"> = flow ? ["callees", "callers"] : ["callers"];
+  for (const direction of directions) {
+    for (const target of targets) {
+      if (ctx.signal.aborted) {
+        return "cancelled";
+      }
+      if (remaining() <= 0 || outOfWindow()) {
+        reportWindow();
+        break;
+      }
+      const symbol = (target.symbol ?? "").split(/\.|::/).at(-1) ?? "";
+      if (symbol.length === 0) {
+        continue;
+      }
+      if ((await collect(direction, symbol, 1, `${direction} --json`)) === "cancelled") {
+        return "cancelled";
       }
     }
   }
 
-  if (ambiguous === undefined || !canExpand()) {
+  let gapSymbol: string | undefined;
+  if (flow) {
+    const defined = new Set<string>();
+    for (const candidate of state.candidates.values()) {
+      if (candidate.kind !== "symbol" && candidate.kind !== "source") {
+        continue;
+      }
+      const name = bareSymbolName(candidate.symbol);
+      if (name !== undefined) {
+        defined.add(name);
+      }
+    }
+    for (const candidate of callees) {
+      const name = bareSymbolName(candidate.symbol);
+      if (name !== undefined && !defined.has(name)) {
+        gapSymbol = name;
+        break;
+      }
+    }
+  }
+
+  const depthTwo =
+    gapSymbol ?? (ambiguous === undefined ? undefined : bareSymbolName(ambiguous.symbol));
+  if (depthTwo === undefined) {
     return "ok";
   }
-  const symbol = (ambiguous.symbol ?? "").split(/\.|::/).at(-1) ?? "";
-  if (symbol.length === 0) {
+  if (remaining() <= 0 || outOfWindow()) {
+    reportWindow();
     return "ok";
   }
-  const outcome = await safeCall(() =>
-    structural.relationships(phaseContext(), {
-      direction: "callers",
-      symbol,
-      limit: budgets.expansionLimit,
-    }),
+  const status = await collect(
+    gapSymbol === undefined ? "callers" : "callees",
+    depthTwo,
+    2,
+    gapSymbol === undefined ? "callers --json" : "callees --json",
   );
   state.limits.push("expansion-depth:2");
-  if (outcome.status === "failed") {
-    state.limits.push(`structural-error:${outcome.error}`);
-    return "ok";
-  }
-  const value = outcome.value;
-  if (value.status === "cancelled") {
-    return "cancelled";
-  }
-  const message = terminalMessage(value);
-  if (message !== undefined) {
-    state.limits.push(`structural-relations:${message}`);
-    return "ok";
-  }
-  if (value.status === "unsupported" || !("value" in value)) {
-    return "ok";
-  }
-  const items = value.value.items.filter((item) => item.kind === "relation");
-  const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "callers --json", 2, "callers");
-  if (ids.length > 0) {
-    state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:callers:${symbol}:depth2`, ids });
-  }
-  return "ok";
+  return status === "cancelled" ? "cancelled" : "ok";
 }

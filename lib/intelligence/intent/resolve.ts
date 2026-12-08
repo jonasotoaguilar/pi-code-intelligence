@@ -27,6 +27,8 @@ export interface ResolvedIntent {
   readonly mode: SearchMode;
   /** Lookup terms in priority order: full name first, then a narrower form. */
   readonly terms: readonly string[];
+  /** Free-text task the question itself asks for, when it is unambiguous. */
+  readonly task?: "flow";
   readonly literal?: string;
   readonly path?: string;
   readonly line?: number;
@@ -126,6 +128,42 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   "no",
   "yes",
   "code",
+  // Question phrasing and task vocabulary: a word that asks for something is not a symbol name.
+  "if",
+  "within",
+  "inside",
+  "break",
+  "breaks",
+  "breaking",
+  "rename",
+  "renames",
+  "renamed",
+  "renaming",
+  "reach",
+  "reaches",
+  "reaching",
+  "caller",
+  "callers",
+  "callee",
+  "callees",
+  "test",
+  "tests",
+  "tested",
+  "testing",
+  "file",
+  "files",
+  "function",
+  "functions",
+  "helper",
+  "helpers",
+  "implement",
+  "implemented",
+  "implementation",
+  "behavior",
+  "behave",
+  "happens",
+  "actually",
+  "still",
 ]);
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -201,10 +239,43 @@ function unique(values: readonly string[]): string[] {
   return [...new Set(values.filter((value) => value.length > 0))];
 }
 
+/**
+ * A token that can plausibly name a symbol: snake_case, camelCase, a digit, or a qualified name.
+ * Ordinary lowercase English words and sentence-initial capitals are deliberately not strong.
+ */
+function looksLikeCodeIdentifier(token: string): boolean {
+  return QUALIFIED.test(token) || token.includes("_") || /\d/.test(token) || /[a-z][A-Z]/.test(token);
+}
+
 function naturalTerms(text: string): string[] {
   const identifiers = identifierTokens(text);
   const words = keywords(text);
-  return unique([...identifiers, ...words]).slice(0, 5);
+  const ordered = unique([...identifiers, ...words]);
+  // A code identifier outranks the prose of the question; the relative order inside each group
+  // stays the discovery order, so a question without identifiers behaves exactly as before.
+  const strong = ordered.filter(looksLikeCodeIdentifier);
+  const weak = ordered.filter((token) => !looksLikeCodeIdentifier(token));
+  return [...strong, ...weak].slice(0, 5);
+}
+
+/**
+ * Terms worth a structural lookup. When the question names a code identifier, only such tokens are
+ * looked up; a question with no identifier keeps every term, as it always did.
+ */
+export function structuralLookupTerms(intent: ResolvedIntent): readonly string[] {
+  if (intent.shape !== "question" && intent.shape !== "natural-language") {
+    return intent.terms;
+  }
+  const strong = intent.terms.filter(looksLikeCodeIdentifier);
+  return strong.length > 0 ? strong : intent.terms;
+}
+
+/** `reach`, `flow`, `through`: the question asks how execution travels, not where something is. */
+const FLOW_WORDS =
+  /\b(?:flows?|reach(?:es|ing)?|chains?|pipeline|through|end[- ]to[- ]end|sequence|journey|travels?|propagat(?:e|es|ed|ing)|steps?|paths?)\b/i;
+
+function flowTask(value: string): "flow" | undefined {
+  return FLOW_WORDS.test(value) ? "flow" : undefined;
 }
 
 function stackTrace(query: string): { path: string; line?: number; symbol?: string } | undefined {
@@ -413,10 +484,12 @@ export function resolveIntent(query: string): ResolvedIntent {
   }
 
   if (isQuestion) {
+    const task = flowTask(value);
     return {
       shape: "question",
       mode: "hybrid",
       terms: naturalTerms(value),
+      ...(task === undefined ? {} : { task }),
       ambiguities: [],
     };
   }
@@ -433,10 +506,12 @@ export function resolveIntent(query: string): ResolvedIntent {
         ambiguities: [],
       };
     }
+    const task = flowTask(value);
     return {
       shape: "natural-language",
       mode: "hybrid",
       terms: naturalTerms(value),
+      ...(task === undefined ? {} : { task }),
       ambiguities: [],
     };
   }

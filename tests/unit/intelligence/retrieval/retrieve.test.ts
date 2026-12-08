@@ -32,6 +32,7 @@ before(async () => {
     "src/session.ts": await fixture.hash("src/session.ts"),
     "src/middleware.ts": await fixture.hash("src/middleware.ts"),
     "src/types.ts": await fixture.hash("src/types.ts"),
+    "src/config.ts": await fixture.hash("src/config.ts"),
     "tests/session.test.ts": await fixture.hash("tests/session.test.ts"),
   };
 });
@@ -596,5 +597,213 @@ describe("explore retrieval", () => {
     );
     assert.equal(await fixture.read("src/session.ts"), SESSION_SOURCE);
     assert.equal(await fixture.read("src/middleware.ts"), MIDDLEWARE_SOURCE);
+  });
+
+  test("a literal or path intent keeps its text hits at the top of the answer", async () => {
+    const structural = fakeStructural({
+      search: (query) =>
+        query.term === "refresh"
+          ? evidenceResult([
+              symbol("src/session.ts", 10, 12, "refreshSession"),
+              symbol("src/session.ts", 6, 8, "validateSession"),
+            ])
+          : evidenceResult([]),
+    });
+    const textual = fakeTextual((query) =>
+      query.pattern === "/v2/session/refresh"
+        ? evidenceResult([
+            textMatch("src/config.ts", 3, 'export const ROUTING_CONFIG = "x-service/1.2";'),
+            textMatch("src/middleware.ts", 3, "export function requireSession(state: SessionState): SessionState {"),
+          ])
+        : evidenceResult([]),
+    );
+    const result = await retrieveExploration(
+      { query: "/v2/session/refresh", ctx: contextFor(fixture.root) },
+      { structural, textual, now: () => 0 },
+    );
+
+    assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
+    const flat = result.groups.flatMap((group) => group.items);
+    assert.deepEqual(
+      flat.slice(0, 2).map((item) => item.relativePath),
+      ["src/config.ts", "src/middleware.ts"],
+      "the authoritative text hits lead and structural evidence fills after them",
+    );
+    assert.ok(
+      flat.slice(2).some((item) => item.symbol === "refreshSession"),
+      "the structural evidence is still present after the text hits",
+    );
+  });
+
+  test("import and file nodes are locations, not symbol definitions", async () => {
+    const imported: Evidence = {
+      id: "codegraph:src/middleware.ts:../session/refresh.ts",
+      kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 1, 1)],
+      name: "../session/refresh.ts",
+      symbolKind: "import",
+    };
+    const fileNode: Evidence = {
+      id: "codegraph:src/types.ts:types.ts",
+      kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/types.ts"] ?? "", "src/types.ts", 1, 3)],
+      name: "types.ts",
+      symbolKind: "file",
+    };
+    const structural = fakeStructural({
+      search: () =>
+        evidenceResult([imported, fileNode, symbol("src/session.ts", 10, 12, "refreshSession")]),
+    });
+    const result = await retrieveExploration(
+      { query: "refreshSession", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+
+    const flat = result.groups.flatMap((group) => group.items);
+    const importedItem = flat.find((item) => item.relativePath === "src/middleware.ts");
+    assert.ok(importedItem, JSON.stringify(flat.map((item) => item.relativePath)));
+    assert.equal(importedItem.symbol, undefined, "an import node is never presented as a symbol");
+    const fileItem = flat.find((item) => item.relativePath === "src/types.ts");
+    assert.ok(fileItem);
+    assert.equal(fileItem.symbol, undefined, "a file node is never presented as a symbol");
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.deepEqual(
+      primary?.items.map((item) => item.relativePath),
+      ["src/session.ts"],
+      "an import or file node never takes a primary slot",
+    );
+  });
+
+  test("an import-only reference edge is a location, never a caller", async () => {
+    const importEdge: Evidence = {
+      id: "codegraph:callers:src/middleware.ts:handlers.ts:1",
+      kind: "relation",
+      provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+      confidence: "inferred",
+      freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 1, 1)],
+      relation: "references",
+      from: "handlers.ts",
+      to: "refreshSession",
+    };
+    const realCaller = relation("src/middleware.ts", 4, 4, "requireSession", "refreshSession");
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: () => evidenceResult([importEdge, realCaller]),
+    });
+    const result = await retrieveExploration(
+      { query: "refreshSession", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+
+    const callers = result.groups.find((group) => group.group === "caller");
+    assert.deepEqual(
+      callers?.items.map((item) => item.symbol),
+      ["requireSession"],
+      "an import-only reference edge does not claim a caller",
+    );
+    const flat = result.groups.flatMap((group) => group.items);
+    const reference = flat.find((item) => item.relativePath === "src/middleware.ts" && item.startLine === 1);
+    assert.ok(reference, JSON.stringify(flat.map((item) => [item.relativePath, item.startLine])));
+    assert.equal(reference.symbol, undefined, "a reference location is not rendered as a symbol");
+  });
+
+  test("a flow question follows callees of the top definitions to depth one", async () => {
+    const structural = fakeStructural({
+      search: (query) =>
+        query.term === "refresh"
+          ? evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")])
+          : evidenceResult([symbol("src/session.ts", 6, 8, "validateSession")]),
+      relationships: (query) => {
+        if (query.direction === "callers" && query.symbol === "refreshSession") {
+          return evidenceResult([relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")]);
+        }
+        if (query.direction === "callees" && query.symbol === "refreshSession") {
+          return evidenceResult([relation("src/session.ts", 10, 10, "refreshSession", "rotateToken")]);
+        }
+        if (query.direction === "callees" && query.symbol === "rotateToken") {
+          return evidenceResult([relation("src/session.ts", 11, 11, "rotateToken", "TokenStore.put")]);
+        }
+        return evidenceResult([]);
+      },
+    });
+    const result = await retrieveExploration(
+      { query: "How does a session refresh reach the token store?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+
+    assert.equal(
+      structural.relations[0]?.direction,
+      "callees",
+      "a flow question spends its bounded window on the forward path first",
+    );
+    assert.ok(
+      structural.relations.some((query) => query.direction === "callees" && query.symbol === "refreshSession"),
+      JSON.stringify(structural.relations),
+    );
+    const flat = result.groups.flatMap((group) => group.items);
+    assert.ok(
+      flat.some((item) => item.symbol === "rotateToken" && item.relatedSymbol === "refreshSession"),
+      "the callee edge is part of the flow answer",
+    );
+    assert.ok(
+      flat.some((item) => item.symbol === "TokenStore.put"),
+      "an observable gap lets the flow reach the next hop",
+    );
+  });
+
+  test("a locate or impact query never pays for callee expansion", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: () =>
+        evidenceResult([relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")]),
+    });
+    for (const query of ["refreshSession", "callers of refreshSession", "what breaks if I rename rotateToken?"]) {
+      await retrieveExploration(
+        { query, ctx: contextFor(fixture.root) },
+        { structural, textual: fakeTextual(), now: () => 0 },
+      );
+    }
+    assert.equal(
+      structural.relations.every((query) => query.direction === "callers"),
+      true,
+      JSON.stringify(structural.relations),
+    );
+  });
+
+  test("a time-windowed expansion that cannot finish reports the limit instead of changing the answer silently", async () => {
+    let clock = 0;
+    const structural = fakeStructural({
+      search: (query) =>
+        query.term === "refresh"
+          ? evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")])
+          : evidenceResult([symbol("src/session.ts", 6, 8, "validateSession")]),
+      relationships: (query) => {
+        clock += 4_000;
+        return query.symbol === "refreshSession"
+          ? evidenceResult([relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")])
+          : evidenceResult([]);
+      },
+    });
+    const result = await retrieveExploration(
+      { query: "How does session refresh work?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => clock },
+    );
+
+    assert.ok(
+      result.coverage.limits.some((limit) => limit.startsWith("expansion-window")),
+      `the cut must be reported, got: ${result.coverage.limits.join(" | ")}`,
+    );
+    assert.equal(result.outcome, "found", "the evidence found before the window closed is still returned");
+    assert.ok(
+      result.groups.some((group) => group.group === "caller"),
+      "the caller found by the first expansion call is not lost",
+    );
   });
 });

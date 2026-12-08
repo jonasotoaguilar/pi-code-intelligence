@@ -56,7 +56,7 @@ Every provider call is wrapped: an exception, a timeout, a cancellation, a missi
 | identifier / qualified identifier | structural | full name, then last segment |
 | file path / stack trace | textual | path, then file name |
 | glob / literal | textual | the literal itself |
-| question / natural language | hybrid | identifier-like tokens, then keywords without stopwords |
+| question / natural language | hybrid | identifier-like tokens (camelCase, PascalCase, snake_case, digits, qualified names) first, then ordinary keywords without stopwords; only identifier-like tokens are looked up structurally when the question names one |
 | ambiguous (for example `foo/bar`, `application/json`) | **hybrid** | recorded as ambiguous |
 
 Ambiguity is recorded (`intent.ambiguous`) and never resolved into a speculative single mode.
@@ -90,11 +90,12 @@ Budgets are soft for an exact location and hard for expansion: a truncated answe
 ### 6. Ranking and grouping
 
 - **Fusion**: reciprocal rank fusion with `k = 60` over provider rankings only. No raw score is combined, and no confidence percentage is ever produced.
-- **Primary reservation**: up to 3 slots go to production definitions that match the query terms; interfaces, types and enums are contracts, not implementations; a test match can never take a primary slot, and expansion candidates never outrank initial evidence.
+- **Primary reservation**: up to 3 slots go to production definitions whose name matches a query term. Exact matching is case-sensitive, then case-insensitive, on the symbol name and its qualified name; a name that merely contains the term is only used when no exact match exists, and the group is then labeled `(inexact match)` so the reader knows the reservation is close rather than exact. Interfaces, types and enums are contracts, not implementations; import and file nodes are reference locations, never symbol definitions and never primary; a test match can never take a primary slot, and expansion candidates never outrank initial evidence.
+- **Text-first intent**: a literal, file-path or glob query answers with its text hits first, and the structural list fills after them instead of competing with equal RRF weight.
 - **Groups** in reading order: `Primary implementation`, `Contract`, `Caller`, `Dependency`, `Test candidate`, `Reference`.
 - **Tests** are labeled `Test candidate` and rendered with `(static match, not coverage)`.
-- **Dedupe**: one candidate per (path, overlapping range), keeping the better-ranked one.
-- **Order**: depth, then fused position, then path, then line — identical input gives an identical answer.
+- **Dedupe**: one candidate per (path, overlapping range), keeping the better-ranked one. A relation edge is exempt when its range overlaps a definition or a text hit: the call site and the definition are different facts, and dropping the edge would hide a real caller.
+- **Order**: an explicit total order — depth, fused position, path, line, then id. Identical provider answers give an identical selection. It is not a guarantee that two runs produce the same answer regardless of time: expansion is bounded by a 1,500 ms window, and when that window closes the answer can carry less evidence. That cut is always reported as `expansion-window:<ms>`, never applied silently. Provider traversal order (for example ripgrep's parallel walk) is part of the provider answer, not of selection.
 
 ### 7. Truthfulness of the answer
 

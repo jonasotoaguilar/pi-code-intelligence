@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { INTENT_SHAPES, resolveIntent, type IntentShape, type SearchMode } from "../../../../lib/intelligence/intent/resolve.ts";
+import { INTENT_SHAPES, resolveIntent, structuralLookupTerms, type IntentShape, type SearchMode } from "../../../../lib/intelligence/intent/resolve.ts";
 
 /**
  * The intent resolver is the deterministic front door of `explore` (TECHNICAL_SPEC §3): the
@@ -156,5 +156,42 @@ describe("resolveIntent", () => {
     assert.ok(nl.terms.includes("session"));
     assert.ok(nl.terms.includes("refresh"));
     assert.ok(nl.terms.length <= 5);
+  });
+
+  test("an identifier-looking token outranks the ordinary words of a question", () => {
+    const intent = resolveIntent("what breaks if I rename rotateToken?");
+    assert.equal(intent.shape, "question");
+    assert.equal(intent.terms[0], "rotateToken", intent.terms.join(","));
+    for (const word of ["breaks", "if", "rename"]) {
+      assert.equal(intent.terms.includes(word), false, `${word} is question phrasing, not a lookup term`);
+    }
+  });
+
+  test("camelCase, snake_case and qualified names lead a stopword-heavy phrase", () => {
+    assert.equal(resolveIntent("is the get_subscription_usage helper still in use?").terms[0], "get_subscription_usage");
+    assert.equal(resolveIntent("how does TokenStore.put behave?").terms[0], "TokenStore.put");
+    assert.equal(
+      resolveIntent("I want to know what the refreshLegacyToken helper does").terms[0],
+      "refreshLegacyToken",
+    );
+  });
+
+  test("structural lookups never spend a term on a word that cannot be a symbol", () => {
+    const withIdentifier = resolveIntent("what breaks if I rename rotateToken?");
+    assert.deepEqual(structuralLookupTerms(withIdentifier).slice(0, 2), ["rotateToken"]);
+
+    // A question without an identifier keeps today's behaviour: every word stays eligible.
+    const wordsOnly = resolveIntent("how does the session refresh middleware work");
+    assert.deepEqual(structuralLookupTerms(wordsOnly).slice(0, 2), wordsOnly.terms.slice(0, 2));
+
+    // A bare identifier lookup is unchanged.
+    assert.deepEqual(structuralLookupTerms(resolveIntent("rotateToken")), ["rotateToken"]);
+  });
+
+  test("a flow question is marked as such and other questions are not", () => {
+    assert.equal(resolveIntent("How does a session refresh reach the token store?").task, "flow");
+    assert.equal(resolveIntent("How are expired sessions rejected?").task, undefined);
+    assert.equal(resolveIntent("Where is get_subscription_usage handled?").task, undefined);
+    assert.equal(resolveIntent("refreshSession").task, undefined);
   });
 });

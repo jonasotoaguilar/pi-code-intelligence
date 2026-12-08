@@ -34,6 +34,8 @@ export interface SelectOptions {
   readonly terms?: readonly string[];
   readonly primarySlots?: number;
   readonly perGroupLimit?: number;
+  /** Lead with text evidence and fill with structural evidence after it (literal/path intent). */
+  readonly textFirst?: boolean;
 }
 
 export interface GroupedCandidate {
@@ -50,6 +52,16 @@ export interface GroupedSelection {
 
 const GROUP_ORDER: readonly ExploreGroupName[] = ["primary", "contract", "caller", "dependency", "test", "reference"];
 
+/** A literal or path query answers with text first, then the structural context around it. */
+const LEADING_TEXT_ORDER: readonly ExploreGroupName[] = [
+  "reference",
+  "primary",
+  "contract",
+  "caller",
+  "dependency",
+  "test",
+];
+
 const GROUP_LABELS: Readonly<Record<ExploreGroupName, string>> = {
   primary: "Primary implementation",
   contract: "Contract",
@@ -60,6 +72,8 @@ const GROUP_LABELS: Readonly<Record<ExploreGroupName, string>> = {
 };
 
 const DECLARATION_KINDS: ReadonlySet<string> = new Set(["interface", "type", "enum", "trait"]);
+/** Graph nodes that locate a file or an import: evidence of a reference, not a definition. */
+const REFERENCE_KINDS: ReadonlySet<string> = new Set(["import", "file"]);
 
 const DEFAULT_PRIMARY_SLOTS = 3;
 const DEFAULT_PER_GROUP_LIMIT = 8;
@@ -68,34 +82,80 @@ function overlaps(left: Candidate, right: Candidate): boolean {
   return left.startLine <= right.endLine && left.endLine >= right.startLine;
 }
 
-/** Drops a candidate whose file and range are already covered by an earlier, better-ranked one. */
+/**
+ * Drops a candidate whose file and range are already covered by an earlier, better-ranked one.
+ * A relation edge is exempt: its range is the call site, and dropping it because a definition or
+ * file node happens to span the same lines would hide a real caller. Both facts stay visible.
+ */
 export function dedupeCandidates(candidates: readonly Candidate[]): Candidate[] {
   const kept: Candidate[] = [];
   for (const candidate of candidates) {
-    const duplicate = kept.some(
+    const overlapping = kept.find(
       (existing) => existing.relativePath === candidate.relativePath && overlaps(existing, candidate),
     );
-    if (!duplicate) {
+    if (overlapping === undefined) {
       kept.push(candidate);
+      continue;
     }
+    if (candidate.kind === "relation") {
+      if (overlapping.kind === "symbol" || overlapping.kind === "source") {
+        // A definition and a call edge at the same range are different facts: keep both.
+        kept.push(candidate);
+      } else if (overlapping.kind === "text-match") {
+        // The edge carries more meaning than the bare text hit it overlaps.
+        kept[kept.indexOf(overlapping)] = candidate;
+      }
+      continue;
+    }
+    if (overlapping.kind === "relation" && (candidate.kind === "symbol" || candidate.kind === "source")) {
+      kept.push(candidate);
+      continue;
+    }
+    // Otherwise the earlier, better-ranked candidate wins, as before.
   }
   return kept;
 }
 
-function matchesTerm(candidate: Candidate, terms: ReadonlySet<string>): boolean {
-  const name = bareSymbolName(candidate.symbol) ?? candidate.symbol;
-  if (name === undefined) {
-    return false;
+/**
+ * How well a definition name answers a queried term: `0` case-sensitive exact, `1` exact when
+ * case is ignored, `2` a name that merely contains the term. Exact matches always outrank a
+ * containing name, so a deprecated twin or a wrapper never takes a reserved primary slot.
+ */
+function matchQuality(candidate: Candidate, terms: ReadonlySet<string>): number | undefined {
+  const symbol = candidate.symbol;
+  if (symbol === undefined) {
+    return undefined;
   }
   if (terms.size === 0) {
-    return true;
+    return 2;
   }
-  const lowered = name.toLowerCase();
-  if (terms.has(lowered)) {
-    return true;
+  const bare = bareSymbolName(symbol) ?? symbol;
+  const exact = [symbol, bare];
+  if (exact.some((name) => terms.has(name))) {
+    return 0;
+  }
+  const lowered = exact.map((name) => name.toLowerCase());
+  if (lowered.some((name) => terms.has(name))) {
+    return 1;
   }
   // A question about "session refresh" should still reserve the `refreshSession` definition.
-  return [...terms].some((term) => term.length >= 4 && lowered.includes(term));
+  if (lowered.some((name) => [...terms].some((term) => term.length >= 4 && name.includes(term)))) {
+    return 2;
+  }
+  return undefined;
+}
+
+function canBePrimary(candidate: Candidate): boolean {
+  if (candidate.kind !== "symbol" && candidate.kind !== "source") {
+    return false;
+  }
+  if (DECLARATION_KINDS.has(candidate.symbolKind ?? "")) {
+    return false;
+  }
+  if (REFERENCE_KINDS.has(candidate.symbolKind ?? "")) {
+    return false;
+  }
+  return classifyPath(candidate.relativePath) === "production";
 }
 
 function groupOf(candidate: Candidate, primaryIds: ReadonlySet<string>): ExploreGroupName {
@@ -105,6 +165,9 @@ function groupOf(candidate: Candidate, primaryIds: ReadonlySet<string>): Explore
   const pathClass = classifyPath(candidate.relativePath);
   if (pathClass === "test") {
     return "test";
+  }
+  if (REFERENCE_KINDS.has(candidate.symbolKind ?? "")) {
+    return "reference";
   }
   if (candidate.kind === "relation") {
     return candidate.direction === "callees" ? "dependency" : "caller";
@@ -121,29 +184,37 @@ function groupOf(candidate: Candidate, primaryIds: ReadonlySet<string>): Explore
  * definition that matches the query gets the first primary slot.
  */
 export function selectGroups(ordered: readonly Candidate[], options: SelectOptions = {}): GroupedSelection {
-  const terms = new Set((options.terms ?? []).map((term) => term.toLowerCase()));
+  const termSet = new Set<string>();
+  for (const term of options.terms ?? []) {
+    termSet.add(term);
+    termSet.add(term.toLowerCase());
+  }
   const primarySlots = options.primarySlots ?? DEFAULT_PRIMARY_SLOTS;
   const perGroupLimit = options.perGroupLimit ?? DEFAULT_PER_GROUP_LIMIT;
 
-  const primaryIds = new Set<string>();
-  for (const candidate of ordered) {
-    if (primaryIds.size >= primarySlots) {
-      break;
-    }
-    if (candidate.kind !== "symbol" && candidate.kind !== "source") {
+  const eligible = ordered.filter(canBePrimary);
+  let bestQuality: number | undefined;
+  for (const candidate of eligible) {
+    const quality = matchQuality(candidate, termSet);
+    if (quality === undefined) {
       continue;
     }
-    if (DECLARATION_KINDS.has(candidate.symbolKind ?? "")) {
-      continue;
+    if (bestQuality === undefined || quality < bestQuality) {
+      bestQuality = quality;
     }
-    if (classifyPath(candidate.relativePath) !== "production") {
-      continue;
-    }
-    if (!matchesTerm(candidate, terms)) {
-      continue;
-    }
-    primaryIds.add(candidate.id);
   }
+  const primaryIds = new Set<string>();
+  if (bestQuality !== undefined) {
+    for (const candidate of eligible) {
+      if (primaryIds.size >= primarySlots) {
+        break;
+      }
+      if (matchQuality(candidate, termSet) === bestQuality) {
+        primaryIds.add(candidate.id);
+      }
+    }
+  }
+  const primaryLabel = bestQuality === undefined || bestQuality <= 1 ? GROUP_LABELS.primary : `${GROUP_LABELS.primary} (inexact match)`;
 
   const buckets = new Map<ExploreGroupName, Candidate[]>();
   for (const candidate of ordered) {
@@ -155,7 +226,8 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
 
   const dropped: string[] = [];
   const groups: GroupedCandidate[] = [];
-  for (const group of GROUP_ORDER) {
+  const order = options.textFirst === true ? LEADING_TEXT_ORDER : GROUP_ORDER;
+  for (const group of order) {
     const bucket = buckets.get(group);
     if (bucket === undefined || bucket.length === 0) {
       continue;
@@ -165,13 +237,14 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
         left.depth - right.depth ||
         (left.order ?? left.rank) - (right.order ?? right.rank) ||
         left.relativePath.localeCompare(right.relativePath) ||
-        left.startLine - right.startLine,
+        left.startLine - right.startLine ||
+        left.id.localeCompare(right.id),
     );
     const items = sorted.slice(0, perGroupLimit);
     for (const overflow of sorted.slice(perGroupLimit)) {
       dropped.push(overflow.id);
     }
-    groups.push({ group, label: GROUP_LABELS[group], items });
+    groups.push({ group, label: group === "primary" ? primaryLabel : GROUP_LABELS[group], items });
   }
   return { groups, dropped };
 }
