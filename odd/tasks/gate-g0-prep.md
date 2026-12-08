@@ -11,14 +11,19 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - S5: Reference repos under ~/dev/upstream are read-only; never edit them, never run their tooling against user data; never touch the user's real ~/.pi agent directory (use an isolated directory) and never read credential files.
 - S6: Owner answers, quoted: "1, apagdo por ahora. 2 que sea valoy tunos 40 o maximos 5 dolares. 3 sk es ese, me parece lo 4". Read as: (1) paid pilot OFF for now (no live run); (2) caps for the future pilot: about 40 attempts or at most 5 USD, whichever is hit first; (3) model confirmed as opencode-go/deepseek-v4.1-flash with thinking high. Answer 4 (source of the arm B CodeGraph tool extension) is unclear and must be confirmed. The readings of 1 and 4 are unconfirmed.
 - S7: Offline real-host validation of the runner with a scripted faux provider and no credentials, to close the only unverified part of T10.
+- S8: Owner: "si, asi me parece tu recomendacion. Puedes tomar decision tu, no pares". Decision: arm B uses a minimal in-repo extension for the benchmark only (option A) exposing `codegraph_query`, `codegraph_callers`, `codegraph_impact` over the CodeGraph CLI. It is the "conventional CodeGraph tools" baseline, so it must be a thin pass-through (CLI output text, bounded), NOT our explore pipeline, ranking or verification. The paid pilot stays off.
+- S9: IMPLEMENTATION_PLAN SPIKE-04: "Prove additive system sections with other extensions, forced prompt fallback, task custom message, context visibility after compaction/branch changes/pruning/parallel calls. Inspect provider payload using fake model; if uncertain disable deltas." (P-01..04, E-06, O-05, O-11). Bounded compatibility probe allowed before the gate (section 12); deltas and the visibility engine stay deferred.
 
 ## Tasks
 
 - T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. DONE, verified by parent (700 unit, 106 integration, dry-run exit 0, live refusals exit 2). Commit: 510c27a
 - T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. DONE, verified by parent (23 compat pass, 23 skip cleanly without checkout). Verdict: same-name read/grep replacement UNSAFE on Gentle Shell today. Commit: 7eff289
 - T12 (S2,S5,S7) Validate runner against a real `pi --mode rpc` host with a faux provider; check arm B tool-name behavior. DONE, verified by parent (704 unit, 117 integration, live refusals exit 2). Commit: 80be3d7
+- T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. Commit: pending
+- T14 (S9,S2,S5) SPIKE-04 context visibility probe and ADR-0010. Commit: pending
 
 ## Log
 
 - L1: user: "con el plan actualizado, continua con la implementacion del proyecto"
 - L2: owner answers recorded as S6; the paid pilot is NOT started. Caps are 40 attempts max or 5 USD max; the plan needs 32 attempts, leaving 8 spare, and the USD cap is unenforceable when a provider reports no cost.
+- L3: owner confirmed option A for arm B and delegated ordering ("puedes tomar decision tu, no pares"); T13 and T14 launched in parallel with disjoint surfaces; paid pilot still off.
