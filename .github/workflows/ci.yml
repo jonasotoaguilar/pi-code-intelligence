@@ -1,0 +1,42 @@
+name: CI
+
+# Every gate the repository documents runs here: type check, import boundaries, unit tests and
+# the real-host integration suite. npm scripts are the single source of truth, so CI never
+# duplicates a command with different flags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: typecheck, boundaries, unit and integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Node 22 (the declared floor is >=22.19.0)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Import boundaries
+        run: npm run check:boundaries
+      - name: Unit tests
+        run: npm test
+      # The suite spawns the real host from devDependencies and skips CodeGraph cases when the
+      # CLI is absent; it needs no credentials, no network beyond npm and no paid inference.
+      - name: Integration tests
+        run: npm run test:integration
