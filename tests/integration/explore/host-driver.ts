@@ -1,31 +1,37 @@
 /**
  * Driver for the real-host `explore` tests: one Pi process per run with an isolated `--agent-dir`,
- * an offline faux provider, and a fresh scratch root the caller removes.
+ * an offline faux provider, and a fresh `mkdtemp` scratch root the caller removes.
+ *
+ * The run itself is the shared harness (`../support/host-harness.ts`): it builds the isolated
+ * argument vector, bounds the run with a timeout, kills the process group on failure and writes
+ * the plan and observations into the run directory. This module only names the `explore` probe's
+ * extension, plan shape, provider and case roots.
  *
  * Nothing here contacts a network or a model; the fixture worktree is disposable and every
  * external command runs with an explicit cwd inside the OS temp directory.
  */
 
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
+import {
+  findRunnableBinary,
+  makeScratch,
+  pathCandidates,
+  readRecords,
+  removeRoot,
+  runTextHost,
+  textOutcome,
+  type TextProcessOutcome,
+} from "../support/host-harness.ts";
 import { OUT_ENV, PLAN_ENV, PROBE_MODEL, PROBE_PROVIDER, WIRING_ENV, type ExploreProbePlan, type ProbeRecord } from "./probe-extension.ts";
 
 export const PROBE_EXTENSION = fileURLToPath(new URL("./probe-extension.ts", import.meta.url));
 
+/** How long one explore run may take before the harness kills it. */
 const HOST_TIMEOUT_MS = 240_000;
 
-export interface ProcessOutcome {
-  exitCode: number | null;
-  signal: string | null;
-  timedOut: boolean;
-  stdout: string;
-  stderr: string;
-}
+export type ProcessOutcome = TextProcessOutcome;
 
 export interface HostRunInput {
   binary: string;
@@ -45,140 +51,35 @@ export interface HostRun {
   records: ProbeRecord[];
 }
 
-function run(
-  command: string,
-  args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
-): Promise<ProcessOutcome> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let timedOut = false;
-    let settled = false;
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      }
-    }, options.timeoutMs);
-    const settle = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode,
-        signal,
-        timedOut,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      });
-    };
-    child.once("error", (error: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once("close", (code, signal) => settle(code, signal));
-  });
-}
-
 /**
  * Absolute path of the installed `pi`, so a run whose `PATH` deliberately lacks a backend still
  * starts the host (the child shell would otherwise resolve `pi` through that filtered PATH).
  */
 export async function findPi(binary = process.env["PI_SPIKE_PI_BIN"]): Promise<string | undefined> {
-  const candidates = binary === undefined ? pathCandidates("pi") : [binary];
-  for (const candidate of candidates) {
-    try {
-      const outcome = await run(candidate, ["--version"], { cwd: tmpdir(), env: process.env, timeoutMs: 30_000 });
-      if (outcome.exitCode === 0 && !outcome.timedOut) {
-        return candidate;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return undefined;
-}
-
-function pathCandidates(name: string): string[] {
-  const found: string[] = [];
-  for (const entry of (process.env["PATH"] ?? "").split(":")) {
-    if (entry.length === 0) continue;
-    const candidate = join(entry, name);
-    if (existsSync(candidate)) found.push(candidate);
-  }
-  return found;
+  return await findRunnableBinary(binary === undefined ? pathCandidates("pi") : [binary]);
 }
 
 export async function runHost(input: HostRunInput): Promise<HostRun> {
-  await mkdir(input.scratchDir, { recursive: true });
-  const planPath = join(input.scratchDir, "plan.json");
-  const outPath = join(input.scratchDir, "observations.jsonl");
-  await writeFile(planPath, JSON.stringify(input.plan), "utf8");
-  await writeFile(outPath, "", "utf8");
+  const { outPath, outcome } = await runTextHost({
+    binary: input.binary,
+    probe: PROBE_EXTENSION,
+    plan: input.plan,
+    planEnv: PLAN_ENV,
+    outEnv: OUT_ENV,
+    provider: { provider: PROBE_PROVIDER, model: PROBE_MODEL },
+    agentDir: input.agentDir,
+    workDir: input.workDir,
+    runDir: input.scratchDir,
+    prompt: "explore probe",
+    timeoutMs: HOST_TIMEOUT_MS,
+    ...(input.config === undefined ? {} : { config: input.config }),
+    env: {
+      [WIRING_ENV]: input.wiring ? "1" : "0",
+      ...(input.pathOverride === undefined ? {} : { PATH: input.pathOverride }),
+    },
+  });
 
-  if (input.config !== undefined) {
-    const configDirectory = join(input.agentDir, "code-intelligence");
-    await mkdir(configDirectory, { recursive: true });
-    await writeFile(join(configDirectory, "config.json"), JSON.stringify(input.config), "utf8");
-  }
-
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    [PLAN_ENV]: planPath,
-    [OUT_ENV]: outPath,
-    [WIRING_ENV]: input.wiring ? "1" : "0",
-    PI_OFFLINE: "1",
-    ...(input.pathOverride === undefined ? {} : { PATH: input.pathOverride }),
-  };
-
-  const outcome = await run(
-    input.binary,
-    [
-      "-e",
-      PROBE_EXTENSION,
-      "--agent-dir",
-      input.agentDir,
-      "--no-session",
-      "--no-mcp",
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-context-files",
-      "--no-themes",
-      "--offline",
-      "-na",
-      "--provider",
-      PROBE_PROVIDER,
-      "--model",
-      PROBE_MODEL,
-      "-p",
-      "explore probe",
-      "--mode",
-      "text",
-    ],
-    { cwd: input.workDir, env, timeoutMs: HOST_TIMEOUT_MS },
-  );
-
-  const raw = await readFile(outPath, "utf8");
-  const records = raw
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as ProbeRecord);
-  return { outcome, records };
+  return { outcome: textOutcome(outcome), records: readRecords<ProbeRecord>(outPath) };
 }
 
 export interface CaseRoots {
@@ -188,11 +89,11 @@ export interface CaseRoots {
 }
 
 export async function createCaseRoots(label: string): Promise<CaseRoots> {
-  const root = await mkdtemp(join(tmpdir(), `pi-explore-case-${label}-`));
+  const created = makeScratch(`pi-explore-case-${label}-`);
   const roots: CaseRoots = {
-    root,
-    agentDir: join(root, "agent"),
-    scratch: join(root, "scratch"),
+    root: created.root,
+    agentDir: created.path("agent"),
+    scratch: created.path("scratch"),
   };
   await mkdir(roots.agentDir, { recursive: true });
   await mkdir(roots.scratch, { recursive: true });
@@ -200,7 +101,7 @@ export async function createCaseRoots(label: string): Promise<CaseRoots> {
 }
 
 export async function disposeCaseRoot(root: string): Promise<void> {
-  await rm(root, { recursive: true, force: true });
+  await removeRoot(root);
 }
 
 /** The result the host recorded for one tool call, in event order. */
