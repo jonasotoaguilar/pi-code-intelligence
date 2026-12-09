@@ -12,7 +12,7 @@ Worktree: pi-code-intelligence-worktrees/composition-root, branch feat/compositi
 
 ## Tasks
 
-- T1 (S1-S5) Audit, then close the gaps test-first. Commit: pending
+- T1 (S1-S5) Audit, then close the gaps test-first. DONE with documented open gaps (L3, L5, L6). Commit: 1658109
 
 ## Log
 
@@ -93,3 +93,4 @@ Tests added: `tests/unit/pi/tools/explore.test.ts` — `only own indexes are too
 Status of the verification itself: the third verifier's re-run of its probes after this pass was **not** done independently — only the parent's inline checks ran (the commands and counts in this entry). Nothing here claims an independent re-verification.
 
 Still open, unchanged: a direct `explore` invocation whose allowlist is valid but omits `explore` proceeds (host dispatch excludes such a tool, ADR-0009 (e)); a store whose `close()` refuses leaves a handle open without a report (pre-existing, advisory, needs a storage-level result outside these surfaces); and the three L3 gaps (capability-adaptive registration, no abort/deadline on the store's synchronous reads, an observed child RPC `--tools` allowlist call).
+- L7: parent verification of commit 1658109: typecheck 0; 892 unit on Node 26 and Node 22.23.4; integration 179 x2; boundaries 0 (199 files); git diff --check 0; smoke:pack fails only with the known docs/README.md message fixed by PR #8. Independent verification (gentle-ai-verify, read-only) ran three times: round 1 refuted the double allowlist read and overlapping starts; round 2 found the mutable and sparse injected list and the reload snapshot race; round 3 found inherited indexes, custom iterators, mutable defaults and a post-shutdown telemetry write. Each round's findings were fixed test-first. The fixes of round 3 were checked only by the parent's inline checks and the new regression tests, NOT by a fourth independent run.
