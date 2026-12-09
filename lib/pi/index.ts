@@ -17,6 +17,8 @@ import {
 } from "./commands/doctor.ts";
 import { loadConfig } from "./config/load.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
+import { registerPromptHook } from "./prompts/index.ts";
+import type { PromptDiagnostics } from "../policy/compose.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
@@ -41,6 +43,8 @@ export const DOCTOR_STATUS_TIMEOUT_MS = 5_000;
 export interface RegisterOptions {
   /** The Pi agent home; defaults to the host's `getAgentDir()`. Injected by tests. */
   agentDir?: () => string;
+  /** Receives effective prompt composition diagnostics; never prompt text. */
+  onPromptDiagnostics?: (diagnostics: PromptDiagnostics) => void;
 }
 
 interface SessionState {
@@ -256,6 +260,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   const box: SessionBox = { state: idleState() };
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
+  let promptHookRegistered = false;
 
   registerDoctorCommand(pi, {
     features: () => box.state.features,
@@ -301,6 +306,17 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           modelProfile: box.state.config.modelProfiles.default,
         }),
         telemetry: () => box.state.telemetry,
+      }).registered;
+    }
+    if (box.state.config.prompts.enabled && !promptHookRegistered) {
+      promptHookRegistered = registerPromptHook(pi, {
+        enabled: () => box.state.config.prompts.enabled,
+        config: () => box.state.config,
+        features: () => box.state.config.features,
+        activeTools: () => pi.getActiveTools(),
+        ...(options.onPromptDiagnostics === undefined
+          ? {}
+          : { onDiagnostics: options.onPromptDiagnostics }),
       }).registered;
     }
   });
