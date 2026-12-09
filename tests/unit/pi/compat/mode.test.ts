@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { NATIVE_TOOL_NAMES, type Config } from "../../../../contracts/config.ts";
+import {
+  PACKAGE_TOOL_NAMES,
+  readToolInventory,
+  reportIntegrationMode,
+} from "../../../../lib/pi/compat/mode.ts";
+
+/**
+ * The compatibility adapter reports the mode that is actually in effect for the running host.
+ * Replacement is claimed only from observed ownership in the host's own tool inventory, never from
+ * configuration; a host that cannot answer yields an explicit unknown (A-09, ADR-0009).
+ */
+
+const PACKAGE_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
+
+/** A path inside this package, the way the host reports a tool this package registered. */
+const OWN_EXTENSION = `${PACKAGE_ROOT}extensions/index.ts`;
+/** A sibling directory outside the package that only shares part of its path; not this package. */
+const SIBLING_EXTENSION = join(PACKAGE_ROOT, "..", "other-package", "extensions", "index.ts");
+const OTHER_EXTENSION = "/tmp/quiet-tools/extensions/quiet-tools.ts";
+
+const AUGMENTED: Config["integration"] = { mode: "augmented", replaceTools: [] };
+const ADDITIVE: Config["integration"] = { mode: "additive", replaceTools: [] };
+const REPLACEMENT: Config["integration"] = { mode: "replacement", replaceTools: ["read", "grep"] };
+
+interface ToolLike {
+  name: string;
+  path?: string;
+}
+
+function hostWith(tools: readonly ToolLike[]): unknown {
+  return {
+    getAllTools: () =>
+      tools.map((tool) => ({
+        name: tool.name,
+        description: "probe",
+        parameters: {},
+        exposure: "direct",
+        ...(tool.path === undefined
+          ? {}
+          : { sourceInfo: { path: tool.path, source: "local", scope: "user", origin: "top-level" } }),
+      })),
+  };
+}
+
+/** The host's own native tools plus this package's two uniquely named ones. */
+function nativeHost(): readonly ToolLike[] {
+  return [
+    ...NATIVE_TOOL_NAMES.map((name) => ({ name, path: `builtin:${name}` })),
+    ...PACKAGE_TOOL_NAMES.map((name) => ({ name, path: OWN_EXTENSION })),
+  ];
+}
+
+test("a host without getAllTools reports an explicit unknown instead of a mode", () => {
+  const read = readToolInventory({ registerTool: () => undefined });
+  assert.equal(read.status, "unknown");
+  assert.match(read.status === "unknown" ? read.detail : "", /getAllTools is absent/);
+
+  const report = reportIntegrationMode({ registerTool: () => undefined }, AUGMENTED);
+  assert.equal(report.mode, "unknown");
+  assert.equal(report.replaced.length, 0);
+  assert.match(report.reason, /getAllTools is absent/);
+});
+
+test("a throwing or malformed inventory is unknown, never a guess", () => {
+  const throwing = {
+    getAllTools: () => {
+      throw new Error("no runtime");
+    },
+  };
+  assert.equal(readToolInventory(throwing).status, "unknown");
+  assert.match(reportIntegrationMode(throwing, REPLACEMENT).reason, /getAllTools threw/);
+
+  for (const answer of [undefined, "read", { read: true }, [null], [{ description: "no name" }], [{ name: "" }]]) {
+    const host = { getAllTools: () => answer };
+    const read = readToolInventory(host);
+    assert.equal(read.status, "unknown", JSON.stringify(answer));
+    assert.equal(reportIntegrationMode(host, AUGMENTED).mode, "unknown");
+  }
+});
+
+test("a hole in the reported inventory is unknown, so no permission is read through it", () => {
+  const holey: unknown[] = [];
+  holey[1] = { name: "read" };
+  const read = readToolInventory({ getAllTools: () => holey });
+  assert.equal(read.status, "unknown");
+});
+
+test("the configured additive and augmented modes are reported when this package owns no native name", () => {
+  const host = hostWith(nativeHost());
+
+  const augmented = reportIntegrationMode(host, AUGMENTED);
+  assert.equal(augmented.mode, "augmented");
+  assert.equal(augmented.configured, "augmented");
+  assert.deepEqual(augmented.replaced, []);
+  assert.deepEqual(augmented.preserved, [...NATIVE_TOOL_NAMES]);
+  assert.match(augmented.reason, /no same-name tool/);
+
+  const additive = reportIntegrationMode(host, ADDITIVE);
+  assert.equal(additive.mode, "additive");
+  assert.deepEqual(additive.replaced, []);
+});
+
+test("replacement is reported only when this package owns a native name in the host inventory", () => {
+  const host = hostWith([
+    { name: "read", path: OWN_EXTENSION },
+    { name: "grep", path: OWN_EXTENSION },
+    { name: "bash", path: "builtin:bash" },
+    { name: "edit", path: "builtin:edit" },
+    { name: "write", path: "builtin:write" },
+    { name: "find", path: "builtin:find" },
+    { name: "ls", path: "builtin:ls" },
+    ...PACKAGE_TOOL_NAMES.map((name) => ({ name, path: OWN_EXTENSION })),
+  ]);
+
+  const report = reportIntegrationMode(host, REPLACEMENT);
+  assert.equal(report.mode, "replacement");
+  assert.deepEqual(report.replaced, ["read", "grep"]);
+  assert.deepEqual(report.preserved, ["bash", "edit", "write", "find", "ls"]);
+  assert.match(report.reason, /this package owns read, grep/);
+});
+
+test("replacement is never claimed from configuration alone", () => {
+  const report = reportIntegrationMode(hostWith(nativeHost()), REPLACEMENT);
+
+  assert.equal(report.mode, "augmented");
+  assert.equal(report.configured, "replacement");
+  assert.deepEqual(report.replaced, []);
+  assert.deepEqual(report.preserved, [...NATIVE_TOOL_NAMES]);
+  assert.match(report.reason, /replacement was requested for read, grep/);
+  assert.match(report.reason, /registered no same-name tool/);
+});
+
+test("another extension's same-name tool is not this package's replacement", () => {
+  const host = hostWith([
+    { name: "read", path: OTHER_EXTENSION },
+    { name: "grep", path: "builtin:grep" },
+  ]);
+
+  const report = reportIntegrationMode(host, REPLACEMENT);
+  assert.equal(report.mode, "augmented");
+  assert.deepEqual(report.replaced, []);
+  assert.deepEqual(report.preserved, ["read", "grep"]);
+});
+
+test("only paths inside this package count as its own registration", () => {
+  const host = hostWith([{ name: "read", path: SIBLING_EXTENSION }]);
+  assert.equal(reportIntegrationMode(host, REPLACEMENT).mode, "augmented");
+});
+
+test("an entry the host reports without a source path is never treated as this package's tool", () => {
+  const host = hostWith([{ name: "read" }, { name: "grep" }]);
+  const report = reportIntegrationMode(host, REPLACEMENT);
+  assert.equal(report.mode, "augmented");
+  assert.deepEqual(report.preserved, ["read", "grep"]);
+});
+
+test("the package's own unique names never count as a replacement", () => {
+  const host = hostWith(PACKAGE_TOOL_NAMES.map((name) => ({ name, path: OWN_EXTENSION })));
+  const report = reportIntegrationMode(host, REPLACEMENT);
+  assert.equal(report.mode, "augmented");
+  assert.deepEqual(report.replaced, []);
+  assert.deepEqual(report.preserved, []);
+});

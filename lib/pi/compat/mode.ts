@@ -1,0 +1,166 @@
+/**
+ * Compatibility adapter: which integration mode is actually in effect for the running host.
+ *
+ * The adapter reads the host's own tool inventory (`getAllTools`) and decides ownership from the
+ * source path the host reports. It never claims `replacement` from configuration: a session that
+ * asks for replacement but registers no same-name tool runs `augmented`, and a host that cannot
+ * report its inventory yields an explicit `unknown` rather than a guess (A-09, ADR-0009).
+ */
+
+import { isAbsolute, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { NATIVE_TOOL_NAMES, type Config } from "../../../contracts/config.ts";
+import { detectHostCapabilities } from "../host/capabilities.ts";
+
+/** Tools this package adds to the host's set, whatever the integration mode. */
+export const PACKAGE_TOOL_NAMES = ["explore", "recall"] as const;
+
+export type IntegrationMode = Config["integration"]["mode"];
+
+/** This package's root, so an inventory path can be attributed to it without a second registry. */
+const PACKAGE_ROOT = resolve(fileURLToPath(new URL("../../../", import.meta.url)));
+
+export interface ToolOwner {
+  readonly name: string;
+  /** The source path the host reported for the tool; absent when it reported none. */
+  readonly path?: string;
+}
+
+/**
+ * The result of reading the host tool inventory once. `unknown` is not an empty registry: a host
+ * that cannot report its tools proves no ownership, so no mode may be derived from it.
+ */
+export type ToolInventoryRead =
+  | { readonly status: "known"; readonly owners: readonly ToolOwner[] }
+  | { readonly status: "unknown"; readonly detail: string };
+
+const UNREPORTED = "the host did not report its tool inventory";
+
+function sourcePathOf(entry: object): string | undefined {
+  const sourceInfo = (entry as { sourceInfo?: unknown }).sourceInfo;
+  if (typeof sourceInfo !== "object" || sourceInfo === null) {
+    return undefined;
+  }
+  const path = (sourceInfo as { path?: unknown }).path;
+  return typeof path === "string" && path.length > 0 ? path : undefined;
+}
+
+/**
+ * Reads the host tool inventory exactly once and validates it by index: every entry must be an own
+ * object with a non-empty name. A missing capability, a throwing read, a non-array answer or a
+ * malformed entry is `unknown`.
+ */
+export function readToolInventory(host: unknown): ToolInventoryRead {
+  if (!detectHostCapabilities(host).getAllTools) {
+    return { status: "unknown", detail: `${UNREPORTED} (getAllTools is absent)` };
+  }
+  let answer: unknown;
+  try {
+    answer = (host as { getAllTools: () => unknown }).getAllTools();
+  } catch {
+    return { status: "unknown", detail: `${UNREPORTED} (getAllTools threw)` };
+  }
+  if (!Array.isArray(answer)) {
+    return { status: "unknown", detail: `${UNREPORTED} (the answer is not a list)` };
+  }
+
+  const owners: ToolOwner[] = [];
+  for (let index = 0; index < answer.length; index += 1) {
+    if (!Object.hasOwn(answer, index)) {
+      return { status: "unknown", detail: `${UNREPORTED} (the answer has a hole)` };
+    }
+    const entry: unknown = answer[index];
+    if (typeof entry !== "object" || entry === null) {
+      return { status: "unknown", detail: `${UNREPORTED} (an entry is not a tool)` };
+    }
+    const name = (entry as { name?: unknown }).name;
+    if (typeof name !== "string" || name.length === 0) {
+      return { status: "unknown", detail: `${UNREPORTED} (an entry has no tool name)` };
+    }
+    const path = sourcePathOf(entry);
+    owners.push(path === undefined ? { name } : { name, path });
+  }
+  return { status: "known", owners: Object.freeze(owners) };
+}
+
+/**
+ * True when the host attributed the tool to a file inside this package. A synthetic path such as
+ * `builtin:read` or a relative one names no file, so it is never this package's registration.
+ */
+function isOwnPath(path: string | undefined): boolean {
+  if (path === undefined || !isAbsolute(path)) {
+    return false;
+  }
+  const candidate = resolve(path);
+  return candidate === PACKAGE_ROOT || candidate.startsWith(`${PACKAGE_ROOT}${sep}`);
+}
+
+export interface IntegrationModeReport {
+  /** The mode this session actually runs in; `unknown` when the host cannot report its tools. */
+  readonly mode: IntegrationMode | "unknown";
+  /** The mode configuration asked for. */
+  readonly configured: IntegrationMode;
+  /** Native names this package owns in the host inventory: the replacement, when there is one. */
+  readonly replaced: readonly string[];
+  /** Native names another owner still holds, in the host's native order. */
+  readonly preserved: readonly string[];
+  /** Why the report says what it says; bounded, and shown by `doctor` when it is not the plain case. */
+  readonly reason: string;
+}
+
+/**
+ * Reports the mode in effect. Replacement needs observed ownership of a native name by this
+ * package; with none, a configured replacement is reported as the `augmented` session it really
+ * is, and the reason says so.
+ */
+export function reportIntegrationMode(host: unknown, integration: Config["integration"]): IntegrationModeReport {
+  const configured = integration.mode;
+  const inventory = readToolInventory(host);
+  if (inventory.status === "unknown") {
+    return { mode: "unknown", configured, replaced: [], preserved: [], reason: inventory.detail };
+  }
+
+  const ownerOf = new Map<string, ToolOwner>();
+  for (const owner of inventory.owners) {
+    if (!ownerOf.has(owner.name)) {
+      ownerOf.set(owner.name, owner);
+    }
+  }
+  const replaced = NATIVE_TOOL_NAMES.filter((name) => isOwnPath(ownerOf.get(name)?.path));
+  const preserved = NATIVE_TOOL_NAMES.filter((name) => {
+    const owner = ownerOf.get(name);
+    return owner !== undefined && !isOwnPath(owner.path);
+  });
+
+  if (replaced.length > 0) {
+    return {
+      mode: "replacement",
+      configured,
+      replaced,
+      preserved,
+      reason: `this package owns ${replaced.join(", ")} in the host tool inventory`,
+    };
+  }
+
+  const requested = configured === "replacement" ? [...integration.replaceTools] : [];
+  if (requested.length > 0) {
+    return {
+      mode: "augmented",
+      configured,
+      replaced,
+      preserved,
+      reason:
+        `replacement was requested for ${requested.join(", ")} but this package registered no ` +
+        "same-name tool; the session runs augmented",
+    };
+  }
+
+  return {
+    mode: configured,
+    configured,
+    replaced,
+    preserved,
+    reason: `configuration selects ${configured} and this package registered no same-name tool`,
+  };
+}

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { DEFAULT_CONFIG, type Config } from "../../../../contracts/config.ts";
+import { DEFAULT_CONFIG, NATIVE_TOOL_NAMES, type Config } from "../../../../contracts/config.ts";
 import type { TelemetryEvent } from "../../../../contracts/telemetry.ts";
 import {
   CLEANUP_ARGUMENT,
@@ -13,6 +15,14 @@ import {
   type DoctorConfigState,
   type DoctorExploreState,
 } from "../../../../lib/pi/commands/doctor.ts";
+import {
+  readCompatibilityReport,
+  type CompatibilityReport,
+  type IdentitySignal,
+  type OverlayProbe,
+} from "../../../../lib/pi/compat/session.ts";
+import { resolveModelProfile } from "../../../../lib/policy/models.ts";
+import { resolveRole } from "../../../../lib/policy/roles.ts";
 import { estimateTokens } from "../../../../lib/telemetry/redaction.ts";
 import {
   detectHostCapabilities,
@@ -23,6 +33,10 @@ import {
 const ALL_PRESENT: HostCapabilities = detectHostCapabilities(
   Object.fromEntries(HOST_CAPABILITIES.map((name) => [name, () => undefined])),
 );
+
+const PACKAGE_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
+/** A path inside this package, the way the host reports a tool this package registered. */
+const OWN_EXTENSION = join(PACKAGE_ROOT, "extensions", "index.ts");
 
 interface Registered {
   name: string;
@@ -295,6 +309,48 @@ test("a doctor explore probe that throws is reported without breaking the report
   assert.match(messages[0] ?? "", /^recall store: not opened/m);
 });
 
+test("the doctor command reports the live compatibility state", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: false, recall: false, outputShaping: false }),
+    storage: () => ({ status: "not-opened" }),
+    config: () => configState(),
+    compat: () => compatState(),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.match(
+    messages[0] ?? "",
+    /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+  );
+  assert.match(messages[0] ?? "", /^compat: pi host, top-level session, overlay: absent$/m);
+});
+
+test("a compatibility read that throws leaves the rest of the report intact", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: false }),
+    storage: () => ({ status: "not-opened" }),
+    config: () => configState(),
+    compat: () => {
+      throw new Error("no host");
+    },
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.match(messages[0] ?? "", /^recall store: not opened/m);
+  assert.match(messages[0] ?? "", /^config source: /m);
+  assert.doesNotMatch(messages[0] ?? "", /^tool ownership:/m);
+});
+
 function resolvedConfig(patch: Partial<Config> = {}): Config {
   return { ...structuredClone(DEFAULT_CONFIG), ...patch };
 }
@@ -304,6 +360,54 @@ function configState(
   state: Partial<Omit<DoctorConfigState, "config">> = {},
 ): DoctorConfigState {
   return { config: resolvedConfig(patch), layers: ["global", "project"], projectTrusted: true, ...state };
+}
+
+interface ToolLike {
+  name: string;
+  path?: string;
+}
+
+/** A host double that reports a tool inventory, with no process behind it. */
+function hostWith(tools: readonly ToolLike[]): unknown {
+  return {
+    getAllTools: () =>
+      tools.map((tool) => ({
+        name: tool.name,
+        ...(tool.path === undefined ? {} : { sourceInfo: { path: tool.path } }),
+      })),
+  };
+}
+
+/** The host's own native tools plus this package's two uniquely named ones. */
+const NATIVE_HOST = hostWith([
+  ...NATIVE_TOOL_NAMES.map((name) => ({ name, path: `builtin:${name}` })),
+  { name: "explore", path: "/tmp/pi-code-intelligence/extensions/index.ts" },
+  { name: "recall", path: "/tmp/pi-code-intelligence/extensions/index.ts" },
+]);
+
+const NO_OVERLAY: OverlayProbe = { exists: () => false, list: () => [] };
+
+interface CompatOptions {
+  patch?: Partial<Config>;
+  host?: unknown;
+  signal?: IdentitySignal;
+  env?: Record<string, string | undefined>;
+  cwd?: string;
+  home?: string;
+  probe?: OverlayProbe;
+}
+
+/** The report `doctor` receives, read through the same adapter the extension uses. */
+function compatState(options: CompatOptions = {}): CompatibilityReport {
+  return readCompatibilityReport({
+    host: options.host ?? NATIVE_HOST,
+    config: resolvedConfig(options.patch ?? {}),
+    cwd: options.cwd ?? "/tmp/project",
+    home: options.home ?? "/tmp/agent-home",
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    env: options.env ?? {},
+    probe: options.probe ?? NO_OVERLAY,
+  });
 }
 
 function telemetryEvent(overrides: Partial<TelemetryEvent> = {}): TelemetryEvent {
@@ -334,6 +438,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
     features: { explore: true, recall: true, outputShaping: true },
     storage: { status: "opened", schemaVersion: 2, warnings: [] },
     config: configState(),
+    compat: compatState(),
     metrics: {
       events: [
         telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
@@ -373,6 +478,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "role mapping: default -> default",
       "model profile mapping: default -> universal",
       "tool ownership: augmented (package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls)",
+      "compat: pi host, top-level session, overlay: absent",
       "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
       "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
       "  explore: calls: 1, bytes: 400",
@@ -443,16 +549,105 @@ test("a trusted project with no file reports plain defaults as trusted", () => {
   assert.match(report, /^project config: trusted$/m);
 });
 
-test("replacement ownership names the native tools this package takes over", () => {
+test("replacement ownership is reported when the host shows this package owning the native names", () => {
   const report = formatDoctorReport({
     version: "0.1.0",
     capabilities: ALL_PRESENT,
     config: configState({ integration: { mode: "replacement", replaceTools: ["read", "grep"] } }),
+    compat: compatState({
+      patch: { integration: { mode: "replacement", replaceTools: ["read", "grep"] } },
+      host: hostWith([
+        { name: "read", path: OWN_EXTENSION },
+        { name: "grep", path: OWN_EXTENSION },
+        ...NATIVE_TOOL_NAMES.filter((name) => name !== "read" && name !== "grep").map((name) => ({
+          name,
+          path: `builtin:${name}`,
+        })),
+      ]),
+    }),
   });
 
   assert.match(
     report,
     /^tool ownership: replacement \(package adds: explore, recall; package replaces: read, grep; host keeps: bash, edit, write, find, ls\)$/m,
+  );
+});
+
+test("a configured replacement that registered no same-name tool is reported as augmented", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState({ integration: { mode: "replacement", replaceTools: ["read", "grep"] } }),
+    compat: compatState({ patch: { integration: { mode: "replacement", replaceTools: ["read", "grep"] } } }),
+  });
+
+  assert.match(
+    report,
+    /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\) — replacement was requested for read, grep but this package registered no same-name tool; the session runs augmented$/m,
+  );
+  assert.doesNotMatch(report, /package replaces:/);
+});
+
+test("a host that cannot report its tools is reported as an unknown mode", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState(),
+    compat: compatState({ host: {} }),
+  });
+
+  assert.match(report, /^tool ownership: unknown \(the host did not report its tool inventory \(getAllTools is absent\)\)$/m);
+  assert.doesNotMatch(report, /host keeps:/);
+});
+
+test("overlay and child provenance is one bounded line naming what was observed", () => {
+  const home = "/tmp/gentle-home";
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState(),
+    compat: compatState({
+      env: {
+        PI_PROGRAM_STATUS_APP: "gentle-shell",
+        GENTLE_PI_AGENT_HOME: home,
+        GENTLE_PI_AGENTS_CHILD: "1",
+      },
+      home,
+      probe: {
+        exists: (path) => path === join(home, "tools.json"),
+        list: () => [],
+      },
+    }),
+  });
+
+  assert.match(report, /^compat: gentle-shell host, delegated child session, overlay: present \(tools.json\)$/m);
+  assert.equal(report.split("\n").filter((line) => line.startsWith("compat:")).length, 1);
+});
+
+test("role and model profile mapping come from the policy resolvers, not a second copy", () => {
+  const config = resolvedConfig({
+    roles: { default: "default", routing: { worker: "coder" } },
+    modelProfiles: { default: "universal", routing: { "example/fast": "concise" } },
+  });
+  const role = resolveRole({ agentName: "worker" }, config.roles);
+  const modelProfile = resolveModelProfile({ provider: "example", modelId: "fast" }, config.modelProfiles);
+
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: { config, layers: [], projectTrusted: true },
+    compat: compatState({
+      patch: { roles: config.roles, modelProfiles: config.modelProfiles },
+      signal: { role: { agentName: "worker" }, model: { provider: "example", modelId: "fast" } },
+    }),
+  });
+
+  assert.equal(role.source, "routing");
+  assert.equal(modelProfile.source, "routing");
+  assert.match(report, new RegExp(`^role mapping: ${role.source} -> ${role.role}$`, "m"));
+  assert.match(
+    report,
+    new RegExp(`^model profile mapping: ${modelProfile.source} -> ${modelProfile.profile}$`, "m"),
   );
 });
 
