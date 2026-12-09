@@ -56,6 +56,11 @@ export interface ShapeBashOutput {
   text: string;
   strategy: "original" | "rendered";
   reason: string;
+  /**
+   * Whether the capture may be counted exhaustively. Stated here because it is the pipeline's own
+   * rule, so a caller that compares or renders incrementally never re-derives it.
+   */
+  exhaustive: boolean;
   /** What was recognized, and what remained raw, without changing the execution model. */
   attribution: ShapeAttribution;
   /**
@@ -73,10 +78,12 @@ export interface ShapeBashOutput {
 const NOTHING_ATTRIBUTED: ShapeAttribution = { blocks: [], rawLines: 0 };
 
 export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
+  const exhaustive = input.completeness === "complete" && input.captureLevel !== "partial";
   const original = (reason: string, attribution: ShapeAttribution = NOTHING_ATTRIBUTED): ShapeBashOutput => ({
     text: input.outputText,
     strategy: "original",
     reason,
+    exhaustive,
     attribution,
   });
 
@@ -117,7 +124,6 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
   const attributed: ShapeAttribution = { adapter, record: outcome.record, blocks: [], rawLines: 0 };
 
   const normalized = outcome.record;
-  const exhaustive = input.completeness === "complete" && input.captureLevel !== "partial";
   const rendered = renderNormalizedResult({
     record: outcome.record,
     execution: executionOutcome(input.exitCode),
@@ -139,6 +145,7 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
     text: rendered.result.text,
     strategy: "rendered",
     reason: "rendered",
+    exhaustive,
     attribution: attributed,
     normalized,
     rendered: rendered.result,

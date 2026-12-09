@@ -245,6 +245,31 @@ Rules for result state and labels:
 - In explicit profile use full sentences; concise profile still preserves execution and totals.
 - Non-code evidence carries its kind and extraction state in the label: `Documented constraint`, `Configuration`, `Reference`, or `Unstructured text`, with `Partial:` inside a section that was cut and `Conflict:` when a document and the code disagree (both locations, no resolution).
 
+Incremental form (`features.incrementalResults`, off by default). When this session has already
+rendered the same operation fingerprint, a capture may be presented against that baseline:
+
+```text
+Execution: SUCCESS (exit 0)
+Result: CHANGED compared with R7k3m9-001 (capture complete; new failures: 2, fixed failures: 0, modified failures: 1, unchanged failures: 1).
+Current: tests 6 total, 2 passed, 4 failed, 0 skipped, 0 todo; test files 2 total, 0 passed, 2 failed.
+New failures (2):
+…
+Not omitted: 1 item is unchanged and not repeated above; nothing here claims that unlisted content is absent, and the complete captured form is one recall call away (R7k3m9-011).
+Recovery: the complete captured form is available for this session only (raw retention is off).
+Recall: R7k3m9-011 for the exact captured output.
+```
+
+Rules for the incremental form:
+
+- **Three separate axes.** `Execution:` states the call, the result line states `capture <completeness>`, and `Result: UNCHANGED|CHANGED compared with <recall id>` states the comparison. A partial or unknown capture is never rendered as complete.
+- **What changed is named; what did not is stated.** `Current:` always states the current totals, every added or modified item is named with its exact content, and `Not omitted:` says that unlisted items are unchanged — never absent. A departure from the capture is stated as absent from *this capture*, with why it is gone left unobserved.
+- **`Repetition:`** states a previous render of the same operation only when this session recorded one, once per result.
+- **No comparison, no delta.** A different operation, record kind or format, a partial or unknown capture, or a delta that is not cheaper than the full form renders the full result instead.
+- **Not a visibility claim.** The delta compares two stored captures of one operation; it never asks what the model received, and omission of delivered evidence stays disabled ([ADR-0010](../docs/adrs/0010-context-visibility.md)).
+- **One recovery path.** `recall` with the id the result names returns the complete stored form, whatever the flags, the visibility registry or the comparison says.
+- **Output profile.** `output.mode: raw` emits no delta, `output.maxDeltaChain` bounds consecutive deltas before a full refresh, and `output.retainRaw`/`retentionDays` decide what `Recovery:` may claim.
+
+
 Error example: `Symbol "validate" is ambiguous. Matches: src/auth.ts:42 validateSession; src/token.ts:18 validateToken. Supply a qualified symbol or path.` Do not require extra tool calls for a simple actionable correction.
 
 ## 4. Prompts and profiles

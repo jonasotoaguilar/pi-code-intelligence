@@ -2,10 +2,12 @@ import Type from "typebox";
 import Value from "typebox/value";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
+import type { Config } from "../../../contracts/config.ts";
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
 import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
 import type { CaptureLevels, CaptureRequest, RecallService } from "../../context/recall/service.ts";
-import { shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
+import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
+import { createIncrementalResults, type IncrementalResults } from "./incremental-results.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
 /**
@@ -70,12 +72,24 @@ export interface BashFacts {
 }
 
 export interface BashResultDeps {
-  features(): { outputShaping: boolean; recall: boolean };
+  features(): { outputShaping: boolean; recall: boolean; incrementalResults?: boolean };
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
   scope(): { workspaceId: string; sessionId: string; branchId: string };
   /** Injected by the composition root; absent, nothing is measured. */
   telemetry?: () => TelemetryRecorder | undefined;
+  /**
+   * Workspace root and the call's cwd, for the operation fingerprint. Absent, no fingerprint
+   * exists and every result is rendered in full.
+   */
+  workspace?: () => { root: string; cwd: string } | undefined;
+  /**
+   * The resolved `output` profile. Its mode and retention bounds decide what may be rendered
+   * incrementally (O06); absent, no delta is emitted.
+   */
+  output?: () => Config["output"] | undefined;
+  /** The session's incremental record; injected in tests, created by the registration otherwise. */
+  incremental?: IncrementalResults;
 }
 
 export const RECALL_OMITTED_LABEL = "Recall: ";
@@ -228,12 +242,14 @@ export function processBashResult(
   event: unknown,
   deps: BashResultDeps | undefined,
   processed: Set<string>,
+  incremental?: IncrementalResults,
 ): ToolResultEventResult | undefined {
   if (deps === undefined) {
     return undefined;
   }
   const span = beginBashSpan(telemetryRecorder(deps), event);
-  const observed = observeBashResult(event, deps, processed, span?.recording === true);
+  const session = incremental ?? deps.incremental;
+  const observed = observeBashResult(event, deps, processed, span?.recording === true, session);
   endBashSpan(span, observed);
   return observed.result;
 }
@@ -243,6 +259,7 @@ function observeBashResult(
   deps: BashResultDeps,
   processed: Set<string>,
   recording: boolean,
+  incremental: IncrementalResults | undefined,
 ): ObservedBashResult {
   try {
     const features = deps.features();
@@ -319,6 +336,31 @@ function observeBashResult(
 
     if (shape?.strategy === "rendered") {
       text = shape.text;
+      changed = true;
+    }
+
+    // Incremental rendering (O06): only a normalized capture with a recovery reference can be a
+    // delta, and only while `features.incrementalResults` is on. The delta replaces the
+    // presentation; the stored rendered snapshot stays the complete full rendering, so recovery is
+    // never a delta. The cost bound is the text this call would otherwise deliver, so a capture
+    // whose full rendering was rejected is compared against its own bytes.
+    const incrementalText =
+      shapes &&
+      shape?.normalized !== undefined &&
+      recallId !== undefined &&
+      features.incrementalResults === true
+        ? incremental?.render({
+            command: facts.command,
+            record: shape.normalized,
+            execution: executionOutcome(facts.exitCode),
+            completeness: facts.completeness,
+            exhaustive: shape.exhaustive,
+            fullText: shape.strategy === "rendered" ? shape.text : facts.visibleText,
+            recall: { id: recallId },
+          }).text
+        : undefined;
+    if (incrementalText !== undefined) {
+      text = incrementalText;
       changed = true;
     }
 
@@ -442,6 +484,15 @@ export function registerBashResultHook(
   deps: BashResultDeps,
 ): BashResultRegistration {
   const processed = new Set<string>();
+  // One record per registration, so the session's own renders are the only baseline it compares.
+  const incremental =
+    deps.incremental ??
+    createIncrementalResults({
+      enabled: () => deps.features().incrementalResults === true,
+      workspace: () => deps.workspace?.(),
+      profile: () => deps.output?.(),
+      scope: deps.scope,
+    });
   pi.on("tool_result", (event: unknown) => {
     if (processed.size > MAX_TRACKED_CALLS) {
       // The guard only needs to cover calls the host is still reporting; drop the oldest half.
@@ -451,7 +502,7 @@ export function registerBashResultHook(
         processed.add(id);
       }
     }
-    return processBashResult(event, deps, processed);
+    return processBashResult(event, deps, processed, incremental);
   });
   return { processed: () => processed.size };
 }

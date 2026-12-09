@@ -2,15 +2,13 @@ import type { Counts, Completeness, ExecutionOutcome, RenderedResult, RecallRefe
 import type { OutputRecord } from "./adapters/records.ts";
 import {
   capturePhrase,
-  errorTotals,
+  currentTotals,
   executionLine,
   failureIdentity,
-  filesTotals,
-  matchesTotals,
   partialLimitation,
   partialStatement,
   recallLine,
-  testsTotals,
+  testReportTotals,
 } from "./labels.ts";
 import { validateRenderedResult } from "./integrity.ts";
 
@@ -113,14 +111,13 @@ function testReportLines(record: TestReportView, options: RenderOptions): string
             ? [`${record.suiteFailures.length} test files failed to load`]
             : []),
         ].join(", ")})`;
-  const totalsKnown = options.exhaustive && record.tests !== undefined;
-  const totalsNote = totalsKnown ? "" : " Totals are unavailable in this capture.";
+  const totals = options.exhaustive ? testReportTotals(record.tests, record.files) : undefined;
+  const totalsNote = totals === undefined ? " Totals are unavailable in this capture." : "";
   lines.push(
     `Result: FULL — ${record.label} recognized (format-recognized, not an observed test-process exit); ${capturePhrase(options.completeness)}; reported status: ${reported}.${totalsNote}`,
   );
-  if (totalsKnown) {
-    const files = record.files === undefined ? "" : `; ${filesTotals(record.files)}`;
-    lines.push(`Current: ${testsTotals(record.tests as Counts)}${files}.`);
+  if (totals !== undefined) {
+    lines.push(`Current: ${totals}.`);
   }
   if (record.failures.length > 0) {
     lines.push(`Current failures (${record.failures.length}):`);
@@ -141,35 +138,33 @@ function searchLines(
   record: Extract<OutputRecord, { kind: "search" }>,
   options: RenderOptions,
 ): string[] {
-  const scope = options.exhaustive
-    ? matchesTotals(record.matches.length, record.fileCount)
-    : "capture may be incomplete, so the match count is unknown";
+  const totals = options.exhaustive ? currentTotals(record) : undefined;
+  const scope = totals ?? "capture may be incomplete, so the match count is unknown";
   const lines = [
     `Result: FULL — exact search report recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}.`,
-    options.exhaustive ? `Current: ${matchesTotals(record.matches.length, record.fileCount)}.` : "",
+    ...(totals === undefined ? [] : [`Current: ${totals}.`]),
     record.matches.length === 0 ? "Evidence: no matches were reported." : "Evidence:",
     ...record.matches.map(
       (match) =>
         `  ${match.path}:${match.line}${match.column === undefined ? "" : `:${match.column}`}:${match.text}`,
     ),
   ];
-  return lines.filter((line) => line !== "");
+  return lines;
 }
 
 function typeScriptLines(
   record: Extract<OutputRecord, { kind: "typescript" }>,
   options: RenderOptions,
 ): string[] {
-  const scope = options.exhaustive
-    ? errorTotals(record.errors)
-    : "capture may be incomplete, so the diagnostic count is unknown";
+  const totals = options.exhaustive ? currentTotals(record) : undefined;
+  const scope = totals ?? "capture may be incomplete, so the diagnostic count is unknown";
   const lines = [
     `Result: FULL — TypeScript diagnostics recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}.`,
-    options.exhaustive ? `Current: ${errorTotals(record.errors)}.` : "",
+    ...(totals === undefined ? [] : [`Current: ${totals}.`]),
     record.diagnostics.length === 0 ? "Evidence: no diagnostics were reported." : "Evidence:",
     ...record.diagnostics.flatMap((diagnostic) => [diagnostic.id, diagnostic.message]),
   ];
-  return lines.filter((line) => line !== "");
+  return lines;
 }
 
 function gitLogLines(record: Extract<OutputRecord, { kind: "git-log" }>, options: RenderOptions): string[] {
@@ -179,41 +174,35 @@ function gitLogLines(record: Extract<OutputRecord, { kind: "git-log" }>, options
     : window === undefined
       ? `${record.commits.length} commits`
       : `${record.commits.length} commits in the requested window of ${window}`;
+  const totals = options.exhaustive ? currentTotals(record) : undefined;
   const lines = [
     `Result: FULL — git log report recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}.`,
-    options.exhaustive
-      ? `Current: ${record.commits.length} commits${window === undefined ? "" : ` (requested window ${window})`}.`
-      : "",
+    ...(totals === undefined ? [] : [`Current: ${totals}.`]),
     "Evidence:",
     ...record.commits.map((commit) => `  ${commit.id} ${commit.subject}`),
   ];
-  return lines.filter((line) => line !== "");
+  return lines;
 }
 
 function gitStatusLines(
   record: Extract<OutputRecord, { kind: "git-status" }>,
   options: RenderOptions,
 ): string[] {
-  const staged = record.entries.filter((entry) => entry.index !== " " && entry.index !== "?").length;
-  const unstaged = record.entries.filter((entry) => entry.worktree !== " " && entry.worktree !== "?").length;
-  const untracked = record.entries.filter((entry) => entry.index === "?" && entry.worktree === "?").length;
-  const renamed = record.entries.filter((entry) => entry.previousPath !== undefined).length;
   const branch = record.branch === undefined ? "" : ` on branch ${record.branch}`;
+  const totals = options.exhaustive ? currentTotals(record) : undefined;
   const scope = options.exhaustive
     ? `${record.entries.length} entries`
     : "capture may be incomplete, so the entry list is not exhaustive";
   const lines = [
     `Result: FULL — git status report recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}${branch}.`,
-    options.exhaustive
-      ? `Current: ${record.entries.length} entries: ${staged} staged, ${unstaged} unstaged, ${untracked} untracked, ${renamed} renamed.`
-      : "",
+    ...(totals === undefined ? [] : [`Current: ${totals}.`]),
     "Evidence:",
     ...record.entries.map(
       (entry) =>
         `  ${entry.index}${entry.worktree} ${entry.path}${entry.previousPath === undefined ? "" : ` (from ${entry.previousPath})`}`,
     ),
   ];
-  return lines.filter((line) => line !== "");
+  return lines;
 }
 
 export function renderNormalizedResult(input: RenderInput): RenderOutcome {

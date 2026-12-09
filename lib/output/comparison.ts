@@ -6,6 +6,7 @@ import {
   type ResultDelta,
 } from "../../contracts/comparison.ts";
 import type { OutputRecord } from "./adapters/records.ts";
+import { failureIdentity } from "./labels.ts";
 
 /**
  * Semantic comparison of two captures of the same operation (O04).
@@ -34,9 +35,18 @@ export interface ComparableSnapshot {
   exhaustive: boolean;
 }
 
+/** One item the comparison matched, in the family the record uses, as a model can read it. */
+export interface DeltaItem {
+  /** The identity of the item, exactly as the record holds it (file plus name, commit, path…). */
+  readonly label: string;
+  /** The content that moved, when the comparison can state it (a diagnostic, a subject, a text). */
+  readonly value: string;
+}
+
 interface Item {
   key: string;
   value: string;
+  label: string;
 }
 
 interface ItemDiff {
@@ -45,6 +55,12 @@ interface ItemDiff {
   modified: number;
   unchanged: number;
   orderChanged: boolean;
+  /** Items only the current capture holds, in its own order. */
+  addedItems: DeltaItem[];
+  /** Items that are content-changed under the same identity, taken from the current capture. */
+  modifiedItems: DeltaItem[];
+  /** Items only the baseline holds, named without repeating their old content as current. */
+  removedItems: DeltaItem[];
 }
 
 interface RecordComparison {
@@ -57,6 +73,8 @@ interface RecordComparison {
   family: "failures" | "items";
   /** Departures a full git log window explains; absent for every other record kind. */
   outsideWindow?: number;
+  /** The requested git log window, when the command states one. */
+  windowSize?: number;
 }
 
 const COMPLETENESS_ORDER: readonly Completeness[] = ["complete", "partial", "unknown"];
@@ -83,14 +101,14 @@ function sameMultiset(before: readonly Item[], after: readonly Item[]): boolean 
   return left.every((value, index) => value === right[index]);
 }
 
-function groupBy(items: readonly Item[]): Map<string, string[]> {
-  const grouped = new Map<string, string[]>();
+function groupBy(items: readonly Item[]): Map<string, Item[]> {
+  const grouped = new Map<string, Item[]>();
   for (const item of items) {
     const values = grouped.get(item.key);
     if (values === undefined) {
-      grouped.set(item.key, [item.value]);
+      grouped.set(item.key, [item]);
     } else {
-      values.push(item.value);
+      values.push(item);
     }
   }
   return grouped;
@@ -104,30 +122,52 @@ function diffItems(before: readonly Item[], after: readonly Item[]): ItemDiff {
   let removed = 0;
   let modified = 0;
   let unchanged = 0;
+  const addedItems: DeltaItem[] = [];
+  const modifiedItems: DeltaItem[] = [];
+  const removedItems: DeltaItem[] = [];
 
   for (const key of new Set([...beforeByKey.keys(), ...afterByKey.keys()])) {
     const left = beforeByKey.get(key) ?? [];
     const right = afterByKey.get(key) ?? [];
-    const leftCounts = new Map<string, number>();
-    for (const value of left) {
-      leftCounts.set(value, (leftCounts.get(value) ?? 0) + 1);
+    // A value present on both sides is unchanged; everything left over is a pair or a movement.
+    const remaining = new Map<string, number>();
+    for (const item of left) {
+      remaining.set(item.value, (remaining.get(item.value) ?? 0) + 1);
     }
-    let same = 0;
-    const rightSeen = new Map<string, number>();
-    for (const value of right) {
-      const seen = (rightSeen.get(value) ?? 0) + 1;
-      rightSeen.set(value, seen);
-      if ((leftCounts.get(value) ?? 0) >= seen) {
-        same += 1;
+    const rightOnly: Item[] = [];
+    const matched: Item[] = [];
+    for (const item of right) {
+      const count = remaining.get(item.value) ?? 0;
+      if (count > 0) {
+        remaining.set(item.value, count - 1);
+        matched.push(item);
+      } else {
+        rightOnly.push(item);
       }
     }
-    unchanged += same;
-    const leftOnly = left.length - same;
-    const rightOnly = right.length - same;
-    const pairs = Math.min(leftOnly, rightOnly);
+    const matchedValues = new Map<string, number>();
+    for (const item of matched) {
+      matchedValues.set(item.value, (matchedValues.get(item.value) ?? 0) + 1);
+    }
+    const leftOnly = left.filter((item) => {
+      const count = matchedValues.get(item.value) ?? 0;
+      if (count > 0) {
+        matchedValues.set(item.value, count - 1);
+        return false;
+      }
+      return true;
+    });
+
+    unchanged += matched.length;
+    // An identity held on both sides with different content is a modification; the pairing is
+    // bounded by the smaller side, and the surplus is a plain addition or removal.
+    const pairs = Math.min(leftOnly.length, rightOnly.length);
     modified += pairs;
-    added += rightOnly - pairs;
-    removed += leftOnly - pairs;
+    added += rightOnly.length - pairs;
+    removed += leftOnly.length - pairs;
+    modifiedItems.push(...rightOnly.slice(0, pairs).map(deltaItem));
+    addedItems.push(...rightOnly.slice(pairs).map(deltaItem));
+    removedItems.push(...leftOnly.slice(pairs).map(deltaItem));
   }
 
   return {
@@ -136,7 +176,14 @@ function diffItems(before: readonly Item[], after: readonly Item[]): ItemDiff {
     modified,
     unchanged,
     orderChanged: sameMultiset(before, after) && !sameSequence(before, after),
+    addedItems,
+    modifiedItems,
+    removedItems,
   };
+}
+
+function deltaItem(item: Item): DeltaItem {
+  return { label: item.label, value: item.value };
 }
 
 function sameCounts(left: Counts | undefined, right: Counts | undefined): boolean {
@@ -157,11 +204,13 @@ function testReportItems(record: Extract<OutputRecord, { kind: "vitest" | "js-te
   const items: Item[] = record.failures.map((failure) => ({
     key: `test\u0001${failure.file ?? ""}\u0001${failure.name}`,
     value: failure.diagnostic,
+    label: failureIdentity({ file: failure.file, name: failure.name }),
   }));
   for (const suite of record.suiteFailures) {
     items.push({
       key: `suite\u0001${suite.file}\u0001${"name" in suite ? suite.name : ""}`,
       value: suite.diagnostic,
+      label: failureIdentity({ file: suite.file, name: "name" in suite ? suite.name : undefined }),
     });
   }
   return items;
@@ -205,8 +254,8 @@ function compareRecords(before: OutputRecord, after: OutputRecord): RecordCompar
         return "record-kind-mismatch";
       }
       const items = diffItems(
-        before.commits.map((commit) => ({ key: commit.id, value: commit.subject })),
-        after.commits.map((commit) => ({ key: commit.id, value: commit.subject })),
+        before.commits.map((commit) => ({ key: commit.id, value: commit.subject, label: `${commit.id} ${commit.subject}` })),
+        after.commits.map((commit) => ({ key: commit.id, value: commit.subject, label: `${commit.id} ${commit.subject}` })),
       );
       const windowSize = before.windowSize;
       const fullWindow =
@@ -222,6 +271,7 @@ function compareRecords(before: OutputRecord, after: OutputRecord): RecordCompar
         extra: outsideWindow > 0 ? ["window"] : [],
         family: "items",
         outsideWindow,
+        ...(fullWindow && windowSize !== undefined ? { windowSize } : {}),
       };
     }
     case "git-status": {
@@ -229,17 +279,14 @@ function compareRecords(before: OutputRecord, after: OutputRecord): RecordCompar
         return "record-kind-mismatch";
       }
       const extra: DeltaChangeKind[] = before.branch === after.branch ? [] : ["branch"];
+      // The label is the value too: a status entry's identity is its two columns plus its path and
+      // the pre-rename path, and that is exactly what a delta can print.
+      const statusItem = (entry: Extract<OutputRecord, { kind: "git-status" }>["entries"][number]): Item => {
+        const label = `${entry.index}${entry.worktree} ${entry.path}${entry.previousPath === undefined ? "" : ` (from ${entry.previousPath})`}`;
+        return { key: entry.path, value: label, label };
+      };
       return {
-        items: diffItems(
-          before.entries.map((entry) => ({
-            key: entry.path,
-            value: `${entry.index}${entry.worktree}\u0001${entry.previousPath ?? ""}`,
-          })),
-          after.entries.map((entry) => ({
-            key: entry.path,
-            value: `${entry.index}${entry.worktree}\u0001${entry.previousPath ?? ""}`,
-          })),
-        ),
+        items: diffItems(before.entries.map(statusItem), after.entries.map(statusItem)),
         total: after.entries.length,
         extra,
         family: "items",
@@ -260,11 +307,13 @@ function compareRecords(before: OutputRecord, after: OutputRecord): RecordCompar
       if (after.kind !== "typescript") {
         return "record-kind-mismatch";
       }
+      const diagnosticItem = (diagnostic: Extract<OutputRecord, { kind: "typescript" }>["diagnostics"][number]): Item => ({
+        key: diagnostic.id,
+        value: diagnostic.message,
+        label: diagnostic.id,
+      });
       return {
-        items: diffItems(
-          before.diagnostics.map((diagnostic) => ({ key: diagnostic.id, value: diagnostic.message })),
-          after.diagnostics.map((diagnostic) => ({ key: diagnostic.id, value: diagnostic.message })),
-        ),
+        items: diffItems(before.diagnostics.map(diagnosticItem), after.diagnostics.map(diagnosticItem)),
         total: after.diagnostics.length,
         extra: [],
         family: "items",
@@ -277,6 +326,7 @@ function searchItems(record: Extract<OutputRecord, { kind: "search" }>): Item[] 
   return record.matches.map((match) => ({
     key: `${match.path}:${match.line}:${match.column ?? ""}`,
     value: match.text,
+    label: `${match.path}:${match.line}${match.column === undefined ? "" : `:${match.column}`}:${match.text}`,
   }));
 }
 
@@ -306,19 +356,53 @@ const ITEM_KINDS = {
   items: { added: "items-added", removed: "items-removed", modified: "items-modified" },
 } as const;
 
-export function compareSnapshots(baseline: ComparableSnapshot, current: ComparableSnapshot): ResultDelta {
+/** One capture's comparison, with the item identities the delta can name. */
+export interface ComparisonDetail {
+  readonly delta: ResultDelta;
+  readonly family: "failures" | "items";
+  readonly added: readonly DeltaItem[];
+  readonly removed: readonly DeltaItem[];
+  readonly modified: readonly DeltaItem[];
+  readonly unchanged: number;
+  /** Departures a full git log window explains; they are not attributed to a commit. */
+  readonly outsideWindow?: number;
+  /** The requested git log window, when the command states one. */
+  readonly windowSize?: number;
+}
+
+const NO_ITEMS: readonly DeltaItem[] = Object.freeze([]);
+
+function detailOf(delta: ResultDelta, family: "failures" | "items", items?: ItemDiff): ComparisonDetail {
+  return {
+    delta,
+    family,
+    added: items?.addedItems ?? NO_ITEMS,
+    removed: items?.removedItems ?? NO_ITEMS,
+    modified: items?.modifiedItems ?? NO_ITEMS,
+    unchanged: items?.unchanged ?? 0,
+  };
+}
+
+/**
+ * The comparison plus the item identities it can name. `compareSnapshots` is the same call with
+ * the counters only: one diff is computed, so the two can never disagree.
+ */
+export function compareCaptureDetail(
+  baseline: ComparableSnapshot,
+  current: ComparableSnapshot,
+): ComparisonDetail {
   const completeness = weaker(baseline.completeness, current.completeness);
 
   if (baseline.fingerprint !== current.fingerprint) {
-    return unknown("fingerprint-mismatch", completeness);
+    return detailOf(unknown("fingerprint-mismatch", completeness), "items");
   }
   const comparison = compareRecords(baseline.record, current.record);
   if (typeof comparison === "string") {
-    return unknown(comparison, completeness);
+    return detailOf(unknown(comparison, completeness), "items");
   }
   // A capture that may be incomplete cannot support a claim in either direction.
   if (!baseline.exhaustive || !current.exhaustive) {
-    return unknown("capture-not-exhaustive", completeness);
+    return detailOf(unknown("capture-not-exhaustive", completeness), "items");
   }
 
   const observed = new Set<DeltaChangeKind>(comparison.extra);
@@ -341,8 +425,7 @@ export function compareSnapshots(baseline: ComparableSnapshot, current: Comparab
   }
 
   const changes = DELTA_CHANGE_KINDS.filter((kind) => observed.has(kind));
-
-  return {
+  const delta: ResultDelta = {
     state: changes.length === 0 ? "unchanged" : "changed",
     changes,
     total: comparison.total,
@@ -353,4 +436,13 @@ export function compareSnapshots(baseline: ComparableSnapshot, current: Comparab
     ...(comparison.outsideWindow === undefined ? {} : { outsideWindow: comparison.outsideWindow }),
     completeness,
   };
+  return {
+    ...detailOf(delta, comparison.family, items),
+    ...(comparison.outsideWindow === undefined ? {} : { outsideWindow: comparison.outsideWindow }),
+    ...(comparison.windowSize === undefined ? {} : { windowSize: comparison.windowSize }),
+  };
+}
+
+export function compareSnapshots(baseline: ComparableSnapshot, current: ComparableSnapshot): ResultDelta {
+  return compareCaptureDetail(baseline, current).delta;
 }
