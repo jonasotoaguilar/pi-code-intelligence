@@ -186,7 +186,11 @@ describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined 
 						assert.ok(structuredOutput !== undefined, "a normal completion exposes complete structured output");
 						assert.equal(structured?.truncated, false, "the structured payload is flagged complete");
 						assert.equal(structuredOutput.bytes, nativeBytes.length, "structured output has the native byte length");
-						assert.equal(structuredOutput.sha256, sha256(nativeBytes), "structured output has the native bytes");
+						if (fixture.interleavedStreams !== true) {
+							// A case writing to both streams cannot promise one interleaving, so it is
+							// asserted by byte count above and by its tokens in the display payload below.
+							assert.equal(structuredOutput.sha256, sha256(nativeBytes), "structured output has the native bytes");
+						}
 						assert.equal(structured?.full_output_path, undefined, "no structured spill below 1 MiB");
 					}
 					if (fixture.expect.structuredTruncation) {
@@ -223,6 +227,8 @@ describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined 
 					} else if (singleCall && fixture.expect.exitCode === 0 && fixture.expect.spill === "none") {
 						if (structuredOutput?.bytes === 0) {
 							assert.equal(displayText.head, "(no output)", "the display payload says there was no output");
+						} else if (fixture.interleavedStreams === true) {
+							assert.equal(displayText.sha256, sha256(Buffer.from(displayText.head, "utf8")), "the display payload hash matches its own text");
 						} else {
 							assert.equal(displayText.sha256, sha256(nativeBytes), "the display payload is the native output");
 						}
@@ -342,6 +348,12 @@ describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined 
 								nativeBytes.length,
 								"both streams arrive in one payload, with no bytes lost",
 							);
+							// Interleaving is not a guarantee of two buffered pipes, so every token the
+							// script wrote must still be present, whatever the order or a mid-line split.
+							const head = displayText.head;
+							for (const token of ["out-1", "err-1", "out-2", "err-2"]) {
+								assert.ok(head.includes(token), `the display payload carries ${token}`);
+							}
 							break;
 						}
 						case "unicode": {
