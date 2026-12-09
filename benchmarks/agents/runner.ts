@@ -1,0 +1,708 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { ARMS, armExtensionPaths, featureLayerForArm } from "./arms.ts";
+import { TASKS } from "./corpus/tasks.ts";
+import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
+import { buildPlan, evaluateLaunch, formatPlan, type LaunchDecision, type LaunchOptions } from "./plan.ts";
+import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
+import { assertTempPath, materializeFixture, prepareCodegraphIndex } from "./workspace.ts";
+import { verifyTask } from "./verify.ts";
+import type {
+  AgentTask,
+  ArmDefinition,
+  CellMetrics,
+  CellOutcome,
+  CellResult,
+  IndexPreparation,
+  ObservedRecord,
+  PilotAggregate,
+  PilotStop,
+  RunPlan,
+  VerifierResult,
+} from "./types.ts";
+
+/**
+ * Stage B pilot runner.
+ *
+ *   node benchmarks/agents/runner.ts --dry-run --model example/model
+ *   PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts --model <provider/model> \
+ *     --max-attempts 32 --budget-usd 5
+ *
+ * A live run is refused unless the owner's approval variable, an attempt cap and a budget are
+ * present, and the plan fits the cap. Each cell gets a fresh worktree copy with its scripted git
+ * history, a fresh isolated agent directory and a fresh Pi RPC session; the arm's extension flags
+ * are written as that directory's global configuration. No retry exists: the persisted attempt
+ * counter is incremented before a cell starts and the run hard-stops when it is exhausted or the
+ * budget is spent. The unit tests drive this file through a fake RPC child; the real `pi` path is
+ * only used by an approved live run.
+ *
+ * An arm whose tools are supplied by the external CodeGraph provider (arm B) needs an index in its
+ * cell worktree, so the runner builds one there before it starts the host, records how long that
+ * took and adds it to the cell's wall time. Every other arm needs none: native tools read the
+ * filesystem, and `explore` creates its own index lazily inside the session, where that time is
+ * already part of the cell.
+ */
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PACKAGE_ROOT = resolve(HERE, "..", "..");
+
+const ATTEMPTS_FILE = "attempts.json";
+const AGGREGATE_FILE = "aggregate.json";
+const CELLS_DIRECTORY = "cells";
+const STATS_TIMEOUT_MS = 5_000;
+const EXIT_TIMEOUT_MS = 5_000;
+const EXIT_STOPPED = 3;
+const EXIT_REFUSED = 2;
+
+export interface PreparedRun {
+  readonly worktree: string;
+  readonly agentDir: string;
+  readonly fixtureCommit: string;
+  cleanup(): void;
+}
+
+export interface PilotDependencies {
+  /** Monotonic-enough clock for durations; injected so tests are deterministic. */
+  readonly now: () => number;
+  readonly hostVersion: () => string;
+  readonly prepare: (cell: { readonly task: AgentTask; readonly arm: ArmDefinition }) => Promise<PreparedRun>;
+  /**
+   * Builds the CodeGraph index an arm's tools answer from, inside the fresh cell worktree.
+   * Injected so unit tests never start the CLI; the production one is `prepareCodegraphIndex`.
+   */
+  readonly indexPrep: (worktree: string) => Promise<IndexPreparation>;
+  readonly launch: (launch: RpcLaunch) => RpcChild;
+  readonly verify: (task: AgentTask, worktree: string) => Promise<VerifierResult>;
+}
+
+export interface PilotOptions {
+  readonly plan: RunPlan;
+  readonly maxAttempts: number;
+  readonly budgetUsd?: number;
+  readonly budgetTokens?: number;
+  readonly outDir: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}
+
+export interface PilotSummary {
+  readonly cells: readonly CellResult[];
+  readonly exitCode: number;
+  readonly stopped: PilotStop;
+  readonly aggregatePath: string;
+}
+
+interface AttemptState {
+  maxAttempts: number;
+  used: number;
+  cells: Array<{ runId: string; startedAt: string }>;
+}
+
+function installedHostVersion(): string {
+  try {
+    const manifest = JSON.parse(
+      readFileSync(join(PACKAGE_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf8"),
+    ) as { version?: string };
+    return manifest.version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The child environment: the runner's environment without any ambient agent-directory override,
+ * so the isolated `--agent-dir` cannot be redirected to the user's real Pi directory.
+ */
+export function childEnvironment(
+  base: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (key === "PI_CODING_AGENT_DIR" || key === "PI_CODING_AGENT_SESSION_DIR") {
+      continue;
+    }
+    env[key] = value;
+  }
+  env["LC_ALL"] = "C";
+  return env;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((resolveDelay) => {
+    const timer = setTimeout(resolveDelay, ms);
+    timer.unref?.();
+  });
+}
+
+function emptyMetrics(): CellMetrics {
+  return {
+    turns: 0,
+    directToolCalls: 0,
+    nestedToolCalls: 0,
+    backendCalls: 0,
+    commandExecutions: 0,
+    timeToFirstEditMs: undefined,
+    wallTimeMs: 0,
+    indexPrepMs: 0,
+    toolCallsByName: {},
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: undefined,
+      total: 0,
+      costUsd: undefined,
+    },
+    usageSource: "unreported",
+    costSource: "unreported",
+  };
+}
+
+function unverified(task: AgentTask, reason: string): VerifierResult {
+  return { passed: false, probe: task.verifier.probe, exitCode: null, failures: [reason], output: "" };
+}
+
+function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: string): string[] {
+  const args = ["--mode", "rpc", "--no-session", "--agent-dir", agentDir, "--model", options.plan.model];
+  if (options.plan.provider !== undefined) {
+    args.push("--provider", options.plan.provider);
+  }
+  if (options.plan.thinking !== undefined) {
+    args.push("--thinking", options.plan.thinking);
+  }
+  args.push("--tools", arm.tools.join(","));
+  for (const extension of armExtensionPaths(arm, PACKAGE_ROOT, options.env)) {
+    args.push("-e", extension);
+  }
+  return args;
+}
+
+/** The arm is expressed as the isolated agent directory's global configuration layer. */
+function writeAgentConfig(agentDir: string, arm: ArmDefinition): void {
+  const directory = join(agentDir, "code-intelligence");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    join(directory, "config.json"),
+    `${JSON.stringify({ schemaVersion: 1, ...featureLayerForArm(arm) }, null, 2)}\n`,
+  );
+}
+
+interface CellRun {
+  readonly task: AgentTask;
+  readonly arm: ArmDefinition;
+  readonly runId: string;
+}
+
+/**
+ * Whether the arm's tools answer from a CodeGraph index the cell must already have. Exactly the arm
+ * whose tools come from the external CodeGraph provider needs one; a lazy `explore` index is built
+ * inside the host and is already counted in that cell's wall time.
+ */
+function needsCodegraphIndex(arm: ArmDefinition): boolean {
+  return arm.externalProvider !== undefined;
+}
+
+async function runCell(
+  cell: CellRun,
+  options: PilotOptions,
+  deps: PilotDependencies,
+): Promise<CellResult> {
+  const { task, arm, runId } = cell;
+  const startedAtMs = deps.now();
+  let finishedAtMs = startedAtMs;
+  let outcome: CellOutcome = "error";
+  let metrics = emptyMetrics();
+  let verifier = unverified(task, "not verified");
+  const errors: string[] = [];
+  let prepared: PreparedRun | undefined;
+  let indexPrepMs = 0;
+
+  try {
+    prepared = await deps.prepare({ task, arm });
+    if (needsCodegraphIndex(arm)) {
+      const preparation = await deps.indexPrep(prepared.worktree);
+      indexPrepMs = preparation.ms;
+      if (preparation.failure !== undefined) {
+        // Without an index this cell would only collect "not initialized" answers, so it stops here
+        // as an error instead of being recorded as a measured run. There is no retry.
+        throw new Error(`CodeGraph index preparation failed: ${preparation.failure}`);
+      }
+    }
+    writeAgentConfig(prepared.agentDir, arm);
+    // The prompt window opens after preparation; its duration is added back into the wall time.
+    const promptAtMs = deps.now();
+    const child = deps.launch({
+      command: options.env[PI_BIN_ENV] ?? DEFAULT_PI_BIN,
+      args: rpcArguments(options, arm, prepared.agentDir),
+      cwd: prepared.worktree,
+      env: childEnvironment(options.env),
+    });
+
+    const records: ObservedRecord[] = [];
+    let turns = 0;
+    let limit: "turn-limit" | "wall-clock-limit" | undefined;
+    let missingTools: readonly string[] | undefined;
+    let toolsChecked = false;
+    let settled = false;
+    let settleResolve: (() => void) | undefined;
+    const settlePromise = new Promise<void>((resolveSettle) => {
+      settleResolve = resolveSettle;
+    });
+    let stats: unknown;
+    let statsResolve: (() => void) | undefined;
+    const statsPromise = new Promise<void>((resolveStats) => {
+      statsResolve = resolveStats;
+    });
+    let exitResolve: (() => void) | undefined;
+    const exitPromise = new Promise<void>((resolveExit) => {
+      exitResolve = resolveExit;
+    });
+
+    child.onRecord((record) => {
+      records.push({ record, atMs: deps.now() });
+      // Pi drops a `--tools` name no extension registers and says nothing about it. The system
+      // message is where the host declares what the model can really call, so a cell whose arm
+      // declares a missing tool is aborted at once rather than measured as if the arm had run.
+      if (record.type === "message_end" && !toolsChecked) {
+        const declared = declaredTools(records);
+        if (declared !== undefined) {
+          toolsChecked = true;
+          const missing = arm.tools.filter((tool) => !declared.includes(tool));
+          if (missing.length > 0) {
+            missingTools = missing;
+            errors.push(
+              `the host did not declare ${missing.join(", ")} to the model; Pi ignores --tools ` +
+                "names that no extension registers, so this cell cannot measure the arm",
+            );
+            if (!settled) {
+              child.send({ id: "abort-tools", type: "abort" });
+            }
+          }
+        }
+      }
+      if (record.type === "turn_start") {
+        turns += 1;
+        if (turns > task.limits.maxTurns && limit === undefined) {
+          limit = "turn-limit";
+          child.send({ id: "abort-limit", type: "abort" });
+        }
+      }
+      if (record.type === "agent_settled") {
+        settled = true;
+        settleResolve?.();
+      }
+      if (record.type === "response" && record["command"] === "get_session_stats") {
+        stats = record["data"];
+        statsResolve?.();
+      }
+    });
+    let exited = false;
+    child.onExit(() => {
+      exited = true;
+      exitResolve?.();
+      if (!settled) {
+        settled = true;
+        settleResolve?.();
+      }
+    });
+
+    let killTimer: NodeJS.Timeout | undefined;
+    const wallTimer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      limit = "wall-clock-limit";
+      child.send({ id: "abort-wall", type: "abort" });
+      // A host that ignores the abort must not hang the pilot: kill it and settle on its exit.
+      killTimer = setTimeout(() => {
+        if (!settled) {
+          errors.push("the host did not stop after the wall-clock abort; it was killed");
+          child.kill();
+        }
+      }, EXIT_TIMEOUT_MS);
+      killTimer.unref?.();
+    }, task.limits.wallTimeMs);
+    wallTimer.unref?.();
+
+    child.send({ id: "prompt-1", type: "prompt", message: task.prompt });
+    if (!settled) {
+      await settlePromise;
+    }
+    clearTimeout(wallTimer);
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+    }
+
+    child.send({ id: "stats-1", type: "get_session_stats" });
+    await Promise.race([statsPromise, delay(STATS_TIMEOUT_MS)]);
+    child.close();
+    await Promise.race([exitPromise, delay(EXIT_TIMEOUT_MS)]);
+    if (!exited) {
+      errors.push("the host did not exit after the run settled; it was killed");
+      child.kill();
+    }
+
+    finishedAtMs = deps.now();
+    metrics = withSessionStats(
+      extractMetrics({
+        records,
+        startedAtMs: promptAtMs,
+        finishedAtMs,
+        indexPrepMs,
+        backendTools: arm.backendTools,
+      }),
+      stats,
+    );
+    verifier = await deps.verify(task, prepared.worktree);
+    outcome =
+      missingTools !== undefined
+        ? "error"
+        : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
+  } catch (error) {
+    finishedAtMs = deps.now();
+    errors.push(error instanceof Error ? error.message : String(error));
+    outcome = "error";
+    // A cell that never accepted a prompt reports exactly the preparation it paid for.
+    metrics = { ...emptyMetrics(), indexPrepMs, wallTimeMs: indexPrepMs };
+  } finally {
+    prepared?.cleanup();
+  }
+
+  return {
+    runId,
+    taskId: task.id,
+    taskClass: task.taskClass,
+    armId: arm.id,
+    armFeatures: arm.features,
+    model: options.plan.model,
+    provider: options.plan.provider,
+    thinking: options.plan.thinking,
+    hostVersion: deps.hostVersion(),
+    fixtureCommit: prepared?.fixtureCommit ?? "unknown",
+    prompt: task.prompt,
+    limits: task.limits,
+    startedAt: new Date(startedAtMs).toISOString(),
+    finishedAt: new Date(finishedAtMs).toISOString(),
+    outcome,
+    metrics,
+    verifier,
+    errors,
+  };
+}
+
+function readAttempts(path: string, maxAttempts: number): AttemptState {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<AttemptState>;
+    return {
+      maxAttempts,
+      used: typeof raw.used === "number" ? raw.used : 0,
+      cells: Array.isArray(raw.cells) ? (raw.cells as AttemptState["cells"]) : [],
+    };
+  } catch {
+    return { maxAttempts, used: 0, cells: [] };
+  }
+}
+
+function writeJson(path: string, value: unknown): void {
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+export async function runPilot(options: PilotOptions, deps: PilotDependencies): Promise<PilotSummary> {
+  assertTempPath(options.outDir);
+  const cellsDirectory = join(options.outDir, CELLS_DIRECTORY);
+  mkdirSync(cellsDirectory, { recursive: true });
+  const attemptsPath = join(options.outDir, ATTEMPTS_FILE);
+  const aggregatePath = join(options.outDir, AGGREGATE_FILE);
+  const attempts = readAttempts(attemptsPath, options.maxAttempts);
+  const results: CellResult[] = [];
+  let stopped: PilotStop = "completed";
+  let spentUsd = 0;
+  let spentTokens = 0;
+  let observedCellUsd = 0;
+  let observedCellTokens = 0;
+
+  const writeAggregate = (stop: PilotStop): void => {
+    const aggregate: PilotAggregate = {
+      generatedAt: new Date(deps.now()).toISOString(),
+      hostVersion: deps.hostVersion(),
+      model: options.plan.model,
+      provider: options.plan.provider,
+      thinking: options.plan.thinking,
+      caps: {
+        maxAttempts: options.maxAttempts,
+        budgetUsd: options.budgetUsd,
+        budgetTokens: options.budgetTokens,
+      },
+      stopped: stop,
+      cells: results,
+    };
+    writeJson(aggregatePath, aggregate);
+  };
+
+  for (const [index, planned] of options.plan.cells.entries()) {
+    const task = options.plan.tasks.find((candidate) => candidate.id === planned.taskId);
+    const arm = options.plan.arms.find((candidate) => candidate.id === planned.armId);
+    if (task === undefined || arm === undefined) {
+      throw new Error(`plan cell ${planned.taskId}/${planned.armId} does not resolve to a task and arm`);
+    }
+
+    const remaining = options.plan.cells.length - index;
+    if (attempts.used >= options.maxAttempts) {
+      stopped = "attempts";
+      break;
+    }
+    const usdOverrun =
+      options.budgetUsd !== undefined &&
+      observedCellUsd > 0 &&
+      spentUsd + observedCellUsd * remaining > options.budgetUsd;
+    const tokenOverrun =
+      options.budgetTokens !== undefined &&
+      observedCellTokens > 0 &&
+      spentTokens + observedCellTokens * remaining > options.budgetTokens;
+    if (usdOverrun || tokenOverrun) {
+      stopped = "budget";
+      break;
+    }
+
+    const runId = `${task.id}-arm-${arm.id}`;
+    const startedAt = new Date(deps.now()).toISOString();
+    attempts.used += 1;
+    attempts.cells.push({ runId, startedAt });
+    writeJson(attemptsPath, attempts);
+
+    const result = await runCell({ task, arm, runId }, options, deps);
+    results.push(result);
+    writeJson(join(cellsDirectory, `${runId}.json`), result);
+    writeAggregate("completed");
+
+    const cellUsd = result.metrics.usage.costUsd ?? 0;
+    const cellTokens = result.metrics.usage.total;
+    spentUsd += cellUsd;
+    spentTokens += cellTokens;
+    observedCellUsd = Math.max(observedCellUsd, cellUsd);
+    observedCellTokens = Math.max(observedCellTokens, cellTokens);
+
+    if (options.budgetUsd !== undefined && result.metrics.usage.costUsd === undefined) {
+      // A dollar cap cannot be enforced when the provider reports no cost.
+      stopped = "budget";
+      break;
+    }
+    if (options.budgetUsd !== undefined && spentUsd > options.budgetUsd) {
+      stopped = "budget";
+      break;
+    }
+    if (options.budgetTokens !== undefined && spentTokens > options.budgetTokens) {
+      stopped = "budget";
+      break;
+    }
+  }
+
+  writeAggregate(stopped);
+  return {
+    cells: results,
+    exitCode: stopped === "completed" ? 0 : EXIT_STOPPED,
+    stopped,
+    aggregatePath,
+  };
+}
+
+export interface MainContext {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly deps: PilotDependencies;
+  readonly write: (line: string) => void;
+  readonly writeError: (line: string) => void;
+}
+
+interface ParsedArguments extends LaunchOptions {
+  readonly outDir?: string;
+}
+
+const USAGE = [
+  "usage: node benchmarks/agents/runner.ts --dry-run --model <provider/model> [--provider <p>] [--thinking <level>]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x>",
+  "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
+].join("\n");
+
+function parseArguments(argv: readonly string[]): ParsedArguments | string {
+  let outDir: string | undefined;
+  let model: string | undefined;
+  let provider: string | undefined;
+  let thinking: string | undefined;
+  let maxAttempts: number | undefined;
+  let budgetUsd: number | undefined;
+  let budgetTokens: number | undefined;
+  let dryRun = false;
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    switch (flag) {
+      case "--dry-run":
+        dryRun = true;
+        break;
+      case "--model":
+      case "--provider":
+      case "--thinking":
+      case "--out": {
+        if (value === undefined) {
+          return `${flag} needs a value`;
+        }
+        if (flag === "--model") {
+          model = value;
+        } else if (flag === "--provider") {
+          provider = value;
+        } else if (flag === "--thinking") {
+          thinking = value;
+        } else {
+          outDir = value;
+        }
+        index += 1;
+        break;
+      }
+      case "--max-attempts":
+      case "--budget-usd":
+      case "--budget-tokens": {
+        if (value === undefined) {
+          return `${flag} needs a value`;
+        }
+        const parsed = Number(value);
+        if (flag === "--max-attempts") {
+          maxAttempts = parsed;
+        } else if (flag === "--budget-usd") {
+          budgetUsd = parsed;
+        } else {
+          budgetTokens = parsed;
+        }
+        index += 1;
+        break;
+      }
+      default:
+        return `unknown argument ${String(flag)}`;
+    }
+  }
+
+  return {
+    dryRun,
+    ...(model === undefined ? {} : { model }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(thinking === undefined ? {} : { thinking }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    ...(budgetUsd === undefined ? {} : { budgetUsd }),
+    ...(budgetTokens === undefined ? {} : { budgetTokens }),
+    ...(outDir === undefined ? {} : { outDir }),
+  };
+}
+
+function decisionLines(decision: LaunchDecision): string[] {
+  return [...decision.refusals.map((reason) => `refused: ${reason}`), ...decision.warnings.map((warning) => `warning: ${warning}`)];
+}
+
+export async function main(argv: readonly string[], context: MainContext): Promise<number> {
+  const parsed = parseArguments(argv);
+  if (typeof parsed === "string") {
+    context.writeError(parsed);
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+
+  const plan = buildPlan({
+    tasks: TASKS,
+    arms: ARMS,
+    model: parsed.model ?? "",
+    ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
+    ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
+  });
+  const decision = evaluateLaunch({ plan, options: parsed, env: context.env });
+
+  for (const line of decisionLines(decision)) {
+    if (parsed.dryRun) {
+      context.write(line);
+    } else {
+      context.writeError(line);
+    }
+  }
+
+  if (parsed.dryRun) {
+    for (const line of formatPlan(plan, decision)) {
+      context.write(line);
+    }
+    context.write("dry run: no process was started");
+    return decision.allowed ? 0 : EXIT_REFUSED;
+  }
+
+  if (!decision.allowed) {
+    return EXIT_REFUSED;
+  }
+
+  for (const line of formatPlan(plan, decision)) {
+    context.write(line);
+  }
+  const outDir = parsed.outDir === undefined ? mkdtempSync(join(tmpdir(), "pi-pilot-")) : resolve(parsed.outDir);
+  const summary = await runPilot(
+    {
+      plan,
+      maxAttempts: decision.maxAttempts ?? plan.cells.length,
+      ...(decision.budgetUsd === undefined ? {} : { budgetUsd: decision.budgetUsd }),
+      ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
+      outDir,
+      env: context.env,
+    },
+    context.deps,
+  );
+
+  const passed = summary.cells.filter((cell) => cell.outcome === "verified-pass").length;
+  context.write(
+    `pilot: ${summary.cells.length} cells, ${passed} verified, stopped: ${summary.stopped}, results: ${summary.aggregatePath}`,
+  );
+  if (summary.stopped !== "completed") {
+    context.writeError(`hard stop: ${summary.stopped} (exit ${EXIT_STOPPED}); no retry is attempted`);
+  }
+  return summary.exitCode;
+}
+
+export function createLiveDependencies(): PilotDependencies {
+  return {
+    now: () => Date.now(),
+    hostVersion: installedHostVersion,
+    prepare: async () => {
+      const fixture = await materializeFixture();
+      const agentDir = mkdtempSync(join(tmpdir(), "pi-pilot-agent-"));
+      assertTempPath(agentDir);
+      return {
+        worktree: fixture.root,
+        agentDir,
+        fixtureCommit: fixture.fixtureCommit,
+        cleanup: () => {
+          fixture.cleanup();
+          rmSync(agentDir, { recursive: true, force: true });
+        },
+      };
+    },
+    launch: spawnRpcChild,
+    indexPrep: (worktree) => prepareCodegraphIndex(worktree),
+    verify: (task, worktree) => verifyTask({ task, worktree }),
+  };
+}
+
+const invokedPath = process.argv[1];
+if (invokedPath !== undefined && pathToFileURL(invokedPath).href === import.meta.url) {
+  const env = process.env;
+  const write = (line: string): void => {
+    process.stdout.write(`${line}\n`);
+  };
+  const writeError = (line: string): void => {
+    process.stderr.write(`${line}\n`);
+  };
+  process.exitCode = await main(process.argv.slice(2), {
+    env,
+    deps: createLiveDependencies(),
+    write,
+    writeError,
+  });
+}

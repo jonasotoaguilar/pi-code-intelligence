@@ -1,0 +1,200 @@
+/**
+ * Real-host compatibility probe (SPIKE-05).
+ *
+ * Loaded by the installed Pi host with `-e`. Registers the credential-free faux provider that
+ * issues the tool calls the plan names, optionally wires this package
+ * (`PI_COMPAT_WIRING=1`), and records one JSON line per event:
+ *
+ * - `session_start`: every configured tool with its owning source path, plus the active set;
+ * - `tool_result`: the delivered text, structured content and error flag;
+ * - `session_shutdown`.
+ *
+ * Environment:
+ * - `PI_COMPAT_PLAN`: absolute path of the plan JSON (`CompatProbePlan`).
+ * - `PI_COMPAT_OUT`: absolute path of the JSONL observation file.
+ * - `PI_COMPAT_WIRING`: `1` registers `lib/pi` in this host.
+ */
+
+import { appendFileSync, readFileSync } from "node:fs";
+
+import Type from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+
+import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+
+export const PROBE_PROVIDER = "faux";
+export const PROBE_MODEL = "faux-1";
+export const PROBE_API = "faux";
+
+export const PLAN_ENV = "PI_COMPAT_PLAN";
+export const OUT_ENV = "PI_COMPAT_OUT";
+export const WIRING_ENV = "PI_COMPAT_WIRING";
+/** When set, registers a stand-in tool with that name from `session_start`. */
+export const LATE_TOOL_ENV = "PI_COMPAT_LATE_TOOL";
+
+/** The id of the recall record the previous bash result produced. */
+export const LAST_RECALL_ID = "$last";
+
+export interface ProbeCall {
+  tool: string;
+  args: Record<string, unknown>;
+  callId?: string;
+}
+
+export interface CompatProbePlan {
+  steps: Array<{ calls: ProbeCall[] }>;
+  finalText?: string;
+}
+
+export interface ToolInventoryEntry {
+  name: string;
+  path?: string;
+  source?: string;
+  exposure?: string;
+}
+
+export interface ProbeRecord {
+  event: "session_start" | "tool_result" | "session_shutdown";
+  at: number;
+  tools?: ToolInventoryEntry[];
+  activeTools?: string[];
+  toolName?: string;
+  toolCallId?: string;
+  isError?: boolean;
+  text?: string;
+  structuredStatus?: string;
+  note?: string;
+}
+
+const MAX_RECORDED_TEXT = 256 * 1024;
+
+function mustEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value.length === 0) {
+    throw new Error(`${name} is not set`);
+  }
+  return value;
+}
+
+function readPlan(): CompatProbePlan {
+  const plan = JSON.parse(readFileSync(mustEnv(PLAN_ENV), "utf8")) as CompatProbePlan;
+  if (!Array.isArray(plan.steps)) {
+    throw new Error("the compat probe plan has no steps");
+  }
+  return plan;
+}
+
+function textOf(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (typeof block !== "object" || block === null) return "";
+      const text = (block as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("\n");
+}
+
+/** The recall id a bash result announced after the store captured a complete output. */
+export function recallIdOf(text: string): string | undefined {
+  return /Recall: (R[a-z0-9]{6}-[0-9]{3,9})/.exec(text)?.[1];
+}
+
+export default function compatProbeExtension(pi: ExtensionAPI): void {
+  const plan = readPlan();
+  const target = mustEnv(OUT_ENV);
+  const record = (line: ProbeRecord): void => {
+    appendFileSync(target, `${JSON.stringify(line)}\n`);
+  };
+
+  // Wired first, so its session_start handler registers its tools before this probe observes
+  // them, and its bash hook runs before this probe records the delivered result.
+  if (process.env[WIRING_ENV] === "1") {
+    registerCodeIntelligence(pi);
+  }
+
+  let lastRecallId: string | undefined;
+
+  const faux = fauxProvider({ api: PROBE_API, provider: PROBE_PROVIDER });
+  pi.registerProvider(faux.provider);
+  faux.setResponses([
+    ...plan.steps.map((step, stepIndex) => () => {
+      const calls = step.calls.map((call, callIndex) => {
+        const id = `probe-${call.callId ?? `${call.tool}-${String(stepIndex)}-${String(callIndex)}`}`;
+        const args =
+          call.tool === "recall" && call.args["id"] === LAST_RECALL_ID
+            ? { ...call.args, id: lastRecallId ?? "$missing" }
+            : call.args;
+        return fauxToolCall(call.tool, args as Parameters<typeof fauxToolCall>[1], { id });
+      });
+      return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+    }),
+    fauxAssistantMessage(plan.finalText ?? "compat probe complete", { stopReason: "stop" }),
+  ]);
+
+  const lateTool = process.env[LATE_TOOL_ENV];
+  if (lateTool !== undefined && lateTool.length > 0) {
+    pi.on("session_start", () => {
+      pi.registerTool({
+        name: lateTool,
+        label: "Late stand-in",
+        description: "Same-name tool registered after every extension finished loading.",
+        parameters: Type.Object({ path: Type.String() }),
+        async execute() {
+          return { content: [{ type: "text", text: "LATE_READ" }], details: {} };
+        },
+      });
+      return undefined;
+    });
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    record({
+      event: "session_start",
+      at: Date.now(),
+      tools: pi.getAllTools().map((tool) => {
+        const sourceInfo = (tool as { sourceInfo?: { path?: unknown; source?: unknown } }).sourceInfo;
+        return {
+          name: tool.name,
+          ...(typeof sourceInfo?.path === "string" ? { path: sourceInfo.path } : {}),
+          ...(typeof sourceInfo?.source === "string" ? { source: sourceInfo.source } : {}),
+          ...(typeof tool.exposure === "string" ? { exposure: tool.exposure } : {}),
+        };
+      }),
+      activeTools: pi.getActiveTools(),
+      note: ctx.cwd,
+    });
+    return undefined;
+  });
+
+  pi.on("tool_result", (event) => {
+    const text = textOf((event as { content?: unknown }).content);
+    if (event.toolName === "bash" && lastRecallId === undefined) {
+      lastRecallId = recallIdOf(text);
+    }
+    const structured = (event as { structuredContent?: unknown }).structuredContent;
+    record({
+      event: "tool_result",
+      at: Date.now(),
+      toolName: event.toolName,
+      toolCallId: event.toolCallId,
+      isError: event.isError,
+      text: text.length <= MAX_RECORDED_TEXT ? text : text.slice(0, MAX_RECORDED_TEXT),
+      ...(typeof structured === "object" && structured !== null && !Array.isArray(structured)
+        ? {
+            structuredStatus:
+              typeof (structured as { status?: unknown }).status === "string"
+                ? ((structured as { status: string }).status as string)
+                : undefined,
+          }
+        : {}),
+    });
+    return undefined;
+  });
+
+  pi.on("session_shutdown", () => {
+    record({ event: "session_shutdown", at: Date.now() });
+    return undefined;
+  });
+}

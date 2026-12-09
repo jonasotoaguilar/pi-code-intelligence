@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { declaredTools, extractMetrics, withSessionStats } from "../../../../benchmarks/agents/metrics.ts";
+import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
+import type { ObservedRecord } from "../../../../benchmarks/agents/types.ts";
+
+/**
+ * Metric extraction from the RPC event stream. The cases below are hand-built records with
+ * explicit arrival times, so the expected counts and durations are derived from the event
+ * contract (docs/json.md) rather than from the implementation.
+ */
+
+const STARTED_AT = 1_000;
+const FINISHED_AT = 11_000;
+const BACKEND_TOOLS = ["explore", "recall", "codegraph_query", "codegraph_callers", "codegraph_impact"];
+
+function observed(type: string, atMs: number, fields: Record<string, unknown> = {}): ObservedRecord {
+  const record: RpcRecord = { type, ...fields };
+  return { record, atMs };
+}
+
+function assistantUsage(usage: Record<string, unknown>): ObservedRecord {
+  return observed("message_end", 2_000, { message: { role: "assistant", content: [], usage } });
+}
+
+function usageRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    input: 100,
+    output: 20,
+    cacheRead: 50,
+    cacheWrite: 10,
+    reasoning: 5,
+    totalTokens: 180,
+    cost: { input: 0.01, output: 0.02, cacheRead: 0.001, cacheWrite: 0.002, total: 0.033 },
+    ...overrides,
+  };
+}
+
+function stream(): readonly ObservedRecord[] {
+  return [
+    observed("agent_start", 1_050),
+    observed("turn_start", 1_100),
+    observed("turn_start", 4_000),
+    observed("tool_execution_start", 1_200, { toolCallId: "call_1", toolName: "grep", args: {} }),
+    observed("tool_execution_start", 1_900, { toolCallId: "call_2", toolName: "edit", args: {} }),
+    observed("tool_execution_start", 2_500, { toolCallId: "call_3", toolName: "bash", args: {} }),
+    observed("tool_execution_start", 3_000, {
+      toolCallId: "call_4/1",
+      parentToolCallId: "call_4",
+      toolName: "read",
+      args: {},
+    }),
+    observed("tool_execution_start", 3_500, { toolCallId: "call_5", toolName: "explore", args: {} }),
+    assistantUsage(usageRecord()),
+    observed("agent_end", 10_500, { messages: [], willRetry: false }),
+    observed("agent_settled", 10_900, { aborted: false }),
+  ];
+}
+
+test("counts turns and separates direct from nested tool calls", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.turns, 2);
+  assert.equal(metrics.directToolCalls, 4);
+  assert.equal(metrics.nestedToolCalls, 1);
+  assert.equal(metrics.commandExecutions, 1);
+  assert.equal(metrics.backendCalls, 1);
+  assert.deepEqual(metrics.toolCallsByName, { grep: 1, edit: 1, bash: 1, read: 1, explore: 1 });
+});
+
+test("time to first edit is measured from the prompt to the first edit or write", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.timeToFirstEditMs, 900);
+  assert.equal(metrics.wallTimeMs, 10_000);
+});
+
+test("index preparation is added to the wall time and kept as its own field", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    indexPrepMs: 2_500,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.indexPrepMs, 2_500);
+  assert.equal(metrics.wallTimeMs, 12_500);
+  assert.equal(metrics.timeToFirstEditMs, 900, "the preparation happens before the prompt is accepted");
+});
+
+test("an arm that needs no index reports zero preparation", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.indexPrepMs, 0);
+  assert.equal(metrics.wallTimeMs, 10_000);
+});
+
+test("time to first edit is absent when the run never edits", () => {
+  const metrics = extractMetrics({
+    records: [observed("tool_execution_start", 1_500, { toolCallId: "call_1", toolName: "read" })],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.timeToFirstEditMs, undefined);
+});
+
+test("provider usage is summed per assistant message and labeled", () => {
+  const metrics = extractMetrics({
+    records: [
+      assistantUsage(usageRecord()),
+      assistantUsage(usageRecord({ input: 10, output: 2, cacheRead: 0, cacheWrite: 0, reasoning: 1, totalTokens: 12 })),
+    ],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.usage.input, 110);
+  assert.equal(metrics.usage.output, 22);
+  assert.equal(metrics.usage.cacheRead, 50);
+  assert.equal(metrics.usage.cacheWrite, 10);
+  assert.equal(metrics.usage.reasoning, 6);
+  assert.equal(metrics.usage.total, 192);
+  // Both messages report a cost total of 0.033, so the run cost is their sum.
+  assert.ok(Math.abs((metrics.usage.costUsd ?? 0) - 0.066) < 1e-9);
+  assert.equal(metrics.usageSource, "message-usage");
+  assert.equal(metrics.costSource, "catalog-estimate");
+});
+
+test("a provider that reports no reasoning breakdown leaves the field undefined", () => {
+  const metrics = extractMetrics({
+    records: [assistantUsage(usageRecord({ reasoning: undefined }))],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.usage.reasoning, undefined);
+});
+
+test("a billed total reported by the provider is labeled as such", () => {
+  const metrics = extractMetrics({
+    records: [
+      assistantUsage(
+        usageRecord({
+          cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03, totalFromProvider: true },
+        }),
+      ),
+    ],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.costSource, "provider-billed");
+});
+
+test("no reported usage is labeled unreported instead of invented", () => {
+  const metrics = extractMetrics({
+    records: [observed("agent_start", 1_050)],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.usageSource, "unreported");
+  assert.equal(metrics.costSource, "unreported");
+  assert.equal(metrics.usage.total, 0);
+  assert.equal(metrics.usage.costUsd, undefined);
+});
+
+test("session totals from get_session_stats override message sums", () => {
+  const metrics = extractMetrics({
+    records: [assistantUsage(usageRecord())],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  const merged = withSessionStats(metrics, {
+    tokens: { input: 500, output: 60, cacheRead: 400, cacheWrite: 5, total: 965 },
+    cost: 0.45,
+  });
+  assert.equal(merged.usageSource, "session-stats");
+  assert.equal(merged.costSource, "session-total");
+  assert.equal(merged.usage.input, 500);
+  assert.equal(merged.usage.cacheRead, 400);
+  assert.equal(merged.usage.costUsd, 0.45);
+  assert.equal(merged.turns, metrics.turns, "session stats do not replace stream counts");
+});
+
+test("a session stats response without tokens leaves the message usage intact", () => {
+  const metrics = extractMetrics({
+    records: [assistantUsage(usageRecord())],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  const merged = withSessionStats(metrics, {});
+  assert.equal(merged.usageSource, "message-usage");
+  assert.equal(merged.usage.total, 180);
+});
+
+function systemMessage(tools: readonly string[]): ObservedRecord {
+  return observed("message_end", 1_050, {
+    message: { role: "system", content: "", toolsAdded: tools.map((name) => ({ name })) },
+  });
+}
+
+test("the declared tool set is read from the leading system message", () => {
+  const records = [systemMessage(["read", "write", "explore"]), assistantUsage(usageRecord())];
+  assert.deepEqual(declaredTools(records), ["read", "write", "explore"]);
+});
+
+test("a stream without a system message has no declared tool set", () => {
+  assert.equal(declaredTools([assistantUsage(usageRecord())]), undefined);
+});

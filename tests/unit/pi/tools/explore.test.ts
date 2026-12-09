@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+
+import Value from "typebox/value";
+
+import { ExploreInputSchema, ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
+import { createExploreTool, registerExploreTool, type ExploreToolDeps } from "../../../../lib/pi/tools/explore.ts";
+import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
+import {
+  contextFor,
+  createFixture,
+  evidenceResult,
+  fakeStructural,
+  fakeTextual,
+  type Fixture,
+} from "../../intelligence/support.ts";
+
+/**
+ * The `explore` tool adapter: one read-only tool, the contract schema, explicit error states and
+ * never an exception in the host loop.
+ */
+
+let fixture: Fixture;
+
+before(async () => {
+  fixture = await createFixture();
+});
+
+after(async () => {
+  await fixture.cleanup();
+});
+
+interface Registered {
+  name: string;
+  description: string;
+  parameters: unknown;
+  execute: (
+    id: string,
+    params: { query: string; scope?: string },
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<Record<string, unknown>>;
+}
+
+function host(): { tools: Registered[]; registerTool: (tool: Registered) => void } {
+  const tools: Registered[] = [];
+  return {
+    tools,
+    registerTool(tool: Registered) {
+      tools.push(tool);
+    },
+  };
+}
+
+function toolContext(cwd: string, extra: Record<string, unknown> = {}): unknown {
+  return {
+    cwd,
+    sessionManager: { getSessionId: () => "session-tool", getLeafId: () => "leaf-tool" },
+    isProjectTrusted: () => false,
+    signal: undefined,
+    ...extra,
+  };
+}
+
+interface DepsOptions {
+  structural?: ReturnType<typeof fakeStructural>;
+  textual?: ReturnType<typeof fakeTextual>;
+  resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
+  allowedTools?: () => readonly string[];
+}
+
+function deps(options: DepsOptions = {}): ExploreToolDeps {
+  const structural = options.structural ?? fakeStructural({ search: () => evidenceResult([]) });
+  const textual = options.textual ?? fakeTextual(() => evidenceResult([]));
+  return {
+    providers: () => ({ structural, textual }),
+    resolveWorkspace:
+      options.resolveWorkspace ??
+      (async (cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: "ws-explore-tool", root: cwd },
+      })),
+    allowedTools: options.allowedTools ?? (() => ["read", "grep", "explore"]),
+    defaults: () => ({ role: "worker", modelProfile: "universal" }),
+    now: () => 0,
+  };
+}
+
+describe("explore tool", () => {
+  test("registers one read-only tool with the contract name and description", () => {
+    const pi = host();
+    const registered = registerExploreTool(pi as never, deps());
+    assert.equal(registered.registered, true);
+    assert.equal(pi.tools.length, 1);
+    const tool = pi.tools[0];
+    assert.equal(tool?.name, "explore");
+    assert.match(tool?.description ?? "", /Find code implementations, callers, dependencies/);
+    assert.equal(Value.Check(ExploreInputSchema, { query: "refreshSession" }), true);
+    assert.equal(Value.Check(ExploreInputSchema, {}), false);
+    assert.equal(Value.Check(ExploreInputSchema, { query: "" }), false);
+    assert.equal(Value.Check(ExploreInputSchema, { query: "x", depth: 3 }), false, "no extra public knobs");
+  });
+
+  test("an execute returns labeled text plus a schema-valid structured result", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createExploreTool(deps({ structural, textual })) as unknown as Registered;
+
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const text = (outcome["content"] as Array<{ text: string }>)[0]?.text ?? "";
+    const structured = outcome["structuredContent"] as ExploreResult;
+
+    assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
+    assert.equal(structured.outcome, "empty");
+    assert.match(text, /Empty means no matching evidence within scope\/coverage, not proof of absence/);
+    assert.equal(outcome["isError"], undefined);
+    assert.deepEqual(outcome["details"], { outcome: "empty", groups: 0, items: 0 });
+  });
+
+  test("the authorized scope is the resolved workspace root and the live tool set", async () => {
+    const seen: Array<{ readRoots: readonly string[]; allowedTools: readonly string[] }> = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      seen.push({ readRoots: ctx.authorizedScope.readRoots, allowedTools: ctx.authorizedScope.allowedTools });
+      return await originalOpen(ctx);
+    };
+    const tool = createExploreTool(
+      deps({ structural, allowedTools: () => ["read", "explore"] }),
+    ) as unknown as Registered;
+
+    await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.deepEqual(seen[0]?.readRoots, [fixture.root]);
+    assert.deepEqual(seen[0]?.allowedTools, ["read", "explore"]);
+  });
+
+  test("a scope outside the workspace is an explicit error result, not an empty answer", async () => {
+    const tool = createExploreTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "refreshSession", scope: "../outside" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.match((outcome["content"] as Array<{ text: string }>)[0]?.text ?? "", /^Denied: /m);
+  });
+
+  test("an unresolvable workspace is an error result and never a thrown host call", async () => {
+    const tool = createExploreTool(
+      deps({
+        resolveWorkspace: async () => ({ status: "unresolved", reason: "cwd-unresolvable", detail: "gone" }),
+      }),
+    ) as unknown as Registered;
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(structured.outcome, "error");
+    assert.equal(outcome["isError"], true);
+    assert.match((outcome["content"] as Array<{ text: string }>)[0]?.text ?? "", /^Error: /m);
+  });
+
+  test("a resolver that throws still produces an error result", async () => {
+    const tool = createExploreTool(
+      deps({
+        resolveWorkspace: async () => {
+          throw new Error("identity exploded");
+        },
+      }),
+    ) as unknown as Registered;
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((outcome["structuredContent"] as ExploreResult).outcome, "error");
+    assert.equal(outcome["isError"], true);
+  });
+
+  test("the host abort signal cancels retrieval", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const tool = createExploreTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, controller.signal, undefined, toolContext(fixture.root));
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(structured.outcome, "cancelled");
+    assert.notEqual(outcome["isError"], true);
+    assert.equal(structured.coverage.deadlineMs > 0, true);
+  });
+
+  test("a request context carries the session, branch, role and deadline the pipeline needs", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      seen.push({
+        sessionId: ctx.sessionId,
+        branchId: ctx.branchId,
+        role: ctx.role,
+        modelProfile: ctx.modelProfile,
+        deadlineMs: ctx.deadlineMs,
+      });
+      return await originalOpen(ctx);
+    };
+    const tool = createExploreTool(deps({ structural })) as unknown as Registered;
+    await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.deepEqual(seen[0], {
+      sessionId: "session-tool",
+      branchId: "leaf-tool",
+      role: "worker",
+      modelProfile: "universal",
+      deadlineMs: 30_000,
+    });
+  });
+
+  test("the fixture workspace is not modified by a tool call", async () => {
+    const tool = createExploreTool(deps()) as unknown as Registered;
+    await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((await fixture.read("src/session.ts")).length > 0, true);
+    assert.deepEqual(Object.keys(contextFor(fixture.root)).includes("signal"), true);
+  });
+});

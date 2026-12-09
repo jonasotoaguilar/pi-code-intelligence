@@ -1,0 +1,176 @@
+import type { DatabaseSync } from "node:sqlite";
+
+import { messageOf } from "./failure.ts";
+
+export interface Migration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+/**
+ * The gate schema: only what recall of captured results, retention configuration
+ * and local telemetry need. Tables for later phases are added by later migrations.
+ */
+const GATE_SCHEMA = `
+CREATE TABLE workspaces (
+  id TEXT NOT NULL PRIMARY KEY,
+  root TEXT NOT NULL,
+  git_common_dir TEXT,
+  git_dir TEXT,
+  head TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX workspaces_canonical_root ON workspaces (root);
+
+CREATE TABLE sessions (
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  role TEXT,
+  model_profile TEXT,
+  started_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, session_id, branch_id),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE
+);
+
+CREATE TABLE tool_results (
+  id TEXT NOT NULL PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  operation_hash TEXT NOT NULL,
+  executed INTEGER NOT NULL CHECK (executed IN (0, 1)),
+  execution_status TEXT NOT NULL
+    CHECK (execution_status IN ('success', 'failure', 'cancelled', 'timeout', 'unknown')),
+  exit_code INTEGER,
+  exit_signal TEXT,
+  duration_ms INTEGER,
+  capture_level TEXT NOT NULL
+    CHECK (capture_level IN ('raw', 'host-received', 'partial', 'none')),
+  completeness TEXT NOT NULL CHECK (completeness IN ('complete', 'partial', 'unknown')),
+  content_hash TEXT NOT NULL,
+  raw_blob_id TEXT,
+  normalized_blob_id TEXT,
+  rendered_blob_id TEXT,
+  received_at TEXT NOT NULL,
+  UNIQUE (workspace_id, session_id, branch_id, call_id),
+  FOREIGN KEY (workspace_id, session_id, branch_id)
+    REFERENCES sessions (workspace_id, session_id, branch_id) ON DELETE CASCADE
+);
+CREATE INDEX tool_results_scope_time
+  ON tool_results (workspace_id, session_id, branch_id, received_at);
+CREATE INDEX tool_results_operation
+  ON tool_results (workspace_id, session_id, branch_id, operation_hash, received_at);
+
+CREATE TABLE blobs (
+  content_hash TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, session_id, content_hash),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE
+);
+CREATE INDEX blobs_expiry ON blobs (expires_at);
+
+CREATE TABLE telemetry_events (
+  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  workspace_id TEXT,
+  session_id TEXT,
+  call_id TEXT,
+  event TEXT NOT NULL,
+  event_count INTEGER NOT NULL CHECK (event_count >= 0),
+  bytes INTEGER,
+  content_hash TEXT,
+  duration_ms INTEGER,
+  recorded_at TEXT NOT NULL
+);
+CREATE INDEX telemetry_events_time ON telemetry_events (recorded_at);
+CREATE INDEX telemetry_events_event
+  ON telemetry_events (workspace_id, session_id, event, recorded_at);
+`;
+
+export const MIGRATIONS: readonly Migration[] = Object.freeze([
+  { version: 1, name: "gate-storage", sql: GATE_SCHEMA },
+]);
+
+export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
+
+export type MigrationResult =
+  | { status: "migrated"; from: number; to: number; applied: readonly number[] }
+  | { status: "refused"; reason: "schema-newer-than-code"; schemaVersion: number; supported: number }
+  | { status: "failed"; version: number; detail: string };
+
+/** The version recorded in the database header, which SQLite keeps transactional. */
+export function readSchemaVersion(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA user_version").get();
+  const value = row === undefined ? undefined : Object.values(row)[0];
+  return typeof value === "number" ? value : 0;
+}
+
+function invalidList(migrations: readonly Migration[]): MigrationResult | undefined {
+  for (const [index, migration] of migrations.entries()) {
+    if (!Number.isInteger(migration.version) || migration.version < 1) {
+      return { status: "failed", version: migration.version, detail: "migration versions must be positive integers" };
+    }
+    const previous = migrations[index - 1];
+    if (previous !== undefined && previous.version >= migration.version) {
+      return {
+        status: "failed",
+        version: migration.version,
+        detail: `migrations must be ordered by increasing version (${previous.version} then ${migration.version})`,
+      };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Applies every migration newer than the recorded version, each inside its own
+ * transaction, so a failure leaves the previous version and schema in place.
+ * A database written by a newer build is refused instead of being downgraded.
+ */
+export function migrate(db: DatabaseSync, migrations: readonly Migration[] = MIGRATIONS): MigrationResult {
+  const from = readSchemaVersion(db);
+  const ordered = [...migrations].sort((left, right) => left.version - right.version);
+  const latest = ordered[ordered.length - 1]?.version ?? 0;
+
+  const invalid = invalidList(ordered);
+  if (invalid !== undefined) {
+    return invalid;
+  }
+  if (from > latest) {
+    return { status: "refused", reason: "schema-newer-than-code", schemaVersion: from, supported: latest };
+  }
+
+  const applied: number[] = [];
+  for (const migration of ordered) {
+    if (migration.version <= from) {
+      continue;
+    }
+    let began = false;
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      began = true;
+      db.exec(migration.sql);
+      db.exec(`PRAGMA user_version = ${migration.version}`);
+      db.exec("COMMIT");
+    } catch (error) {
+      if (began) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // A transaction SQLite already rolled back needs no second rollback.
+        }
+      }
+      return { status: "failed", version: migration.version, detail: messageOf(error) };
+    }
+    applied.push(migration.version);
+  }
+
+  return { status: "migrated", from, to: applied[applied.length - 1] ?? from, applied };
+}

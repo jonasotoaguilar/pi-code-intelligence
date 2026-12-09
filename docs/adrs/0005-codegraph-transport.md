@@ -1,0 +1,100 @@
+# ADR-0005 — CodeGraph transport
+
+Status: accepted for SPIKE-02. Measured on the installed host: `codegraph` CLI 1.6.5 (global npm install), `@colbymchenry/codegraph` 1.6.7 from npm, `@modelcontextprotocol/sdk` 1.32.2, Node 26.8.1, Linux x64. Date: 2026-12-07.
+
+## Context
+
+`StructuralProvider` (see [Data contracts](../../contracts/DATA_CONTRACTS.md)) needs symbol search, definition/inspect with exact `file:line` ranges, callers/callees, impact, index status, freshness, structured evidence, real cancellation, cwd/root selection, concurrency and honest failure when the backend is missing. [TECHNICAL_SPEC §2](../TECHNICAL_SPEC.md) additionally requires: choose one primary transport, no coupling to the internal SQLite schema, no prose turned into fabricated edges, no auto-install, and a graceful limitation result when the provider is absent.
+
+This record answers which transport the provider speaks, with measurements rather than documentation claims. All numbers below were taken on a disposable fixture repository in the OS temp directory: 3 TypeScript files (a real call chain `report` → `Format.Price`, an aliased import `report as renderReport`, a string-dispatched handler, a test file, and a `ROUTING_CONFIG` object literal that is not a declared symbol), 15 nodes / 25 edges; a generated 300-file variant measured the scale end.
+
+## Candidates
+
+1. **CLI** — `codegraph` 1.6.5 on `PATH`, one process per operation, `--json` subcommands.
+2. **Private persistent MCP connection** — `codegraph serve --mcp -p <root>` over stdio, driven by the official MCP TypeScript SDK client.
+3. **Programmatic TypeScript API** — `import CodeGraph from "@colbymchenry/codegraph"` (1.6.7), in-process on our runtime (`node:sqlite`, Node 22.5+).
+
+## Measured
+
+| Dimension | CLI 1.6.5 | MCP (stdio) | API 1.6.7 |
+|---|---|---|---|
+| Wiring cost to us | none; binary must be installed by the user | MCP SDK client + spawn | npm dependency in our package (plus a per-platform binary package) |
+| Operations available | `query`, `node`, `context`, `callers`, `callees`, `impact`, `implementations`, `affected`, `cycles`, `files`, `status`, `sync`, `index`, `init`, `unlock` | `tools/list` returns **1** tool by default: `codegraph_explore`. Eight tools appear only with `CODEGRAPH_MCP_TOOLS=explore,search,node,callers,callees,impact,files,status`; below 500 indexed files the server caps the visible set to explore/search/node | whole `CodeGraph` class (documented facade plus lower-level primitives) |
+| Structured data | JSON for `query`, `callers`, `callees`, `impact`, `implementations`, `affected`, `cycles`, `files`, `status`, and `context --format json`. `explore` and `node` are **prose only** (`--json` is rejected: `error: unknown option '--json'`, exit 1) | **none**: every tool returns one text content block, `structuredContent` is `null`, `isError` absent. With the allowlist set, `codegraph_search` still answers `**Search Results (3 found)** …` markdown | objects: node records; `getCallers`/`getCallees` return `{node, edge}`; `getImpactRadius` returns `{nodes, edges, roots, truncated}`; `buildContext(..., {format:"json"})` returns a JSON **string** |
+| Exact ranges | per node `startLine`, `endLine`, `startColumn`, `endColumn`, `signature`, `id`, `kind`, `qualifiedName`, `filePath`; `callers`/`impact` edges carry `line`, `column`, `metadata.confidence`, `metadata.resolvedBy`, `refName` | prose ranges only (`src/fmt.ts:8`, `price:2`) | same node fields as the CLI; edges carry `line`, `column`, `metadata` |
+| Cold | `init` 3 files 512 ms (index phase 210 ms); 300 files 727 ms | connect 163 ms, first `explore` call 246 ms | `open` 119 ms; `init` 107 ms + `indexAll` 264 ms (300 files) |
+| Warm p50 (n=12 CLI, n=10 MCP/API) | `status` 176 ms, `query` 97, `callers` 99, `callees` 96, `impact` 99, `explore` 174 | `explore` 4.5 ms, `search` 2.7 ms | `searchNodes` 0.17 ms, `getCallers` 0.5 ms, `buildContext` 12.3 ms, `sync` 66–81 ms |
+| Cancellation | kill the child: SIGTERM ends the process, which has no child tree, and no orphan remains. A kill during `index` can leave `.codegraph/rebuild.pid` and `.codegraph/writer.pid`; the *next* `index` clears them. Until then `status` reports `rebuildInProgress: true`, `state: "indexing"` and queries print `⚠ An index rebuild … is running in another process` while still answering | client abort sends `notifications/cancelled`; the call fails with `McpError -32001: AbortError` and the server stays healthy. The daemon is **not** cancelled | `indexAll({signal})` honours `AbortSignal`: resolves `{success:false, errors:[{message:"Aborted"}]}` in 20 ms. Read calls are synchronous, so they cannot be interrupted and need no signal |
+| cwd / root | `-p <path>` for query-family commands (a second positional argument is an error: `too many arguments for 'query'`); `status`/`sync`/`index`/`init` take a positional path; a directory or a file is accepted as `-p`; without a path it walks up from cwd to the nearest indexed project | `-p` at spawn plus a per-call `projectPath`; switching roots served the right index every time (worktree A `src/fmt.ts` vs worktree B `src/format.ts`, no mixing) | explicit path per `open`; `isInitialized(path)`, `findNearestCodeGraphRoot(path)`, `getDatabasePath(path)` exported |
+| Concurrency | two parallel queries: 105 ms total, both correct (independent processes) | two parallel calls: 8.8 ms total, both correct | two parallel `buildContext`: 14 ms; a CLI `index` in another process succeeded while the API held the project open |
+| Missing index | `query`/`callers` exit **1**, stdout empty, stderr `✗ CodeGraph not initialized in <dir>`; `status --json` exits **0** with `"initialized":false` | returns prose "The project at … isn't indexed with codegraph …", `isError` **undefined** (not an error) | `CodeGraph.open()` throws `CodeGraph not initialized in <dir>. Run init() first.` |
+| Stale after external edit | new symbol invisible to `query` until `sync`; `callers`/`impact` warn on stderr (`⚠ src/format.ts changed on disk after it was last indexed …`) while stdout stays valid JSON; `status --json` gives `pendingChanges.modified` | auto-syncs: the watcher made a new symbol visible within 500 ms, writing `daemon.log`, `daemon.pid`, `daemon.sock`, `writer.pid` into `.codegraph` | new symbol invisible until `sync`; `getChangedFiles()` reported `modified:["src/fmt.ts"]`, `pendingFiles` empty |
+| Delete / rename | stale nodes and stale paths are served silently by `query` (no warning, exit 0) until `sync`; only `status --json pendingChanges.removed` reports the deletion | auto-sync | `getChangedFiles()` reports `removed` |
+| Backend absent | spawn fails with `ENOENT` (-2), no stdout | same `ENOENT` | not applicable (library) |
+| Daemon / leftover processes | **none** spawned by any CLI command run; a CLI query does cooperate with an existing daemon (an edit made while an MCP daemon watched was already synced: `pendingChanges` 0/0/0) | a detached daemon pair survives client close (`.codegraph/daemon.sock`, logged idle timeout 300000 ms) and later clients attach to it instead of spawning | none; in-process |
+| Two worktrees, different contents at the same relative path | each worktree keeps its own `.codegraph`; cross-queries returned `[]` (no mixed nodes); an unindexed copy says `not initialized` | separate indexes per `projectPath`, correct results, no mixing | per-path |
+
+Payload sizes of the CLI on the small fixture: `status --json` 928 B, `query --json` 1,765 B, `callers --json` 1,917 B, `impact --json` 4,453 B, `explore` prose 1,031 B.
+
+## Decision
+
+**The CLI is the primary transport.** It is the only candidate that delivers structured evidence with exact `file:line` ranges for every operation `explore` needs, real cancellation (kill the owned child), no daemon or leftover process, and honest failure (`exit 1` + stderr; `status --json` with `initialized:false`) without adding a runtime dependency. Its warm latency (96–176 ms p50 per operation here, 0.5–0.7 s cold) is inside the retrieval budget of TECHNICAL_SPEC §3, and a single 300-file index stays under a second.
+
+Rejected as primary:
+
+- **MCP**: default surface is one prose tool; even with `CODEGRAPH_MCP_TOOLS` widened, no tool returns structured data, so `callers`/`impact` edges would have to be parsed out of markdown — exactly the fabrication the spec forbids. It also keeps a detached daemon, socket and pid files alive after the caller returns, and reports a missing index as a normal (non-error) answer. It stays the fastest transport (2.7–4.5 ms warm) and would be the fallback if latency ever became binding.
+- **Programmatic API**: richest and fastest in-process, and the honest choice if we were willing to make CodeGraph a dependency of this package (per-platform native package, `node >= 22.5`, version lock-step with the index it opens). It is not simpler: it adds install/upgrade surface and a second engine version next to the user's CLI, and its sync reads are uninterruptible. Recorded as the alternative to revisit if the CLI's per-call process cost is measured as a problem on large monorepos.
+
+Rule for the provider: **JSON subcommands only**. `explore` and `node` prose is never parsed into edges; our own `explore` composes evidence from `query`, `callers`, `callees`, `impact`, `context --format json`, `files --json` and local file reads.
+
+## Freshness
+
+`query` alone cannot be trusted: it serves deleted and renamed symbols and old paths silently. Before a graph query that will produce evidence:
+
+1. `status --json` (one call, ~176 ms). Treat the index as usable only when `initialized` is true, `index.state` is `complete`, `rebuildInProgress` is false and `pendingChanges` is 0/0/0.
+2. If any of those is false, run `sync <root>` within the request deadline, re-read `status --json` once, and use the second answer. A `sync` that fails, times out or leaves pending changes marks the evidence `freshness: "stale"` and adds a limit; it never blocks the answer.
+3. Stale `rebuild.pid`/`writer.pid` from a cancelled `index` look like a rebuild in progress. Since the pid may be dead, treat "rebuild in progress" as staleness, not as an error: `sync`/`index` recovers, and the next index clears the markers.
+4. Independently of the index, verify every returned range against the current bytes on disk (existence, line count, content hash) before it becomes a `SourceRef`; a mismatch downgrades that hit to stale and is re-resolved or dropped.
+
+## Consequences
+
+- One short-lived process per operation; no shared state of ours, nothing to leak. `close()` has nothing to release.
+- Secrets/credentials: none used, and no credential file is read. Unrelated notices (for example an update notice) can appear on stderr; they are never parsed as evidence, and a field is only trusted when the JSON payload carries it.
+- The backend is optional: missing binary (`ENOENT`), missing index (exit 1) and unsupported operations become typed `unsupported`/limitation results with the filesystem as fallback evidence, never an empty "no matches".
+- Output contracts must be pinned by tests. The JSON shapes we depend on are asserted in `tests/integration/codegraph/` and a shape change fails those tests instead of silently degrading evidence.
+- Versions matter: the CLI writes an index with `builtWithVersion`; `status --json` exposes `reindexRecommended`, so a version skew can be surfaced instead of guessed. `isIndexStale()` from the API layer was observed true even on a clean open, so it is not used for that judgement.
+- No `consistentSnapshot` capability: neither the API reference nor the CLI help documents a snapshot or export, so seeding or sharing an index between worktrees is unsupported; each worktree indexes its own root.
+- Root selection is explicit: we always pass an absolute path (`-p` for query-family commands, positional for `status`/`sync`/`index`/`init`) and set the child cwd to the workspace root, because the two families accept paths differently.
+
+## StructuralProvider mapping
+
+| Method | Honest implementation | Notes |
+|---|---|---|
+| `capabilities()` | `search: true, inspect: true, relationships: true, impact: true, sync: true, consistentSnapshot: false, cancellation: true`; `languages` from `status --json languages` | capabilities describe the observed surface, not the vendor's language list |
+| `open()` | resolve root, `status --json`, classify `missing` / `dirty` / `ready` / `degraded` / `failed` | never initializes the project on its own |
+| `search()` | `query --json -p root <term> -l <limit>`, map node records, verify ranges on disk | exact symbol and literal-name hits only |
+| `inspect()` | `query --json` resolution + read the file's current bytes ourselves (`node`'s prose is not parsed) | source bytes come from the filesystem, not the graph |
+| `relationships()` | `callers --json` / `callees --json`; edges only from the `edges` array (`kind`, `line`, `column`, `metadata.confidence`, `metadata.resolvedBy`) | `truncated` → `completeness: "partial"`; `ambiguous` → `confidence: "ambiguous"` |
+| `impact()` | `impact --json`, map `affected` nodes and `edges` | `affected` records carry `startLine` only (no `endLine`), so impact refs are symbol-level, and `truncated`/depth limits are always reported; never "complete impact" |
+| `status()` | `status --json`: `initialized`, `lastIndexed`, counts, `pendingChanges`, `rebuildInProgress`, `index.state`, `reindexRecommended`, parse-error counts | exit 0 even when uninitialized |
+| `synchronize()` | `sync <root>` bounded by the deadline; re-read `status --json` for before/after counts | exit code is the outcome; `exit 143`/kill is `cancelled` |
+| `close()` | nothing owned; mark closed | no daemon, no lock |
+
+Not honestly implementable from this transport, so they stay typed `unsupported`: `consistentSnapshot`; any "complete graph impact" claim; any cross-worktree index sharing; `explore`/`node` prose as a source of edges. `implementations`, `affected` and `cycles` exist in the CLI but are not `StructuralProvider` methods and are left to a later task.
+
+## Not verified
+
+- Behaviour on the Windows and macOS builds, and on non-Node host runtimes (only the Linux x64 CLI and Node 26.8.1 were exercised).
+- Very large repositories (the scale probe stopped at 300 files / 950 nodes).
+- Whether a killed `index` can leave a database that needs `codegraph unlock`; every kill here recovered with a plain reindex, and `.codegraph/*.pid` markers were the only residue.
+- Concurrency against a single root at high parallelism (only two simultaneous calls were measured).
+- CodeGraph versions other than CLI 1.6.5 / package 1.6.7; the JSON shapes are asserted for 1.6.5 only.
+- The `CODEGRAPH_MCP_TOOLS` allowlist is a vendor-internal environment variable, documented here only as an observation; the MCP surface could change without a major version.
+- Telemetry: the CLI has a telemetry setting (`codegraph telemetry`) that was left untouched; whether a first run prompts for it was not observed because `init -y` produced none.
+
+## Alternatives
+
+- **Wrap both CLI and MCP and pick per call**: rejected for now; two transports double the surface to test for a latency gain that is not yet measurable inside a retrieval budget.
+- **Make the programmatic API the primary transport and ship it as an optional peer**: viable later; it would need explicit user opt-in to install CodeGraph, a version pin shared with the CLI index, and it would still need the CLI for `status`/`sync` fallback.
+- **Read `.codegraph/codegraph.db` directly**: rejected outright; the spec forbids coupling to the internal SQLite schema.
+- **Parse `explore`/`node` prose into edges**: rejected; undetectable breakage would surface as fabricated evidence.

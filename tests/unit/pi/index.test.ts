@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { createFakeHost, emit } from "./support.ts";
+
+const roots: string[] = [];
+
+interface Harness {
+  agentDir: string;
+  cwd: string;
+  host: ReturnType<typeof createFakeHost>;
+  notifications: string[];
+  ctx: Record<string, unknown>;
+}
+
+async function harness(): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), "pi-ci-wiring-"));
+  roots.push(root);
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "project");
+  await mkdir(cwd, { recursive: true });
+  const host = createFakeHost();
+  const notifications: string[] = [];
+  registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir });
+  return {
+    agentDir,
+    cwd,
+    host,
+    notifications,
+    ctx: {
+      cwd,
+      sessionManager: { getSessionId: () => "session-wiring", getLeafId: () => "leaf-1" },
+      isProjectTrusted: () => false,
+      ui: { notify: (message: string) => notifications.push(message) },
+    },
+  };
+}
+
+async function enableGateArms(agentDir: string): Promise<void> {
+  const path = join(agentDir, "code-intelligence", "config.json");
+  await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+  await writeFile(path, JSON.stringify({ features: { recall: true, outputShaping: true } }), "utf8");
+}
+
+async function enableExplore(agentDir: string): Promise<void> {
+  const path = join(agentDir, "code-intelligence", "config.json");
+  await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+  await writeFile(path, JSON.stringify({ features: { explore: true } }), "utf8");
+}
+
+interface RegisteredTool {
+  name: string;
+  execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<Record<string, unknown>>;
+}
+
+const tools = (host: Harness["host"]) => host.tools as unknown as RegisteredTool[];
+
+after(async () => {
+  for (const root of roots) {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+describe("extension wiring", () => {
+  test("registers the doctor command, both session events and one result hook", async () => {
+    const { host } = await harness();
+    assert.deepEqual(host.commands, ["code-intelligence"]);
+    assert.equal(host.handlers.get("session_start")?.length, 1);
+    assert.equal(host.handlers.get("session_shutdown")?.length, 1);
+    assert.equal(host.handlers.get("tool_result")?.length, 1);
+  });
+
+  test("with the gate arms off, nothing is stored, no tool appears and results are untouched", async () => {
+    const { host, ctx, notifications, cwd } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.equal(tools(host).length, 0);
+    const event = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-1",
+      input: { command: "seq 1 3" },
+      content: [{ type: "text", text: "1\n2\n3\n" }],
+      isError: false,
+      structuredContent: { output: "1\n2\n3\n", truncated: false, exit_code: 0 },
+    };
+    assert.equal(await emit(host, "tool_result", event, ctx), undefined);
+
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: not opened \(recall is off, nothing was stored\)$/m);
+    assert.match(notifications.at(-1) ?? "", /^  recall: off$/m);
+    assert.equal(await exists(join(cwd, "code-intelligence")), false);
+  });
+
+  test("with the explore arm off no explore tool appears", async () => {
+    const { host, ctx } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      [],
+    );
+  });
+
+  test("with the explore arm on the explore tool is registered once, read-only and gated", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      ["explore"],
+    );
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    assert.match(String((tool as unknown as { description: string }).description), /Find code implementations/);
+    const parameters = (tool as unknown as { parameters: { required?: string[]; properties?: Record<string, unknown> } }).parameters;
+    assert.deepEqual(parameters.required, ["query"]);
+    assert.deepEqual(Object.keys(parameters.properties ?? {}).sort(), ["query", "scope"]);
+
+    // A second session start must not register the tool twice.
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "explore").length, 1);
+  });
+
+  test("doctor states the explore flag without probing when explore is off", async () => {
+    const { host, ctx, notifications } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^  explore: off$/m);
+    assert.match(notifications.at(-1) ?? "", /^explore: off \(flag off; provider not probed\)$/m);
+  });
+
+  test("with recall on, a truncated display gains one recall line and the tool returns the stored lines", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      ["recall"],
+    );
+
+    const completeOutput = Array.from({ length: 2500 }, (_unused, index) => String(index + 1)).join("\n") + "\n";
+    const visible = "1\n2\n3\n[... 2497 lines truncated ...]\n2499\n2500\n";
+    const event = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-1",
+      input: { command: "seq 1 2500" },
+      content: [{ type: "text", text: visible }],
+      isError: false,
+      details: {
+        truncation: { truncated: true, truncatedBy: "lines", totalLines: 2500, totalBytes: 11_393, outputLines: 2000, outputBytes: 9_000 },
+      },
+      structuredContent: { output: completeOutput, truncated: false, exit_code: 0 },
+    };
+
+    const patch = (await emit(host, "tool_result", event, ctx)) as Record<string, unknown>;
+    const text = (patch["content"] as Array<{ text: string }>)[0]?.text ?? "";
+    const recallLine = text.split("\n").find((line) => line.startsWith("Recall: "));
+    assert.ok(recallLine, text.slice(-400));
+    const id = /Recall: (R[a-z0-9]{6}-[0-9]{3,9})/.exec(recallLine)?.[1];
+    assert.ok(id, recallLine);
+    assert.match(recallLine ?? "", /display omitted 500 of 2500 lines/);
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("call-2", { id, offset: 1, limit: 5 }, undefined, undefined, ctx);
+    const recallText = (outcome["content"] as Array<{ text: string }>)[0]?.text ?? "";
+    assert.match(recallText, /^Recall: /m);
+    assert.match(recallText, /^Command: seq 1 2500$/m);
+    assert.match(recallText, /^  1 \| 1$/m);
+    assert.match(recallText, /^  5 \| 5$/m);
+    assert.match(recallText, /^Execution: SUCCESS \(exit 0\)$/m);
+
+    const structured = outcome["structuredContent"] as { status: string; record: { completeness: string } };
+    assert.equal(structured.status, "found");
+    assert.equal(structured.record.completeness, "complete");
+  });
+
+  test("shutdown purges the session bytes and the tool then answers unavailable", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const event = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-1",
+      input: { command: "echo hi" },
+      content: [{ type: "text", text: "hi\n" }],
+      isError: false,
+      details: { truncation: { truncated: true, totalLines: 10, totalBytes: 40, outputLines: 9, outputBytes: 30 } },
+      structuredContent: { output: "hi\n", truncated: false, exit_code: 0 },
+    };
+    const patch = (await emit(host, "tool_result", event, ctx)) as Record<string, unknown>;
+    const text = (patch["content"] as Array<{ text: string }>)[0]?.text ?? "";
+    const id = /Recall: (R[a-z0-9]{6}-[0-9]{3,9})/.exec(text)?.[1];
+    assert.ok(id);
+
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("call-2", { id }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], true);
+    assert.match((outcome["content"] as Array<{ text: string }>)[0]?.text ?? "", /^Unavailable: /m);
+  });
+
+  test("a store that cannot open leaves every result untouched and is reported by doctor", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await enableGateArms(agentDir);
+    // A file where the store directory must go makes the store unavailable.
+    await writeFile(join(agentDir, "code-intelligence", "recall"), "not a directory", "utf8");
+
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.equal(tools(host).length, 0);
+    const event = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-1",
+      input: { command: "seq 1 3" },
+      content: [{ type: "text", text: "1\n2\n3\n" }],
+      isError: false,
+      details: { truncation: { truncated: true, totalLines: 10, totalBytes: 40, outputLines: 8, outputBytes: 30 } },
+      structuredContent: { output: "1\n2\n3\n", truncated: false, exit_code: 0 },
+    };
+    assert.equal(await emit(host, "tool_result", event, ctx), undefined);
+
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: unavailable \(/m);
+  });
+});
+
+async function emitCommand(host: Harness["host"], ctx: Record<string, unknown>): Promise<void> {
+  const handler = host.commandHandlers.get("code-intelligence");
+  assert.ok(handler, "doctor command was not registered");
+  await handler("doctor", ctx as never);
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,1 @@
+Independently verify actual changes, affected behavior, and relevant tests using current source. Treat static impact and previous agent conclusions as leads, not proof of correctness. Preserve failures and unresolved evidence.

@@ -1,0 +1,5 @@
+# Index-exclusion list of this fixture, in plain text, for a human reader.
+# The machine-readable form is codegraph.json ("exclude"), which CodeGraph honours while
+# ripgrep does not, so the generated file stays reachable by text search but never enters
+# the graph. A unit test asserts that this list and codegraph.json agree.
+src/generated/

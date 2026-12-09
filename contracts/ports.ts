@@ -1,0 +1,327 @@
+import type {
+  EvidenceOutcome,
+  ImpactQuery,
+  IndexStatus,
+  Outcome,
+  ProviderCapabilities,
+  ProviderOpenResult,
+  RelationQuery,
+  SourceReadOutcome,
+  SourceRef,
+  SourceRequest,
+  SymbolQuery,
+  SyncResult,
+  TextCapabilities,
+  TextSearchQuery,
+  UnsupportedOutcome,
+} from "./evidence.ts";
+import type { RequestContext } from "./workspace.ts";
+
+/**
+ * Narrow storage ports the core may depend on.
+ *
+ * The SQLite and blob implementation lives in `lib/storage`; nothing here touches
+ * the Pi host, a database driver or the filesystem. Every operation reports a
+ * discriminated result instead of throwing, because `denied`, `expired`, `not-found`
+ * and `unavailable` are ordinary outcomes of a recall path and must stay reportable.
+ *
+ * The ports are synchronous on purpose: the initial store is the built-in local
+ * SQLite database plus plain files, so a promise would only hide blocking work.
+ */
+
+/** Workspace plus session bounds every stored row and every blob read. */
+export interface StorageScope {
+  workspaceId: string;
+  sessionId: string;
+}
+
+/** Outcomes that are reported, never thrown. */
+export type StorageFailure =
+  | { status: "not-found" }
+  | { status: "expired" }
+  | { status: "denied"; reason: string }
+  | { status: "conflict"; reason: string }
+  | { status: "invalid"; reason: string }
+  | { status: "unavailable"; reason: string };
+
+export type StorageResult<T> = { status: "found"; value: T } | StorageFailure;
+
+export interface StorageWarning {
+  code: "wal-unavailable" | "foreign-keys-unavailable";
+  detail: string;
+}
+
+/** Non-fatal facts about an opened store; a caller may show them in diagnostics. */
+export interface StorageReport {
+  schemaVersion: number;
+  journalMode: string;
+  warnings: readonly StorageWarning[];
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces and sessions
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceIdentityRecord {
+  id: string;
+  /** Canonical checkout root; unique across the store. */
+  root: string;
+  gitCommonDir?: string;
+  gitDir?: string;
+  head?: string;
+}
+
+export interface WorkspaceRecord extends WorkspaceIdentityRecord {
+  createdAt: string;
+}
+
+export interface WorkspaceRepository {
+  /** Inserts or refreshes a workspace; a canonical root stays owned by one id. */
+  register(identity: WorkspaceIdentityRecord): StorageResult<WorkspaceRecord>;
+  byId(id: string): StorageResult<WorkspaceRecord>;
+  byRoot(root: string): StorageResult<WorkspaceRecord>;
+}
+
+export interface SessionKey {
+  workspaceId: string;
+  sessionId: string;
+  branchId: string;
+}
+
+export interface SessionRecord extends SessionKey {
+  role?: string;
+  modelProfile?: string;
+  startedAt: string;
+}
+
+export interface SessionRepository {
+  record(session: SessionRecord): StorageResult<SessionRecord>;
+  get(key: SessionKey): StorageResult<SessionRecord>;
+}
+
+// ---------------------------------------------------------------------------
+// Captured tool results
+// ---------------------------------------------------------------------------
+
+export type ExecutionStatus = "success" | "failure" | "cancelled" | "timeout" | "unknown";
+
+export interface ExecutionOutcome {
+  executed: boolean;
+  status: ExecutionStatus;
+  exitCode?: number;
+  signal?: string;
+  durationMs?: number;
+}
+
+export type CaptureLevel = "raw" | "host-received" | "partial" | "none";
+export type Completeness = "complete" | "partial" | "unknown";
+
+export interface ToolResultRecord {
+  id: string;
+  scope: StorageScope;
+  branchId: string;
+  callId: string;
+  toolName: string;
+  /** Stable hash of the normalized operation; raw arguments are not stored. */
+  operationHash: string;
+  execution: ExecutionOutcome;
+  captureLevel: CaptureLevel;
+  completeness: Completeness;
+  contentHash: string;
+  rawBlobId?: string;
+  normalizedBlobId?: string;
+  renderedBlobId?: string;
+  receivedAt: string;
+}
+
+export interface ToolResultRepository {
+  record(result: ToolResultRecord): StorageResult<ToolResultRecord>;
+  /** A result outside `scope` reports `denied`, never the row. */
+  byId(scope: StorageScope, id: string): StorageResult<ToolResultRecord>;
+  byCall(scope: StorageScope, branchId: string, callId: string): StorageResult<ToolResultRecord>;
+}
+
+// ---------------------------------------------------------------------------
+// Blobs
+// ---------------------------------------------------------------------------
+
+export interface BlobRef {
+  contentHash: string;
+  scope: StorageScope;
+  sizeBytes: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface BlobContent {
+  contentHash: string;
+  bytes: Uint8Array;
+}
+
+export interface BlobWriteInput {
+  /** SHA-256 of `bytes` as lowercase hex; verified before anything is committed. */
+  contentHash: string;
+  bytes: Uint8Array;
+  /** Explicit retention deadline; defaults to the store's `retentionDays`. */
+  expiresAt?: string;
+}
+
+export type BlobWriteResult =
+  | { status: "stored"; blob: BlobRef }
+  | { status: "disabled"; reason: "raw-retention-disabled" }
+  | { status: "rejected"; reason: "too-large" | "budget-exceeded" }
+  | StorageFailure;
+
+export interface BlobSweepReport {
+  deletedBlobs: number;
+  deletedOrphanFiles: number;
+  deletedTempFiles: number;
+}
+
+export interface BlobStore {
+  put(scope: StorageScope, input: BlobWriteInput): BlobWriteResult;
+  /** Verifies the hash again and checks the scope before returning any bytes. */
+  get(scope: StorageScope, contentHash: string): StorageResult<BlobContent>;
+  usageBytes(): number;
+  /**
+   * Deletes only blobs this store owns that are expired and unreferenced, plus its
+   * own stale temporary files. Foreign files in the root are never touched.
+   */
+  sweep(now?: Date): BlobSweepReport;
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------
+
+/** Counts and hashes only: no prompt, output or source text. */
+export interface TelemetryEventInput {
+  scope?: StorageScope;
+  callId?: string;
+  /** Stable dotted event name, for example `recall.hit`. */
+  event: string;
+  count: number;
+  bytes?: number;
+  contentHash?: string;
+  durationMs?: number;
+  recordedAt: string;
+}
+
+export interface TelemetryEvent extends TelemetryEventInput {
+  id: number;
+}
+
+export interface TelemetryRepository {
+  append(event: TelemetryEventInput): StorageResult<TelemetryEvent>;
+  countByEvent(scope: StorageScope | undefined, event: string): number;
+}
+
+// ---------------------------------------------------------------------------
+// Composition
+// ---------------------------------------------------------------------------
+
+export interface StoragePort {
+  readonly workspaces: WorkspaceRepository;
+  readonly sessions: SessionRepository;
+  readonly toolResults: ToolResultRepository;
+  readonly telemetry: TelemetryRepository;
+  readonly blobs: BlobStore;
+  close(): void;
+}
+
+export interface StorageOptions {
+  /** SQLite database file, or `":memory:"` for a transient store. */
+  databasePath: string;
+  /** Root directory for content-addressed blobs. */
+  blobRoot: string;
+  /** When false, raw bytes are never written and the store says so. */
+  retainRaw: boolean;
+  retentionDays: number;
+  /** Total budget for stored blob bytes. */
+  maxStoreMiB: number;
+  /** Per-blob bound; defaults to 8 MiB. */
+  maxBlobBytes?: number;
+  /** Bounded wait for a database lock; defaults to 2000 ms. */
+  busyTimeoutMs?: number;
+  /** Age after which a leftover temporary or orphaned blob file is swept; defaults to 60 s. */
+  staleTempMs?: number;
+}
+
+export type StorageOpenResult =
+  | { status: "opened"; storage: StoragePort; report: StorageReport }
+  | { status: "unavailable"; reason: string; detail?: string };
+
+// ---------------------------------------------------------------------------
+// Provider ports
+// ---------------------------------------------------------------------------
+
+/**
+ * One controlled external process: an explicit command, an argument array, an
+ * explicit cwd and a bound. No shell, no ambient cwd, no inherited `GIT_*`.
+ */
+export interface CommandRequest {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly maxOutputBytes?: number;
+  /** Added on top of the runner's minimal inherited environment. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface CommandResult {
+  /** `null` when the process was killed or never started. */
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly truncated: boolean;
+  /** Spawn failure code such as `ENOENT` when the binary is absent. */
+  readonly spawnErrorCode?: string;
+}
+
+/** Injected so providers are testable with a fake runner and killable for real. */
+export interface CommandRunner {
+  run(command: string, request: CommandRequest): Promise<CommandResult>;
+}
+
+/** Structural graph provider (CodeGraph CLI in the current transport). */
+export interface StructuralProvider {
+  capabilities(): ProviderCapabilities;
+  /** Classifies the index state; never initializes a project on its own. */
+  open(ctx: RequestContext): Promise<ProviderOpenResult>;
+  search(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome>;
+  inspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome>;
+  relationships(ctx: RequestContext, query: RelationQuery): Promise<EvidenceOutcome>;
+  impact(ctx: RequestContext, query: ImpactQuery): Promise<EvidenceOutcome>;
+  status(ctx: RequestContext): Promise<Outcome<IndexStatus>>;
+  synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>>;
+  /** No transport here can export a consistent snapshot; typed unsupported. */
+  snapshot(ctx: RequestContext): Promise<UnsupportedOutcome>;
+  close(): Promise<void>;
+}
+
+/** Exact text search (ripgrep) with its native no-match semantics preserved. */
+export interface TextSearchProvider {
+  capabilities(): TextCapabilities;
+  search(ctx: RequestContext, query: TextSearchQuery): Promise<EvidenceOutcome>;
+  close(): Promise<void>;
+}
+
+/** Authoritative current bytes with scope checks and line/hash verification. */
+export interface SourceReadOptions {
+  /** Maximum range size; a longer range is reported as `partial`, never silently cut. */
+  readonly maxLines?: number;
+}
+
+export interface SourceProvider {
+  readSource(
+    ctx: RequestContext,
+    request: SourceRequest,
+    options?: SourceReadOptions,
+  ): Promise<SourceReadOutcome>;
+}
+

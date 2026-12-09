@@ -1,0 +1,3 @@
+# Draft private prompt fragments
+
+These English fragments are starting candidates for evaluation, not mandatory instructions or verified optimal prompts. The composer must include only clauses corresponding to enabled and available tools/features. The universal model profile adds no model-specific fragment; the explicit and concise fragments are optional experiments. Keep guidance stable, deduplicate overlaps and do not inject code or task evidence into permanent system instructions. See [tool contracts](../../contracts/TOOL_CONTRACTS.md) and [methodology](../../docs/METHODOLOGY.md). Do not register these files as Pi user prompt templates.

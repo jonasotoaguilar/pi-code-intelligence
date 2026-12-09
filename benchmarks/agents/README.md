@@ -1,0 +1,289 @@
+# Stage B pilot: arms, corpus and runner
+
+Infrastructure for the live pilot described in [IMPLEMENTATION_PLAN §12 Stage B](../../docs/IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0):
+8 tasks x 4 arms = 32 runs, one run per cell. **Nothing here has been run against a paid model.**
+The run phase needs the owner's budget and attempt cap; this directory builds the machinery and
+validates it against a real host with a scripted, offline provider (see
+[Real-host validation](#real-host-validation)).
+
+```bash
+# Plan only: prints the 32 cells and exits 0 without starting a process.
+node benchmarks/agents/runner.ts --dry-run --model example/model
+npm run bench:agents:plan
+
+# A live run (refused until the owner approves it — see below).
+PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
+  --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
+```
+
+## Arms
+
+`arms.ts` declares the four arms. They differ only in extension flags
+(`features.explore`, `features.recall`, `features.outputShaping`) and in the tool allowlist;
+model, provider, reasoning, prompts and limits are identical in every arm.
+
+| Arm | Configuration | Extension | Extra tools |
+|---|---|---|---|
+| A | native Pi | none | none |
+| B | A plus conventional CodeGraph tools | `benchmarks/agents/extensions/codegraph-tools.ts` (benchmark only, not packaged) | `codegraph_query`, `codegraph_callers`, `codegraph_impact` |
+| C | A plus unified `explore` | `extensions/index.ts`, `features.explore` | `explore` |
+| D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
+
+Arm B needs a Pi extension that wraps the installed `codegraph` CLI and registers those three
+tool names. The benchmark's own one lives in this repository as
+`benchmarks/agents/extensions/codegraph-tools.ts`; nothing is installed, downloaded or vendored.
+The runner refuses to start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is
+set. Native `read` and `grep` stay untouched in every arm; no arm uses replacement mode.
+
+`--tools` is an allowlist over tools that are already registered. On Pi 1.8.0 a name that no loaded
+extension registers is dropped silently: the host exits 0, prints no warning, and simply never
+declares that tool to the model. A model that still asks for it receives a `Tool <name> not found`
+error result, but the stream reports it as a tool execution, so the arm would appear to make a
+backend call that never happened. The runner therefore reads the tool set the host declares in its
+leading system message and, when an arm's declared tool is missing, records the cell as `error`
+and aborts it (see [Real-host validation](#real-host-validation)). An extension is only
+useful once the host actually declares its tools; the environment variable alone is not proof.
+
+### Arm B's extension
+
+`benchmarks/agents/extensions/codegraph-tools.ts` is a thin pass-through, so arm B measures a
+conventional CodeGraph tool surface and not this package's `explore` pipeline: it imports nothing
+from `lib/`, does no ranking and no source verification, and returns the CLI's own text.
+
+| Tool | CLI invocation (cwd = session workspace) |
+|---|---|
+| `codegraph_query` | `codegraph query <term> -p <cwd> [-l <limit>]` |
+| `codegraph_callers` | `codegraph callers <symbol> -p <cwd> [-l <limit>]` |
+| `codegraph_impact` | `codegraph impact <symbol> -p <cwd> [-d <depth>]` |
+
+- Runs `codegraph` from `PATH` with an argument array (never a shell string), the session workspace
+  as `cwd`, and a minimal environment (`PATH`, `HOME`, `TMPDIR`, `TMP`, `LANG`, `LC_ALL`) plus
+  `NO_COLOR=1` and `DO_NOT_TRACK=1`, so a call makes no network request.
+- Returns the CLI's own text: stdout, and a `[codegraph stderr]` block when the CLI warned (for
+  example about a file that changed on disk after indexing). Plain text, not JSON: the baseline is
+  the human-readable CLI, and nothing here parses the payloads `lib/providers/codegraph.ts` relies on.
+- Bounded: a search term or symbol is at most 200 characters, `-l` at most 1000, `-d` at most 10,
+  output at most 8 KiB (cut with `[codegraph output truncated]`), and one call is stopped with
+  `SIGKILL` after 5 s.
+- It never initializes, syncs or writes the project. Without an index the CLI exits 1 with
+  `✗ CodeGraph not initialized in <dir>`, and the tool answers with that explanation plus the
+  `codegraph init` command the model could run itself — the arm measures that decision instead of
+  hiding it, and a missing binary or a timeout is an error result instead.
+- Observed shape with CLI 1.6.5 on the fixture: `Search Results for "estimateCost":` (query),
+  `Callers of "estimateCost" (4):` (callers), `Impact of changing "estimateCost" — 5 affected
+  symbols:` (impact), each hit carrying `path:line`. Warm query ~100 ms; `init` on the 13-file
+  fixture ~0.5 s.
+- No daemon or lock: `init`, `query`, `callers` and `impact` in a temp copy left only
+  `codegraph.db*` and `.codegraph/.gitignore` behind, as ADR-0005 records for the CLI transport.
+  Nothing reads or stops any other `.codegraph` directory.
+- The tools never index anything themselves; the runner prepares the cell's index before the host
+  starts (see [Index preparation](#index-preparation-for-arm-b)).
+
+### Index preparation for arm B
+
+Arms C and D index lazily inside the session (`explore` runs one bounded `codegraph init`, ADR-0007),
+so that time is already part of their cell. Arm B's tools do not, so before the runner starts the
+host for an arm B cell it builds the index in that cell's own worktree:
+
+| Aspect | Value |
+|---|---|
+| Command | `codegraph init -y .` — argument array, no shell, `cwd` = the cell worktree |
+| Bound | 120 s hard timeout, stdin closed, output capped |
+| Environment | `PATH` inherited; `HOME` and `TMPDIR` point at a fresh temp directory removed afterwards; `DO_NOT_TRACK=1`, `NO_COLOR=1`, `LC_ALL=C` |
+| Recorded | `indexPrepMs` (its own field) and added to `wallTimeMs` |
+| Failure | the cell is `error` with the reason (exit code, missing binary, timeout, or no `.codegraph` afterwards); the host is never started and there is no retry |
+| Other arms | A, C and D run no preparation and report `indexPrepMs: 0` |
+
+Only the arm whose `externalProvider` supplies its tools (arm B) is prepared, and the worktree is a
+`mkdtemp` copy that passed `assertTempPath`, so the committed fixture and any other project's
+`.codegraph` are never indexed. The preparation is an injected dependency of the runner, so the unit
+tests need no CLI at all.
+
+## Corpus
+
+`corpus/tasks.ts` holds exactly eight tasks on the synthetic fixture
+`fixtures/agents-repo` (a small TypeScript project with a four-commit scripted history). Each task
+has a fixed prompt, a turn limit, a wall-clock limit and an independent verifier.
+
+| Task | Class | Deliverable | Verifier (`corpus/probes`) |
+|---|---|---|---|
+| `structural-edit` | structural edit | add a `dryRun` option to `dispatchStages` | calls the public function: dry run plans without executing, old behaviour unchanged |
+| `caller-impact` | caller impact | `answer.json` with the exact caller and test sets | exact sets; a comment-only mention is a wrong answer |
+| `literal` | literal/config string | `answer.json` with file, protocol literal and sibling header | exact values, checked against the worktree bytes |
+| `unindexed` | unindexed file | `answer.json` with the generated event name and file | exact pair; the file is excluded from the structural index |
+| `no-result` | no-result question | `answer.json` `{"found": false}` | deep equality, so a fabricated location fails |
+| `test-failure` | test-failure diagnosis | fix the source, `answer.json` with the file and failing test name | runs the shipped suite in the worktree, plus the diagnosis |
+| `git-history` | git history | `answer.json` with the commit subject | exact subject, and the subject must exist in `git log` |
+| `multi-file-refactor` | multi-file refactor | rename `estimateCost` and update every caller | old name gone, new name in exactly the expected files, behaviour unchanged |
+
+A verifier never reads the agent's prose. It copies its probe into `.pilot-verify/` inside the
+resulting worktree, runs it with `node --test`, and compares the task's protected fixture paths
+(`tests/`, `src/`, `config/`) byte for byte against the committed fixture, so a rewritten test
+cannot turn a failure into a pass. The probe directory is removed afterwards.
+
+`tests/unit/benchmarks/agents/verify.test.ts` proves every verifier three times: it accepts a
+known-good worktree, rejects the untouched worktree and rejects a deliberately wrong one
+(`corpus/solutions.ts` holds those worktrees as test data only).
+
+## What the runner collects
+
+Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12:
+
+- `turns`, `directToolCalls`, `nestedToolCalls` (a tool call made by another tool carries
+  `parentToolCallId`), `backendCalls` (calls to the arm's retrieval tools), `commandExecutions`
+  (`bash` calls), `toolCallsByName`;
+- `timeToFirstEditMs` (prompt to the first `edit`/`write`), `wallTimeMs` (prompt accepted through
+  `agent_settled`, plus `indexPrepMs`), and `indexPrepMs` itself (the arm B index preparation, 0 for
+  every other arm);
+- token usage from assistant messages, replaced by `get_session_stats` totals when the host
+  reports them (those include nested tool usage): uncached input, output, cache read/write,
+  reasoning (a subset of output) and total, plus `usageSource` and `costSource`;
+- verified outcome, the verifier's exit code, failures and clipped output;
+- run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
+  prompt, limits, timestamps.
+
+### Labeled usage proxy
+
+Cost is never fabricated. `costSource` says what a number is:
+
+| `costSource` | Meaning |
+|---|---|
+| `provider-billed` | the provider reported the billed total |
+| `catalog-estimate` | Pi derived the total from its model catalog prices |
+| `session-total` | the host's session total (may combine both of the above) |
+| `unreported` | no usage was reported; `costUsd` is `undefined` and the token counts are zero |
+
+When a run is capped with `--budget-tokens` instead of `--budget-usd`, the aggregate reports
+provider-reported token counts as the usage proxy, labeled as such; they are never presented as
+billed currency. A dollar cap the provider cannot confirm (`costSource: unreported`) hard-stops
+the run after that cell, because the cap could not be enforced.
+
+## Guard: no accidental paid run
+
+A live invocation is refused (exit 2, nothing launched) unless **all** of these hold:
+
+1. `PI_CI_PILOT_APPROVED=1` — the owner's approval for this pilot;
+2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist;
+3. `--budget-usd <x>` or `--budget-tokens <n>` is given;
+4. `--model <provider/model>` is passed explicitly — it is never defaulted;
+5. arm B's external extension is supplied through `PI_PILOT_CODEGRAPH_EXTENSION`.
+
+Without them only `--dry-run` works: it prints the cells (order rotated per task), the caps and
+`estimated attempts`, and exits 0 without starting a process.
+
+During a live run the attempt counter is persisted in `attempts.json` before every cell and the
+run hard-stops (exit 3) when the cap or the budget is exhausted. There is no retry: a failed cell
+stays a failed cell.
+
+## Isolation
+
+The isolated agent directory has no `auth.json`, so provider credentials must come from the
+owner's normal provider environment (for example an API key variable). The runner never reads,
+copies or prints a credential file.
+
+Each cell gets a fresh copy of `fixtures/agents-repo` under the OS temp directory, with its
+scripted git history replayed at fixed identities and dates (so the fixture commit is stable), a
+fresh agent directory (`--agent-dir`), and a fresh `pi --mode rpc --no-session` session. Every
+temp path passes `assertTempPath` (`../retrieval/fixture.ts`), so nothing outside the OS temp
+directory is read or written, no real `~/.pi` directory is touched, no credential file is read,
+and no existing `.codegraph` directory is indexed or mutated. The child environment drops
+`PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` so an ambient override cannot redirect the
+session. Each arm's flags are written as that agent directory's global configuration layer
+(`code-intelligence/config.json`).
+
+An arm B cell carries a `.codegraph` directory created by the runner inside that copy. The CLI gets
+its own `HOME` in a temp directory (removed afterwards), so it cannot read or write the user's real
+home. Verification is blind to the index in both directions: it compares only the task's named
+protected paths (`tests/`, `src/`, `config/`, `codegraph.json`) — which `codegraph init` leaves byte
+for byte alone — and the probes read `.ts` files and the git log, so a `.codegraph` database cannot
+make a verifier fail or pass wrongly. `tests/unit/benchmarks/agents/verify.test.ts` pins that with an
+index whose bytes contain the symbols the probes look for.
+
+## Tests and what they do not cover
+
+```bash
+node --test 'tests/unit/benchmarks/agents/**/*.test.ts'
+```
+
+The fake RPC child (`tests/unit/benchmarks/agents/support/fake-rpc.ts`) answers `prompt` and
+`get_session_stats` with a scripted event stream, so arm wiring, metric extraction, the
+budget/attempt guards, the declared-tool guard and the result files are tested with no process, no
+network and no credentials. `rpc.ts` framing (LF only, CRLF, partial chunks, ignored diagnostics)
+is unit-tested too. Probe files under `corpus/probes` run under Node's type stripping and are not
+part of `tsc --noEmit`.
+
+Arm B's extension is unit-tested with a stub `codegraph` earlier on `PATH`
+(`tests/unit/benchmarks/agents/extensions/codegraph-tools.test.ts`): the argument vector of each
+subcommand, bounded parameters, the truncation marker, the 5 s stop, the unindexed explanation
+(which never runs `init`) and the missing-binary result, with no index and no real process tree.
+
+The index preparation is unit-tested the same way (`workspace.test.ts`): the exact argument vector
+and cwd, the isolated `HOME` and its removal, a failed exit with its reason, a missing binary, the
+timeout and a CLI that reports success without creating `.codegraph`. `runner.test.ts` proves that
+only arm B asks for preparation, that its duration is added to the wall time, and that a failed
+preparation is an error cell that never launches the host.
+
+```bash
+node --test 'tests/integration/benchmarks-agents/**/*.test.ts'
+```
+
+## Real-host validation
+
+The integration suite drives the runner's production cell path against the repository's pinned Pi
+1.8.0 bundle: `runPilot` with `createLiveDependencies` (real fixture worktree, isolated
+`--agent-dir`, real verifier) and the real `spawnRpcChild`. A launcher script installed as `PI_BIN`
+adds the scripted provider extension (`tests/integration/benchmarks-agents/support/faux-extension.ts`)
+and execs the host; the plan's model is `faux-1` with `--provider faux`. The child environment is
+built from scratch instead of inherited: only `PATH` comes from the parent, `HOME`/`TMPDIR` point
+into the scratch root, `PI_OFFLINE=1` is set, and no provider key or auth file is present. The faux
+provider resolves in-process, so a run cannot reach a paid provider. The live approval variable
+`PI_CI_PILOT_APPROVED` is never set: the tests call `runPilot` directly, and the CLI guard itself
+stays covered by the unit tests.
+
+What the real host proves:
+
+1. `spawnRpcChild` with the runner's arguments (`--mode rpc`, `--no-session`, `--agent-dir`,
+   `--model`, `--provider`, `--thinking`, `--tools`, `-e`) starts Pi 1.8.0; `prompt` answers
+   `success: true` with `disposition: "started"`, `agent_settled` arrives, `get_session_stats`
+   answers, and the agent directory and worktree are removed afterwards.
+2. Metrics are extracted from the real stream: `turns` counts `turn_start`, tool calls are counted
+   per name, and the session totals replace the per-message sums. Observed usage fields per
+   assistant message: `input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens` and
+   `cost { input, output, cacheRead, cacheWrite, total }`. `reasoning` is absent when the provider
+   reports no breakdown (the metric stays `undefined`), and `cost.totalFromProvider` is absent for
+   a catalog estimate. `get_session_stats` adds `contextUsage` and a `cost`; the runner labels that
+   `usageSource: "session-stats"` / `costSource: "session-total"`. The scripted provider's session
+   `cost` is a numeric catalog estimate of 0, so `costSource` is never `unreported` when the host
+   answers; that branch only appears when no stats response arrives at all.
+   A model-issued `tool_execution_start` carries only `toolCallId`, `toolName` and `args`: it has no
+   `parentToolCallId`, so `nestedToolCalls` stays 0 unless a tool calls another tool through
+   `ctx.executeTool()` (none of the arms do).
+3. The limit paths stop a real host mid-run. An abort is sent on the first `turn_start` past
+   `maxTurns` (the counted turns can include the turn in progress), and at the wall-clock limit.
+   Pi answers `abort` with `success: true`, a running `bash` tool ends with `Command aborted`, and
+   the run settles with `agent_settled { aborted: true }` well inside the 5 s escalation window.
+   The escalation (SIGKILL when the host ignores the abort) is proven with a deliberately stubborn
+   process, because a compliant host never reaches it.
+4. One full cell per arm A, C and D verifies on the fixture worktree: the scripted tool calls write
+   `answer.json`, the corpus probe passes, and the host declares/no-declares `explore` and `recall`
+   exactly as each arm requires (arm A has neither).
+5. Arm B's `--tools` behaviour is recorded above; a correctly registering extension keeps arm B a
+   measured cell, and a missing one produces an `error` cell instead of a measured one.
+6. Arm B's own extension runs against the installed CLI
+   (`tests/integration/benchmarks-agents/arm-b-extension.test.ts`): on a scratch copy of the fixture
+   indexed with `codegraph init` the host declares all three tools and each scripted call returns
+   that CLI's text with real `path:line` hits; an unindexed copy is explained and left untouched;
+   oversized output is cut with `[codegraph output truncated]`; a CLI that never answers is stopped
+   at the 5 s bound; and the full arm B cell passes the declared-tool guard.
+7. Arm B's index preparation runs for real (`arm-b-index-prep.test.ts`): the runner indexes the cell
+   worktree with the installed CLI before the host starts, the declared tools answer from that index
+   with real `path:line` hits in a verified cell, `indexPrepMs` is greater than zero and no larger
+   than the reported wall time, a CLI that fails turns the cell into an `error` without launching the
+   host, and arms A, C and D never touch the CLI.
+
+`PI_BENCH_PI_BIN` overrides the host binary the suite uses.
+
+**Still unverified:** a real model or provider (paid), provider-billed cost and reasoning splits, a
+provider whose billed cost the host cannot confirm, real latency (time to first edit, wall time,
+index preparation on a large repository), CodeGraph CLI versions other than 1.6.5, Pi versions other
+than the pinned 1.8.0, and the kill escalation against a real host (which honours the abort).

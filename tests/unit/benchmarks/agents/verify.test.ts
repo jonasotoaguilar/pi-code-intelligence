@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
+import {
+  applySolution,
+  badSolution,
+  goodSolution,
+} from "../../../../benchmarks/agents/corpus/solutions.ts";
+import { PROBE_DIRECTORY, verifyTask } from "../../../../benchmarks/agents/verify.ts";
+import { materializeFixture } from "../../../../benchmarks/agents/workspace.ts";
+
+/**
+ * Every task's verifier is proved twice: it accepts a known-good worktree and it rejects both the
+ * untouched worktree and a deliberately wrong one. A verifier that merely looks for a file name
+ * cannot pass this file.
+ */
+
+for (const task of TASKS) {
+  test(`${task.id}: accepts the known-good worktree`, async () => {
+    const fixture = await materializeFixture();
+    try {
+      applySolution(fixture.root, goodSolution(task.id));
+      const result = await verifyTask({ task, worktree: fixture.root });
+      assert.equal(result.passed, true, `${result.probe}\n${result.output}`);
+      assert.deepEqual(result.failures, []);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  test(`${task.id}: rejects the untouched worktree`, async () => {
+    const fixture = await materializeFixture();
+    try {
+      const result = await verifyTask({ task, worktree: fixture.root });
+      assert.equal(result.passed, false, "an untouched worktree must not verify");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  test(`${task.id}: rejects the known-bad worktree`, async () => {
+    const fixture = await materializeFixture();
+    try {
+      applySolution(fixture.root, badSolution(task.id));
+      const result = await verifyTask({ task, worktree: fixture.root });
+      assert.equal(result.passed, false, `${result.probe}\n${result.output}`);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+}
+
+test("the probe directory never survives verification", async () => {
+  const task = TASKS[0];
+  assert.ok(task);
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    await verifyTask({ task, worktree: fixture.root });
+    assert.equal(existsSync(join(fixture.root, PROBE_DIRECTORY)), false);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("changing a protected path fails the task even when the probe passes", async () => {
+  const task = TASKS.find((candidate) => candidate.verifier.protectedPaths.length > 0);
+  assert.ok(task);
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    const protectedPath = task.verifier.protectedPaths[0];
+    assert.ok(protectedPath);
+    applySolution(fixture.root, {
+      writes: {
+        "tests/pipeline/retry.test.ts": "import { test } from \"node:test\";\ntest(\"weakened\", () => {});\n",
+      },
+    });
+    const result = await verifyTask({ task, worktree: fixture.root });
+    assert.equal(result.passed, false);
+    assert.ok(
+      result.failures.some((failure) => failure.includes("protected path")),
+      result.failures.join(" | "),
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+/**
+ * The runner now prepares a CodeGraph index inside an arm B cell worktree, so the verifier must
+ * be blind to it: an index is runner state, not an agent deliverable. Only the `.codegraph`
+ * directory is ignored here — every file the agent writes stays visible to the probes and to the
+ * protected-path comparison.
+ */
+function writeRunnerIndex(worktree: string): void {
+  const directory = join(worktree, ".codegraph");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, ".gitignore"), "*\n!.gitignore\n");
+  writeFileSync(
+    join(directory, "codegraph.db"),
+    "nodes: estimateCost estimatePlanCost report rotateToken\n",
+  );
+}
+
+test("an index in the worktree does not fail verification", async () => {
+  const task = TASKS.find((candidate) => candidate.id === "multi-file-refactor");
+  assert.ok(task, "the task whose probe walks the whole tree");
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    writeRunnerIndex(fixture.root);
+    const result = await verifyTask({ task, worktree: fixture.root });
+    assert.equal(result.passed, true, `${result.probe}\n${result.failures.join(" | ")}\n${result.output}`);
+    assert.deepEqual(result.failures, []);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("an index in the worktree cannot verify an untouched worktree", async () => {
+  for (const id of ["multi-file-refactor", "structural-edit"]) {
+    const task = TASKS.find((candidate) => candidate.id === id);
+    assert.ok(task);
+    const fixture = await materializeFixture();
+    try {
+      writeRunnerIndex(fixture.root);
+      const result = await verifyTask({ task, worktree: fixture.root });
+      assert.equal(result.passed, false, `${id}: an index must not turn a failure into a pass`);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("an index in the worktree changes no protected-path verdict", async () => {
+  const task = TASKS.find((candidate) => candidate.id === "caller-impact");
+  assert.ok(task, "the task whose protected paths cover the fixture sources");
+  const fixture = await materializeFixture();
+  try {
+    applySolution(fixture.root, goodSolution(task.id));
+    writeRunnerIndex(fixture.root);
+    const untouched = await verifyTask({ task, worktree: fixture.root });
+    assert.deepEqual(untouched.failures, []);
+    applySolution(fixture.root, {
+      writes: { "src/telemetry/metrics.ts": "export const tampered = true;\n" },
+    });
+    const tampered = await verifyTask({ task, worktree: fixture.root });
+    assert.equal(tampered.passed, false, "a protected path the agent changed still fails");
+    assert.ok(
+      tampered.failures.some((failure) => failure.includes("protected path")),
+      tampered.failures.join(" | "),
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});

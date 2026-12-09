@@ -1,0 +1,47 @@
+
+ RUN  v5.1.2 /workspace/import-error
+
+ ❯ src/broken-syntax.test.ts (0 test)
+ ❯ src/imports-missing.test.ts (0 test)
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/broken-syntax.test.ts [ src/broken-syntax.test.ts ]
+Error: Transform failed with 1 error:
+
+[PARSE_ERROR] Expected `,` or `)` but found `=>`
+   ╭─[ src/broken-syntax.test.ts:3:24 ]
+   │
+ 3 │ test("never parses" () => { expect(1).toBe(1); });
+   │     ┬                  ─┬  
+   │     ╰────────────────────── Opened here
+   │                         │  
+   │                         ╰── `,` or `)` expected
+───╯
+
+  Plugin: vite:oxc
+  File: /workspace/import-error/src/broken-syntax.test.ts
+ ❯ transformWithOxc ../node_modules/vite/dist/node/chunks/node.js:7061:19
+ ❯ TransformPluginContext.transform ../node_modules/vite/dist/node/chunks/node.js:7135:26
+ ❯ TransformPluginContext.<anonymous> ../node_modules/vite/dist/node/chunks/node.js:34638:27
+ ❯ EnvironmentPluginContainer.transform ../node_modules/vite/dist/node/chunks/node.js:8581:51
+ ❯ loadAndTransform ../node_modules/vite/dist/node/chunks/node.js:19126:26
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  src/imports-missing.test.ts [ src/imports-missing.test.ts ]
+Error: Cannot find module './does-not-exist.ts' imported from /workspace/import-error/src/imports-missing.test.ts
+ ❯ src/imports-missing.test.ts:2:1
+      1| import { expect, test } from "vitest";
+      2| import { absent } from "./does-not-exist.ts";
+       | ^
+      3|
+      4| test("uses the absent export", () => { expect(absent).toBe(1); });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  2 failed | 1 passed (3)
+      Tests  1 passed (1)
+   Start at  22:40:26
+   Duration  114ms (transform 46%, worker 29%, import 18%, tests 6%, environment 1%)

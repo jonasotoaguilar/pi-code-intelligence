@@ -1,0 +1,51 @@
+
+ RUN  v5.1.2 /workspace/nested
+
+ ❯ src/session.test.ts (3 tests | 2 failed) 11ms
+   ❯ session store (3)
+     ❯ expiry (2)
+       × rejects expired sessions 7ms
+     × rejects unknown sessions 2ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/session.test.ts > session store > expiry > rejects expired sessions
+AssertionError: expected 401 to be 400 // Object.is equality
+
+- Expected
++ Received
+
+- 400
++ 401
+
+ ❯ src/session.test.ts:6:19
+      4|   describe("expiry", () => {
+      5|     test("rejects expired sessions", () => {
+      6|       expect(401).toBe(400);
+       |                   ^
+      7|     });
+      8|     test("accepts fresh sessions", () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  src/session.test.ts > session store > rejects unknown sessions
+AssertionError: expected 'denied' to be 'allowed' // Object.is equality
+
+Expected: "allowed"
+Received: "denied"
+
+ ❯ src/session.test.ts:13:22
+     11|   });
+     12|   test("rejects unknown sessions", () => {
+     13|     expect("denied").toBe("allowed");
+       |                      ^
+     14|   });
+     15| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  22:40:46
+   Duration  116ms (transform 41%, tests 28%, import 23%, worker 8%)

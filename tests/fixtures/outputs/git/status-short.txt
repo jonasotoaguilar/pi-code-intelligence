@@ -1,0 +1,7 @@
+ M file1.txt
+MM file3.txt
+D  gone.txt
+ M "my file.txt"
+R  file2.txt -> renamed.txt
+ M staged.txt
+?? untracked.txt

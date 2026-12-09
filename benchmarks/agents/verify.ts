@@ -1,0 +1,142 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { createCommandRunner } from "../../lib/providers/exec.ts";
+import { assertTempPath } from "../retrieval/fixture.ts";
+import { FIXTURE_DIR } from "./workspace.ts";
+import type { AgentTask, VerifierResult } from "./types.ts";
+
+/**
+ * Independent verification: a probe test is copied into the resulting worktree and executed with
+ * `node --test`, and the task's protected fixture paths are compared byte for byte against the
+ * committed fixture. The agent's text is never read, and a worktree whose tests were rewritten
+ * fails even when the probe itself passes.
+ */
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PROBE_SOURCE = resolve(HERE, "corpus", "probes");
+const PROBE_TIMEOUT_MS = 180_000;
+const MAX_OUTPUT_BYTES = 1_000_000;
+const MAX_REPORTED_CHANGES = 10;
+
+/** Directory created inside the worktree for the probe; removed before verification returns. */
+export const PROBE_DIRECTORY = ".pilot-verify";
+
+function listFiles(directory: string, prefix = ""): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const next = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      files.push(...listFiles(join(directory, entry.name), next));
+      continue;
+    }
+    if (entry.isFile()) {
+      files.push(next);
+    }
+  }
+  return files.sort();
+}
+
+/** Byte comparison of the task's protected fixture paths; an empty list means untouched. */
+function protectedPathChanges(
+  fixtureDir: string,
+  worktree: string,
+  paths: readonly string[],
+): string[] {
+  const changes: string[] = [];
+  for (const relativePath of paths) {
+    const expected = join(fixtureDir, relativePath);
+    const actual = join(worktree, relativePath);
+    if (!existsSync(actual)) {
+      changes.push(`protected path missing: ${relativePath}`);
+      continue;
+    }
+    if (statSync(expected).isDirectory()) {
+      const expectedFiles = listFiles(expected);
+      const actualFiles = listFiles(actual);
+      if (expectedFiles.join("\n") !== actualFiles.join("\n")) {
+        changes.push(`protected path changed: ${relativePath} (file list differs)`);
+        continue;
+      }
+      for (const file of expectedFiles) {
+        if (!readFileSync(join(expected, file)).equals(readFileSync(join(actual, file)))) {
+          changes.push(`protected path changed: ${relativePath}${relativePath.endsWith("/") ? "" : "/"}${file}`);
+        }
+      }
+      continue;
+    }
+    if (!readFileSync(expected).equals(readFileSync(actual))) {
+      changes.push(`protected path changed: ${relativePath}`);
+    }
+  }
+  return changes.slice(0, MAX_REPORTED_CHANGES);
+}
+
+/** Failing probe test names, in the order the test runner reported them. */
+function parseProbeFailures(output: string, exitCode: number | null): string[] {
+  const failures: string[] = [];
+  for (const line of output.split("\n")) {
+    const match = /^not ok \d+ - (.+)$/.exec(line.trim());
+    if (match?.[1] !== undefined) {
+      failures.push(`probe failed: ${match[1]}`);
+    }
+  }
+  if (failures.length === 0 && exitCode !== 0) {
+    failures.push(`probe exited with ${exitCode ?? "no exit code"}`);
+  }
+  return failures;
+}
+
+function tail(text: string): string {
+  const limit = 8_000;
+  return text.length <= limit ? text : `…\n${text.slice(text.length - limit)}`;
+}
+
+export interface VerifyOptions {
+  readonly task: AgentTask;
+  readonly worktree: string;
+  readonly fixtureDir?: string;
+  readonly timeoutMs?: number;
+}
+
+export async function verifyTask(options: VerifyOptions): Promise<VerifierResult> {
+  assertTempPath(options.worktree);
+  const fixtureDir = options.fixtureDir ?? FIXTURE_DIR;
+  const protectedChanges = protectedPathChanges(
+    fixtureDir,
+    options.worktree,
+    options.task.verifier.protectedPaths,
+  );
+
+  const probe = options.task.verifier.probe;
+  const probeDirectory = join(options.worktree, PROBE_DIRECTORY);
+  const probeTarget = join(probeDirectory, probe);
+  const runner = createCommandRunner();
+  let exitCode: number | null = null;
+  let output = "";
+
+  mkdirSync(probeDirectory, { recursive: true });
+  copyFileSync(join(PROBE_SOURCE, probe), probeTarget);
+  try {
+    const result = await runner.run(process.execPath, {
+      args: ["--test", `${PROBE_DIRECTORY}/${probe}`],
+      cwd: options.worktree,
+      timeoutMs: options.timeoutMs ?? PROBE_TIMEOUT_MS,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+    });
+    exitCode = result.spawnErrorCode === undefined ? result.exitCode : null;
+    output = `${result.stdout}\n${result.stderr}`.trim();
+  } finally {
+    rmSync(probeDirectory, { recursive: true, force: true });
+  }
+
+  const failures = [...protectedChanges, ...parseProbeFailures(output, exitCode)];
+  return {
+    passed: exitCode === 0 && protectedChanges.length === 0,
+    probe,
+    exitCode,
+    failures,
+    output: tail(output),
+  };
+}

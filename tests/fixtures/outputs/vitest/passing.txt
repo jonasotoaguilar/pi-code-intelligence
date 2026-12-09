@@ -1,0 +1,8 @@
+
+ RUN  v5.1.2 /workspace/passing
+
+
+ Test Files  2 passed (2)
+      Tests  5 passed (5)
+   Start at  22:40:00
+   Duration  248ms (import 39%, transform 33%, worker 14%, tests 13%, environment 1%)
