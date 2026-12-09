@@ -1,5 +1,7 @@
 # ADR-0003 — Pi 1.8.0 host contract and compatibility matrix
 
+**Summary:** target the installed Pi 1.8.0 and take its own declarations as the contract; the four candidate APIs named in the technical spec all exist, so no design change is forced by absence.
+
 Status: accepted for planning; observed by reading the installed package's declarations and docs (SPIKE-01, static part). Runtime smoke (package install + RPC) is verified by the F01 smoke test, not by this record. Date: 2026-12-07.
 
 ## Context
@@ -31,7 +33,7 @@ SPIKE-01 requires exact Pi signatures rather than guesses. Source of truth: the 
 | `ctx.executeTool` | exists on `ExtensionToolContext` (tool execution context only); not on command or event contexts | types.d.ts |
 | `prepareLoadout` | exists; it changes descriptions and `hiddenDeclarations` only, never parameter schemas or execution | types.d.ts |
 
-All four candidate APIs named in TECHNICAL_SPEC §1 (`prepareLoadout`, `ctx.executeTool`, `registerToolRenderer`, `context_with_system`) exist in 1.8.0. No design change is forced by absence.
+All four candidate APIs named in [TECHNICAL_SPEC §1](../TECHNICAL_SPEC.md) (`prepareLoadout`, `ctx.executeTool`, `registerToolRenderer`, `context_with_system`) exist in 1.8.0. No design change is forced by absence.
 
 ## Decisions and consequences
 
@@ -48,6 +50,7 @@ All four candidate APIs named in TECHNICAL_SPEC §1 (`prepareLoadout`, `ctx.exec
 - The exact shape of `TruncationResult` and `AgentToolCallOutcome` (the latter comes from `@earendil-works/pi-agent-core`).
 - Gentle Shell's bundled Pi version and tool ownership (SPIKE-05).
 
-## Alternatives considered
+## Alternatives
 
-Pin to the latest upstream main instead of the installed 1.8.0: rejected, the user's runtime is the compatibility target. Bundle our own TypeBox: rejected, the host supplies it and a second copy risks schema identity mismatches.
+- Pin to the latest upstream main instead of the installed 1.8.0: rejected, the user's runtime is the compatibility target.
+- Bundle our own TypeBox: rejected, the host supplies it and a second copy risks schema identity mismatches.

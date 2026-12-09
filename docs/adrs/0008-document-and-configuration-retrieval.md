@@ -1,5 +1,7 @@
 # ADR-0008 — Document and configuration retrieval
 
+**Summary:** add one optional `explore.content` selector and one internal knowledge provider with on-demand extraction; no second tool, engine or document store, and no index in the first increment.
+
 Status: accepted for planning as a bounded P1 capability. No code, measurement or runtime probe exists for it yet; implementation follows the core gate decision (plan §12). Covers E-12 (internal knowledge provider and classification), E-13 (four-step routing and multilingual handling), E-14 (selective inclusion, novelty and conflicts), E-15 (resource safety), the A-01/A-02/A-03 extensions (selector and selectors), E-11 (conditional index) and B-07 (evaluation). Date: 2026-12-08.
 
 ## Context
@@ -24,13 +26,17 @@ Questions this record answers:
 
 `explore` gains one optional parameter, `content: auto | code | docs | config | all`, and nothing else in the public surface changes. Documentation and configuration are reached through the tool that already exists; there is no `search_docs`, `explore_docs` or `read_config`. `read` and `grep` gain their selectors only inside the registrations this package already owns.
 
-While `features.knowledgeRetrieval` is off, the parameter is **absent** from the schema and the description is byte-identical to the shipped one. This is not cosmetic: tool metadata is part of the model-visible prefix, so declaring a parameter that is not honoured, or advertising a capability that is disabled, would both mislead the caller and invalidate the prompt cache for a feature that cannot answer. The augmented-mode rule from [ADR-0003](./0003-pi-1-8-host-contract.md) still holds: a loadout hook changes descriptions only, so `read` `section`/`key` and any `grep` annotation exist only in an owned replacement; in augmented mode the most a hook may do is name the precise location for an ordinary read.
+While `features.knowledgeRetrieval` is off, the parameter is **absent** from the schema and the description is byte-identical to the shipped one. This is not cosmetic: tool metadata is part of the model-visible prefix, so declaring a parameter that is not honoured, or advertising a capability that is disabled, would both mislead the caller and invalidate the prompt cache for a feature that cannot answer.
+
+The augmented-mode rule from [ADR-0003](./0003-pi-1-8-host-contract.md) still holds: a loadout hook changes descriptions only, so `read` `section`/`key` and any `grep` annotation exist only in an owned replacement; in augmented mode the most a hook may do is name the precise location for an ordinary read.
 
 ### 2. Internal provider, on-demand extraction
 
 New code lives in `lib/providers/knowledge/**` as a peer of the CodeGraph, ripgrep, Git and filesystem adapters, behind the same port style: bounded discovery, on-demand extraction of exact spans, and typed `no-matches`, `unsupported`, `denied`, `timeout`, `partial`, `stale` outcomes. It returns evidence; it never renders, never calls Pi, never owns freshness and never starts a daemon. Routing and fusion stay in `lib/intelligence/intent` and `lib/intelligence/ranking`; the scope guard, byte verification and ignore policy stay in `lib/workspace`.
 
-Extraction is on demand: discovery proposes candidate resources (ripgrep and the filesystem adapter under the existing policy), then only the selected files are parsed. Markdown yields heading sections with ancestry and exact ranges; JSON, YAML and TOML yield property blocks whose ranges are sliced from the real source, addressed with one documented syntax (JSON Pointer, RFC 6901, for JSON); everything else falls back to exact matched lines labeled unstructured. Classification is by content (`code`, `docs`, `config`, `unknown`, `mixed`), never by extension alone, and unknown or mixed stays unknown or mixed. No MDX or JavaScript is evaluated, no configuration is executed, no include is resolved and no URL is fetched.
+Extraction is on demand: discovery proposes candidate resources (ripgrep and the filesystem adapter under the existing policy), then only the selected files are parsed. Markdown yields heading sections with ancestry and exact ranges; JSON, YAML and TOML yield property blocks whose ranges are sliced from the real source, addressed with one documented syntax (JSON Pointer, RFC 6901, for JSON); everything else falls back to exact matched lines labeled unstructured.
+
+Classification is by content (`code`, `docs`, `config`, `unknown`, `mixed`), never by extension alone, and unknown or mixed stays unknown or mixed. No MDX or JavaScript is evaluated, no configuration is executed, no include is resolved and no URL is fetched.
 
 ### 3. No index in the first increment
 
@@ -45,7 +51,9 @@ Routing selects evidence kinds, not meaning:
 3. when the kind is still ambiguous, bounded preliminary searches choose providers from the candidates actually retrieved, and that choice plus its evidence is recorded;
 4. expansion happens only on an observable signal (code candidates weak or missing while a document names the queried identifier, a mentioned key with no code definition, a selected kind with no matches while an eligible resource exists), inside the shared budget and time window.
 
-Ambiguity is recorded, never resolved into a speculative single mode. The system does not claim semantic understanding of natural language, adds no classifier model and does not depend on English keywords. The multilingual requirement is therefore a concrete adjustment, not a property the current resolver has: `lib/intelligence/intent/resolve.ts` today carries English stopwords and English question words that decide the shape of a query. The required change (plan `E01b`, validated by SPIKE-07 question (e) and the multilingual fixtures of B-07) is to extract script-agnostic signals first and demote those tables to an optional refinement of Latin-script prose, keeping any language detection as a reporting hint. Until that lands, non-English behaviour is a documented limitation.
+Ambiguity is recorded, never resolved into a speculative single mode. The system does not claim semantic understanding of natural language, adds no classifier model and does not depend on English keywords. The multilingual requirement is therefore a concrete adjustment, not a property the current resolver has: `lib/intelligence/intent/resolve.ts` today carries English stopwords and English question words that decide the shape of a query. The required change (plan `E01b`, validated by SPIKE-07 question (e) and the multilingual fixtures of B-07) is to extract script-agnostic signals first and demote those tables to an optional refinement of Latin-script prose, keeping any language detection as a reporting hint.
+
+Until that lands, non-English behaviour is a documented limitation.
 
 ### 5. Pools are separate until fusion
 

@@ -1,5 +1,7 @@
 # ADR-0005 — CodeGraph transport
 
+**Summary:** the CodeGraph CLI is the primary transport for `StructuralProvider`, JSON subcommands only; MCP and the programmatic API are rejected as primary.
+
 Status: accepted for SPIKE-02. Measured on the installed host: `codegraph` CLI 1.6.5 (global npm install), `@colbymchenry/codegraph` 1.6.7 from npm, `@modelcontextprotocol/sdk` 1.32.2, Node 26.8.1, Linux x64. Date: 2026-12-07.
 
 ## Context
@@ -38,7 +40,7 @@ Payload sizes of the CLI on the small fixture: `status --json` 928 B, `query --j
 
 ## Decision
 
-**The CLI is the primary transport.** It is the only candidate that delivers structured evidence with exact `file:line` ranges for every operation `explore` needs, real cancellation (kill the owned child), no daemon or leftover process, and honest failure (`exit 1` + stderr; `status --json` with `initialized:false`) without adding a runtime dependency. Its warm latency (96–176 ms p50 per operation here, 0.5–0.7 s cold) is inside the retrieval budget of TECHNICAL_SPEC §3, and a single 300-file index stays under a second.
+**The CLI is the primary transport.** It is the only candidate that delivers structured evidence with exact `file:line` ranges for every operation `explore` needs, real cancellation (kill the owned child), no daemon or leftover process, and honest failure (`exit 1` + stderr; `status --json` with `initialized:false`) without adding a runtime dependency. Its warm latency (96–176 ms p50 per operation here, 0.5–0.7 s cold) is inside the retrieval budget of [TECHNICAL_SPEC §3](../TECHNICAL_SPEC.md), and a single 300-file index stays under a second.
 
 Rejected as primary:
 

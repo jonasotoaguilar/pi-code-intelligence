@@ -1,12 +1,14 @@
 # ADR-0009 — Gentle Shell compatibility probe (SPIKE-05)
 
+**Summary:** same-name replacement of native `read`/`grep` beside Gentle Shell is unsafe to adopt, because Pi 1.8.0 aborts at load time on a duplicate tool name; `augmented` stays the only supported mode through the gate.
+
 Status: accepted for the G0 gate. Observed on Gentle Shell commit `cd91ec4714442e0c301de4238f34239aa82218b7` (`gentle-pi` 5.2.1) with the installed Pi 1.8.0, Node 26.8.1, on Linux. Date: 2026-12-08.
 
 ## Context
 
 SPIKE-05 must answer five bounded questions before A04 may build a compatibility adapter: (a) how Gentle Shell loads and how this extension loads beside it; (b) what quiet-tools registers, the same-name collision outcome, and an approved disable/replace procedure; (c) whether this package's bash `tool_result` hook and `explore`/`recall` still work when Gentle Shell's extensions load; (d) whether extensions and environment propagate to child agents, and whether role identity and task metadata reach our configuration layers; (e) how an allowed/denied role tool set, including internal backend tools, behaves.
 
-This is a probe, not a feature. [Section 11 note 1](../../IMPLEMENTATION_PLAN.md) says native `read`/`grep` stay untouched through the gate and same-name replacement is adopted only if it proves safe, so this record decides only whether replacement may proceed and what A04 must do.
+This is a probe, not a feature. [Section 11 note 1](../IMPLEMENTATION_PLAN.md) says native `read`/`grep` stay untouched through the gate and same-name replacement is adopted only if it proves safe, so this record decides only whether replacement may proceed and what A04 must do.
 
 The Gentle Shell checkout is read-only. The probe copies `extensions/quiet-tools.ts` and the `lib/` and `scripts/` modules it imports into a `mkdtemp` tree before loading them in a real host; it reads the rest of the checkout as source or calls its pure modules. Every host run uses an isolated `--agent-dir`, `--offline`, `--no-mcp`, a faux provider and no model. No credentials are read and the user's `~/.pi` is never touched.
 
@@ -75,7 +77,7 @@ Consequence for our configuration layers: they can read the agent home and these
 
 ### Other observed facts
 
-- Our commands and tools do not collide with Gentle Shell's namespace: our only command is `code-intelligence`, Gentle Shell registers `gentle:*`, `skill-registry:refresh` and other names, and neither package registers flags (`lib/pi/commands/doctor.ts:184`; `extensions/gentle-ai.ts`, `extensions/gentle-shell.ts` command registrations).
+- Our commands and tools do not collide with Gentle Shell's namespace: our only command is `code-intelligence`, Gentle Shell registers `gentle:*`, `skill-registry:refresh` and other names, and neither package registers flags (`lib/pi/commands/doctor.ts:184`; Gentle Shell's `extensions/gentle-ai.ts` and `extensions/gentle-shell.ts` command registrations).
 - The ADR-0003 open question about "two extensions registering the same tool name at runtime" is now answered for Pi 1.8.0: the process does not start, so there is no winner and no order dependence to exploit.
 
 ## Not observed
@@ -116,7 +118,7 @@ Two follow-ups are reported, not fixed here:
 - Role metadata is not available to our configuration layers as an environment fact. If A04 needs role-aware behavior it must read the append-system-prompt/session shape or ask Gentle Shell for a contract; that is a new decision, not a compatibility probe result.
 - The probe fixtures are skippable and offline, so they can run in CI beside the rest of the integration suite without Gentle Shell installed.
 
-## Alternatives considered
+## Alternatives
 
 - **Rely on load order to win the name.** Rejected: both orders abort the host; order only selects which extension the error names.
 - **Register the replacement and detect later that it lost.** Rejected: there is no post-start state to detect.

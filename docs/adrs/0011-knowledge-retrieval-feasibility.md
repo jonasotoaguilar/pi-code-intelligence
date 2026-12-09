@@ -1,5 +1,7 @@
 # ADR-0011 — Knowledge retrieval feasibility (SPIKE-07)
 
+**Summary:** CodeGraph cannot answer for documentation or configuration; Markdown sections and JSON Pointer spans are feasible with the current dependencies, YAML and TOML only partially, FTS5 exists on Node 22.23.4 and 26.8.1, and the resolver stays English-shaped until E01b.
+
 Status: accepted as a bounded probe result (SPIKE-07). It records only what was observed on the
 pinned host; it enables no feature and adds no dependency. Date: 2026-12-08.
 

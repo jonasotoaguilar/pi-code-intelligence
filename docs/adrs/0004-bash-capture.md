@@ -1,10 +1,14 @@
 # ADR-0004 — Bash capture through hooks on Pi 1.8.0
 
+**Summary:** hook-only capture; `tool_result` plus `tool_execution_end` deliver enough to state the shell status and the capture completeness honestly, so P0 needs no owned `bash` wrapper.
+
 Status: accepted for SPIKE-03. Observed on the installed host: `pi` 1.8.0 (`~/.pi/agent/install/releases/1.8.0`), Node 26.8.1, Linux x64, `/bin/bash` backend. Date: 2026-12-07. Covers S1, S2, S4, S5.
 
 ## Context
 
-[SHELL_EXECUTION §3.2](../SHELL_EXECUTION.md) defines a capture hierarchy: use the original host result first, fall back to an explicitly owned same-name wrapper, and otherwise mark the result partial or unknown. [ADR-0003](./0003-pi-1-8-host-contract.md) decision 6 states from declarations alone that `exit_code`, `wall_time_seconds`, `truncated` and `full_output_path` live in the native structured output, that `tool_result` carries `structuredContent`, and that timeout, abort or transport failures may not reach `tool_result` with those fields. That is a reading of type declarations. This record replaces it with runtime evidence for the cases the plan names, and decides per case whether an owned wrapper is needed.
+[SHELL_EXECUTION §3.2](../SHELL_EXECUTION.md) defines a capture hierarchy: use the original host result first, fall back to an explicitly owned same-name wrapper, and otherwise mark the result partial or unknown. [ADR-0003](./0003-pi-1-8-host-contract.md) decision 6 states from declarations alone that `exit_code`, `wall_time_seconds`, `truncated` and `full_output_path` live in the native structured output, that `tool_result` carries `structuredContent`, and that timeout, abort or transport failures may not reach `tool_result` with those fields. That is a reading of type declarations.
+
+This record replaces it with runtime evidence for the cases the plan names, and decides per case whether an owned wrapper is needed.
 
 Constraints from the plan: no paid model runs, no credentials in the test suite, no network. Real-host probes must therefore drive the native tool without calling a model (S4); the shell script must reach the tool unchanged and run exactly once, with no injected markers, `set -e`, `pipefail`, traps or extra commands (S5); the acceptance fixtures must prove status and completeness, execution count and side effects against native `/bin/bash` (S2).
 
