@@ -21,8 +21,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
+      # This repository uses the SHA-256 object format, and GitHub cannot serve a fetch by object
+      # id for it (`fatal: couldn't find remote ref <sha>`). The default checkout of a
+      # pull_request fetches the synthetic merge commit by exactly that id, so the ref is named
+      # explicitly: the pull request's head branch, or the pushed branch. The consequence is that
+      # CI verifies the head commit rather than the merge result.
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
       - name: Node 22 (the declared floor is >=22.19.0)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
