@@ -53,8 +53,11 @@ fixture class of BENCHMARKS §10.1, sixteen queries in `gold.ts`:
 | worktree-mutation | four hard checks | edit, delete and rename between calls, and two worktrees with different bytes at one path |
 | multilingual | Spanish question and key path, Japanese path and prose, Portuguese path | script-agnostic signals (path, extension, key shape) and the ones that are English-only |
 
-Gold is the truth about the fixture, not a description of current behaviour: `nc08`, `nc13` and
-`nc15` are expected to miss today, and the report says which of them the measurement observed.
+Gold is the truth about the fixture, not a description of current behaviour: `nc15` is still
+expected to miss today (a space-free prose question with no path, extension or key shape to route
+on), and the report re-checks `nc08` and `nc13` — the crowded document pool and the camelCase key
+path — in its own §10, where each earlier finding is stated as resolved or open instead of being
+dropped.
 
 ## Gold
 

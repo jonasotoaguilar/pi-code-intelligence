@@ -200,6 +200,93 @@ function summaryFabricated(record: RunRecord): number {
   return record.queries.reduce((sum, query) => sum + query.scores.fabricatedBytes, 0);
 }
 
+/**
+ * A finding a earlier recorded run stated. Each one is re-checked against this run's own numbers,
+ * so a finding the corpus no longer shows is stated as resolved and one that still shows is stated
+ * as open beside what this run observed. A finding is never dropped because the numbers moved.
+ */
+interface CarriedFinding {
+  /** The earlier statement, quoted from the recorded run. */
+  readonly statement: string;
+  readonly query: string;
+  readonly resolved: (query: QueryMeasurement) => boolean;
+  readonly observed: (query: QueryMeasurement) => string;
+}
+
+const CARRIED_FINDINGS: readonly CarriedFinding[] = [
+  {
+    statement: "Required evidence was missing for nc08-adversarial-readme-crowding (0/1).",
+    query: "nc08-adversarial-readme-crowding",
+    resolved: (query) => query.scores.requiredTotal > 0 && query.scores.requiredFound === query.scores.requiredTotal,
+    observed: (query) =>
+      `required evidence ${ratio(query.scores.requiredFound, query.scores.requiredTotal)} inside the budget`,
+  },
+  {
+    statement: "A declared decoy led the answer for: nc08-adversarial-readme-crowding.",
+    query: "nc08-adversarial-readme-crowding",
+    resolved: (query) => !query.scores.decoyLeads,
+    observed: (query) =>
+      `${query.scores.decoyLeads ? "a declared decoy" : "no declared decoy"} leads the answer (lead: ${
+        query.scores.routing.lead ?? "nothing"
+      })`,
+  },
+  {
+    statement:
+      "nc08-adversarial-readme-crowding was reported candidate-limited while its required evidence was missing.",
+    query: "nc08-adversarial-readme-crowding",
+    resolved: (query) => query.scores.requiredTotal > 0 && query.scores.requiredFound === query.scores.requiredTotal,
+    observed: (query) =>
+      `extraction states ${query.scores.extractionStates.join(", ") || "none"}; required evidence ${ratio(
+        query.scores.requiredFound,
+        query.scores.requiredTotal,
+      )}`,
+  },
+  {
+    statement:
+      "Queries with non-code gold that never asked the knowledge provider: nc13-multilingual-spanish-key-path (asked: nothing), nc15-multilingual-japanese-prose (asked: nothing).",
+    query: "nc13-multilingual-spanish-key-path",
+    resolved: (query) => query.calls.knowledgeDiscover > 0,
+    observed: (query) =>
+      `asked ${query.calls.kinds.join("+") || "nothing"}; ${String(query.calls.knowledgeDiscover)} discovery call(s)`,
+  },
+  {
+    statement:
+      "Queries with non-code gold that never asked the knowledge provider: nc13-multilingual-spanish-key-path (asked: nothing), nc15-multilingual-japanese-prose (asked: nothing).",
+    query: "nc15-multilingual-japanese-prose",
+    resolved: (query) => query.calls.knowledgeDiscover > 0,
+    observed: (query) =>
+      `asked ${query.calls.kinds.join("+") || "nothing"}; ${String(query.calls.knowledgeDiscover)} discovery call(s)`,
+  },
+  {
+    statement:
+      "Required evidence was missing for nc15-multilingual-japanese-prose (0/1), and it received no non-code evidence.",
+    query: "nc15-multilingual-japanese-prose",
+    resolved: (query) =>
+      query.scores.requiredTotal > 0 &&
+      query.scores.requiredFound === query.scores.requiredTotal &&
+      query.scores.routing.nonCodeRetrieved,
+    observed: (query) =>
+      `required evidence ${ratio(query.scores.requiredFound, query.scores.requiredTotal)}; non-code evidence ${
+        query.scores.routing.nonCodeRetrieved ? "yes" : "none"
+      }`,
+  },
+];
+
+/** The earlier findings, each with what this run observed and whether it is resolved or open. */
+function carriedTable(record: RunRecord): string {
+  const header =
+    "| Earlier finding | Query | Observed in this run | Status |\n| --- | --- | --- | --- |\n";
+  const rows = CARRIED_FINDINGS.map((finding) => {
+    const query = record.queries.find((measurement) => measurement.id === finding.query);
+    if (query === undefined) {
+      return `| ${finding.statement} | ${finding.query} | the query was not measured in this run | not measured |`;
+    }
+    const status = finding.resolved(query) ? "resolved" : "open";
+    return `| ${finding.statement} | ${finding.query} | ${finding.observed(query)} | ${status} |`;
+  });
+  return `${header}${rows.join("\n")}\n`;
+}
+
 function total(record: RunRecord): Aggregate {
   return aggregate(record.queries);
 }
@@ -323,6 +410,20 @@ export function renderReport(record: RunRecord): string {
     "- **Estimates, not bills.** Tokens are `bytes/4` estimates of model-visible output, never tokenizer",
     "  counts and never billed tokens. Latency is one host with warm filesystem caches, not a throughput",
     "  benchmark.",
+    "- **Path-shaped slot ordering.** When discovery reports more resources than the extraction budget",
+    "  allows, the pool spends its slots on the resources whose own path names a queried term first.",
+    "  That rule is what keeps a large README from taking the slot the page that states the budget needs",
+    "  (nc08), and it is a proxy, not understanding: a page named after the topic that does not state the",
+    "  answer still ranks ahead of one that does.",
+    "",
+    "## 10. Earlier findings, re-checked",
+    "",
+    "The findings the previous recorded run reported, re-checked against this run's own numbers instead",
+    "of being dropped when the numbers move. `resolved` means this run no longer shows the finding;",
+    "`open` means it still does, and the observation column states what this run saw. A query this run",
+    "did not measure (`--only`) is reported as `not measured`, never as resolved.",
+    "",
+    carriedTable(record),
     "",
   ].join("\n");
 }

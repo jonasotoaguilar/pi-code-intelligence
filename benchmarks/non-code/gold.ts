@@ -12,10 +12,12 @@ import type { GoldEvidence, NonCodeQuery, ResolvedGold } from "./types.ts";
  * the range, and every documented key path resolves inside it. Queries are sent unchanged to
  * `explore`; the gold is used by the scorer after the call, never by the pipeline.
  *
- * Gold is the truth about the fixture, not a description of current behaviour. Two queries are
- * expected to miss today (the camelCase key path and the space-free Japanese prose question), and
- * the adversarial README query is expected to miss because its document pool is crowded. The report
- * states which of those the measurement actually observed.
+ * Gold is the truth about the fixture, not a description of current behaviour. One query is
+ * expected to miss today: the space-free Japanese prose question, which carries no path, extension
+ * or key shape to route on. The crowded document pool (`nc08`) and the camelCase key path (`nc13`)
+ * are expected to be answered now that the extraction slots are spent on the page that names the
+ * term and a dotted camelCase term is read as a key path; the report re-checks both, so a
+ * regression is stated as open instead of being assumed away.
  *
  * A key path documents a configuration answer in the form its format uses (an RFC 6901 pointer for
  * JSON, a dotted path for YAML/TOML). It is asserted against the gold range by the unit test; it is

@@ -6,7 +6,7 @@ runner removed every copy it created.
 
 - Date of the recorded run: 2026-12-09
 - Host: Node v22.23.3, linux x64 (8 CPUs)
-- Package: pi-code-intelligence@0.1.0 at commit `3799b96 (working tree not clean)`
+- Package: pi-code-intelligence@0.1.0 at commit `ef8655c (working tree not clean)`
 - `codegraph`: 1.6.5 (exit 0)
 - ripgrep: ripgrep 14.1.1 (exit 0)
 - git: git version 2.47.3 (exit 0)
@@ -62,26 +62,26 @@ class is measured by the hard checks in §5, not by a scored query, so its row h
 
 | Fixture class | queries | R@5 | R@10 | P@10 | span accuracy | required coverage | expected-kind lead | withheld | redundancy | knowledge calls | structural | textual | p50 ms | est. tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| code-only | 1 | 1.00 | 1.00 | 0.33 | 0.33 | 1.00 | 1.00 (1/1) | 1/1 | 0.33 | 0 | 2 | 0 | 1591 | 81 |
+| code-only | 1 | 1.00 | 1.00 | 0.33 | 0.33 | 1.00 | 1.00 (1/1) | 1/1 | 0.33 | 0 | 2 | 0 | 1603 | 81 |
 | docs-only | 1 | 1.00 | 1.00 | 0.60 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 204 | 40 |
-| config-only | 1 | 1.00 | 1.00 | 0.11 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 3 | 255 | 72 |
-| mixed | 1 | 0.67 | 1.00 | 0.71 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 3 | 3 | 2 | 2202 | 54 |
-| ambiguous | 1 | 1.00 | 1.00 | 0.33 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 201 | 72 |
-| contradictory | 1 | 0.50 | 0.50 | 0.10 | 0.08 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 3 | 2 | 2198 | 146 |
-| long-repetitive | 1 | 1.00 | 1.00 | 0.30 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 212 | 80 |
-| adversarial-readme | 1 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 (1/1) | 0/0 | 0.00 | 4 | 0 | 2 | 225 | 88 |
-| parser-failure | 2 | — | — | — | — | — | 1.00 (2/2) | 0/0 | 0.00 | 4 | 0 | 4 | 189 | 24 |
-| no-match | 1 | — | — | — | — | — | — | 0/0 | 0.00 | 1 | 0 | 2 | 189 | 0 |
+| config-only | 1 | 1.00 | 1.00 | 0.11 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 3 | 262 | 72 |
+| mixed | 1 | 0.67 | 1.00 | 0.71 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 3 | 3 | 2 | 2187 | 54 |
+| ambiguous | 1 | 1.00 | 1.00 | 0.33 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 204 | 72 |
+| contradictory | 1 | 0.50 | 0.50 | 0.10 | 0.08 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 3 | 2 | 2212 | 146 |
+| long-repetitive | 1 | 1.00 | 1.00 | 0.30 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 209 | 80 |
+| adversarial-readme | 1 | 1.00 | 1.00 | 0.10 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 4 | 0 | 2 | 244 | 88 |
+| parser-failure | 2 | — | — | — | — | — | 1.00 (2/2) | 0/0 | 0.00 | 4 | 0 | 4 | 193 | 24 |
+| no-match | 1 | — | — | — | — | — | — | 0/0 | 0.00 | 1 | 0 | 2 | 181 | 0 |
 | worktree-mutation | 0 | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| multilingual | 5 | 0.80 | 0.80 | 0.52 | 0.13 | 0.80 | 1.00 (4/5) | 0/0 | 0.00 | 6 | 0 | 7 | 187 | 21 |
+| multilingual | 5 | 0.80 | 0.80 | 0.62 | 0.13 | 0.80 | 1.00 (4/5) | 0/0 | 0.00 | 8 | 0 | 7 | 184 | 21 |
 
 ## 3. Per expected content kind
 
 | Expected kind | queries | R@10 | span accuracy | required coverage | expected-kind lead | p50 ms | knowledge calls/query |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| code | 3 | 0.83 | 0.14 | 1.00 | 1.00 | 2198 | 1.67 |
-| docs | 8 | 0.71 | 0.00 | 0.71 | 1.00 | 189 | 1.88 |
-| config | 5 | 1.00 | 0.10 | 1.00 | 1.00 | 195 | 1.60 |
+| code | 3 | 0.83 | 0.14 | 1.00 | 1.00 | 2187 | 1.67 |
+| docs | 8 | 0.86 | 0.00 | 0.86 | 1.00 | 184 | 1.88 |
+| config | 5 | 1.00 | 0.10 | 1.00 | 1.00 | 199 | 2.00 |
 
 ## 4. Per-query appendix
 
@@ -94,12 +94,12 @@ class is measured by the hard checks in §5, not by a scored query, so its row h
 | nc05-ambiguous-worker-limits | ambiguous | docs | docs | 9 | 1.00 | 0.00 | 1/1 | docs | yes | — | — | 1/1/0 |
 | nc06-contradictory-retry-attempts | contradictory | code | docs+config | 12 | 0.50 | 0.08 | 2/2 | code | yes | — | — | 1/1/0 |
 | nc07-long-repetitive-retry-ceiling | long-repetitive | docs | docs | 10 | 1.00 | 0.00 | 1/1 | docs | yes | — | — | 1/1/0 |
-| nc08-adversarial-readme-crowding | adversarial-readme | docs | docs | 11 | 0.00 | 0.00 | 0/1 | docs | yes | — | candidate-limited | 1/3/0 |
+| nc08-adversarial-readme-crowding | adversarial-readme | docs | docs | 11 | 1.00 | 0.00 | 1/1 | docs | yes | — | candidate-limited | 1/3/0 |
 | nc09-parser-failure-json | parser-failure | config | config | 3 | 0.00 | 0.00 | 0/0 | config | yes | — | parse-failed | 1/0/1 |
 | nc10-parser-failure-yaml | parser-failure | config | config | 3 | 0.00 | 0.00 | 0/0 | config | yes | — | — | 1/0/1 |
 | nc11-no-match-kubernetes | no-match | docs | docs | 0 | 0.00 | 0.00 | 0/0 | — | no | correct | — | 1/0/0 |
 | nc12-multilingual-spanish-question | multilingual | config | config | 9 | 1.00 | 0.00 | 1/1 | config | yes | — | — | 1/0/1 |
-| nc13-multilingual-spanish-key-path | multilingual | config | — | 2 | 1.00 | 0.50 | 1/1 | config | yes | — | — | 0/0/0 |
+| nc13-multilingual-spanish-key-path | multilingual | config | config | 2 | 1.00 | 0.50 | 1/1 | config | yes | — | — | 1/0/1 |
 | nc14-multilingual-japanese-path | multilingual | docs | docs | 1 | 1.00 | 0.00 | 1/1 | docs | yes | — | — | 1/1/0 |
 | nc15-multilingual-japanese-prose | multilingual | docs | — | 0 | 0.00 | 0.00 | 0/1 | — | no | false-abstention | — | 0/0/0 |
 | nc16-multilingual-portuguese-path | multilingual | docs | docs+config | 1 | 1.00 | 0.00 | 1/1 | docs | yes | — | — | 1/1/0 |
@@ -131,12 +131,12 @@ class is measured by the hard checks in §5, not by a scored query, so its row h
 
 ## 8. What the run observed
 
-- Required evidence was missing for 2 of 16 queries: nc08-adversarial-readme-crowding (0/1), nc15-multilingual-japanese-prose (0/1).
-- A declared decoy led the answer for: nc08-adversarial-readme-crowding.
-- Returned knowledge items: 14, spanning 14, 11, 107, 13, 117, 15, 16, 2, 7 lines; span accuracy counts only a byte-exact range, so a whole-document item counts only when the gold range is that whole document.
+- Required evidence was missing for 1 of 16 queries: nc15-multilingual-japanese-prose (0/1).
+- No declared decoy file led an answer.
+- Returned knowledge items: 15, spanning 14, 11, 107, 13, 117, 15, 2, 7 lines; span accuracy counts only a byte-exact range, so a whole-document item counts only when the gold range is that whole document.
 - Code-only queries that received no non-code evidence: 1/1.
 - Queries that needed non-code evidence and received none: nc15-multilingual-japanese-prose.
-- Queries with non-code gold that never asked the knowledge provider: nc13-multilingual-spanish-key-path (asked: nothing), nc15-multilingual-japanese-prose (asked: nothing).
+- Queries with non-code gold that never asked the knowledge provider: nc15-multilingual-japanese-prose (asked: nothing).
 - Extraction states observed: nc08-adversarial-readme-crowding: candidate-limited; nc09-parser-failure-json: parse-failed.
 - Fabricated spans (a range that does not exist in the copy): 0.
 
@@ -164,3 +164,25 @@ class is measured by the hard checks in §5, not by a scored query, so its row h
 - **Estimates, not bills.** Tokens are `bytes/4` estimates of model-visible output, never tokenizer
   counts and never billed tokens. Latency is one host with warm filesystem caches, not a throughput
   benchmark.
+- **Path-shaped slot ordering.** When discovery reports more resources than the extraction budget
+  allows, the pool spends its slots on the resources whose own path names a queried term first.
+  That rule is what keeps a large README from taking the slot the page that states the budget needs
+  (nc08), and it is a proxy, not understanding: a page named after the topic that does not state the
+  answer still ranks ahead of one that does.
+
+## 10. Earlier findings, re-checked
+
+The findings the previous recorded run reported, re-checked against this run's own numbers instead
+of being dropped when the numbers move. `resolved` means this run no longer shows the finding;
+`open` means it still does, and the observation column states what this run saw. A query this run
+did not measure (`--only`) is reported as `not measured`, never as resolved.
+
+| Earlier finding | Query | Observed in this run | Status |
+| --- | --- | --- | --- |
+| Required evidence was missing for nc08-adversarial-readme-crowding (0/1). | nc08-adversarial-readme-crowding | required evidence 1/1 inside the budget | resolved |
+| A declared decoy led the answer for: nc08-adversarial-readme-crowding. | nc08-adversarial-readme-crowding | no declared decoy leads the answer (lead: docs) | resolved |
+| nc08-adversarial-readme-crowding was reported candidate-limited while its required evidence was missing. | nc08-adversarial-readme-crowding | extraction states candidate-limited; required evidence 1/1 | resolved |
+| Queries with non-code gold that never asked the knowledge provider: nc13-multilingual-spanish-key-path (asked: nothing), nc15-multilingual-japanese-prose (asked: nothing). | nc13-multilingual-spanish-key-path | asked config; 1 discovery call(s) | resolved |
+| Queries with non-code gold that never asked the knowledge provider: nc13-multilingual-spanish-key-path (asked: nothing), nc15-multilingual-japanese-prose (asked: nothing). | nc15-multilingual-japanese-prose | asked nothing; 0 discovery call(s) | open |
+| Required evidence was missing for nc15-multilingual-japanese-prose (0/1), and it received no non-code evidence. | nc15-multilingual-japanese-prose | required evidence 0/1; non-code evidence none | open |
+
