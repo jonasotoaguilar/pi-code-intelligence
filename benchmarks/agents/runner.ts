@@ -132,10 +132,20 @@ export function childEnvironment(
   return env;
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise<void>((resolveDelay) => {
-    const timer = setTimeout(resolveDelay, ms);
-    timer.unref?.();
+/**
+ * Waits for `promise`, but never longer than `ms`. The timer is deliberately NOT unref'd: it is
+ * awaited, so it must keep the event loop alive (an unref'd awaited timer lets Node end the
+ * process, or cancel a test, while the wait is still pending when nothing else holds the loop).
+ * It is cleared the moment the promise settles so it never delays process exit.
+ */
+function settleOrTimeout(promise: Promise<void>, ms: number): Promise<void> {
+  return new Promise<void>((resolveWait) => {
+    const timer = setTimeout(resolveWait, ms);
+    const done = (): void => {
+      clearTimeout(timer);
+      resolveWait();
+    };
+    promise.then(done, done);
   });
 }
 
@@ -340,9 +350,9 @@ async function runCell(
     }
 
     child.send({ id: "stats-1", type: "get_session_stats" });
-    await Promise.race([statsPromise, delay(STATS_TIMEOUT_MS)]);
+    await settleOrTimeout(statsPromise, STATS_TIMEOUT_MS);
     child.close();
-    await Promise.race([exitPromise, delay(EXIT_TIMEOUT_MS)]);
+    await settleOrTimeout(exitPromise, EXIT_TIMEOUT_MS);
     if (!exited) {
       errors.push("the host did not exit after the run settled; it was killed");
       child.kill();
