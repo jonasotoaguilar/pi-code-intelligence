@@ -1,0 +1,7 @@
+# Límite de trabajadores concurrentes.
+# workers.limits.maxConcurrent se aplica por nodo.
+workers:
+  limits:
+    maxConcurrent: 8
+  queue:
+    depth: 32

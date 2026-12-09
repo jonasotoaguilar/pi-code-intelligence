@@ -1,0 +1,8 @@
+[stages]
+order = ["fetch", "parse", "store"]
+
+[stages.parse]
+maxBytes = 1048576
+
+[stages.store]
+flushMs = 250

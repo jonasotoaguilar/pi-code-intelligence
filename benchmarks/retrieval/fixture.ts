@@ -91,13 +91,17 @@ async function git(cwd: string, args: readonly string[]): Promise<void> {
 }
 
 /**
- * Creates a fresh copy of the fixture, commits it as a repository and hands it back. The copy
- * starts without an index, so the first `explore` call is the cold stratum.
+ * Creates a fresh copy of a committed fixture, commits it as a repository and hands it back. The
+ * copy starts without an index, so the first `explore` call is the cold stratum. `source` defaults
+ * to the Stage A fixture; another benchmark passes its own committed tree.
  */
-export async function materializeFixture(prefix = "pi-t8-fixture-"): Promise<Materialized> {
+export async function materializeFixture(
+  prefix = "pi-t8-fixture-",
+  source = FIXTURE_DIR,
+): Promise<Materialized> {
   const root = mkdtempSync(join(tmpdir(), prefix));
   assertTempPath(root);
-  copyTree(FIXTURE_DIR, root);
+  copyTree(source, root);
   await git(root, ["init", "-q"]);
   await git(root, ["add", "-A"]);
   await git(root, [
@@ -138,7 +142,7 @@ export async function materializeFixture(prefix = "pi-t8-fixture-"): Promise<Mat
   };
 }
 
-/** Recursively lists the fixture's relative file paths, ignoring nothing. */
+/** Recursively lists a fixture's relative file paths, ignoring nothing. */
 export function fixtureFileList(directory = FIXTURE_DIR): string[] {
   const files: string[] = [];
   const walk = (current: string): void => {
@@ -149,7 +153,7 @@ export function fixtureFileList(directory = FIXTURE_DIR): string[] {
         continue;
       }
       if (entry.isFile()) {
-        files.push(relative(FIXTURE_DIR, next).split("\\").join("/"));
+        files.push(relative(directory, next).split("\\").join("/"));
       }
     }
   };
