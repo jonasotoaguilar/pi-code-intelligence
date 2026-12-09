@@ -51,6 +51,9 @@ const DEFAULT_EXIT_TIMEOUT_MS = 15_000;
 /** Variables that would let this session's own harness leak into the host under test. */
 const SANITIZED_ENV = [
   "PI_CODING_AGENT_DIR",
+  // Which application hosts the runner: a child must be told, never inherit it. A case that
+  // needs it (the gate, provenance) sets it explicitly.
+  "PI_PROGRAM_STATUS_APP",
   "GENTLE_PI_AGENT_HOME",
   "GENTLE_SHELL_CONFIG_HOME",
   "GENTLE_SHELL_USER_PI_HOME",
