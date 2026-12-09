@@ -96,6 +96,27 @@ function isOwnPath(path: string | undefined): boolean {
   return candidate === PACKAGE_ROOT || candidate.startsWith(`${PACKAGE_ROOT}${sep}`);
 }
 
+/** A requested native name this package deliberately left to the host, and why. */
+export interface ReplacementSkipReport {
+  readonly name: string;
+  readonly reason: string;
+}
+
+/**
+ * What the pre-registration environment gate decided, from the environment alone: the host refuses
+ * the tool inventory while extensions load, so ownership cannot be checked before registering
+ * (ADR-0012, decision 2). A configured `replacement` mode is therefore never assumed harmless, and
+ * this report says whether the gate declined and why.
+ */
+export interface ReplacementGateReport {
+  readonly status: "allowed" | "declined";
+  readonly reason: string;
+  /** Same-name tools this package registered under the gate; empty when it declined. */
+  readonly registered: readonly string[];
+  /** Requested names left native, with the reason each one was skipped. */
+  readonly skipped: readonly ReplacementSkipReport[];
+}
+
 export interface IntegrationModeReport {
   /** The mode this session actually runs in; `unknown` when the host cannot report its tools. */
   readonly mode: IntegrationMode | "unknown";
@@ -107,6 +128,8 @@ export interface IntegrationModeReport {
   readonly preserved: readonly string[];
   /** Why the report says what it says; bounded, and shown by `doctor` when it is not the plain case. */
   readonly reason: string;
+  /** The gate's decision; present only when the configuration asked for replacement. */
+  readonly replacement?: ReplacementGateReport;
 }
 
 /**
@@ -114,11 +137,16 @@ export interface IntegrationModeReport {
  * package; with none, a configured replacement is reported as the `augmented` session it really
  * is, and the reason says so.
  */
-export function reportIntegrationMode(host: unknown, integration: Config["integration"]): IntegrationModeReport {
+export function reportIntegrationMode(
+  host: unknown,
+  integration: Config["integration"],
+  replacement?: ReplacementGateReport,
+): IntegrationModeReport {
   const configured = integration.mode;
+  const gate = replacement === undefined ? {} : { replacement };
   const inventory = readToolInventory(host);
   if (inventory.status === "unknown") {
-    return { mode: "unknown", configured, replaced: [], preserved: [], reason: inventory.detail };
+    return { mode: "unknown", configured, replaced: [], preserved: [], reason: inventory.detail, ...gate };
   }
 
   const ownerOf = new Map<string, ToolOwner>();
@@ -140,6 +168,7 @@ export function reportIntegrationMode(host: unknown, integration: Config["integr
       replaced,
       preserved,
       reason: `this package owns ${replaced.join(", ")} in the host tool inventory`,
+      ...gate,
     };
   }
 
@@ -152,7 +181,8 @@ export function reportIntegrationMode(host: unknown, integration: Config["integr
       preserved,
       reason:
         `replacement was requested for ${requested.join(", ")} but this package registered no ` +
-        "same-name tool; the session runs augmented",
+        `same-name tool${describeGate(replacement)}; the session runs augmented`,
+      ...gate,
     };
   }
 
@@ -162,5 +192,21 @@ export function reportIntegrationMode(host: unknown, integration: Config["integr
     replaced,
     preserved,
     reason: `configuration selects ${configured} and this package registered no same-name tool`,
+    ...gate,
   };
+}
+
+/**
+ * The gate's own reason, appended to the mode reason so a declined replacement is explained instead
+ * of looking like an accident; the skipped names carry their own reasons in the report.
+ */
+function describeGate(replacement: ReplacementGateReport | undefined): string {
+  if (replacement === undefined) {
+    return "";
+  }
+  if (replacement.status === "declined") {
+    return `; the pre-registration gate declined registration (${replacement.reason})`;
+  }
+  const skipped = replacement.skipped.map((entry) => `${entry.name} (${entry.reason})`);
+  return skipped.length === 0 ? "" : `; left native: ${skipped.join(", ")}`;
 }

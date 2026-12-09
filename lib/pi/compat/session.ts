@@ -20,7 +20,7 @@ import {
   type ModelSignal,
 } from "../../policy/models.ts";
 import { resolveRole, type RoleResolution, type RoleSignal } from "../../policy/roles.ts";
-import { reportIntegrationMode, type IntegrationModeReport } from "./mode.ts";
+import { reportIntegrationMode, type IntegrationModeReport, type ReplacementGateReport } from "./mode.ts";
 
 /** Gentle Shell's app marker; its value names the launcher that started this host. */
 export const APP_MARKER_ENV = "PI_PROGRAM_STATUS_APP";
@@ -195,6 +195,12 @@ export interface CompatibilityInput {
   /** The running host; its tool inventory decides the mode. */
   readonly host: unknown;
   readonly config: Pick<Config, "integration" | "roles" | "modelProfiles">;
+  /**
+   * What the pre-registration environment gate decided for this process, when the configuration
+   * asked for replacement. A configured replacement is never assumed harmless: the adapter has to
+   * report whether the gate declined and why (ADR-0012, decision 6).
+   */
+  readonly replacement?: ReplacementGateReport;
   /** The session working directory the host reported. */
   readonly cwd: string;
   /** The agent home the host resolved; the overlay sources live under it. */
@@ -207,7 +213,7 @@ export interface CompatibilityInput {
 
 export function readCompatibilityReport(input: CompatibilityInput): CompatibilityReport {
   return {
-    mode: reportIntegrationMode(input.host, input.config.integration),
+    mode: reportIntegrationMode(input.host, input.config.integration, input.replacement),
     provenance: readSessionProvenance({
       env: input.env ?? process.env,
       cwd: input.cwd,

@@ -20,6 +20,13 @@ import {
 } from "./commands/doctor.ts";
 import { cleanupRecallStore } from "./commands/cleanup.ts";
 import { readStoreSchema } from "./commands/store.ts";
+import type { ReplacementGateReport } from "./compat/mode.ts";
+import {
+  planReplacementRegistration,
+  replacementGateDiagnostic,
+  replacementGateReport,
+  type ReplacementRegistrationPlan,
+} from "./compat/replacement-gate.ts";
 import { readCompatibilityReport, type CompatibilityReport } from "./compat/session.ts";
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
@@ -31,6 +38,7 @@ import type { PromptDiagnostics } from "../policy/compose.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
+import { READ_REPLACEMENT_TOOL_NAME, registerReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
@@ -42,9 +50,12 @@ import {
 import { createWorkspaceResolutionCache } from "./workspace-cache.ts";
 
 /**
- * Composition point for the Pi adapter layer. Registers handlers only: no processes, no
- * watchers and no I/O at import or registration time. The store opens once per session start,
- * so the feature flags read from configuration decide what exists for that session.
+ * Composition point for the Pi adapter layer. Registers handlers only: no processes, no watchers
+ * and no I/O at import or registration time, with one exception the same-name replacement forces —
+ * the integration mode and its pre-registration gate must be decided before anything registers, so
+ * one bounded configuration read happens at load (`replacementPlanAtLoad`). Nothing else reads or
+ * writes there. The store opens once per session start, so the feature flags read from configuration
+ * decide what exists for that session.
  */
 
 /** Gate arms reported by `doctor`; each one is switched on explicitly. */
@@ -222,12 +233,16 @@ function modelSignalOf(ctx: SessionContextLike): ModelSignal | undefined {
  * overlay and child provenance, and the role and model profile the policy resolvers select. A host
  * that cannot answer is reported as unknown by the adapter itself; a read that throws leaves the
  * session with no compatibility lines rather than failing the start.
+ *
+ * The pre-registration gate's decision travels with it, so a configured `replacement` that the gate
+ * declined is explained instead of looking like a session that simply did nothing (ADR-0012).
  */
 function compatibilityOf(
   pi: Pick<ExtensionAPI, "getAllTools">,
   ctx: SessionContextLike,
   config: Config,
   home: string,
+  replacement: ReplacementGateReport | undefined,
 ): CompatibilityReport | undefined {
   try {
     const model = modelSignalOf(ctx);
@@ -236,10 +251,30 @@ function compatibilityOf(
       config,
       cwd: ctx.cwd,
       home,
+      ...(replacement === undefined ? {} : { replacement }),
       ...(model === undefined ? {} : { signal: { model } }),
     });
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The replacement plan for this process, decided once while extensions load — the only moment a
+ * same-name registration can be made, and the only moment the environment gate can prevent the
+ * load-time abort it exists for (ADR-0012, decision 2).
+ *
+ * `integration.mode` and `integration.replaceTools` are startup-only settings, and a project file
+ * may never change who owns a tool (`contracts/config.ts`), so reading them without the project
+ * layer here cannot disagree with the configuration the session later resolves.
+ */
+function replacementPlanAtLoad(agentDir: () => string): ReplacementRegistrationPlan {
+  try {
+    const loaded = loadConfig({ agentDir: agentDir(), cwd: process.cwd(), projectTrusted: false });
+    return planReplacementRegistration(loaded.config.integration, process.env);
+  } catch {
+    // A configuration that cannot be read proves no mode, so nothing is registered.
+    return { mode: "augmented", requested: [], registered: [], skipped: [] };
   }
 }
 
@@ -486,6 +521,17 @@ function explorePlan(
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
   const agentDir = options.agentDir ?? getAgentDir;
   const box: SessionBox = { state: idleState() };
+  /**
+   * Same-name replacement, decided before anything else registers (ADR-0012). With the default
+   * `augmented` mode this asks no question and registers nothing, so the shipped surface is
+   * unchanged; a declined gate prints its reason and leaves the host's own tools in place.
+   */
+  const replacement = replacementPlanAtLoad(agentDir);
+  if (replacement.gate?.status === "declined") {
+    process.stderr.write(`${replacementGateDiagnostic(replacement.gate, replacement.requested)}\n`);
+  }
+  const gateReport = replacementGateReport(replacement);
+
   // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
   // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
   const mutations = createMutationTracker();
@@ -493,6 +539,16 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
     invalidated: () => mutations.take(),
   });
+  if (replacement.registered.includes(READ_REPLACEMENT_TOOL_NAME)) {
+    // One registration, at load: the host's own `read` is superseded silently from here on.
+    registerReadReplacementTool(pi, {
+      resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+      defaults: () => ({
+        role: box.state.config.roles.default,
+        modelProfile: box.state.config.modelProfiles.default,
+      }),
+    });
+  }
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let promptHookRegistered = false;
@@ -567,7 +623,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         // A session that cannot be prepared keeps native behavior: nothing is registered.
         box.state = idleState((ctx as unknown as SessionContextLike).cwd);
       }
-      box.state.compat = compatibilityOf(pi, ctx as unknown as SessionContextLike, box.state.config, agentDir());
+      box.state.compat = compatibilityOf(
+        pi,
+        ctx as unknown as SessionContextLike,
+        box.state.config,
+        agentDir(),
+        gateReport,
+      );
       if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
         // Read through the live box, so a store closed at shutdown answers `unavailable`.
         recallToolRegistered = registerRecallTool(pi, {

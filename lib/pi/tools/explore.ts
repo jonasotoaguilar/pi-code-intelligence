@@ -19,6 +19,7 @@ import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 import { validatedToolList } from "../host/capabilities.ts";
 import { instrumentProviders } from "./instrumented-providers.ts";
+import { sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
 
 /**
  * The `explore` tool: read-only structural and textual discovery in one call.
@@ -92,25 +93,6 @@ export interface ExploreToolDetails {
   outcome: ExploreResult["outcome"];
   groups: number;
   items: number;
-}
-
-interface ToolSessionContext {
-  cwd: string;
-  signal?: AbortSignal;
-  sessionManager?: { getSessionId?: () => string; getLeafId?: () => string | null };
-}
-
-function sessionIds(ctx: ToolSessionContext | undefined): { sessionId: string; branchId: string } {
-  try {
-    const sessionId = ctx?.sessionManager?.getSessionId?.();
-    const branchId = ctx?.sessionManager?.getLeafId?.();
-    return {
-      sessionId: typeof sessionId === "string" && sessionId.length > 0 ? sessionId : "session-unknown",
-      branchId: typeof branchId === "string" && branchId.length > 0 ? branchId : "main",
-    };
-  } catch {
-    return { sessionId: "session-unknown", branchId: "main" };
-  }
 }
 
 function errorResult(
@@ -317,7 +299,7 @@ export function createExploreTool(
       );
     }
     const workspace = resolution.workspace;
-    const { sessionId, branchId } = sessionIds(toolContext);
+    const { sessionId, branchId } = sessionIdsOf(toolContext);
     const defaults = plan.defaults;
     const controller = new AbortController();
     const abort = (): void => controller.abort();
