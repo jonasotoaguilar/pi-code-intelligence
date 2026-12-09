@@ -40,6 +40,24 @@ Reconciled against the real tree before phase one (statuses per `docs/IMPLEMENTA
 | T17 | X01-X06: change-aware evidence, architecture map, handoff, seeding and cache | S2,S5 | worker | —
 | T18 | Report B02/B03/B03a as pending with their budget blocker | S6 | parent inline | — |
 
+## Progress
+
+Phases merged into `main`, each through its own pull request with its evidence row in `docs/IMPLEMENTATION_PLAN.md` section 11:
+
+| Phase | PR | Evidence |
+|---|---|---|
+| Gate of already-open work: #7, #8, #9 merged and #10 rebased into #11 | #11 | F03 row |
+| CI: typecheck, boundaries, unit and integration on Node 22 | #12 | workflow `.github/workflows/ci.yml` |
+| A03 mutation invalidation | #13 | A03 row |
+| O01 adapters and block attribution | #14 | O01 row |
+| F06 shared real-host harness | #15 | F06 row |
+| W02 workspace leases and wiring | #16 | W02 row |
+| E01b evidence-based selection and multilingual fixtures | #17 | E01b rows |
+| P03 doctor surfaces and gated cleanup | #18 | planned row |
+| O03 stored snapshot levels | #19 | O03 row |
+
+Slice boundaries: O01, F06, W02, E01b, P03, O03 and W03 each exceed the ~400-line work-unit guidance for a single commit. They are delivered as one pull request per phase by the owner's instruction (S2), and each PR body names the review map so the reviewer is not asked to read them blind. W03 (the knowledge provider) is the largest: the module does not stand as smaller independent units, so its PR carries a file-by-file map instead of being split.
+
 ## Log
 
 L1: "Haz pull aca main, luego continua implemento el roadmap. Por cada fase sacar pr y merge y actualizas main y pasas a la siguiente, usa single-pr. Para decisiones toma la que consideres recomendada. Yo me iré a dormir, para que trabajes sin detenerte hasta terminar el roadmap."
