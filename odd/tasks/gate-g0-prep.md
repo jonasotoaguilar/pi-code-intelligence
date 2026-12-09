@@ -16,12 +16,12 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 
 ## Tasks
 
-- T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. DONE, verified by parent (700 unit, 106 integration, dry-run exit 0, live refusals exit 2). Commit: 510c27a
-- T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. DONE, verified by parent (23 compat pass, 23 skip cleanly without checkout). Verdict: same-name read/grep replacement UNSAFE on Gentle Shell today. Commit: 7eff289
-- T12 (S2,S5,S7) Validate runner against a real `pi --mode rpc` host with a faux provider; check arm B tool-name behavior. DONE, verified by parent (704 unit, 117 integration, live refusals exit 2). Commit: 80be3d7
-- T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. DONE, verified by parent (711 unit, 17 benchmarks-agents integration, no lib imports, no auto-init). Gap found: runner does not index arm B cell worktrees (see T15). Commit: e72f3ba
-- T14 (S9,S2,S5) SPIKE-04 context visibility probe and ADR-0010. DONE, verified by parent (11 visibility cases, skip-clean; verdict: bounded registry safe, delta omission unsafe). Commit: 5e95c9e
-- T15 (S1,S8) Runner prepares the CodeGraph index for arm B cells and counts it in wall time. DONE, verified by parent (726 unit, 20 benchmarks-agents integration, boundaries 0, dry-run 0, unapproved 2); two T13 assertions updated by the parent for the new behavior. Commit: 0b0f5dc
+- T10 (S1,S2,S5) Pilot runner `benchmarks/agents` + 8-task corpus with independent verifiers. DONE, verified by parent (700 unit, 106 integration, dry-run exit 0, live refusals exit 2). Commit: d795e4c
+- T11 (S3,S4,S5) SPIKE-05 Gentle Shell compatibility probe, ADR-0009, integration fixtures. DONE, verified by parent (23 compat pass, 23 skip cleanly without checkout). Verdict: same-name read/grep replacement UNSAFE on Gentle Shell today. Commit: c3e9df7
+- T12 (S2,S5,S7) Validate runner against a real `pi --mode rpc` host with a faux provider; check arm B tool-name behavior. DONE, verified by parent (704 unit, 117 integration, live refusals exit 2). Commit: cdffe33
+- T13 (S8,S2,S5) Arm B benchmark extension over the CodeGraph CLI. DONE, verified by parent (711 unit, 17 benchmarks-agents integration, no lib imports, no auto-init). Gap found: runner does not index arm B cell worktrees (see T15). Commit: c7006a2
+- T14 (S9,S2,S5) SPIKE-04 context visibility probe and ADR-0010. DONE, verified by parent (11 visibility cases, skip-clean; verdict: bounded registry safe, delta omission unsafe). Commit: 83a5337
+- T15 (S1,S8) Runner prepares the CodeGraph index for arm B cells and counts it in wall time. DONE, verified by parent (726 unit, 20 benchmarks-agents integration, boundaries 0, dry-run 0, unapproved 2); two T13 assertions updated by the parent for the new behavior. Commit: fddd387
 
 ## Log
 
@@ -30,4 +30,4 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - L3: owner confirmed option A for arm B and delegated ordering ("puedes tomar decision tu, no pares"); T13 and T14 launched in parallel with disjoint surfaces; paid pilot still off.
 - L4: T13 review found the runner never indexes a cell worktree, so arm B would answer 'not initialized' and measure nothing; T15 fixes it (S1 requires wall time including index preparation).
 - L5: parent verification of the stabilization: 3 consecutive full integration runs green (137/137), 726 unit, boundaries 0; committed.
-- L6: SPIKE-07 verified by parent (42 spike cases, 179 integration x2 green, FTS5 confirmed on Node 22.23.4, scan of new files clean); committed e2bb291.
+- L6: SPIKE-07 verified by parent (42 spike cases, 179 integration x2 green, FTS5 confirmed on Node 22.23.4, scan of new files clean); committed fcfc34f.
