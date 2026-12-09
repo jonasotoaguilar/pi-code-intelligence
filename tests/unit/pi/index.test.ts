@@ -211,14 +211,28 @@ after(async () => {
   }
 });
 
+/** One message list with a user turn and the named tool results, as a request transcript carries them. */
+function requestMessages(...callIds: string[]): Array<Record<string, unknown>> {
+  return [
+    { role: "user", content: "run it" },
+    ...callIds.map((callId) => ({
+      role: "toolResult",
+      toolCallId: callId,
+      content: [{ type: "text", text: "1\n2\n3\n" }],
+    })),
+  ];
+}
+
 describe("extension wiring", () => {
-  test("registers the doctor command, both session events and the two result hooks", async () => {
+  test("registers the doctor command, both session events and the three result observers", async () => {
     const { host } = await harness();
     assert.deepEqual(host.commands, ["code-intelligence"]);
-    assert.equal(host.handlers.get("session_start")?.length, 1);
+    // The composition root's own lifecycle step, plus the visibility observer's session invalidation.
+    assert.equal(host.handlers.get("session_start")?.length, 2);
     assert.equal(host.handlers.get("session_shutdown")?.length, 1);
-    // The mutation observer beside the Bash hook; neither replaces the other's result.
-    assert.equal(host.handlers.get("tool_result")?.length, 2);
+    // Three observers in one chain: the Bash result hook, the mutation observer and the visibility
+    // observer; none replaces another's result.
+    assert.equal(host.handlers.get("tool_result")?.length, 3);
   });
 
   test("a mutating tool result is observed, passed through unchanged and never captured", async () => {
@@ -476,7 +490,14 @@ describe("extension wiring", () => {
     registerCodeIntelligence(second.pi as never, { agentDir: () => agentDir });
 
     assert.deepEqual(second.commands, ["code-intelligence"]);
-    assert.deepEqual([...second.handlers.keys()].sort(), ["session_shutdown", "session_start", "tool_result"]);
+    assert.deepEqual([...second.handlers.keys()].sort(), [
+      "context",
+      "context_with_system",
+      "session_compact",
+      "session_shutdown",
+      "session_start",
+      "tool_result",
+    ]);
     assert.deepEqual(second.tools, []);
     assert.equal(hostReads, 0);
     assert.equal(await exists(storeRoot(agentDir)), false);
@@ -747,10 +768,10 @@ describe("extension wiring", () => {
       await emit(host, "session_start", { type: "session_start", reason }, ctx);
     }
 
-    assert.equal(host.handlers.get("session_start")?.length, 1);
+    assert.equal(host.handlers.get("session_start")?.length, 2);
     assert.equal(host.handlers.get("session_shutdown")?.length, 1);
-    // Two observers: the Bash result hook and the native-mutation hook.
-    assert.equal(host.handlers.get("tool_result")?.length, 2);
+    // Three observers: the Bash result hook, the native-mutation hook and the visibility observer.
+    assert.equal(host.handlers.get("tool_result")?.length, 3);
     assert.equal(host.handlers.get("before_agent_start")?.length, 1);
     assert.deepEqual(
       tools(host).map((tool) => tool.name).sort(),
@@ -760,6 +781,47 @@ describe("extension wiring", () => {
     // The tool reads the live box, so the one store opened by the last start answers.
     await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
     assert.equal(toolResultCount(agentDir), 1);
+  });
+
+  test("a session with the visibility observer records a delivery and its request observation", async () => {
+    const { host, ctx, notifications } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    // No gate arm is on: the observer records what the host already delivered, and changes nothing.
+    assert.equal(await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx), undefined);
+    assert.equal(
+      await emit(host, "context", { type: "context", messages: requestMessages("call-1") }, ctx),
+      undefined,
+    );
+    assert.equal(
+      await emit(
+        host,
+        "context_with_system",
+        { type: "context_with_system", messages: requestMessages("call-1") },
+        ctx,
+      ),
+      undefined,
+    );
+
+    // The same registry the observer writes is the one `doctor` reads.
+    await emitCommand(host, ctx);
+
+    assert.match(
+      notifications.at(-1) ?? "",
+      /^visibility: registry on \(1 delivered, 1 observations; newest claim: present at request 1 \(pre-request transcript only\)\)$/m,
+    );
+  });
+
+  test("a session that delivered nothing yet reports no visibility claim", async () => {
+    const { host, ctx, notifications } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emitCommand(host, ctx);
+
+    assert.match(
+      notifications.at(-1) ?? "",
+      /^visibility: registry on \(0 delivered, 0 observations; newest claim: none yet\)$/m,
+    );
   });
 
   test("a shutdown after a failed open returns to idle and a later start works again", async () => {
