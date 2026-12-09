@@ -212,12 +212,12 @@ Compact structured text is default, not a proprietary grammar. Internal data is 
 Execution: SUCCESS (exit 0)
 Result: UNCHANGED — the command ran again.
 Current: 8 commits; new: 0.
-Same result as R001.
+Same result as R7k3m9-001.
 ```
 
 ```text
 Execution: SUCCESS (exit 0)
-Result: CHANGED compared with R002.
+Result: CHANGED compared with R7k3m9-002.
 Current: 8 commits; 2 new, 6 unchanged; 2 left the requested window.
 New (newest first):
   c92a31b Fix expired tokens
@@ -226,13 +226,13 @@ New (newest first):
 
 ```text
 Execution: FAILED (exit 1)
-Result: CHANGED compared with R010.
+Result: CHANGED compared with R7k3m9-010.
 Tests: 100 total, 98 passed, 2 failed.
 Resolved: 3; new failures: 0.
 Current failures:
   tests/session.test.ts:128 — logoutSession — [exact diagnostic]
   tests/token.test.ts:91 — invalidToken — [exact diagnostic]
-Recall R011 for captured details.
+Recall R7k3m9-011 for captured details.
 ```
 
 Rules for result state and labels:
