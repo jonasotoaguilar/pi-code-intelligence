@@ -1,12 +1,19 @@
+import type { ResultDelta } from "../../contracts/comparison.ts";
+import { DELTA_STATES } from "../../contracts/comparison.ts";
 import type { Counts, RenderedResult } from "../../contracts/results.ts";
 import type { OutputRecord } from "./adapters/records.ts";
+import type { ComparisonDetail } from "./comparison.ts";
 import {
   capturePhrase,
+  comparisonLabel,
+  currentTotals,
+  deltaCounts,
   errorTotals,
   executionLine,
   failureIdentity,
   filesTotals,
   matchesTotals,
+  notOmittedLine,
   partialStatement,
   recallLine,
   testsTotals,
@@ -228,4 +235,110 @@ function validateGitStatus(
 /** A fallback is only honest when the caller hands back exactly the bytes it received. */
 export function isOriginalPreserved(originalText: string, returnedText: string): boolean {
   return originalText === returnedText;
+}
+
+/** One incremental rendering and the comparison it claims to present. */
+export interface IncrementalIntegrityInput {
+  rendered: RenderedResult;
+  record: OutputRecord;
+  delta: ResultDelta;
+  detail: ComparisonDetail;
+  exhaustive: boolean;
+  baselineId: string;
+}
+
+/**
+ * The incremental counterpart of {@link validateRenderedResult}. A delta legitimately leaves
+ * unchanged items out, so it cannot be checked for every record item; it is checked for every fact
+ * it does claim: the execution outcome, the capture completeness, the comparison state with its
+ * counters, every changed item it names, the not-omitted sentence, and the recovery reference.
+ * A caller that gets problems must keep the full form.
+ */
+export function validateIncrementalResult(input: IncrementalIntegrityInput): readonly string[] {
+  const problems: string[] = [];
+  const { rendered, delta, detail, exhaustive } = input;
+  const text = rendered.text;
+
+  if (text.trim() === "") {
+    problems.push("the rendered text is empty");
+  }
+
+  const expectedExecution = executionLine(rendered.execution);
+  if (!text.includes(expectedExecution)) {
+    problems.push(`the rendered delta does not state the execution outcome: missing "${expectedExecution}"`);
+  }
+  if (text.split("\n").filter((line) => line.startsWith("Execution: ")).length !== 1) {
+    problems.push("the rendered delta must state the execution outcome exactly once");
+  }
+
+  const expectedCapture = capturePhrase(rendered.completeness);
+  if (!text.includes(expectedCapture)) {
+    problems.push(`the rendered delta does not state the capture completeness: missing "${expectedCapture}"`);
+  }
+
+  if (rendered.recall === undefined) {
+    problems.push("a delta must carry the recovery reference of the capture it presents");
+  } else {
+    const expectedRecall = recallLine(rendered.recall);
+    if (!text.includes(expectedRecall)) {
+      problems.push(`the rendered delta does not state the recall reference: missing "${expectedRecall}"`);
+    }
+    if (!text.includes(notOmittedLine(delta.unchanged, rendered.recall.id))) {
+      problems.push("a delta must state that unchanged items are not repeated and are not absent");
+    }
+  }
+
+  if (rendered.contentState !== delta.state) {
+    problems.push(
+      `the typed content state "${rendered.contentState}" does not match the comparison state "${delta.state}"`,
+    );
+  }
+  const stated = comparisonLabel(delta.state);
+  if (!text.includes(`Result: ${stated}`)) {
+    problems.push(`the rendered delta does not state the comparison state: missing "Result: ${stated}"`);
+  }
+  for (const other of DELTA_STATES) {
+    if (other !== delta.state && text.includes(`Result: ${comparisonLabel(other)}`)) {
+      problems.push(
+        `the rendered delta claims the comparison state "${comparisonLabel(other)}" but the comparison is "${stated}"`,
+      );
+    }
+  }
+
+  if (!exhaustive) {
+    problems.push("a delta must not present a capture that is not exhaustive");
+  }
+  if (text.includes("Partial: ")) {
+    problems.push("a delta must not present an exhaustive capture as partial or the reverse");
+  }
+  if (!text.includes("Recovery: ")) {
+    problems.push("a delta must state what the recovery reference may claim");
+  }
+  const counters = deltaCounts(delta, detail.family);
+  if (!text.includes(counters)) {
+    problems.push(`the rendered delta does not state its counters: missing "${counters}"`);
+  }
+  const totals = currentTotals(input.record);
+  if (exhaustive && totals !== undefined && !text.includes(`Current: ${totals}.`)) {
+    problems.push(`the rendered delta does not state the current total: missing "Current: ${totals}."`);
+  }
+
+  for (const item of [...detail.added, ...detail.modified]) {
+    if (!text.includes(item.label)) {
+      problems.push(`the rendered delta lost changed item "${item.label}"`);
+    }
+    if (!text.includes(item.value)) {
+      problems.push(`the rendered delta lost the content of changed item "${item.label}"`);
+    }
+  }
+  // Departures are named only when every one of them is attributed; the count is checked above.
+  if (detail.removed.length === delta.removed) {
+    for (const item of detail.removed) {
+      if (!text.includes(item.label)) {
+        problems.push(`the rendered delta lost removed item "${item.label}"`);
+      }
+    }
+  }
+
+  return problems;
 }

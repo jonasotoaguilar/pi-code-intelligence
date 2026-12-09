@@ -606,7 +606,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,
       recall: box.state.config.features.recall,
+      incrementalResults: box.state.config.features.incrementalResults,
     }),
+    // The workspace root and the call's cwd are the fingerprint's path base; the output profile is
+    // what decides which increment is allowed. Both are read live, so a reloaded config is obeyed.
+    workspace: () => ({ root: box.state.cwd, cwd: box.state.cwd }),
+    output: () => box.state.config.output,
     recallService: () => recallServiceOf(box.state),
     scope: () => ({
       workspaceId: box.state.store?.scope.workspaceId ?? "",
