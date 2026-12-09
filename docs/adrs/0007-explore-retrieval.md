@@ -81,7 +81,7 @@ Ambiguity is recorded (`intent.ambiguous`) and never resolved into a speculative
 | Locations in the answer | 24 | `item-budget:<n>` |
 | Source snippet | 40 lines, first 3 primary items | snippet marked truncated |
 | Expansion targets | 2 primary definitions, 10 relations each | no further expansion |
-| Expansion window | 1,500 ms after initial retrieval | expansion skipped |
+| Expansion amount | a fixed number of candidates and edges from the ranked plan | no further expansion |
 | Whole call | 30 s, further capped by the request deadline | `timeout` when nothing was found |
 | Lazy index creation | 20 s | child killed, structural evidence unavailable |
 
@@ -95,7 +95,7 @@ Budgets are soft for an exact location and hard for expansion: a truncated answe
 - **Groups** in reading order: `Primary implementation`, `Contract`, `Caller`, `Dependency`, `Test candidate`, `Reference`.
 - **Tests** are labeled `Test candidate` and rendered with `(static match, not coverage)`.
 - **Dedupe**: one candidate per (path, overlapping range), keeping the better-ranked one. A relation edge is exempt when its range overlaps a definition or a text hit: the call site and the definition are different facts, and dropping the edge would hide a real caller.
-- **Order**: an explicit total order — depth, fused position, path, line, then id. Identical provider answers give an identical selection. It is not a guarantee that two runs produce the same answer regardless of time: expansion is bounded by a 1,500 ms window, and when that window closes the answer can carry less evidence. That cut is always reported as `expansion-window:<ms>`, never applied silently. Provider traversal order (for example ripgrep's parallel walk) is part of the provider answer, not of selection.
+- **Order**: an explicit total order — depth, fused position, path, line, then id. Identical provider answers give an identical selection, so two runs over the same workspace and provider state return the same answer. Expansion is bounded by amount (candidates and edges fixed by the ranked plan), never by elapsed time: wall time decides only whether the whole call still fits its deadline, and a cut for that reason is reported as `time-budget:exhausted`, never applied silently. Text candidates are ordered by path, line and id before any limit is applied, so a provider's traversal order (for example ripgrep's parallel walk) cannot decide which matches survive.
 
 ### 7. Truthfulness of the answer
 

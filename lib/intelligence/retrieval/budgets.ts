@@ -25,8 +25,6 @@ export interface ExploreBudgets {
   readonly expansionTargets: number;
   /** Bound of one relationship call. */
   readonly expansionLimit: number;
-  /** Extra time expansion may take after the initial retrieval. */
-  readonly extraRetrievalMs: number;
   /** Whole-call bound, further capped by the request deadline. */
   readonly deadlineMs: number;
   /** Bound of the one permitted lazy index creation. */
@@ -45,7 +43,6 @@ export const DEFAULT_EXPLORE_BUDGETS: ExploreBudgets = Object.freeze({
   perGroupLimit: 8,
   expansionTargets: 2,
   expansionLimit: 10,
-  extraRetrievalMs: 1_500,
   deadlineMs: 30_000,
   lazyInitMs: 20_000,
   maxTerms: 2,

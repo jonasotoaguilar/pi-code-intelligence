@@ -11,7 +11,7 @@ import type {
 } from "../../../contracts/tools.ts";
 import { resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
-import { dedupeCandidates, selectGroups } from "../ranking/select.ts";
+import { dedupeCandidates, definesQueriedTerm, selectGroups } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
@@ -242,6 +242,34 @@ function textPatterns(
   return [...new Set(patterns.filter((pattern) => pattern.trim().length > 0))]
     .slice(0, budgets.maxTerms)
     .map((pattern) => ({ pattern, mode: "literal" as const }));
+}
+
+/**
+ * Text matches arrive in the provider's traversal order, which carries no relevance: two runs
+ * over the same files can present the same matches in a different order. The pipeline therefore
+ * orders them itself (path, then line, then id) and applies its own candidate bound here, so the
+ * provider's arrival order can never decide which evidence survives.
+ */
+function orderTextMatches(items: readonly Evidence[], limit: number, limits: string[]): Evidence[] {
+  const ordered = [...items].sort((left, right) => {
+    const leftRef = left.refs[0];
+    const rightRef = right.refs[0];
+    const leftPath = leftRef?.relativePath ?? "";
+    const rightPath = rightRef?.relativePath ?? "";
+    if (leftPath !== rightPath) {
+      return leftPath < rightPath ? -1 : 1;
+    }
+    return (
+      (leftRef?.startLine ?? 0) - (rightRef?.startLine ?? 0) ||
+      (leftRef?.endLine ?? 0) - (rightRef?.endLine ?? 0) ||
+      left.id.localeCompare(right.id)
+    );
+  });
+  if (ordered.length <= limit) {
+    return ordered;
+  }
+  limits.push(`match-limit:${String(limit)}`);
+  return ordered.slice(0, limit);
 }
 
 export async function retrieveExploration(
@@ -484,7 +512,13 @@ export async function retrieveExploration(
     }
 
     // ---- textual ----------------------------------------------------------
-    const wantsText = intent.mode !== "structural" || !structuralUsable || state.candidates.size === 0;
+    // The graph answers definitions. A name can also occur as configuration, a member, a string
+    // or a file the graph does not model, so a structural answer without an exact definition of
+    // the queried name does not make the literal text path unnecessary.
+    const wantsText =
+      intent.mode !== "structural" ||
+      !structuralUsable ||
+      !definesQueriedTerm([...state.candidates.values()], structuralLookupTerms(intent));
     if (deps.textual === undefined) {
       setProvider(state, {
         name: TEXTUAL_PROVIDER_NAME,
@@ -516,7 +550,6 @@ export async function retrieveExploration(
           textual.search(phaseContext(), {
             pattern: pattern.pattern,
             mode: pattern.mode,
-            maxMatches: budgets.initialCandidates,
             ...(scopePrefix === undefined ? {} : { paths: [scopePrefix] }),
           }),
         );
@@ -578,8 +611,9 @@ export async function retrieveExploration(
           if (items.length < value.value.items.length) {
             state.limits.push(`scope-filtered:${scopePrefix ?? ""}`);
           }
-          found += items.length;
-          const ids = collectEvidence(state, items, TEXTUAL_PROVIDER_NAME, "rg --json", 0);
+          const ordered = orderTextMatches(items, budgets.initialCandidates, state.limits);
+          found += ordered.length;
+          const ids = collectEvidence(state, ordered, TEXTUAL_PROVIDER_NAME, "rg --json", 0);
           if (ids.length > 0) {
             state.lists.push({ source: `${TEXTUAL_PROVIDER_NAME}:${pattern.pattern}`, ids });
           }
@@ -596,7 +630,7 @@ export async function retrieveExploration(
     }
 
     // ---- bounded expansion ------------------------------------------------
-    const expanded = await expand(deps, ctx, phaseContext, state, intent, budgets, remaining, deadlineAt, now);
+    const expanded = await expand(deps, ctx, phaseContext, state, intent, budgets, remaining);
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
     }
@@ -756,8 +790,12 @@ async function safeCall<T>(call: () => Promise<T>): Promise<{ status: "ok"; valu
 /**
  * Bounded expansion. Depth one follows the callers of the ranked primary definitions, and for a
  * flow question also their callees. Depth two happens only on an observable gap (a callee whose
- * definition is not in the answer, or an ambiguous edge) and only inside the extra-time window.
- * A window that closes is reported as `expansion-window:<ms>`; evidence already collected stays.
+ * definition is not in the answer, or an ambiguous edge).
+ *
+ * The plan is a deterministic count of calls, not a wall-clock window: elapsed time is a budget,
+ * never a selection rule, so the same provider answers always yield the same set of edges. Only
+ * the call deadline can stop the plan, and that cut is reported as `time-budget:exhausted` with
+ * partial completeness instead of silently returning a smaller answer.
  */
 async function expand(
   deps: ExploreRetrievalDeps,
@@ -767,13 +805,12 @@ async function expand(
   intent: ResolvedIntent,
   budgets: ExploreBudgets,
   remaining: () => number,
-  deadlineAt: number,
-  now: () => number,
 ): Promise<"ok" | "cancelled"> {
   const structural = deps.structural;
   if (structural === undefined || remaining() <= 0) {
     return "ok";
   }
+
   const initialIds = [...state.candidates.keys()];
   if (initialIds.length === 0) {
     return "ok";
@@ -796,16 +833,14 @@ async function expand(
     return "ok";
   }
 
-  const expansionDeadline = Math.min(deadlineAt, now() + budgets.extraRetrievalMs);
-  const outOfWindow = (): boolean => now() >= expansionDeadline;
-  const reportWindow = (): void => {
-    state.limits.push(`expansion-window:${String(budgets.extraRetrievalMs)}ms`);
+  const reportDeadline = (): void => {
+    state.limits.push("time-budget:exhausted");
   };
   if (ctx.signal.aborted) {
     return "cancelled";
   }
-  if (remaining() <= 0 || outOfWindow()) {
-    reportWindow();
+  if (remaining() <= 0) {
+    reportDeadline();
     return "ok";
   }
 
@@ -872,7 +907,7 @@ async function expand(
     return "ok";
   };
 
-  // A flow question asks how execution travels, so the forward path gets the bounded window
+  // A flow question asks how execution travels, so the forward path gets the bounded plan
   // first; callers fill in afterwards. Other intents only ever ask for callers.
   const directions: ReadonlyArray<"callers" | "callees"> = flow ? ["callees", "callers"] : ["callers"];
   for (const direction of directions) {
@@ -880,8 +915,8 @@ async function expand(
       if (ctx.signal.aborted) {
         return "cancelled";
       }
-      if (remaining() <= 0 || outOfWindow()) {
-        reportWindow();
+      if (remaining() <= 0) {
+        reportDeadline();
         break;
       }
       const symbol = (target.symbol ?? "").split(/\.|::/).at(-1) ?? "";
@@ -920,8 +955,8 @@ async function expand(
   if (depthTwo === undefined) {
     return "ok";
   }
-  if (remaining() <= 0 || outOfWindow()) {
-    reportWindow();
+  if (remaining() <= 0) {
+    reportDeadline();
     return "ok";
   }
   const status = await collect(

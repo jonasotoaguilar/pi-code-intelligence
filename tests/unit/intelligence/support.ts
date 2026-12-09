@@ -76,7 +76,14 @@ export const LITERAL_SOURCE = [
   "",
   'export const ROUTING_CONFIG = "x-service/1.2";',
   "",
+  "export interface GatewayConfig {",
+  "  retryBudget: number;",
+  "}",
+  "",
 ].join("\n");
+
+/** A configuration file the graph does not index: only a text search can reach this line. */
+export const GATEWAY_CONFIG_SOURCE = ['{', '  "retryBudget": 3', '}', ''].join("\n");
 
 export async function createFixture(): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), "pi-explore-unit-"));
@@ -89,6 +96,7 @@ export async function createFixture(): Promise<Fixture> {
   await write("src/middleware.ts", MIDDLEWARE_SOURCE);
   await write("src/types.ts", TYPES_SOURCE);
   await write("src/config.ts", LITERAL_SOURCE);
+  await write("config/gateway.json", GATEWAY_CONFIG_SOURCE);
   await write("tests/session.test.ts", TEST_SOURCE);
   return {
     root,

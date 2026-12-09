@@ -33,6 +33,7 @@ before(async () => {
     "src/middleware.ts": await fixture.hash("src/middleware.ts"),
     "src/types.ts": await fixture.hash("src/types.ts"),
     "src/config.ts": await fixture.hash("src/config.ts"),
+    "config/gateway.json": await fixture.hash("config/gateway.json"),
     "tests/session.test.ts": await fixture.hash("tests/session.test.ts"),
   };
 });
@@ -777,33 +778,164 @@ describe("explore retrieval", () => {
     );
   });
 
-  test("a time-windowed expansion that cannot finish reports the limit instead of changing the answer silently", async () => {
+  test("the same provider answers give the same answer no matter how long the providers take", async () => {
+    let fastClock = 0;
+    let slowClock = 0;
+    const build = (advance: () => void) =>
+      fakeStructural({
+        search: (query) =>
+          query.term === "refresh"
+            ? evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")])
+            : evidenceResult([symbol("src/session.ts", 6, 8, "validateSession")]),
+        relationships: (query) => {
+          advance();
+          if (query.direction === "callees" && query.symbol === "refreshSession") {
+            return evidenceResult([relation("src/session.ts", 10, 10, "refreshSession", "rotateToken")]);
+          }
+          if (query.direction === "callers" && query.symbol === "refreshSession") {
+            return evidenceResult([relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")]);
+          }
+          return evidenceResult([]);
+        },
+      });
+    const request = { query: "How does a session refresh reach the token store?", ctx: contextFor(fixture.root) };
+    const fastStructural = build(() => {});
+    const fast = await retrieveExploration(request, {
+      structural: fastStructural,
+      textual: fakeTextual(),
+      now: () => fastClock,
+    });
+    const slowStructural = build(() => {
+      slowClock += 4_000;
+    });
+    const slow = await retrieveExploration(request, {
+      structural: slowStructural,
+      textual: fakeTextual(),
+      now: () => slowClock,
+    });
+
+    assert.equal(
+      slowStructural.relations.length,
+      fastStructural.relations.length,
+      "a slow provider that stays inside the call deadline gets the same expansion plan",
+    );
+    assert.equal(
+      slowStructural.relations.length,
+      5,
+      JSON.stringify(slowStructural.relations),
+    );
+    assert.deepEqual(slow, fast, "elapsed time is a budget, never a selection rule");
+  });
+
+  test("an expansion cut by the call deadline is reported, never a silent smaller answer", async () => {
     let clock = 0;
     const structural = fakeStructural({
-      search: (query) =>
-        query.term === "refresh"
-          ? evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")])
-          : evidenceResult([symbol("src/session.ts", 6, 8, "validateSession")]),
+      search: () =>
+        evidenceResult([
+          symbol("src/session.ts", 10, 12, "refreshSession"),
+          symbol("src/session.ts", 6, 8, "validateSession"),
+          symbol("src/middleware.ts", 3, 5, "createSession"),
+        ]),
       relationships: (query) => {
-        clock += 4_000;
+        clock += 20_000;
         return query.symbol === "refreshSession"
           ? evidenceResult([relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")])
           : evidenceResult([]);
       },
     });
     const result = await retrieveExploration(
-      { query: "How does session refresh work?", ctx: contextFor(fixture.root) },
-      { structural, textual: fakeTextual(), now: () => clock },
+      { query: "session", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), budgets: { expansionTargets: 3 }, now: () => clock },
     );
 
     assert.ok(
-      result.coverage.limits.some((limit) => limit.startsWith("expansion-window")),
+      result.coverage.limits.includes("time-budget:exhausted"),
       `the cut must be reported, got: ${result.coverage.limits.join(" | ")}`,
     );
-    assert.equal(result.outcome, "found", "the evidence found before the window closed is still returned");
+    assert.equal(
+      result.coverage.limits.some((limit) => limit.startsWith("expansion-window")),
+      false,
+      "a soft elapsed-time window no longer shapes the answer",
+    );
+    assert.equal(result.outcome, "found");
+    assert.equal(result.coverage.completeness, "partial");
     assert.ok(
       result.groups.some((group) => group.group === "caller"),
-      "the caller found by the first expansion call is not lost",
+      "the caller found before the deadline is still returned",
     );
+  });
+
+  test("a property or configuration key is still searched textually", async () => {
+    const structural = fakeStructural({
+      search: () =>
+        evidenceResult([symbol("src/config.ts", 6, 6, "retryBudget", "property")]),
+    });
+    const textual = fakeTextual((query) =>
+      query.pattern === "retryBudget"
+        ? evidenceResult([
+            textMatch("config/gateway.json", 2, '  "retryBudget": 3'),
+            textMatch("src/config.ts", 6, "  retryBudget: number;"),
+          ])
+        : evidenceResult([]),
+    );
+    const result = await retrieveExploration(
+      { query: "retryBudget", ctx: contextFor(fixture.root) },
+      { structural, textual, now: () => 0 },
+    );
+
+    assert.equal(
+      textual.searches.length > 0,
+      true,
+      "a property declaration is not a definition of every site the token occurs at",
+    );
+    const flat = result.groups.flatMap((group) => group.items);
+    assert.ok(
+      flat.some((item) => item.relativePath === "config/gateway.json"),
+      JSON.stringify(flat.map((item) => item.relativePath)),
+    );
+  });
+
+  test("a name the graph defines as a symbol is answered without a text fan-out", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+    });
+    const textual = fakeTextual(() =>
+      evidenceResult([textMatch("src/session.ts", 10, "export function refreshSession(")]),
+    );
+    const result = await retrieveExploration(
+      { query: "refreshSession", ctx: contextFor(fixture.root) },
+      { structural, textual, now: () => 0 },
+    );
+
+    assert.equal(textual.searches.length, 0, "an exact definition needs no literal fallback");
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.equal(primary?.items[0]?.symbol, "refreshSession");
+  });
+
+  test("text matches are ordered and cut by the pipeline, not by provider traversal order", async () => {
+    const matches = [
+      textMatch("tests/session.test.ts", 4, "  refreshSession({ id: \"a\", expiresAt: 0 });"),
+      textMatch("src/config.ts", 3, 'export const ROUTING_CONFIG = "x-service/1.2";'),
+      textMatch("src/middleware.ts", 3, "export function requireSession(state: SessionState): SessionState {"),
+    ];
+    const run = async (items: Evidence[]) => {
+      const structural = fakeStructural({ search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]) });
+      const textual = fakeTextual(() => evidenceResult(items));
+      return await retrieveExploration(
+        { query: '"x-service/1.2"', ctx: contextFor(fixture.root) },
+        { structural, textual, budgets: { initialCandidates: 2 }, now: () => 0 },
+      );
+    };
+    const first = await run(matches);
+    const reordered = await run([...matches].reverse());
+
+    assert.deepEqual(reordered, first, "provider arrival order is not evidence order");
+    const flat = first.groups.flatMap((group) => group.items);
+    assert.deepEqual(
+      flat.filter((item) => item.kind === "text-match").map((item) => item.relativePath),
+      ["src/config.ts", "src/middleware.ts"],
+      "the candidate budget keeps the same two matches after deterministic ordering",
+    );
+    assert.ok(first.coverage.limits.includes("match-limit:2"), first.coverage.limits.join(" | "));
   });
 });

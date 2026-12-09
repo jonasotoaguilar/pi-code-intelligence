@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { DEFAULT_RRF_K, reciprocalRankFusion } from "../../../../lib/intelligence/ranking/rrf.ts";
-import { classifyPath, dedupeCandidates, selectGroups } from "../../../../lib/intelligence/ranking/select.ts";
+import { classifyPath, dedupeCandidates, definesQueriedTerm, selectGroups } from "../../../../lib/intelligence/ranking/select.ts";
 import type { Candidate } from "../../../../lib/intelligence/retrieval/candidates.ts";
 
 /**
@@ -341,5 +341,59 @@ describe("grouping, primary reservation and dedup", () => {
       deduped.map((item) => item.kind),
       ["symbol", "relation"],
     );
+  });
+});
+
+describe("definition match for the textual fallback", () => {
+  test("a function definition of the queried name is authoritative on its own", () => {
+    const defined = candidate({
+      id: "definition",
+      relativePath: "src/session.ts",
+      symbol: "refreshSession",
+      symbolKind: "function",
+    });
+    assert.equal(definesQueriedTerm([defined], ["refreshSession"]), true);
+  });
+
+  test("a property declaration is not a definition site of the token", () => {
+    const property = candidate({
+      id: "property",
+      relativePath: "src/config.ts",
+      symbol: "retryBudget",
+      symbolKind: "property",
+    });
+    assert.equal(definesQueriedTerm([property], ["retryBudget"]), false);
+  });
+
+  test("an import or file node never defines a name", () => {
+    for (const symbolKind of ["import", "file"]) {
+      const node = candidate({
+        id: `node-${symbolKind}`,
+        relativePath: "src/session.ts",
+        symbol: "refreshSession",
+        symbolKind,
+      });
+      assert.equal(definesQueriedTerm([node], ["refreshSession"]), false, symbolKind);
+    }
+  });
+
+  test("a name that merely contains the term is not an exact definition", () => {
+    const near = candidate({
+      id: "near",
+      relativePath: "src/session/refresh-legacy.ts",
+      symbol: "refreshSessionLegacy",
+      symbolKind: "function",
+    });
+    assert.equal(definesQueriedTerm([near], ["refreshSession"]), false);
+  });
+
+  test("a case-insensitive exact definition still counts", () => {
+    const defined = candidate({
+      id: "definition",
+      relativePath: "src/session.ts",
+      symbol: "RefreshSession",
+      symbolKind: "function",
+    });
+    assert.equal(definesQueriedTerm([defined], ["refreshSession"]), true);
   });
 });

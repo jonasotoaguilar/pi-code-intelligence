@@ -74,6 +74,26 @@ const GROUP_LABELS: Readonly<Record<ExploreGroupName, string>> = {
 const DECLARATION_KINDS: ReadonlySet<string> = new Set(["interface", "type", "enum", "trait"]);
 /** Graph nodes that locate a file or an import: evidence of a reference, not a definition. */
 const REFERENCE_KINDS: ReadonlySet<string> = new Set(["import", "file"]);
+/**
+ * Node kinds that define a name as a code entity. A member (`property`, `field`, `parameter`)
+ * declares data, not the entity the name refers to, so it is not authoritative on its own.
+ */
+const DEFINITION_KINDS: ReadonlySet<string> = new Set([
+  "function",
+  "method",
+  "constructor",
+  "class",
+  "interface",
+  "type",
+  "enum",
+  "trait",
+  "struct",
+  "record",
+  "constant",
+  "variable",
+  "module",
+  "namespace",
+]);
 
 const DEFAULT_PRIMARY_SLOTS = 3;
 const DEFAULT_PER_GROUP_LIMIT = 8;
@@ -177,6 +197,32 @@ function groupOf(candidate: Candidate, primaryIds: ReadonlySet<string>): Explore
     return "contract";
   }
   return "reference";
+}
+
+/**
+ * True when the graph already defined one of the queried terms as a code entity. A name can also
+ * occur as configuration, a member, a string or a path the graph does not model, so an exact
+ * member declaration is not a definition of every site the token occurs at.
+ */
+export function definesQueriedTerm(candidates: readonly Candidate[], terms: readonly string[]): boolean {
+  if (terms.length === 0) {
+    return false;
+  }
+  const termSet = new Set<string>();
+  for (const term of terms) {
+    termSet.add(term);
+    termSet.add(term.toLowerCase());
+  }
+  return candidates.some((candidate) => {
+    if (candidate.kind !== "symbol") {
+      return false;
+    }
+    if (!DEFINITION_KINDS.has(candidate.symbolKind ?? "")) {
+      return false;
+    }
+    const quality = matchQuality(candidate, termSet);
+    return quality !== undefined && quality <= 1;
+  });
 }
 
 /**
