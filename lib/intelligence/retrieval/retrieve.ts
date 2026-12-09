@@ -8,18 +8,38 @@ import type {
   ExploreGroup,
   ExploreItem,
   ExploreProviderReport,
+  ExploreProviderStatus,
   ExploreResult,
 } from "../../../contracts/tools.ts";
 import { resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
-import { dedupeCandidates, definesQueriedTerm, selectGroups } from "../ranking/select.ts";
+import {
+  dedupeCandidates,
+  definesQueriedTerm,
+  primaryEvidenceNames,
+  selectGroups,
+} from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
-import { retrieveKnowledge } from "./knowledge.ts";
-import { KNOWLEDGE_PROVIDER_NAME, contentKindLabel, routeContent } from "./routing.ts";
+import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
+import {
+  KNOWLEDGE_PROVIDER_NAME,
+  appliedExpansion,
+  applyPreliminaryResult,
+  contentKindLabel,
+  notedLimit,
+  planExpansion,
+  planPreliminarySearch,
+  roundRouting,
+  routeContent,
+  type ContentRouting,
+  type ExpansionObservation,
+  type ExpansionSignal,
+} from "./routing.ts";
 import { selectEvidence } from "./selection.ts";
+import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } from "./units.ts";
 
 /**
  * The one bounded retrieval call behind `explore`.
@@ -65,6 +85,16 @@ interface State {
   readonly candidates: Map<string, Candidate>;
   readonly lists: RankedInput[];
   truncated: boolean;
+}
+
+/** What the knowledge pool of one call reported, kept so the final decision can be published. */
+interface KnowledgeReportState {
+  status: ExploreProviderStatus | undefined;
+  /** Pool-specific detail, never the routing summary: that is read from the routing itself. */
+  detail: string | undefined;
+  readonly units: KnowledgeUnit[];
+  /** The novelty signal, once the ranker's restatement set is known. */
+  novelty: string | undefined;
 }
 
 function emptyState(): State {
@@ -311,7 +341,7 @@ export async function retrieveExploration(
   const intent = resolveIntent(request.query);
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
-  const routing = routeContent(intent, request.content, budgets.maxTerms);
+  let routing = routeContent(intent, request.content, budgets.maxTerms);
   const structuralProvider = routing.structural ? deps.structural : undefined;
   const textualProvider = routing.textual ? deps.textual : undefined;
   /** Shown when a composed provider was not asked, so a narrowed call is never a silent skip. */
@@ -671,49 +701,234 @@ export async function retrieveExploration(
     // ---- knowledge --------------------------------------------------------
     // Documentation and configuration are their own candidate pool beside the code pools. The
     // selector decided whether this call may reach them; each provider state is reported next to
-    // that decision, and a call without the selector reports nothing here at all.
-    if (request.content !== undefined) {
-      if (deps.knowledge === undefined || !routing.knowledge) {
-        setProvider(state, {
-          name: KNOWLEDGE_PROVIDER_NAME,
-          role: "textual",
-          status: "skipped",
-          detail: `${routing.decision.step}: ${routing.decision.reason}`,
-        });
-        if (routing.knowledge) {
+    // that decision, and a call without the selector reports nothing here at all. The routing's
+    // third step runs here: one bounded preliminary round is spent only when the leading side
+    // answered nothing and the automatic decision was ambiguous.
+    const knowledge: KnowledgeReportState = {
+      status: undefined,
+      detail: undefined,
+      units: [],
+      novelty: undefined,
+    };
+    // True when a pool answered nothing, the observable half of the plan's "no-matches while an
+    // eligible resource exists" expansion signal.
+    let knowledgeNoMatches = false;
+
+    const codeCandidates = (): number =>
+      candidatesFrom(state, STRUCTURAL_PROVIDER_NAME) + candidatesFrom(state, TEXTUAL_PROVIDER_NAME);
+
+    /**
+     * One knowledge round: discovery, bounded extraction, and the evidence it produced. The two
+     * later steps reuse it, so a preliminary or expanded round reports exactly like the first one
+     * and no extraction state is ever summarised as a silent no-match.
+     */
+    const collectKnowledge = async (
+      round: ContentRouting,
+      depth: number,
+    ): Promise<"ok" | "cancelled"> => {
+      if (deps.knowledge === undefined || !round.knowledge) {
+        knowledge.status = combineStatus(knowledge.status, "skipped");
+        if (round.knowledge) {
           state.limits.push("knowledge-provider-missing");
           state.unresolved.push(
             "the knowledge provider is not composed; documentation and configuration were not searched",
           );
         }
-      } else {
-        const pool = await retrieveKnowledge({
-          provider: deps.knowledge,
-          routing,
-          ctx,
-          budgets,
-          remaining,
-          ...(scopePrefix === undefined ? {} : { scope: scopePrefix }),
-        });
-        if (pool.status === "cancelled") {
-          return finish("cancelled", "the call was cancelled during knowledge retrieval");
-        }
-        for (const limit of pool.pool.limits) {
-          state.limits.push(limit);
-        }
-        for (const entry of pool.pool.unresolved) {
-          state.unresolved.push(entry);
-        }
-        setProvider(state, pool.pool.report);
-        const ids = collectEvidence(state, pool.pool.items, KNOWLEDGE_PROVIDER_NAME, "extract", 0);
-        if (ids.length > 0) {
-          state.lists.push({ source: `${KNOWLEDGE_PROVIDER_NAME}:${routing.terms.join(" ")}`, ids });
+        return "ok";
+      }
+      const pool = await retrieveKnowledge({
+        provider: deps.knowledge,
+        routing: round,
+        ctx,
+        budgets,
+        remaining,
+        ...(scopePrefix === undefined ? {} : { scope: scopePrefix }),
+      });
+      if (pool.status === "cancelled") {
+        return "cancelled";
+      }
+      for (const limit of pool.pool.limits) {
+        state.limits.push(limit);
+      }
+      for (const entry of pool.pool.unresolved) {
+        state.unresolved.push(entry);
+      }
+      knowledge.status = combineStatus(knowledge.status, pool.pool.report.status);
+      if (pool.pool.detail !== undefined) {
+        knowledge.detail =
+          knowledge.detail === undefined ? pool.pool.detail : `${knowledge.detail}; ${pool.pool.detail}`;
+      }
+      knowledge.units.push(...knowledgeUnits(pool.pool.items));
+      knowledgeNoMatches = knowledge.status === "no-matches";
+      const ids = collectEvidence(
+        state,
+        pool.pool.items,
+        KNOWLEDGE_PROVIDER_NAME,
+        depth === 0 ? "extract" : "extract:expand",
+        depth,
+      );
+      if (ids.length > 0) {
+        state.lists.push({ source: `${KNOWLEDGE_PROVIDER_NAME}:${round.terms.join(" ")}`, ids });
+      }
+      return "ok";
+    };
+
+    /** One bounded text search for a name a retrieved document referenced. */
+    const expandCode = async (term: string): Promise<"ok" | "cancelled"> => {
+      const textual = textualProvider;
+      if (textual === undefined) {
+        return "ok";
+      }
+      const outcome = await safeCall(() =>
+        textual.search(phaseContext(), {
+          pattern: term,
+          mode: "literal",
+          ...(scopePrefix === undefined ? {} : { paths: [scopePrefix] }),
+        }),
+      );
+      if (outcome.status === "failed") {
+        state.limits.push(`textual-error:${outcome.error}`);
+        return "ok";
+      }
+      const value = outcome.value;
+      if (value.status === "cancelled") {
+        return "cancelled";
+      }
+      const message = terminalMessage(value);
+      if (message !== undefined) {
+        state.limits.push(`textual-expansion:${message}`);
+        return "ok";
+      }
+      if (value.status === "unsupported" || !("value" in value)) {
+        return "ok";
+      }
+      for (const limit of value.value.limits) {
+        state.limits.push(limit);
+      }
+      if (value.status === "stale") {
+        for (const stale of value.stale) {
+          state.stale.push(stale);
+          state.limits.push(`stale:${stale.relativePath}:${stale.reason}`);
         }
       }
+      const items = value.value.items.filter((item) =>
+        item.refs.every((ref) => insideScope(ref.relativePath, scopePrefix)),
+      );
+      const ordered = orderTextMatches(items, budgets.initialCandidates, state.limits);
+      const ids = collectEvidence(state, ordered, TEXTUAL_PROVIDER_NAME, "rg --json:expand", 1);
+      if (ids.length > 0) {
+        state.lists.push({ source: `${TEXTUAL_PROVIDER_NAME}:expand:${term}`, ids });
+      }
+      return "ok";
+    };
+
+    /**
+     * The result states the decision the call ended with: its step, its reason and the signals it
+     * rested on, beside the pool's own state and the novelty signal when one was recorded.
+     */
+    const publishKnowledge = (): void => {
+      if (request.content === undefined) {
+        return;
+      }
+      const parts = [decisionSummary(routing)];
+      if (knowledge.detail !== undefined) {
+        parts.push(knowledge.detail);
+      }
+      if (knowledge.novelty !== undefined) {
+        parts.push(knowledge.novelty);
+      }
+      setProvider(state, {
+        name: KNOWLEDGE_PROVIDER_NAME,
+        role: "textual",
+        status: knowledge.status ?? "skipped",
+        detail: parts.join("; "),
+      });
+    };
+
+    if (request.content !== undefined) {
+      if (routing.knowledge) {
+        if ((await collectKnowledge(routing, 0)) === "cancelled") {
+          return finish("cancelled", "the call was cancelled during knowledge retrieval");
+        }
+      } else {
+        const plan = planPreliminarySearch(routing, {
+          leadingUsable: codeCandidates() > 0,
+          knowledge: deps.knowledge !== undefined,
+          remainingMs: remaining(),
+        });
+        if (plan.status === "run") {
+          const round = roundRouting(routing, {
+            kinds: plan.kinds,
+            step: "evidence-based-selection",
+            reason: plan.reason,
+            signal: plan.signal,
+          });
+          if ((await collectKnowledge(round, 0)) === "cancelled") {
+            return finish("cancelled", "the call was cancelled during the preliminary search");
+          }
+          routing = applyPreliminaryResult(round, knowledge.units.length);
+        } else {
+          if (plan.status === "skipped") {
+            state.limits.push(plan.limit);
+            routing = notedLimit(routing, plan.limit);
+          }
+          knowledge.status = combineStatus(knowledge.status, "skipped");
+        }
+      }
+      publishKnowledge();
     }
 
     if (request.ctx.signal.aborted) {
       return finish("cancelled", "the call was cancelled before expansion");
+    }
+
+    // ---- observable-signal expansion --------------------------------------
+    // Step four: one extra round, on one gap the evidence already shows, only for an automatic
+    // decision (an explicit selector is the caller's decision and is never second-guessed). The
+    // round shares the call's candidate and output budgets and its deadline; a gap that cannot be
+    // acted on is stated as a limit instead of being dropped.
+    if (request.content !== undefined && routing.selection === "auto") {
+      const observe = (alreadyExpanded: boolean, acted?: ExpansionSignal): ExpansionObservation => ({
+        codeCandidates: codeCandidates(),
+        codeDefinesTerm: definesQueriedTerm([...state.candidates.values()], structuralLookupTerms(intent)),
+        codeNames: new Set(primaryEvidenceNames([...state.candidates.values()]).keys()),
+        terms: intent.terms,
+        vocabulary: unitVocabulary(knowledge.units, intent.terms),
+        asked: routing.kinds,
+        noMatches: knowledgeNoMatches,
+        remainingMs: remaining(),
+        textual: textualProvider !== undefined,
+        knowledge: deps.knowledge !== undefined,
+        alreadyExpanded,
+        ...(acted === undefined ? {} : { actedSignal: acted }),
+      });
+
+      let plan = planExpansion(routing, observe(false));
+      if (plan.status === "expand") {
+        const before = routing;
+        routing = appliedExpansion(routing, plan);
+        if (plan.target === "knowledge") {
+          const round = roundRouting(before, {
+            kinds: plan.kinds,
+            terms: plan.terms,
+            step: "adaptive-expansion",
+            reason: plan.reason,
+            signal: `expansion:${plan.signal}`,
+          });
+          if ((await collectKnowledge(round, 1)) === "cancelled") {
+            return finish("cancelled", "the call was cancelled during expansion");
+          }
+        } else if ((await expandCode(plan.term)) === "cancelled") {
+          return finish("cancelled", "the call was cancelled during expansion");
+        }
+        // A gap still showing after the one round is reported, never acted on a second time.
+        plan = planExpansion(routing, observe(true, plan.signal));
+      }
+      if (plan.status === "skipped") {
+        state.limits.push(plan.limit);
+        routing = notedLimit(routing, plan.limit);
+      }
+      publishKnowledge();
     }
 
     // ---- bounded expansion ------------------------------------------------
@@ -783,18 +998,43 @@ export async function retrieveExploration(
       return finish("cancelled", "the call was cancelled before shaping");
     }
 
+    // ---- novelty ----------------------------------------------------------
+    // A unit that restates a symbol the code evidence already answered adds no new evidence. It is
+    // a novelty signal for the existing ranker: it keeps its place in its own kind's pool but ranks
+    // after the units that do carry something new, so a restatement never takes a reserved slot
+    // from the documented constraint the query was looking for. Without a content selector no unit
+    // exists, so the shipped call never reaches this step.
+    const restating =
+      request.content === undefined
+        ? new Map<string, string>()
+        : restatingUnits(knowledge.units, primaryEvidenceNames([...state.candidates.values()]));
+    const redundant = new Set(restating.keys());
+    if (request.content !== undefined && restating.size > 0) {
+      const symbols = [...new Set(restating.values())].sort((left, right) => left.localeCompare(right));
+      knowledge.novelty = `novelty:${String(restating.size)} restates ${symbols.join(", ")}`;
+      publishKnowledge();
+    }
+
     const selection = selectGroups(verified, {
       terms: intent.terms,
       primarySlots: budgets.primarySlots,
       perGroupLimit: budgets.perGroupLimit,
       textFirst: textLeading,
       knowledgeFirst: routing.knowledgeFirst,
+      ...(redundant.size === 0 ? {} : { redundant }),
     });
     // A per-kind reservation, so a pool of code matches can never consume the whole answer when the
-    // call asked for documentation or configuration. Reserved items are never displaced.
+    // call asked for documentation or configuration. Reserved items are never displaced, and a unit
+    // that only restates primary evidence never takes one.
     const reserved = selection.groups.reduce(
       (count, group) =>
-        group.knowledge === undefined ? count : count + Math.min(group.items.length, budgets.knowledgeSlots),
+        group.knowledge === undefined
+          ? count
+          : count +
+            Math.min(
+              group.items.filter((item) => !redundant.has(item.id)).length,
+              budgets.knowledgeSlots,
+            ),
       0,
     );
 
