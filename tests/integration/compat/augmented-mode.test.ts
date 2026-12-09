@@ -21,6 +21,8 @@ import { findPi, makeScratch, type Scratch } from "./support.ts";
  */
 
 const NATIVE_TOOLS = ["read", "grep", "write", "edit", "find", "ls"] as const;
+/** The host's own `find` message when `fd` is absent and the offline harness cannot download it. */
+const FIND_FD_UNAVAILABLE = "fd is not available and could not be downloaded";
 const GATE_ARMS = { features: { explore: true, recall: true, outputShaping: true } };
 const SAMPLE_TEXT = "ALPHA\nBETA_MARKER\n";
 
@@ -135,16 +137,28 @@ describe("this package in augmented mode on the real host", () => {
     for (const name of NATIVE_TOOLS) {
       const result = resultOf(run, `probe-${name}`);
       assert.ok(result, `${name} produced a result`);
-      assert.notEqual(result.isError, true, `${name} did not fail: ${text(result)}`);
       assert.equal(owner(run, name)?.path, `builtin:${name}`, `${name} is still the host's own tool`);
+      // A missing `fd` is the host's own defined outcome for `find`, so both answers are accepted.
+      if (name === "find") continue;
+      assert.notEqual(result.isError, true, `${name} did not fail: ${text(result)}`);
     }
 
     // The host's own behaviour, observed through its own tools: exact bytes, real edits, real matches.
     assert.match(text(resultOf(run, "probe-read")), /BETA_MARKER/);
     assert.match(text(resultOf(run, "probe-read-after-edit")), /ALPHA_EDITED/);
     assert.match(text(resultOf(run, "probe-grep")), /BETA_MARKER/);
-    assert.match(text(resultOf(run, "probe-find")), /native-probe\.txt/);
     assert.match(text(resultOf(run, "probe-ls")), /native-probe\.txt/);
+
+    // `find` either answers with results or fails with the host's own `fd` message, unmodified:
+    // an error with any other text (or a success without results) is a native result this package
+    // changed, so it fails here exactly as it would for the other tools.
+    const found = resultOf(run, "probe-find");
+    assert.ok(found, "find produced a result");
+    if (found.isError === true) {
+      assert.equal(text(found), FIND_FD_UNAVAILABLE);
+    } else {
+      assert.match(text(found), /native-probe\.txt/);
+    }
   });
 
   test("no same-name replacement is registered and the adapter reports what the host shows", async (t) => {
