@@ -59,17 +59,22 @@ Phases merged into `main`, each through its own pull request with its evidence r
 | O04 operation fingerprints and semantic deltas | #21 | O04 row |
 | A04 compatibility adapter and session provenance | #22 | A04 row |
 | A01 `content` selector over the knowledge provider | #23 | A01 row |
+| E01 routing steps 3-4 and novelty signals | #24 | E01 rows |
+| O05 visibility registry wired to the host events | #25 | O05 row |
+| B01 non-code fixtures and offline report | #26 | B01 row |
+| O06 incremental rendering behind its flag | #27 | O06 row |
+| B04 regression, defaults audit and release documentation | #28 | B04 row |
 
 Still open, in dependency order, with why they are not closed here:
 
 | Phase | Why open |
 |---|---|
-| O05/O06 visibility registry and incremental rendering | Needs the visibility evidence SPIKE-04 could not prove; omission stays disabled and deltas are stored but never emitted (O04 delivered the storage half). |
+| *(closed)* O05/O06 | Delivered as #25 and #27 inside the ADR-0010 claim: the registry proves only "present in the pre-request transcript", omission stays disabled, and deltas are rendered behind `features.incrementalResults` with an explicit full-recovery path. |
 | E02 selective annotation of read/grep/search matches | Requires rewriting tool results, which ADR-0003/ADR-0010 show is not additive: a hook that returns content replaces it and drops `structuredContent`. Not attempted without a host-level seam. |
 | E03/E04 prefetch and failure-aware retrieval | Both depend on prompt injection evidence that SPIKE-04 left unproven. |
 | A02 `read section`/`key` | Needs the same-name replacement mode ADR-0009 refuses on Gentle Shell today. |
-| E01 per-content-kind pools | Now unblocked by W03 + A01 and is the next natural slice; not started in this run. |
-| B02/B03/B03a paid pilots, B01 non-code fixtures, B04 release defaults | Need a fresh owner budget and attempt cap: the recorded decision is `pilot off for now`, so no paid inference ran. |
+| *(closed)* E01 | Delivered as #24 (steps 3-4 and novelty) on top of #23's per-kind pools and reserved slots. |
+| B02/B03/B03a paid pilots | Need a fresh owner budget and attempt cap: the recorded decision is `pilot off for now`, so no paid inference ran. The offline halves of B01 and B04 are delivered (#26, #28) and no default was promoted without measurement. |
 | X01-X06 (P1) | Depend on the P0 evaluation outcome above. |
 
 Slice boundaries: O01, F06, W02, E01b, P03, O03 and W03 each exceed the ~400-line work-unit guidance for a single commit. They are delivered as one pull request per phase by the owner's instruction (S2), and each PR body names the review map so the reviewer is not asked to read them blind. W03 (the knowledge provider) is the largest: the module does not stand as smaller independent units, so its PR carries a file-by-file map instead of being split.
