@@ -3,12 +3,19 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
+import type { RequestContext } from "../../contracts/workspace.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
+import {
+  gatherPrefetch,
+  prefetchFailure,
+  type PrefetchGatherResult,
+  type PrefetchOutcome,
+} from "../intelligence/prefetch/index.ts";
 import type { RecallService } from "../context/recall/service.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
@@ -33,8 +40,8 @@ import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
-import { registerPromptHook } from "./prompts/index.ts";
-import type { PromptDiagnostics } from "../policy/compose.ts";
+import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
+import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
@@ -74,7 +81,7 @@ export interface RegisterOptions {
   /** The Pi agent home; defaults to the host's `getAgentDir()`. Injected by tests. */
   agentDir?: () => string;
   /** Receives effective prompt composition diagnostics; never prompt text. */
-  onPromptDiagnostics?: (diagnostics: PromptDiagnostics) => void;
+  onPromptDiagnostics?: (diagnostics: PromptHookDiagnostics) => void;
 }
 
 interface SessionState {
@@ -94,6 +101,11 @@ interface SessionState {
   telemetry?: TelemetryRecorder;
   /** The measurements `doctor` summarizes: this session's events, bounded. */
   measurements?: MemoryTelemetrySink;
+  /**
+   * The newest prefetch decision of this session (E03). It is replaced on every turn the prompt hook
+   * observes and cleared with the session, so `doctor` never reports another session's task.
+   */
+  prefetch?: PrefetchOutcome;
   cwd: string;
   /**
    * Set by `releaseSession` once this session is released: a call that outlives its session must not
@@ -539,6 +551,49 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
     invalidated: () => mutations.take(),
   });
+
+  /**
+   * The prefetch arm's one gather (E03): the session's workspace, the textual provider, and a
+   * request context built from what the hook resolved. Nothing here writes, creates an index or
+   * reaches the structural provider, so the arm can never spend `explore`'s automatic write. A
+   * workspace that cannot be resolved is a reported failure, not an empty result: the operator has
+   * to be able to tell "nothing to prefetch" from "prefetch failed".
+   */
+  async function gatherTaskPrefetch(request: PrefetchTaskRequest): Promise<PrefetchGatherResult> {
+    const textual = textualProviders(box.state.config);
+    try {
+      const resolution = await workspaceCache.resolve(request.cwd);
+      if (resolution.status !== "resolved") {
+        return prefetchFailure(
+          `the workspace of ${request.cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        );
+      }
+      const workspace = resolution.workspace;
+      const ctx: RequestContext = {
+        workspace,
+        sessionId: request.sessionId,
+        branchId: request.branchId,
+        callId: "prefetch",
+        role: request.role,
+        modelProfile: request.modelProfile,
+        authorizedScope: {
+          readRoots: [workspace.root],
+          allowedTools: [...request.tools],
+          policyVersion: "prefetch:E03",
+        },
+        deadlineMs: request.deadlineMs,
+        signal: request.signal,
+      };
+      return await gatherPrefetch(
+        { taskText: request.taskText, ctx },
+        { ...(textual === undefined ? {} : { textual }) },
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return prefetchFailure(`the prefetch failed: ${detail}`);
+    }
+  }
+
   if (replacement.registered.includes(READ_REPLACEMENT_TOOL_NAME)) {
     // One registration, at load: the host's own `read` is superseded silently from here on.
     registerReadReplacementTool(pi, {
@@ -603,6 +658,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         ...(held.latest === undefined ? {} : { latest: held.latest }),
       };
     },
+    // The newest prefetch decision of this session; the flag and prompt state `doctor` reports
+    // come from the effective configuration, so a hook that never ran still explains itself.
+    prefetch: () => box.state.prefetch,
     cleanup: () => {
       const output = box.state.config.output;
       return cleanupRecallStore({
@@ -654,9 +712,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           config: () => box.state.config,
           features: () => box.state.config.features,
           activeTools: () => pi.getActiveTools(),
-          ...(options.onPromptDiagnostics === undefined
-            ? {}
-            : { onDiagnostics: options.onPromptDiagnostics }),
+          // E03: the arm exists for this registration; its flag and role gate decide per turn.
+          prefetch: { gather: gatherTaskPrefetch },
+          onDiagnostics: (value) => {
+            box.state.prefetch = value.prefetch;
+            options.onPromptDiagnostics?.(value);
+          },
         }).registered;
       }
     }),

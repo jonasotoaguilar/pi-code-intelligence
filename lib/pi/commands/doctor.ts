@@ -9,6 +9,10 @@ import {
 import type { IndexState } from "../../../contracts/evidence.ts";
 import type { TelemetryEvent } from "../../../contracts/telemetry.ts";
 import type { ResultVisibility } from "../../context/visibility/states.ts";
+import {
+  PREFETCH_SKIP_REASON_TEXT,
+  type PrefetchOutcome,
+} from "../../intelligence/prefetch/index.ts";
 import { summarizeTelemetry } from "../../telemetry/aggregate.ts";
 import type { IntegrationModeReport } from "../compat/mode.ts";
 import type { CompatibilityReport, SessionProvenance } from "../compat/session.ts";
@@ -109,6 +113,9 @@ export interface DoctorVisibilityState {
   latest?: { id: string; state: ResultVisibility };
 }
 
+/** Why the prefetch arm did or did not inject, for the operator reading one line. */
+export type DoctorPrefetchState = PrefetchOutcome;
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
@@ -122,6 +129,8 @@ export interface DoctorReport {
   compat?: CompatibilityReport;
   /** What the context-visibility registry holds, and the newest claim it can make. */
   visibility?: DoctorVisibilityState;
+  /** The newest prefetch decision of this session (E03). */
+  prefetch?: DoctorPrefetchState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -138,6 +147,8 @@ export interface DoctorDeps {
   metrics?(): DoctorTelemetryState | undefined;
   /** Optional: what the context-visibility registry holds, when one is recording. */
   visibility?(): DoctorVisibilityState | undefined;
+  /** Optional: the newest prefetch decision of this session, when the prompt hook observed one. */
+  prefetch?(): DoctorPrefetchState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
 }
@@ -311,6 +322,37 @@ function visibilityLine(visibility: DoctorVisibilityState): string {
   return `visibility: registry on (${parts.join(", ")}; newest claim: ${claim})`;
 }
 
+/** A report line is one line: a provider's own message is clipped rather than wrapped. */
+const MAX_PREFETCH_LINE_CHARS = 200;
+
+function prefetchLine(config: Config, prefetch: DoctorPrefetchState | undefined): string {
+  if (!config.prompts.enabled) {
+    return "prefetch: off (prompts.enabled is off; no prompt hook is registered)";
+  }
+  if (!config.features.prefetch) {
+    return "prefetch: off (features.prefetch is off; the arm is not asked)";
+  }
+  if (prefetch === undefined) {
+    return "prefetch: on (no task observed yet in this session)";
+  }
+  const decision = prefetch.decision;
+  const parts: string[] = [];
+  if (decision.status === "injected") {
+    parts.push(`injected ${String(decision.items)} locations (${String(decision.bytes)} bytes)`);
+  } else {
+    parts.push(PREFETCH_SKIP_REASON_TEXT[decision.reason]);
+    if (decision.detail !== undefined) {
+      parts.push(decision.detail);
+    }
+  }
+  parts.push(`gathers: ${String(prefetch.gathers)}, queries: ${String(prefetch.queries)}`);
+  if (prefetch.reused) {
+    parts.push("reused for this turn");
+  }
+  const line = `prefetch: on (task: ${parts.join("; ")})`;
+  return line.length <= MAX_PREFETCH_LINE_CHARS ? line : `${line.slice(0, MAX_PREFETCH_LINE_CHARS - 1)}…`;
+}
+
 /** Plain-text doctor report: package version plus one line per documented host capability. */
 export function formatDoctorReport({
   version,
@@ -322,6 +364,7 @@ export function formatDoctorReport({
   metrics,
   compat,
   visibility,
+  prefetch,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -356,6 +399,7 @@ export function formatDoctorReport({
     lines.push(visibilityLine(visibility));
   }
   if (config !== undefined) {
+    lines.push(prefetchLine(config.config, prefetch));
     lines.push(`output: ${outputLine(config.config.output)}`);
     lines.push(...telemetryLines(config, metrics, storage));
   }
@@ -398,6 +442,7 @@ interface SafeReport {
   metrics?: DoctorTelemetryState;
   compat?: CompatibilityReport;
   visibility?: DoctorVisibilityState;
+  prefetch?: DoctorPrefetchState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -449,6 +494,12 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     visibility = undefined;
   }
+  let prefetch: DoctorPrefetchState | undefined;
+  try {
+    prefetch = deps.prefetch?.();
+  } catch {
+    prefetch = undefined;
+  }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
@@ -458,6 +509,7 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(metrics === undefined ? {} : { metrics }),
     ...(compat === undefined ? {} : { compat }),
     ...(visibility === undefined ? {} : { visibility }),
+    ...(prefetch === undefined ? {} : { prefetch }),
   };
 }
 

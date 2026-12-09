@@ -2,18 +2,25 @@
  * Bounded, additive prompt composition.
  *
  * Sections are appended in one fixed order (global, role, model profile) to one namespaced
- * system-prompt section. The composer never rewrites the host's own prompt text, never includes
- * a timestamp or identifier, and never lets a missing or oversized asset fail the turn: each
- * degradation is reported and the remaining sections still apply.
+ * system-prompt section, and an optional evidence block is appended after all of them. The
+ * composer never rewrites the host's own prompt text, never rewrites a section it already
+ * composed, never includes a timestamp or identifier, and never lets a missing or oversized asset
+ * fail the turn: each degradation is reported and the remaining sections still apply.
  *
  * Guidance clauses naming a disabled feature or an inactive tool are left out, so the composed
- * text never advertises something the role cannot call. The surviving text is kept verbatim.
+ * text never advertises something the role cannot call. The surviving text is kept verbatim. The
+ * evidence block is not guidance: it is filtered by nothing, because a location that happens to
+ * contain a tool name is still the location the task asked about.
  */
 
 import type { ModelProfileResolution } from "./models.ts";
 import type { RoleResolution } from "./roles.ts";
 
 export type PromptSectionName = "global" | "role" | "model";
+
+/** Report name of the trailing evidence block; it is not a guidance section. */
+export const EVIDENCE_SECTION_NAME = "prefetch";
+export type ComposedSectionName = PromptSectionName | typeof EVIDENCE_SECTION_NAME;
 
 /** Fixed appending order; the first section is the most general. */
 export const SECTION_ORDER = ["global", "role", "model"] as const satisfies readonly PromptSectionName[];
@@ -31,6 +38,13 @@ export const MAX_PROMPT_SECTION_BYTES: Readonly<Record<PromptSectionName, number
   model: 2048,
 };
 
+/**
+ * Hard bound of the trailing evidence block. It is deliberately larger than the prefetch arm's own
+ * byte cap (`lib/intelligence/prefetch/caps.ts`), so the block that arm renders always fits: this
+ * bound only stops a caller that hands the composer something larger.
+ */
+export const MAX_EVIDENCE_SECTION_BYTES = 2048;
+
 export type SectionAsset =
   | { status: "loaded"; text: string }
   | { status: "missing" | "unreadable" | "skipped"; reason: string };
@@ -42,11 +56,16 @@ export interface PromptCapabilities {
 
 export interface ComposeInput {
   sections: Partial<Record<PromptSectionName, SectionAsset>>;
+  /**
+   * A trailing block appended after every guidance section, in the one fixed order above. It is
+   * never reordered and never merged into a guidance section, so the guidance bytes stay a prefix.
+   */
+  evidence?: SectionAsset;
   capabilities: PromptCapabilities;
 }
 
 export interface ComposeSectionReport {
-  name: PromptSectionName;
+  name: ComposedSectionName;
   status: "applied" | "omitted";
   /** Bytes actually appended, or the filtered size of an oversized section that was omitted. */
   bytes: number;
@@ -155,6 +174,28 @@ export function composePromptSections(input: ComposeInput): PromptComposition {
 
     texts.push(filtered.text);
     reports.push({ name, status: "applied", bytes, omittedClauses: filtered.omitted });
+  }
+
+  const evidence = input.evidence;
+  if (evidence !== undefined) {
+    if (evidence.status !== "loaded") {
+      reports.push({ name: EVIDENCE_SECTION_NAME, status: "omitted", bytes: 0, reason: evidence.reason });
+    } else {
+      const bytes = byteLength(evidence.text);
+      if (evidence.text.length === 0) {
+        reports.push({ name: EVIDENCE_SECTION_NAME, status: "omitted", bytes: 0, reason: "no evidence to append" });
+      } else if (bytes > MAX_EVIDENCE_SECTION_BYTES) {
+        reports.push({
+          name: EVIDENCE_SECTION_NAME,
+          status: "omitted",
+          bytes,
+          reason: `evidence exceeds the ${MAX_EVIDENCE_SECTION_BYTES}-byte section bound`,
+        });
+      } else {
+        texts.push(evidence.text);
+        reports.push({ name: EVIDENCE_SECTION_NAME, status: "applied", bytes });
+      }
+    }
   }
 
   const content = texts.join("\n\n");

@@ -66,8 +66,10 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     value: false,
     status: "off-until-gate",
     evidence:
-      "E03 has no implementation; prefetch depends on prompt injection evidence SPIKE-04 left unproven " +
-      "(ADR-0010) and stays past the gate (plan §12). No runtime path reads this key",
+      "E03 is delivered behind this key: the prompt hook gathers bounded evidence for the paths and symbols a task " +
+      "names, at most once per task, and appends it as a trailing prompt section after the guidance sections. It ships " +
+      "off because nothing has measured its cost or its effect on a model's first action (owner decision: pilot off " +
+      "for now), and no default reaches the model unmeasured",
   },
   "features.failureRetrieval": {
     value: false,
