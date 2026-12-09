@@ -54,20 +54,56 @@ async function noProcessesWithin(marker: string, timeoutMs: number): Promise<str
   return found;
 }
 
-/** Starts the CLI and sends SIGTERM after `killAfterMs`; resolves on exit either way. */
-async function runAndInterrupt(
+/**
+ * A loaded machine may take a while to reach an observable state, but it must reach it: these are
+ * bounded deadlines for a condition, never a delay the case relies on for synchronization.
+ */
+const OBSERVE_DEADLINE_MS = 60_000;
+/** Reaping a killed process tree is prompt; the deadline only absorbs a slow, loaded machine. */
+const REAP_DEADLINE_MS = 8_000;
+
+interface InterruptedRun {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  /** True when the CLI reported the phase before it exited. */
+  readonly observed: boolean;
+  readonly output: string;
+}
+
+/**
+ * Starts the CLI and sends SIGTERM as soon as it reports it is working, so the interruption lands
+ * inside the run. A fixed delay would instead depend on machine load: on a busy machine it can
+ * expire before the CLI starts, and the case would then interrupt nothing.
+ */
+async function interruptWhileWorking(
   args: readonly string[],
   cwd: string,
-  killAfterMs: number,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  const child = spawn("codegraph", [...args], { cwd, stdio: "ignore" });
+  phase: RegExp,
+): Promise<InterruptedRun> {
+  const child = spawn("codegraph", [...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  let signalled = false;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
     child.on("exit", (code, signal) => resolveExit({ code, signal }));
   });
-  const timer = setTimeout(() => child.kill("SIGTERM"), killAfterMs);
+  const observe = (chunk: Buffer): void => {
+    output = `${output}${chunk.toString()}`.slice(-4_000);
+    if (!signalled && phase.test(output)) {
+      signalled = true;
+      child.kill("SIGTERM");
+    }
+  };
+  child.stdout?.on("data", observe);
+  child.stderr?.on("data", observe);
+  const timer = setTimeout(() => {
+    if (!signalled) {
+      signalled = true;
+      child.kill("SIGKILL");
+    }
+  }, OBSERVE_DEADLINE_MS);
   const result = await exited;
   clearTimeout(timer);
-  return result;
+  return { ...result, observed: phase.test(output), output };
 }
 
 before(async () => {
@@ -140,15 +176,19 @@ test("status accepts a positional project path while query-family commands requi
 
 test("an interrupted index leaves no process, and a later index recovers the checkpoint", { skip }, async () => {
   assert.ok(large !== undefined, "large fixture was not created");
-  const interrupted = await runAndInterrupt(["index", large.root], large.root, 80);
+  const interrupted = await interruptWhileWorking(["index", large.root], large.root, /Parsing code/);
+  assert.ok(
+    interrupted.observed,
+    `the index never reported that it was working within ${String(OBSERVE_DEADLINE_MS)}ms: ${interrupted.output}`,
+  );
   assert.ok(
     interrupted.signal !== null || interrupted.code === 0,
     `interrupted index ended without a signal and with exit ${String(interrupted.code)}`,
   );
 
-  // The assertion is unchanged (no process may survive); the window only gives a loaded machine
-  // more time to reap the killed tree before we call it a leftover.
-  const leftovers = await noProcessesWithin(large.root, 8_000);
+  // The assertion is unchanged (no process may survive); the deadline only gives a loaded machine
+  // time to reap the killed tree before we call it a leftover.
+  const leftovers = await noProcessesWithin(large.root, REAP_DEADLINE_MS);
   assert.deepEqual(leftovers, [], `cancellation left processes behind: ${leftovers.join(" | ")}`);
 
   const recovery = await runCodegraph(["index", large.root], { cwd: large.root });

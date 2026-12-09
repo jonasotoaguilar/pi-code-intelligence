@@ -257,7 +257,6 @@ test("a wall-clock abort stops a real host that is executing a tool", async (t) 
   const root = newScratch("pi-bench-host-wall-");
   const task = pilotTask("no-result", { maxTurns: 50, wallTimeMs: 1_500 });
 
-  const startedAt = Date.now();
   const result = await runHostPilot(
     {
       scratch: root,
@@ -268,48 +267,67 @@ test("a wall-clock abort stops a real host that is executing a tool", async (t) 
     },
     runtime,
   );
-  const elapsedMs = Date.now() - startedAt;
 
   const cell = result.summary.cells[0];
   const capture = result.launches[0];
   assert.ok(cell !== undefined && capture !== undefined);
-  assert.equal(cell.outcome, "wall-clock-limit");
-  // A host that settles later than the kill window is escalated, which is the designed path; on a
-  // loaded machine that escalation is legitimate. Only any other error means the abort was lost.
+
+  // A real host has two legitimate outcomes at the wall-clock limit, and this case asserts the
+  // contract of each one instead of a property that depends on machine load:
+  //  - clean abort: within the runner's kill window the host drops the running tool, delivers
+  //    "Command aborted", settles with `aborted: true` and still answers `get_session_stats`;
+  //  - escalated kill: on a loaded machine the bash tool and the abort handling contend for CPU
+  //    until that window expires, so the runner kills the host and reports the documented notice.
+  //    The kill can preempt the tool result, the aborted settle and the stats response, so that
+  //    outcome does not require them; the escalation is just the way the run stopped at the limit.
   const KILL_NOTICE = "the host did not stop after the wall-clock abort; it was killed";
-  assert.deepEqual(
-    cell.errors.filter((error) => error !== KILL_NOTICE),
-    [],
-    "only the documented kill escalation may be reported",
-  );
-  assert.ok(elapsedMs < 20_000, `the run took ${String(elapsedMs)}ms`);
-  assert.equal(cell.metrics.commandExecutions, 1);
+  const killed = cell.errors.includes(KILL_NOTICE);
+
+  // Contract of both outcomes: the wall timer stopped the run, its abort was sent to the host, the
+  // bash command really ran, and nothing but the documented escalation was reported.
+  assert.equal(cell.outcome, "wall-clock-limit");
+  if (killed) {
+    assert.deepEqual(cell.errors, [KILL_NOTICE], "an escalated run reports the kill and nothing else");
+  } else {
+    assert.deepEqual(cell.errors, [], "a host that stopped on the abort reports no error");
+  }
   assert.ok(
     capture.sends.some(
       (command) =>
         (command as { type?: string }).type === "abort" && (command as { id?: string }).id === "abort-wall",
     ),
+    "the wall timer sent the abort to the host",
   );
-  const abortResponse = responseFor(capture.records, "abort");
-  if (abortResponse !== undefined) {
-    assert.equal(abortResponse["success"], true);
-  }
-  const settledRecord = recordsOfType(capture.records, "agent_settled")[0];
-  if (settledRecord !== undefined) {
-    assert.equal(settledRecord["aborted"], true);
-  } else {
-    // A host that outlived the kill window never settles; the runner killed it, and stopping the
-    // run at the wall limit is the contract, so that case is accepted when the kill is reported.
-    assert.ok(cell.errors.includes(KILL_NOTICE), "a host without an aborted settle must have been killed");
-  }
+  assert.equal(cell.metrics.commandExecutions, 1);
+  assert.equal(result.summary.exitCode, 0);
+
+  // Whatever the host recorded before it stopped must be the aborted run: a recorded tool result is
+  // the interrupted bash call and a recorded settle is an aborted one. A record is only missing
+  // when the kill preempted it.
   const ended = recordsOfType(capture.records, "tool_execution_end").find(
     (record) => record["toolName"] === "bash",
   );
-  assert.equal(ended?.["isError"], true);
-  const content = (ended?.["result"] as { content?: Array<{ text?: string }> } | undefined)?.content;
-  assert.equal(content?.[0]?.text, "Command aborted");
-  assert.equal(responseFor(capture.records, "get_session_stats")?.["success"], true);
-  assert.equal(result.summary.exitCode, 0);
+  if (ended !== undefined) {
+    assert.equal(ended["isError"], true, "the interrupted bash call is reported as an error");
+    const content = (ended["result"] as { content?: Array<{ text?: string }> } | undefined)?.content;
+    assert.equal(content?.[0]?.text, "Command aborted");
+  }
+  const settledRecord = recordsOfType(capture.records, "agent_settled")[0];
+  if (settledRecord !== undefined) {
+    assert.equal(settledRecord["aborted"], true, "the settle of a stopped run is an aborted one");
+  }
+  const abortResponse = responseFor(capture.records, "abort");
+  if (abortResponse !== undefined) {
+    assert.equal(abortResponse["success"], true, "the host accepted the abort command it answered");
+  }
+
+  if (!killed) {
+    // Clean outcome: every part of the abort contract must be present.
+    assert.ok(abortResponse !== undefined, "a host that stopped on the abort answered it");
+    assert.ok(settledRecord !== undefined, "a host that stopped on the abort settled the run");
+    assert.ok(ended !== undefined, "a host that stopped on the abort delivered the tool result");
+    assert.equal(responseFor(capture.records, "get_session_stats")?.["success"], true);
+  }
 });
 
 test("the kill escalation stops a host that ignores the abort", async (t) => {

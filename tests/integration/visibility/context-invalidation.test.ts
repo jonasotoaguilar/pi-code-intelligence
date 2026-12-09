@@ -110,11 +110,18 @@ describe("(d) visibility after parallel calls, compaction, branch changes and pr
     assert.equal(providerRequests(records).length, 2);
 
     const results = events(records, "tool_result");
+    // These records arrive in Pi's completion order for the batch, not in call order: the parallel
+    // executor emits each execution end as its own call finishes, so on a loaded machine the second
+    // read can be announced first. The batch guarantees that both calls are delivered with their
+    // own result, while the transcript keeps the call order (asserted below).
     assert.deepEqual(
-      results.map((record) => record.toolCallId),
+      results.map((record) => record.toolCallId).sort(),
       ["call-alpha", "call-beta"],
       "both calls of the batch are executed and delivered",
     );
+    const textById = new Map(results.map((record) => [record.toolCallId, record.text ?? ""]));
+    assert.match(textById.get("call-alpha") ?? "", /ALPHA_MARKER/, "the alpha call carries the alpha result");
+    assert.match(textById.get("call-beta") ?? "", /BETA_MARKER/, "the beta call carries the beta result");
     const second = recordsForRequest(records, 2, "context")[0];
     assert.deepEqual(roles(second), ["user", "assistant", "toolResult", "toolResult"]);
     assert.deepEqual(toolCallIds(requestAt(records, 2)), ["call-alpha", "call-beta"]);
