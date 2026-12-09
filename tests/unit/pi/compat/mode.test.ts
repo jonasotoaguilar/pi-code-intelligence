@@ -167,3 +167,50 @@ test("the package's own unique names never count as a replacement", () => {
   assert.deepEqual(report.replaced, []);
   assert.deepEqual(report.preserved, []);
 });
+
+/* -------------------------------------------------------------------------- */
+/* The pre-registration gate's decision travels with the mode report           */
+/* -------------------------------------------------------------------------- */
+
+test("a declined gate is named in the reason, not left looking like an accident", () => {
+  const report = reportIntegrationMode(hostWith(nativeHost()), REPLACEMENT, {
+    status: "declined",
+    reason: "Gentle Shell markers are set (PI_PROGRAM_STATUS_APP) and GENTLE_PI_QUIET_TOOLS is not 0",
+    registered: [],
+    skipped: [
+      { name: "read", reason: "Gentle Shell markers are set (PI_PROGRAM_STATUS_APP) and GENTLE_PI_QUIET_TOOLS is not 0" },
+      { name: "grep", reason: "grep is not replaced in this slice" },
+    ],
+  });
+
+  assert.equal(report.mode, "augmented");
+  assert.equal(report.replacement?.status, "declined");
+  assert.deepEqual(report.replacement?.registered, []);
+  assert.match(report.reason, /registered no same-name tool/);
+  assert.match(report.reason, /the pre-registration gate declined registration \(Gentle Shell markers are set/);
+});
+
+test("a settled gate reports what registered and what stayed native", () => {
+  const host = hostWith([
+    { name: "read", path: OWN_EXTENSION },
+    { name: "grep", path: "builtin:grep" },
+    ...PACKAGE_TOOL_NAMES.map((name) => ({ name, path: OWN_EXTENSION })),
+  ]);
+  const report = reportIntegrationMode(host, REPLACEMENT, {
+    status: "allowed",
+    reason: "no Gentle Shell marker is set, so no same-name registrar is expected",
+    registered: ["read"],
+    skipped: [{ name: "grep", reason: "grep is not replaced in this slice" }],
+  });
+
+  assert.equal(report.mode, "replacement");
+  assert.deepEqual(report.replaced, ["read"]);
+  assert.equal(report.replacement?.status, "allowed");
+  assert.deepEqual(report.replacement?.registered, ["read"]);
+  assert.equal(report.replacement?.skipped[0]?.name, "grep");
+});
+
+test("a mode that asks for no replacement reports no gate decision at all", () => {
+  const report = reportIntegrationMode(hostWith(nativeHost()), AUGMENTED);
+  assert.equal(report.replacement, undefined);
+});

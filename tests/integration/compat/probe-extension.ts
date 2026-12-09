@@ -23,6 +23,12 @@ import Type from "typebox";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 
+import type { Config } from "../../../contracts/config.ts";
+import {
+  planReplacementRegistration,
+  replacementGateReport,
+  type ReplacementRegistrationPlan,
+} from "../../../lib/pi/compat/replacement-gate.ts";
 import {
   readCompatibilityReport,
   type CompatibilityReport,
@@ -137,6 +143,19 @@ export function recallIdOf(text: string): string | undefined {
 }
 
 /**
+ * The replacement plan this child process would decide, from the same loaded configuration and its
+ * own environment.
+ *
+ * The probe reports it so a case can assert *why* a configured replacement was or was not claimed:
+ * the decision itself is pure over configuration and environment, while the registration it allows
+ * is proven separately by who owns the name in the tool inventory. Without this, a `replacement`
+ * mode report can only say "no same-name tool was registered", not which gate reason produced that.
+ */
+function replacementPlanOf(config: Pick<Config, "integration">): ReplacementRegistrationPlan {
+  return planReplacementRegistration(config.integration, process.env);
+}
+
+/**
  * Reads the compatibility report exactly as the extension composition does: the effective
  * configuration from the host's own agent home, and the role/model signals the host reports.
  */
@@ -158,11 +177,13 @@ function compatOf(
               ...(modelId === undefined ? {} : { modelId }),
             },
           };
+    const gate = replacementGateReport(replacementPlanOf(loaded.config));
     return readCompatibilityReport({
       host: pi,
       config: loaded.config,
       cwd: ctx.cwd,
       home: agentDir,
+      ...(gate === undefined ? {} : { replacement: gate }),
       ...(signal === undefined ? {} : { signal }),
     });
   } catch {

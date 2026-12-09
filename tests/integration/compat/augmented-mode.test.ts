@@ -13,7 +13,9 @@ import { findPi, makeScratch, type Scratch } from "./support.ts";
  * The host's own `read`, `grep`, `write`, `edit`, `find` and `ls` must behave exactly as the host
  * defines, no same-name replacement may be registered, and the compatibility adapter's reported
  * mode must be the one the host actually shows. A configured `replacement` then proves the adapter
- * refuses to claim it when no same-name tool was registered (ADR-0009).
+ * claims it only when this package really registered the name (ADR-0012): the gate allows in one
+ * child and declines in another, and each child is given the environment that decides it instead of
+ * inheriting this machine's.
  *
  * The native half needs only the installed Pi host; the overlay/child case writes the sources
  * Gentle Shell's launcher would read. The suites that read the Gentle Shell checkout keep their
@@ -189,36 +191,86 @@ describe("this package in augmented mode on the real host", () => {
     assert.equal(report.identity.modelProfile.profile, "universal");
   });
 
-  test("a configured replacement is not claimed when no same-name tool was registered", async (t) => {
+  /**
+   * The gate is decided from the child's environment, so each child here gets an explicit one:
+   * an inherited `PI_PROGRAM_STATUS_APP` would make the answer depend on the machine that runs the
+   * suite (this session runs inside Gentle Shell; a CI runner does not).
+   */
+  test("a configured replacement is claimed only when this package really registered the name", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
-    const run = await runCase({
-      label: "replacement-refused",
+    const replacementConfig = {
+      integration: { mode: "replacement", replaceTools: ["read", "grep"] },
+      features: GATE_ARMS.features,
+    };
+    const readPlan: CompatProbePlan = {
+      steps: [{ calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "read" }] }],
+      finalText: "replacement decision complete",
+    };
+
+    /** No Gentle Shell marker: the gate settles, so the requested replacement really happens. */
+    const settled = await runCase({
+      label: "replacement-allowed",
       wiring: true,
-      config: {
-        integration: { mode: "replacement", replaceTools: ["read", "grep"] },
-        features: GATE_ARMS.features,
-      },
+      config: replacementConfig,
+      env: { PI_PROGRAM_STATUS_APP: undefined, GENTLE_PI_QUIET_TOOLS: "0" },
       prepare: ({ workDir }) => writeFileSync(join(workDir, "seed.txt"), SAMPLE_TEXT, "utf8"),
-      plan: {
-        steps: [{ calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "read" }] }],
-        finalText: "replacement refused",
-      },
+      plan: readPlan,
     });
-    assertStarted(run);
+    assertStarted(settled);
+
+    // The registration is proven by ownership, not by configuration.
+    assert.equal(owner(settled, "read")?.path, PROBE_EXTENSION, "this package owns read");
+    assert.deepEqual(owner(settled, "read")?.parameterKeys, ["key", "limit", "offset", "path", "section"]);
+    assert.equal(owner(settled, "grep")?.path, "builtin:grep", "grep is requested but left native");
+    assert.equal(text(resultOf(settled, "probe-read")), SAMPLE_TEXT, "the replacement's own read answered");
+
+    const allowed = compat(settled);
+    assert.equal(allowed.mode.configured, "replacement");
+    assert.equal(allowed.mode.mode, "replacement");
+    assert.deepEqual(allowed.mode.replaced, ["read"]);
+    assert.ok(allowed.mode.preserved.includes("grep"), `grep stays native: ${allowed.mode.preserved.join(",")}`);
+    assert.equal(allowed.mode.replacement?.status, "allowed");
+    assert.deepEqual(allowed.mode.replacement?.registered, ["read"]);
+    assert.deepEqual(allowed.mode.replacement?.skipped.map((entry) => entry.name), ["grep"]);
+    assert.match(
+      allowed.mode.replacement?.skipped[0]?.reason ?? "",
+      /^grep is not replaced in this slice: the host's grep streams ripgrep/,
+    );
+
+    /** A Gentle Shell marker with quiet tools not disabled: the gate declines and nothing registers. */
+    const declined = await runCase({
+      label: "replacement-declined",
+      wiring: true,
+      config: replacementConfig,
+      env: { PI_PROGRAM_STATUS_APP: "gentle-shell", GENTLE_PI_QUIET_TOOLS: undefined },
+      prepare: ({ workDir }) => writeFileSync(join(workDir, "seed.txt"), SAMPLE_TEXT, "utf8"),
+      plan: readPlan,
+    });
+    assertStarted(declined);
+    assert.doesNotMatch(declined.outcome.stderr, /conflicts with/);
 
     // The host started and its own read still ran: nothing took the name over.
-    assert.equal(owner(run, "read")?.path, "builtin:read");
-    assert.equal(owner(run, "grep")?.path, "builtin:grep");
-    assert.match(text(resultOf(run, "probe-read")), /BETA_MARKER/);
+    assert.equal(owner(declined, "read")?.path, "builtin:read");
+    assert.deepEqual(owner(declined, "read")?.parameterKeys, ["limit", "offset", "path"]);
+    assert.equal(owner(declined, "grep")?.path, "builtin:grep");
+    assert.match(text(resultOf(declined, "probe-read")), /BETA_MARKER/);
 
-    const report = compat(run);
+    const report = compat(declined);
     assert.equal(report.mode.configured, "replacement");
     assert.equal(report.mode.mode, "augmented", "replacement is never claimed from configuration alone");
     assert.deepEqual(report.mode.replaced, []);
+    assert.equal(report.mode.replacement?.status, "declined");
+    assert.deepEqual(report.mode.replacement?.registered, []);
+    // One diagnostic naming the reason and both ways to proceed (ADR-0012, decision 2).
+    assert.match(
+      declined.outcome.stderr,
+      /code-intelligence: same-name replacement was requested for read, grep; the pre-registration gate declined: Gentle Shell markers are set \(PI_PROGRAM_STATUS_APP\) and GENTLE_PI_QUIET_TOOLS is not 0, so Gentle Shell quiet tools are expected to register the same names\. No same-name tool was registered\. Set GENTLE_PI_QUIET_TOOLS=0 to disable Gentle Shell quiet tools, or keep integration\.mode "augmented"\./,
+    );
     assert.match(report.mode.reason, /replacement was requested for read, grep/);
     assert.match(report.mode.reason, /registered no same-name tool/);
+    assert.match(report.mode.reason, /the pre-registration gate declined registration/);
   });
 
   test("overlay and child provenance is recorded on the session", async (t) => {
