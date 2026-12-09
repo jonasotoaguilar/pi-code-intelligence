@@ -16,11 +16,13 @@ import {
   type DoctorStorageState,
 } from "./commands/doctor.ts";
 import { loadConfig } from "./config/load.ts";
+import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { registerPromptHook } from "./prompts/index.ts";
 import type { PromptDiagnostics } from "../policy/compose.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
+import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
 import { createRepositoryTelemetrySink } from "../telemetry/sinks.ts";
@@ -56,6 +58,11 @@ interface SessionState {
   /** Local-only measurement of this session; absent when telemetry is off or the store failed. */
   telemetry?: TelemetryRecorder;
   cwd: string;
+  /**
+   * Set by `releaseSession` once this session is released: a call that outlives its session must not
+   * write a measurement into the store that was just closed.
+   */
+  released?: boolean;
 }
 
 /** The session the handlers and the registered tool read; one box per registration. */
@@ -178,7 +185,7 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
   state.store = opened.runtime;
   state.storage = { status: "opened" };
   if (telemetryRequested) {
-    state.telemetry = openTelemetry(loaded.config, opened.runtime, sessionIdOf(ctx), ctx.cwd);
+    state.telemetry = openTelemetry(loaded.config, opened.runtime, sessionIdOf(ctx), ctx.cwd, () => state.released === true);
   }
   return state;
 }
@@ -193,11 +200,21 @@ function openTelemetry(
   runtime: RecallRuntime,
   sessionId: string,
   cwd: string,
+  released: () => boolean,
 ): TelemetryRecorder {
+  const sink = createRepositoryTelemetrySink(runtime.storage.telemetry, {
+    scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
+  });
   return createTelemetryRecorder({
-    sink: createRepositoryTelemetrySink(runtime.storage.telemetry, {
-      scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
-    }),
+    // A call can outlive its session: once released, its measurement is dropped here instead of
+    // being written into the store that session already closed. The call reports its own result.
+    sink: {
+      write: (event): void => {
+        if (!released()) {
+          sink.write(event);
+        }
+      },
+    },
     enabled: config.telemetry.enabled,
     includeSource: config.telemetry.includeSource,
     includePrompts: config.telemetry.includePrompts,
@@ -255,12 +272,84 @@ async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
   }
 }
 
+/**
+ * Releases what a session start opened. A start that arrives without a preceding shutdown (a
+ * reload in the same process) must not abandon the open store: only resources this session opened
+ * are closed, and the ephemeral bytes are purged exactly as a shutdown purges them (W-03).
+ */
+function releaseSession(box: SessionBox): void {
+  try {
+    // Everything the recorder still holds is written before the store closes.
+    box.state.telemetry?.flush();
+  } catch {
+    // A measurement that cannot be written is lost, never a release failure.
+  }
+  // From here on the store is going away: a call still in flight writes no measurement into it.
+  box.state.released = true;
+  try {
+    box.state.store?.close();
+  } catch {
+    // The session is ending; a store that already failed to close needs no second attempt.
+  }
+  box.state = idleState();
+}
+
+/**
+ * The plan for one tool call (A-11): the arm must be on in this session and the host must report its
+ * tool allowlist, read once and validated. Everything the call uses later — the tool set, the
+ * providers and the role/profile — is captured here from the session that authorized it, so a
+ * reload during the call can neither widen nor swap them; unknown means denied.
+ */
+function explorePlan(
+  state: SessionState,
+  host: Pick<ExtensionAPI, "getActiveTools">,
+): ExplorePlan {
+  if (state.features.explore !== true) {
+    return {
+      status: "denied",
+      denial: { code: "feature-off", reason: "the explore arm is off in this session; no backend call was made" },
+    };
+  }
+  const read = readActiveTools(host);
+  if (read.status === "unknown") {
+    return { status: "denied", denial: { code: "authorization-unknown", reason: read.detail } };
+  }
+  return {
+    status: "authorized",
+    tools: Object.freeze([...read.tools]),
+    providers: {
+      structural: structuralProviders(state.config),
+      textual: textualProviders(state.config),
+      lazyIndex: true,
+      lazyIndexMs: EXPLORE_LAZY_INDEX_MS,
+    },
+    defaults: { role: state.config.roles.default, modelProfile: state.config.modelProfiles.default },
+  };
+}
+
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
   const agentDir = options.agentDir ?? getAgentDir;
   const box: SessionBox = { state: idleState() };
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let promptHookRegistered = false;
+  /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
+  let lifecycle: Promise<void> = Promise.resolve();
+
+  /**
+   * Runs one session step after the previous one settled. Overlapping starts therefore open, release
+   * and close stores in sequence: every store opened is closed exactly once, and a shutdown that
+   * arrives during a pending start closes the store that start opens.
+   */
+  function serialized(step: () => Promise<void>): Promise<void> {
+    const next = lifecycle.then(step, step);
+    // The queue survives a failing step; the caller still sees the failure, as it did before.
+    lifecycle = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   registerDoctorCommand(pi, {
     features: () => box.state.features,
@@ -268,73 +357,53 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     explore: () => exploreState(box),
   });
 
-  pi.on("session_start", async (_event, ctx) => {
-    try {
-      box.state = await openSession(ctx as unknown as SessionContextLike, agentDir());
-    } catch {
-      // A session that cannot be prepared keeps native behavior: nothing is registered.
-      box.state = idleState((ctx as unknown as SessionContextLike).cwd);
-    }
-    if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
-      // Read through the live box, so a store closed at shutdown answers `unavailable`.
-      recallToolRegistered = registerRecallTool(pi, {
-        recallService: () => recallServiceOf(box.state),
-        telemetry: () => box.state.telemetry,
-      }).registered;
-    }
-    if (box.state.features.explore === true && !exploreToolRegistered) {
-      const workspaceCache = new Map<string, Promise<WorkspaceResolution>>();
-      exploreToolRegistered = registerExploreTool(pi, {
-        providers: () => ({
-          structural: structuralProviders(box.state.config),
-          textual: textualProviders(box.state.config),
-          lazyIndex: true,
-          lazyIndexMs: EXPLORE_LAZY_INDEX_MS,
-        }),
-        resolveWorkspace: (cwd) => {
-          const cached = workspaceCache.get(cwd);
-          if (cached !== undefined) {
-            return cached;
-          }
-          const pending = resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
-          workspaceCache.set(cwd, pending);
-          return pending;
-        },
-        allowedTools: () => pi.getActiveTools(),
-        defaults: () => ({
-          role: box.state.config.roles.default,
-          modelProfile: box.state.config.modelProfiles.default,
-        }),
-        telemetry: () => box.state.telemetry,
-      }).registered;
-    }
-    if (box.state.config.prompts.enabled && !promptHookRegistered) {
-      promptHookRegistered = registerPromptHook(pi, {
-        enabled: () => box.state.config.prompts.enabled,
-        config: () => box.state.config,
-        features: () => box.state.config.features,
-        activeTools: () => pi.getActiveTools(),
-        ...(options.onPromptDiagnostics === undefined
-          ? {}
-          : { onDiagnostics: options.onPromptDiagnostics }),
-      }).registered;
-    }
-  });
+  pi.on("session_start", (_event, ctx) =>
+    serialized(async () => {
+      releaseSession(box);
+      try {
+        box.state = await openSession(ctx as unknown as SessionContextLike, agentDir());
+      } catch {
+        // A session that cannot be prepared keeps native behavior: nothing is registered.
+        box.state = idleState((ctx as unknown as SessionContextLike).cwd);
+      }
+      if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
+        // Read through the live box, so a store closed at shutdown answers `unavailable`.
+        recallToolRegistered = registerRecallTool(pi, {
+          recallService: () => recallServiceOf(box.state),
+          telemetry: () => box.state.telemetry,
+        }).registered;
+      }
+      if (box.state.features.explore === true && !exploreToolRegistered) {
+        const workspaceCache = new Map<string, Promise<WorkspaceResolution>>();
+        exploreToolRegistered = registerExploreTool(pi, {
+          resolveWorkspace: (cwd) => {
+            const cached = workspaceCache.get(cwd);
+            if (cached !== undefined) {
+              return cached;
+            }
+            const pending = resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
+            workspaceCache.set(cwd, pending);
+            return pending;
+          },
+          authorization: () => explorePlan(box.state, pi),
+          telemetry: () => box.state.telemetry,
+        }).registered;
+      }
+      if (box.state.config.prompts.enabled && !promptHookRegistered) {
+        promptHookRegistered = registerPromptHook(pi, {
+          enabled: () => box.state.config.prompts.enabled,
+          config: () => box.state.config,
+          features: () => box.state.config.features,
+          activeTools: () => pi.getActiveTools(),
+          ...(options.onPromptDiagnostics === undefined
+            ? {}
+            : { onDiagnostics: options.onPromptDiagnostics }),
+        }).registered;
+      }
+    }),
+  );
 
-  pi.on("session_shutdown", () => {
-    try {
-      // Everything the recorder still holds is written before the store closes.
-      box.state.telemetry?.flush();
-    } catch {
-      // A measurement that cannot be written is lost, never a shutdown failure.
-    }
-    try {
-      box.state.store?.close();
-    } catch {
-      // The session is ending; a store that already failed to close needs no second attempt.
-    }
-    box.state = idleState();
-  });
+  pi.on("session_shutdown", () => serialized(async () => releaseSession(box)));
 
   registerBashResultHook(pi, {
     features: () => ({
