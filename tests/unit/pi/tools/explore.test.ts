@@ -212,6 +212,238 @@ describe("explore tool", () => {
     });
   });
 
+  test("a denied authorization stops the call before the workspace and every provider", async () => {
+    const calls: string[] = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      calls.push("open");
+      return await originalOpen(ctx);
+    };
+    let resolved = 0;
+    let decisions = 0;
+    const tool = createExploreTool({
+      ...deps({
+        structural,
+        resolveWorkspace: async (cwd: string) => {
+          resolved += 1;
+          return { status: "resolved" as const, workspace: { id: "ws-explore-tool", root: cwd } };
+        },
+      }),
+      authorization: () => {
+        decisions += 1;
+        return {
+          status: "denied" as const,
+          denial: { code: "authorization-unknown", reason: "the host reported no authorization for this call" },
+        };
+      },
+    }) as unknown as Registered;
+
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const structured = outcome["structuredContent"] as ExploreResult;
+    const text = (outcome["content"] as Array<{ text: string }>)[0]?.text ?? "";
+
+    assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+    assert.match(text, /^Denied: the host reported no authorization for this call$/m);
+    assert.equal(decisions, 1, "the authorization is decided once per call");
+    assert.equal(resolved, 0, "the authorization runs before the workspace is resolved");
+    assert.deepEqual(calls, [], "the authorization runs before any provider is opened");
+  });
+
+  test("an authorization that throws denies instead of authorizing the call", async () => {
+    const tool = createExploreTool({
+      ...deps(),
+      authorization: () => {
+        throw new Error("no policy is available");
+      },
+    }) as unknown as Registered;
+
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const structured = outcome["structuredContent"] as ExploreResult;
+
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:guard-failed"]);
+    assert.deepEqual(structured.coverage.providers, []);
+  });
+
+  test("an authorization that returns no validated tool list denies the call", async () => {
+    const tool = createExploreTool({
+      ...deps(),
+      authorization: () => ({ status: "authorized", tools: new Set(["read"]) }) as never,
+    }) as unknown as Registered;
+
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const structured = outcome["structuredContent"] as ExploreResult;
+
+    assert.equal(structured.outcome, "denied");
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+  });
+
+  test("without an authorization the call keeps its existing allowedTools behavior", async () => {
+    const tool = createExploreTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.notEqual((outcome["structuredContent"] as ExploreResult).outcome, "denied");
+  });
+
+  test("a sparse authorization list is denied before workspace resolution", async () => {
+    const tool = createExploreTool({
+      ...deps({
+        resolveWorkspace: async () => {
+          assert.fail("workspace reached");
+        },
+      }),
+      authorization: () => ({ status: "authorized", tools: Array<string>(1) }) as never,
+    }) as unknown as Registered;
+
+    const result = await tool.execute("probe", { query: "needle" }, undefined, undefined, toolContext(fixture.root));
+    const structured = result["structuredContent"] as ExploreResult;
+
+    assert.equal(structured.outcome, "denied");
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+  });
+
+  test("mutating the authorization list after the decision does not change the call", async () => {
+    const tools = ["read", "explore"];
+    const seen: Array<readonly string[]> = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      seen.push(ctx.authorizedScope.allowedTools);
+      return await originalOpen(ctx);
+    };
+    let releaseResolution: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      releaseResolution = resolve;
+    });
+    const tool = createExploreTool({
+      ...deps({
+        structural,
+        resolveWorkspace: async (cwd: string) => {
+          await held;
+          return { status: "resolved" as const, workspace: { id: "ws-explore-tool", root: cwd } };
+        },
+      }),
+      authorization: () => ({
+        status: "authorized",
+        tools,
+        providers: { structural },
+        defaults: { role: "worker", modelProfile: "universal" },
+      }),
+    }) as unknown as Registered;
+
+    const pending = tool.execute("probe", { query: "needle" }, undefined, undefined, toolContext(fixture.root));
+    // The caller keeps its own array; changing it must not reach the call already in flight.
+    tools[0] = "write";
+    tools.push("bash");
+    releaseResolution();
+    const result = await pending;
+
+    assert.equal((result["structuredContent"] as ExploreResult).outcome, "empty");
+    assert.deepEqual(seen[0], ["read", "explore"]);
+  });
+
+  test("only own indexes are tool permissions", async () => {
+    // A hole that inherits a value from the prototype chain is not a permission either.
+    const inherited = new Array<string>(1);
+    Object.defineProperty(Array.prototype, "0", { value: "write", configurable: true, writable: true });
+    const withExtraKey = ["read"];
+    Object.defineProperty(withExtraKey, "note", { value: "x", enumerable: true, configurable: true, writable: true });
+    try {
+      for (const tools of [inherited, withExtraKey]) {
+        const tool = createExploreTool({
+          ...deps({
+            resolveWorkspace: async () => {
+              assert.fail("workspace reached");
+            },
+          }),
+          authorization: () => ({
+            status: "authorized",
+            tools,
+            providers: {},
+            defaults: { role: "worker", modelProfile: "universal" },
+          }),
+        }) as unknown as Registered;
+
+        const result = await tool.execute("probe", { query: "needle" }, undefined, undefined, toolContext(fixture.root));
+        const structured = result["structuredContent"] as ExploreResult;
+
+        assert.equal(structured.outcome, "denied", `list ${String(tools.length)} must be denied`);
+        assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+      }
+    } finally {
+      delete (Array.prototype as unknown as Record<string, unknown>)["0"];
+    }
+  });
+
+  test("mutating the defaults object after the decision does not change the call", async () => {
+    const defaults = { role: "worker", modelProfile: "universal" };
+    const seen: Array<{ role: string; modelProfile: string }> = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      seen.push({ role: ctx.role, modelProfile: ctx.modelProfile });
+      return await originalOpen(ctx);
+    };
+    let releaseResolution: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      releaseResolution = resolve;
+    });
+    const tool = createExploreTool({
+      ...deps({
+        structural,
+        resolveWorkspace: async (cwd: string) => {
+          await held;
+          return { status: "resolved" as const, workspace: { id: "ws-explore-tool", root: cwd } };
+        },
+      }),
+      authorization: () => ({
+        status: "authorized",
+        tools: ["read"],
+        providers: { structural },
+        defaults,
+      }),
+    }) as unknown as Registered;
+
+    const pending = tool.execute("probe", { query: "needle" }, undefined, undefined, toolContext(fixture.root));
+    defaults.role = "replacement";
+    defaults.modelProfile = "new";
+    releaseResolution();
+    await pending;
+
+    assert.deepEqual(seen[0], { role: "worker", modelProfile: "universal" });
+  });
+
+  test("a normal tool list and normal defaults are used unchanged", async () => {
+    const seen: Array<{ readRoots: readonly string[]; allowedTools: readonly string[]; role: string; modelProfile: string }> = [];
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const originalOpen = structural.open.bind(structural);
+    structural.open = async (ctx) => {
+      seen.push({
+        readRoots: ctx.authorizedScope.readRoots,
+        allowedTools: ctx.authorizedScope.allowedTools,
+        role: ctx.role,
+        modelProfile: ctx.modelProfile,
+      });
+      return await originalOpen(ctx);
+    };
+    const tool = createExploreTool(deps({ structural })) as unknown as Registered;
+
+    const result = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+
+    assert.equal((result["structuredContent"] as ExploreResult).outcome, "empty");
+    assert.deepEqual(seen[0], {
+      readRoots: [fixture.root],
+      allowedTools: ["read", "grep", "explore"],
+      role: "worker",
+      modelProfile: "universal",
+    });
+  });
+
   test("the fixture workspace is not modified by a tool call", async () => {
     const tool = createExploreTool(deps()) as unknown as Registered;
     await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
