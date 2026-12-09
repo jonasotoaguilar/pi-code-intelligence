@@ -43,6 +43,11 @@ export interface SelectOptions {
    * reserved slots the shaping step keeps for them.
    */
   readonly knowledgeFirst?: boolean;
+  /**
+   * Knowledge unit ids that add nothing new. They stay available but are ranked after the units of
+   * their own kind that do carry something new, so a restatement never takes a reserved slot first.
+   */
+  readonly redundant?: ReadonlySet<string>;
 }
 
 export interface GroupedCandidate {
@@ -256,6 +261,30 @@ export function definesQueriedTerm(candidates: readonly Candidate[], terms: read
 }
 
 /**
+ * The symbol names the code evidence already answers as primary evidence, keyed by the lowercased
+ * bare name. A non-code unit that repeats one of these names adds no new evidence, so the ranker
+ * keeps that kind's reserved slots for a unit that does.
+ */
+export function primaryEvidenceNames(candidates: readonly Candidate[]): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const candidate of candidates) {
+    if (candidate.contentKind !== undefined || !canBePrimary(candidate)) {
+      continue;
+    }
+    const symbol = candidate.symbol;
+    if (symbol === undefined) {
+      continue;
+    }
+    const bare = bareSymbolName(symbol) ?? symbol;
+    const lowered = bare.toLowerCase();
+    if (!names.has(lowered)) {
+      names.set(lowered, bare);
+    }
+  }
+  return names;
+}
+
+/**
  * Groups already-ordered candidates. `ordered` is the fused order, so the first production
  * definition that matches the query gets the first primary slot.
  */
@@ -312,6 +341,7 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
 
   const dropped: string[] = [];
   const groups: GroupedCandidate[] = [];
+  const redundant = options.redundant ?? new Set<string>();
   const push = (group: ExploreGroupName, label: string, bucket: readonly Candidate[], kind?: KnowledgeKind): void => {
     if (bucket.length === 0) {
       return;
@@ -324,8 +354,18 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
         left.startLine - right.startLine ||
         left.id.localeCompare(right.id),
     );
-    const items = sorted.slice(0, perGroupLimit);
-    for (const overflow of sorted.slice(perGroupLimit)) {
+    // Inside one knowledge kind the units that add something new come first: a restatement of code
+    // evidence that is already in the answer is a novelty signal, so it never displaces the unit
+    // that carries the documented constraint the query was looking for.
+    const ordered =
+      kind === undefined || redundant.size === 0
+        ? sorted
+        : [
+            ...sorted.filter((candidate) => !redundant.has(candidate.id)),
+            ...sorted.filter((candidate) => redundant.has(candidate.id)),
+          ];
+    const items = ordered.slice(0, perGroupLimit);
+    for (const overflow of ordered.slice(perGroupLimit)) {
       dropped.push(overflow.id);
     }
     groups.push({ group, label, ...(kind === undefined ? {} : { knowledge: kind }), items });
