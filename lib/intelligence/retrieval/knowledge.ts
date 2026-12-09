@@ -20,6 +20,8 @@ export interface KnowledgePool {
   readonly items: readonly Evidence[];
   readonly limits: readonly string[];
   readonly unresolved: readonly string[];
+  /** The pool's own explanation of its state, never the routing summary that precedes it. */
+  readonly detail?: string;
   readonly report: ExploreProviderReport;
 }
 
@@ -43,7 +45,7 @@ function reportOf(
   status: ExploreProviderStatus,
   detail?: string,
 ): ExploreProviderReport {
-  const summary = `${routing.decision.step}: ${routing.decision.reason}`;
+  const summary = decisionSummary(routing);
   return {
     name: KNOWLEDGE_PROVIDER_NAME,
     role: "textual",
@@ -52,8 +54,72 @@ function reportOf(
   };
 }
 
+/**
+ * The routing decision as the result states it: the step that ended it, the reason, and the
+ * signals it rested on. A later routing step updates it, so the answer never shows a decision the
+ * call did not end with.
+ */
+export function decisionSummary(routing: ContentRouting): string {
+  const signals = routing.decision.signals;
+  const base = `${routing.decision.step}: ${routing.decision.reason}`;
+  return signals.length === 0 ? base : `${base}; signals: ${signals.join(",")}`;
+}
+
+/**
+ * One provider name carries one state, so two rounds of the same pool report the stronger one: an
+ * answer stays an answer, and otherwise the state that explains the most is kept.
+ */
+export function combineStatus(
+  left: ExploreProviderStatus | undefined,
+  right: ExploreProviderStatus,
+): ExploreProviderStatus {
+  if (left === undefined) {
+    return right;
+  }
+  if (left === "answered" || right === "answered") {
+    return "answered";
+  }
+  const severity: ReadonlyArray<ExploreProviderStatus> = [
+    "failed",
+    "timeout",
+    "denied",
+    "unsupported",
+    "unavailable",
+    "not-initialized",
+    "no-matches",
+    "cancelled",
+    "skipped",
+  ];
+  const rank = (status: ExploreProviderStatus): number => {
+    const index = severity.indexOf(status);
+    return index === -1 ? severity.length : index;
+  };
+  return rank(left) <= rank(right) ? left : right;
+}
+
 function quoted(terms: readonly string[]): string {
   return terms.map((term) => `"${term}"`).join(", ");
+}
+
+/**
+ * One pool result, with its own explanation kept apart from the routing summary the report states
+ * first, so a later round can be reported beside it instead of replacing it.
+ */
+function poolOf(
+  routing: ContentRouting,
+  status: ExploreProviderStatus,
+  items: readonly Evidence[],
+  limits: readonly string[],
+  unresolved: readonly string[],
+  detail?: string,
+): KnowledgePool {
+  return {
+    items: [...items],
+    limits: [...limits],
+    unresolved: [...unresolved],
+    ...(detail === undefined ? {} : { detail }),
+    report: reportOf(routing, status, detail),
+  };
 }
 
 export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<KnowledgePoolResult> {
@@ -66,14 +132,17 @@ export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<
     return { status: "cancelled" };
   }
   if (routing.terms.length === 0) {
+    const missing = "documentation and configuration were not searched: no lookup term";
     return {
       status: "done",
-      pool: {
+      pool: poolOf(
+        routing,
+        "skipped",
         items,
         limits,
-        unresolved: [...unresolved, "documentation and configuration were not searched: no lookup term"],
-        report: reportOf(routing, "skipped", "no lookup term to search with"),
-      },
+        [...unresolved, missing],
+        "no lookup term to search with",
+      ),
     };
   }
 
@@ -91,7 +160,7 @@ export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<
     limits.push(`knowledge-error:${error instanceof Error ? error.message : String(error)}`);
     return {
       status: "done",
-      pool: { items, limits, unresolved, report: reportOf(routing, "failed", "discovery failed") },
+      pool: poolOf(routing, "failed", items, limits, unresolved, "discovery failed"),
     };
   }
 
@@ -102,37 +171,35 @@ export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<
       limits.push(`knowledge-timeout:discovery:${String(discovered.deadlineMs)}`);
       return {
         status: "done",
-        pool: { items, limits, unresolved, report: reportOf(routing, "timeout", "discovery timed out") },
+        pool: poolOf(routing, "timeout", items, limits, unresolved, "discovery timed out"),
       };
     case "denied":
       limits.push(`knowledge-denied:discovery:${discovered.reason}`);
       unresolved.push(discovered.detail);
       return {
         status: "done",
-        pool: { items, limits, unresolved, report: reportOf(routing, "denied", discovered.detail) },
+        pool: poolOf(routing, "denied", items, limits, unresolved, discovered.detail),
       };
     case "unsupported":
       limits.push(`knowledge-unsupported:discovery:${discovered.capability}`);
       unresolved.push(discovered.detail);
       return {
         status: "done",
-        pool: { items, limits, unresolved, report: reportOf(routing, "unsupported", discovered.detail) },
+        pool: poolOf(routing, "unsupported", items, limits, unresolved, discovered.detail),
       };
     case "backend-failure":
       limits.push(`knowledge-failure:discovery:${discovered.reason}`);
       unresolved.push(discovered.detail);
       return {
         status: "done",
-        pool: {
+        pool: poolOf(
+          routing,
+          discovered.reason === "missing-backend" ? "unavailable" : "failed",
           items,
           limits,
           unresolved,
-          report: reportOf(
-            routing,
-            discovered.reason === "missing-backend" ? "unavailable" : "failed",
-            discovered.detail,
-          ),
-        },
+          discovered.detail,
+        ),
       };
     default:
       break;
@@ -270,6 +337,6 @@ export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<
       : firstProblem ?? `no ${kindLabel} resource answered ${quoted(routing.terms)}`;
   return {
     status: "done",
-    pool: { items, limits, unresolved, report: reportOf(routing, status, detail) },
+    pool: poolOf(routing, status, items, limits, unresolved, detail),
   };
 }
