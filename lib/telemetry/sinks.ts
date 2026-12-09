@@ -10,18 +10,34 @@ import type { StorageScope, TelemetryEventInput, TelemetryRepository } from "../
  * counters stay in the one table the data contract already defines.
  */
 
-export interface MemoryTelemetrySink extends TelemetrySink {
-  readonly events: TelemetryEvent[];
+export interface MemoryTelemetrySinkOptions {
+  /** Retain at most this many events; the rest are counted in `omitted`, never silently lost. */
+  max?: number;
 }
 
-export function createMemoryTelemetrySink(): MemoryTelemetrySink {
+export interface MemoryTelemetrySink extends TelemetrySink {
+  readonly events: TelemetryEvent[];
+  /** Writes this sink did not retain because the retention bound was reached. */
+  omitted: number;
+}
+
+export function createMemoryTelemetrySink(
+  options: MemoryTelemetrySinkOptions = {},
+): MemoryTelemetrySink {
   const events: TelemetryEvent[] = [];
-  return {
+  const max = options.max;
+  const sink: MemoryTelemetrySink = {
     events,
+    omitted: 0,
     write(event: TelemetryEvent): void {
+      if (max !== undefined && events.length >= max) {
+        sink.omitted += 1;
+        return;
+      }
       events.push(event);
     },
   };
+  return sink;
 }
 
 export interface RepositoryTelemetrySinkOptions {

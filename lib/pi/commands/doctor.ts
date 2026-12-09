@@ -2,21 +2,34 @@ import { readFileSync } from "node:fs";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import {
+  NATIVE_TOOL_NAMES,
+  type Config,
+  type ConfigLayerName,
+} from "../../../contracts/config.ts";
 import type { IndexState } from "../../../contracts/evidence.ts";
+import type { TelemetryEvent } from "../../../contracts/telemetry.ts";
+import { summarizeTelemetry } from "../../telemetry/aggregate.ts";
 import {
   detectHostCapabilities,
   HOST_CAPABILITIES,
   type HostCapabilities,
 } from "../host/capabilities.ts";
+import { formatCleanupReport, type CleanupReport } from "./cleanup.ts";
 
 export const PACKAGE_NAME = "pi-code-intelligence";
 export const COMMAND_NAME = "code-intelligence";
 export const DOCTOR_ARGUMENT = "doctor";
+export const CLEANUP_ARGUMENT = "cleanup";
 
 const COMMAND_DESCRIPTION =
-  "Report Pi host capabilities, feature flags and store state (read-only diagnostics)";
+  "Report Pi host capabilities, effective configuration, store, schema and metric state, " +
+  "or delete this package's expired blobs and stale temporary files";
 
 const PACKAGE_MANIFEST_URL = new URL("../../../package.json", import.meta.url);
+
+/** Tools this package adds to the host's set, whatever the integration mode. */
+const PACKAGE_TOOLS = ["explore", "recall"] as const;
 
 let cachedVersion: string | undefined;
 
@@ -43,6 +56,10 @@ export function readPackageVersion(): string {
 export interface DoctorStorageState {
   status: "opened" | "unavailable" | "not-opened";
   reason?: string;
+  /** Schema version this store recorded; absent when read-only diagnostics could not read it. */
+  schemaVersion?: number;
+  /** Warning codes the store open observed; an empty list is healthy. */
+  warnings?: readonly string[];
 }
 
 /**
@@ -58,6 +75,22 @@ export interface DoctorExploreState {
   };
 }
 
+/** The configuration this session actually resolved, and where it came from. */
+export interface DoctorConfigState {
+  config: Config;
+  /** Layer files that supplied at least one effective setting; empty means pure defaults. */
+  layers: readonly ConfigLayerName[];
+  /** Whether the host trusts the project directory (an untrusted project file is ignored). */
+  projectTrusted: boolean;
+}
+
+/** This session's measurements, before aggregation. Only counts and bytes are kept. */
+export interface DoctorTelemetryState {
+  events: readonly TelemetryEvent[];
+  /** Measurements beyond the diagnostic bound: counted, never silently dropped. */
+  omitted?: number;
+}
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
@@ -65,6 +98,8 @@ export interface DoctorReport {
   features?: Record<string, boolean>;
   storage?: DoctorStorageState;
   explore?: DoctorExploreState;
+  config?: DoctorConfigState;
+  metrics?: DoctorTelemetryState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -73,6 +108,12 @@ export interface DoctorDeps {
   storage(): DoctorStorageState;
   /** Optional: a bounded read-only probe of the structural provider. */
   explore?(cwd: string): DoctorExploreState | Promise<DoctorExploreState>;
+  /** Optional: the effective configuration of this session, when one was resolved. */
+  config?(): DoctorConfigState | undefined;
+  /** Optional: the measurements this session retained, when telemetry is running. */
+  metrics?(): DoctorTelemetryState | undefined;
+  /** Optional: bounded cleanup of this package's own expired store entries. */
+  cleanup?(): CleanupReport | Promise<CleanupReport>;
 }
 
 function exploreLine(explore: DoctorExploreState | undefined): string {
@@ -92,6 +133,104 @@ function exploreLine(explore: DoctorExploreState | undefined): string {
   return `explore: on (codegraph: ${label}${index}${detail})`;
 }
 
+function layerLabel(layer: ConfigLayerName): string {
+  switch (layer) {
+    case "global":
+      return "global file";
+    case "project":
+      return "project file";
+    case "session":
+      return "session override";
+    case "default":
+      return "defaults";
+  }
+}
+
+/** Which layer supplied the effective settings, and whether the project layer was allowed at all. */
+function configLines(state: DoctorConfigState): string[] {
+  const source =
+    state.layers.length === 0
+      ? "defaults"
+      : state.layers.map((layer) => layerLabel(layer)).join(", ");
+  return [
+    `config source: ${source}`,
+    state.projectTrusted
+      ? "project config: trusted"
+      : "project config: ignored (the project is not trusted)",
+  ];
+}
+
+/** Who owns which tool name: the package's own tools plus any native name it replaces. */
+function toolOwnershipLine(integration: Config["integration"]): string {
+  const replaced = integration.mode === "replacement" ? [...integration.replaceTools] : [];
+  const hostKeeps = NATIVE_TOOL_NAMES.filter((name) => !replaced.includes(name));
+  const owned = [`package adds: ${PACKAGE_TOOLS.join(", ")}`];
+  if (replaced.length > 0) {
+    owned.push(`package replaces: ${replaced.join(", ")}`);
+  }
+  owned.push(`host keeps: ${hostKeeps.length === 0 ? "none" : hostKeeps.join(", ")}`);
+  return `${integration.mode} (${owned.join("; ")})`;
+}
+
+function outputLine(output: Config["output"]): string {
+  return (
+    `${output.mode} (` +
+    `max delta chain: ${output.maxDeltaChain}, ` +
+    `raw retention: ${output.retainRaw ? "on" : "off"}, ` +
+    `retention days: ${output.retentionDays}, ` +
+    `store MiB: ${output.maxStoreMiB})`
+  );
+}
+
+function sortedEntries(
+  counters: Record<string, { calls: number; bytes: number }>,
+): Array<[string, { calls: number; bytes: number }]> {
+  return Object.entries(counters).sort(([left], [right]) => left.localeCompare(right));
+}
+
+/**
+ * This session's local counts, aggregated by the one summary the telemetry module owns: events,
+ * direct calls, backend calls and bytes overall, then calls and bytes per tool and backend name.
+ * A session that recorded nothing says so instead of printing zeros it did not measure.
+ */
+function telemetryLines(
+  config: DoctorConfigState,
+  metrics: DoctorTelemetryState | undefined,
+  storage: DoctorStorageState | undefined,
+): string[] {
+  if (!config.config.telemetry.enabled) {
+    return ["telemetry: off (telemetry.enabled is off; no metrics recorded)"];
+  }
+  const summary = summarizeTelemetry(metrics?.events ?? []);
+  const omitted = metrics?.omitted ?? 0;
+  if (summary.events === 0 && omitted === 0) {
+    const why =
+      storage?.status === "unavailable" ? "the store is not open" : "nothing was recorded this session";
+    return [`telemetry: on (no measurements: ${why})`];
+  }
+
+  const parts = [
+    `events: ${summary.events}`,
+    `calls: ${summary.directCalls}`,
+    `backend calls: ${summary.backendCalls}`,
+    `bytes: ${summary.bytes}`,
+  ];
+  if (summary.dropped > 0) {
+    parts.push(`dropped: ${summary.dropped}`);
+  }
+  if (omitted > 0) {
+    parts.push(`not retained: ${omitted}`);
+  }
+  const lines = [`telemetry: on (${parts.join(", ")})`];
+  for (const [name, counters] of sortedEntries(summary.tools)) {
+    lines.push(`  ${name}: calls: ${counters.calls}, bytes: ${counters.bytes}`);
+  }
+  for (const [name, counters] of sortedEntries(summary.backends)) {
+    lines.push(`  ${name}: calls: ${counters.calls}, bytes: ${counters.bytes}`);
+  }
+  return lines;
+}
+
 /** Plain-text doctor report: package version plus one line per documented host capability. */
 export function formatDoctorReport({
   version,
@@ -99,6 +238,8 @@ export function formatDoctorReport({
   features,
   storage,
   explore,
+  config,
+  metrics,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -117,8 +258,27 @@ export function formatDoctorReport({
   }
   if (storage !== undefined) {
     lines.push(storageLine(storage));
+    if (storage.status === "opened" && storage.schemaVersion !== undefined) {
+      lines.push(schemaLine(storage));
+    }
+  }
+  if (config !== undefined) {
+    lines.push(...configLines(config));
+    lines.push(`role mapping: default -> ${config.config.roles.default}`);
+    lines.push(`model profile mapping: default -> ${config.config.modelProfiles.default}`);
+    lines.push(`tool ownership: ${toolOwnershipLine(config.config.integration)}`);
+    lines.push(`output: ${outputLine(config.config.output)}`);
+    lines.push(...telemetryLines(config, metrics, storage));
   }
   return lines.join("\n");
+}
+
+function schemaLine(storage: DoctorStorageState): string {
+  const warnings =
+    storage.warnings === undefined || storage.warnings.length === 0
+      ? "none"
+      : storage.warnings.join(", ");
+  return `store schema: version ${storage.schemaVersion ?? "unknown"}, warnings: ${warnings}`;
 }
 
 function storageLine(storage: DoctorStorageState): string {
@@ -133,7 +293,11 @@ function storageLine(storage: DoctorStorageState): string {
 }
 
 function usageText(): string {
-  return `/${COMMAND_NAME} ${DOCTOR_ARGUMENT} — report Pi host capabilities, feature flags and store state`;
+  return (
+    `/${COMMAND_NAME} ${DOCTOR_ARGUMENT} — report Pi host capabilities, feature flags, ` +
+    `configuration and store state\n` +
+    `/${COMMAND_NAME} ${CLEANUP_ARGUMENT} — delete this package's expired blobs and stale temporary files`
+  );
 }
 
 interface SafeReport {
@@ -141,6 +305,8 @@ interface SafeReport {
   storage?: DoctorStorageState;
   explore?: DoctorExploreState;
   exploreUnreadable?: boolean;
+  config?: DoctorConfigState;
+  metrics?: DoctorTelemetryState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -168,12 +334,42 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     explore = undefined;
     exploreUnreadable = true;
   }
+  let config: DoctorConfigState | undefined;
+  try {
+    config = deps.config?.();
+  } catch {
+    config = undefined;
+  }
+  let metrics: DoctorTelemetryState | undefined;
+  try {
+    metrics = deps.metrics?.();
+  } catch {
+    metrics = undefined;
+  }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
     ...(explore === undefined ? {} : { explore }),
     ...(exploreUnreadable ? { exploreUnreadable } : {}),
+    ...(config === undefined ? {} : { config }),
+    ...(metrics === undefined ? {} : { metrics }),
   };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Cleanup is deliberate and non-interactive; a runtime that cannot run it is reported, never retried. */
+async function cleanupReport(deps: DoctorDeps | undefined): Promise<CleanupReport> {
+  if (deps?.cleanup === undefined) {
+    return { status: "refused", reason: "no-runtime" };
+  }
+  try {
+    return await deps.cleanup();
+  } catch (error) {
+    return { status: "refused", reason: "error", detail: messageOf(error) };
+  }
 }
 
 /** Register the `code-intelligence` command. Registers a handler only; no I/O here. */
@@ -185,6 +381,14 @@ export function registerDoctorCommand(
     description: COMMAND_DESCRIPTION,
     handler: async (args, ctx) => {
       const argument = args.trim();
+      if (argument === CLEANUP_ARGUMENT) {
+        const report = await cleanupReport(deps);
+        ctx.ui.notify(
+          formatCleanupReport(report),
+          report.status === "cleaned" ? "info" : "warning",
+        );
+        return;
+      }
       if (argument !== DOCTOR_ARGUMENT) {
         ctx.ui.notify(`${usageText()}\nunknown argument: ${argument || "(none)"}`, "warning");
         return;

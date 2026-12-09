@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
@@ -941,6 +941,100 @@ describe("extension wiring", () => {
     await emit(host, "before_agent_start", event, ctx);
     assert.equal(JSON.stringify(event), before);
     assert.equal(host.handlers.get("before_agent_start")?.length, 1);
+  });
+
+  test("doctor reports the effective configuration source, tool ownership and store schema", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emitCommand(host, ctx);
+
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^config source: global file$/m);
+    assert.match(report, /^project config: ignored \(the project is not trusted\)$/m);
+    assert.match(report, /^role mapping: default -> default$/m);
+    assert.match(report, /^model profile mapping: default -> universal$/m);
+    assert.match(
+      report,
+      /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+    );
+    assert.match(
+      report,
+      /^output: safe \(max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128\)$/m,
+    );
+    assert.match(report, /^store schema: version 2, warnings: /m);
+  });
+
+  test("doctor reports the settings a trusted project file supplied", async () => {
+    const { cwd, host, ctx, notifications } = await harness();
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await mkdir(join(cwd, ".pi"), { recursive: true });
+    await writeFile(
+      join(cwd, ".pi", "code-intelligence.json"),
+      JSON.stringify({ output: { mode: "adaptive" } }),
+      "utf8",
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emitCommand(host, ctx);
+
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^config source: project file$/m);
+    assert.match(report, /^project config: trusted$/m);
+    assert.match(
+      report,
+      /^output: adaptive \(max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128\)$/m,
+    );
+  });
+
+  test("doctor reports the local metric counts this session recorded", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx), undefined);
+
+    await emitCommand(host, ctx);
+
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^telemetry: on \(events: [1-9]\d*, calls: [1-9]\d*, backend calls: 0, bytes: 6\)$/m);
+    assert.match(report, /^  bash-shaping: calls: 1, bytes: 6$/m);
+  });
+
+  test("cleanup deletes this package's stale temporary files and reports the count", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const temp = join(storeRoot(agentDir), "blobs", "tmp");
+    await mkdir(temp, { recursive: true });
+    const stale = join(temp, "stale-write.blob");
+    await writeFile(stale, "stale temporary file", "utf8");
+    const anHourAgo = new Date(Date.now() - 3_600_000);
+    await utimes(stale, anHourAgo, anHourAgo);
+
+    const handler = host.commandHandlers.get("code-intelligence");
+    assert.ok(handler, "code-intelligence command was not registered");
+    await handler("cleanup", ctx as never);
+
+    assert.equal(
+      notifications.at(-1),
+      "cleanup: deleted expired blobs: 0, orphan files: 0, stale temp files: 1",
+    );
+    assert.equal(await exists(stale), false);
+  });
+
+  test("cleanup refuses before a store exists and touches nothing", async () => {
+    const { host, ctx, notifications } = await harness();
+    const handler = host.commandHandlers.get("code-intelligence");
+    assert.ok(handler, "code-intelligence command was not registered");
+
+    await handler("cleanup", ctx as never);
+
+    assert.equal(
+      notifications.at(-1),
+      "cleanup: refused (no store database at the recall store root; nothing was deleted)",
+    );
   });
 });
 

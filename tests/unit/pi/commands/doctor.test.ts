@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { DEFAULT_CONFIG, type Config } from "../../../../contracts/config.ts";
+import type { TelemetryEvent } from "../../../../contracts/telemetry.ts";
 import {
+  CLEANUP_ARGUMENT,
   COMMAND_NAME,
   DOCTOR_ARGUMENT,
   formatDoctorReport,
   readPackageVersion,
   registerDoctorCommand,
+  type DoctorConfigState,
   type DoctorExploreState,
 } from "../../../../lib/pi/commands/doctor.ts";
+import { estimateTokens } from "../../../../lib/telemetry/redaction.ts";
 import {
   detectHostCapabilities,
   HOST_CAPABILITIES,
@@ -35,10 +40,18 @@ function captureHost(): { registered: Registered[]; host: { registerCommand: unk
   return { registered, host };
 }
 
-function captureUi(): { messages: string[]; ctx: never } {
+function captureUi(): { messages: string[]; levels: string[]; ctx: never } {
   const messages: string[] = [];
-  const ctx = { ui: { notify: (message: string) => messages.push(message) } };
-  return { messages, ctx: ctx as never };
+  const levels: string[] = [];
+  const ctx = {
+    ui: {
+      notify: (message: string, level: string) => {
+        messages.push(message);
+        levels.push(level);
+      },
+    },
+  };
+  return { messages, levels, ctx: ctx as never };
 }
 
 test("formatDoctorReport renders the version and every host capability as plain text", () => {
@@ -280,4 +293,303 @@ test("a doctor explore probe that throws is reported without breaking the report
 
   assert.match(messages[0] ?? "", /^explore: unknown \(status could not be read\)$/m);
   assert.match(messages[0] ?? "", /^recall store: not opened/m);
+});
+
+function resolvedConfig(patch: Partial<Config> = {}): Config {
+  return { ...structuredClone(DEFAULT_CONFIG), ...patch };
+}
+
+function configState(
+  patch: Partial<Config> = {},
+  state: Partial<Omit<DoctorConfigState, "config">> = {},
+): DoctorConfigState {
+  return { config: resolvedConfig(patch), layers: ["global", "project"], projectTrusted: true, ...state };
+}
+
+function telemetryEvent(overrides: Partial<TelemetryEvent> = {}): TelemetryEvent {
+  const outputBytes = overrides.outputBytes ?? 0;
+  return {
+    schemaVersion: 1,
+    runId: "session-wiring",
+    sessionId: "session-wiring",
+    callId: "call-1",
+    nested: false,
+    operation: "explore",
+    outcome: "ok",
+    durationMs: 1,
+    outputBytes,
+    tokenEstimate: estimateTokens(outputBytes),
+    recordedAt: "2026-01-01T00:00:00.000Z",
+    fallbacks: [],
+    limitations: [],
+    ...overrides,
+  };
+}
+
+test("a healthy session reports the source, mapping, ownership, bounds, schema and metric counts", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    explore: { enabled: true, provider: { status: "ready", indexState: "ready" } },
+    features: { explore: true, recall: true, outputShaping: true },
+    storage: { status: "opened", schemaVersion: 2, warnings: [] },
+    config: configState(),
+    metrics: {
+      events: [
+        telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
+        telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 100 }),
+        telemetryEvent({
+          callId: "explore-1:child:1",
+          operation: "codegraph",
+          nested: true,
+          parentCallId: "explore-1",
+        }),
+      ],
+    },
+  });
+
+  assert.equal(
+    report,
+    [
+      "pi-code-intelligence doctor",
+      "package version: 0.1.0",
+      "explore: on (codegraph: ready; index: ready)",
+      "host capabilities:",
+      "  registerTool: present",
+      "  registerCommand: present",
+      "  registerFlag: present",
+      "  registerToolRenderer: present",
+      "  getAllTools: present",
+      "  getActiveTools: present",
+      "  setActiveTools: present",
+      "feature flags:",
+      "  explore: on",
+      "  outputShaping: on",
+      "  recall: on",
+      "recall store: opened",
+      "store schema: version 2, warnings: none",
+      "config source: global file, project file",
+      "project config: trusted",
+      "role mapping: default -> default",
+      "model profile mapping: default -> universal",
+      "tool ownership: augmented (package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls)",
+      "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
+      "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
+      "  explore: calls: 1, bytes: 400",
+      "  recall: calls: 1, bytes: 100",
+      "  codegraph: calls: 1, bytes: 0",
+    ].join("\n"),
+  );
+});
+
+test("an unavailable store reports no schema and claims no measurement", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true, recall: true },
+    storage: { status: "unavailable", reason: "database-open-failed" },
+    explore: {
+      enabled: true,
+      provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+    },
+    config: configState(),
+  });
+
+  assert.match(report, /^recall store: unavailable \(database-open-failed\)$/m);
+  assert.match(
+    report,
+    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+  );
+  assert.match(report, /^telemetry: on \(no measurements: the store is not open\)$/m);
+  assert.doesNotMatch(report, /^store schema:/m);
+  assert.doesNotMatch(report, /^  \w.*: calls: /m);
+});
+
+test("telemetry off is reported without any metric line", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    storage: { status: "not-opened" },
+    config: configState({ telemetry: { enabled: false, includeSource: false, includePrompts: false } }),
+    metrics: { events: [telemetryEvent({ outputBytes: 400 })] },
+  });
+
+  assert.match(report, /^telemetry: off \(telemetry.enabled is off; no metrics recorded\)$/m);
+  assert.doesNotMatch(report, /^telemetry: on/m);
+  assert.doesNotMatch(report, /^  explore: calls: /m);
+});
+
+test("an untrusted project is named with the defaults it fell back to", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    config: configState({}, { layers: [], projectTrusted: false }),
+  });
+
+  assert.match(report, /^config source: defaults$/m);
+  assert.match(report, /^project config: ignored \(the project is not trusted\)$/m);
+});
+
+test("a trusted project with no file reports plain defaults as trusted", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState({}, { layers: [], projectTrusted: true }),
+  });
+
+  assert.match(report, /^config source: defaults$/m);
+  assert.match(report, /^project config: trusted$/m);
+});
+
+test("replacement ownership names the native tools this package takes over", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState({ integration: { mode: "replacement", replaceTools: ["read", "grep"] } }),
+  });
+
+  assert.match(
+    report,
+    /^tool ownership: replacement \(package adds: explore, recall; package replaces: read, grep; host keeps: bash, edit, write, find, ls\)$/m,
+  );
+});
+
+test("the output line states the mode and every retention bound", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: configState({
+      output: { mode: "adaptive", maxDeltaChain: 5, retainRaw: true, retentionDays: 30, maxStoreMiB: 512 },
+    }),
+  });
+
+  assert.match(
+    report,
+    /^output: adaptive \(max delta chain: 5, raw retention: on, retention days: 30, store MiB: 512\)$/m,
+  );
+});
+
+test("metric counts are aggregated per name and disclose what was not retained", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: {
+      events: [
+        telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
+        telemetryEvent({ callId: "explore-2", outputBytes: 100 }),
+        telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 50 }),
+        telemetryEvent({ callId: "explore-1:child:1", operation: "codegraph", nested: true }),
+        telemetryEvent({ callId: "telemetry-1", operation: "telemetry", outcome: "partial", dropped: 2 }),
+      ],
+      omitted: 5,
+    },
+  });
+
+  assert.match(
+    report,
+    /^telemetry: on \(events: 4, calls: 3, backend calls: 1, bytes: 550, dropped: 2, not retained: 5\)$/m,
+  );
+  assert.deepEqual(report.split("\n").slice(-3), [
+    "  explore: calls: 2, bytes: 500",
+    "  recall: calls: 1, bytes: 50",
+    "  codegraph: calls: 1, bytes: 0",
+  ]);
+  assert.match(report, /^store schema: version 2, warnings: none$/m);
+});
+
+test("store warnings are shown by their codes", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2, warnings: ["wal-unavailable"] },
+  });
+
+  assert.match(report, /^store schema: version 2, warnings: wal-unavailable$/m);
+});
+
+test("a session that has not started yet reports no configuration lines", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    storage: { status: "not-opened" },
+  });
+
+  assert.doesNotMatch(report, /^config source:/m);
+  assert.doesNotMatch(report, /^telemetry:/m);
+});
+
+test("the cleanup argument runs the sweep and reports exactly what it deleted", async () => {
+  const { registered, host } = captureHost();
+  const { messages, levels, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ explore: false, recall: true, outputShaping: true }),
+    storage: () => ({ status: "opened" }),
+    cleanup: () => ({ status: "cleaned", deletedBlobs: 1, deletedOrphanFiles: 0, deletedTempFiles: 2 }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(CLEANUP_ARGUMENT, ctx);
+
+  assert.deepEqual(messages, [
+    "cleanup: deleted expired blobs: 1, orphan files: 0, stale temp files: 2",
+  ]);
+  assert.deepEqual(levels, ["info"]);
+});
+
+test("cleanup without a store runtime refuses and deletes nothing", async () => {
+  const { registered, host } = captureHost();
+  const { messages, levels, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ recall: false }),
+    storage: () => ({ status: "not-opened" }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(CLEANUP_ARGUMENT, ctx);
+
+  assert.deepEqual(messages, [
+    "cleanup: refused (no store runtime in this session; nothing was deleted)",
+  ]);
+  assert.deepEqual(levels, ["warning"]);
+});
+
+test("a cleanup that throws is reported instead of escaping the command", async () => {
+  const { registered, host } = captureHost();
+  const { messages, levels, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ recall: false }),
+    storage: () => ({ status: "not-opened" }),
+    cleanup: () => {
+      throw new Error("sweep exploded");
+    },
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(CLEANUP_ARGUMENT, ctx);
+
+  assert.deepEqual(messages, [
+    "cleanup: refused (error: sweep exploded; the sweep may be incomplete)",
+  ]);
+  assert.deepEqual(levels, ["warning"]);
+});
+
+test("the usage text names the supported arguments", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never);
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler("", ctx);
+
+  assert.match(messages[0] ?? "", /^\/code-intelligence doctor — /m);
+  assert.match(messages[0] ?? "", /^\/code-intelligence cleanup — /m);
 });
