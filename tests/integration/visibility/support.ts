@@ -36,11 +36,13 @@ import {
 } from "./probe-extension.ts";
 
 export { assertTempPath, makeScratch, type Scratch };
-export type { ProbeRecord, VisibilityProbePlan } from "./probe-extension.ts";
+export type { DeclaredTool, ProbeRecord, VisibilityProbePlan } from "./probe-extension.ts";
 export type { RpcRecord } from "../support/host-harness.ts";
 
 export const PROBE_EXTENSION = fileURLToPath(new URL("./probe-extension.ts", import.meta.url));
 export const NEIGHBOR_EXTENSION = fileURLToPath(new URL("./neighbor-extension.ts", import.meta.url));
+/** Owns a tool of its own and uses `prepareLoadout` to address a native tool's declaration. */
+export const LOADOUT_NEIGHBOR_EXTENSION = fileURLToPath(new URL("./loadout-neighbor.ts", import.meta.url));
 
 /** Diagnostic used by every real-host case when the pinned host cannot run. */
 export const SKIP_HOST =

@@ -5,8 +5,10 @@
  * issues the tool calls the plan names, optionally wires this package
  * (`PI_COMPAT_WIRING=1`), and records one JSON line per event:
  *
- * - `session_start`: every configured tool with its owning source path, plus the active set;
- * - `tool_result`: the delivered text, structured content and error flag;
+ * - `session_start`: every configured tool with its owning source path and declared parameter
+ *   names, plus the active set;
+ * - `tool_call`: the arguments a handler was handed, before execution;
+ * - `tool_result`: the delivered text, structured content, details keys and error flag;
  * - `session_shutdown`.
  *
  * Environment:
@@ -57,10 +59,12 @@ export interface ToolInventoryEntry {
   path?: string;
   source?: string;
   exposure?: string;
+  /** Sorted property names of the registered parameter schema. */
+  parameterKeys?: string[];
 }
 
 export interface ProbeRecord {
-  event: "session_start" | "tool_result" | "session_shutdown";
+  event: "session_start" | "tool_call" | "tool_result" | "session_shutdown";
   at: number;
   tools?: ToolInventoryEntry[];
   activeTools?: string[];
@@ -71,6 +75,12 @@ export interface ProbeRecord {
   isError?: boolean;
   text?: string;
   structuredStatus?: string;
+  /** Sorted keys of the delivered `structuredContent`, when the host delivered an object. */
+  structuredKeys?: string[];
+  /** Sorted keys of the delivered `details`, when the host delivered an object. */
+  detailsKeys?: string[];
+  /** The arguments a `tool_call` handler was handed, as bounded JSON. */
+  input?: string;
   note?: string;
 }
 
@@ -90,6 +100,24 @@ function readPlan(): CompatProbePlan {
     throw new Error("the compat probe plan has no steps");
   }
   return plan;
+}
+
+/** Sorted property names of a registered parameter schema. */
+function parameterKeysOf(parameters: unknown): string[] {
+  const properties =
+    typeof parameters === "object" && parameters !== null
+      ? (parameters as { properties?: unknown }).properties
+      : undefined;
+  return typeof properties === "object" && properties !== null
+    ? Object.keys(properties as Record<string, unknown>).sort()
+    : [];
+}
+
+/** Sorted keys of a delivered `details` value, or an empty list when it is not an object. */
+function detailsKeysOf(details: unknown): string[] {
+  return typeof details === "object" && details !== null && !Array.isArray(details)
+    ? Object.keys(details as Record<string, unknown>).sort()
+    : [];
 }
 
 function textOf(content: unknown): string {
@@ -198,11 +226,13 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
       ...(compat === undefined ? {} : { compat }),
       tools: pi.getAllTools().map((tool) => {
         const sourceInfo = (tool as { sourceInfo?: { path?: unknown; source?: unknown } }).sourceInfo;
+        const parameterKeys = parameterKeysOf((tool as { parameters?: unknown }).parameters);
         return {
           name: tool.name,
           ...(typeof sourceInfo?.path === "string" ? { path: sourceInfo.path } : {}),
           ...(typeof sourceInfo?.source === "string" ? { source: sourceInfo.source } : {}),
           ...(typeof tool.exposure === "string" ? { exposure: tool.exposure } : {}),
+          ...(parameterKeys.length === 0 ? {} : { parameterKeys }),
         };
       }),
       activeTools: pi.getActiveTools(),
@@ -211,12 +241,29 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
     return undefined;
   });
 
+  pi.on("tool_call", (event) => {
+    const input = JSON.stringify((event as { input?: unknown }).input ?? {});
+    record({
+      event: "tool_call",
+      at: Date.now(),
+      toolName: event.toolName,
+      toolCallId: event.toolCallId,
+      input: input.length <= MAX_RECORDED_TEXT ? input : input.slice(0, MAX_RECORDED_TEXT),
+    });
+    return undefined;
+  });
+
   pi.on("tool_result", (event) => {
     const text = textOf((event as { content?: unknown }).content);
+    const detailsKeys = detailsKeysOf((event as { details?: unknown }).details);
     if (event.toolName === "bash" && lastRecallId === undefined) {
       lastRecallId = recallIdOf(text);
     }
     const structured = (event as { structuredContent?: unknown }).structuredContent;
+    const structuredKeys =
+      typeof structured === "object" && structured !== null && !Array.isArray(structured)
+        ? Object.keys(structured as Record<string, unknown>).sort()
+        : [];
     record({
       event: "tool_result",
       at: Date.now(),
@@ -224,6 +271,8 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
       toolCallId: event.toolCallId,
       isError: event.isError,
       text: text.length <= MAX_RECORDED_TEXT ? text : text.slice(0, MAX_RECORDED_TEXT),
+      ...(detailsKeys.length === 0 ? {} : { detailsKeys }),
+      ...(structuredKeys.length === 0 ? {} : { structuredKeys }),
       ...(typeof structured === "object" && structured !== null && !Array.isArray(structured)
         ? {
             structuredStatus:

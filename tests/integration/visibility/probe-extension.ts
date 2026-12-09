@@ -31,10 +31,12 @@ import {
   collapseSystemMessages,
   createFauxCore,
   createProvider,
+  getCurrentTools,
   getSystemMessageText,
   fauxAssistantMessage,
   fauxToolCall,
   type AssistantMessage,
+  type Message,
   type Model,
   type SimpleStreamOptions,
   type TranscriptContext,
@@ -71,6 +73,14 @@ export interface VisibilityProbePlan {
   readonly finalText?: string;
 }
 
+/** One tool declaration a request carried, as the model sees it. */
+export interface DeclaredTool {
+  readonly name: string;
+  readonly description: string;
+  /** Sorted property names of the declared parameter schema. */
+  readonly parameterKeys: readonly string[];
+}
+
 /** One message as the probe records it: bounded text plus a digest of the whole message. */
 export interface VisibilityMessage {
   readonly role: string;
@@ -104,6 +114,8 @@ export interface ProbeRecord {
   /** 1-based model request the record belongs to (request-time events only). */
   readonly requestIndex?: number;
   readonly messages?: readonly VisibilityMessage[];
+  /** The tool declarations the request carried, derived from its system messages. */
+  readonly declaredTools?: readonly DeclaredTool[];
   readonly systemPrompt?: string;
   readonly systemPromptHash?: string;
   readonly payloadKeys?: readonly string[];
@@ -241,6 +253,27 @@ function describeMessages(messages: readonly unknown[]): VisibilityMessage[] {
   return messages.map((message) => describeMessage(message));
 }
 
+/** Sorted property names of a declared parameter schema. */
+function parameterKeysOf(schema: unknown): string[] {
+  const properties =
+    typeof schema === "object" && schema !== null ? (schema as { properties?: unknown }).properties : undefined;
+  return typeof properties === "object" && properties !== null
+    ? Object.keys(properties as Record<string, unknown>).sort()
+    : [];
+}
+
+/**
+ * The tool declarations a request carries, resolved exactly as Pi's own transports resolve them,
+ * so a `prepareLoadout` change to a declaration is what this record reports.
+ */
+function describeDeclaredTools(messages: readonly unknown[]): DeclaredTool[] {
+  return getCurrentTools(messages as unknown as Message[]).map((tool) => ({
+    name: tool.name,
+    description: tool.description.slice(0, MAX_TEXT),
+    parameterKeys: parameterKeysOf(tool.parameters),
+  }));
+}
+
 /** The leading prompt a transport without mid-conversation system messages sends. */
 function leadingPrompt(messages: readonly unknown[]): { text: string; hash: string } {
   const first = messages[0];
@@ -318,6 +351,7 @@ export default function visibilityProbeExtension(pi: ExtensionAPI): void {
       event: "provider_request",
       requestIndex: request,
       messages: describeMessages(collapsed.messages),
+      declaredTools: describeDeclaredTools(collapsed.messages),
       systemPrompt: prompt.text,
       systemPromptHash: prompt.hash,
     });
