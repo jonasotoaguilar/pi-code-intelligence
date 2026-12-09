@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
@@ -77,6 +77,14 @@ async function configure(agentDir: string, layer: unknown): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(path, JSON.stringify(layer), "utf8");
+}
+
+/** Provider statuses the answer recorded, in the order the pipeline reports them. */
+function providerStatuses(outcome: unknown): string[] {
+  const structured = (outcome as Record<string, unknown>)["structuredContent"] as {
+    coverage: { providers: Array<{ status: string }> };
+  };
+  return structured.coverage.providers.map((provider) => provider.status);
 }
 
 const storeRoot = (agentDir: string): string => join(agentDir, "code-intelligence", "recall");
@@ -395,6 +403,329 @@ describe("extension wiring", () => {
       assert.match(row.event, /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/);
       assert.equal(row.event_count >= 0, true);
     }
+  });
+
+  test("the factory opens no store, registers no tool and asks the host nothing at load time", async () => {
+    const { agentDir } = await harness();
+    await configure(agentDir, {
+      features: { explore: true, recall: true, outputShaping: true },
+      prompts: { enabled: true },
+    });
+
+    // A fresh host registered while every arm is enabled: loading is registration and nothing else.
+    const second = createFakeHost();
+    let hostReads = 0;
+    (second.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => {
+      hostReads += 1;
+      return ["read", "grep"];
+    };
+    registerCodeIntelligence(second.pi as never, { agentDir: () => agentDir });
+
+    assert.deepEqual(second.commands, ["code-intelligence"]);
+    assert.deepEqual([...second.handlers.keys()].sort(), ["session_shutdown", "session_start", "tool_result"]);
+    assert.deepEqual(second.tools, []);
+    assert.equal(hostReads, 0);
+    assert.equal(await exists(storeRoot(agentDir)), false);
+  });
+
+  test("an unknown host authorization denies the hidden explore backend call", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    // A host that does not expose the active tool set cannot say what the call may do.
+    delete (host.pi as unknown as Record<string, unknown>)["getActiveTools"];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      ["explore"],
+    );
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    const structured = outcome["structuredContent"] as { outcome: string; coverage: { limits: string[]; providers: unknown[] } };
+
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+    assert.match((outcome["content"] as Array<{ text: string }>)[0]?.text ?? "", /^Denied: the host did not report/m);
+  });
+
+  test("with the explore arm off on reload the registered tool makes no backend call", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name),
+      ["explore"],
+    );
+
+    await configure(agentDir, { features: { explore: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((tool) => tool.name === "explore").length, 1);
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    const structured = outcome["structuredContent"] as { outcome: string; coverage: { limits: string[]; providers: unknown[] } };
+
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:feature-off"]);
+  });
+
+  test("does not use a second, unvalidated host allowlist", async () => {
+    const { host, ctx, agentDir } = await harness();
+    await configure(agentDir, {
+      features: { explore: true },
+      providers: { structural: "none", textual: "none" },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    let reads = 0;
+    // The first answer is the one the call must keep; the second must never be consulted.
+    Object.assign(host.pi, { getActiveTools: () => (++reads === 1 ? ["explore"] : new Set(["read"])) });
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("probe", { query: "needle" }, undefined, undefined, ctx);
+
+    assert.equal(reads, 1, "the host allowlist is read once per call");
+    assert.notEqual((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+  });
+
+  test("a malformed host allowlist denies the call from that one read", async () => {
+    const answers: unknown[] = [new Set(["read"]), "read", ["read", 7], {}];
+    for (const answer of answers) {
+      const { host, ctx, agentDir } = await harness();
+      await configure(agentDir, {
+        features: { explore: true },
+        providers: { structural: "none", textual: "none" },
+      });
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+      let reads = 0;
+      Object.assign(host.pi, {
+        getActiveTools: () => {
+          reads += 1;
+          return answer;
+        },
+      });
+
+      const tool = tools(host)[0];
+      assert.ok(tool);
+      const outcome = await tool.execute("probe", { query: "needle" }, undefined, undefined, ctx);
+      const structured = outcome["structuredContent"] as {
+        outcome: string;
+        coverage: { limits: string[]; providers: unknown[] };
+      };
+
+      assert.equal(reads, 1, `answer ${String(answer)} must be read once`);
+      assert.equal(structured.outcome, "denied", `answer ${String(answer)} must be denied`);
+      assert.equal(outcome["isError"], true);
+      assert.deepEqual(structured.coverage.providers, []);
+      assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+    }
+  });
+
+  test("a host allowlist read that throws denies the call", async () => {
+    const { host, ctx, agentDir } = await harness();
+    await configure(agentDir, {
+      features: { explore: true },
+      providers: { structural: "none", textual: "none" },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    Object.assign(host.pi, {
+      getActiveTools: () => {
+        throw new Error("the host refused to report its tools");
+      },
+    });
+
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("probe", { query: "needle" }, undefined, undefined, ctx);
+    const structured = outcome["structuredContent"] as {
+      outcome: string;
+      coverage: { limits: string[]; providers: unknown[] };
+    };
+
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+  });
+
+  test("an in-flight explore call keeps the providers of the session that authorized it", async () => {
+    const { agentDir, host, ctx } = await harness();
+    // Session 1: explore on, and no providers composed at all.
+    await configure(agentDir, {
+      features: { explore: true },
+      providers: { structural: "none", textual: "none" },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host)[0];
+    assert.ok(tool);
+
+    // Warm the workspace cache: the next call's only await is its own resolution promise.
+    const warm = await tool.execute("warm", { query: "needle" }, undefined, undefined, ctx);
+    assert.deepEqual(providerStatuses(warm), ["skipped", "skipped"]);
+
+    // The reload releases the box immediately and then waits on the store it opens.
+    await configure(agentDir, {
+      features: { explore: false, recall: true },
+      providers: { structural: "none", textual: "none" },
+    });
+    const reload = emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+
+    // Authorized by session 1, still in flight while the reload releases the box.
+    const inFlight = await tool.execute("probe", { query: "needle" }, undefined, undefined, ctx);
+    assert.deepEqual(
+      providerStatuses(inFlight),
+      ["skipped", "skipped"],
+      "a reload must not swap the providers of a call already in flight",
+    );
+    assert.notEqual((inFlight["structuredContent"] as { outcome: string }).outcome, "denied");
+
+    await reload;
+    const next = await tool.execute("after", { query: "needle" }, undefined, undefined, ctx);
+    const denied = next["structuredContent"] as { outcome: string; coverage: { limits: string[] } };
+    assert.equal(denied.outcome, "denied");
+    assert.deepEqual(denied.coverage.limits, ["policy-guard:feature-off"]);
+  });
+
+  test("a call that outlives its session writes no measurement into the released store", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, {
+      features: { explore: true },
+      providers: { structural: "none", textual: "none" },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host)[0];
+    assert.ok(tool);
+
+    const run = StatementSync.prototype.run;
+    let writes = 0;
+    // Counts every write attempt, including the ones SQLite refuses on a closed database.
+    (StatementSync.prototype as unknown as Record<string, unknown>)["run"] = function (
+      this: StatementSync,
+      ...args: unknown[]
+    ): unknown {
+      writes += 1;
+      return (run as unknown as (...callArgs: unknown[]) => unknown).apply(this, args);
+    };
+    try {
+      // Authorized by the live session; it awaits its workspace resolution while the shutdown runs.
+      const call = tool.execute("probe", { query: "needle" }, undefined, undefined, ctx);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+      // Whatever the shutdown wrote is done; the store is released from here on.
+      writes = 0;
+
+      const outcome = await call;
+
+      assert.equal(writes, 0, "a released session must not receive a measurement");
+      assert.notEqual((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    } finally {
+      StatementSync.prototype.run = run;
+    }
+  });
+
+  test("closes every store opened by overlapping starts", async () => {
+    const { host, ctx, agentDir } = await harness();
+    await enableGateArms(agentDir);
+
+    const close = DatabaseSync.prototype.close;
+    let closes = 0;
+    DatabaseSync.prototype.close = function (this: DatabaseSync): void {
+      closes += 1;
+      close.call(this);
+    };
+    try {
+      const start = () => emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+      await Promise.all([start(), start()]);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+      assert.equal(closes, 2, "every opened store is closed exactly once");
+    } finally {
+      DatabaseSync.prototype.close = close;
+    }
+  });
+
+  test("a reload without a shutdown releases the previous session's store and its bytes", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const event = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-1",
+      input: { command: "seq 1 2500" },
+      content: [{ type: "text", text: "1\n2\n3\n" }],
+      isError: false,
+      details: { truncation: { truncated: true, totalLines: 2500, totalBytes: 11_393, outputLines: 2000, outputBytes: 9_000 } },
+      structuredContent: { output: "1\n2\n3\n", truncated: false, exit_code: 0 },
+    };
+    const patch = (await emit(host, "tool_result", event, ctx)) as Record<string, unknown>;
+    const id = /Recall: (R[a-z0-9]{6}-[0-9]{3,9})/.exec(resultText(patch))?.[1];
+    assert.ok(id, resultText(patch));
+    assert.equal(toolResultCount(agentDir), 1);
+    assert.equal(await storedBlobCount(agentDir), 1);
+
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+
+    // The previous store was closed: its ephemeral bytes are purged exactly as a shutdown purges them.
+    assert.equal(toolResultCount(agentDir), 1);
+    assert.equal(await storedBlobCount(agentDir), 0);
+    const tool = tools(host)[0];
+    assert.ok(tool);
+    const outcome = await tool.execute("call-2", { id }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], true);
+    assert.equal((outcome["structuredContent"] as { status: string }).status, "expired");
+  });
+
+  test("two reloads in a row leave one registration per surface and one live store", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, {
+      features: { explore: true, recall: true, outputShaping: true },
+      prompts: { enabled: true },
+    });
+    for (const reason of ["startup", "reload", "reload"]) {
+      await emit(host, "session_start", { type: "session_start", reason }, ctx);
+    }
+
+    assert.equal(host.handlers.get("session_start")?.length, 1);
+    assert.equal(host.handlers.get("session_shutdown")?.length, 1);
+    assert.equal(host.handlers.get("tool_result")?.length, 1);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1);
+    assert.deepEqual(
+      tools(host).map((tool) => tool.name).sort(),
+      ["explore", "recall"],
+    );
+
+    // The tool reads the live box, so the one store opened by the last start answers.
+    await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
+    assert.equal(toolResultCount(agentDir), 1);
+  });
+
+  test("a shutdown after a failed open returns to idle and a later start works again", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await configure(agentDir, { features: { recall: true } });
+    // A file where the store directory must go makes the store unavailable.
+    await writeFile(storeRoot(agentDir), "not a directory", "utf8");
+
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(tools(host), []);
+
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: not opened \(recall is off, nothing was stored\)$/m);
+
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: unavailable \(/m);
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: not opened \(recall is off, nothing was stored\)$/m);
   });
 
   const openingCombinations: Array<{

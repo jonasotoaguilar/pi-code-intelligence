@@ -16,6 +16,7 @@ import { mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
+import { validatedToolList } from "../host/capabilities.ts";
 import { instrumentProviders } from "./instrumented-providers.ts";
 
 /**
@@ -36,12 +37,21 @@ export interface ExploreProviderBundle {
 }
 
 export interface ExploreToolDeps {
-  /** The providers this call may use; a composition root decides which exist. */
-  providers(): ExploreProviderBundle;
+  /** Providers for one call, used only when the composition supplies no `authorization`. */
+  providers?(): ExploreProviderBundle;
   /** Canonical workspace of the call cwd. */
   resolveWorkspace(cwd: string): Promise<WorkspaceResolution>;
-  /** Active tool names, for the authorized scope only. */
-  allowedTools(): readonly string[];
+  /**
+   * Active tool names for the authorized scope, used only when the composition supplies no
+   * `authorization`. It is never read a second time for a decision.
+   */
+  allowedTools?(): readonly string[];
+  /**
+   * The composed plan for one call: authorization, providers and defaults captured together at this
+   * instant. It is called exactly once per call, and nothing outside the plan is consulted later, so
+   * a session change during the call can neither widen nor swap what the call uses.
+   */
+  authorization?(): ExplorePlan;
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { role: string; modelProfile: string };
   budgets?: Partial<ExploreBudgets>;
@@ -49,6 +59,25 @@ export interface ExploreToolDeps {
   /** Injected by the composition root; absent, nothing is measured. */
   telemetry?: () => TelemetryRecorder | undefined;
 }
+
+/** Why this call may not reach a provider; the code is recorded as the denial limit. */
+export interface ExploreDenial {
+  readonly code: string;
+  readonly reason: string;
+}
+
+/**
+ * Everything one call uses, captured once when its authorization is taken: the tool set, the
+ * providers it may reach and the role/profile it is recorded under.
+ */
+export type ExplorePlan =
+  | { readonly status: "denied"; readonly denial: ExploreDenial }
+  | {
+      readonly status: "authorized";
+      readonly tools: readonly string[];
+      readonly providers: ExploreProviderBundle;
+      readonly defaults: { readonly role: string; readonly modelProfile: string };
+    };
 
 export interface ExploreToolDetails {
   outcome: ExploreResult["outcome"];
@@ -99,6 +128,120 @@ function errorResult(
   };
 }
 
+/** A refused call names the guard and the reason; no provider was consulted for it. */
+function deniedResult(params: ExploreInput, denial: ExploreDenial, deadlineMs: number): ExploreResult {
+  return {
+    outcome: "denied",
+    query: params.query,
+    ...(params.scope === undefined ? {} : { scope: params.scope }),
+    intent: { shape: "unknown", mode: "hybrid" },
+    groups: [],
+    coverage: {
+      completeness: "unknown",
+      unresolved: [],
+      limits: [`policy-guard:${denial.code}`],
+      providers: [],
+      estimatedTokens: 0,
+      truncated: false,
+      deadlineMs,
+    },
+    message: denial.reason,
+  };
+}
+
+/** A denial that neither the composition nor the call could resolve. */
+const UNRESOLVED_AUTHORIZATION: ExploreDenial = {
+  code: "authorization-unknown",
+  reason: "this call has no authorization; an unknown authorization is denied",
+};
+
+const FAILED_AUTHORIZATION: ExploreDenial = {
+  code: "guard-failed",
+  reason: "the policy guard could not resolve an authorization for this call",
+};
+
+/** The role and profile recorded when the composition does not name them. */
+const DEFAULT_DEFAULTS = Object.freeze({ role: "default", modelProfile: "universal" } as const);
+
+function deniedPlan(denial: ExploreDenial): ExplorePlan {
+  return { status: "denied", denial };
+}
+
+/**
+ * The role and profile of one call, copied so a caller that keeps its own object cannot rename the
+ * call while it runs; anything that is not two non-empty strings falls back to the defaults.
+ */
+function planDefaults(value: unknown): { readonly role: string; readonly modelProfile: string } {
+  const candidate = value as { role?: unknown; modelProfile?: unknown } | undefined;
+  const role = candidate?.role;
+  const modelProfile = candidate?.modelProfile;
+  if (typeof role !== "string" || role.length === 0 || typeof modelProfile !== "string" || modelProfile.length === 0) {
+    return DEFAULT_DEFAULTS;
+  }
+  return Object.freeze({ role, modelProfile });
+}
+
+/**
+ * The decision is re-validated here rather than trusted: its tool list is checked and frozen, and
+ * its providers and defaults are copied, so a caller that keeps mutating its own objects cannot
+ * reach a call that is already running.
+ */
+function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
+  if (verdict?.status === "denied") {
+    const denial = verdict.denial;
+    if (typeof denial?.code === "string" && typeof denial.reason === "string") {
+      return deniedPlan({ code: denial.code, reason: denial.reason });
+    }
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  if (verdict?.status !== "authorized") {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  const tools = validatedToolList(verdict.tools);
+  if (tools === undefined) {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  return {
+    status: "authorized",
+    tools,
+    providers: Object.freeze({ ...(verdict.providers ?? {}) }),
+    defaults: planDefaults(verdict.defaults),
+  };
+}
+
+/**
+ * Resolves the call's plan exactly once. A decision that cannot be read, or that is not a validated
+ * tool list, has authorized nothing.
+ */
+function resolvePlan(deps: ExploreToolDeps): ExplorePlan {
+  const decide = deps.authorization;
+  if (decide !== undefined) {
+    try {
+      return planFromDecision(decide());
+    } catch {
+      return deniedPlan(FAILED_AUTHORIZATION);
+    }
+  }
+  const fallback = deps.allowedTools;
+  if (fallback === undefined) {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  try {
+    const tools = validatedToolList(fallback());
+    if (tools === undefined) {
+      return deniedPlan(UNRESOLVED_AUTHORIZATION);
+    }
+    return {
+      status: "authorized",
+      tools,
+      providers: Object.freeze({ ...(deps.providers === undefined ? {} : deps.providers()) }),
+      defaults: planDefaults(deps.defaults?.()),
+    };
+  } catch {
+    return deniedPlan(FAILED_AUTHORIZATION);
+  }
+}
+
 export function createExploreTool(
   deps: ExploreToolDeps,
 ): ToolDefinition<typeof ExploreInputSchema, ExploreToolDetails> {
@@ -144,6 +287,10 @@ export function createExploreTool(
     recorder: TelemetryRecorder | undefined,
     span: TelemetrySpan | undefined,
   ): Promise<ExploreResult> {
+    const plan = resolvePlan(deps);
+    if (plan.status === "denied") {
+      return deniedResult(params, plan.denial, budgets.deadlineMs);
+    }
     const cwd = toolContext?.cwd;
     if (cwd === undefined || cwd.length === 0) {
       return errorResult(params, "the host did not provide a working directory", budgets.deadlineMs);
@@ -158,7 +305,7 @@ export function createExploreTool(
     }
     const workspace = resolution.workspace;
     const { sessionId, branchId } = sessionIds(toolContext);
-    const defaults = deps.defaults?.() ?? { role: "default", modelProfile: "universal" };
+    const defaults = plan.defaults;
     const controller = new AbortController();
     const abort = (): void => controller.abort();
     if (signal?.aborted === true) {
@@ -175,13 +322,13 @@ export function createExploreTool(
       modelProfile: defaults.modelProfile,
       authorizedScope: {
         readRoots: [workspace.root],
-        allowedTools: [...deps.allowedTools()],
+        allowedTools: [...plan.tools],
         policyVersion: `explore:${EXPLORE_TOOL_NAME}`,
       },
       deadlineMs: budgets.deadlineMs,
       signal: controller.signal,
     };
-    const bundle = deps.providers();
+    const bundle = plan.providers;
     // Only a recording span pays for the wrappers; the provider itself is otherwise untouched.
     const providers =
       recorder !== undefined && span !== undefined && span.recording
