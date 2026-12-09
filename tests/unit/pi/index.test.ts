@@ -7,7 +7,8 @@ import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
-import { PROMPT_SECTION_ID, type PromptDiagnostics } from "../../../lib/policy/compose.ts";
+import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
+import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
 import { fixture } from "../output/support.ts";
 import { createFakeHost, emit } from "./support.ts";
 
@@ -18,7 +19,7 @@ interface Harness {
   cwd: string;
   host: ReturnType<typeof createFakeHost>;
   notifications: string[];
-  diagnostics: PromptDiagnostics[];
+  diagnostics: PromptHookDiagnostics[];
   ctx: Record<string, unknown>;
 }
 
@@ -40,7 +41,7 @@ async function harness(): Promise<Harness> {
     "recall",
   ];
   const notifications: string[] = [];
-  const diagnostics: PromptDiagnostics[] = [];
+  const diagnostics: PromptHookDiagnostics[] = [];
   registerCodeIntelligence(host.pi as never, {
     agentDir: () => agentDir,
     onPromptDiagnostics: (value) => diagnostics.push(value),
@@ -1022,6 +1023,48 @@ describe("extension wiring", () => {
     assert.doesNotMatch(text, /Read execution status/);
     assert.equal(diagnostics.at(-1)?.role.role, "default");
     assert.equal(diagnostics.at(-1)?.modelProfile.profile, "universal");
+  });
+
+  test("with features.prefetch off the arm is asked nothing and adds no block", async () => {
+    const { agentDir, host, ctx, diagnostics } = await harness();
+    await configure(agentDir, { prompts: { enabled: true }, features: { prefetch: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const event = promptEvent();
+    (event as { prompt?: string }).prompt = "Fix `refreshSession` in src/session.ts";
+    await emit(host, "before_agent_start", event, ctx);
+
+    const text = (event.systemPromptOptions as { sections: Record<string, string> }).sections[PROMPT_SECTION_ID] ?? "";
+    assert.doesNotMatch(text, /Prefetched evidence/);
+    const prefetch = diagnostics.at(-1)?.prefetch;
+    assert.equal(prefetch?.decision.status, "skipped");
+    assert.equal(prefetch?.decision.status === "skipped" ? prefetch.decision.reason : undefined, "feature-off");
+    assert.equal(prefetch?.gathers, 0);
+  });
+
+  test("doctor reports the prefetch arm and its flag before any task reaches it", async () => {
+    const enabled = await harness();
+    await configure(enabled.agentDir, { prompts: { enabled: true }, features: { prefetch: true } });
+    await emit(enabled.host, "session_start", { type: "session_start", reason: "startup" }, enabled.ctx);
+    await emitCommand(enabled.host, enabled.ctx);
+    assert.match(enabled.notifications.at(-1) ?? "", /^prefetch: on \(no task observed yet in this session\)$/m);
+
+    const off = await harness();
+    await configure(off.agentDir, { prompts: { enabled: true }, features: { prefetch: false } });
+    await emit(off.host, "session_start", { type: "session_start", reason: "startup" }, off.ctx);
+    await emitCommand(off.host, off.ctx);
+    assert.match(
+      off.notifications.at(-1) ?? "",
+      /^prefetch: off \(features\.prefetch is off; the arm is not asked\)$/m,
+    );
+
+    const promptsOff = await harness();
+    await emit(promptsOff.host, "session_start", { type: "session_start", reason: "startup" }, promptsOff.ctx);
+    await emitCommand(promptsOff.host, promptsOff.ctx);
+    assert.match(
+      promptsOff.notifications.at(-1) ?? "",
+      /^prefetch: off \(prompts\.enabled is off; no prompt hook is registered\)$/m,
+    );
   });
 
   test("a prompts config change controls the already-registered handler without re-registering it", async () => {

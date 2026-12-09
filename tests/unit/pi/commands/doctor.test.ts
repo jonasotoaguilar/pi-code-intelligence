@@ -14,6 +14,7 @@ import {
   registerDoctorCommand,
   type DoctorConfigState,
   type DoctorExploreState,
+  type DoctorPrefetchState,
   type DoctorVisibilityState,
 } from "../../../../lib/pi/commands/doctor.ts";
 import {
@@ -480,6 +481,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "model profile mapping: default -> universal",
       "tool ownership: augmented (package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls)",
       "compat: pi host, top-level session, overlay: absent",
+      "prefetch: off (prompts.enabled is off; no prompt hook is registered)",
       "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
       "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
       "  explore: calls: 1, bytes: 400",
@@ -905,4 +907,108 @@ test("a visibility read that throws leaves the line out instead of failing the r
 
   assert.doesNotMatch(messages[0] ?? "", /visibility:/);
   assert.match(messages[0] ?? "", /pi-code-intelligence doctor/);
+});
+
+// --- Scoped task prefetch (E03) -----------------------------------------------------------
+
+const PREFETCH_CONFIG: DoctorConfigState = {
+  config: {
+    ...DEFAULT_CONFIG,
+    prompts: { ...DEFAULT_CONFIG.prompts, enabled: true },
+    features: { ...DEFAULT_CONFIG.features, prefetch: true },
+  },
+  layers: [],
+  projectTrusted: false,
+};
+
+function prefetchReport(prefetch: DoctorPrefetchState | undefined, config = PREFETCH_CONFIG): string {
+  return formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config,
+    ...(prefetch === undefined ? {} : { prefetch }),
+  });
+}
+
+test("the prefetch line reports the arm as off when prompts or the flag are off", () => {
+  const promptsOff = prefetchReport(undefined, {
+    config: { ...PREFETCH_CONFIG.config, prompts: { ...PREFETCH_CONFIG.config.prompts, enabled: false } },
+    layers: [],
+    projectTrusted: false,
+  });
+  assert.match(promptsOff, /^prefetch: off \(prompts\.enabled is off; no prompt hook is registered\)$/m);
+
+  const flagOff = prefetchReport(undefined, {
+    config: { ...PREFETCH_CONFIG.config, features: { ...PREFETCH_CONFIG.config.features, prefetch: false } },
+    layers: [],
+    projectTrusted: false,
+  });
+  assert.match(flagOff, /^prefetch: off \(features\.prefetch is off; the arm is not asked\)$/m);
+});
+
+test("the prefetch line says when the arm is on but no task has been observed", () => {
+  assert.match(prefetchReport(undefined), /^prefetch: on \(no task observed yet in this session\)$/m);
+});
+
+test("the prefetch line states an injection with its size and what it spent", () => {
+  const report = prefetchReport({
+    decision: { status: "injected", items: 3, bytes: 412, text: "evidence" },
+    gathers: 1,
+    queries: 2,
+    reused: false,
+  });
+  assert.match(report, /^prefetch: on \(task: injected 3 locations \(412 bytes\); gathers: 1, queries: 2\)$/m);
+
+  const reused = prefetchReport({
+    decision: { status: "injected", items: 3, bytes: 412, text: "evidence" },
+    gathers: 1,
+    queries: 2,
+    reused: true,
+  });
+  assert.match(reused, /reused for this turn\)$/m);
+});
+
+test("nothing to prefetch and a failed prefetch are different lines", () => {
+  const nothing = prefetchReport({
+    decision: { status: "skipped", reason: "nothing-named", detail: "the task names no path or symbol" },
+    gathers: 1,
+    queries: 0,
+    reused: false,
+  });
+  assert.match(
+    nothing,
+    /^prefetch: on \(task: nothing to prefetch: the task names no path or symbol; the task names no path or symbol; gathers: 1, queries: 0\)$/m,
+  );
+
+  const weak = prefetchReport({
+    decision: {
+      status: "skipped",
+      reason: "weak-match",
+      detail: "every match is a configuration or documentation mention",
+    },
+    gathers: 1,
+    queries: 1,
+    reused: false,
+  });
+  assert.match(weak, /^prefetch: on \(task: nothing to prefetch: the only matches are configuration or documentation;/m);
+
+  const failed = prefetchReport({
+    decision: { status: "skipped", reason: "failed", detail: "ripgrep is unavailable: backend failure (missing-backend)" },
+    gathers: 1,
+    queries: 1,
+    reused: false,
+  });
+  assert.match(failed, /^prefetch: on \(task: prefetch failed; ripgrep is unavailable: backend failure \(missing-backend\); gathers: 1, queries: 1\)$/m);
+});
+
+test("the prefetch line is bounded, whatever a provider reported", () => {
+  const report = prefetchReport({
+    decision: { status: "skipped", reason: "failed", detail: "x".repeat(500) },
+    gathers: 1,
+    queries: 1,
+    reused: false,
+  });
+  const line = report.split("\n").find((entry) => entry.startsWith("prefetch: ")) ?? "";
+  assert.ok(line.length <= 200, line);
+  assert.match(line, /…$/);
 });
