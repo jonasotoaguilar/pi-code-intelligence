@@ -70,9 +70,9 @@ Still open, in dependency order, with why they are not closed here:
 | Phase | Why open |
 |---|---|
 | *(closed)* O05/O06 | Delivered as #25 and #27 inside the ADR-0010 claim: the registry proves only "present in the pre-request transcript", omission stays disabled, and deltas are rendered behind `features.incrementalResults` with an explicit full-recovery path. |
-| E02 selective annotation of read/grep/search matches | Requires rewriting tool results, which ADR-0003/ADR-0010 show is not additive: a hook that returns content replaces it and drops `structuredContent`. Not attempted without a host-level seam. |
+| E02 selective annotation of read/grep/search matches | Still not additive: [ADR-0012](../docs/adrs/0012-same-name-replacement.md) re-confirmed that a `tool_result` handler returning content replaces it and drops `structuredContent`, `prepareLoadout` cannot add parameters, and `registerToolRenderer` is drawing only. E02 follows A02 under the same opt-in and is not unblocked for `augmented` mode. |
 | E03/E04 prefetch and failure-aware retrieval | Both depend on prompt injection evidence that SPIKE-04 left unproven. |
-| A02 `read section`/`key` | Needs the same-name replacement mode ADR-0009 refuses on Gentle Shell today. |
+| A02 `read section`/`key` | Unblocked in principle by [ADR-0012](../docs/adrs/0012-same-name-replacement.md): replacing a built-in is silent and keeps `structuredContent`/`details`, and the fatal abort is extension-vs-extension only. It needs the explicit `replacement` mode plus that ADR's pre-registration environment gate, so it stays opt-in work and never a default change. |
 | *(closed)* E01 | Delivered as #24 (steps 3-4 and novelty) on top of #23's per-kind pools and reserved slots. |
 | B02/B03/B03a paid pilots | Need a fresh owner budget and attempt cap: the recorded decision is `pilot off for now`, so no paid inference ran. The offline halves of B01 and B04 are delivered (#26, #28) and no default was promoted without measurement. |
 | X01-X06 (P1) | Depend on the P0 evaluation outcome above. |
