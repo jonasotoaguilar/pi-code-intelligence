@@ -6,13 +6,13 @@ runner removed every copy it created.
 
 - Date of the recorded run: 2026-12-09
 - Host: Node v22.23.3, linux x64 (8 CPUs)
-- Package: pi-code-intelligence@0.1.0 at commit `eae4c07 (working tree not clean)`
+- Package: pi-code-intelligence@0.1.0 at commit `3799b96 (working tree not clean)`
 - `codegraph`: 1.6.5 (exit 0)
 - ripgrep: ripgrep 14.1.1 (exit 0)
 - git: git version 2.47.3 (exit 0)
 - Fixture sha256: `187ed54d0aa18023dcc96885b7a4002014665464ac1ae0a3cb360a19957859ff`
 - Gold corpus sha256: `ac3efd92f7be6faa6d9520bd080b8923c4e6d4cc023ab200ca14fe076f24359e`
-- Runner wall time: 30 s; fixture copies created and removed: 2
+- Runner wall time: 29 s; fixture copies created and removed: 2
 - CodeGraph index on the indexed copy: yes (indexed)
 - Token budget: 2000 estimated tokens (bytes/4) per call
 - Repetitions per query: 3; metrics are scored from the first, and latency is the median of the repetitions
@@ -62,26 +62,26 @@ class is measured by the hard checks in §5, not by a scored query, so its row h
 
 | Fixture class | queries | R@5 | R@10 | P@10 | span accuracy | required coverage | expected-kind lead | withheld | redundancy | knowledge calls | structural | textual | p50 ms | est. tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| code-only | 1 | 1.00 | 1.00 | 0.33 | 0.33 | 1.00 | 1.00 (1/1) | 1/1 | 0.33 | 0 | 2 | 0 | 1604 | 81 |
-| docs-only | 1 | 1.00 | 1.00 | 0.60 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 203 | 40 |
-| config-only | 1 | 1.00 | 1.00 | 0.11 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 227 | 72 |
-| mixed | 1 | 0.67 | 1.00 | 0.71 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 3 | 3 | 2 | 2224 | 54 |
-| ambiguous | 1 | 1.00 | 1.00 | 0.33 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 195 | 72 |
-| contradictory | 1 | 0.50 | 0.50 | 0.10 | 0.08 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 3 | 2 | 2297 | 146 |
-| long-repetitive | 1 | 1.00 | 1.00 | 0.30 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 252 | 80 |
-| adversarial-readme | 1 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 (1/1) | 0/0 | 0.00 | 4 | 0 | 2 | 250 | 88 |
-| parser-failure | 2 | — | — | — | — | — | 1.00 (2/2) | 0/0 | 0.00 | 4 | 0 | 4 | 193 | 24 |
-| no-match | 1 | — | — | — | — | — | — | 0/0 | 0.00 | 1 | 0 | 2 | 198 | 0 |
+| code-only | 1 | 1.00 | 1.00 | 0.33 | 0.33 | 1.00 | 1.00 (1/1) | 1/1 | 0.33 | 0 | 2 | 0 | 1591 | 81 |
+| docs-only | 1 | 1.00 | 1.00 | 0.60 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 204 | 40 |
+| config-only | 1 | 1.00 | 1.00 | 0.11 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 3 | 255 | 72 |
+| mixed | 1 | 0.67 | 1.00 | 0.71 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 3 | 3 | 2 | 2202 | 54 |
+| ambiguous | 1 | 1.00 | 1.00 | 0.33 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 201 | 72 |
+| contradictory | 1 | 0.50 | 0.50 | 0.10 | 0.08 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 3 | 2 | 2198 | 146 |
+| long-repetitive | 1 | 1.00 | 1.00 | 0.30 | 0.00 | 1.00 | 1.00 (1/1) | 0/0 | 0.00 | 2 | 0 | 2 | 212 | 80 |
+| adversarial-readme | 1 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 (1/1) | 0/0 | 0.00 | 4 | 0 | 2 | 225 | 88 |
+| parser-failure | 2 | — | — | — | — | — | 1.00 (2/2) | 0/0 | 0.00 | 4 | 0 | 4 | 189 | 24 |
+| no-match | 1 | — | — | — | — | — | — | 0/0 | 0.00 | 1 | 0 | 2 | 189 | 0 |
 | worktree-mutation | 0 | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| multilingual | 5 | 0.80 | 0.80 | 0.52 | 0.13 | 0.80 | 1.00 (4/5) | 0/0 | 0.00 | 6 | 0 | 7 | 185 | 21 |
+| multilingual | 5 | 0.80 | 0.80 | 0.52 | 0.13 | 0.80 | 1.00 (4/5) | 0/0 | 0.00 | 6 | 0 | 7 | 187 | 21 |
 
 ## 3. Per expected content kind
 
 | Expected kind | queries | R@10 | span accuracy | required coverage | expected-kind lead | p50 ms | knowledge calls/query |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| code | 3 | 0.83 | 0.14 | 1.00 | 1.00 | 2224 | 1.67 |
-| docs | 8 | 0.71 | 0.00 | 0.71 | 1.00 | 195 | 1.88 |
-| config | 5 | 1.00 | 0.10 | 1.00 | 1.00 | 198 | 1.60 |
+| code | 3 | 0.83 | 0.14 | 1.00 | 1.00 | 2198 | 1.67 |
+| docs | 8 | 0.71 | 0.00 | 0.71 | 1.00 | 189 | 1.88 |
+| config | 5 | 1.00 | 0.10 | 1.00 | 1.00 | 195 | 1.60 |
 
 ## 4. Per-query appendix
 
