@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import { openStorage } from "../../../lib/storage/index.ts";
 import { openDatabase } from "../../../lib/storage/sqlite/database.ts";
+import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import {
   makeTempRoot,
   registerTestScope,
@@ -31,7 +32,7 @@ test("openStorage enables WAL, migrates and reopens the same database idempotent
   const first = openStorage(options(root));
   assert.equal(first.status, "opened");
   if (first.status !== "opened") return;
-  assert.equal(first.report.schemaVersion, 1);
+  assert.equal(first.report.schemaVersion, LATEST_SCHEMA_VERSION);
   assert.equal(first.report.journalMode, "wal");
   assert.deepEqual(first.report.warnings, []);
   first.storage.close();
@@ -40,7 +41,7 @@ test("openStorage enables WAL, migrates and reopens the same database idempotent
   assert.equal(second.status, "opened");
   if (second.status !== "opened") return;
   t.after(() => second.storage.close());
-  assert.equal(second.report.schemaVersion, 1);
+  assert.equal(second.report.schemaVersion, LATEST_SCHEMA_VERSION);
   assert.deepEqual(second.report.warnings, []);
 });
 

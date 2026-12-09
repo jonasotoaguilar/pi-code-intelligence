@@ -222,6 +222,86 @@ export interface TelemetryRepository {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace leases
+// ---------------------------------------------------------------------------
+
+/**
+ * Who holds a workspace lease: the session doing the work plus the process running it.
+ * Both parts are required, because two sessions in one process and one session in two
+ * processes are different owners. Nothing here identifies a machine or a user.
+ */
+export interface LeaseOwner {
+  readonly sessionId: string;
+  /** Bounded process identity, for example the pid of the process running the work. */
+  readonly processId: string;
+}
+
+/**
+ * One workspace lease. At most one exists per workspace, and only between
+ * `acquiredAt` and `expiresAt`: at or after the expiry the row grants nothing and a
+ * single new owner may take it over, so a crashed holder cannot block the workspace.
+ */
+export interface WorkspaceLease {
+  readonly workspaceId: string;
+  readonly owner: LeaseOwner;
+  /** Canonical ISO-8601 acquisition instant; a takeover records a new one. */
+  readonly acquiredAt: string;
+  /** Canonical ISO-8601 expiry instant. */
+  readonly expiresAt: string;
+}
+
+/** Names the workspace and the owner a lease operation applies to. */
+export interface LeaseRequest {
+  readonly workspaceId: string;
+  readonly owner: LeaseOwner;
+}
+
+export interface LeaseAcquireRequest extends LeaseRequest {
+  /** Lease lifetime from `now`; a holder renews before it lapses. */
+  readonly ttlMs: number;
+  /** Acquisition instant; defaults to the current time. */
+  readonly now?: string;
+}
+
+export interface LeaseRenewRequest extends LeaseRequest {
+  readonly ttlMs: number;
+  /** Renewal instant; defaults to the current time. */
+  readonly now?: string;
+}
+
+export interface LeaseSweepReport {
+  /** Expired rows deleted; they already granted nothing. */
+  readonly deletedLeases: number;
+}
+
+/**
+ * Concurrency coordination for one workspace index or cache.
+ *
+ * A live lease held by another owner reports `conflict`, an expired one is taken over
+ * by exactly one new owner, and a workspace outside the caller's scope reports `denied`
+ * without ever returning the row. Renewal extends a live lease and never inserts a
+ * second row; releasing a lease this owner no longer holds reports `expired`.
+ */
+export interface WorkspaceLeaseRepository {
+  /** Acquires the workspace lease, or extends it when this owner already holds it. */
+  acquire(scope: StorageScope, request: LeaseAcquireRequest): StorageResult<WorkspaceLease>;
+  /** Extends a live lease owned by `request.owner`; a lapsed or foreign one is reported. */
+  renew(scope: StorageScope, request: LeaseRenewRequest): StorageResult<WorkspaceLease>;
+  /** Returns the released lease, or `expired` when this owner no longer holds it. */
+  release(scope: StorageScope, request: LeaseRequest): StorageResult<WorkspaceLease>;
+  /**
+   * The stored row for one workspace, whatever its expiry: liveness is
+   * `expiresAt` against the caller's clock. An absent lease reports `not-found`.
+   */
+  byWorkspace(scope: StorageScope, workspaceId: string): StorageResult<WorkspaceLease>;
+  /**
+   * Deletes expired rows across the store. A live lease is never swept, and an
+   * expired row already grants nothing, so no scope owns the deletion.
+   */
+  sweep(now?: string): StorageResult<LeaseSweepReport>;
+}
+
+// ---------------------------------------------------------------------------
 // Composition
 // ---------------------------------------------------------------------------
 
@@ -230,6 +310,7 @@ export interface StoragePort {
   readonly sessions: SessionRepository;
   readonly toolResults: ToolResultRepository;
   readonly telemetry: TelemetryRepository;
+  readonly leases: WorkspaceLeaseRepository;
   readonly blobs: BlobStore;
   close(): void;
 }
