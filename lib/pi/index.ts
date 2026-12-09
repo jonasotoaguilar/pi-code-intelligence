@@ -19,6 +19,8 @@ import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
+import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
+import { createRepositoryTelemetrySink } from "../telemetry/sinks.ts";
 
 /**
  * Composition point for the Pi adapter layer. Registers handlers only: no processes, no
@@ -45,6 +47,8 @@ interface SessionState {
   features: Record<string, boolean>;
   storage: DoctorStorageState;
   recall?: RecallRuntime;
+  /** Local-only measurement of this session; absent when no store opened. */
+  telemetry?: TelemetryRecorder;
   cwd: string;
 }
 
@@ -154,7 +158,32 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
 
   state.recall = opened.runtime;
   state.storage = { status: "opened" };
+  state.telemetry = openTelemetry(loaded.config, opened.runtime, sessionIdOf(ctx), ctx.cwd);
   return state;
+}
+
+/**
+ * The session's recorder writes to the existing `telemetry_events` table: one sink, no second
+ * metrics path. The Pi session is the run this adapter can observe; a benchmark runner injects its
+ * own recorder instead of calling this composition.
+ */
+function openTelemetry(
+  config: Config,
+  runtime: RecallRuntime,
+  sessionId: string,
+  cwd: string,
+): TelemetryRecorder {
+  return createTelemetryRecorder({
+    sink: createRepositoryTelemetrySink(runtime.storage.telemetry, {
+      scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
+    }),
+    enabled: config.telemetry.enabled,
+    includeSource: config.telemetry.includeSource,
+    includePrompts: config.telemetry.includePrompts,
+    runId: sessionId,
+    sessionId,
+    workspaceRoot: cwd,
+  });
 }
 
 /** Read-only explore diagnostics: the flag, a bounded provider probe and the last index state. */
@@ -228,6 +257,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // Read through the live box, so a store closed at shutdown answers `unavailable`.
       recallToolRegistered = registerRecallTool(pi, {
         recallService: () => box.state.recall?.service,
+        telemetry: () => box.state.telemetry,
       }).registered;
     }
     if (box.state.features.explore === true && !exploreToolRegistered) {
@@ -253,11 +283,18 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           role: box.state.config.roles.default,
           modelProfile: box.state.config.modelProfiles.default,
         }),
+        telemetry: () => box.state.telemetry,
       }).registered;
     }
   });
 
   pi.on("session_shutdown", () => {
+    try {
+      // Everything the recorder still holds is written before the store closes.
+      box.state.telemetry?.flush();
+    } catch {
+      // A measurement that cannot be written is lost, never a shutdown failure.
+    }
     try {
       box.state.recall?.close();
     } catch {
@@ -277,5 +314,6 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       sessionId: box.state.recall?.scope.sessionId ?? "",
       branchId: box.state.recall?.scope.branchId ?? "main",
     }),
+    telemetry: () => box.state.telemetry,
   });
 }

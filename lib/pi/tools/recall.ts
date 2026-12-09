@@ -8,8 +8,10 @@ import {
   type RecallInput,
   type RecallResult,
 } from "../../../contracts/tools.ts";
+import type { TelemetryOutcome } from "../../../contracts/telemetry.ts";
 import type { RecallService } from "../../context/recall/service.ts";
 import { formatRecallResult } from "../../context/recall/render.ts";
+import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
 /**
  * The `recall` tool: a read-only lookup of an already captured result. It never executes the
@@ -20,6 +22,8 @@ import { formatRecallResult } from "../../context/recall/render.ts";
 export interface RecallToolDeps {
   /** Re-read on every call, so a store that closed mid-session answers `unavailable`. */
   recallService(): RecallService | undefined;
+  /** Injected by the composition root; absent, nothing is measured. */
+  telemetry?: () => TelemetryRecorder | undefined;
 }
 
 /** Failure states the model must see as errors, not as an empty successful result. */
@@ -34,16 +38,68 @@ export function createRecallTool(deps: RecallToolDeps): ToolDefinition<typeof Re
     description: RECALL_TOOL_DESCRIPTION,
     parameters: RecallInputSchema,
     outputSchema: RecallResultSchema,
-    async execute(_toolCallId, params) {
+    async execute(toolCallId, params) {
+      const span = beginRecallSpan(telemetryRecorder(deps), toolCallId);
       const result: RecallResult = recallOutcome(deps, params);
+      const text = formatRecallResult(result);
+      endRecallSpan(span, result, text);
       return {
-        content: [{ type: "text", text: formatRecallResult(result) }],
+        content: [{ type: "text", text }],
         details: { status: result.status },
         structuredContent: result,
         ...(ERROR_STATES.has(result.status) ? { isError: true } : {}),
       };
     },
   };
+}
+
+function telemetryRecorder(deps: RecallToolDeps): TelemetryRecorder | undefined {
+  try {
+    return deps.telemetry?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function beginRecallSpan(recorder: TelemetryRecorder | undefined, toolCallId: string): TelemetrySpan | undefined {
+  if (recorder === undefined) {
+    return undefined;
+  }
+  try {
+    return recorder.begin({ operation: "recall", callId: toolCallId });
+  } catch {
+    return undefined;
+  }
+}
+
+function recallTelemetryOutcome(status: RecallResult["status"]): TelemetryOutcome {
+  switch (status) {
+    case "found":
+    case "not-found":
+    case "expired":
+      return "ok";
+    case "partial":
+      return "partial";
+    case "denied":
+      return "denied";
+    case "unavailable":
+      return "error";
+  }
+}
+
+function endRecallSpan(span: TelemetrySpan | undefined, result: RecallResult, text: string): void {
+  if (span === undefined) {
+    return;
+  }
+  try {
+    span.end({
+      outcome: recallTelemetryOutcome(result.status),
+      recall: result.status,
+      outputBytes: Buffer.byteLength(text, "utf8"),
+    });
+  } catch {
+    // A measurement never changes the tool result the host already has.
+  }
 }
 
 /** A closed or failing store is an explicit state, never an exception in the host loop. */

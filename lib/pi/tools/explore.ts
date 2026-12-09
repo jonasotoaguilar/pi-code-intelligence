@@ -10,10 +10,13 @@ import {
   type ExploreResult,
 } from "../../../contracts/tools.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
+import type { TelemetryOutcome } from "../../../contracts/telemetry.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
+import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
+import { instrumentProviders } from "./instrumented-providers.ts";
 
 /**
  * The `explore` tool: read-only structural and textual discovery in one call.
@@ -43,6 +46,8 @@ export interface ExploreToolDeps {
   defaults?(): { role: string; modelProfile: string };
   budgets?: Partial<ExploreBudgets>;
   now?: () => number;
+  /** Injected by the composition root; absent, nothing is measured. */
+  telemetry?: () => TelemetryRecorder | undefined;
 }
 
 export interface ExploreToolDetails {
@@ -106,20 +111,24 @@ export function createExploreTool(
     outputSchema: ExploreResultSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const toolContext = ctx as unknown as ToolSessionContext | undefined;
+      const recorder = telemetryRecorder(deps);
+      const span = beginExploreSpan(recorder, toolCallId, params);
       let result: ExploreResult;
       try {
-        result = await run(toolCallId, params, signal ?? toolContext?.signal, toolContext);
+        result = await run(toolCallId, params, signal ?? toolContext?.signal, toolContext, recorder, span);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         result = errorResult(params, detail, budgets.deadlineMs);
       }
+      const text = formatExploreResult(result);
+      endExploreSpan(span, result, text);
       const details: ExploreToolDetails = {
         outcome: result.outcome,
         groups: result.groups.length,
         items: result.groups.reduce((count, group) => count + group.items.length, 0),
       };
       return {
-        content: [{ type: "text", text: formatExploreResult(result) }],
+        content: [{ type: "text", text }],
         details,
         structuredContent: result,
         ...(result.outcome === "denied" || result.outcome === "error" ? { isError: true } : {}),
@@ -132,6 +141,8 @@ export function createExploreTool(
     params: ExploreInput,
     signal: AbortSignal | undefined,
     toolContext: ToolSessionContext | undefined,
+    recorder: TelemetryRecorder | undefined,
+    span: TelemetrySpan | undefined,
   ): Promise<ExploreResult> {
     const cwd = toolContext?.cwd;
     if (cwd === undefined || cwd.length === 0) {
@@ -170,14 +181,91 @@ export function createExploreTool(
       deadlineMs: budgets.deadlineMs,
       signal: controller.signal,
     };
+    const bundle = deps.providers();
+    // Only a recording span pays for the wrappers; the provider itself is otherwise untouched.
+    const providers =
+      recorder !== undefined && span !== undefined && span.recording
+        ? { ...bundle, ...instrumentProviders(bundle, recorder, span) }
+        : bundle;
     try {
       return await retrieveExploration(
         { query: params.query, ...(params.scope === undefined ? {} : { scope: params.scope }), ctx: requestContext },
-        { ...deps.providers(), budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
+        { ...providers, budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
       );
     } finally {
       signal?.removeEventListener("abort", abort);
     }
+  }
+}
+
+function telemetryRecorder(deps: ExploreToolDeps): TelemetryRecorder | undefined {
+  try {
+    return deps.telemetry?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function beginExploreSpan(
+  recorder: TelemetryRecorder | undefined,
+  toolCallId: string,
+  params: ExploreInput,
+): TelemetrySpan | undefined {
+  if (recorder === undefined) {
+    return undefined;
+  }
+  try {
+    return recorder.begin({
+      operation: "explore",
+      callId: toolCallId,
+      prompt: params.query,
+      ...(params.scope === undefined ? {} : { scope: params.scope }),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function exploreTelemetryOutcome(result: ExploreResult): TelemetryOutcome {
+  switch (result.outcome) {
+    case "found":
+    case "empty":
+      return result.coverage.completeness === "complete-within-scope" ? "ok" : "partial";
+    case "denied":
+      return "denied";
+    case "timeout":
+      return "timeout";
+    default:
+      return "error";
+  }
+}
+
+/** Read only when source is opted in; the recorder calls it lazily. */
+function shownSource(result: ExploreResult): string {
+  const snippets: string[] = [];
+  for (const group of result.groups) {
+    for (const item of group.items) {
+      if (item.snippet !== undefined) {
+        snippets.push(item.snippet);
+      }
+    }
+  }
+  return snippets.join("\n");
+}
+
+function endExploreSpan(span: TelemetrySpan | undefined, result: ExploreResult, text: string): void {
+  if (span === undefined) {
+    return;
+  }
+  try {
+    span.end({
+      outcome: exploreTelemetryOutcome(result),
+      outputBytes: Buffer.byteLength(text, "utf8"),
+      limitations: result.coverage.limits,
+      source: () => shownSource(result),
+    });
+  } catch {
+    // A measurement never changes the tool result the host already has.
   }
 }
 

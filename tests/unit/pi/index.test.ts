@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
@@ -50,6 +51,30 @@ async function enableExplore(agentDir: string): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(path, JSON.stringify({ features: { explore: true } }), "utf8");
+}
+
+/** Reads the local telemetry rows the session wrote; the table is created on open. */
+function telemetryRows(agentDir: string): Array<{ event: string; event_count: number }> {
+  const db = new DatabaseSync(join(agentDir, "code-intelligence", "recall", "recall.db"), { readOnly: true });
+  try {
+    return db
+      .prepare("SELECT event, event_count FROM telemetry_events ORDER BY id")
+      .all() as Array<{ event: string; event_count: number }>;
+  } finally {
+    db.close();
+  }
+}
+
+function bashResultEvent(command: string, text: string): Record<string, unknown> {
+  return {
+    type: "tool_result",
+    toolName: "bash",
+    toolCallId: "call-1",
+    input: { command },
+    content: [{ type: "text", text }],
+    isError: false,
+    structuredContent: { output: text, truncated: false, exit_code: 0 },
+  };
 }
 
 interface RegisteredTool {
@@ -233,6 +258,46 @@ describe("extension wiring", () => {
 
     await emitCommand(host, ctx);
     assert.match(notifications.at(-1) ?? "", /^recall store: unavailable \(/m);
+  });
+
+  test("telemetry on writes bounded local rows for a bash result", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
+
+    const rows = telemetryRows(agentDir);
+    assert.equal(rows.length > 0, true);
+    assert.equal(
+      rows.some((row) => row.event.startsWith("bash-shaping.")),
+      true,
+      JSON.stringify(rows),
+    );
+    assert.equal(
+      rows.some((row) => row.event === "bash-shaping.command.seq"),
+      true,
+      JSON.stringify(rows),
+    );
+    for (const row of rows) {
+      assert.match(row.event, /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/);
+      assert.equal(row.event_count >= 0, true);
+    }
+  });
+
+  test("telemetry off computes nothing and writes no rows", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(
+      join(agentDir, "code-intelligence", "config.json"),
+      JSON.stringify({ features: { recall: true, outputShaping: true }, telemetry: { enabled: false } }),
+      "utf8",
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
+
+    assert.deepEqual(telemetryRows(agentDir), []);
   });
 });
 
