@@ -36,6 +36,7 @@ One file per decision in [docs/adrs/](adrs/), numbered oldest first. A record st
 | [0009](adrs/0009-gentle-shell-compatibility.md) | Same-name `read`/`grep` replacement beside Gentle Shell is unsafe; `augmented` only |
 | [0010](adrs/0010-context-visibility.md) | A visibility registry is safe as a bounded claim; omitting evidence on it is not |
 | [0011](adrs/0011-knowledge-retrieval-feasibility.md) | CodeGraph holds no documents; Markdown/JSON extraction feasible, YAML/TOML partial, FTS5 present |
+| [0012](adrs/0012-same-name-replacement.md) | Replacing a built-in is silent and works; a second extension registering the same name aborts the host; no seam adds a parameter |
 
 ## Conventions
 
