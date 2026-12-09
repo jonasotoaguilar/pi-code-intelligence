@@ -1,6 +1,18 @@
+---
+title: Benchmark and evaluation protocol
+owner: jonasotoaguilar
+sources:
+  - benchmarks/**
+  - package.json
+verified: 633b2b7
+status: draft
+---
+
 # Benchmark and evaluation protocol
 
-Status: protocol only. No local or paid agent benchmark has been run. Externally reported benchmark numbers are not results achieved by this project.
+This document defines how the project decides whether an optimization works. It is written for the owner who approves budgets and the implementer who must choose a default: each experiment names a hypothesis, a baseline, a versioned fixture and an independent verifier, and a variant that fails a hard gate stays disabled however large its savings are. Quality and safety gates precede performance comparisons, so a number counts only when a report records the run that produced it.
+
+Status: protocol only for agent benchmarks. No local or paid agent benchmark has been run. Externally reported benchmark numbers are not results achieved by this project. The only retrieval measurements that exist are offline measurements on synthetic fixtures, reported in §10 and in the Stage A reports.
 
 ## 1. Decision rule
 
@@ -18,7 +30,9 @@ Five layers:
 
 ## 2. Task corpus
 
-Build small deterministic repositories (TS/JS first, add Python/Rust/Go fixtures for supported provider coverage). Version each fixture, seed known symbols, string dispatch, alias imports, dynamic relationships, tests with duplicate names, changed contracts and errors. Gold evidence is manually verified against source. Include unindexed/config files, false-positive lexical matches and no-gold tasks. Use public retrieval sets where licensing/availability permits: [Agent Retrieval Bench (paper)](https://arxiv.org/abs/2607.24882), [SWE-Explore](https://arxiv.org/abs/2606.07297), [SWE-bench](https://www.swebench.com/), [ContextBench](https://arxiv.org/abs/2602.05892). Pin exact versions and document scoring; don't mix results from distinct datasets as comparable. Numbers published by those papers are the authors' own and are not results of this project; confirm dataset versions, splits and retrieval budgets in B01 before quoting any of them.
+Build small deterministic repositories (TS/JS first, add Python/Rust/Go fixtures for supported provider coverage). Version each fixture, seed known symbols, string dispatch, alias imports, dynamic relationships, tests with duplicate names, changed contracts and errors. Gold evidence is manually verified against source. Include unindexed/config files, false-positive lexical matches and no-gold tasks.
+
+Use public retrieval sets where licensing/availability permits: [Agent Retrieval Bench (paper)](https://arxiv.org/abs/2607.24882), [SWE-Explore](https://arxiv.org/abs/2606.07297), [SWE-bench](https://www.swebench.com/), [ContextBench](https://arxiv.org/abs/2602.05892). Pin exact versions and document scoring; don't mix results from distinct datasets as comparable. Numbers published by those papers are the authors' own and are not results of this project; confirm dataset versions, splits and retrieval budgets in B01 before quoting any of them.
 
 | Task group | Example and verifier |
 |---|---|
@@ -57,13 +71,21 @@ Run primary baselines with pinned Pi and identical task snapshots. Include Gentl
 | B9 | Cross-agent handoff (P1) |
 | B10 | Best validated combined configuration |
 
-These are staged candidates, not a mandatory cumulative schedule. Run targeted ablations with all else fixed: graph vs no graph; metadata vs replacement; augmented vs replacement; output original vs external command-output optimizer vs own safe/adaptive; deltas off/on; prefetch off/on; prompt off/global/role; role policy independently of prompt. Alternative structural, language-server and textual retrieval providers compare under same task, interface and retrieval budget when possible, not as a different whole harness. Separate external optimizer integration effects from model and command changes. Do not claim parity if graph arms expose different capabilities or guidance.
+These are staged candidates, not a mandatory cumulative schedule.
+
+Labels are local to this document. `B0`–`B10` are comparison arms; a requirement ID always carries a hyphen, as in `B-07`. `I0`–`I6` are interface variants and `P0`–`P3` are prompt variants — these `P` labels are **not** the P0/P1/EXP priority classes of the PRD. `K0`–`K3` (§10.2) are the non-code pilot arms, and the gate arms in [plan §12](IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0) are named A–D.
+
+Run targeted ablations with all else fixed: graph vs no graph; metadata vs replacement; augmented vs replacement; output original vs external command-output optimizer vs own safe/adaptive; deltas off/on; prefetch off/on; prompt off/global/role; role policy independently of prompt. Alternative structural, language-server and textual retrieval providers are compared under the same task, interface and retrieval budget when possible, not as a different whole harness. Separate external optimizer integration effects from model and command changes. Do not claim parity if graph arms expose different capabilities or guidance.
 
 Interface variants: I0 native schema/description/output; I1 description only; I2 schema simplification; I3 compact output; I4 semantic delta; I5 adaptive output; I6 model-specific profile. For prompts P0 no extra guidance, P1 global, P2 role, P3 model adjustment; keep execution policies fixed. Measure tool selection and valid arguments separately from quality. Compare output formats on equivalent data (text/Markdown/JSON/TOON when applicable) using actual tokenizers or labeled estimates. Include ambiguous symbols, errors, unchanged failing tests, removed-window commits, result recall and exact edit anchors.
 
 ## 4. Reproducibility
 
-Each run records Git commit and fixture snapshot including dirty data, task ID/prompt hash, allowed tools, exact host/provider/model/version, reasoning setting, config/asset/schema hashes, graph/provider version, tool list and effective metadata, environment/OS/hardware, seed if supported, cache condition, index state, timestamps and pricing assumptions. Randomize or counterbalance A/B order with fixed schedule; isolate sessions, worktrees, agent config, caches and daemons, clean up at end. Cold index and warm index separate; note filesystem cache may remain. Avoid ambient extensions and personal data unless measuring actual user environment with explicit consent. Pin dependency lockfiles. Use equivalent task verifier for every variant and identical resource/timeout limits. Retain failures/timeouts, don't discard slow failed runs. Track quota/rate limit failures separately; predefined exclusion rules only. If a provider model changes, stop pair or label incomparable. Model determinism not guaranteed: repetitions and holdout are required.
+Each run records Git commit and fixture snapshot including dirty data, task ID/prompt hash, allowed tools, exact host/provider/model/version, reasoning setting, config/asset/schema hashes, graph/provider version, tool list and effective metadata, environment/OS/hardware, seed if supported, cache condition, index state, timestamps and pricing assumptions.
+
+Randomize or counterbalance A/B order with a fixed schedule; isolate sessions, worktrees, agent config, caches and daemons, and clean up at the end. Cold index and warm index separate; note filesystem cache may remain. Avoid ambient extensions and personal data unless measuring actual user environment with explicit consent. Pin dependency lockfiles. Use equivalent task verifier for every variant and identical resource/timeout limits.
+
+Retain failures/timeouts, don't discard slow failed runs. Track quota/rate limit failures separately; predefined exclusion rules only. If a provider model changes, stop pair or label incomparable. Model determinism not guaranteed: repetitions and holdout are required.
 
 Use actual Pi RPC on pinned version ([docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md)); fake provider for schema/payload/permission tests. Save transcript IDs, patch, independent test output and run manifest. No model grading as sole verifier. Use deterministic tests, gold ranges, semantic assertions and blind human review where needed. Track side effects/cleanup. Child sessions have task IDs and parent call correlation; count aggregate tokens and actual wall-clock critical path rather than sum of parallel durations.
 
@@ -80,15 +102,25 @@ Use actual Pi RPC on pinned version ([docs](https://github.com/earendil-works/pi
 
 ## 6. Gates and statistical treatment
 
-Hard gates: all safety fixtures pass, native semantics preserved, no hidden failure/false success, exact-source edit integrity, no permission bypass, no cross-worktree evidence, truthful completeness, no unapproved command reuse. A variant that fails hard gates stays disabled regardless of savings.
+### 6.1 Hard gates
+
+All safety fixtures pass, native semantics preserved, no hidden failure/false success, exact-source edit integrity, no permission bypass, no cross-worktree evidence, truthful completeness, no unapproved command reuse. A variant that fails hard gates stays disabled regardless of savings.
+
+### 6.2 Live decision policy
 
 Proposed live decision policy (pre-register per experiment): success rate non-inferiority margin 5 percentage points, no material degradation in task-class outcomes, positive paired effect in cost per success and/or latency, no unacceptable regression in the other primary metric. Use paired bootstrap intervals over task IDs (cluster repetitions by task), report sample sizes and intervals; small pilots are exploratory, not proof of non-inferiority. If interval crosses unacceptable loss, keep opt-in or collect more evidence. For rare safety events use deterministic adversarial tests, not only aggregate statistics. Compare medians/tails and per-model strata, avoid pooling model effects. A feature valuable only on one model can have opt-in profile, not universal default.
+
+### 6.3 Directional targets
+
+These targets are owned by [PRD §7](../PRD.md#7-quality-and-success-measures) and repeated here because the decision rules above apply them.
 
 Directional targets versus agreed baseline: 40% fewer exploration calls, 25% fewer turns, 20% fewer input tokens and wall time, 50% fewer redundant result tokens, no material quality degradation. Targets are hypotheses. Do not force adoption or manipulate thresholds to reach them. Optimize cost/time per correctly solved task first. Include false positives, increased output from enrichment, prompt cache regression, latency and recovery overhead.
 
 ## 7. Replay and offline fixtures
 
-Replay **captured** raw/received outputs through adapters and recorded read-only queries against original pinned snapshots. Do not reexecute arbitrary historical Bash, tests or side-effect commands. For a query whose snapshot is absent, label replay approximate or skip. Compare normalized records and rendered output, semantic fidelity, recall, latency, bytes and token estimates. Replay can show retrieval/output differences but cannot prove the same model would take a different next action; live microtasks and L4 establish that. For delta tests replay sequence with explicit visibility epochs, branch/compaction transitions, parallel order, missing capture. For patch fidelity apply saved patches only in disposable authorized fixtures and verify. Use synthetic paths/secret strings, not private user data in public fixtures.
+Replay **captured** raw/received outputs through adapters and recorded read-only queries against original pinned snapshots. Do not reexecute arbitrary historical Bash, tests or side-effect commands. For a query whose snapshot is absent, label replay approximate or skip. Compare normalized records and rendered output, semantic fidelity, recall, latency, bytes and token estimates.
+
+Replay can show retrieval/output differences but cannot prove the same model would take a different next action; live microtasks and L4 establish that. For delta tests replay sequence with explicit visibility epochs, branch/compaction transitions, parallel order, missing capture. For patch fidelity apply saved patches only in disposable authorized fixtures and verify. Use synthetic paths/secret strings, not private user data in public fixtures.
 
 ```mermaid
 flowchart LR
@@ -102,7 +134,9 @@ flowchart LR
 
 ## 8. Run manifest and report
 
-Future runner writes JSONL events and Markdown report (all runner code `.ts`). Proposed manifest fields: runId, taskId, variant, repeat, hostVersion, providerVersion, modelId, reasoning, configHash, toolSchemaHash, fixtureCommit, snapshotHash, indexState, cacheState, start/end, outcome, verifier, actualUsage/estimatedUsage, costType, priceSource, eventsPath, patchHash, exclusions, errors. Store report artifacts outside runtime package; no raw private prompts/code by default. Report includes hypothesis, exact command, versions, baseline/variant, task counts, failure classes, quality gate, per-metric effects and intervals, negative findings, limitations and recommendation (enable/opt-in/reject). Keep original data for reproducibility subject to retention and privacy. No report generated by this documentation handoff represents executed benchmarks.
+Future runner writes JSONL events and Markdown report (all runner code `.ts`; the Stage B infrastructure is in [`benchmarks/agents/`](../benchmarks/agents/README.md)). Proposed manifest fields: runId, taskId, variant, repeat, hostVersion, providerVersion, modelId, reasoning, configHash, toolSchemaHash, fixtureCommit, snapshotHash, indexState, cacheState, start/end, outcome, verifier, actualUsage/estimatedUsage, costType, priceSource, eventsPath, patchHash, exclusions, errors. Store report artifacts outside runtime package; no raw private prompts/code by default.
+
+A report includes hypothesis, exact command, versions, baseline/variant, task counts, failure classes, quality gate, per-metric effects and intervals, negative findings, limitations and a recommendation (enable/opt-in/reject). Keep original data for reproducibility subject to retention and privacy. No report generated by this documentation handoff represents executed benchmarks.
 
 ## 9. Compound shell evaluation
 
@@ -112,7 +146,7 @@ Run the [SH-01..13 fixture suite](SHELL_EXECUTION.md#6-acceptance-fixtures-and-m
 
 Status: protocol only. Nothing here has been run, and the current measured evidence covers code retrieval on a synthetic fixture ([Stage A](../benchmarks/reports/stage-a.md), [rerun](../benchmarks/reports/stage-a-rerun.md)); there is no document or configuration measurement yet. Every expected benefit in this section is a hypothesis. Studies that report documentation effects in other settings are author-reported, are not reproduced here and are not project results.
 
-This experiment answers [B-07](../PRD.md): does retrieving documentation and configuration alongside code improve verified task outcomes without crowding out code, and which selection strategy should be the default? It is a paired comparison of four policies on the same tasks, not a test of a retrieval library.
+This experiment answers [B-07](../PRD.md#b-adaptive-evidence): does retrieving documentation and configuration alongside code improve verified task outcomes without crowding out code, and which selection strategy should be the default? It is a paired comparison of four policies on the same tasks, not a test of a retrieval library. Its live layer is plan item `B03a`; §10.1 and §10.2 are the two layers that item runs.
 
 ### 10.1 Offline layer (no model, no network, no cost)
 
@@ -133,7 +167,9 @@ Pinned, disposable fixture repositories with manually verified gold spans. Each 
 | worktree mutation | edit, delete and rename between calls, plus two worktrees holding different content at the same path |
 | multilingual | identical identifiers/paths/keys with non-English prompts, including a non-Latin script |
 
-Metrics per arm and per fixture class, never pooled across classes without also reporting per-class values: retrieval recall@k at section and property level; span accuracy (byte-exact spans / returned spans); required-evidence coverage (golds present inside the shared budget); routing precision and recall (non-code retrieved when needed, withheld when not); redundancy (repeated comparable excerpts, and omission decisions with an incorrect omitted evidence count that must be zero); excerpt size and model-visible tokens; provider calls per kind; latency including parsing; fallback and unsupported rates; conflicts reported and conflicts resolved (must be zero). Isolation, traversal, symlink, oversized, binary, unsafe-tag and secret fixtures are integrity checks, not scores: any failure is a hard stop.
+Metrics per arm and per fixture class, never pooled across classes without also reporting per-class values: retrieval recall@k at section and property level; span accuracy (byte-exact spans / returned spans); required-evidence coverage (golds present inside the shared budget); routing precision and recall (non-code retrieved when needed, withheld when not); redundancy (repeated comparable excerpts, and omission decisions with an incorrect omitted evidence count that must be zero); excerpt size and model-visible tokens; provider calls per kind; latency including parsing; fallback and unsupported rates; conflicts reported and conflicts resolved (must be zero).
+
+Isolation, traversal, symlink, oversized, binary, unsafe-tag and secret fixtures are integrity checks, not scores: any failure is a hard stop.
 
 ### 10.2 Live layer (paired pilot, separate approval)
 

@@ -1,3 +1,12 @@
+---
+title: Product Requirements Document — Pi Code Intelligence
+owner: jonasotoaguilar
+sources:
+  - contracts/*.ts
+verified: 633b2b7
+status: draft
+---
+
 # Product Requirements Document — Pi Code Intelligence
 
 | Field | Value |
@@ -19,9 +28,18 @@ The intended default is a compact and predictable interface, with deterministic 
 
 ## 2. Problem and users
 
-Coding agents frequently issue repeated shell searches, directory listings, reads, Git queries and verification commands. A graph backend may already be indexed and available, yet tools learned during model training dominate behavior. Search results can require follow-up reads, structural information may be missed, and repeated full results increase context. Agents delegated the same codebase often rediscover the same locations. New worktrees can incur redundant indexing and stale or cross-checkout data risks. General-purpose shell output is verbose and optimized for people, not model consumption. A prompt that works for a frontier model may fail for an economical model.
+Coding agents frequently issue repeated shell searches, directory listings, reads, Git queries and verification commands. In practice:
 
-Primary persona: a developer using Pi with external orchestrators, economical coding workers (DeepSeek V4.1 Flash is the initial target), parallel worktrees and explorers/verifiers. Gentle Shell is the developer's current environment; it is neither a required dependency nor a constraint that prevents replacing inferior tools. Secondary personas: users of unmodified Pi, alternative delegation frameworks, local models, and maintainers seeking reproducible ACI evaluations.
+- A graph backend may already be indexed and available, yet tools learned during model training dominate behavior.
+- Search results can require follow-up reads, structural information may be missed, and repeated full results increase context.
+- Agents delegated the same codebase often rediscover the same locations.
+- New worktrees can incur redundant indexing and stale or cross-checkout data risks.
+- General-purpose shell output is verbose and optimized for people, not model consumption.
+- A prompt that works for a frontier model may fail for an economical model.
+
+**Primary persona:** a developer using Pi with external orchestrators, economical coding workers (DeepSeek V4.1 Flash is the initial target), parallel worktrees and explorers/verifiers. Gentle Shell is the developer's current environment; it is neither a required dependency nor a constraint that prevents replacing inferior tools.
+
+**Secondary personas:** users of unmodified Pi, alternative delegation frameworks, local models, and maintainers seeking reproducible ACI evaluations.
 
 ### Jobs to be done
 
@@ -58,11 +76,26 @@ G7. Establish a reproducible feedback loop for tool descriptions, schemas, outpu
 
 ### Architecture decisions
 
-ADR-001: TypeScript extension and host-independent TypeScript core first. All first-party implementation, tests and runners are TypeScript; any future language change is outside this scope and requires explicit approval. ADR-002: CodeGraph initially, provider interface with bounded capability discovery; no required alternate graph engine. ADR-003: use hooks for safe augmentation, explicit registration/replacement for new schemas or execution control. ADR-004: deterministic runtime with no extra model calls. ADR-005: local SQLite and bounded blob storage, independent of CodeGraph's DB. ADR-006: quality-preserving, recoverable output; do not equate compression with savings. ADR-007: prompt-optional and permission-preserving. ADR-008: benchmark-gated defaults.
+| ID | Decision |
+|---|---|
+| ADR-001 | TypeScript extension and host-independent TypeScript core first. All first-party implementation, tests and runners are TypeScript; any future language change is outside this scope and requires explicit approval. |
+| ADR-002 | CodeGraph initially, provider interface with bounded capability discovery; no required alternate graph engine. |
+| ADR-003 | Use hooks for safe augmentation, explicit registration/replacement for new schemas or execution control. |
+| ADR-004 | Deterministic runtime with no extra model calls. |
+| ADR-005 | Local SQLite and bounded blob storage, independent of CodeGraph's DB. |
+| ADR-006 | Quality-preserving, recoverable output; do not equate compression with savings. |
+| ADR-007 | Prompt-optional and permission-preserving. |
+| ADR-008 | Benchmark-gated defaults. |
 
 ## 4. Release policy
 
-Priority **P0** is the core usable release; **P1** is the full planned product after the core passes its gates; **EXP** is an experiment that must not become default without comparative evidence. P1 features remain in scope, not discarded. Documentation and configuration retrieval (E-12..E-15, A-01..A-03 extensions, B-07) is a bounded **P1** capability: during P0 only its compatible interfaces are prepared, its implementation follows the core gate decision (plan §12), and it stays disabled by default until B-07 reports a result. A persistent documentation index and any semantic retrieval remain **EXP**. Implement vertical slices rather than all capabilities at once. The technical plan may subdivide P0. A feature can be implemented and still disabled by default. All values, formats and targets marked proposed are initial design settings, not demonstrated outcomes.
+Priority **P0** is the core usable release; **P1** is the full planned product after the core passes its gates; **EXP** is an experiment that must not become default without comparative evidence. P1 features remain in scope, not discarded.
+
+- Documentation and configuration retrieval (E-12..E-15, A-01..A-03 extensions, B-07) is a bounded **P1** capability: during P0 only its compatible interfaces are prepared, its implementation follows the core gate decision (plan §12), and it stays disabled by default until B-07 reports a result.
+- A persistent documentation index and any semantic retrieval remain **EXP**.
+- Implement vertical slices rather than all capabilities at once. The technical plan may subdivide P0.
+- A feature can be implemented and still disabled by default.
+- All values, formats and targets marked proposed are initial design settings, not demonstrated outcomes.
 
 ## 5. Functional requirements
 
@@ -155,6 +188,8 @@ Priority **P0** is the core usable release; **P1** is the full planned product a
 
 ## 6. Key user journeys / acceptance scenarios
 
+The `S1`–`S10` labels here are local to this section. An ADR that cites `S<n>` points at a section of the specification amendment it was written against, not at a scenario below.
+
 **S1 — Locate & implement.** Given a worktree and a session-refresh task, `explore` returns exact candidate locations, source and relevant contracts/tests. A worker can start from scoped context, read targeted symbols and edit using native semantics. If graph unavailable, text/source fallback is explicit. Covers A-01..05, E-01..06, W-01..03.
 
 **S2 — Repeated Git query.** First `git log --oneline -8` shows eight commits; second fresh execution with identical output reports eight current, zero new; after two commits it reports eight current, two added, six unchanged and two outside the window, preserving order. If baseline compacted, full current result is returned. Covers O-02..06.
@@ -177,7 +212,11 @@ Priority **P0** is the core usable release; **P1** is the full planned product a
 
 ## 7. Quality and success measures
 
-Proposed directional targets on an agreed representative benchmark against Pi baseline: 40% fewer exploration tool calls, 25% fewer model turns, 20% fewer input tokens, 20% lower task latency, 50% fewer redundant result tokens; no material degradation in task success, retrieval correctness or edit integrity. These are stretch hypotheses, not release guarantees. No utility claim exists yet for documentation or configuration retrieval: the only measured evidence is code retrieval on a synthetic fixture ([Stage A report](benchmarks/reports/stage-a.md)), so every expected benefit of the E-12..E-15 requirements and the A-01..A-03 extensions is a hypothesis until B-07 measures it, and external studies of documentation access are author-reported, never project results. Hard gates: no permission bypass, no hidden failure/false success, no cross-worktree leakage, no silent loss of exact source, no erroneous execution reuse, and truthful completeness. Use cost per correctly solved task and quality as primary comparative outcomes; track cached/uncached tokens separately. See [Benchmarks](docs/BENCHMARKS.md) for explicit decision rules.
+Proposed directional targets on an agreed representative benchmark against Pi baseline: 40% fewer exploration tool calls, 25% fewer model turns, 20% fewer input tokens, 20% lower task latency, 50% fewer redundant result tokens; no material degradation in task success, retrieval correctness or edit integrity. These are stretch hypotheses, not release guarantees.
+
+No utility claim exists yet for documentation or configuration retrieval: the only measured evidence is code retrieval on a synthetic fixture ([Stage A report](benchmarks/reports/stage-a.md)), so every expected benefit of the E-12..E-15 requirements and the A-01..A-03 extensions is a hypothesis until B-07 measures it, and external studies of documentation access are author-reported, never project results.
+
+Hard gates: no permission bypass, no hidden failure/false success, no cross-worktree leakage, no silent loss of exact source, no erroneous execution reuse, and truthful completeness. Use cost per correctly solved task and quality as primary comparative outcomes; track cached/uncached tokens separately. See [Benchmarks](docs/BENCHMARKS.md) for explicit decision rules.
 
 ## 8. Constraints and risks
 
@@ -192,15 +231,17 @@ Proposed directional targets on an agreed representative benchmark against Pi ba
 
 ## 9. Open decisions (must resolve through technical spikes)
 
+Each item keeps its original question. The spikes have answered some of them; the item now names the record that answers it, and the rest stay open ([plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) lists what has command evidence).
+
 1. Minimum supported Pi and Node versions and actual API shape; Gentle Shell's bundled version and tool ownership.
-2. CodeGraph transport (private persistent MCP versus programmatic API); support for exact structured operations, daemon sharing, cancellation and freshness.
-3. Whether native Bash supports full raw output access and exit metadata without a wrapper; if not, implement validated explicit replacement.
+2. CodeGraph transport (private persistent MCP versus programmatic API); support for exact structured operations, daemon sharing, cancellation and freshness. **Resolved:** the CLI JSON subcommands, not MCP ([ADR-0005 — CodeGraph transport](docs/adrs/0005-codegraph-transport.md)).
+3. Whether native Bash supports full raw output access and exit metadata without a wrapper; if not, implement validated explicit replacement. **Resolved:** `exit_code` is present in the native structured output, so P0 needs no owned wrapper ([ADR-0004 — Bash capture through hooks](docs/adrs/0004-bash-capture.md)).
 4. Visibility confirmation when other extensions transform context or provider payload; conservative fallback if not observable.
 5. Child identity and permission policy from launchers; adapter event availability and actual propagation to RPC sessions.
 6. Safe seeding mechanism or rebuild fallback; no commitment to internal DB schema modification.
 7. Supported first-wave language/tool adapters based on baseline traces, and actual model/provider identifiers.
 8. Dependency licensing and redistribution, runtime platform targets, final package name. Record choices in ADRs.
-9. Which non-code formats the installed CodeGraph version already covers, which parsers are feasible on demand, and whether SQLite FTS5 is available in the actual runtime (SPIKE-07, plan §2). No index is built before that answer.
+9. Which non-code formats the installed CodeGraph version already covers, which parsers are feasible on demand, and whether SQLite FTS5 is available in the actual runtime (SPIKE-07, plan §2). No index is built before that answer. **Resolved:** CodeGraph 1.6.5 covers none of Markdown, JSON, TOML, plain text, MDX, INI or extensionless files; Markdown sections and JSON Pointer spans are feasible, YAML and TOML only partially; FTS5 works unflagged on Node 22.23.4 and 26.8.1 and is unverified on 22.19.0 ([ADR-0011 — Knowledge retrieval feasibility](docs/adrs/0011-knowledge-retrieval-feasibility.md)).
 10. Whether a script-agnostic resource extraction (identifiers, paths, extensions, keys) is sufficient for non-English queries, or whether the intent resolver needs a different term model. Validated on multilingual fixtures, not assumed.
 
 ## 10. Definition of done
