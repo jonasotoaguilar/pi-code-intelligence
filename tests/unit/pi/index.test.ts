@@ -6,6 +6,7 @@ import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID, type PromptDiagnostics } from "../../../lib/policy/compose.ts";
 import { fixture } from "../output/support.ts";
 import { createFakeHost, emit } from "./support.ts";
@@ -966,7 +967,7 @@ describe("extension wiring", () => {
       report,
       /^output: safe \(max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128\)$/m,
     );
-    assert.match(report, /^store schema: version 2, warnings: /m);
+    assert.match(report, new RegExp(`^store schema: version ${LATEST_SCHEMA_VERSION}, warnings: `, "m"));
   });
 
   test("doctor reports the settings a trusted project file supplied", async () => {
