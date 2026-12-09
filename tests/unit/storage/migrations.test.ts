@@ -147,7 +147,7 @@ test("the shipped migrations create the gate tables exactly once", (t) => {
     )
     .all()
     .map((row) => row["name"]);
-  assert.deepEqual(tables, ["blobs", "sessions", "telemetry_events", "tool_results", "workspaces"]);
+  assert.deepEqual(tables, ["blobs", "leases", "sessions", "telemetry_events", "tool_results", "workspaces"]);
 
   const reopened = migrate(db, MIGRATIONS);
   assert.deepEqual(reopened, { status: "migrated", from: LATEST_SCHEMA_VERSION, to: LATEST_SCHEMA_VERSION, applied: [] });

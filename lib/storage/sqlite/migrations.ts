@@ -94,8 +94,26 @@ CREATE INDEX telemetry_events_event
   ON telemetry_events (workspace_id, session_id, event, recorded_at);
 `;
 
+/**
+ * Workspace leases (W02): one row per workspace is the whole mutual exclusion, so two
+ * live owners are impossible and a stale row is taken over only at or after `expires_at`.
+ * Expired rows grant nothing, which is why a crashed owner cannot block its workspace.
+ */
+const WORKSPACE_LEASES = `
+CREATE TABLE leases (
+  workspace_id TEXT NOT NULL PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  process_id TEXT NOT NULL,
+  acquired_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE
+);
+CREATE INDEX leases_expiry ON leases (expires_at);
+`;
+
 export const MIGRATIONS: readonly Migration[] = Object.freeze([
   { version: 1, name: "gate-storage", sql: GATE_SCHEMA },
+  { version: 2, name: "workspace-leases", sql: WORKSPACE_LEASES },
 ]);
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

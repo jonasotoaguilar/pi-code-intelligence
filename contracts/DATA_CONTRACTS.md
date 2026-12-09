@@ -230,19 +230,20 @@ Rules for provider outcomes:
 
 - Capability false yields a typed unsupported result, not a fabricated empty.
 - Distinguish no matches, unsupported, stale, denied, timeout, partial, cancelled and backend failure.
+- A mutating index operation blocked by another owner's live workspace lease is a `backend-failure` with reason `lease-held` and the observed index state in the detail; it is never a silent success and never a second concurrent writer. A read under a foreign lease proceeds from `status` and reports the skipped mutation as an explicit limit.
 - Use typed errors or discriminated outcomes; avoid throw for normal partial states.
 - Never serialize AbortSignal or full host context into persistence.
 
 ## 2. Storage schema and indexes
 
-Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs` and `telemetry_events` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
+Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs`, `telemetry_events` and `leases` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
 
 | Table | Key / indexes | Purpose |
 |---|---|---|
 | workspaces | id, unique canonical root/common dir | identity and provider config |
 | workspace_revisions | workspace + revision/generation | freshness metadata |
 | backend_instances | workspace + provider/version | status, ownership, lease |
-| leases | workspace + owner, expires | concurrency coordination |
+| leases | workspace (unique), owner = session+process, expires | concurrency coordination: one live owner per workspace, takeover only at or after expiry |
 | sessions | session + branch + workspace | actor/profile provenance |
 | task_contexts | session + task | authorized task metadata, bounded retention |
 | operations | operation hash, workspace/session/branch | comparison domain |
