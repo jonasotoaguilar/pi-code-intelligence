@@ -13,8 +13,10 @@ Worktree: pi-code-intelligence-worktrees/knowledge-interfaces, branch feat/knowl
 
 ## Tasks
 
-- T1 (S1-S6) Implement S1-S5 test-first. Commit: pending
+- T1 (S1-S6) Implement S1-S5 test-first. DONE, verified by parent (758 unit; integration 179 x2; boundaries 0; smoke:pack ok; published explore schema/description byte-identical to main with flags off). Commit: 37afcef
 
 ## Log
 
 - L1: created as the safe slice of E-12; implementation stays behind the early gate (plan section 12).
+- L2: counter names chosen for later alignment with the F05 telemetry non-code counters (branch feat/local-telemetry, not merged): KnowledgeCounters {candidateResources, structuredUnits, lineFallbackUnits, unsupportedUnits, conflicts, skippedExpansions}; routing record {kinds, step, reason, ambiguous, signals}; conflict record {documentedKind, documented, code, detail}.
+- L3: open questions for the lib slice: `text` on document/config evidence mirrors source evidence (needed for conflict sides); provider signatures follow the repo's Outcome<EvidenceResult<...>> convention; knowledgeIndex without knowledgeRetrieval is a runtime unsupported report, not a config conflict; per-item content-kind provenance on explore OUTPUT is deferred to the registration slice because it would change the published output schema.
