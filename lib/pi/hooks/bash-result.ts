@@ -4,7 +4,7 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
 import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
-import type { CaptureRequest, RecallService } from "../../context/recall/service.ts";
+import type { CaptureLevels, CaptureRequest, RecallService } from "../../context/recall/service.ts";
 import { shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
@@ -197,6 +197,17 @@ function captureRequest(event: Record<string, unknown>, facts: BashFacts, deps: 
   };
 }
 
+/**
+ * The two derived snapshots of a shaped result: the serialized normalized record and the rendered
+ * text this hook delivers. A form the pipeline did not produce stays absent, never empty.
+ */
+function captureLevels(shape: ShapeBashOutput): CaptureLevels {
+  return {
+    ...(shape.normalized === undefined ? {} : { normalized: JSON.stringify(shape.normalized) }),
+    ...(shape.rendered === undefined ? {} : { rendered: shape.rendered.text }),
+  };
+}
+
 /** What the observer learned from one result, for the result itself and for telemetry. */
 interface ObservedBashResult {
   result?: ToolResultEventResult;
@@ -255,31 +266,10 @@ function observeBashResult(
     processed.add(toolCallId);
     const nested = record["parentToolCallId"] !== undefined;
 
-    let recallId: string | undefined;
-    if (features.recall) {
-      const service = deps.recallService();
-      if (service === undefined) {
-        // No store, no reference: the result stays exactly as the host produced it.
-        return { facts };
-      }
-      const outcome = service.capture(captureRequest(record, facts, deps));
-      if (outcome.status === "unavailable") {
-        return { facts };
-      }
-      recallId = outcome.id;
-    }
-
-    if (nested) {
-      // Nested Codemode calls are observed and stored only; their contract belongs to the host.
-      return { facts };
-    }
-
-    let text = facts.visibleText;
-    let changed = false;
-    let shape: ShapeBashOutput | undefined;
-
-    if (features.outputShaping) {
-      shape = shapeBashResult({
+    // A nested Codemode call is stored, never shaped: its contract belongs to the host.
+    const shapes = features.outputShaping && !nested;
+    const shapeFor = (recallId?: string): ShapeBashOutput =>
+      shapeBashResult({
         command: facts.command,
         outputText: facts.capturedText,
         ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
@@ -288,10 +278,48 @@ function observeBashResult(
         isError: Boolean(record["isError"]),
         ...(recallId === undefined ? {} : { recallId }),
       });
-      if (shape.strategy === "rendered") {
-        text = shape.text;
-        changed = true;
+
+    let shape: ShapeBashOutput | undefined;
+    let recallId: string | undefined;
+    if (features.recall) {
+      const service = deps.recallService();
+      if (service === undefined) {
+        // No store, no reference: the result stays exactly as the host produced it.
+        return { facts };
       }
+      const outcome = service.capture({
+        ...captureRequest(record, facts, deps),
+        // The snapshots are named after the record id, so they are produced once it exists.
+        ...(shapes
+          ? {
+              levels: (id: string): CaptureLevels => {
+                shape = shapeFor(id);
+                return captureLevels(shape);
+              },
+            }
+          : {}),
+      });
+      if (outcome.status === "unavailable") {
+        return { facts };
+      }
+      recallId = outcome.id;
+    }
+
+    if (nested) {
+      return { facts };
+    }
+
+    // A replayed capture stores nothing new, so its snapshots are produced here instead.
+    if (shapes && shape === undefined) {
+      shape = shapeFor(recallId);
+    }
+
+    let text = facts.visibleText;
+    let changed = false;
+
+    if (shape?.strategy === "rendered") {
+      text = shape.text;
+      changed = true;
     }
 
     if (

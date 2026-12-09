@@ -66,7 +66,31 @@ export interface CaptureRequest {
   captureLevel: CaptureLevel;
   completeness: Completeness;
   receivedAt?: string;
+  /**
+   * The further snapshots of this capture, produced from the record id because a rendered
+   * snapshot names it. Called at most once, only when this call wrote a new row; whatever it
+   * omits is a level this result does not have, and no payload is invented for it.
+   */
+  levels?: (recordId: string) => CaptureLevels;
 }
+
+/**
+ * The snapshots a capture may store beside the raw bytes. Both are text: the normalized form is
+ * the serialized structured record, the rendered form is the model-visible text that was delivered.
+ */
+export interface CaptureLevels {
+  normalized?: string;
+  rendered?: string;
+}
+
+/** Which stored snapshot answered a recall page; the record's capture level describes the capture. */
+export type RecallSnapshotLevel = "raw" | "normalized" | "rendered";
+
+/**
+ * A recall read plus the snapshot it was served from. The contract result carries no level field,
+ * so the caller that formats the text states it and never lets this extra field reach the host.
+ */
+export type RecallRead = RecallResult & { servedLevel?: RecallSnapshotLevel };
 
 export type CaptureOutcome =
   | { status: "captured"; id: string; record: ToolResultRecord }
@@ -89,7 +113,7 @@ export interface RecallServiceOptions {
 
 export interface RecallService {
   capture(request: CaptureRequest): CaptureOutcome;
-  recall(request: RecallInput): RecallResult;
+  recall(request: RecallInput): RecallRead;
 }
 
 interface Lines {
@@ -164,11 +188,14 @@ export function createRecallService(options: RecallServiceOptions): RecallServic
     const contentHash = sha256Hex(bytes);
     const stored = options.blobs.put(scope, { contentHash, bytes });
     if (stored.status !== "stored") {
+      // No raw bytes means no snapshot at all: the derived levels never outlive their capture.
       return { status: "unavailable", reason: reasonOf(stored) };
     }
 
+    const id = options.ids.next();
+    const levels = storeLevels(request, id);
     const record: ToolResultRecord = {
-      id: options.ids.next(),
+      id,
       scope: { workspaceId: scope.workspaceId, sessionId: scope.sessionId },
       branchId: request.branchId,
       callId: request.callId,
@@ -179,6 +206,8 @@ export function createRecallService(options: RecallServiceOptions): RecallServic
       completeness: request.completeness,
       contentHash,
       rawBlobId: contentHash,
+      ...(levels.normalized === undefined ? {} : { normalizedBlobId: levels.normalized }),
+      ...(levels.rendered === undefined ? {} : { renderedBlobId: levels.rendered }),
       receivedAt: request.receivedAt ?? now().toISOString(),
     };
 
@@ -190,7 +219,35 @@ export function createRecallService(options: RecallServiceOptions): RecallServic
     return { status: "captured", id: written.value.id, record: written.value };
   }
 
-  function recall(request: RecallInput): RecallResult {
+  /**
+   * Writes the snapshots this capture can honestly offer and returns the ids that were stored.
+   * The same scope, retention deadline and byte budget as the raw capture apply; a payload the
+   * store cannot keep leaves its level absent instead of recording a snapshot nothing can read.
+   */
+  function storeLevels(request: CaptureRequest, id: string): CaptureLevels {
+    if (request.levels === undefined) {
+      return {};
+    }
+    let levels: CaptureLevels;
+    try {
+      levels = request.levels(id);
+    } catch {
+      return {};
+    }
+    return {
+      ...(levels.normalized === undefined ? {} : { normalized: putPayload(levels.normalized) }),
+      ...(levels.rendered === undefined ? {} : { rendered: putPayload(levels.rendered) }),
+    };
+  }
+
+  function putPayload(text: string): string | undefined {
+    const bytes = new Uint8Array(Buffer.from(text, "utf8"));
+    const contentHash = sha256Hex(bytes);
+    const written = options.blobs.put(scope, { contentHash, bytes });
+    return written.status === "stored" ? contentHash : undefined;
+  }
+
+  function recall(request: RecallInput): RecallRead {
     // Only a well-formed id is looked up, so a guessed `R001` cannot reveal another row.
     if (!isRecallId(request.id)) {
       return failure("not-found", request.id, `no stored result has id "${request.id}" in this session`);
@@ -202,21 +259,12 @@ export function createRecallService(options: RecallServiceOptions): RecallServic
     }
     const record = row.value;
 
-    if (record.rawBlobId === undefined || !isSha256Hex(record.rawBlobId)) {
-      return failure("expired", request.id, "the captured bytes of this result are no longer stored");
-    }
-    const blob = options.blobs.get(scope, record.rawBlobId);
-    if (blob.status !== "found") {
-      const gone = blob.status === "not-found" || blob.status === "expired";
-      return gone
-        ? failure("expired", request.id, "the captured bytes of this result are no longer stored")
-        : lookupFailure(blob, request.id);
-    }
-    if (sha256Hex(blob.value.bytes) !== record.contentHash) {
-      return failure("unavailable", request.id, "the stored bytes do not match the recorded content hash");
+    const served = servedSnapshot(record, request.id);
+    if ("status" in served) {
+      return served;
     }
 
-    const split = splitLines(Buffer.from(blob.value.bytes).toString("utf8"));
+    const split = splitLines(Buffer.from(served.bytes).toString("utf8"));
     const page =
       request.query === undefined
         ? pageOfLines(split, request, limits)
@@ -237,7 +285,50 @@ export function createRecallService(options: RecallServiceOptions): RecallServic
       ...(page.matches === undefined ? {} : { matches: page.matches }),
       ...(request.query === undefined ? {} : { query: request.query }),
       note: RECALL_NOTE,
+      servedLevel: served.level,
     };
+  }
+
+  /**
+   * The bytes this result can still serve, in the order that keeps the most evidence: the exact
+   * captured bytes first, then the normalized form, then the rendering. A level that is gone is
+   * skipped; a level the store cannot read is reported as such instead of being papered over.
+   */
+  function servedSnapshot(
+    record: ToolResultRecord,
+    id: string,
+  ): { level: RecallSnapshotLevel; bytes: Uint8Array } | RecallRead {
+    const candidates: Array<{ level: RecallSnapshotLevel; blobId?: string; expected: string }> = [
+      { level: "raw", blobId: record.rawBlobId, expected: record.contentHash },
+    ];
+    if (record.normalizedBlobId !== undefined) {
+      candidates.push({ level: "normalized", blobId: record.normalizedBlobId, expected: record.normalizedBlobId });
+    }
+    if (record.renderedBlobId !== undefined) {
+      candidates.push({ level: "rendered", blobId: record.renderedBlobId, expected: record.renderedBlobId });
+    }
+
+    for (const candidate of candidates) {
+      const blobId = candidate.blobId;
+      // A level this store never wrote (absent or malformed id) is not a level it can serve.
+      if (blobId === undefined || !isSha256Hex(blobId)) {
+        continue;
+      }
+      const blob = options.blobs.get(scope, blobId);
+      if (blob.status === "found") {
+        if (sha256Hex(blob.value.bytes) !== candidate.expected) {
+          return failure("unavailable", id, "the stored bytes do not match the recorded content hash");
+        }
+        return { level: candidate.level, bytes: blob.value.bytes };
+      }
+      if (blob.status === "not-found" || blob.status === "expired") {
+        // This snapshot is gone; an older but still stored form of the same result may remain.
+        continue;
+      }
+      return lookupFailure(blob, id);
+    }
+
+    return failure("expired", id, "the captured bytes of this result are no longer stored");
   }
 
   return { capture, recall };

@@ -2,7 +2,13 @@ import { classifyScript } from "../shell/classification.ts";
 import { runAdapter, selectAdapter } from "./adapters/index.ts";
 import { validateRenderedResult } from "./integrity.ts";
 import { renderNormalizedResult } from "./rendering.ts";
-import type { CaptureLevel, Completeness, ExecutionOutcome } from "../../contracts/results.ts";
+import type {
+  CaptureLevel,
+  Completeness,
+  ExecutionOutcome,
+  NormalizedRecord,
+  RenderedResult,
+} from "../../contracts/results.ts";
 
 /**
  * The pure output entry point: classification -> adapter -> rendering -> integrity, with the
@@ -29,6 +35,16 @@ export interface ShapeBashOutput {
   text: string;
   strategy: "original" | "rendered";
   reason: string;
+  /**
+   * The structured form the adapter recognized, whether or not it was rendered: the normalized
+   * snapshot a caller may store. Absent when no adapter recognized the output.
+   */
+  normalized?: NormalizedRecord;
+  /**
+   * The rendering this call delivered. Present only for `strategy: "rendered"`: a rejected or
+   * cost-negative rendering was never the model-visible result, so it is not a snapshot.
+   */
+  rendered?: RenderedResult;
 }
 
 export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
@@ -57,6 +73,7 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
     return original(`adapter-not-recognized: ${outcome.reason}`);
   }
 
+  const normalized = outcome.record;
   const exhaustive = input.completeness === "complete" && input.captureLevel !== "partial";
   const rendered = renderNormalizedResult({
     record: outcome.record,
@@ -67,15 +84,21 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
     ...(input.recallId === undefined ? {} : { recall: { id: input.recallId } }),
   });
   if (rendered.kind === "rejected") {
-    return original(rendered.reason);
+    return { ...original(rendered.reason), normalized };
   }
 
   const problems = validateRenderedResult({ rendered: rendered.result, record: outcome.record, exhaustive });
   if (problems.length > 0) {
-    return original(`integrity: ${problems[0] as string}`);
+    return { ...original(`integrity: ${problems[0] as string}`), normalized };
   }
 
-  return { text: rendered.result.text, strategy: "rendered", reason: "rendered" };
+  return {
+    text: rendered.result.text,
+    strategy: "rendered",
+    reason: "rendered",
+    normalized,
+    rendered: rendered.result,
+  };
 }
 
 /** Execution status comes from the reported exit code only (ADR-0004); no exit code stays unknown. */
