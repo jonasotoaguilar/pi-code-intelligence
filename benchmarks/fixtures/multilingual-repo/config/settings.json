@@ -1,0 +1,4 @@
+{
+  "retryBudget": 3,
+  "sessionTtlSeconds": 900
+}
