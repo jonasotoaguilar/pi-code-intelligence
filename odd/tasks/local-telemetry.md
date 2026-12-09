@@ -11,8 +11,10 @@ Worktree: pi-code-intelligence-worktrees/telemetry, branch feat/local-telemetry,
 
 ## Tasks
 
-- T1 (S1,S2,S3,S4) Telemetry recorder + wiring into explore, recall and the bash hook. Commit: pending
+- T1 (S1,S2,S3,S4) Telemetry recorder + wiring into explore, recall and the bash hook. DONE with one known gap (T2): verified by parent (780 unit on Node 26; on Node 22 the 12 failures are runner.test.ts, fixed in PR #2; integration 179 x2; boundaries 0; smoke:pack ok). Commit: 2c63e1a
+- T2 (S1,S3) Telemetry must not depend on the recall feature: when explore or bash shaping is on and telemetry.enabled, open a telemetry-only session store without registering recall or storing tool results. Commit: pending
 
 ## Log
 
 - L1: owner: "continuas con roadmap, no pares hasta terminar o que realmente me necesites"; F05 chosen because the gate slice lists local telemetry and the Stage B metrics need per-call records.
+- L2: parent review found lib/pi/index.ts opens the store only when features.recall is on, so an explore-only session (pilot arm C) records nothing although telemetry.enabled defaults to true; T2 fixes it.
