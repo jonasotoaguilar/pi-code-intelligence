@@ -9,6 +9,7 @@ import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
+import type { RecallService } from "../context/recall/service.ts";
 import {
   registerDoctorCommand,
   type DoctorExploreState,
@@ -19,6 +20,8 @@ import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
+import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
+import { createRepositoryTelemetrySink } from "../telemetry/sinks.ts";
 
 /**
  * Composition point for the Pi adapter layer. Registers handlers only: no processes, no
@@ -44,7 +47,10 @@ interface SessionState {
   config: Config;
   features: Record<string, boolean>;
   storage: DoctorStorageState;
-  recall?: RecallRuntime;
+  /** The opened session store; it carries recall results and telemetry events alike. */
+  store?: RecallRuntime;
+  /** Local-only measurement of this session; absent when telemetry is off or the store failed. */
+  telemetry?: TelemetryRecorder;
   cwd: string;
 }
 
@@ -73,6 +79,16 @@ function gateFlags(config: Config): Record<string, boolean> {
 
 function idleState(cwd = ""): SessionState {
   return { config: DEFAULT_CONFIG, features: gateFlags(DEFAULT_CONFIG), storage: { status: "not-opened" }, cwd };
+}
+
+/** Any gate arm that emits telemetry; with none on there is nothing to measure. */
+function emitsEvents(config: Config): boolean {
+  return config.features.explore || config.features.recall || config.features.outputShaping;
+}
+
+/** The recall service exists for the adapter only when the recall arm is on. */
+function recallServiceOf(state: SessionState): RecallService | undefined {
+  return state.features.recall === true ? state.store?.service : undefined;
 }
 
 function sessionIdOf(ctx: SessionContextLike): string {
@@ -122,9 +138,10 @@ function textualProviders(config: Config): TextSearchProvider | undefined {
 }
 
 /**
- * Opens the session: reads configuration and, when `features.recall` is on, opens the store.
- * Registers the `recall` tool only when both hold; a store that cannot open is reported, not
- * retried, and leaves every tool result untouched.
+ * Opens the session: reads configuration and, when `features.recall` or a telemetry-emitting arm
+ * is on, opens the one session store. Recall is registered only when its arm is on, so a store
+ * opened for measurement never captures output. A store that cannot open is reported, not retried,
+ * and leaves every tool result untouched.
  */
 async function openSession(ctx: SessionContextLike, agentDir: string): Promise<SessionState> {
   const loaded = loadConfig({ agentDir, cwd: ctx.cwd, projectTrusted: projectTrusted(ctx) });
@@ -134,10 +151,12 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
     storage: { status: "not-opened" },
     cwd: ctx.cwd,
   };
-  if (!loaded.config.features.recall) {
+  const telemetryRequested = loaded.config.telemetry.enabled && emitsEvents(loaded.config);
+  if (!loaded.config.features.recall && !telemetryRequested) {
     return state;
   }
 
+  // One session store serves both readers: recall reads tool results, telemetry appends events.
   const opened = await openRecallRuntime({
     agentDir,
     cwd: ctx.cwd,
@@ -152,9 +171,36 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
     };
   }
 
-  state.recall = opened.runtime;
+  state.store = opened.runtime;
   state.storage = { status: "opened" };
+  if (telemetryRequested) {
+    state.telemetry = openTelemetry(loaded.config, opened.runtime, sessionIdOf(ctx), ctx.cwd);
+  }
   return state;
+}
+
+/**
+ * The session's recorder writes to the existing `telemetry_events` table: one sink, no second
+ * metrics path. The Pi session is the run this adapter can observe; a benchmark runner injects its
+ * own recorder instead of calling this composition.
+ */
+function openTelemetry(
+  config: Config,
+  runtime: RecallRuntime,
+  sessionId: string,
+  cwd: string,
+): TelemetryRecorder {
+  return createTelemetryRecorder({
+    sink: createRepositoryTelemetrySink(runtime.storage.telemetry, {
+      scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
+    }),
+    enabled: config.telemetry.enabled,
+    includeSource: config.telemetry.includeSource,
+    includePrompts: config.telemetry.includePrompts,
+    runId: sessionId,
+    sessionId,
+    workspaceRoot: cwd,
+  });
 }
 
 /** Read-only explore diagnostics: the flag, a bounded provider probe and the last index state. */
@@ -224,10 +270,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // A session that cannot be prepared keeps native behavior: nothing is registered.
       box.state = idleState((ctx as unknown as SessionContextLike).cwd);
     }
-    if (box.state.recall !== undefined && !recallToolRegistered) {
+    if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
       // Read through the live box, so a store closed at shutdown answers `unavailable`.
       recallToolRegistered = registerRecallTool(pi, {
-        recallService: () => box.state.recall?.service,
+        recallService: () => recallServiceOf(box.state),
+        telemetry: () => box.state.telemetry,
       }).registered;
     }
     if (box.state.features.explore === true && !exploreToolRegistered) {
@@ -253,13 +300,20 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           role: box.state.config.roles.default,
           modelProfile: box.state.config.modelProfiles.default,
         }),
+        telemetry: () => box.state.telemetry,
       }).registered;
     }
   });
 
   pi.on("session_shutdown", () => {
     try {
-      box.state.recall?.close();
+      // Everything the recorder still holds is written before the store closes.
+      box.state.telemetry?.flush();
+    } catch {
+      // A measurement that cannot be written is lost, never a shutdown failure.
+    }
+    try {
+      box.state.store?.close();
     } catch {
       // The session is ending; a store that already failed to close needs no second attempt.
     }
@@ -271,11 +325,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       outputShaping: box.state.config.features.outputShaping,
       recall: box.state.config.features.recall,
     }),
-    recallService: () => box.state.recall?.service,
+    recallService: () => recallServiceOf(box.state),
     scope: () => ({
-      workspaceId: box.state.recall?.scope.workspaceId ?? "",
-      sessionId: box.state.recall?.scope.sessionId ?? "",
-      branchId: box.state.recall?.scope.branchId ?? "main",
+      workspaceId: box.state.store?.scope.workspaceId ?? "",
+      sessionId: box.state.store?.scope.sessionId ?? "",
+      branchId: box.state.store?.scope.branchId ?? "main",
     }),
+    telemetry: () => box.state.telemetry,
   });
 }

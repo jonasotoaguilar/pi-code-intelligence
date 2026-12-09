@@ -3,8 +3,10 @@ import Value from "typebox/value";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
+import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
 import type { CaptureRequest, RecallService } from "../../context/recall/service.ts";
-import { shapeBashResult } from "../../output/pipeline.ts";
+import { shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
+import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
 /**
  * Bash result hook: the native tool executed the command; this observer stores what it captured
@@ -63,6 +65,8 @@ export interface BashFacts {
   completeness: Completeness;
   /** Lines and bytes the display cut, and the totals it cut them from. */
   displayOmitted?: { lines: number; bytes: number; totalLines: number; totalBytes: number };
+  /** True when the host moved the complete output to a file instead of the visible text. */
+  spilled: boolean;
 }
 
 export interface BashResultDeps {
@@ -70,6 +74,8 @@ export interface BashResultDeps {
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
   scope(): { workspaceId: string; sessionId: string; branchId: string };
+  /** Injected by the composition root; absent, nothing is measured. */
+  telemetry?: () => TelemetryRecorder | undefined;
 }
 
 export const RECALL_OMITTED_LABEL = "Recall: ";
@@ -95,6 +101,8 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
       : undefined;
 
   const displayOmitted = omittedByDisplay(details);
+  const spilled =
+    structured?.full_output_path !== undefined || details?.fullOutputPath !== undefined;
 
   if (structured === undefined) {
     // Timeout, abort or an unusable payload: only the visible text exists, and it is partial.
@@ -104,6 +112,7 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
       capturedText: visibleText,
       captureLevel: visibleText === "" ? "none" : "partial",
       completeness: "partial",
+      spilled,
       ...(displayOmitted === undefined ? {} : { displayOmitted }),
     };
   }
@@ -118,6 +127,7 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
     ...(exitCode === undefined ? {} : { exitCode }),
     captureLevel: complete ? "host-received" : "partial",
     completeness: complete ? "complete" : "partial",
+    spilled,
     ...(displayOmitted === undefined ? {} : { displayOmitted }),
   };
 }
@@ -187,10 +197,21 @@ function captureRequest(event: Record<string, unknown>, facts: BashFacts, deps: 
   };
 }
 
+/** What the observer learned from one result, for the result itself and for telemetry. */
+interface ObservedBashResult {
+  result?: ToolResultEventResult;
+  facts?: BashFacts;
+  /** Present only when the shaping engine actually ran. */
+  shape?: ShapeBashOutput;
+}
+
 /**
  * Pure step behind the registered handler: returns the hook result, or `undefined` to leave the
  * tool result exactly as the host produced it. `processed` is the per-session call-id guard, so a
  * call that reaches the hook twice is stored and shaped once.
+ *
+ * The measurement is a side channel: it observes the same facts the hook already read and never
+ * contributes to the returned result.
  */
 export function processBashResult(
   event: unknown,
@@ -200,19 +221,36 @@ export function processBashResult(
   if (deps === undefined) {
     return undefined;
   }
+  const span = beginBashSpan(telemetryRecorder(deps), event);
+  const observed = observeBashResult(event, deps, processed, span?.recording === true);
+  endBashSpan(span, observed);
+  return observed.result;
+}
+
+function observeBashResult(
+  event: unknown,
+  deps: BashResultDeps,
+  processed: Set<string>,
+  recording: boolean,
+): ObservedBashResult {
   try {
     const features = deps.features();
-    if (!features.outputShaping && !features.recall) {
-      return undefined;
+    if (!features.outputShaping && !features.recall && !recording) {
+      // With every arm off and nothing recording, the result is not even read.
+      return {};
     }
     const facts = readBashFacts(event);
     if (facts === undefined) {
-      return undefined;
+      return {};
+    }
+    if (!features.outputShaping && !features.recall) {
+      // Nothing to store or shape; the call is still counted.
+      return { facts };
     }
     const record = event as Record<string, unknown>;
     const toolCallId = String(record["toolCallId"]);
     if (processed.has(toolCallId)) {
-      return undefined;
+      return { facts };
     }
     processed.add(toolCallId);
     const nested = record["parentToolCallId"] !== undefined;
@@ -222,25 +260,26 @@ export function processBashResult(
       const service = deps.recallService();
       if (service === undefined) {
         // No store, no reference: the result stays exactly as the host produced it.
-        return undefined;
+        return { facts };
       }
       const outcome = service.capture(captureRequest(record, facts, deps));
       if (outcome.status === "unavailable") {
-        return undefined;
+        return { facts };
       }
       recallId = outcome.id;
     }
 
     if (nested) {
       // Nested Codemode calls are observed and stored only; their contract belongs to the host.
-      return undefined;
+      return { facts };
     }
 
     let text = facts.visibleText;
     let changed = false;
+    let shape: ShapeBashOutput | undefined;
 
     if (features.outputShaping) {
-      const shaped = shapeBashResult({
+      shape = shapeBashResult({
         command: facts.command,
         outputText: facts.capturedText,
         ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
@@ -249,8 +288,8 @@ export function processBashResult(
         isError: Boolean(record["isError"]),
         ...(recallId === undefined ? {} : { recallId }),
       });
-      if (shaped.strategy === "rendered") {
-        text = shaped.text;
+      if (shape.strategy === "rendered") {
+        text = shape.text;
         changed = true;
       }
     }
@@ -265,17 +304,100 @@ export function processBashResult(
     }
 
     if (!changed) {
-      return undefined;
+      return { facts, ...(shape === undefined ? {} : { shape }) };
     }
     return {
-      content: [{ type: "text", text }],
-      // The host drops both fields unless the hook returns them, and neither may change.
-      details: record["details"],
-      structuredContent: record["structuredContent"] as ToolResultEventResult["structuredContent"],
+      facts,
+      ...(shape === undefined ? {} : { shape }),
+      result: {
+        content: [{ type: "text", text }],
+        // The host drops both fields unless the hook returns them, and neither may change.
+        details: record["details"],
+        structuredContent: record["structuredContent"] as ToolResultEventResult["structuredContent"],
+      },
     };
   } catch {
     // Never throw into the host: an unreadable result is a pass-through, not a failed call.
+    return {};
+  }
+}
+
+function telemetryRecorder(deps: BashResultDeps): TelemetryRecorder | undefined {
+  try {
+    return deps.telemetry?.();
+  } catch {
     return undefined;
+  }
+}
+
+function beginBashSpan(recorder: TelemetryRecorder | undefined, event: unknown): TelemetrySpan | undefined {
+  if (recorder === undefined) {
+    return undefined;
+  }
+  try {
+    const record = typeof event === "object" && event !== null ? (event as Record<string, unknown>) : {};
+    const callId = record["toolCallId"];
+    const parentCallId = record["parentToolCallId"];
+    return recorder.begin({
+      operation: "bash-shaping",
+      ...(typeof callId === "string" && callId.length > 0 ? { callId } : {}),
+      ...(typeof parentCallId === "string" && parentCallId.length > 0 ? { parentCallId } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function bashOutcome(facts: BashFacts): TelemetryOutcome {
+  if (facts.completeness !== "complete") {
+    return "partial";
+  }
+  if (facts.exitCode === undefined) {
+    return "ok";
+  }
+  return facts.exitCode === 0 ? "ok" : "error";
+}
+
+/** A host spill explains the result first; otherwise the shaping strategy is the outcome. */
+function shapingOutcome(observed: ObservedBashResult): TelemetryShapingOutcome | undefined {
+  if (observed.facts?.spilled === true) {
+    return "spilled";
+  }
+  if (observed.shape === undefined) {
+    return undefined;
+  }
+  return observed.shape.strategy === "rendered" ? "shaped" : "raw-fallback";
+}
+
+function resultText(result: ToolResultEventResult): string {
+  const content = result.content as Array<{ type?: string; text?: string }> | undefined;
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content.map((block) => (typeof block.text === "string" ? block.text : "")).join("\n");
+}
+
+function endBashSpan(span: TelemetrySpan | undefined, observed: ObservedBashResult): void {
+  if (span === undefined) {
+    return;
+  }
+  try {
+    const facts = observed.facts;
+    if (facts === undefined) {
+      span.discard();
+      return;
+    }
+    const shaping = shapingOutcome(observed);
+    const text = observed.result === undefined ? facts.visibleText : resultText(observed.result);
+    span.end({
+      outcome: bashOutcome(facts),
+      outputBytes: Buffer.byteLength(text, "utf8"),
+      command: facts.command,
+      ...(shaping === undefined ? {} : { shaping }),
+      ...(shaping === "raw-fallback" ? { fallbacks: ["raw-fallback"] } : {}),
+    });
+  } catch {
+    // A measurement never changes the result the host already has.
   }
 }
 

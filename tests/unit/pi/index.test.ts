@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { fixture } from "../output/support.ts";
 import { createFakeHost, emit } from "./support.ts";
 
 const roots: string[] = [];
@@ -50,6 +52,103 @@ async function enableExplore(agentDir: string): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(path, JSON.stringify({ features: { explore: true } }), "utf8");
+}
+
+/** Writes one user configuration layer, the way the host would find it under its agent home. */
+async function configure(agentDir: string, layer: unknown): Promise<void> {
+  const path = join(agentDir, "code-intelligence", "config.json");
+  await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+  await writeFile(path, JSON.stringify(layer), "utf8");
+}
+
+const storeRoot = (agentDir: string): string => join(agentDir, "code-intelligence", "recall");
+
+/** Rows in one store table; the database exists whenever the session store opened. */
+function storeCount(agentDir: string, sql: string): number {
+  const db = new DatabaseSync(join(storeRoot(agentDir), "recall.db"), { readOnly: true });
+  try {
+    const row = db.prepare(sql).get() as { total: number } | undefined;
+    return row?.total ?? 0;
+  } finally {
+    db.close();
+  }
+}
+
+function toolResultCount(agentDir: string): number {
+  return storeCount(agentDir, "SELECT COUNT(*) AS total FROM tool_results");
+}
+
+async function filesUnder(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  const files: string[] = [];
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await filesUnder(path)));
+    } else if (entry.isFile()) {
+      files.push(path);
+    }
+  }
+  return files;
+}
+
+/** Captured output bytes, one per stored call; a telemetry-only store holds none. */
+async function storedBlobCount(agentDir: string): Promise<number> {
+  const files = await filesUnder(join(storeRoot(agentDir), "sessions"));
+  return files.filter((path) => path.endsWith(".blob")).length;
+}
+
+const FAILING_VITEST = fixture("vitest/failing-5-of-100.txt");
+
+/** A complete but display-truncated result: shaping and recall are both observable on it. */
+function vitestEvent(details?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    type: "tool_result",
+    toolName: "bash",
+    toolCallId: "call-1",
+    input: { command: "npx vitest run" },
+    content: [{ type: "text", text: FAILING_VITEST }],
+    isError: true,
+    ...(details === undefined ? {} : { details }),
+    structuredContent: { output: FAILING_VITEST, truncated: false, exit_code: 1 },
+  };
+}
+
+function resultText(patch: unknown): string {
+  const content = (patch as Record<string, unknown> | undefined)?.["content"];
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content.map((block) => String((block as { text?: unknown }).text ?? "")).join("\n");
+}
+
+/** Recall ids carry a random per-session token; it is the only output that may differ between runs. */
+function withoutRecallIds(value: unknown): string {
+  return (JSON.stringify(value) ?? "undefined").replace(/R[a-z0-9]{6}-[0-9]{3,9}/g, "Rxxxxxx-001");
+}
+
+/** Reads the local telemetry rows the session wrote; the table is created on open. */
+function telemetryRows(agentDir: string): Array<{ event: string; event_count: number }> {
+  const db = new DatabaseSync(join(agentDir, "code-intelligence", "recall", "recall.db"), { readOnly: true });
+  try {
+    return db
+      .prepare("SELECT event, event_count FROM telemetry_events ORDER BY id")
+      .all() as Array<{ event: string; event_count: number }>;
+  } finally {
+    db.close();
+  }
+}
+
+function bashResultEvent(command: string, text: string): Record<string, unknown> {
+  return {
+    type: "tool_result",
+    toolName: "bash",
+    toolCallId: "call-1",
+    input: { command },
+    content: [{ type: "text", text }],
+    isError: false,
+    structuredContent: { output: text, truncated: false, exit_code: 0 },
+  };
 }
 
 interface RegisteredTool {
@@ -233,6 +332,173 @@ describe("extension wiring", () => {
 
     await emitCommand(host, ctx);
     assert.match(notifications.at(-1) ?? "", /^recall store: unavailable \(/m);
+  });
+
+  test("telemetry on writes bounded local rows for a bash result", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
+
+    const rows = telemetryRows(agentDir);
+    assert.equal(rows.length > 0, true);
+    assert.equal(
+      rows.some((row) => row.event.startsWith("bash-shaping.")),
+      true,
+      JSON.stringify(rows),
+    );
+    assert.equal(
+      rows.some((row) => row.event === "bash-shaping.command.seq"),
+      true,
+      JSON.stringify(rows),
+    );
+    for (const row of rows) {
+      assert.match(row.event, /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/);
+      assert.equal(row.event_count >= 0, true);
+    }
+  });
+
+  const openingCombinations: Array<{
+    name: string;
+    features: Record<string, boolean>;
+    tools: string[];
+    recall: boolean;
+  }> = [
+    { name: "explore only", features: { explore: true }, tools: ["explore"], recall: false },
+    { name: "outputShaping only", features: { outputShaping: true }, tools: [], recall: false },
+    { name: "recall only", features: { recall: true }, tools: ["recall"], recall: true },
+    {
+      name: "all three",
+      features: { explore: true, recall: true, outputShaping: true },
+      tools: ["explore", "recall"],
+      recall: true,
+    },
+  ];
+
+  for (const combination of openingCombinations) {
+    test(`telemetry opens the session store when ${combination.name} is on`, async () => {
+      const { agentDir, host, ctx } = await harness();
+      await configure(agentDir, { features: combination.features });
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+      assert.deepEqual(tools(host).map((tool) => tool.name).sort(), combination.tools);
+      assert.equal(await exists(join(storeRoot(agentDir), "recall.db")), true);
+      assert.equal(await exists(join(storeRoot(agentDir), "sessions")), true);
+      assert.equal(((await stat(join(storeRoot(agentDir), "sessions"))).mode & 0o777), 0o700);
+
+      await emit(host, "tool_result", vitestEvent(), ctx);
+
+      const rows = telemetryRows(agentDir);
+      assert.equal(
+        rows.some((row) => row.event.startsWith("bash-shaping.")),
+        true,
+        JSON.stringify(rows),
+      );
+      // A telemetry-only store never receives a tool result row or captured bytes.
+      assert.equal(toolResultCount(agentDir), combination.recall ? 1 : 0);
+      assert.equal(await storedBlobCount(agentDir), combination.recall ? 1 : 0);
+    });
+  }
+
+  test("with every gate arm off no telemetry store or directory is created", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: {} });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.deepEqual(tools(host).map((tool) => tool.name), []);
+    assert.equal(await exists(storeRoot(agentDir)), false);
+
+    assert.equal(await emit(host, "tool_result", vitestEvent(), ctx), undefined);
+    assert.equal(await exists(storeRoot(agentDir)), false);
+  });
+
+  test("telemetry off with emitting arms on opens no store and leaves shaping untouched", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, {
+      features: { explore: true, outputShaping: true },
+      telemetry: { enabled: false },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.deepEqual(tools(host).map((tool) => tool.name), ["explore"]);
+    assert.equal(await exists(storeRoot(agentDir)), false);
+
+    const patch = await emit(host, "tool_result", vitestEvent(), ctx);
+    assert.ok(patch, "output shaping must still render with telemetry off");
+    assert.doesNotMatch(resultText(patch), /^Recall: R[a-z0-9]{6}-/m);
+    assert.equal(await exists(storeRoot(agentDir)), false);
+  });
+
+  test("an unavailable telemetry store is reported and explore and shaping keep working", async () => {
+    const { agentDir, host, ctx, notifications } = await harness();
+    await configure(agentDir, { features: { explore: true, outputShaping: true } });
+    // A file where the store directory must go makes the store unavailable.
+    await writeFile(storeRoot(agentDir), "not a directory", "utf8");
+
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.deepEqual(tools(host).map((tool) => tool.name), ["explore"]);
+    const patch = await emit(host, "tool_result", vitestEvent(), ctx);
+    assert.ok(patch, "output shaping must still render without a store");
+    assert.doesNotMatch(resultText(patch), /^Recall: R[a-z0-9]{6}-/m);
+
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^recall store: unavailable \(/m);
+    assert.equal(await exists(join(storeRoot(agentDir), "recall.db")), false);
+  });
+
+  test("tool output stays byte-identical with telemetry on and off for every flag combination", async () => {
+    const details = {
+      truncation: {
+        truncated: true,
+        totalLines: 100,
+        totalBytes: Buffer.byteLength(FAILING_VITEST),
+        outputLines: 90,
+        outputBytes: Buffer.byteLength(FAILING_VITEST) - 100,
+      },
+    };
+    const combinations: Array<Record<string, boolean>> = [];
+    for (const explore of [false, true]) {
+      for (const recall of [false, true]) {
+        for (const outputShaping of [false, true]) {
+          combinations.push({ explore, recall, outputShaping });
+        }
+      }
+    }
+
+    for (const features of combinations) {
+      const on = await harness();
+      await configure(on.agentDir, { features, telemetry: { enabled: true } });
+      await emit(on.host, "session_start", { type: "session_start", reason: "startup" }, on.ctx);
+      const onPatch = await emit(on.host, "tool_result", vitestEvent(details), on.ctx);
+
+      const off = await harness();
+      await configure(off.agentDir, { features, telemetry: { enabled: false } });
+      await emit(off.host, "session_start", { type: "session_start", reason: "startup" }, off.ctx);
+      const offPatch = await emit(off.host, "tool_result", vitestEvent(details), off.ctx);
+
+      assert.equal(
+        withoutRecallIds(onPatch),
+        withoutRecallIds(offPatch),
+        `features ${JSON.stringify(features)} changed the tool output`,
+      );
+    }
+  });
+
+  test("telemetry off computes nothing and writes no rows", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(
+      join(agentDir, "code-intelligence", "config.json"),
+      JSON.stringify({ features: { recall: true, outputShaping: true }, telemetry: { enabled: false } }),
+      "utf8",
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
+
+    assert.deepEqual(telemetryRows(agentDir), []);
   });
 });
 
