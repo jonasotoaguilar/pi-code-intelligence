@@ -33,6 +33,13 @@ export type FixtureCall = BashFixtureCall | CodemodeFixtureCall;
 export interface FixtureCase {
 	/** Stable id, used as the tool call id suffix and the marker value. */
 	caseId: string;
+	/**
+	 * Set when the case writes to both streams. Two independently buffered pipes cannot promise the
+	 * same interleaving as one pipe, and a write may even split mid-line, so byte identity with a
+	 * single-pipe baseline is not a guarantee such a case can make. Its content is asserted by byte
+	 * count plus the presence of every expected token instead.
+	 */
+	interleavedStreams?: true;
 	/** One assistant message: a single call, or concurrent calls in one batch. */
 	calls: FixtureCall[];
 	/** Native tool `timeout` argument in seconds. */
@@ -114,6 +121,7 @@ export const FIXTURES: readonly FixtureCase[] = [
 		caseId: "mixed-streams",
 		calls: [{ tool: "bash", script: mixedScript }],
 		compare: "sorted-lines",
+		interleavedStreams: true,
 		expect: { exitCode: 0, displayTruncation: false, structuredTruncation: false, spill: "none" },
 	},
 	{
