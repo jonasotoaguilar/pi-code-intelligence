@@ -77,6 +77,7 @@ pi-code-intelligence/
 │   │   ├── host/{capabilities,execution,permissions}.ts
 │   │   ├── commands/{settings,doctor,metrics}.ts
 │   │   ├── ui/
+│   │   ├── compat/               # integration mode, session provenance, role mapping (shipped)
 │   │   └── compatibility/gentle-shell/
 │   ├── intelligence/
 │   │   ├── intent/              # query and resource-kind routing

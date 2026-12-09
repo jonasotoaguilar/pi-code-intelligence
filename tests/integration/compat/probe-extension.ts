@@ -18,9 +18,14 @@
 import { appendFileSync, readFileSync } from "node:fs";
 
 import Type from "typebox";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 
+import {
+  readCompatibilityReport,
+  type CompatibilityReport,
+} from "../../../lib/pi/compat/session.ts";
+import { loadConfig } from "../../../lib/pi/config/load.ts";
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
 
 export const PROBE_PROVIDER = "faux";
@@ -59,6 +64,8 @@ export interface ProbeRecord {
   at: number;
   tools?: ToolInventoryEntry[];
   activeTools?: string[];
+  /** The compatibility adapter's read of this host, from the same loader and adapter `doctor` uses. */
+  compat?: CompatibilityReport;
   toolName?: string;
   toolCallId?: string;
   isError?: boolean;
@@ -99,6 +106,40 @@ function textOf(content: unknown): string {
 /** The recall id a bash result announced after the store captured a complete output. */
 export function recallIdOf(text: string): string | undefined {
   return /Recall: (R[a-z0-9]{6}-[0-9]{3,9})/.exec(text)?.[1];
+}
+
+/**
+ * Reads the compatibility report exactly as the extension composition does: the effective
+ * configuration from the host's own agent home, and the role/model signals the host reports.
+ */
+function compatOf(
+  pi: ExtensionAPI,
+  ctx: { cwd: string; model?: { provider?: string; id?: string }; isProjectTrusted?: () => boolean },
+): CompatibilityReport | undefined {
+  try {
+    const agentDir = getAgentDir();
+    const loaded = loadConfig({ agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted?.() === true });
+    const provider = typeof ctx.model?.provider === "string" ? ctx.model.provider : undefined;
+    const modelId = typeof ctx.model?.id === "string" ? ctx.model.id : undefined;
+    const signal =
+      provider === undefined && modelId === undefined
+        ? undefined
+        : {
+            model: {
+              ...(provider === undefined ? {} : { provider }),
+              ...(modelId === undefined ? {} : { modelId }),
+            },
+          };
+    return readCompatibilityReport({
+      host: pi,
+      config: loaded.config,
+      cwd: ctx.cwd,
+      home: agentDir,
+      ...(signal === undefined ? {} : { signal }),
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export default function compatProbeExtension(pi: ExtensionAPI): void {
@@ -150,9 +191,11 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", (_event, ctx) => {
+    const compat = compatOf(pi, ctx);
     record({
       event: "session_start",
       at: Date.now(),
+      ...(compat === undefined ? {} : { compat }),
       tools: pi.getAllTools().map((tool) => {
         const sourceInfo = (tool as { sourceInfo?: { path?: unknown; source?: unknown } }).sourceInfo;
         return {

@@ -303,6 +303,36 @@ describe("extension wiring", () => {
     assert.match(notifications.at(-1) ?? "", /^explore: off \(flag off; provider not probed\)$/m);
   });
 
+  test("doctor reports an unknown integration mode when the host cannot list its tools", async () => {
+    const { host, ctx, notifications } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emitCommand(host, ctx);
+
+    const report = notifications.at(-1) ?? "";
+    assert.match(
+      report,
+      /^tool ownership: unknown \(the host did not report its tool inventory \(getAllTools is absent\)\)$/m,
+    );
+    assert.match(report, /^compat: .+ host, (top-level|delegated child) session, overlay: (present|absent|unknown)/m);
+    assert.match(report, /^role mapping: default -> default$/m);
+    assert.match(report, /^model profile mapping: default -> universal$/m);
+  });
+
+  test("doctor reports the mode the host actually shows in its tool inventory", async () => {
+    const { host, ctx, notifications } = await harness();
+    const native = ["read", "grep", "bash", "edit", "write", "find", "ls"];
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () =>
+      native.map((name) => ({ name, sourceInfo: { path: `builtin:${name}` } }));
+
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emitCommand(host, ctx);
+
+    assert.match(
+      notifications.at(-1) ?? "",
+      /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+    );
+  });
+
   test("with recall on, a truncated display gains one recall line and the tool returns the stored lines", async () => {
     const { agentDir, host, ctx } = await harness();
     await enableGateArms(agentDir);
@@ -961,7 +991,7 @@ describe("extension wiring", () => {
     assert.match(report, /^model profile mapping: default -> universal$/m);
     assert.match(
       report,
-      /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+      /^tool ownership: unknown \(the host did not report its tool inventory \(getAllTools is absent\)\)$/m,
     );
     assert.match(
       report,

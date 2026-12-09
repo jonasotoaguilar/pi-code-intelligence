@@ -19,12 +19,14 @@ import {
 } from "./commands/doctor.ts";
 import { cleanupRecallStore } from "./commands/cleanup.ts";
 import { readStoreSchema } from "./commands/store.ts";
+import { readCompatibilityReport, type CompatibilityReport } from "./compat/session.ts";
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerPromptHook } from "./prompts/index.ts";
 import type { PromptDiagnostics } from "../policy/compose.ts";
+import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
@@ -68,6 +70,11 @@ interface SessionState {
   storage: DoctorStorageState;
   /** Where the effective configuration came from and whether the project layer was allowed. */
   loaded?: Pick<LoadedConfig, "sources"> & { projectTrusted: boolean };
+  /**
+   * The compatibility adapter's read of this session: the observed integration mode, the overlay
+   * and child provenance, and the resolved role and model profile `doctor` reports.
+   */
+  compat?: CompatibilityReport;
   /** The opened session store; it carries recall results and telemetry events alike. */
   store?: RecallRuntime;
   /** Local-only measurement of this session; absent when telemetry is off or the store failed. */
@@ -90,6 +97,8 @@ interface SessionBox {
 /** Minimal shape of the session context this adapter reads; the host supplies the real one. */
 interface SessionContextLike {
   cwd: string;
+  /** The model this session runs, as the host reports it; absent when it reports none. */
+  model?: { provider?: string; id?: string };
   sessionManager?: {
     getSessionId?: () => string;
     getLeafId?: () => string | null;
@@ -189,6 +198,46 @@ function projectTrusted(ctx: SessionContextLike): boolean {
     return ctx.isProjectTrusted?.() === true;
   } catch {
     return false;
+  }
+}
+
+/** The model the host reports for this session, in the shape the profile resolver accepts. */
+function modelSignalOf(ctx: SessionContextLike): ModelSignal | undefined {
+  const model = ctx.model;
+  if (typeof model !== "object" || model === null) {
+    return undefined;
+  }
+  const provider = typeof model.provider === "string" && model.provider.length > 0 ? model.provider : undefined;
+  const modelId = typeof model.id === "string" && model.id.length > 0 ? model.id : undefined;
+  if (provider === undefined && modelId === undefined) {
+    return undefined;
+  }
+  return { ...(provider === undefined ? {} : { provider }), ...(modelId === undefined ? {} : { modelId }) };
+}
+
+/**
+ * Reads what the running host says about this session: the integration mode it actually shows, the
+ * overlay and child provenance, and the role and model profile the policy resolvers select. A host
+ * that cannot answer is reported as unknown by the adapter itself; a read that throws leaves the
+ * session with no compatibility lines rather than failing the start.
+ */
+function compatibilityOf(
+  pi: Pick<ExtensionAPI, "getAllTools">,
+  ctx: SessionContextLike,
+  config: Config,
+  home: string,
+): CompatibilityReport | undefined {
+  try {
+    const model = modelSignalOf(ctx);
+    return readCompatibilityReport({
+      host: pi,
+      config,
+      cwd: ctx.cwd,
+      home,
+      ...(model === undefined ? {} : { signal: { model } }),
+    });
+  } catch {
+    return undefined;
   }
 }
 
@@ -468,6 +517,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     storage: () => storageStateOf(box.state),
     explore: () => exploreState(box),
     config: () => configStateOf(box.state),
+    compat: () => box.state.compat,
     metrics: () => telemetryStateOf(box.state),
     cleanup: () => {
       const output = box.state.config.output;
@@ -491,6 +541,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         // A session that cannot be prepared keeps native behavior: nothing is registered.
         box.state = idleState((ctx as unknown as SessionContextLike).cwd);
       }
+      box.state.compat = compatibilityOf(pi, ctx as unknown as SessionContextLike, box.state.config, agentDir());
       if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
         // Read through the live box, so a store closed at shutdown answers `unavailable`.
         recallToolRegistered = registerRecallTool(pi, {
