@@ -420,10 +420,7 @@ export interface SourceProvider {
 export interface KnowledgeProvider {
   capabilities(): KnowledgeCapabilities;
   /** Candidate locations only, inside the authorized read roots and the existing ignore policy. */
-  discover(
-    ctx: RequestContext,
-    query: ResourceQuery,
-  ): Promise<Outcome<EvidenceResult<readonly ResourceCandidate[]>>>;
+  discover(ctx: RequestContext, query: ResourceQuery): Promise<Outcome<EvidenceResult<ResourceCandidate>>>;
   /** Verified spans sliced from the current bytes; a cut or a failed parse is reported. */
   extract(ctx: RequestContext, request: ExtractRequest): Promise<EvidenceOutcome>;
   close(): Promise<void>;
