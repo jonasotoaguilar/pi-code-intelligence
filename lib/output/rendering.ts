@@ -1,14 +1,12 @@
-import type {
-  Completeness,
-  ExecutionOutcome,
-  NormalizedRecord,
-  RenderedResult,
-  RecallReference,
-} from "../../contracts/results.ts";
+import type { Counts, Completeness, ExecutionOutcome, RenderedResult, RecallReference } from "../../contracts/results.ts";
+import type { OutputRecord } from "./adapters/records.ts";
 import {
   capturePhrase,
+  errorTotals,
   executionLine,
+  failureIdentity,
   filesTotals,
+  matchesTotals,
   partialLimitation,
   partialStatement,
   recallLine,
@@ -33,7 +31,7 @@ export interface RenderOptions {
 }
 
 export interface RenderInput extends RenderOptions {
-  record: NormalizedRecord;
+  record: OutputRecord;
   originalText: string;
 }
 
@@ -41,11 +39,44 @@ export type RenderOutcome =
   | { kind: "rendered"; result: RenderedResult }
   | { kind: "rejected"; reason: string };
 
-export function buildLabeledText(record: NormalizedRecord, options: RenderOptions): string {
+export function buildLabeledText(record: OutputRecord, options: RenderOptions): string {
   const lines: string[] = [executionLine(options.execution)];
   switch (record.kind) {
     case "vitest":
-      lines.push(...vitestLines(record, options));
+      lines.push(
+        ...testReportLines(
+          {
+            label: record.version === undefined ? "vitest report" : `vitest ${record.version} report`,
+            tests: record.tests,
+            files: record.files,
+            failures: record.failures,
+            suiteFailures: record.suiteFailures,
+            reportedStatus: record.reportedStatus,
+          },
+          options,
+        ),
+      );
+      break;
+    case "js-test":
+      lines.push(
+        ...testReportLines(
+          {
+            label: record.format === "jest" ? "jest report" : "node:test TAP report",
+            tests: record.tests,
+            files: record.files,
+            failures: record.failures,
+            suiteFailures: record.suiteFailures,
+            reportedStatus: record.reportedStatus,
+          },
+          options,
+        ),
+      );
+      break;
+    case "search":
+      lines.push(...searchLines(record, options));
+      break;
+    case "typescript":
+      lines.push(...typeScriptLines(record, options));
       break;
     case "git-log":
       lines.push(...gitLogLines(record, options));
@@ -61,9 +92,18 @@ export function buildLabeledText(record: NormalizedRecord, options: RenderOption
   return lines.join("\n") + "\n";
 }
 
-function vitestLines(record: Extract<NormalizedRecord, { kind: "vitest" }>, options: RenderOptions): string[] {
+/** Every test-like record states the same facts, so one renderer covers vitest, Jest and TAP. */
+interface TestReportView {
+  label: string;
+  tests: Counts | undefined;
+  files: Counts | undefined;
+  failures: ReadonlyArray<{ file?: string; name?: string; diagnostic: string }>;
+  suiteFailures: ReadonlyArray<{ file?: string; name?: string; diagnostic: string }>;
+  reportedStatus: "pass" | "fail";
+}
+
+function testReportLines(record: TestReportView, options: RenderOptions): string[] {
   const lines: string[] = [];
-  const version = record.version === undefined ? "vitest" : `vitest ${record.version}`;
   const reported =
     record.reportedStatus === "pass"
       ? "PASSED"
@@ -73,33 +113,66 @@ function vitestLines(record: Extract<NormalizedRecord, { kind: "vitest" }>, opti
             ? [`${record.suiteFailures.length} test files failed to load`]
             : []),
         ].join(", ")})`;
-  const totalsNote =
-    options.exhaustive && record.tests !== undefined && record.files !== undefined
-      ? ""
-      : " Totals are unavailable in this capture.";
+  const totalsKnown = options.exhaustive && record.tests !== undefined;
+  const totalsNote = totalsKnown ? "" : " Totals are unavailable in this capture.";
   lines.push(
-    `Result: FULL — ${version} report recognized (format-recognized, not an observed test-process exit); ${capturePhrase(options.completeness)}; reported status: ${reported}.${totalsNote}`,
+    `Result: FULL — ${record.label} recognized (format-recognized, not an observed test-process exit); ${capturePhrase(options.completeness)}; reported status: ${reported}.${totalsNote}`,
   );
-  if (options.exhaustive && record.tests !== undefined) {
+  if (totalsKnown) {
     const files = record.files === undefined ? "" : `; ${filesTotals(record.files)}`;
-    lines.push(`Current: ${testsTotals(record.tests)}${files}.`);
+    lines.push(`Current: ${testsTotals(record.tests as Counts)}${files}.`);
   }
   if (record.failures.length > 0) {
     lines.push(`Current failures (${record.failures.length}):`);
     for (const failure of record.failures) {
-      lines.push(`${failure.file} > ${failure.name}`, failure.diagnostic);
+      lines.push(failureIdentity(failure), failure.diagnostic);
     }
   }
   if (record.suiteFailures.length > 0) {
     lines.push(`Failed test files (${record.suiteFailures.length}):`);
     for (const suiteFailure of record.suiteFailures) {
-      lines.push(suiteFailure.file, suiteFailure.diagnostic);
+      lines.push(failureIdentity(suiteFailure), suiteFailure.diagnostic);
     }
   }
   return lines;
 }
 
-function gitLogLines(record: Extract<NormalizedRecord, { kind: "git-log" }>, options: RenderOptions): string[] {
+function searchLines(
+  record: Extract<OutputRecord, { kind: "search" }>,
+  options: RenderOptions,
+): string[] {
+  const scope = options.exhaustive
+    ? matchesTotals(record.matches.length, record.fileCount)
+    : "capture may be incomplete, so the match count is unknown";
+  const lines = [
+    `Result: FULL — exact search report recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}.`,
+    options.exhaustive ? `Current: ${matchesTotals(record.matches.length, record.fileCount)}.` : "",
+    record.matches.length === 0 ? "Evidence: no matches were reported." : "Evidence:",
+    ...record.matches.map(
+      (match) =>
+        `  ${match.path}:${match.line}${match.column === undefined ? "" : `:${match.column}`}:${match.text}`,
+    ),
+  ];
+  return lines.filter((line) => line !== "");
+}
+
+function typeScriptLines(
+  record: Extract<OutputRecord, { kind: "typescript" }>,
+  options: RenderOptions,
+): string[] {
+  const scope = options.exhaustive
+    ? errorTotals(record.errors)
+    : "capture may be incomplete, so the diagnostic count is unknown";
+  const lines = [
+    `Result: FULL — TypeScript diagnostics recognized (format-recognized); ${capturePhrase(options.completeness)}; ${scope}.`,
+    options.exhaustive ? `Current: ${errorTotals(record.errors)}.` : "",
+    record.diagnostics.length === 0 ? "Evidence: no diagnostics were reported." : "Evidence:",
+    ...record.diagnostics.flatMap((diagnostic) => [diagnostic.id, diagnostic.message]),
+  ];
+  return lines.filter((line) => line !== "");
+}
+
+function gitLogLines(record: Extract<OutputRecord, { kind: "git-log" }>, options: RenderOptions): string[] {
   const window = record.windowSize;
   const scope = !options.exhaustive
     ? "capture may be incomplete, so the commit window is unknown"
@@ -118,7 +191,7 @@ function gitLogLines(record: Extract<NormalizedRecord, { kind: "git-log" }>, opt
 }
 
 function gitStatusLines(
-  record: Extract<NormalizedRecord, { kind: "git-status" }>,
+  record: Extract<OutputRecord, { kind: "git-status" }>,
   options: RenderOptions,
 ): string[] {
   const staged = record.entries.filter((entry) => entry.index !== " " && entry.index !== "?").length;

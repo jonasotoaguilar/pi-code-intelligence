@@ -1,0 +1,21 @@
+PASS src/sum.test.js
+FAIL src/panel.test.js
+  ● panel › renders the panel
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "open"
+    Received: "closed"
+
+      3 | test("renders the panel", () => {
+    > 4 |   expect(panel().state).toBe("closed");
+        |                        ^
+      5 | });
+
+      at Object.<anonymous> (src/panel.test.js:4:24)
+
+Test Suites: 1 failed, 1 passed, 2 total
+Tests:       1 failed, 2 passed, 3 total
+Snapshots:   0 total
+Time:        0.812 s
+Ran all test suites.

@@ -206,6 +206,57 @@ describe("classifyScript spans and hints", () => {
     assert.ok(result.limitations.some((limitation) => limitation.includes("hint")));
   });
 
+  test("a simple command exposes one segment with its own plain words", () => {
+    const result = classifyScript("git log --oneline -8");
+    assert.deepEqual(result.segments, [{ startByte: 0, endByte: 20, words: ["git", "log", "--oneline", "-8"] }]);
+  });
+
+  test("a list exposes one segment per command, with that command's own words", () => {
+    const result = classifyScript("npm test; git log -5; git status --short");
+    assert.deepEqual(
+      result.segments.map((segment) => segment.words),
+      [
+        ["npm", "test"],
+        ["git", "log", "-5"],
+        ["git", "status", "--short"],
+      ],
+    );
+    assert.deepEqual(
+      result.segments.map((segment) => [segment.startByte, segment.endByte]),
+      result.candidateOperations.map((operation) => [operation.startByte, operation.endByte]),
+    );
+  });
+
+  test("a pipeline exposes the producer and the consumer as separate segments", () => {
+    const result = classifyScript("rg -n 'session' src | head -30");
+    assert.deepEqual(
+      result.segments.map((segment) => segment.words),
+      [
+        ["rg", "-n", "session", "src"],
+        ["head", "-30"],
+      ],
+    );
+  });
+
+  test("quoted words keep their inner spacing inside a segment", () => {
+    const result = classifyScript("git log --format='%h %s'; echo 'a b'");
+    assert.deepEqual(result.segments.map((segment) => segment.words), [
+      ["git", "log", "--format=%h %s"],
+      ["echo", "a b"],
+    ]);
+  });
+
+  test("an opaque script exposes no segments at all", () => {
+    for (const command of ["npm test > test.log 2>&1", "echo $(git rev-parse HEAD)", "   "]) {
+      assert.deepEqual(classifyScript(command).segments, []);
+    }
+  });
+
+  test("segments are hints, like the candidate operations", () => {
+    const result = classifyScript("npm test; git status --short");
+    assert.ok(result.limitations.some((limitation) => limitation.includes("hint")));
+  });
+
   test("classification is deterministic and does not execute anything", () => {
     const command = "npm test; git status --short";
     assert.deepEqual(classifyScript(command), classifyScript(command));

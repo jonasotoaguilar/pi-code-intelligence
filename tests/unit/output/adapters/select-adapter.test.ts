@@ -35,7 +35,31 @@ describe("selectAdapter", () => {
   test("a runner whose test tool is unknown is not guessed", () => {
     assert.equal(select("npm", "test"), undefined);
     assert.equal(select("pnpm", "run", "test:unit"), undefined);
-    assert.equal(select("node", "--test"), undefined);
     assert.equal(select(), undefined);
+  });
+
+  test("exact search is ripgrep's own command", () => {
+    assert.equal(select("rg", "-n", "timeout", "src"), "search");
+    assert.equal(select("rg", "-n", "--vimgrep", "timeout"), "search");
+    assert.equal(select("grep", "-rn", "timeout", "src"), undefined);
+  });
+
+  test("the JavaScript test-runner family is Jest and node --test", () => {
+    assert.equal(select("jest"), "js-test");
+    assert.equal(select("jest", "--ci", "--runInBand"), "js-test");
+    assert.equal(select("npx", "jest"), "js-test");
+    assert.equal(select("pnpm", "jest", "--ci"), "js-test");
+    // Requested by the O01 slice: node:test output is TAP, so `node --test` is now adapted.
+    assert.equal(select("node", "--test"), "js-test");
+    assert.equal(select("node", "--test", "--test-reporter=tap"), "js-test");
+    assert.equal(select("node", "scripts/check-boundaries.ts"), undefined);
+  });
+
+  test("TypeScript diagnostics are tsc's own command", () => {
+    assert.equal(select("tsc"), "typescript");
+    assert.equal(select("tsc", "--noEmit"), "typescript");
+    assert.equal(select("npx", "tsc", "-p", "."), "typescript");
+    assert.equal(select("pnpm", "tsc", "--noEmit"), "typescript");
+    assert.equal(select("npm", "run", "typecheck"), undefined);
   });
 });
