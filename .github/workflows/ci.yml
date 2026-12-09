@@ -34,6 +34,14 @@ jobs:
           cache: npm
       - name: Install
         run: npm ci
+      # The integration suite exercises the native `grep` tool and the textual provider through
+      # ripgrep, which the runner image does not ship: without it those cases fail or skip. The
+      # CodeGraph CLI is optional by design, so its install may fail and the graph cases then skip.
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Install CodeGraph CLI (optional)
+        continue-on-error: true
+        run: npm install --global @colbymchenry/codegraph@1.6.5
       - name: Type check
         run: npm run typecheck
       - name: Import boundaries
