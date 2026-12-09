@@ -107,7 +107,7 @@ Exit: all P0 features implemented or documented blocked, hard invariants pass, o
 | B02 | Interface microbench (schema, descriptions, output, errors, deltas, prompts) across economical/frontier models when authorized, holdout and ablations. | B-05,A-10,P-04 |
 | B03 | Paired agent runs versus vanilla and conventional graph, output versus a separately evaluated external optimizer baseline, compare cost/success/latency, include cache. | B-04 |
 | B03a | Paired non-code retrieval pilot (B-07) with arms K0 (code-only Explore baseline), K1 (explicit selection, default `code`), K2 (adaptive `auto`) and K3 (always `all`), same model, prompts, limits and independent verifier, with arm order rotated. Depends on B01, E01, E02, A01 and A02. Runs only after the owner approves this pilot's own budget and attempt cap; the core pilot approval does not cover it. Predefined thresholds and decision rules are in [Benchmarks §10](BENCHMARKS.md). No paid run, no promotion of `auto`, and no index enablement without it. | B-07,B-01,B-03,B-04 |
-| B04 | Run full regression suite, package smoke, security/compatibility tests, docs and changelog, select defaults using gates. Document actual limitations and no measured claim without data. | all P0 |
+| B04 | Run full regression suite, package smoke, security/compatibility tests, docs, select defaults using gates. Document actual limitations and no measured claim without data. | all P0 |
 
 If live benchmarks cannot be run, ship only a clearly labeled development/experimental build with conservative defaults; don't claim achieved efficiency targets.
 
