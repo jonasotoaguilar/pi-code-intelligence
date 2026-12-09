@@ -159,12 +159,35 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   "implement",
   "implemented",
   "implementation",
+  // Task vocabulary: asking where something is defined names the task, not a symbol.
+  "define",
+  "defines",
+  "defined",
+  "defining",
+  "definition",
+  "definitions",
   "behavior",
   "behave",
   "happens",
   "actually",
   "still",
 ]);
+
+/** Tokens split on characters that cannot continue a word in any script. */
+const CODE_TOKEN_SEPARATOR = /[^\p{L}\p{M}\p{Nd}\p{Pc}$.:-]+/u;
+const WORD_SEPARATOR = /[^\p{L}\p{M}\p{Nd}\p{Pc}$]+/u;
+/** A code shape is printable ASCII; anything else is prose in some script. */
+const ASCII_TOKEN = /^[\x21-\x7E]+$/;
+const WORD_TOKEN = /^[\p{L}\p{M}\p{Nd}\p{Pc}]+$/u;
+
+/** True when every letter of the token belongs to the Latin script. */
+function isLatinWord(token: string): boolean {
+  if (!WORD_TOKEN.test(token)) {
+    return false;
+  }
+  const letters = token.match(/\p{L}/gu);
+  return letters !== null && letters.length > 0 && letters.every((letter) => /\p{Script=Latin}/u.test(letter));
+}
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 /** `Foo.bar`, `Session::refresh`, `session.Manager.refresh`: every segment is an identifier. */
@@ -174,7 +197,9 @@ const PATH_WITH_EXTENSION = /^(?:[./~]*[\w@+.-]+\/)*[\w@+.-]+\.[A-Za-z][A-Za-z0-
 const PATH_LOCATION = /^(.+?):(\d+)(?::(\d+))?$/;
 const GLOB_CHARS = /[*?[]/;
 const QUESTION_START =
-  /^(?:how|what|where|when|why|which|who|whose|does|do|did|is|are|can|could|should|would|will|find|show|list|explain|describe|tell)\b/i;
+  /^(?:how|what|where|when|why|which|who|whose|does|do|did|is|are|can|could|should|would|will|find|show|list|explain|describe|tell)(?![\p{L}\p{M}\p{Nd}\p{Pc}])/iu;
+/** `?`, `？` (U+FF1F) and `؟` (U+061F): the shape signal is punctuation, not a word list. */
+const QUESTION_END = /[?？؟]$/;
 const STACK_FRAME = /^\s*at\s+(\S+)\s+\(([^()]+?):(\d+)(?::(\d+))?\)\s*$/;
 const STACK_FRAME_ANONYMOUS = /^\s*at\s+([^()\s]+):(\d+)(?::(\d+))?\s*$/;
 const SNIPPET_SUFFIX = /\(\)$/;
@@ -201,12 +226,13 @@ function basename(path: string): string {
 /** Identifier-like tokens inside free text: snake_case, camelCase, dotted and quoted names. */
 function identifierTokens(text: string): string[] {
   const tokens: string[] = [];
-  for (const raw of text.split(/[^A-Za-z0-9_$.:-]+/)) {
+  for (const raw of text.split(CODE_TOKEN_SEPARATOR)) {
     const token = raw.replace(/^[.:-]+|[.:-]+$/g, "");
     if (token.length < 2) {
       continue;
     }
-    if (STOPWORDS.has(token.toLowerCase())) {
+    // The English table only removes a whole Latin word, never a fragment or another script.
+    if (isLatinWord(token) && STOPWORDS.has(token.toLowerCase())) {
       continue;
     }
     if (IDENTIFIER.test(token) || QUALIFIED.test(token)) {
@@ -218,15 +244,16 @@ function identifierTokens(text: string): string[] {
 
 function keywords(text: string): string[] {
   const words: string[] = [];
-  for (const raw of text.split(/[^A-Za-z0-9_$]+/)) {
+  for (const raw of text.split(WORD_SEPARATOR)) {
     if (raw.length < 3) {
       continue;
     }
     // `refreshSession` also contributes `Session`, so a question about a camelCase name works.
-    const camel = raw.split(/(?=[A-Z])/).filter((part) => part.length >= 3);
+    // Only a Latin word has camelCase parts; splitting another script would invent words.
+    const camel = isLatinWord(raw) ? raw.split(/(?=[A-Z])/).filter((part) => part.length >= 3) : [];
     for (const candidate of [raw, ...camel]) {
       const normalised = candidate.toLowerCase();
-      if (STOPWORDS.has(normalised) || words.includes(candidate)) {
+      if ((isLatinWord(candidate) && STOPWORDS.has(normalised)) || words.includes(candidate)) {
         continue;
       }
       words.push(candidate);
@@ -247,15 +274,39 @@ function looksLikeCodeIdentifier(token: string): boolean {
   return QUALIFIED.test(token) || token.includes("_") || /\d/.test(token) || /[a-z][A-Z]/.test(token);
 }
 
+/**
+ * Lower is stronger. A code shape can only be ASCII, so an accented or non-Latin word is prose by
+ * construction. A bare ASCII word is the only shape a configuration key can take, so it outranks
+ * prose in another script; short Latin words are function-word shaped and rank last.
+ */
+const TERM_RANK_CODE = 0;
+const TERM_RANK_WORD = 1;
+const TERM_RANK_ACCENTED = 2;
+const TERM_RANK_OTHER_SCRIPT = 3;
+const TERM_RANK_SHORT = 4;
+
+function termRank(token: string, mixedScript: boolean): number {
+  const ascii = ASCII_TOKEN.test(token);
+  if (ascii && (looksLikeCodeIdentifier(token) || isPathLike(token))) {
+    return TERM_RANK_CODE;
+  }
+  if (!isLatinWord(token)) {
+    return TERM_RANK_OTHER_SCRIPT;
+  }
+  if (!ascii) {
+    return TERM_RANK_ACCENTED;
+  }
+  // An ASCII-only query keeps its historical order; in a mixed-script query a two-letter
+  // Latin word is function-word shaped prose rather than the configuration key being asked for.
+  return token.length >= 3 || !mixedScript ? TERM_RANK_WORD : TERM_RANK_SHORT;
+}
+
 function naturalTerms(text: string): string[] {
-  const identifiers = identifierTokens(text);
-  const words = keywords(text);
-  const ordered = unique([...identifiers, ...words]);
-  // A code identifier outranks the prose of the question; the relative order inside each group
-  // stays the discovery order, so a question without identifiers behaves exactly as before.
-  const strong = ordered.filter(looksLikeCodeIdentifier);
-  const weak = ordered.filter((token) => !looksLikeCodeIdentifier(token));
-  return [...strong, ...weak].slice(0, 5);
+  const ordered = unique([...identifierTokens(text), ...keywords(text)]);
+  const mixedScript = /[^\x00-\x7F]/.test(text);
+  const ranked = ordered.map((token, index) => ({ token, index, rank: termRank(token, mixedScript) }));
+  ranked.sort((left, right) => left.rank - right.rank || left.index - right.index);
+  return ranked.slice(0, 5).map(({ token }) => token);
 }
 
 /**
@@ -272,7 +323,7 @@ export function structuralLookupTerms(intent: ResolvedIntent): readonly string[]
 
 /** `reach`, `flow`, `through`: the question asks how execution travels, not where something is. */
 const FLOW_WORDS =
-  /\b(?:flows?|reach(?:es|ing)?|chains?|pipeline|through|end[- ]to[- ]end|sequence|journey|travels?|propagat(?:e|es|ed|ing)|steps?|paths?)\b/i;
+  /(?<![\p{L}\p{M}\p{Nd}\p{Pc}])(?:flows?|reach(?:es|ing)?|chains?|pipeline|through|end[- ]to[- ]end|sequence|journey|travels?|propagat(?:e|es|ed|ing)|steps?|paths?)(?![\p{L}\p{M}\p{Nd}\p{Pc}])/iu;
 
 function flowTask(value: string): "flow" | undefined {
   return FLOW_WORDS.test(value) ? "flow" : undefined;
@@ -324,7 +375,8 @@ const DIAGNOSTIC_CODE = /(?:^|\s)[A-Z]{1,6}\d{2,6}(?:\s|$)/;
 
 /** `application/json`, `Authorization: Bearer`, `max-size=1024`: punctuation a symbol cannot hold. */
 function looksLiteral(value: string): boolean {
-  if (/\s/.test(value) && /[^\w\s$]/.test(value)) {
+  // Letters in any script are prose, not the punctuation a literal is made of.
+  if (/\s/.test(value) && /[^\p{L}\p{M}\p{Nd}\p{Pc}\s$]/u.test(value)) {
     return true;
   }
   return /[:=<>{}[\]|\\"']|\/\/|\/\*|[A-Za-z]\/[A-Za-z]|\d\.\d/.test(value);
@@ -417,7 +469,7 @@ export function resolveIntent(query: string): ResolvedIntent {
     };
   }
 
-  const isQuestion = value.endsWith("?") || QUESTION_START.test(value);
+  const isQuestion = QUESTION_END.test(value) || QUESTION_START.test(value);
   const looksLikeSentence = hasWhitespace;
 
   if (!hasWhitespace) {
