@@ -1,4 +1,31 @@
+---
+title: Architecture — modular Pi extension
+owner: jonasotoaguilar
+sources:
+  - package.json
+  - tsconfig.json
+  - extensions/index.ts
+  - lib/**
+  - contracts/*.ts
+  - scripts/check-boundaries.ts
+verified: 01ed682
+status: draft
+---
+
 # Architecture — modular Pi extension
+
+This document defines the proposed architecture of the Pi Code Intelligence extension: one installable Pi package with a host-independent intelligence core behind one composition root. It is written for implementers and reviewers who must place a module, confirm an allowed dependency, or judge whether a change fits the design. What is built and what is still pending is tracked in [Plan §11](IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections); the accepted decisions are recorded in [`adrs/`](adrs/).
+
+## Where to look
+
+| If you need to… | Read |
+|---|---|
+| the language, package and manifest rules | [§1](#1-packaging-references-and-decisions), [§4](#4-package-discovery-and-build-contract) |
+| where a module belongs and what it may import | [§2](#2-target-repository-tree), [§3](#3-runtime-component-model) |
+| where documentation and configuration retrieval fits | [§3.1](#31-provider-and-resource-kind-routing) |
+| how sessions, leases and concurrency work | [§5](#5-lifetime-and-concurrency) |
+| how a result travels from a tool call to the model | [§6](#6-result-data-flow-and-trust-boundaries) |
+| how an architectural decision is changed | [§7](#7-architectural-decisions-and-evolution) |
 
 Status: proposed normative architecture. All first-party executable implementation, tests, and benchmark runners are TypeScript (`.ts`). JSON configuration, SQL embedded in TypeScript migrations, Markdown assets and documentation are data, not additional implementation languages. No Rust component is in the initial scope. A future language change requires an ADR and user approval.
 
@@ -10,7 +37,7 @@ Choose a **modular monolith with ports and adapters**. One installable package a
 
 ## 2. Target repository tree
 
-This tree is a blueprint, not a requirement to create empty placeholders. Implement modules as their work items become active. Runtime folders are not present in the documentation handoff yet.
+This tree is a blueprint, not a requirement to create empty placeholders. Implement modules as their work items become active. Runtime folders exist for the gate slice (`extensions/`, `lib/`, `contracts/`, `tests/`); the rest of the tree lands with its work items.
 
 ```text
 pi-code-intelligence/
@@ -117,6 +144,7 @@ pi-code-intelligence/
 │   └── fixtures/
 ├── scripts/                     # TypeScript release / pack / checks
 └── docs/
+    ├── README.md
     ├── ARCHITECTURE.md
     ├── SHELL_EXECUTION.md
     ├── TECHNICAL_SPEC.md
@@ -126,7 +154,9 @@ pi-code-intelligence/
     └── adrs/
 ```
 
-Prefer `lib/` over a second `src/` tree to match the package layout. Use `tests/` rather than `test/` consistently. Each module exposes a small API; tests mirror those module boundaries. Avoid folders containing only one trivial file until complexity warrants grouping. If a module grows, split by responsibility rather than by generic `utils`, `helpers`, or `services` names. Prompt fragments in `assets/` are loaded by this extension, not registered as Pi user prompt templates or skills; they must not be accidentally injected by resource discovery. `contracts/` contains both human-readable specifications and the future runtime schemas/types; do not implement duplicate schema definitions in tool wrappers.
+Prefer `lib/` over a second `src/` tree to match the package layout. Use `tests/` rather than `test/` consistently. Each module exposes a small API; tests mirror those module boundaries. Avoid folders containing only one trivial file until complexity warrants grouping. If a module grows, split by responsibility rather than by generic `utils`, `helpers`, or `services` names.
+
+Prompt fragments in `assets/` are loaded by this extension, not registered as Pi user prompt templates or skills; they must not be accidentally injected by resource discovery. `contracts/` contains both human-readable specifications and the runtime schemas/types; do not implement duplicate schema definitions in tool wrappers.
 
 ## 3. Runtime component model
 
@@ -171,7 +201,9 @@ flowchart TB
 | extensions | composition root and Pi adapter | business rules, duplicated hook logic |
 | tests/benchmarks | public contracts/modules, test support | production code importing test fixtures |
 
-Core functions accept a `RequestContext` with authorized workspace scope, deadline, cancellation and provenance, rather than a Pi context. Adapters translate host signals. Prefer pure parsers, comparators and ranking functions; keep IO behind narrow interfaces. Enforce dependency direction through an import-boundary check in CI. One runtime per Pi session, not one global mutable runtime for all repositories.
+Core functions accept a `RequestContext` with authorized workspace scope, deadline, cancellation and provenance, rather than a Pi context. Adapters translate host signals. Prefer pure parsers, comparators and ranking functions; keep IO behind narrow interfaces.
+
+Enforce dependency direction through an import-boundary check, `scripts/check-boundaries.ts` (`npm run check:boundaries`); wiring that check into CI is an open question (§8). One runtime per Pi session, not one global mutable runtime for all repositories.
 
 ### 3.1 Provider and resource-kind routing
 
@@ -199,11 +231,13 @@ flowchart LR
     F --> X[Adaptive expansion on observable signals]
 ```
 
-The knowledge provider is a peer of the CodeGraph and ripgrep adapters behind the same port style, not a wrapper around them: it discovers eligible non-code resources, extracts exact spans on demand, and reports `no-matches`, `unsupported`, `denied`, `timeout`, `partial` and `stale` the same way the existing adapters do. Code, documentation and configuration candidates stay in separate pools until composition, so a long README cannot outrank an implementation and a code-heavy repository cannot bury a direct documentation answer. Discovery and extraction use the existing scope guard and ignore policy; nothing in this provider starts a daemon, fetches a URL or evaluates repository content.
+The knowledge provider is a peer of the CodeGraph and ripgrep adapters behind the same port style, not a wrapper around them: it discovers eligible non-code resources, extracts exact spans on demand, and reports `no-matches`, `unsupported`, `denied`, `timeout`, `partial` and `stale` the same way the existing adapters do. Code, documentation and configuration candidates stay in separate pools until composition, so a long README cannot outrank an implementation and a code-heavy repository cannot bury a direct documentation answer.
+
+Discovery and extraction use the existing scope guard and ignore policy; nothing in this provider starts a daemon, fetches a URL or evaluates repository content. The provider's discovery, extraction and per-format rules are owned by [Technical spec §3.2](TECHNICAL_SPEC.md#32-non-code-resources-classification-discovery-and-extraction); this section fixes only the module and its boundary.
 
 ## 4. Package discovery and build contract
 
-Use a single explicit manifest entry to prevent helpers from being interpreted as extension factories. Proposed `package.json` shape (version ranges resolved during SPIKE-01):
+Use a single explicit manifest entry to prevent helpers from being interpreted as extension factories. The tracked `package.json` follows this shape (the block below is the initial sketch; the pinned versions live in the manifest and its lockfile):
 
 ```json
 {
@@ -220,7 +254,11 @@ Use a single explicit manifest entry to prevent helpers from being interpreted a
 }
 ```
 
-This is a manifest sketch, not a runnable package. The agent must choose and pin a supported Node version, Pi peer dependencies, TypeBox version and TypeScript tooling against the actual loader and package installation behavior. Prefer the host-provided Pi packages as peer dependencies, dev dependencies for typecheck/testing; do not bundle a second Pi instance. Confirm the exact test runner glob behavior on the chosen Node version or implement a TypeScript test discovery runner. Strict TypeScript, ESM, explicit module exports, no generated JS source checked in. Choose a package manager and commit its lockfile; do not silently add installation-time shell scripts. Use `npm pack --dry-run` and an isolated install/RPC smoke test to prove assets and imports resolve. Verify that the packed artifact contains only intended release files from the explicit allowlist. Resolve bundled assets relative to `import.meta.url`, not the user's cwd. Development with explicit extension path or package install is verified against the pinned Pi docs.
+SPIKE-01 resolved the toolchain against the actual loader: Node `>=22.19.0`, TypeBox `typebox` 1.3.27 (the host's version) and TypeScript 7.0.2, recorded in the manifest and the lockfile ([ADR-0003](adrs/0003-pi-1-8-host-contract.md), plan §11). This block stays a sketch of the manifest, not a copy of it.
+
+Prefer the host-provided Pi packages as peer dependencies, dev dependencies for typecheck/testing; do not bundle a second Pi instance. Confirm the exact test runner glob behavior on the chosen Node version or implement a TypeScript test discovery runner. Strict TypeScript, ESM, explicit module exports, no generated JS source checked in. Choose a package manager and commit its lockfile; do not silently add installation-time shell scripts.
+
+Use `npm pack --dry-run` and an isolated install/RPC smoke test to prove assets and imports resolve. Verify that the packed artifact contains only intended release files from the explicit allowlist. Resolve bundled assets relative to `import.meta.url`, not the user's cwd. Development with explicit extension path or package install is verified against the pinned Pi docs.
 
 If adding multiple entry points later, each must be independent, register disjoint names and share services via documented contracts. Prefer one entry point until there is a concrete loadout or release need. The host's extension discovery and load order are not an internal dependency-injection mechanism.
 
@@ -249,7 +287,9 @@ sequenceDiagram
     W->>S: Flush bounded pending writes
 ```
 
-The extension factory registers handlers only; no daemon or watcher at import time. Use the actual tool execution root, not a presumed session cwd. Each workspace lease is keyed by canonical checkout and common Git directory. Cross-process coordination uses SQLite transactions and bounded locks; an independent service is not required initially. Never stop an unrelated daemon. Handle reload, abnormal termination, stale leases and cancellation. A provider may own its own shared daemon; do not duplicate it by default.
+The extension factory registers handlers only; no daemon or watcher at import time. Use the actual tool execution root, not a presumed session cwd. Each workspace lease is keyed by canonical checkout and common Git directory. Cross-process coordination uses SQLite transactions and bounded locks; an independent service is not required initially.
+
+Never stop an unrelated daemon. Handle reload, abnormal termination, stale leases and cancellation. A provider may own its own shared daemon; do not duplicate it by default.
 
 ## 6. Result data flow and trust boundaries
 
@@ -275,6 +315,20 @@ Authorization is fail-closed; optimization is fail-safe. Repository contents, ou
 
 ## 7. Architectural decisions and evolution
 
-The accepted initial decisions are in [ADR-0001](adrs/0001-typescript-modular-extension.md) and [ADR-0002](adrs/0002-native-shell-semantics.md). Use one ADR per significant departure, including alternatives, actual evidence, risks and reversibility. If CodeGraph exposes insufficient evidence, first test its programmatic API and alternate providers. Build a native structural engine only after a documented benchmark and explicit scope approval. A TypeScript service/worker may be introduced for process isolation if measured; it is not the initial architecture. Rust is deliberately excluded from this implementation handoff. [ADR-0008](adrs/0008-document-and-configuration-retrieval.md) records the non-code retrieval decision: one tool with a content selector, an internal provider, on-demand extraction first and a conditional per-checkout index.
+Accepted decisions are recorded as ADRs in [`adrs/`](adrs/); the initial design decisions are [ADR-0001](adrs/0001-typescript-modular-extension.md) and [ADR-0002](adrs/0002-native-shell-semantics.md). Use one ADR per significant departure, including alternatives, actual evidence, risks and reversibility.
 
-Shell is a host-independent advisory subsystem; see [Shell execution](SHELL_EXECUTION.md). Never turn a parsed script into separate processes. The Pi adapter executes once; shell observations feed evidence and output engines through contracts.
+- If CodeGraph exposes insufficient evidence, first test its programmatic API and alternate providers.
+- Build a native structural engine only after a documented benchmark and explicit scope approval.
+- A TypeScript service/worker may be introduced for process isolation if measured; it is not the initial architecture.
+- Rust is deliberately excluded from this implementation handoff.
+- [ADR-0008](adrs/0008-document-and-configuration-retrieval.md) records the non-code retrieval decision: one tool with a content selector, an internal provider, on-demand extraction first and a conditional per-checkout index.
+
+Shell is a host-independent advisory subsystem; see [Shell execution](SHELL_EXECUTION.md). Never turn a parsed script into separate processes.
+
+The Pi adapter executes once; shell observations feed evidence and output engines through contracts.
+
+## 8. Open questions
+
+- **CI enforcement.** `scripts/check-boundaries.ts` exists and `npm run check:boundaries` passes locally, but the repository has no CI workflow file that runs it. TBD (owner: jonasotoaguilar).
+- **Document status.** This document says `proposed normative architecture` while [ADR-0001](adrs/0001-typescript-modular-extension.md) records the design direction as accepted; whether this wording should change is the owner's call. TBD (owner: jonasotoaguilar).
+- **Blueprint tree (§2).** Modules such as `contracts/operations.ts`, `contracts/profiles.ts` and `contracts/index.ts` do not exist yet, so the tree, the packed-file allowlist in `package.json` and the real layout must be kept in step as they land. TBD (owner: jonasotoaguilar).
