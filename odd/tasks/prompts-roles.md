@@ -14,8 +14,11 @@ Worktree: pi-code-intelligence-worktrees/prompts-roles, branch feat/prompts-role
 
 ## Tasks
 
-- T1 (S1-S7) Implement P01 and P02 test-first, including wiring into lib/pi/index.ts behind the flag. Commit: pending
+- T1 (S1-S7) Implement P01 and P02 test-first, including wiring into lib/pi/index.ts behind the flag. DONE, verified by parent (867 unit on Node 26 and 22.23.4; integration 179 x2; boundaries 0; typecheck 0; smoke:pack red only because of the unrelated docs/README.md packaging regression fixed in PR #8). Commit: 31e688d
 
 ## Log
 
 - L1: created as the next P0 item in plan order after the gate slice, F05 and the knowledge interfaces.
+- L2: provisional section bounds, TBD (owner: jonasotoaguilar): 4096 bytes global, 4096 bytes role, 2048 bytes model (maximum 10,244 bytes combined with separators). They are constants in lib/policy/compose.ts because contracts/config.ts has no prompt-size field; current assets are 99-362 bytes. Move them to configuration if a measured need appears.
+- L3: the role identity is not available on the pinned host (ADR-0009): the hook takes an injected `agentName` or `roleHint`, so `roles.routing` is reachable only once a launcher adapter supplies one. Unresolved reports the configured default.
+- L4: follow-ups for P03: a `doctor` line for effective prompt diagnostics (diagnostics reach only `onPromptDiagnostics` today) and the launcher adapter.
