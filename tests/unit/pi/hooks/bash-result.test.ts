@@ -355,7 +355,7 @@ describe("the bash result hook", () => {
     assert.equal(await emit(state.host, "tool_result", event), undefined);
   });
 
-  test("never throws into the host when the feature lookup throws", () => {
+  test("never throws into the host when the feature lookup throws", async () => {
     const host = createFakeHost();
     registerBashResultHook(host.pi as never, {
       features: () => {
@@ -366,10 +366,7 @@ describe("the bash result hook", () => {
     });
     const handler = host.handlers.get("tool_result")?.[0];
     assert.ok(handler);
-    assert.equal(
-      processBashResult(bashEvent(), undefined, new Set()),
-      undefined,
-    );
+    assert.equal(await processBashResult(bashEvent(), undefined, new Set()), undefined);
   });
 
   test("ignores every non-bash tool result", async () => {

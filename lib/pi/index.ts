@@ -672,6 +672,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       recall: box.state.config.features.recall,
       incrementalResults: box.state.config.features.incrementalResults,
       augmentation: box.state.config.features.augmentation,
+      failureRetrieval: box.state.config.features.failureRetrieval,
     }),
     // The workspace root and the call's cwd are the fingerprint's path base; the output profile is
     // what decides which increment is allowed. Both are read live, so a reloaded config is obeyed.

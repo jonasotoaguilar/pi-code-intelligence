@@ -75,14 +75,14 @@ function bashEvent(options: EventOptions = {}): Record<string, unknown> {
 }
 
 describe("bash shaping telemetry", () => {
-  test("a rendered result is recorded as shaped with its command word and bytes", () => {
+  test("a rendered result is recorded as shaped with its command word and bytes", async () => {
     const state = setup();
     const event = bashEvent({
       command: "npx vitest run",
       contentText: FAILING_VITEST,
       structuredContent: { output: FAILING_VITEST, truncated: false, exit_code: 1 },
     });
-    const patch = processBashResult(event, state.deps, new Set()) as Record<string, unknown>;
+    const patch = (await processBashResult(event, state.deps, new Set())) as unknown as Record<string, unknown>;
 
     const recorded = state.events[0];
     assert.ok(recorded);
@@ -95,9 +95,9 @@ describe("bash shaping telemetry", () => {
     assert.equal(recorded.outputBytes, Buffer.byteLength(text, "utf8"));
   });
 
-  test("an adapter that keeps the original text is a raw fallback with its reason code", () => {
+  test("an adapter that keeps the original text is a raw fallback with its reason code", async () => {
     const state = setup();
-    processBashResult(
+    await processBashResult(
       bashEvent({ command: "seq 1 3", contentText: "1\n2\n3\n", structuredContent: { output: "1\n2\n3\n", truncated: false, exit_code: 0 } }),
       state.deps,
       new Set(),
@@ -110,9 +110,9 @@ describe("bash shaping telemetry", () => {
     assert.deepEqual(recorded.fallbacks, ["raw-fallback"]);
   });
 
-  test("a host spill is recorded as spilled, even when no shaping ran", () => {
+  test("a host spill is recorded as spilled, even when no shaping ran", async () => {
     const state = setup({ outputShaping: false, recall: true });
-    processBashResult(
+    await processBashResult(
       bashEvent({
         command: "seq 1 2500",
         contentText: "1\n2\n[... 2497 lines truncated ...]\n2500\n",
@@ -132,9 +132,9 @@ describe("bash shaping telemetry", () => {
     assert.equal(JSON.stringify(recorded).includes("/tmp/pi-bash-deadbeef.log"), false);
   });
 
-  test("a secret-bearing command line never reaches the event", () => {
+  test("a secret-bearing command line never reaches the event", async () => {
     const state = setup({ outputShaping: false, recall: true });
-    processBashResult(
+    await processBashResult(
       bashEvent({ command: "API_TOKEN=supersecret git status" }),
       state.deps,
       new Set(),
@@ -147,9 +147,9 @@ describe("bash shaping telemetry", () => {
     assert.equal(recorded.argumentCount, 2);
   });
 
-  test("a nested host call is correlated to its parent call id", () => {
+  test("a nested host call is correlated to its parent call id", async () => {
     const state = setup();
-    processBashResult(bashEvent({ parentToolCallId: "outer/1" }), state.deps, new Set());
+    await processBashResult(bashEvent({ parentToolCallId: "outer/1" }), state.deps, new Set());
 
     const recorded = state.events[0];
     assert.ok(recorded);
@@ -157,7 +157,7 @@ describe("bash shaping telemetry", () => {
     assert.equal(recorded.nested, true);
   });
 
-  test("the hook result is byte-identical with telemetry on and off", () => {
+  test("the hook result is byte-identical with telemetry on and off", async () => {
     const event = bashEvent({
       command: "npx vitest run",
       contentText: FAILING_VITEST,
@@ -168,15 +168,15 @@ describe("bash shaping telemetry", () => {
       recallService: () => createRecordingRecallService(),
       scope: () => ({ workspaceId: "ws-alpha", sessionId: "session-a", branchId: "branch-1" }),
     };
-    const expected = processBashResult(event, plainDeps, new Set());
-    const observed = processBashResult(event, setup().deps, new Set());
+    const expected = await processBashResult(event, plainDeps, new Set());
+    const observed = await processBashResult(event, setup().deps, new Set());
     assert.deepEqual(observed, expected);
   });
 
-  test("a failing sink changes no hook result and never throws", () => {
+  test("a failing sink changes no hook result and never throws", async () => {
     const sink = createRecordingSink({ failFrom: 0 });
     const state = setup({ sink });
     const event = bashEvent({ command: "npx vitest run", contentText: FAILING_VITEST });
-    assert.doesNotThrow(() => processBashResult(event, state.deps, new Set()));
+    await assert.doesNotReject(processBashResult(event, state.deps, new Set()));
   });
 });
