@@ -16,6 +16,7 @@ import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
+import { selectEvidence } from "./selection.ts";
 
 /**
  * The one bounded retrieval call behind `explore`.
@@ -217,6 +218,17 @@ function collectEvidence(
     ids.push(candidate.id);
   }
   return ids;
+}
+
+/** Distinct candidates one provider contributed; the observation the selection decides on. */
+function candidatesFrom(state: State, provider: string): number {
+  let count = 0;
+  for (const candidate of state.candidates.values()) {
+    if (candidate.provider === provider) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function insideScope(relativePath: string, prefix: string | undefined): boolean {
@@ -635,6 +647,14 @@ export async function retrieveExploration(
       return finish("cancelled", "the call was cancelled during expansion");
     }
 
+    // ---- evidence-based selection -----------------------------------------
+    // Both backends have answered, so what they returned decides which evidence is authoritative;
+    // the shape hint only breaks a tie. With no evidence at all the hint is published unchanged.
+    const evidenceSelection = selectEvidence(intent, {
+      structuralCandidates: candidatesFrom(state, STRUCTURAL_PROVIDER_NAME),
+      textualCandidates: candidatesFrom(state, TEXTUAL_PROVIDER_NAME),
+    });
+
     // ---- verification, ranking and shaping --------------------------------
     const fused = reciprocalRankFusion(state.lists);
     const ordered = fused.flatMap((entry) => {
@@ -642,8 +662,9 @@ export async function retrieveExploration(
       return candidate === undefined ? [] : [candidate];
     });
     // A literal, path or glob intent answers with its text hits first; structural context is
-    // evidence around that answer, never something that displaces it.
-    const textLeading = intent.shape === "literal" || intent.shape === "file-path" || intent.shape === "glob";
+    // evidence around that answer, never something that displaces it. When only the graph
+    // answered, its definitions lead instead of waiting behind an empty text group.
+    const textLeading = evidenceSelection.textFirst;
     const displayOrder = textLeading
       ? [...ordered.filter((candidate) => candidate.kind === "text-match"), ...ordered.filter((candidate) => candidate.kind !== "text-match")]
       : ordered;
@@ -764,7 +785,7 @@ export async function retrieveExploration(
 
     const result = baseResult(
       request,
-      intent,
+      evidenceSelection.intent,
       budgets,
       state,
       groups.length > 0 ? "found" : "empty",
