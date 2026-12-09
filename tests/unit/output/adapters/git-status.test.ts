@@ -76,6 +76,11 @@ describe("parseGitStatus fallbacks", () => {
     return outcome;
   }
 
+  test("a line with no status change in either column is not recognized", () => {
+    // git never prints an unchanged entry, so such a line is some other command's output.
+    rejected("   × case 1-07 rejects expired sessions\n", ["git", "status", "--short"]);
+  });
+
   test("an unknown status code is not recognized", () => {
     rejected("X  src/a.ts\n", ["git", "status", "--short"]);
   });

@@ -3,8 +3,15 @@ import { readFileSync } from "node:fs";
 /** Fixtures are captured real output; every fixture directory has a README.md saying how. */
 const fixtures = new URL("../../fixtures/outputs/", import.meta.url);
 
+/** Adapter fixtures for the O01 slice; `tests/unit/output/fixtures/README.md` says how each was made. */
+const adapterFixtures = new URL("./fixtures/", import.meta.url);
+
 export function fixture(relativePath: string): string {
   return readFileSync(new URL(relativePath, fixtures), "utf8");
+}
+
+export function adapterFixture(relativePath: string): string {
+  return readFileSync(new URL(relativePath, adapterFixtures), "utf8");
 }
 
 /** Deterministic pseudo-random numbers, so generated variations are reproducible. */

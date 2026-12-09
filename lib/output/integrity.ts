@@ -1,5 +1,16 @@
-import type { NormalizedRecord, RenderedResult } from "../../contracts/results.ts";
-import { capturePhrase, executionLine, filesTotals, partialStatement, recallLine, testsTotals } from "./labels.ts";
+import type { Counts, RenderedResult } from "../../contracts/results.ts";
+import type { OutputRecord } from "./adapters/records.ts";
+import {
+  capturePhrase,
+  errorTotals,
+  executionLine,
+  failureIdentity,
+  filesTotals,
+  matchesTotals,
+  partialStatement,
+  recallLine,
+  testsTotals,
+} from "./labels.ts";
 
 /**
  * Independent checks that a rendered text still carries every fact the parsed record holds:
@@ -10,11 +21,12 @@ import { capturePhrase, executionLine, filesTotals, partialStatement, recallLine
 
 export interface IntegrityInput {
   rendered: RenderedResult;
-  record: NormalizedRecord;
+  record: OutputRecord;
   exhaustive: boolean;
 }
 
-const EXHAUSTIVE_TOTAL = /\btests \d+ total\b|\btest files \d+ total\b|\b\d+ commits\b|\b\d+ entries\b/;
+const EXHAUSTIVE_TOTAL =
+  /\btests \d+ total\b|\btest files \d+ total\b|\b\d+ commits\b|\b\d+ entries\b|\b\d+ matches\b|\berrors \d+, warnings \d+\b/;
 
 export function validateRenderedResult(input: IntegrityInput): readonly string[] {
   const problems: string[] = [];
@@ -60,6 +72,15 @@ export function validateRenderedResult(input: IntegrityInput): readonly string[]
     case "vitest":
       validateTestReport(record, text, exhaustive, problems);
       break;
+    case "js-test":
+      validateTestReport(record, text, exhaustive, problems);
+      break;
+    case "search":
+      validateSearch(record, text, exhaustive, problems);
+      break;
+    case "typescript":
+      validateTypeScript(record, text, exhaustive, problems);
+      break;
     case "git-log":
       validateGitLog(record, text, problems);
       break;
@@ -71,12 +92,16 @@ export function validateRenderedResult(input: IntegrityInput): readonly string[]
   return problems;
 }
 
-function validateTestReport(
-  record: Extract<NormalizedRecord, { kind: "vitest" }>,
-  text: string,
-  exhaustive: boolean,
-  problems: string[],
-): void {
+/** Every test-like record states the same facts, so one check covers vitest, Jest and TAP. */
+interface TestFacts {
+  tests?: Counts;
+  files?: Counts;
+  failures: ReadonlyArray<{ file?: string; name?: string; diagnostic: string }>;
+  suiteFailures: ReadonlyArray<{ file?: string; name?: string; diagnostic: string }>;
+  reportedStatus: "pass" | "fail";
+}
+
+function validateTestReport(record: TestFacts, text: string, exhaustive: boolean, problems: string[]): void {
   if (exhaustive && record.tests !== undefined && !text.includes(testsTotals(record.tests))) {
     problems.push(`the rendered text does not state the test totals: missing "${testsTotals(record.tests)}"`);
   }
@@ -96,7 +121,7 @@ function validateTestReport(
       problems.push(`the rendered text does not list the current failures: missing "${header}"`);
     }
     for (const failure of record.failures) {
-      const identity = `${failure.file} > ${failure.name}`;
+      const identity = failureIdentity(failure);
       if (!text.includes(identity)) {
         problems.push(`the rendered text lost failing test "${identity}"`);
         continue;
@@ -113,19 +138,59 @@ function validateTestReport(
       problems.push(`the rendered text does not list the failed test files: missing "${header}"`);
     }
     for (const suiteFailure of record.suiteFailures) {
-      if (!text.includes(suiteFailure.file)) {
-        problems.push(`the rendered text lost failed test file "${suiteFailure.file}"`);
+      const identity = failureIdentity(suiteFailure);
+      if (!text.includes(identity)) {
+        problems.push(`the rendered text lost failed test file "${identity}"`);
         continue;
       }
       if (!text.includes(suiteFailure.diagnostic)) {
-        problems.push(`the rendered text lost the diagnostic of "${suiteFailure.file}"`);
+        problems.push(`the rendered text lost the diagnostic of "${identity}"`);
       }
     }
   }
 }
 
+function validateSearch(
+  record: Extract<OutputRecord, { kind: "search" }>,
+  text: string,
+  exhaustive: boolean,
+  problems: string[],
+): void {
+  const totals = matchesTotals(record.matches.length, record.fileCount);
+  if (exhaustive && !text.includes(totals)) {
+    problems.push(`the rendered text does not state the match totals: missing "${totals}"`);
+  }
+  for (const match of record.matches) {
+    const identity = `  ${match.path}:${match.line}${match.column === undefined ? "" : `:${match.column}`}:${match.text}`;
+    if (!text.includes(identity)) {
+      problems.push(`the rendered text lost match "${identity.trim()}"`);
+    }
+  }
+}
+
+function validateTypeScript(
+  record: Extract<OutputRecord, { kind: "typescript" }>,
+  text: string,
+  exhaustive: boolean,
+  problems: string[],
+): void {
+  const totals = errorTotals(record.errors);
+  if (exhaustive && !text.includes(totals)) {
+    problems.push(`the rendered text does not state the diagnostic totals: missing "${totals}"`);
+  }
+  for (const diagnostic of record.diagnostics) {
+    if (!text.includes(diagnostic.id)) {
+      problems.push(`the rendered text lost diagnostic "${diagnostic.id}"`);
+      continue;
+    }
+    if (!text.includes(diagnostic.message)) {
+      problems.push(`the rendered text lost the message of "${diagnostic.id}"`);
+    }
+  }
+}
+
 function validateGitLog(
-  record: Extract<NormalizedRecord, { kind: "git-log" }>,
+  record: Extract<OutputRecord, { kind: "git-log" }>,
   text: string,
   problems: string[],
 ): void {
@@ -145,7 +210,7 @@ function validateGitLog(
 }
 
 function validateGitStatus(
-  record: Extract<NormalizedRecord, { kind: "git-status" }>,
+  record: Extract<OutputRecord, { kind: "git-status" }>,
   text: string,
   problems: string[],
 ): void {
