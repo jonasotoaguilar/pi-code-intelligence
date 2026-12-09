@@ -1,11 +1,16 @@
 import type {
   EvidenceOutcome,
+  EvidenceResult,
+  ExtractRequest,
   ImpactQuery,
   IndexStatus,
+  KnowledgeCapabilities,
   Outcome,
   ProviderCapabilities,
   ProviderOpenResult,
   RelationQuery,
+  ResourceCandidate,
+  ResourceQuery,
   SourceReadOutcome,
   SourceRef,
   SourceRequest,
@@ -323,5 +328,23 @@ export interface SourceProvider {
     request: SourceRequest,
     options?: SourceReadOptions,
   ): Promise<SourceReadOutcome>;
+}
+
+/**
+ * Documentation and configuration evidence: bounded discovery of candidate resources, then
+ * on-demand extraction of exact spans from current bytes. It never renders, never calls Pi,
+ * never runs repository content and never starts a daemon; a format it cannot parse returns a
+ * typed `unsupported` or `partial` outcome instead of a guessed structure.
+ */
+export interface KnowledgeProvider {
+  capabilities(): KnowledgeCapabilities;
+  /** Candidate locations only, inside the authorized read roots and the existing ignore policy. */
+  discover(
+    ctx: RequestContext,
+    query: ResourceQuery,
+  ): Promise<Outcome<EvidenceResult<readonly ResourceCandidate[]>>>;
+  /** Verified spans sliced from the current bytes; a cut or a failed parse is reported. */
+  extract(ctx: RequestContext, request: ExtractRequest): Promise<EvidenceOutcome>;
+  close(): Promise<void>;
 }
 
