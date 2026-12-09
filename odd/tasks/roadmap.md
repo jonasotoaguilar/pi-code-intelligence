@@ -64,14 +64,20 @@ Phases merged into `main`, each through its own pull request with its evidence r
 | B01 non-code fixtures and offline report | #26 | B01 row |
 | O06 incremental rendering behind its flag | #27 | O06 row |
 | B04 regression, defaults audit and release documentation | #28 | B04 row |
+| SPIKE-05b same-name replacement probe + ADR-0012 | #30 | ADR-0012 |
+| Routing defects measured by B01 (camelCase key paths, decoy slots) | #29 | plan row |
+| A02 opt-in `read` replacement with `section`/`key` | #31 | A02 row |
+| E02 annotation behind the augmentation arm | #32 | E02 row |
+| E04 failure-aware retrieval behind its flag | #33 | E04 row |
+| E03 scoped task prefetch behind its flag | #34 | E03 row |
 
 Still open, in dependency order, with why they are not closed here:
 
 | Phase | Why open |
 |---|---|
 | *(closed)* O05/O06 | Delivered as #25 and #27 inside the ADR-0010 claim: the registry proves only "present in the pre-request transcript", omission stays disabled, and deltas are rendered behind `features.incrementalResults` with an explicit full-recovery path. |
-| E02 selective annotation of read/grep/search matches | Now technically unblocked for `read` in `replacement` mode (the same gate and the same owned contract A02 uses), but never for `augmented` mode: a `tool_result` handler returning content still replaces it and drops `structuredContent`. Not started in this run. |
-| E03/E04 prefetch and failure-aware retrieval | Both depend on prompt injection evidence that SPIKE-04 left unproven. |
+| *(closed)* E02 | Delivered behind `features.augmentation` (shipped `false`): verified section/key annotations on owned reads, at most one related constraint, and one observation for Bash searches the classifier already recognises. `grep` in `augmented` mode stays untouched. |
+| *(closed)* E03/E04 | Both delivered behind their own flags (shipped `false`) with the plan's own evidence: E03 shows the prefetched block inside the first provider request on a real host; E04 derives only new and modified failures from the stored comparison and reads their verified source without executing anything. |
 | *(closed)* A02 | Delivered opt-in: `read` with `section`/`key`, behind `integration.mode: replacement`, the name in `integration.replaceTools`, and the ADR-0012 pre-registration gate that fails closed. `grep` stayed native on purpose. |
 | *(closed)* E01 | Delivered as #24 (steps 3-4 and novelty) on top of #23's per-kind pools and reserved slots. |
 | B02/B03/B03a paid pilots | Need a fresh owner budget and attempt cap: the recorded decision is `pilot off for now`, so no paid inference ran. The offline halves of B01 and B04 are delivered (#26, #28) and no default was promoted without measurement. |
