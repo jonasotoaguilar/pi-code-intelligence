@@ -187,7 +187,7 @@ Proposed directional targets on an agreed representative benchmark against Pi ba
 - Compression/deltas can hurt weaker models, cache economics and editing precision; use recoverability and measured defaults.
 - Worktree seeding and persistent services are not automatically safe; require compatible consistent snapshots and ownership.
 - Local results can contain secrets, untrusted instructions or malicious filters; enforce scope, integrity and retention. Documentation and configuration widen that surface: prose can be outdated, contradictory or adversarially written, configuration can carry credentials, and parsers can be fed malformed or hostile input (unsafe YAML tags, alias bombs, duplicate keys, huge files). Reasonable documentation may also be irrelevant to a code query, and a documentation-first route can crowd out the implementation that actually answers it.
-- Routing non-code content without semantic understanding can misclassify an ambiguous query or miss a non-English one; the resolver's English-only vocabulary is a known limitation (E-13) that must be measured on multilingual fixtures rather than assumed fixed.
+- Routing non-code content without semantic understanding can misclassify an ambiguous query or miss a non-English one; term extraction and question detection are now Unicode-safe and the English tables apply only to whole Latin words, but prose-only non-English queries still have no semantic understanding and must be measured on multilingual fixtures (B-07) rather than assumed fixed.
 - Broad feature set risks overengineering. Keep modular boundaries and defer lower-confidence features, not the correctness foundation.
 
 ## 9. Open decisions (must resolve through technical spikes)
