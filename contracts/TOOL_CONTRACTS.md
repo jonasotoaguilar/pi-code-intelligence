@@ -338,7 +338,7 @@ The example below represents an initial safe baseline, not all features activate
 }
 ```
 
-`features.explore`, `features.recall` and `features.outputShaping` are the gate flags, all `false` by default; the two `knowledge*` keys are proposed P1 additions and are not yet in `contracts/config.ts`.
+`features.explore`, `features.recall` and `features.outputShaping` are the gate flags, all `false` by default; `features.incrementalResults` gates the incremental output form and is also `false` by default; the two `knowledge*` keys exist in `contracts/config.ts` since `37afcef`, are validated, default `false` and are tighten-only (`PROJECT_TIGHTEN_ONLY_PATHS`).
 
 `features.knowledgeRetrieval` (P1) enables the `explore.content` selector, the `read` section/key selectors and `grep`/Bash annotation; `features.knowledgeIndex` (EXP) enables the per-checkout documentation index and requires `knowledgeRetrieval`. Both follow the existing conventions in `contracts/config.ts`: booleans under `features`, default `false`, unknown keys rejected, mapping objects merge by key and arrays replace, and a project layer may only turn them **off** — they join the tighten-only set above. Neither flag is restart-only; the selector is part of `explore`'s own registration, so a change takes effect on the next registration without changing another extension's metadata. The index flag additionally requires the FTS5 probe from SPIKE-07 ([ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1; 22.19.0 remains unverified) and a passed B-07 result; enabling it without both is diagnosed as unsupported rather than silently ignored.
 

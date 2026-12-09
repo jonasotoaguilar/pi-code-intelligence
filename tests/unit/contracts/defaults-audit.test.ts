@@ -1,0 +1,295 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { DEFAULT_CONFIG, resolveConfig } from "../../../contracts/config.ts";
+
+/**
+ * B04 defaults audit (plan §7): every shipped default, the decision that established it and the
+ * rule that keeps it from moving silently.
+ *
+ * The ledger is the record a reviewer compares against the gates. A default may only change by
+ * editing this table in the same commit, so a promotion cannot land as an unremarked literal in
+ * `contracts/config.ts`; an `off-until-gate` entry additionally has to be turned into a different
+ * status before it may ship `true`, which is the whole point of the audit while B03 has not run.
+ *
+ * Statuses:
+ * - `documented`     a committed contract or ADR fixes this value.
+ * - `conservative`   a shipped safety bound. No measurement stands behind it.
+ * - `off-until-gate` must stay `false` until the gate named in `evidence` reports.
+ * - `inert`          the key is validated and defaulted, but no runtime path reads it.
+ */
+
+interface DefaultEntry {
+  readonly value: unknown;
+  readonly status: "documented" | "conservative" | "off-until-gate" | "inert";
+  readonly evidence: string;
+}
+
+const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
+  schemaVersion: {
+    value: 1,
+    status: "documented",
+    evidence: "config.ts ConfigSchema accepts literal 1 only; TOOL_CONTRACTS §5 baseline",
+  },
+  "integration.mode": {
+    value: "augmented",
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline; ADR-0009 leaves native read/grep/bash host-owned",
+  },
+  "integration.replaceTools": {
+    value: [],
+    status: "off-until-gate",
+    evidence:
+      "replacement is unauthorized: ADR-0009 keeps same-name read/grep replacement unsafe on Gentle Shell, " +
+      "plan §11 correction 1 defers it to a bounded probe, and A04 reports mode `augmented` on the real host",
+  },
+  "providers.structural": {
+    value: "codegraph",
+    status: "documented",
+    evidence: "ADR-0005 CLI transport; plan §12 structural provider, offline measurements only",
+  },
+  "providers.textual": {
+    value: "ripgrep",
+    status: "documented",
+    evidence: "plan §12 literal fallback and W01 ripgrep provider",
+  },
+  "features.augmentation": {
+    value: true,
+    status: "inert",
+    evidence:
+      "TOOL_CONTRACTS §5 baseline. No runtime path reads this key: the hooks in lib/pi/hooks/ are registered " +
+      "unconditionally, so `true` describes the only observable behaviour",
+  },
+  "features.prefetch": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "E03 has no implementation; prefetch depends on prompt injection evidence SPIKE-04 left unproven " +
+      "(ADR-0010) and stays past the gate (plan §12). No runtime path reads this key",
+  },
+  "features.failureRetrieval": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "E04 has no implementation; it depends on E02, whose result rewriting ADR-0010 rules out as " +
+      "non-additive. No runtime path reads this key",
+  },
+  "features.changeRetrieval": {
+    value: false,
+    status: "off-until-gate",
+    evidence: "X01 P1 work depends on the P0 evaluation outcome; no runtime path reads this key",
+  },
+  "features.incrementalResults": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "O06 is not delivered: ADR-0010 keeps omission disabled and every result is delivered in full; " +
+      "no delta is emitted. No runtime path reads this key",
+  },
+  "features.deduplication": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "omission is unsafe per ADR-0010 (a later handler, a forced prompt or a payload rewrite can remove " +
+      "evidence unobservably). No runtime path reads this key",
+  },
+  "features.handoff": {
+    value: false,
+    status: "off-until-gate",
+    evidence: "X03 P1 work depends on the P0 evaluation outcome; no runtime path reads this key",
+  },
+  "features.indexSeeding": {
+    value: false,
+    status: "off-until-gate",
+    evidence: "X04 needs SPIKE-06 full isolation, still pending in plan §11; no runtime path reads this key",
+  },
+  "features.executionReuse": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "EXP05 in plan §9, tighten-only in contracts/config.ts; no formal dependency identity or negative " +
+      "fixtures exist. No runtime path reads this key",
+  },
+  "features.explore": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "gate arm, default off since b3705c7; promoted only by the stage B live pilot (B03), which has not " +
+      "run (owner decision: pilot off for now)",
+  },
+  "features.recall": {
+    value: false,
+    status: "off-until-gate",
+    evidence: "gate arm, default off since b3705c7; needs B03 evidence before any promotion",
+  },
+  "features.outputShaping": {
+    value: false,
+    status: "off-until-gate",
+    evidence: "gate arm, default off since b3705c7; needs B03 evidence before any promotion",
+  },
+  "features.knowledgeRetrieval": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "37afcef, tighten-only. The offline half of B-07 (benchmarks/reports/non-code-retrieval.md) measured " +
+      "the pipeline but cannot justify a default; promotion needs the live B03a pilot, which has no budget",
+  },
+  "features.knowledgeIndex": {
+    value: false,
+    status: "inert",
+    evidence:
+      "unimplemented: the knowledge provider reports `capabilities().index` false and plan §11 keeps this " +
+      "key unadvertised. No runtime path reads it",
+  },
+  "output.mode": {
+    value: "safe",
+    status: "documented",
+    evidence:
+      "TOOL_CONTRACTS §5 baseline; the aggressive mode is not selectable (EXP04 in plan §9). " +
+      "`adaptive` exists but no experiment selected it",
+  },
+  "output.maxDeltaChain": {
+    value: 3,
+    status: "conservative",
+    evidence:
+      "documented bound in TOOL_CONTRACTS §5, reported by doctor, and unused by delivery because no delta is " +
+      "emitted (O04 row in plan §11)",
+  },
+  "output.retainRaw": {
+    value: false,
+    status: "documented",
+    evidence: "ADR-0006: raw capture retention is off by default; tighten-only in contracts/config.ts",
+  },
+  "output.retentionDays": {
+    value: 7,
+    status: "conservative",
+    evidence: "ADR-0006 durable-store retention bound; no measurement compares retention periods",
+  },
+  "output.maxStoreMiB": {
+    value: 128,
+    status: "conservative",
+    evidence: "ADR-0006 bounds the session and durable store; no measurement set the size",
+  },
+  "prompts.enabled": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "TOOL_CONTRACTS §5 baseline; the hook in lib/pi/prompts/ registers only when this is on, P02 has no " +
+      "plan §11 evidence row, and B02 (interface microbench) has not run",
+  },
+  "prompts.globalGuidelines": {
+    value: true,
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline; only read while `prompts.enabled` is on",
+  },
+  "prompts.roleGuidelines": {
+    value: true,
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline; only read while `prompts.enabled` is on",
+  },
+  "roles.default": {
+    value: "default",
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline; resolveRole falls back to this configured default, never a guess",
+  },
+  "roles.routing": {
+    value: {},
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline: no routing entry means no role is assigned by name",
+  },
+  "modelProfiles.default": {
+    value: "universal",
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 and lib/policy/models.ts: `universal` adds no model-specific section",
+  },
+  "modelProfiles.routing": {
+    value: {},
+    status: "documented",
+    evidence: "TOOL_CONTRACTS §5 baseline: mapping is exact, so an empty mapping selects nothing",
+  },
+  "telemetry.enabled": {
+    value: true,
+    status: "documented",
+    evidence:
+      "F05 row in plan §11: local telemetry on, with `includeSource`/`includePrompts` off and a plaintext " +
+      "secret screen; with the gate arms off no session store is opened",
+  },
+  "telemetry.includeSource": {
+    value: false,
+    status: "documented",
+    evidence: "F05 privacy default, tighten-only in contracts/config.ts",
+  },
+  "telemetry.includePrompts": {
+    value: false,
+    status: "documented",
+    evidence: "F05 privacy default, tighten-only in contracts/config.ts",
+  },
+};
+
+/** Leaf entries of a config tree: plain objects descend, everything else (arrays, empty maps) is a value. */
+function leaves(value: unknown, prefix = ""): Array<[string, unknown]> {
+  if (typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length > 0) {
+    return Object.entries(value).flatMap(([key, child]) =>
+      leaves(child, prefix === "" ? key : `${prefix}.${key}`),
+    );
+  }
+  return [[prefix, value]];
+}
+
+describe("shipped defaults (B04 audit)", () => {
+  it("pins every default to the gate that established it", () => {
+    const shipped = leaves(DEFAULT_CONFIG);
+
+    // A new or removed default cannot land without a ledger entry naming the gate behind it.
+    assert.deepEqual(
+      Object.keys(AUDITED_DEFAULTS).sort(),
+      shipped.map(([path]) => path).sort(),
+      "the audit ledger and the shipped default set disagree",
+    );
+
+    for (const [path, value] of shipped) {
+      const entry = AUDITED_DEFAULTS[path];
+      assert.ok(entry !== undefined, `${path} ships without a ledger entry`);
+      assert.deepEqual(value, entry.value, `${path} changed without a gate`);
+      assert.notEqual(entry.evidence.trim(), "", `${path} must name the gate behind its default`);
+      if (entry.status === "off-until-gate") {
+        // Either `false` or an empty list: a gated entry ships inactive, never partly on.
+        assert.ok(
+          entry.value === false || (Array.isArray(entry.value) && entry.value.length === 0),
+          `${path} may only ship off until its gate reports`,
+        );
+      }
+    }
+
+    // The gates that have not reported own every flag-shaped default, so nothing is promoted on trust.
+    const offUntilGate = Object.entries(AUDITED_DEFAULTS)
+      .filter(([, entry]) => entry.status === "off-until-gate")
+      .map(([path]) => path);
+    assert.deepEqual(offUntilGate.sort(), [
+      "features.changeRetrieval",
+      "features.deduplication",
+      "features.executionReuse",
+      "features.explore",
+      "features.failureRetrieval",
+      "features.handoff",
+      "features.incrementalResults",
+      "features.indexSeeding",
+      "features.knowledgeRetrieval",
+      "features.outputShaping",
+      "features.prefetch",
+      "features.recall",
+      "integration.replaceTools",
+      "prompts.enabled",
+    ]);
+
+    // Resolution must hand back exactly the audited set, so a layer bug cannot ship a different default.
+    const resolved = resolveConfig({ projectTrusted: true });
+    assert.deepEqual(resolved.config, DEFAULT_CONFIG);
+    assert.deepEqual(resolved.diagnostics, []);
+    assert.deepEqual(
+      leaves(resolved.config),
+      shipped,
+      "resolveConfig without layers must equal the frozen default configuration",
+    );
+  });
+});

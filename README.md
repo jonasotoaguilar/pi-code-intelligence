@@ -2,7 +2,7 @@
 
 This repository holds the specification and the TypeScript package for a native Pi extension that makes an agent's own tool calls cheaper and its evidence better: one `explore` query returns verified source instead of a chain of blind searches, `recall` recovers output the display dropped without re-running anything, and Bash, Git and test results arrive shaped for a model instead of a terminal. Read the PRD when you need to know what is required, the design documents when you need to know how it is meant to work, the implementation plan when you need to know what exists today, and the benchmarks when you need to know what evidence a default requires.
 
-**Status:** proposed specification with an implementation in progress; the gate slice is implemented behind flags and [plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) records the command evidence for it. **Date:** 2026-12-07. All documents are in English. No paid benchmark has been run.
+**Status:** development build with conservative defaults. The gate slice and several later items are implemented behind off-by-default flags, and [plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) records the command evidence for each one. No paid model evaluation has run — `B02`, `B03` and `B03a` are pending on the owner's recorded *pilot off for now* decision — so this package makes **no measured efficiency claim**. Read [Release status, defaults and limitations](#release-status-defaults-and-limitations) before enabling anything. **Date:** 2026-12-09. All documents are in English.
 
 ## Start here
 
@@ -27,7 +27,7 @@ Two names recur below. *Documentation and configuration retrieval* (E-12..E-15) 
 
 1. Read [PRD.md](PRD.md) for what the product must do, then the capability status below for what exists today.
 2. Check which plan items have command evidence in [plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections); an item not listed there is pending.
-3. Verify the package locally with `npm run typecheck`, `npm test` and `npm run check:boundaries`; `npm run test:integration` adds the real-host cases and skips the ones whose host is absent.
+3. Verify the package locally with `npm run typecheck`, `npm test`, `npm run check:boundaries` and `npm run smoke:pack`; `npm run test:integration` adds the real-host cases and skips the ones whose host is absent.
 4. Continue with the next unblocked plan item. Paid benchmarks stay opt-in.
 
 ## How this package is documented
@@ -40,13 +40,91 @@ The documents describe the full proposed product; not every requirement is shipp
 
 | Capability | Status |
 |---|---|
-| `explore` with `{query, scope?}`, deterministic intent, rank fusion, verified ranges, scope denial | implemented, disabled by default (`features.explore`), measured offline |
-| `recall`, local SQLite/blob store, config and `doctor`, Bash capture and Git/test adapters | implemented for the gate slice |
-| `read`/`grep` enhanced parameters, result deltas and visibility, prefetch, handoff, P1 intelligence | planned; replacement-only where a schema changes |
-| Documentation and configuration retrieval (`explore.content`, `read` `section`/`key`, `grep` annotation) | planned P1, disabled by default, behind the core gate; not implemented and not claimed to work |
-| Persistent documentation index (SQLite FTS5) and semantic retrieval | experimental (EXP); the runtime probe found FTS5 available on Node 22.23.4 and 26.8.1 and unverified on the 22.19.0 floor, and a measured benefit is still required ([ADR-0011](docs/adrs/0011-knowledge-retrieval-feasibility.md)) |
+| `explore` with `{query, scope?, content?}`: deterministic intent, rank fusion, routing steps, verified current source, scope denial | implemented, off by default (`features.explore`); the `content` selector additionally needs `features.knowledgeRetrieval`. Measured offline only |
+| `recall`, SQLite session store with raw/normalized/rendered levels, config, `doctor`, local telemetry | implemented; `recall` needs `features.recall`, output shaping needs `features.outputShaping`, telemetry is local and on by default, and config and `doctor` are always available |
+| Bash observation, Git log/status, search, TypeScript-diagnostic and Vitest/`node:test` adapters, mixed-batch attribution, operation fingerprints and stored deltas | implemented; no delta is emitted and [`output.maxDeltaChain`](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) is unused by delivery |
+| Workspace identity and leases, mutation invalidation, compatibility adapter, visibility registry | implemented; the registry carries unit-only evidence and never authorizes omission |
+| Documentation and configuration retrieval: knowledge provider over Markdown, JSON, YAML and TOML, `explore.content` routing | implemented behind the disabled `features.knowledgeRetrieval`; measured offline on one synthetic repository only |
+| `read` `section`/`key`, `read` symbol/outline/batch, `grep` `contextMode`, `grep`/Bash annotation | not delivered: the parameter additions need same-name replacement, which [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md) refuses on the pinned host, and annotating a match needs rewriting a result, which [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md)/[ADR-0010](docs/adrs/0010-context-visibility.md) rule out |
+| Incremental results, delta omission, preview, prefetch, failure-aware retrieval, handoff, index seeding, P1 intelligence (X01–X06) | planned, not delivered, off by default |
+| Persistent documentation index (SQLite FTS5) and semantic retrieval | not implemented (EXP); FTS5 was observed on Node 22.23.4 and 26.8.1 and is unverified on the 22.19.0 floor, and enabling it needs a measured benefit ([ADR-0011](docs/adrs/0011-knowledge-retrieval-feasibility.md)) |
 
-No document in this package reports a document- or configuration-retrieval result: the only measured retrieval evidence is code retrieval on a synthetic fixture ([Stage A](benchmarks/reports/stage-a.md)).
+Offline retrieval evidence exists for code on one synthetic fixture ([Stage A](benchmarks/reports/stage-a.md)) and for code, documentation and configuration on one synthetic fixture ([non-code retrieval](benchmarks/reports/non-code-retrieval.md)). Neither report involves a model, so neither says anything about task success, turns, cost or elapsed time, and neither promotes a default.
+
+## Release status, defaults and limitations
+
+**Release-readiness statement.** This is a development build. Everything that could change what a model sees ships behind a flag that is off by default; the default tool ownership leaves native `read`, `grep`, `bash`, `edit`, `write`, `find` and `ls` untouched; and every shipped default is the conservative baseline pinned below by a test. No efficiency claim of any kind is made: the paired live pilot `B03`, the interface microbench `B02` and the non-code pilot `B03a` have not run, the owner's recorded decision is *pilot off for now*, and both [BENCHMARKS §1](docs/BENCHMARKS.md#1-decision-rule) and [plan §12](docs/IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0) state that an inconclusive result promotes no default. Nothing in this package is a claim that it saves calls, turns, tokens, time or money.
+
+### Implemented today
+
+Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections).
+
+- **`explore`** (`lib/intelligence/`): deterministic intent resolution with Unicode-aware term extraction, structural and textual providers, rank fusion with per-kind reserved slots, four-step routing for non-code content, verified current source and explicit partial coverage. Off by default.
+- **`recall`** (`lib/context/recall/`, `lib/storage/`): bounded paging and query over stored output, answering the best level still held (raw, then normalized, then rendered) with explicit expired, denied, partial and unavailable states and no re-execution.
+- **Bash observation and output shaping** (`lib/pi/hooks/bash-result.ts`, `lib/output/`): one observation of the native result, conservative adapters for Git log, Git status, search, TypeScript diagnostics and the Vitest/`node:test` families, mixed-batch attribution, integrity self-checks and raw fallback. The captured text stays byte-identical.
+- **Knowledge retrieval** (`lib/providers/knowledge/`, `lib/intelligence/retrieval/knowledge.ts`): Markdown sections by heading ancestry, RFC 6901 JSON values, YAML and TOML key paths, every span sliced from hash-verified current bytes, and a typed outcome for every failure (`partial`, `stale`, `unsupported`, `denied`, `cancelled`). Behind `features.knowledgeRetrieval`; no index exists.
+- **Workspace and safety services**: checkout identity, per-workspace leases with crash recovery, mutation invalidation after a real `edit`/`write`, current-source verification, and the compatibility adapter that reports the integration mode actually in effect.
+- **Local telemetry, config resolution and `doctor`** (`contracts/config.ts`, `lib/telemetry/`, `lib/pi/commands/`): layered config with project-layer protection and restart diagnostics, redacted local counters, and one read-only report of flags, ownership, store, output limits and compatibility.
+
+### Experimental, behind an off-by-default flag
+
+- `features.explore`, `features.recall` and `features.outputShaping` — the gate arms; each must be turned on explicitly and stays off until `B03` reports.
+- `features.knowledgeRetrieval` — the whole non-code retrieval path, including `explore.content`; the offline half of `B-07` measured it, the live `B03a` pilot did not run.
+- `features.knowledgeIndex` — unimplemented and unadvertised; the provider reports `capabilities().index` false.
+- `features.incrementalResults`, `features.deduplication` — no omission, delta or preview is emitted; every result is delivered in full.
+- `features.executionReuse` (EXP05), `features.prefetch` (E03), `features.failureRetrieval` (E04), `features.changeRetrieval` (X01), `features.handoff` (X03), `features.indexSeeding` (X04) — declared, validated and off; none has a runtime path yet.
+- `prompts.enabled` — the prompt hook exists (`lib/pi/prompts/`) and registers only when the flag is on; it has no plan §11 evidence row and no measured effect.
+- `output.mode` `adaptive` — selectable, unmeasured, and not the default; `aggressive` is deliberately not selectable (EXP04).
+
+### Blocked, and by which decision
+
+| Blocked capability | Blocking decision |
+|---|---|
+| Replacement mode, `read` `section`/`key` (A02), `read`/`grep` parameter additions, `grep` `contextMode` | [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md): a same-name `read`/`grep` registration aborts the host on the pinned Gentle Shell stack, so this package keeps the native tools host-owned and publishes no replacement. Plan §11 correction 1 defers it to a bounded probe that has not produced evidence |
+| Annotation of `read`/`grep`/Bash-search matches (E02), delta omission and incremental rendering (O05/O06), preview | [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md) and [ADR-0010](docs/adrs/0010-context-visibility.md): a hook that returns content replaces it and drops `structuredContent`, and a later handler, a forced prompt, a payload rewrite or compaction's own summarization can remove evidence unobservably — so rewriting is not additive, omission stays disabled and the visibility registry may only claim "present in Pi's pre-request transcript" |
+| Prefetch (E03), failure-aware retrieval (E04) | They depend on prompt-injection evidence SPIKE-04 left unproven ([ADR-0010](docs/adrs/0010-context-visibility.md)) and stay past the gate in plan §12 |
+| `B02`, `B03`, `B03a`, `X01`–`X06` | Paid evaluation: the owner's recorded decision is *pilot off for now*. The caps recorded for a future run (about 40 attempts or 5 USD, plan §11 Stage B row) belong to a run that has not been authorized, so no paid inference ran, no default is promoted and `features.knowledgeIndex` stays disabled |
+| Index seeding (X04) and shared caches | SPIKE-06 full isolation is still pending (plan §11) |
+
+### Never measured
+
+No document in this package reports any of the following, and none of them may be inferred from the reports that do exist:
+
+- **Any model-facing effect**: task success, turns, tool calls, input/output tokens, cost, or elapsed time on a real task. `B02`, `B03` and `B03a` have not run.
+- **Any efficiency number.** The only measurements are retrieval metrics on two synthetic fixtures ([Stage A](benchmarks/reports/stage-a.md), [non-code retrieval](benchmarks/reports/non-code-retrieval.md)). Tokens there are bytes/4 estimates rather than bills, latency includes provider index checks and is not comparable across index modes, one repository proves nothing about other layouts, and differences of a few hundredths are noise.
+- **Benefits of prompt sections, telemetry, the knowledge index, replacement mode or omission** — the first three are off or unbuilt and the last two are blocked above.
+- **The Node floor.** Runs are observed on Node 22.23.3/22.23.4 and 26.8.1; 22.19.0 itself is not observed.
+- **The Gentle Shell overlay and quiet-tools stack.** 23 integration cases skip on a host without the pinned checkout at `GENTLE_SHELL_ROOT`.
+
+### Shipped defaults
+
+`tests/unit/contracts/defaults-audit.test.ts` pins every leaf of the shipped default set to the decision that established it: the test fails when a default changes without a matching ledger entry, and every flag that is waiting on a gate is asserted to ship `false`. No default was promoted in this slice, and both live pilot halves remain unrun.
+
+| Area | Shipped default | Why |
+|---|---|---|
+| Tool ownership | `augmented`, no replaced tools | ADR-0009 keeps native tools host-owned |
+| Gate arms | `explore`, `recall`, `outputShaping` off | They must be turned on explicitly; `B03` has not run |
+| Non-code retrieval | `knowledgeRetrieval` off, `knowledgeIndex` off and unimplemented | Offline measurement only; `B03a` has not run |
+| Remaining feature flags | all off | Each waits on a gate named in the audit ledger. `features.augmentation` is the only flag shipped on that no runtime path reads (the hooks are always registered); `features.knowledgeIndex` is off and unread because no index exists |
+| Providers | structural `codegraph`, textual `ripgrep` | ADR-0005 transport; plan §12 baseline |
+| Output | `mode: safe`, `maxDeltaChain: 3`, `retainRaw: false`, `retentionDays: 7`, `maxStoreMiB: 128` | ADR-0006 bounds and privacy; no measurement set them, and no delta is emitted |
+| Prompts and profiles | `prompts.enabled: false`, guidelines on but read only when prompts are on, role `default`, model profile `universal`, no routing | Conservative baseline; no measured prompt effect |
+| Telemetry | on, `includeSource` and `includePrompts` off | Local counters only; with every gate arm off no session store is opened and nothing is recorded |
+
+### Verification evidence
+
+Recorded on 2026-12-09 on Node v22.23.3 with `codegraph` 1.6.5 present and the Gentle Shell checkout absent:
+
+| Command | Result |
+|---|---|
+| `npm run typecheck` | exit 0, no diagnostics |
+| `npm test` | 1356 tests, 1356 pass, 0 fail, 0 skipped (158 suites) |
+| `npm run test:integration` | 189 tests, 166 pass, 0 fail, 23 skipped — all for one reason: Gentle Shell checkout not found at `/home/sv-home/dev/upstream/gentle-shell` |
+| `npm run check:boundaries` | 276 files checked, 0 violations |
+| `npm run smoke:pack` | packed 141 files, allowlist 141 files, 0 problems; a real `pi ... --mode rpc` host loaded the package, registered `code-intelligence` and ran `doctor` with exit 0 |
+| `node --test tests/unit/contracts/defaults-audit.test.ts` | 1 test, 1 pass, 0 fail |
+
+Counts are a snapshot of this tree; the commands, not the numbers, are the contract.
 
 ## How to hand this to an agent
 

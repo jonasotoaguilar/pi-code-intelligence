@@ -6,7 +6,7 @@ Pi Code Intelligence is a native Pi package written in TypeScript: one extension
 
 | Question | Document |
 |---|---|
-| What is shipped today, and what is still a proposal? | [README.md](../README.md) — status line, capability table, agent handoff |
+| What is shipped today, and what is still a proposal? | [README.md](../README.md) — status line, capability table, release status and limitations |
 | What is the product, for whom, and what must it do? | [PRD.md](../PRD.md) — goals, non-goals, requirements A–F, acceptance scenarios, risks, open decisions |
 | Which modules exist, and what may import what? | [ARCHITECTURE.md](ARCHITECTURE.md) — target tree, dependency rules, runtime model, lifetime, trust boundaries |
 | How do Pi integration, retrieval, output shaping and storage work? | [TECHNICAL_SPEC.md](TECHNICAL_SPEC.md) — Pi surface, providers, retrieval pipeline, budgets, config, failure semantics |
@@ -15,9 +15,9 @@ Pi Code Intelligence is a native Pi package written in TypeScript: one extension
 | What is being built next, and what is already done? | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — work items, spikes, §11 progress with commits, §12 early gate |
 | How is work done, reviewed and verified here? | [METHODOLOGY.md](METHODOLOGY.md) — work cycle, development discipline, interface review checklist |
 | How is a change measured, and what decides activation? | [BENCHMARKS.md](BENCHMARKS.md) — arms, corpus, metrics, gates, run manifest |
-| Where are the recorded numbers? | [stage-a.md](../benchmarks/reports/stage-a.md), [stage-a-rerun.md](../benchmarks/reports/stage-a-rerun.md), [stage-a-polish.md](../benchmarks/reports/stage-a-polish.md) — offline reports, code retrieval only |
+| Where are the recorded numbers? | [stage-a.md](../benchmarks/reports/stage-a.md), [stage-a-rerun.md](../benchmarks/reports/stage-a-rerun.md), [stage-a-polish.md](../benchmarks/reports/stage-a-polish.md), [non-code-retrieval.md](../benchmarks/reports/non-code-retrieval.md) — offline reports, retrieval only, no model |
 
-Status has one owner: [IMPLEMENTATION_PLAN.md §11](IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) for items, and the [capability table](../README.md#capability-status) for features. The other documents state intent and evidence, not status.
+Status has one owner: [IMPLEMENTATION_PLAN.md §11](IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) for items, and the [capability table and limitations section](../README.md#capability-status) for features and release state. The other documents state intent and evidence, not status.
 
 ## Decision records
 

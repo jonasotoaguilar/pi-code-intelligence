@@ -330,6 +330,6 @@ The Pi adapter executes once; shell observations feed evidence and output engine
 
 ## 8. Open questions
 
-- **CI enforcement.** `scripts/check-boundaries.ts` exists and `npm run check:boundaries` passes locally, but the repository has no CI workflow file that runs it. TBD (owner: jonasotoaguilar).
+- **CI enforcement.** Resolved: `.github/workflows/ci.yml` runs `typecheck`, `check:boundaries`, unit and integration on Node 22 for every push to `main` and every pull request. Branch-protection enforcement of that check is still a repository setting (owner: jonasotoaguilar).
 - **Document status.** This document says `proposed normative architecture` while [ADR-0001](adrs/0001-typescript-modular-extension.md) records the design direction as accepted; whether this wording should change is the owner's call. TBD (owner: jonasotoaguilar).
 - **Blueprint tree (§2).** Modules such as `contracts/operations.ts`, `contracts/profiles.ts` and `contracts/index.ts` do not exist yet, so the tree, the packed-file allowlist in `package.json` and the real layout must be kept in step as they land. TBD (owner: jonasotoaguilar).
