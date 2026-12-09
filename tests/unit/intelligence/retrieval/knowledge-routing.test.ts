@@ -3,7 +3,7 @@ import { after, before, describe, test } from "node:test";
 
 import type { Evidence } from "../../../../contracts/evidence.ts";
 import type { ExploreContent } from "../../../../contracts/tools.ts";
-import { routeContent } from "../../../../lib/intelligence/retrieval/routing.ts";
+import { isConfigurationKey, routeContent } from "../../../../lib/intelligence/retrieval/routing.ts";
 import { retrieveExploration } from "../../../../lib/intelligence/retrieval/retrieve.ts";
 import { createKnowledgeProvider } from "../../../../lib/providers/knowledge/index.ts";
 import { resolveIntent } from "../../../../lib/intelligence/intent/resolve.ts";
@@ -44,15 +44,48 @@ const README_DOC = ["# Widgets", "", "The retry budget is documented here.", ""]
 
 const LIMITS_CONFIG = ['{', '  "retryLimit": 3', '}', ''].join("\n");
 
+/** The page that states the budget, and pages that only mention the query's words. */
+const POOLING_DOC = [
+  "# Connection pooling",
+  "",
+  "The gateway reuses upstream connections. This page states the budget.",
+  "",
+  "## Connection pooling budget",
+  "",
+  "Each node holds at most 64 pooled connections, and the pool is drained before the process exits.",
+  "",
+].join("\n");
+
+const POOLING_SECTION = [
+  "## Connection pooling budget",
+  "",
+  "Each node holds at most 64 pooled connections, and the pool is drained before the process exits.",
+].join("\n");
+
+const FAQ_DOC = [
+  "# FAQ: pooling questions we hear often",
+  "",
+  "## Is connection pooling enabled by default?",
+  "",
+  "Connection pooling is described on the project front page. This entry repeats the summary.",
+  "",
+].join("\n");
+
 before(async () => {
   fixture = await createFixture();
   await fixture.write("docs/operations.md", OPERATIONS_DOC);
   await fixture.write("README.md", README_DOC);
   await fixture.write("config/limits.json", LIMITS_CONFIG);
+  await fixture.write("docs/pooling.md", POOLING_DOC);
+  await fixture.write("docs/adversarial/faq-a.md", FAQ_DOC);
+  await fixture.write("docs/adversarial/faq-b.md", FAQ_DOC);
   hashes = {
     "docs/operations.md": await fixture.hash("docs/operations.md"),
     "README.md": await fixture.hash("README.md"),
     "config/limits.json": await fixture.hash("config/limits.json"),
+    "docs/pooling.md": await fixture.hash("docs/pooling.md"),
+    "docs/adversarial/faq-a.md": await fixture.hash("docs/adversarial/faq-a.md"),
+    "docs/adversarial/faq-b.md": await fixture.hash("docs/adversarial/faq-b.md"),
     "src/session.ts": await fixture.hash("src/session.ts"),
   };
 });
@@ -69,6 +102,23 @@ function hashOf(relativePath: string): string {
   const contentHash = hashes[relativePath];
   assert.ok(contentHash, `missing hash for ${relativePath}`);
   return contentHash;
+}
+
+/** One resource discovery reported, in the order discovery reported it. */
+function resource(relativePath: string, contentKind: "docs" | "config") {
+  return { relativePath, contentKind, sizeBytes: 40, discoveredBy: "filesystem" as const };
+}
+
+function resourceResult(items: readonly ReturnType<typeof resource>[]) {
+  return {
+    status: "ok" as const,
+    value: {
+      items: [...items],
+      completeness: "complete-within-scope" as const,
+      unresolved: [],
+      limits: [],
+    },
+  };
 }
 
 /** A verified document section, the shape a knowledge extraction produces for Markdown. */
@@ -217,6 +267,26 @@ describe("content routing decisions", () => {
     const resource = routeContent(resolveIntent("where is docs/operations.md"), "auto", maxTerms);
     assert.ok(resource.decision.kinds.includes("docs"), resource.decision.kinds.join(","));
     assert.equal(resource.knowledge, true);
+  });
+
+  test("a dotted camelCase key path is a configuration key by shape, like an all-lowercase one", () => {
+    assert.equal(isConfigurationKey("workers.permissions"), true, "the shipped all-lowercase key shape");
+    assert.equal(isConfigurationKey("gateway.defaultTimeoutMs"), true, "a camelCase segment is a key segment");
+    assert.equal(isConfigurationKey("session.Store"), false, "a capitalized segment is a qualified symbol");
+    assert.equal(isConfigurationKey("refreshSession"), false, "a bare name is not a key path");
+    assert.equal(isConfigurationKey("docs/operations.md"), false, "a path is not a key path");
+
+    const routing = routeContent(resolveIntent("gateway.defaultTimeoutMs"), "auto", maxTerms);
+    assert.deepEqual(routing.kinds, ["config"], "a key path asks for configuration");
+    assert.equal(routing.knowledge, true);
+    assert.equal(routing.structural, true);
+    assert.equal(routing.knowledgeFirst, false, "a bare key-path shape keeps the shipped code-first lead");
+    assert.ok(
+      routing.decision.signals.includes("key-path:gateway.defaultTimeoutMs"),
+      routing.decision.signals.join(","),
+    );
+    assert.equal(routing.decision.ambiguous, true, "the key-path-or-symbol ambiguity stays recorded");
+    assert.ok(routing.decision.signals.includes("ambiguity:key-path-or-symbol"), routing.decision.signals.join(","));
   });
 
   test("auto search terms drop the routing vocabulary instead of requiring it in the resource", () => {
@@ -732,6 +802,93 @@ describe("explore with the content selector", () => {
     assert.equal(item.freshness, "current");
     assert.equal(item.confidence, "inferred");
     assert.equal(item.snippet, undefined, "non-code locations are not pasted in as source");
+  });
+
+  test("auto for a dotted camelCase key path asks the knowledge provider for configuration", async () => {
+    const { structural, textual } = codeProviders();
+    const knowledge = fakeKnowledge({
+      discover: () => resourceResult([resource("config/limits.json", "config")]),
+      extract: () => evidenceResult([propertyEvidence("config/limits.json", 2, 2, '"retryLimit": 3')]),
+    });
+
+    const result = await retrieveExploration(
+      { query: "gateway.defaultTimeoutMs", content: "auto", ctx: contextFor(fixture.root) },
+      { structural, textual, knowledge, now: () => 0 },
+    );
+
+    assert.equal(knowledge.discovers.length, 1);
+    assert.deepEqual(knowledge.discovers[0]?.kinds, ["config"], "the key path routes to configuration");
+    assert.equal(knowledge.extracts.length > 0, true);
+    assert.ok(
+      result.groups.some((group) => group.label === "Configuration"),
+      JSON.stringify(result.groups.map((group) => group.label)),
+    );
+  });
+
+  test("the bounded extraction slots are spent on the page that names the term, not on a restatement", async () => {
+    // Discovery reports path order: the README and the two FAQ pages sort before the answer page.
+    const knowledge = fakeKnowledge({
+      discover: () =>
+        resourceResult([
+          resource("README.md", "docs"),
+          resource("docs/adversarial/faq-a.md", "docs"),
+          resource("docs/adversarial/faq-b.md", "docs"),
+          resource("docs/pooling.md", "docs"),
+        ]),
+      extract: (request) =>
+        request.relativePath === "docs/pooling.md"
+          ? evidenceResult([sectionEvidence("docs/pooling.md", 5, 7, POOLING_SECTION)])
+          : {
+              status: "no-matches",
+              value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] },
+            },
+    });
+
+    const result = await retrieveExploration(
+      { query: "connection pooling documentation", content: "auto", ctx: contextFor(fixture.root) },
+      { structural: fakeStructural({ search: () => evidenceResult([]) }), textual: fakeTextual(), knowledge, now: () => 0 },
+    );
+
+    assert.deepEqual(
+      knowledge.extracts.map((request) => request.relativePath),
+      ["docs/pooling.md", "README.md", "docs/adversarial/faq-a.md"],
+      "the answer takes the first slot and the cut still bounds the round",
+    );
+    assert.ok(
+      result.coverage.limits.includes("knowledge-candidate-limit:3"),
+      result.coverage.limits.join(" | "),
+    );
+    const items = result.groups.flatMap((group) => group.items);
+    assert.equal(items[0]?.relativePath, "docs/pooling.md", "a restatement does not lead the answer");
+    const documented = result.groups.find((group) => group.label === "Documented constraint");
+    assert.ok(documented, JSON.stringify(result.groups));
+    assert.deepEqual(
+      documented.items.map((item) => item.relativePath),
+      ["docs/pooling.md"],
+      "the pages that answer nothing are not served as documentation",
+    );
+  });
+
+  test("when no candidate path names a queried term the discovery order is kept", async () => {
+    const knowledge = fakeKnowledge({
+      discover: () =>
+        resourceResult([
+          resource("docs/adversarial/faq-b.md", "docs"),
+          resource("docs/operations.md", "docs"),
+          resource("README.md", "docs"),
+        ]),
+    });
+
+    await retrieveExploration(
+      { query: "retry limits", content: "docs", ctx: contextFor(fixture.root) },
+      { ...codeProviders(), knowledge, now: () => 0 },
+    );
+
+    assert.deepEqual(
+      knowledge.extracts.map((request) => request.relativePath),
+      ["docs/adversarial/faq-b.md", "docs/operations.md", "README.md"],
+      "a round that names no path is spent in the order discovery reported",
+    );
   });
 
   test("a scope still restricts knowledge discovery and never widens it", async () => {

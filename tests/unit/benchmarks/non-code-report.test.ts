@@ -89,6 +89,7 @@ function measurement(
   fixtureClass: QueryMeasurement["fixtureClass"],
   golds: readonly ResolvedGold[],
   items: readonly MeasuredItem[],
+  options: { readonly decoys?: readonly string[]; readonly knowledgeDiscover?: number; readonly kinds?: QueryMeasurement["calls"]["kinds"] } = {},
 ): QueryMeasurement {
   return {
     id,
@@ -100,13 +101,23 @@ function measurement(
     items,
     providerReports: [],
     limits: [],
-    calls: { structural: 0, textual: 1, knowledgeDiscover: 1, knowledgeDocs: 1, knowledgeConfig: 0, kinds: ["docs"] },
+    calls: {
+      structural: 0,
+      textual: 1,
+      knowledgeDiscover: options.knowledgeDiscover ?? 1,
+      knowledgeDocs: 1,
+      knowledgeConfig: 0,
+      kinds: options.kinds ?? ["docs"],
+    },
     estimatedTokens: 16,
     renderedBytes: 64,
     latencyMs: 10,
     repeatItemsIdentical: true,
     repeats: 1,
-    scores: scoreQuery("docs", golds, items, { expectAbstain: golds.length === 0 }),
+    scores: scoreQuery("docs", golds, items, {
+      expectAbstain: golds.length === 0,
+      ...(options.decoys === undefined ? {} : { decoys: options.decoys }),
+    }),
   };
 }
 
@@ -160,6 +171,46 @@ describe("the report renders the numbers the scorer computed", () => {
     assert.ok(report.includes("No statistical claim"));
     assert.ok(report.includes("One repository"));
     assert.ok(report.includes("No model"));
+  });
+});
+
+describe("the report re-checks the earlier findings instead of dropping them", () => {
+  const DECOY = "docs/decoy.md";
+
+  function nc08(answered: boolean) {
+    const golds = [gold()];
+    const decoy = item({ file: DECOY, bytes: "a restatement of the query", contentKind: "docs" });
+    const items = answered ? [item(), { ...decoy, step: 1 }] : [decoy];
+    return measurement("nc08-adversarial-readme-crowding", "adversarial-readme", golds, items, {
+      decoys: [DECOY],
+    });
+  }
+
+  function nc13(asked: boolean) {
+    return measurement("nc13-multilingual-spanish-key-path", "multilingual", [gold({ fileKind: "config", file: "config/a.json" })], [], {
+      knowledgeDiscover: asked ? 1 : 0,
+      kinds: asked ? ["config"] : [],
+    });
+  }
+
+  it("states a finding this run no longer shows as resolved, with this run's numbers", () => {
+    const report = renderReport(record([nc08(true), nc13(true)]));
+    assert.ok(report.includes("## 10. Earlier findings, re-checked"), report);
+    assert.match(report, /nc08-adversarial-readme-crowding[^\n]*\| required evidence 1\/1[^\n]*\| resolved \|/);
+    assert.match(report, /nc08-adversarial-readme-crowding[^\n]*no declared decoy leads the answer[^\n]*\| resolved \|/);
+    assert.match(report, /nc13-multilingual-spanish-key-path[^\n]*\| resolved \|/);
+  });
+
+  it("states a finding this run still shows as open, and why", () => {
+    const report = renderReport(record([nc08(false), nc13(false)]));
+    assert.match(report, /nc08-adversarial-readme-crowding[^\n]*required evidence 0\/1[^\n]*\| open \|/);
+    assert.match(report, /nc08-adversarial-readme-crowding[^\n]*a declared decoy leads the answer[^\n]*\| open \|/);
+    assert.match(report, /nc13-multilingual-spanish-key-path[^\n]*asked nothing[^\n]*\| open \|/);
+  });
+
+  it("never claims a status for a query this run did not measure", () => {
+    const report = renderReport(record([measurement("q1", "docs-only", [gold()], [item()])]));
+    assert.match(report, /nc08-adversarial-readme-crowding[^\n]*\| not measured \|/);
   });
 });
 

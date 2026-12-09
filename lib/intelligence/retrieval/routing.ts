@@ -108,8 +108,12 @@ const CONFIG_EXTENSIONS: readonly string[] = [
 
 const WORD_SPLIT = /[^\p{L}\p{M}\p{Nd}\p{Pc}]+/u;
 
-/** An all-lowercase dotted term (`workers.permissions`) is a configuration key, not a symbol. */
-const KEY_PATH = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/;
+/**
+ * A dotted term whose segments start lowercase (`workers.permissions`, `gateway.defaultTimeoutMs`)
+ * is a configuration key by shape, not a symbol: a camelCase segment is how a key is spelled in the
+ * formats the provider extracts, while a capitalized one (`session.Store`) is a qualified name.
+ */
+const KEY_PATH = /^[a-z][a-zA-Z0-9_-]*(?:\.[a-z0-9_-][a-zA-Z0-9_-]*)+$/;
 
 /** True for a term shaped like a configuration key; the same rule a document's keys are read with. */
 export function isConfigurationKey(term: string): boolean {
@@ -301,8 +305,8 @@ function autoRouting(intent: ResolvedIntent, terms: readonly string[]): ContentR
   }
 
   // A path or vocabulary signal asks for the kinds, so they lead; a bare key-path shape keeps code
-  // first, because an all-lowercase dotted term can still be a symbol in some languages. That
-  // tie-break is a recorded ambiguity, not a conclusion: both sides are asked either way.
+  // first, because a dotted term can still be a symbol in some languages. That tie-break is a
+  // recorded ambiguity, not a conclusion: both sides are asked either way.
   const reason = asksForKinds
     ? `auto: the ${intent.shape} query names ${contentKindLabel(selected)}; the selected kinds lead the answer`
     : `auto: the ${intent.shape} query names a configuration key shape; code leads and configuration follows`;

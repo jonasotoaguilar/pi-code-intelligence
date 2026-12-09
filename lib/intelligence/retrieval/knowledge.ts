@@ -1,4 +1,4 @@
-import type { Evidence } from "../../../contracts/evidence.ts";
+import type { Evidence, ResourceCandidate } from "../../../contracts/evidence.ts";
 import type { KnowledgeProvider } from "../../../contracts/ports.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { ExploreProviderReport, ExploreProviderStatus } from "../../../contracts/tools.ts";
@@ -122,6 +122,48 @@ function poolOf(
   };
 }
 
+/** A path is read segment by segment, so `pool` never matches `pooling`. */
+const PATH_SEGMENT_SPLIT = /[^\p{L}\p{M}\p{Nd}]+/u;
+
+/** True when a resource's own path names one of the terms the round is looking for. */
+function pathNamesTerm(relativePath: string, terms: readonly string[]): boolean {
+  const segments = new Set(
+    relativePath
+      .split(PATH_SEGMENT_SPLIT)
+      .map((segment) => segment.toLowerCase())
+      .filter((segment) => segment.length > 0),
+  );
+  return terms.some((term) =>
+    term
+      .toLowerCase()
+      .split(".")
+      .some((part) => part.length > 0 && segments.has(part)),
+  );
+}
+
+/**
+ * The discovered candidates in the order the bounded extraction slots are spent.
+ *
+ * A resource whose own path names a queried term is the one that owns the topic; a page that only
+ * mentions the words in its body restates the query. When the cut leaves slots for fewer resources
+ * than discovery reported, a restatement must not take the slot the answer needs (measured on
+ * `nc08-adversarial-readme-crowding`, where the README and the FAQ pages sort before the page that
+ * states the budget), so a path that names a term comes first. Discovery order stays the tie-break,
+ * which keeps the whole order deterministic and adds no second ranker: the answer's own order still
+ * comes from the existing fusion and selection.
+ */
+function extractionOrder(
+  candidates: readonly ResourceCandidate[],
+  terms: readonly string[],
+): readonly ResourceCandidate[] {
+  const named: ResourceCandidate[] = [];
+  const rest: ResourceCandidate[] = [];
+  for (const candidate of candidates) {
+    (pathNamesTerm(candidate.relativePath, terms) ? named : rest).push(candidate);
+  }
+  return [...named, ...rest];
+}
+
 export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<KnowledgePoolResult> {
   const { provider, routing, ctx, budgets, remaining } = request;
   const limits: string[] = [];
@@ -217,7 +259,10 @@ export async function retrieveKnowledge(request: KnowledgePoolRequest): Promise<
     }
   }
 
-  const candidates = discovered.value.items.slice(0, budgets.knowledgeCandidates);
+  const candidates = extractionOrder(discovered.value.items, routing.terms).slice(
+    0,
+    budgets.knowledgeCandidates,
+  );
   if (discovered.value.items.length > candidates.length) {
     limits.push(`knowledge-candidate-limit:${String(budgets.knowledgeCandidates)}`);
   }
