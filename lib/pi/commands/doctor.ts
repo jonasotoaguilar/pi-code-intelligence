@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import {
-  NATIVE_TOOL_NAMES,
   type Config,
   type ConfigLayerName,
 } from "../../../contracts/config.ts";
 import type { IndexState } from "../../../contracts/evidence.ts";
 import type { TelemetryEvent } from "../../../contracts/telemetry.ts";
 import { summarizeTelemetry } from "../../telemetry/aggregate.ts";
+import type { IntegrationModeReport } from "../compat/mode.ts";
+import type { CompatibilityReport, SessionProvenance } from "../compat/session.ts";
 import {
   detectHostCapabilities,
   HOST_CAPABILITIES,
@@ -100,6 +101,8 @@ export interface DoctorReport {
   explore?: DoctorExploreState;
   config?: DoctorConfigState;
   metrics?: DoctorTelemetryState;
+  /** The compatibility adapter's read of this session: mode, provenance and role mapping. */
+  compat?: CompatibilityReport;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -110,6 +113,8 @@ export interface DoctorDeps {
   explore?(cwd: string): DoctorExploreState | Promise<DoctorExploreState>;
   /** Optional: the effective configuration of this session, when one was resolved. */
   config?(): DoctorConfigState | undefined;
+  /** Optional: the compatibility adapter's read of this session. */
+  compat?(): CompatibilityReport | undefined;
   /** Optional: the measurements this session retained, when telemetry is running. */
   metrics?(): DoctorTelemetryState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
@@ -160,16 +165,44 @@ function configLines(state: DoctorConfigState): string[] {
   ];
 }
 
-/** Who owns which tool name: the package's own tools plus any native name it replaces. */
-function toolOwnershipLine(integration: Config["integration"]): string {
-  const replaced = integration.mode === "replacement" ? [...integration.replaceTools] : [];
-  const hostKeeps = NATIVE_TOOL_NAMES.filter((name) => !replaced.includes(name));
-  const owned = [`package adds: ${PACKAGE_TOOLS.join(", ")}`];
-  if (replaced.length > 0) {
-    owned.push(`package replaces: ${replaced.join(", ")}`);
+/**
+ * Who owns which tool name, as the host reported it. The mode is observed, not configured: a
+ * configured replacement that registered no same-name tool is reported with its reason.
+ */
+function toolOwnershipLine(mode: IntegrationModeReport): string {
+  if (mode.mode === "unknown") {
+    return `unknown (${mode.reason})`;
   }
-  owned.push(`host keeps: ${hostKeeps.length === 0 ? "none" : hostKeeps.join(", ")}`);
-  return `${integration.mode} (${owned.join("; ")})`;
+  const owned = [`package adds: ${PACKAGE_TOOLS.join(", ")}`];
+  if (mode.replaced.length > 0) {
+    owned.push(`package replaces: ${mode.replaced.join(", ")}`);
+  }
+  owned.push(`host keeps: ${mode.preserved.length === 0 ? "none" : mode.preserved.join(", ")}`);
+  const line = `${mode.mode} (${owned.join("; ")})`;
+  return mode.configured === mode.mode ? line : `${line} — ${mode.reason}`;
+}
+
+/** One bounded line: the launcher this session runs under, its child marker and its overlays. */
+function provenanceLine(provenance: SessionProvenance): string {
+  const session = provenance.child ? "delegated child session" : "top-level session";
+  const overlay =
+    provenance.overlay === "present"
+      ? `present (${provenance.overlaySources.join(", ")})`
+      : provenance.overlay === "unknown"
+        ? `unknown (${provenance.overlayDetail ?? "the overlay sources could not be read"})`
+        : "absent";
+  return `${provenance.host} host, ${session}, overlay: ${overlay}`;
+}
+
+/** The adapter's three facts, rendered where `doctor` already reports mapping and ownership. */
+function compatLines(compat: CompatibilityReport): string[] {
+  const { identity, mode, provenance } = compat;
+  return [
+    `role mapping: ${identity.role.source} -> ${identity.role.role}`,
+    `model profile mapping: ${identity.modelProfile.source} -> ${identity.modelProfile.profile}`,
+    `tool ownership: ${toolOwnershipLine(mode)}`,
+    `compat: ${provenanceLine(provenance)}`,
+  ];
 }
 
 function outputLine(output: Config["output"]): string {
@@ -240,6 +273,7 @@ export function formatDoctorReport({
   explore,
   config,
   metrics,
+  compat,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -264,9 +298,11 @@ export function formatDoctorReport({
   }
   if (config !== undefined) {
     lines.push(...configLines(config));
-    lines.push(`role mapping: default -> ${config.config.roles.default}`);
-    lines.push(`model profile mapping: default -> ${config.config.modelProfiles.default}`);
-    lines.push(`tool ownership: ${toolOwnershipLine(config.config.integration)}`);
+  }
+  if (compat !== undefined) {
+    lines.push(...compatLines(compat));
+  }
+  if (config !== undefined) {
     lines.push(`output: ${outputLine(config.config.output)}`);
     lines.push(...telemetryLines(config, metrics, storage));
   }
@@ -307,6 +343,7 @@ interface SafeReport {
   exploreUnreadable?: boolean;
   config?: DoctorConfigState;
   metrics?: DoctorTelemetryState;
+  compat?: CompatibilityReport;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -346,6 +383,12 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     metrics = undefined;
   }
+  let compat: CompatibilityReport | undefined;
+  try {
+    compat = deps.compat?.();
+  } catch {
+    compat = undefined;
+  }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
@@ -353,6 +396,7 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(exploreUnreadable ? { exploreUnreadable } : {}),
     ...(config === undefined ? {} : { config }),
     ...(metrics === undefined ? {} : { metrics }),
+    ...(compat === undefined ? {} : { compat }),
   };
 }
 
