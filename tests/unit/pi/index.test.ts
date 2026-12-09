@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { PROMPT_SECTION_ID, type PromptDiagnostics } from "../../../lib/policy/compose.ts";
 import { fixture } from "../output/support.ts";
 import { createFakeHost, emit } from "./support.ts";
 
@@ -16,6 +17,7 @@ interface Harness {
   cwd: string;
   host: ReturnType<typeof createFakeHost>;
   notifications: string[];
+  diagnostics: PromptDiagnostics[];
   ctx: Record<string, unknown>;
 }
 
@@ -26,15 +28,31 @@ async function harness(): Promise<Harness> {
   const cwd = join(root, "project");
   await mkdir(cwd, { recursive: true });
   const host = createFakeHost();
+  // The host exposes the active tool set; the fake adds it here so prompt tests can read it.
+  (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => [
+    "read",
+    "grep",
+    "bash",
+    "edit",
+    "write",
+    "explore",
+    "recall",
+  ];
   const notifications: string[] = [];
-  registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir });
+  const diagnostics: PromptDiagnostics[] = [];
+  registerCodeIntelligence(host.pi as never, {
+    agentDir: () => agentDir,
+    onPromptDiagnostics: (value) => diagnostics.push(value),
+  });
   return {
     agentDir,
     cwd,
     host,
     notifications,
+    diagnostics,
     ctx: {
       cwd,
+      model: { provider: "example", id: "model-default" },
       sessionManager: { getSessionId: () => "session-wiring", getLeafId: () => "leaf-1" },
       isProjectTrusted: () => false,
       ui: { notify: (message: string) => notifications.push(message) },
@@ -148,6 +166,26 @@ function bashResultEvent(command: string, text: string): Record<string, unknown>
     content: [{ type: "text", text }],
     isError: false,
     structuredContent: { output: text, truncated: false, exit_code: 0 },
+  };
+}
+
+function promptEvent(): Record<string, unknown> {
+  return {
+    type: "before_agent_start",
+    messageType: "user",
+    prompt: "implement the task",
+    systemPromptOptions: {
+      selectedTools: ["read", "explore"],
+      hiddenTools: [],
+      toolSnippets: {},
+      toolGuidelines: {},
+      promptGuidelines: [],
+      appendSystemPrompt: "",
+      sections: {},
+      contextFiles: [],
+      skills: [],
+      cwd: "/repo",
+    },
   };
 }
 
@@ -499,6 +537,55 @@ describe("extension wiring", () => {
     await emit(host, "tool_result", bashResultEvent("seq 1 3", "1\n2\n3\n"), ctx);
 
     assert.deepEqual(telemetryRows(agentDir), []);
+  });
+
+  test("with prompts disabled no prompt handler is registered and the host event is byte-identical", async () => {
+    const { host, ctx, diagnostics } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    assert.equal(host.handlers.get("before_agent_start"), undefined);
+    const event = promptEvent();
+    const before = JSON.stringify(event);
+    assert.equal(await emit(host, "before_agent_start", event, ctx), undefined);
+    assert.equal(JSON.stringify(event), before);
+    assert.deepEqual(diagnostics, []);
+  });
+
+  test("with prompts enabled the hook is registered once and appends one namespaced section", async () => {
+    const { agentDir, host, ctx, diagnostics } = await harness();
+    await configure(agentDir, {
+      prompts: { enabled: true },
+      features: { explore: true, recall: true },
+    });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1);
+    const event = promptEvent();
+    await emit(host, "before_agent_start", event, ctx);
+
+    const sections = (event.systemPromptOptions as { sections: Record<string, string> }).sections;
+    const text = sections[PROMPT_SECTION_ID] ?? "";
+    assert.match(text, /Use explore to understand code structure/);
+    assert.match(text, /Use the available tools according to the current task/);
+    assert.doesNotMatch(text, /Read execution status/);
+    assert.equal(diagnostics.at(-1)?.role.role, "default");
+    assert.equal(diagnostics.at(-1)?.modelProfile.profile, "universal");
+  });
+
+  test("a prompts config change controls the already-registered handler without re-registering it", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { prompts: { enabled: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1);
+
+    await configure(agentDir, { prompts: { enabled: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    const event = promptEvent();
+    const before = JSON.stringify(event);
+    await emit(host, "before_agent_start", event, ctx);
+    assert.equal(JSON.stringify(event), before);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1);
   });
 });
 
