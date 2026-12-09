@@ -1,5 +1,7 @@
 # ADR-0007 — `explore` retrieval
 
+**Summary:** `explore` runs one bounded pipeline over CodeGraph and ripgrep, fuses by rank only with reserved primary slots, re-verifies every range against current bytes before serving it, and prints a typed limitation for every gap.
+
 Status: accepted for the G0 gate (T6). Covers S14 (one primary structural discovery tool), S15 (rank fusion, reserved primary slots, budgets), S9 (scope denial) and S10 (verify ranges before serving them). Measured on the installed host: Node 26.8.1, `codegraph` CLI 1.6.5, ripgrep 16.0.0, Linux x64. Date: 2026-12-08.
 
 ## Context
@@ -33,16 +35,23 @@ No second structural provider is ever started, and prose output (`codegraph expl
 
 ### 2. Pipeline
 
-```
-query ──► intent (deterministic, query only)
-      ──► scope guard (deny or narrow the read roots)
-      ──► structural open/status ──► symbol search per term (≤ 2 terms)
-      ──► textual search (literal) when the intent or the fallback requires it
-      ──► bounded expansion: callers of primary definitions (depth 1)
-          └─ depth 2 only on an ambiguous edge, inside the extra-time window
-      ──► fuse (RRF, k = 60) ──► dedupe (path + overlapping range)
-      ──► verify every range against current bytes ──► group ──► shape
-      ──► labels, coverage, unresolved, limits, token estimate
+```mermaid
+flowchart TD
+    A[query] --> B["intent: deterministic, query only"]
+    B --> C["scope guard: deny or narrow the read roots"]
+    C --> D["structural open/status"]
+    D --> E["symbol search per term, ≤ 2 terms"]
+    E --> F["textual search (literal) when the intent or the fallback requires it"]
+    F --> G["bounded expansion: callers of primary definitions (depth 1)"]
+    G --> H{"ambiguous edge inside the extra-time window?"}
+    H -- no --> J["fuse (RRF, k = 60)"]
+    H -- yes --> I["depth 2"]
+    I --> J
+    J --> K["dedupe (path + overlapping range)"]
+    K --> L["verify every range against current bytes"]
+    L --> M[group]
+    M --> N[shape]
+    N --> O["labels, coverage, unresolved, limits, token estimate"]
 ```
 
 Every provider call is wrapped: an exception, a timeout, a cancellation, a missing backend, a missing index and an invalid payload each become a reported state (`providers[]`, `limits[]`) next to whatever evidence exists. The pipeline itself does not throw.

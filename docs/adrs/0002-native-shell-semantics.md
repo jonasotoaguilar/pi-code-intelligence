@@ -1,5 +1,7 @@
 # ADR-0002 — Native shell execution, compound-aware output
 
+**Summary:** run the command string once, unchanged, through the native host, and optimize only the observed output; never rewrite the command or the script.
+
 Status: accepted design direction; runtime proof pending SPIKE-03. Date: 2026-12-07.
 
 ## Context
@@ -8,7 +10,15 @@ Agents often combine unrelated commands in one shell call, and also compose depe
 
 ## Decision
 
-Treat the command string as an opaque executable script and an optional static analysis input. Execute once through the authorized native host. Prefer native structured output and verified spill capture; if necessary, use an explicitly owned wrapper preserving native behavior. Analyze shell AST conservatively, then classify observed output. Compact mixed reports only when attribution is reliable, and preserve aggregate shell status independently from reported test outcomes and unknown child status. Never modify data flowing between pipeline stages. Preserve ambiguous/interleaved outputs. Recall uses captured evidence, never reexecution. All first-party components are TypeScript.
+1. Treat the command string as an opaque executable script and an optional static analysis input.
+2. Execute once through the authorized native host.
+3. Prefer native structured output and verified spill capture; if necessary, use an explicitly owned wrapper preserving native behavior.
+4. Analyze shell AST conservatively, then classify observed output.
+5. Compact mixed reports only when attribution is reliable, and preserve aggregate shell status independently from reported test outcomes and unknown child status.
+6. Never modify data flowing between pipeline stages.
+7. Preserve ambiguous/interleaved outputs.
+8. Recall uses captured evidence, never re-execution.
+9. All first-party components are TypeScript.
 
 ## Alternatives
 
@@ -19,4 +29,7 @@ Treat the command string as an opaque executable script and an optional static a
 
 ## Consequences
 
-Some output remains unoptimized. Capture and attribution are bounded, evidence-based and independently tested. No invented per-command outcomes. SH-01..13 native-equivalence fixtures, replay and live interpretation checks are required before enabling compound-aware optimization by default.
+- Some output remains unoptimized.
+- Capture and attribution are bounded, evidence-based and independently tested.
+- No invented per-command outcomes.
+- SH-01..13 native-equivalence fixtures, replay and live interpretation checks are required before enabling compound-aware optimization by default.

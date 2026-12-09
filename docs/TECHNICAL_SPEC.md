@@ -1,13 +1,41 @@
+---
+title: Technical specification
+owner: jonasotoaguilar
+sources:
+  - package.json
+  - extensions/index.ts
+  - lib/**
+  - contracts/*.ts
+  - assets/prompts/**
+verified: 01ed682
+status: draft
+---
+
 # Technical specification
 
-Normative proposed implementation. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Tool contracts](../contracts/TOOL_CONTRACTS.md), [Data contracts](../contracts/DATA_CONTRACTS.md). Public API names below are candidates checked against upstream documentation, not an assertion that every installed Pi version supports them. Resolve the compatibility matrix in SPIKE-01 and record exact package versions, source commits and actual signatures. All implementation is TypeScript.
+This document specifies the runtime behavior an implementer must build or preserve: the Pi integration surface, the provider ports, the retrieval pipeline, the output and context rules, and the storage, configuration and failure semantics. It is written for implementers and reviewers who must judge whether a change keeps a stated invariant. What is built and what is still pending is tracked in [Plan §11](IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections); the accepted decisions are recorded in [`adrs/`](adrs/).
+
+Normative proposed implementation. Read [PRD](../PRD.md), [Architecture](ARCHITECTURE.md), [Tool contracts](../contracts/TOOL_CONTRACTS.md), [Data contracts](../contracts/DATA_CONTRACTS.md). Public API names below are candidates checked against upstream documentation, not an assertion that every installed Pi version supports them. SPIKE-01 recorded the compatibility matrix for the pinned host, Pi 1.8.0, in [ADR-0003](adrs/0003-pi-1-8-host-contract.md), including that all four candidate APIs named in this section exist there; verify package versions, source commits and actual signatures against the pinned package before relying on them. All implementation is TypeScript.
+
+Terms used below: **documentation and configuration retrieval** is the capability, its module is the **knowledge provider** (`lib/providers/knowledge/**`), and its flag is `features.knowledgeRetrieval`; the **structural provider** is the port in `contracts/ports.ts`; P0, P1 and EXP are the release priorities defined in [PRD §4](../PRD.md#4-release-policy).
+
+## Where to look
+
+| If you need to… | Read |
+|---|---|
+| know which Pi mechanism to use and what it may not do | [§1](#1-pi-integration-surface) |
+| choose or extend a provider | [§2](#2-provider-integration-and-selection) |
+| follow a query from intent to rendered evidence | [§3](#3-retrieval-pipeline) |
+| shape, compare or store a tool result | [§4](#4-output-result-state-and-context) |
+| keep workspace identity and persistence correct | [§5](#5-workspace-and-persistence) |
+| set a config default or read telemetry | [§6](#6-configuration-observability-resilience) |
 
 ## 1. Pi integration surface
 
 | Mechanism | Responsibility | Constraints / fallback |
 |---|---|---|
 | Extension factory / `registerTool` | Register `explore`, `recall`, opt-in replacements | Decide ownership before registration; no persistent processes in factory. |
-| `prepareLoadout` | Change descriptions and declared exposure where supported | Does not change native parameter schemas or execute functions. It is tied to the active tool/loadout; test when Explore is hidden/absent. No unsafe permission escalation. |
+| `prepareLoadout` | Change descriptions and declared exposure where supported | Does not change native parameter schemas or execute functions. It is tied to the active tool/loadout; test when `explore` is hidden/absent. No unsafe permission escalation. |
 | `getAllTools`, `getActiveTools`, `setActiveTools` | Inspect tool origin and current visibility | Late inspection cannot prevent earlier duplicate registrations. Never activate denied tools. |
 | `tool_call` | Classify operations and assign fingerprints, observe allowed parameters | May modify arguments or block when authorized; cannot generally return arbitrary substituted execution output. Do not block simply to force graph use. |
 | `tool_result` | Normalize, augment, compare, render, attach metadata | Chain with other extensions; preserve `isError`, content, schema and status. Test structuredContent invalidation when content changes. May already be truncated. |
@@ -24,29 +52,50 @@ API documentation: [Pi extensions](https://github.com/earendil-works/pi/blob/mai
 
 ### 1.1 Registration and replacement
 
-Core tools (`read`, `grep`, `bash`, `find`, `ls`, `edit`, `write`) can be overridden by a same-name extension registration in supporting Pi versions. Reuse Pi's public native factories where available and compatible; keep their schemas, output behavior, cancellation and update callbacks. A replacement schema is a superset or explicitly discriminated union of native valid requests; native valid calls follow native semantics. Do not look up and execute your own override by name. Use captured original/native factory implementation or a documented delegated mechanism. `prepareLoadout` handles metadata only. Built-in extensions such as Codemode have distinct replaceable resource behavior; `-builtin:codemode` in Pi settings is an exclusion mechanism, not necessary for core tools. Do not disable Codemode in this project. See the official [Pi settings documentation](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md).
+Core tools (`read`, `grep`, `bash`, `find`, `ls`, `edit`, `write`) can be overridden by a same-name extension registration in supporting Pi versions. Reuse Pi's public native factories where available and compatible; keep their schemas, output behavior, cancellation and update callbacks. A replacement schema is a superset or explicitly discriminated union of native valid requests; native valid calls follow native semantics. Do not look up and execute your own override by name. Use captured original/native factory implementation or a documented delegated mechanism. `prepareLoadout` handles metadata only.
 
-Integration modes: additive (new tools + services, optional guidance), augmented (additive + metadata/result hooks), replacement (explicit per-tool registration + augmented for other tools). Default initially augmented. A per-tool override list is explicit user intent, not permission to override another extension silently. Before starting registration, use pinned package/config knowledge or explicit preflight to require conflicting registration disabled. No reliance on order. If no reliable preflight is possible, require documented manual configuration and restart. `doctor` diagnoses the effective runtime but cannot repair a boot-time collision. Replacement is a first-class supported mode, not a second-class workaround. Compare augmented vs replacement during benchmarks.
+Built-in extensions such as Codemode have distinct replaceable resource behavior; `-builtin:codemode` in Pi settings is an exclusion mechanism, not necessary for core tools. Do not disable Codemode in this project. See the official [Pi settings documentation](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md).
+
+Integration modes: additive (new tools + services, optional guidance), augmented (additive + metadata/result hooks), replacement (explicit per-tool registration + augmented for other tools). Default initially augmented.
+
+A per-tool override list is explicit user intent, not permission to override another extension silently. Before starting registration, use pinned package/config knowledge or explicit preflight to require conflicting registration disabled. No reliance on order. If no reliable preflight is possible, require documented manual configuration and restart. `doctor` diagnoses the effective runtime but cannot repair a boot-time collision. Replacement is a first-class supported mode, not a second-class workaround. Compare augmented vs replacement during benchmarks.
 
 Documentation and configuration selectors follow the same ownership rule. A `read` `section`/`key` selector is a schema change, so it exists only in the owned replacement, reusing the extraction units and provenance of §3.2; in augmented mode the ordinary read is untouched and an enriched result may only point at a precise location. `grep` annotations are metadata added to an explicit enhanced view inside the replacement and never change native matching, ordering of exact hits or exhaustiveness. Neither capability is advertised while its owning mode or flag is inactive.
 
-Gentle Shell compatibility: validate the installed host's native tool registrations, renderer behavior, role overlays and child launcher. Confirm its supported configuration for disabling conflicting registrations before recommending it. The adapter may supply tool overlays and role/task/worktree events when explicitly enabled; keep user project/global overlay precedence. Do not modify managed agent markdown or disable their permission gates. Codemode remains the host's implementation. Validate whether children inherit the installed extension in RPC and whether required tools are present; a missing tool is a diagnosed degraded state, not a reason to force activation. Unknown harnesses use generic roles and explicit launcher hints.
+Gentle Shell compatibility: validate the installed host's native tool registrations, renderer behavior, role overlays and child launcher. Confirm its supported configuration for disabling conflicting registrations before recommending it. The pinned-host probe found a same-name `read`/`grep` replacement unsafe on Gentle Shell today, because the load-time collision is fatal ([ADR-0009](adrs/0009-gentle-shell-compatibility.md)); the full extension stack, the TUI and a model-driven child spawn were not observed.
+
+The adapter may supply tool overlays and role/task/worktree events when explicitly enabled; keep user project/global overlay precedence. Do not modify managed agent markdown or disable their permission gates. Codemode remains the host's implementation. Validate whether children inherit the installed extension in RPC and whether required tools are present; a missing tool is a diagnosed degraded state, not a reason to force activation. Unknown harnesses use generic roles and explicit launcher hints.
 
 ### 1.2 Permissions and programmatic execution
 
-A visible tool is not authority for every internal filesystem or shell operation. Construct an authorized request scope for each call (workspace root, permitted read surfaces, relevant tool permissions, actor/session, origin, deadline). Resolve and verify real paths, reject escapes/symlink traversal across denied roots; do not treat edit allowlists as read grants. Unknown private provider access is denied or falls back to host-authorized operations. No automatic writes except owned cache/index state; no internal test executions or command side effects. Direct and Codemode calls must honor the same policy. Hidden/deferred exposure is not security. `ctx.executeTool` must not bypass the outer caller's authorization. Do not expose backend admin operations. Fail closed authorization; fail safe optimizer.
+A visible tool is not authority for every internal filesystem or shell operation. Construct an authorized request scope for each call (workspace root, permitted read surfaces, relevant tool permissions, actor/session, origin, deadline). Resolve and verify real paths, reject escapes/symlink traversal across denied roots; do not treat edit allowlists as read grants. Unknown private provider access is denied or falls back to host-authorized operations.
+
+No automatic writes except owned cache/index state; no internal test executions or command side effects. Direct and Codemode calls must honor the same policy. Hidden/deferred exposure is not security. `ctx.executeTool` must not bypass the outer caller's authorization. Do not expose backend admin operations. Fail closed authorization; fail safe optimizer.
 
 ### 1.3 System composition and context
 
-Use a uniquely namespaced section (`pi_code_intelligence`) in structured system prompt options if supported. Compose global + optional role + optional model adjustment from private assets, conditional on available tools and features; stable ordering, idempotent, bounded text. Never assign a complete forced system prompt just to append guidance. If another plugin uses an opaque forced prompt, skip injection by default and report; a safe explicit host adapter is optional. Inspect final effective instructions where possible; do not regex-edit third-party prompts. A task-specific custom message from `before_agent_start` holds evidence, is tagged with workspace and source provenance, and is not persistent global guidance. Inspect actual event return types, message semantics and context after hooks. Inject once per task/revision, not each internal model turn. No change to core compaction.
+Use a uniquely namespaced section (`pi_code_intelligence`) in structured system prompt options if supported. Compose global + optional role + optional model adjustment from private assets, conditional on available tools and features; stable ordering, idempotent, bounded text. Never assign a complete forced system prompt just to append guidance. If another plugin uses an opaque forced prompt, skip injection by default and report; a safe explicit host adapter is optional. Inspect final effective instructions where possible; do not regex-edit third-party prompts.
+
+A task-specific custom message from `before_agent_start` holds evidence, is tagged with workspace and source provenance, and is not persistent global guidance. Inspect actual event return types, message semantics and context after hooks. Inject once per task/revision, not each internal model turn. No change to core compaction.
 
 ## 2. Provider integration and selection
 
-`StructuralProvider` is an internal port, not a model tool. The contract is in [Data contracts](../contracts/DATA_CONTRACTS.md). Use CodeGraph's public [TypeScript API](https://github.com/colbymchenry/codegraph/blob/main/site/src/content/docs/reference/api.md), [CLI](https://github.com/colbymchenry/codegraph/blob/main/site/src/content/docs/reference/cli.md) and MCP definitions. Compare one persistent private MCP connection against a programmatic library integration. Choose one primary transport; CLI can handle setup/status fallback. Confirm package/version/export availability, Node runtime, `explore` behavior vs lower-level query results, root selection, daemon ownership, process concurrency, timeout/cancel, returned data shapes, readiness and freshness. If MCP returns prose without evidence, do not fabricate structured edges; parse only stable contracts or use verified lower-level API. Never couple to the internal SQLite schema unless supported. No auto-download or install without user opt-in. Missing provider gracefully returns text/filesystem evidence and a limitation. Do not run two structural providers in every request.
+`StructuralProvider` is an internal port, not a model tool. The contract is in [Data contracts](../contracts/DATA_CONTRACTS.md). Use CodeGraph's public [TypeScript API](https://github.com/colbymchenry/codegraph/blob/main/site/src/content/docs/reference/api.md), [CLI](https://github.com/colbymchenry/codegraph/blob/main/site/src/content/docs/reference/cli.md) and MCP definitions. Compare one persistent private MCP connection against a programmatic library integration. The transport is decided: the CodeGraph CLI is primary, the programmatic API is the recorded alternative, and the CLI also covers setup and status fallback ([ADR-0005](adrs/0005-codegraph-transport.md), plan §11). Confirm package/version/export availability, Node runtime, `explore` behavior vs lower-level query results, root selection, daemon ownership, process concurrency, timeout/cancel, returned data shapes, readiness and freshness.
 
-Ripgrep: exact literal/regex, scope and ignore semantics matching the request, machine-readable output where available, handle no-match vs error distinctly. Git: parse machine-readable status/log/diff with correct quoting/NUL framing; use explicit cwd, no implicit fetch, no hooks or writes for retrieval. Filesystem: authoritative current bytes with native read limits, binary/image preservation, line and hash verification. LSP optional after precision-escalation benchmarks. Alternative retrieval and structural providers remain optional experiments, subject to the provider contracts and benchmark gates.
+If MCP returns prose without evidence, do not fabricate structured edges; parse only stable contracts or use verified lower-level API. Never couple to the internal SQLite schema unless supported. No auto-download or install without user opt-in. Missing provider gracefully returns text/filesystem evidence and a limitation. Do not run two structural providers in every request.
 
-Knowledge provider (documentation and configuration, E-12): one internal provider behind the same port style, composed of bounded discovery (ripgrep and the filesystem adapter, existing ignore policy), on-demand extraction and a small set of parsers. It never starts a daemon, fetches a URL or executes repository content, and it does not duplicate a structural provider: code that CodeGraph already handles structurally is not re-parsed as documentation. CodeGraph's coverage of non-code files in the installed version is measured in SPIKE-07 rather than assumed, so the provider answers regardless of what the graph indexes and reports the coverage it actually has.
+The textual, Git and filesystem providers:
+
+- Ripgrep: exact literal/regex, scope and ignore semantics matching the request, machine-readable output where available, handle no-match vs error distinctly.
+- Git: parse machine-readable status/log/diff with correct quoting/NUL framing; use explicit cwd, no implicit fetch, no hooks or writes for retrieval.
+- Filesystem: authoritative current bytes with native read limits, binary/image preservation, line and hash verification.
+- LSP: optional after precision-escalation benchmarks.
+
+Alternative retrieval and structural providers remain optional experiments, subject to the provider contracts and benchmark gates.
+
+Knowledge provider (documentation and configuration, E-12): one internal provider behind the same port style, composed of bounded discovery (ripgrep and the filesystem adapter, existing ignore policy), on-demand extraction and a small set of parsers. It never starts a daemon, fetches a URL or executes repository content, and it does not duplicate a structural provider: code that CodeGraph already handles structurally is not re-parsed as documentation.
+
+CodeGraph's coverage of non-code files in the installed version is measured in SPIKE-07 rather than assumed, so the provider answers regardless of what the graph indexes and reports the coverage it actually has.
 
 ## 3. Retrieval pipeline
 
@@ -65,9 +114,24 @@ flowchart TD
     V --> F[Compose evidence with coverage and unresolved flags]
 ```
 
-Initial ranking: exact match first, lexical match, scope/path affinity, structural adjacency and relation provenance, role/intent-specific production/test/contract relevance, optional historical signal. Prefer rank fusion (RRF with tunable constant) over combining incomparable raw scores; avoid arbitrary confidence percentages. Candidate roles: primary implementation, contract/interface, caller, dependency, test, example, configuration. Reserve primary slots for the intent; never let test matches displace production matches by accident. Exact text results retain all requested matches/limits; ranking is an explicit enhanced view. Do not claim complete graph impact. Verify source bytes and ranges at retrieval time. A stale symbol location is re-resolved or marked stale. No unsupported statement that a test covers behavior.
+Initial ranking: exact match first, lexical match, scope/path affinity, structural adjacency and relation provenance, role/intent-specific production/test/contract relevance, optional historical signal. Prefer rank fusion (reciprocal rank fusion, RRF, with tunable constant) over combining incomparable raw scores; avoid arbitrary confidence percentages. Candidate roles: primary implementation, contract/interface, caller, dependency, test, example, configuration.
 
-Proposed starting budgets (experiment, not guarantees): 2,000 model-visible tokens per targeted Explore, 500–1,000 orientation, 1,000–2,000 worker prefetch, 50 initial candidates, expansion depth 1 then 2 if gaps, 1–2s extra retrieval deadline. Use model tokenizer where available; estimate and label otherwise. Budget is soft for exact explicit reads (native limits apply). Return explicit coverage/truncation and stable references when cut. Stop on cancellation, no progress, caps or enough observable evidence. Never launch an unbounded graph walk. Adaptive expansion checks unresolved identifiers, missing implementations, ambiguous edges and weak lexical results; it cannot prove all necessary context was retrieved. If no relevant evidence, abstain.
+Reserve primary slots for the intent; never let test matches displace production matches by accident. Exact text results retain all requested matches/limits; ranking is an explicit enhanced view. Do not claim complete graph impact. Verify source bytes and ranges at retrieval time. A stale symbol location is re-resolved or marked stale. No unsupported statement that a test covers behavior.
+
+Proposed starting budgets (experiment, not guarantees):
+
+| Budget | Proposed value |
+|---|---|
+| Model-visible tokens per targeted `explore` | 2,000 |
+| Orientation | 500–1,000 |
+| Worker prefetch | 1,000–2,000 |
+| Initial candidates | 50 |
+| Expansion depth | 1, then 2 if gaps |
+| Extra retrieval deadline | 1–2s |
+
+Use model tokenizer where available; estimate and label otherwise. Budget is soft for exact explicit reads (native limits apply). Return explicit coverage/truncation and stable references when cut. Stop on cancellation, no progress, caps or enough observable evidence. Never launch an unbounded graph walk.
+
+Adaptive expansion checks unresolved identifiers, missing implementations, ambiguous edges and weak lexical results; it cannot prove all necessary context was retrieved. If no relevant evidence, abstain.
 
 ### 3.1 Event-driven retrieval
 
@@ -79,7 +143,9 @@ Proposed starting budgets (experiment, not guarantees): 2,000 model-visible toke
 
 ### 3.2 Non-code resources: classification, discovery and extraction
 
-Classification is by content, not by extension alone. One resource carries one `contentKind` (`code`, `docs`, `config`, `unknown`, `mixed`); a `.json` file under a source tree is still configuration data, an extensionless `Makefile`-like or `Dockerfile`-like file can be configuration, and an unknown or mixed resource stays labelled as such instead of being forced into a kind. Classification never replaces parsing support: a YAML OpenAPI document is configuration/contract data even when no OpenAPI-specific parser exists, and SQL or another language CodeGraph already handles is not re-extracted as documentation merely because it also describes a contract.
+Classification is by content, not by extension alone. One resource carries one `contentKind` (`code`, `docs`, `config`, `unknown`, `mixed`); a `.json` file under a source tree is still configuration data, an extensionless `Makefile`-like or `Dockerfile`-like file can be configuration, and an unknown or mixed resource stays labelled as such instead of being forced into a kind.
+
+Classification never replaces parsing support: a YAML OpenAPI document is configuration/contract data even when no OpenAPI-specific parser exists, and SQL or another language CodeGraph already handles is not re-extracted as documentation merely because it also describes a contract.
 
 Discovery reuses the existing policy: authorized read roots, canonical paths, traversal and symlink guards, and the ignore rules for ignored, generated, vendored, binary, oversized and sensitive files. An explicitly authorized read of an ignored file follows the ordinary read policy, not automatic discovery. Markdown links are never followed outside the workspace and never fetched.
 
@@ -118,7 +184,9 @@ Fusion. Provider raw scores are never compared across providers. Code, documenta
 
 ### 3.4 Novelty, visibility and conflicts
 
-Non-code evidence is added only when it carries something the code evidence does not: a documented contract, constraint, requirement, default value or compatibility note. Signals are conservative and observable: matching an explicit symbol or path, a distinct configuration value, a document that names the queried identifier or decision, exact source identity differing from what was already delivered, and bounded relevance from the fused rank. A weak signal yields a location only, not a whole section; no signal yields nothing. Documentation is never attached to a code query as a default appendix, and a Markdown file is never treated as authoritative because of its file name.
+Non-code evidence is added only when it carries something the code evidence does not: a documented contract, constraint, requirement, default value or compatibility note. Signals are conservative and observable: matching an explicit symbol or path, a distinct configuration value, a document that names the queried identifier or decision, exact source identity differing from what was already delivered, and bounded relevance from the fused rank.
+
+A weak signal yields a location only, not a whole section; no signal yields nothing. Documentation is never attached to a code query as a default appendix, and a Markdown file is never treated as authoritative because of its file name.
 
 Repetition is decided by identity, not similarity: (workspace, resource hash, span) plus the heading ancestry or property path. Re-sending the same excerpt is avoided only when the existing context registry reports that the earlier evidence is current and actually model-visible; if visibility cannot be established (no registry entry, compaction, branch switch, parallel pending call, transformed payload), the evidence is delivered again. Nothing already delivered is rewritten, and no result is rewritten to save tokens; cache compatibility is preserved by optimizing new results only.
 
@@ -134,15 +202,23 @@ Isolation reuses the workspace identity: extraction and any future index are per
 
 ### 3.6 Feature-gated index (EXP, pending validation)
 
-On-demand extraction is the baseline. A persistent index ([SQLite FTS5](https://www.sqlite.org/fts5.html) with BM25 over the existing local store, E-11) is added only after profiling shows a material discovery or quality gap, and only after its availability is verified in the actual runtime. FTS5 support in `node:sqlite` on the Node floor (22.19), on 22.23.4 and on 26.8.1 is **not yet verified**: SPIKE-07 must create an FTS5 table and query it, record the compile options and the observed result, and leave the feature unimplemented if the module is absent. No document claims FTS5 works before that probe.
+On-demand extraction is the baseline. A persistent index ([SQLite FTS5](https://www.sqlite.org/fts5.html) with BM25 over the existing local store, E-11) is added only after profiling shows a material discovery or quality gap, and only after its availability is verified in the actual runtime.
+
+SPIKE-07 created an FTS5 table, queried it with `bm25()` and recorded the compile options: FTS5 and `bm25()` work unflagged on Node 22.23.4 and on 26.8.1, and the declared floor, 22.19, is **not yet verified**. Availability on 22.19 is the open part of that probe, and the feature stays unimplemented where the module is absent ([ADR-0011](adrs/0011-knowledge-retrieval-feasibility.md), plan §11).
 
 If it is built: one database per checkout inside the existing intelligence storage, separate from CodeGraph's storage; parameterized queries and validated FTS expressions only; transactional removal of stale or deleted rows; index hits are candidates whose source is verified before rendering; index generation participates in freshness and is discarded on schema or config change; no cross-worktree sharing and no external transmission.
 
 ## 4. Output, result state and context
 
-Pipeline: capture available raw data -> parse/normalize -> integrity validation -> optional evidence augmentation -> compare previous normalized record -> check visibility -> render -> final integrity check -> persist delivery metadata. Original output is not necessarily complete. Track raw capture vs received host output vs normalized vs actual model-visible text. Prefer native structured output and a validated host spill file; if unavailable, for an explicitly owned Bash wrapper capture available streams through a supported execution API/spool before host truncation; retain exit, signal, timeout, cancellation, ordering when observable, native streaming callbacks and environment. If the native tool does not expose exit code, report unknown rather than infer exit=0. Never intercept compound pipelines by naively splitting on whitespace or `&&`; honor quoting, substitutions, redirects, env, shell state and cwd. Classify only safe recognized shapes using a parser; execute unknown commands unchanged once. No extra commands for an optimizer unless an authorized read-only lookup is required and within scope. External command-output optimizers may be evaluated independently; none is a required runtime dependency. Avoid double filtering. The normative [Shell execution specification](SHELL_EXECUTION.md) defines compound script analysis, independent batches, mixed/interleaved output attribution, status separation, capture hierarchy and SH-01..13 tests.
+Pipeline: capture available raw data -> parse/normalize -> integrity validation -> optional evidence augmentation -> compare previous normalized record -> check visibility -> render -> final integrity check -> persist delivery metadata. Original output is not necessarily complete. Track raw capture vs received host output vs normalized vs actual model-visible text.
 
-Adapters convert output to typed records and render compact text. Git log stable commit identity with positional order; status path plus staged/unstaged state; diff preserves exact hunks for explicit reads/verification; search file/range/content; test identity suite/file/name/parameter plus status and diagnostic signature; compiler path/rule/severity/code/span; logs order-sensitive and duplicate counts only when safe. Preserve failed tests, warning/error counts, exact source, anchors, diagnostics, non-zero exit and partial flags. Unknown output falls back to exact comparison only when safe; never assume whitespace/timing differences are semantically irrelevant. Raw/safe/adaptive policies; aggressive disabled. `recall` returns bounded exact captured data with stream, range and truncation flags, no re-execution.
+Prefer native structured output and a validated host spill file; the capture hierarchy for anything else is owned by [Shell execution §3.2](SHELL_EXECUTION.md#32-capture-hierarchy), which also records that P0 needs no owned wrapper ([ADR-0004](adrs/0004-bash-capture.md)). Retain exit, signal, timeout, cancellation, ordering when observable, native streaming callbacks and environment. If the native tool does not expose exit code, report unknown rather than infer exit=0.
+
+Never intercept compound pipelines by naively splitting on whitespace or `&&`; honor quoting, substitutions, redirects, env, shell state and cwd. Classify only safe recognized shapes using a parser; execute unknown commands unchanged once. No extra commands for an optimizer unless an authorized read-only lookup is required and within scope. External command-output optimizers may be evaluated independently; none is a required runtime dependency. Avoid double filtering. The normative [Shell execution specification](SHELL_EXECUTION.md) defines compound script analysis, independent batches, mixed/interleaved output attribution, status separation, capture hierarchy and SH-01..13 tests.
+
+Adapters convert output to typed records and render compact text. Git log stable commit identity with positional order; status path plus staged/unstaged state; diff preserves exact hunks for explicit reads/verification; search file/range/content; test identity suite/file/name/parameter plus status and diagnostic signature; compiler path/rule/severity/code/span; logs order-sensitive and duplicate counts only when safe. Preserve failed tests, warning/error counts, exact source, anchors, diagnostics, non-zero exit and partial flags.
+
+Unknown output falls back to exact comparison only when safe; never assume whitespace/timing differences are semantically irrelevant. Raw/safe/adaptive policies; aggressive disabled. `recall` returns bounded exact captured data with stream, range and truncation flags, no re-execution.
 
 ### 4.1 Delta algorithm
 
@@ -170,18 +246,43 @@ These are content presentation states, not execution outcomes. `FULL` may itself
 
 ### 4.2 Context registry and handoff
 
-Keep evidence cache separate from context visibility. Key source by workspace, path, revision/hash, ranges, provider and authorization; compare source with current bytes before reuse. Handoff transfers exact source references and validated evidence, not conclusions/hidden reasoning. Cross-agent visibility starts false until injected and observed. Verify role must independently validate relevant current code and actual checks. Across worktrees share only immutable content under same permission boundary, never assume relations identical. No aggressive context pruning or rewriting history; preserve cache prefix as much as possible. Metrics track actual provider usage separately from estimates.
+Keep evidence cache separate from context visibility. Key source by workspace, path, revision/hash, ranges, provider and authorization; compare source with current bytes before reuse. Handoff transfers exact source references and validated evidence, not conclusions/hidden reasoning.
+
+Cross-agent visibility starts false until injected and observed. Verify role must independently validate relevant current code and actual checks. Across worktrees share only immutable content under same permission boundary, never assume relations identical. No aggressive context pruning or rewriting history; preserve cache prefix as much as possible. Metrics track actual provider usage separately from estimates.
 
 ## 5. Workspace and persistence
 
-Git commands: `rev-parse --show-toplevel`, `--git-common-dir`, `--git-dir`, `worktree list --porcelain` (validate exact flags/support and parse paths safely). Workspace identity = canonical checkout root + common dir identity (non-Git canonical root); branch is metadata only. Index identity also includes provider/version/schema/config and graph scope. Revision identity includes current HEAD plus dirty/staged/untracked inventory or provider generation and content hashes; HEAD alone is not freshness. Use stat/hash reconciliation with bounded watcher/debounce; mark dirty after edits, writes, Bash mutation, external changes, checkout, delete and rename. Watchers are hints, not correctness proof. Revalidate relevant files before delivery; if freshness can't be established, synchronize within deadline or degrade. Respect ignore policy and report unindexed paths.
+Git commands: `rev-parse --show-toplevel`, `--git-common-dir`, `--git-dir`, `worktree list --porcelain` (validate exact flags/support and parse paths safely). Workspace identity = canonical checkout root + common dir identity (non-Git canonical root); branch is metadata only (`lib/workspace/identity.ts`). Index identity also includes provider/version/schema/config and graph scope.
 
-Index lifecycle states: `missing`, `preparing`, `ready`, `dirty`, `syncing`, `degraded`, `failed`, `closed`. Acquire per-workspace leases/locks, prevent simultaneous init, cancel waiters, handle stale locks with validated ownership. Reuse safe provider daemon for same checkout. Start lazily or selectively warm active worktree, not every listed checkout. Safe seeding P1: use documented consistent snapshot/backup or provider export, lock/reconcile target, confirm identity/schema/version/config; never raw-copy live WAL DB, never share mutable DB between worktrees. If unsupported, full rebuild. Garbage collect only owned unleased artifacts after grace and verification. Limit memory/disk/concurrency and shut down owned resources only.
+Revision identity includes current HEAD plus dirty/staged/untracked inventory or provider generation and content hashes; HEAD alone is not freshness. Use stat/hash reconciliation with bounded watcher/debounce; mark dirty after edits, writes, Bash mutation, external changes, checkout, delete and rename. Watchers are hints, not correctness proof. Revalidate relevant files before delivery (`lib/workspace/source.ts`); if freshness can't be established, synchronize within deadline or degrade. Respect ignore policy and report unindexed paths.
 
-SQLite schema/migrations defined in [Data contracts](../contracts/DATA_CONTRACTS.md). Use transactions, parameterized queries, WAL on suitable local FS, bounded busy timeout, unique keys, monotonic schema version and recoverable migrations. Detect unsupported FS and fall back to supported local location or disabled persistence; don't assume network FS locks. Blob store for large outputs using content hash and atomic writes, scoped ownership and retention. Protect permissions; no raw output storage by default outside bounded opt-in retention; redact or omit secrets if policy disallows retention. Do not promise full recall for uncaptured/expired/redacted content. Store operation identity hashes and metrics without raw prompts/code. No secrets in telemetry. A documentation index, if it ever exists, is a separate table set in the same per-checkout database, owned by the knowledge provider and gated by its own feature flag; it never stores document text for a different checkout and never participates in `recall` identity.
+Index lifecycle states: `missing`, `preparing`, `ready`, `dirty`, `syncing`, `degraded`, `failed`, `closed`. Acquire per-workspace leases/locks, prevent simultaneous init, cancel waiters, handle stale locks with validated ownership. Reuse safe provider daemon for same checkout. Start lazily or selectively warm active worktree, not every listed checkout.
+
+Safe seeding P1: use documented consistent snapshot/backup or provider export, lock/reconcile target, confirm identity/schema/version/config; never raw-copy live WAL DB, never share mutable DB between worktrees. If unsupported, full rebuild. Garbage collect only owned unleased artifacts after grace and verification. Limit memory/disk/concurrency and shut down owned resources only.
+
+SQLite schema/migrations defined in [Data contracts](../contracts/DATA_CONTRACTS.md). Use transactions, parameterized queries, WAL on suitable local FS, bounded busy timeout, unique keys, monotonic schema version and recoverable migrations. Detect unsupported FS and fall back to supported local location or disabled persistence; don't assume network FS locks. Blob store for large outputs using content hash and atomic writes, scoped ownership and retention. Protect permissions; no raw output storage by default outside bounded opt-in retention; redact or omit secrets if policy disallows retention.
+
+Do not promise full recall for uncaptured/expired/redacted content. Store operation identity hashes and metrics without raw prompts/code. No secrets in telemetry. A documentation index, if it ever exists, is a separate table set in the same per-checkout database, owned by the knowledge provider and gated by its own feature flag; it never stores document text for a different checkout and never participates in `recall` identity.
 
 ## 6. Configuration, observability, resilience
 
-Global config under effective Pi agent home (resolve host config path), project config `.pi/code-intelligence.json` trusted according to host, session override/flag highest. Validate unknown keys and version; reject invalid rather than guessing. User commands in [Tool contracts](../contracts/TOOL_CONTRACTS.md). Role identity explicit flag/launcher env/adapter then config mapping/default; never infer arbitrary identity from prompt text. Profile policies independent from prompt text. Model mapping exact provider/model IDs, default universal; do not assign based on parameter count. Hard safety policies cannot be relaxed by repository config. Tool ownership settings apply at boot/reload and may require restart. Feature flags allow independently disabling graph, output, prefetch, prompts, deltas, etc. Defaults: safe output, universal profile, no execution reuse, no aggressive transformations, no experimental provider, optional prompt sections. Enable adaptive policies after gates. Non-code retrieval follows the same rule: its own flag is off by default, and while it is off the `explore` schema, its description and every native tool contract are byte-identical to the current release.
+Configuration layers, highest precedence first:
 
-Observability: record per call, parent call, session, workspace, role/model identifiers (local), provider latency, normalization time, bytes/token estimates, visibility decision reason, fallback/error code, cache hits, result state, actual execution count, index generation. Avoid duplicate counting nested calls; separate model calls/backend calls/CLI execution. `doctor` shows effective loadout, tools origin, compatibility caps, prompts, storage/index state, config source and active optimizations. Never display secrets. All async paths support AbortSignal and bounded deadline; cancel subprocesses owned by plugin and clean temporary files. On optimization failure return available original host result; on denied operation do not bypass. Unit and integration fixtures verify this behavior before paid benchmarks.
+| Layer | Location | Rule |
+|---|---|---|
+| Session override / flag | session | Highest. |
+| Project | `.pi/code-intelligence.json` | Trusted according to host. |
+| Global | effective Pi agent home (`getAgentDir()`), see [ADR-0006](adrs/0006-session-recall-store.md) | Base layer. |
+
+Validate unknown keys and version; reject invalid rather than guessing. User commands in [Tool contracts](../contracts/TOOL_CONTRACTS.md). Role identity explicit flag/launcher env/adapter then config mapping/default; never infer arbitrary identity from prompt text. Profile policies independent from prompt text. Model mapping exact provider/model IDs, default universal; do not assign based on parameter count. Hard safety policies cannot be relaxed by repository config.
+
+Tool ownership settings apply at boot/reload and may require restart. Feature flags allow independently disabling graph, output, prefetch, prompts, deltas, etc. Defaults: safe output, universal profile, no execution reuse, no aggressive transformations, no experimental provider, optional prompt sections. Enable adaptive policies after gates. Non-code retrieval follows the same rule: its own flag is off by default, and while it is off the `explore` schema, its description and every native tool contract are byte-identical to the current release.
+
+Observability: record per call, parent call, session, workspace, role/model identifiers (local), provider latency, normalization time, bytes/token estimates, visibility decision reason, fallback/error code, cache hits, result state, actual execution count, index generation. Avoid duplicate counting nested calls; separate model calls/backend calls/CLI execution. `doctor` shows effective loadout, tools origin, compatibility caps, prompts, storage/index state, config source and active optimizations. Never display secrets.
+
+All async paths support AbortSignal and bounded deadline; cancel subprocesses owned by plugin and clean temporary files. On optimization failure return available original host result; on denied operation do not bypass. Unit and integration fixtures verify this behavior before paid benchmarks.
+
+## 7. Open questions
+
+- **`before_provider_request`.** §1 lists this event as "if supported"; the event list [ADR-0003](adrs/0003-pi-1-8-host-contract.md) observed on the pinned host does not include it, so the row stays a hypothesis until a probe records it, and no behavior depends on it yet. TBD (owner: jonasotoaguilar).
+- **Node floor for `node:sqlite`.** §3.6 records FTS5 as unverified on the declared floor, 22.19, because that runtime was never observed (plan §11, F04); plan correction 3 keeps raising the floor as the fallback. Which way to resolve it is the owner's call when the index is ever built. TBD (owner: jonasotoaguilar).

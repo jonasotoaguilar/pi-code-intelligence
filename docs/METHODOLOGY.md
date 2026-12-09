@@ -1,6 +1,29 @@
+---
+title: Engineering methodology
+owner: jonasotoaguilar
+sources:
+  - package.json
+  - tsconfig.json
+  - scripts/*.ts
+  - tests/**
+  - benchmarks/**
+verified: 633b2b7
+status: current
+---
+
 # Engineering methodology
 
-This project uses specification-driven, benchmark-driven harness engineering. Separate product requirements, technical design, implementation tasks and validation evidence. Product requirements are stable; technical design and rollout are living decisions backed by tests. This document defines the project's engineering process.
+This document defines the project's engineering process for maintainers and contributors: how an observation becomes a shipped default, which artifact owns which truth, and what evidence a finished task needs. The project uses specification-driven, benchmark-driven harness engineering, so product requirements, technical design, implementation tasks and validation evidence stay separate. Product requirements are stable; technical design and rollout are living decisions backed by tests.
+
+## Quick path
+
+| If you are | Read |
+|---|---|
+| Starting a change | [§1 Work cycle](#1-work-cycle), then [§3 Development discipline](#3-development-discipline) |
+| Changing a contract or a requirement | [§2 Specification workflow](#2-specification-workflow) |
+| Designing tool names, schemas, results or errors | [§4 Agent Interface Diet](#4-agent-interface-diet-development-practice) and its review checklist |
+| Reviewing or closing work | [§5 Scope, review and completion](#5-scope-review-and-completion) |
+| Testing documentation or configuration retrieval | [§6 Non-code retrieval validation](#6-non-code-retrieval-validation) |
 
 ## 1. Work cycle
 
@@ -36,16 +59,36 @@ Start with an observation (e.g. repeated `git status` outputs), not a solution s
 | Contracts | Model-facing and internal data semantics |
 | Implementation plan | Dependency-ordered tasks, status and release gates |
 | Benchmarks | Experimental design, metrics and decision rules |
-
 | ADRs | Accepted decisions, alternatives and deviations |
 
-A change to behavior updates the PRD/contract and its tests; a technical deviation updates ADR and relevant docs; an empirical decision links an actual benchmark report. Do not duplicate large sections across documentation or prompts. Link requirements by ID. For a large slice, add a focused spec under `docs/` only when necessary; avoid duplicate conflicting documents. Requirements remain pending until verified. Never treat a planned test, mocked pass or author-reported benchmark as a local result.
+What a document change must carry:
+
+- A behavior change updates the PRD or contract and its tests.
+- A technical deviation updates an ADR and the relevant docs.
+- An empirical decision links an actual benchmark report.
+- Requirements stay linked by ID and remain pending until verified.
+
+Do not duplicate large sections across documentation or prompts. For a large slice, add a focused spec under `docs/` only when necessary; avoid duplicate conflicting documents. Never treat a planned test, mocked pass or author-reported benchmark as a local result.
 
 ## 3. Development discipline
 
-All first-party code, test and benchmark runners are TypeScript. Prefer native ESM and strict typing. Use one package and a single explicit extension entry point. Keep pure algorithms deterministic (inject clock, filesystem, process and provider ports). Favor small, meaningful modules; avoid framework-style layers without a need. Test native contract compatibility and package contents. Do not create speculative folders or implement all experimental providers in advance.
+Rules for the code itself:
 
-Use test-first for bug fixes, invariants and transformations when practical: reproduce failure, implement minimal change, verify, refactor while green. Unit tests exercise parsers, rankings, delta computation, state transitions and authorization; contract tests compare adapters against fixtures; integration tests exercise actual Git/worktrees, SQLite, pinned CodeGraph and Pi; end-to-end RPC verifies real declarations, context delivery, cancellations and permission behavior. Use fake provider/recorded responses for deterministic tests. Paid live benchmarks are separate opt-in runs. Never require credentials for normal test suite.
+- All first-party code, test and benchmark runners are TypeScript. Prefer native ESM and strict typing.
+- Use one package and a single explicit extension entry point (`extensions/index.ts`).
+- Keep pure algorithms deterministic (inject clock, filesystem, process and provider ports).
+- Favor small, meaningful modules; avoid framework-style layers without a need.
+- Test native contract compatibility and package contents.
+- Do not create speculative folders or implement all experimental providers in advance.
+
+Use test-first for bug fixes, invariants and transformations when practical: reproduce failure, implement minimal change, verify, refactor while green. The test layers are:
+
+- unit tests for parsers, rankings, delta computation, state transitions and authorization;
+- contract tests that compare adapters against fixtures;
+- integration tests against actual Git/worktrees, SQLite, pinned CodeGraph and Pi;
+- end-to-end RPC for real declarations, context delivery, cancellations and permission behavior.
+
+Use fake provider/recorded responses for deterministic tests. Paid live benchmarks are separate opt-in runs. Never require credentials for the normal test suite.
 
 ```mermaid
 flowchart LR
@@ -88,9 +131,20 @@ For each change capture examples of ignored tools, invalid parameters, misunders
 
 ## 5. Scope, review and completion
 
-Work items should be small enough to review and independently test; avoid arbitrary line limits unless project evidence warrants one. Separate changes to public contracts, implementation and benchmark fixtures when useful. Use Git worktrees for independent work, not concurrent edits to the same files. Parallel tasks have explicit allowed edit surfaces and interfaces; revalidate after integration. Review changes for correctness, security/privacy, resilience, maintainability and test quality. Verify independent evidence; do not trust agent conclusions. The plugin is not a new automatic reviewer or test selection engine.
+Work items should be small enough to review and independently test; avoid arbitrary line limits unless project evidence warrants one. Separate changes to public contracts, implementation and benchmark fixtures when useful. Use Git worktrees for independent work, not concurrent edits to the same files. Parallel tasks have explicit allowed edit surfaces and interfaces; revalidate after integration.
 
-A task is done when requirement IDs are addressed, relevant tests actually pass, safety invariants hold, docs/contracts are updated, measurements are attached if required, deviations documented, and no unsupported claims remain. Report commands, test outcomes, known issues and next unblocked item. If a gate fails, fix or leave feature disabled; do not skip quality checks. Keep local telemetry opt-out and bounded; external data disclosure requires explicit permission.
+Review every change for correctness, security/privacy, resilience, maintainability and test quality. Verify independent evidence; do not trust agent conclusions. The plugin is not a new automatic reviewer or test selection engine.
+
+A task is done when all of these hold:
+
+- [ ] Requirement IDs are addressed.
+- [ ] Relevant tests actually pass.
+- [ ] Safety invariants hold.
+- [ ] Docs and contracts are updated.
+- [ ] Measurements are attached if required and deviations are documented.
+- [ ] No unsupported claims remain.
+
+Report commands, test outcomes, known issues and the next unblocked item. If a gate fails, fix it or leave the feature disabled; do not skip quality checks. Keep local telemetry opt-out and bounded; external data disclosure requires explicit permission.
 
 ## 6. Non-code retrieval validation
 
@@ -98,10 +152,10 @@ Documentation and configuration retrieval (E-12..E-15) follows the same cycle wi
 
 | Stage | What it can establish | What it cannot |
 |---|---|---|
-| SPIKE-07 capability probe | Installed CodeGraph coverage of non-code files, parser feasibility and verified ranges, FTS5 availability in the actual Node runtime, current multilingual routing behaviour | Any utility, any default, any claim about model behaviour |
+| SPIKE-07 capability probe | Installed CodeGraph coverage of non-code files, parser feasibility and verified ranges, FTS5 availability in the actual Node runtime, current multilingual routing behavior | Any utility, any default, any claim about model behavior |
 | Offline fixtures and replay | Span accuracy against real bytes, classification and routing precision on pinned snapshots, fallbacks, budgets, isolation, redundancy, provider calls and latency | Whether a model chooses or understands the evidence differently |
 | Interface microtasks | Whether a description, selector or excerpt is understood, including a non-English query and a duplicate-heading selector | End-task value |
-| Paired live pilot (`B03a`) | Cost per verified success, turns, tokens, latency and correctness with and without non-code evidence, per task class | Proof for an arm the pilot did not test, or a default for another model family |
+| Paired live pilot (`B03a`, requirement B-07) | Cost per verified success, turns, tokens, latency and correctness with and without non-code evidence, per task class | Proof for an arm the pilot did not test, or a default for another model family |
 
 Discipline specific to this capability:
 

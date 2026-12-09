@@ -1,5 +1,7 @@
 # ADR-0010 — Context visibility on Pi 1.8.0
 
+**Summary:** a visibility registry is safe only as a bounded "present in Pi's pre-request transcript at request N" claim; using it to omit repeated evidence is unsafe, so every result is delivered in full.
+
 Status: accepted as a bounded probe result (SPIKE-04, T14). Records only what was observed on the
 pinned host. Date: 2026-12-08.
 
@@ -11,10 +13,10 @@ relative to that package root; evidence names are the real-host integration case
 
 ## Context
 
-[SPIKE-04](../../docs/IMPLEMENTATION_PLAN.md) has to decide, from observation, whether a
+[SPIKE-04](../IMPLEMENTATION_PLAN.md) has to decide, from observation, whether a
 visibility registry — a per-request record of which evidence is actually in the model's context —
 is feasible on Pi 1.8.0, so that result deltas and repetition suppression (O04-O06, E-14
-omission) can either be built on it or stay disabled. [TECHNICAL_SPEC §3.4](../../docs/TECHNICAL_SPEC.md)
+omission) can either be built on it or stay disabled. [TECHNICAL_SPEC §3.4](../TECHNICAL_SPEC.md)
 already states the intended rule: a result is suppressed only when the existing registry proves
 the earlier evidence is current **and** actually model-visible; otherwise it is delivered again.
 

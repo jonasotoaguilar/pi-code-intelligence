@@ -1,5 +1,7 @@
 # ADR-0006 — Session recall store
 
+**Summary:** `recall` reads a bounded, ephemeral store of the bytes the host already delivered, scoped to one workspace and one session; scope is the authorization and nothing is ever re-executed.
+
 Status: accepted for the G0 gate (T7b). Covers S12 (recall, bounded retrieval, explicit states), S13 (observed bash capture shape) and S6 (bounded store). Date: 2026-12-07.
 
 ## Context
@@ -8,7 +10,7 @@ Status: accepted for the G0 gate (T7b). Covers S12 (recall, bounded retrieval, e
 
 [ADR-0004](./0004-bash-capture.md) settled what the host actually delivers: `structuredContent.output` is complete up to 1 MiB, `details.truncation` is a display limit only, `exit_code` is absent for interrupted calls, and a `tool_result` hook that replaces `content` must return the original `structuredContent` or it is dropped.
 
-open questions this record answers:
+Open questions this record answers:
 
 - Where do captured bytes live, and for how long?
 - How is an id formed so it cannot be guessed across sessions?
@@ -61,7 +63,7 @@ Format `R<6 base36 chars from 4 random bytes>-<3+ digit sequence>`, for example 
 | `retainRaw` | Bytes | Behaviour |
 |---|---|---|
 | `false` (default) | session directory only | purged at `session_shutdown`; a resumed session finds the row but reports `expired` |
-| `true` | also the durable store, `output.retentionDays` | a resumed session with the same session id can still read them; the durable sweep deletes expired, unreferenced blobs |
+| `true` | session directory, plus the durable store kept for `output.retentionDays` | a resumed session with the same session id can still read them; the durable sweep deletes expired, unreferenced blobs |
 
 Either way, cross-session recall stays `denied`: retention is about how long bytes exist, not about loosening scope. `output.maxStoreMiB` bounds the session store (all session directories) and the durable store.
 
@@ -76,7 +78,7 @@ Either way, cross-session recall stays `denied`: retention is about how long byt
 
 ### 6. What a capture stores, and what it never does
 
-`captureResult` writes the bytes the host delivered, then one row. The capture level and completeness come from the observed host facts ([ADR-0004](./0004-bash-capture.md) rules 2–4):
+`RecallService.capture` (`lib/context/recall/service.ts`) writes the bytes the host delivered, then one row. The capture level and completeness come from the observed host facts ([ADR-0004](./0004-bash-capture.md) rules 2–4):
 
 | Host observation | captureLevel | completeness |
 |---|---|---|
