@@ -12,7 +12,7 @@ Worktree: pi-code-intelligence-worktrees/telemetry, branch feat/local-telemetry,
 ## Tasks
 
 - T1 (S1,S2,S3,S4) Telemetry recorder + wiring into explore, recall and the bash hook. DONE with one known gap (T2): verified by parent (780 unit on Node 26; on Node 22 the 12 failures are runner.test.ts, fixed in PR #2; integration 179 x2; boundaries 0; smoke:pack ok). Commit: 2c63e1a
-- T2 (S1,S3) Telemetry must not depend on the recall feature: when explore or bash shaping is on and telemetry.enabled, open a telemetry-only session store without registering recall or storing tool results. Commit: pending
+- T2 (S1,S3) Telemetry must not depend on the recall feature: when explore or bash shaping is on and telemetry.enabled, open a telemetry-only session store without registering recall or storing tool results. Commit: 0befcd0
 
 ## Log
 
