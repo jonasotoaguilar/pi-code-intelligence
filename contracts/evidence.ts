@@ -109,6 +109,8 @@ export const FAILURE_REASONS = [
   "invalid-response",
   "exit-failure",
   "spawn-failure",
+  /** Another owner holds the workspace lease, so this call did not mutate the index. */
+  "lease-held",
   "internal",
 ] as const;
 export type FailureReason = (typeof FAILURE_REASONS)[number];
