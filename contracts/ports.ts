@@ -1,3 +1,4 @@
+import type { ResultDelta } from "./comparison.ts";
 import type {
   EvidenceOutcome,
   EvidenceResult,
@@ -144,6 +145,41 @@ export interface ToolResultRepository {
   /** A result outside `scope` reports `denied`, never the row. */
   byId(scope: StorageScope, id: string): StorageResult<ToolResultRecord>;
   byCall(scope: StorageScope, branchId: string, callId: string): StorageResult<ToolResultRecord>;
+}
+
+// ---------------------------------------------------------------------------
+// Semantic deltas
+// ---------------------------------------------------------------------------
+
+/**
+ * One comparison of two captures of the same operation, kept beside the snapshot it describes
+ * (O04). It holds counters and change kinds only: the current normalized record is already stored
+ * with the current tool result, so a delta never duplicates result content.
+ */
+export interface ResultDeltaRecord {
+  id: string;
+  scope: StorageScope;
+  branchId: string;
+  /** Operation fingerprint the two captures belong to. */
+  operationHash: string;
+  /** The captured result this delta describes (a `tool_results` id). */
+  snapshotId: string;
+  /** The capture it was compared with; absent when there was no baseline to compare. */
+  baselineId?: string;
+  delta: ResultDelta;
+  createdAt: string;
+}
+
+/**
+ * Delta rows are read one operation at a time and never scanned: `latest` returns the newest row
+ * for one operation in the caller's scope, so a growing history cannot turn a lookup into a scan.
+ */
+export interface ResultDeltaRepository {
+  record(delta: ResultDeltaRecord): StorageResult<ResultDeltaRecord>;
+  /** A delta outside `scope` reports `denied`, never the row. */
+  byId(scope: StorageScope, id: string): StorageResult<ResultDeltaRecord>;
+  /** The newest delta for one operation and branch; another scope reads `not-found`. */
+  latest(scope: StorageScope, branchId: string, operationHash: string): StorageResult<ResultDeltaRecord>;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +345,7 @@ export interface StoragePort {
   readonly workspaces: WorkspaceRepository;
   readonly sessions: SessionRepository;
   readonly toolResults: ToolResultRepository;
+  readonly deltas: ResultDeltaRepository;
   readonly telemetry: TelemetryRepository;
   readonly leases: WorkspaceLeaseRepository;
   readonly blobs: BlobStore;

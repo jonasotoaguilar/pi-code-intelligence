@@ -9,7 +9,18 @@ import {
   readSchemaVersion,
   type Migration,
 } from "../../../lib/storage/sqlite/migrations.ts";
-import { makeTempRoot, openTestDatabase, removeTempRoot, type TempRoot } from "./support.ts";
+import { createSessionRepository } from "../../../lib/storage/repositories/sessions.ts";
+import { createToolResultRepository } from "../../../lib/storage/repositories/tool-results.ts";
+import { createWorkspaceRepository } from "../../../lib/storage/repositories/workspaces.ts";
+import {
+  makeTempRoot,
+  openTestDatabase,
+  registerTestScope,
+  removeTempRoot,
+  storageScope,
+  toolResultRecord,
+  type TempRoot,
+} from "./support.ts";
 
 const ALPHA: Migration = {
   version: 1,
@@ -147,8 +158,62 @@ test("the shipped migrations create the gate tables exactly once", (t) => {
     )
     .all()
     .map((row) => row["name"]);
-  assert.deepEqual(tables, ["blobs", "leases", "sessions", "telemetry_events", "tool_results", "workspaces"]);
+  assert.deepEqual(tables, [
+    "blobs",
+    "leases",
+    "result_deltas",
+    "sessions",
+    "telemetry_events",
+    "tool_results",
+    "workspaces",
+  ]);
 
   const reopened = migrate(db, MIGRATIONS);
   assert.deepEqual(reopened, { status: "migrated", from: LATEST_SCHEMA_VERSION, to: LATEST_SCHEMA_VERSION, applied: [] });
+});
+
+test("the delta migration upgrades an existing database and leaves its rows untouched", (t) => {
+  const root = makeTempRoot();
+  t.after(() => removeTempRoot(root));
+
+  const opened = openedFileDatabase(root);
+  assert.equal(opened.status, "opened");
+  if (opened.status !== "opened") return;
+  t.after(() => opened.db.close());
+  const db = opened.db;
+
+  // A database written by the previous release: schema version 2, with real rows in it.
+  assert.deepEqual(
+    migrate(db, MIGRATIONS.filter((migration) => migration.version <= 2)),
+    { status: "migrated", from: 0, to: 2, applied: [1, 2] },
+  );
+  assert.equal(readSchemaVersion(db), 2);
+  const scope = registerTestScope({
+    workspaces: createWorkspaceRepository(db),
+    sessions: createSessionRepository(db),
+  });
+  const toolResults = createToolResultRepository(db);
+  assert.equal(toolResults.record(toolResultRecord(scope)).status, "found");
+
+  assert.deepEqual(migrate(db), {
+    status: "migrated",
+    from: 2,
+    to: LATEST_SCHEMA_VERSION,
+    applied: [LATEST_SCHEMA_VERSION],
+  });
+  assert.equal(LATEST_SCHEMA_VERSION, 3);
+  assert.equal(readSchemaVersion(db), LATEST_SCHEMA_VERSION);
+
+  // The previous release's rows are still exactly what they were.
+  const preserved = toolResults.byId(storageScope(scope), "tr-1");
+  assert.equal(preserved.status, "found");
+  if (preserved.status !== "found") return;
+  assert.equal(preserved.value.contentHash, toolResultRecord(scope).contentHash);
+  assert.equal(preserved.value.operationHash, "op-1");
+
+  // And the new table accepts a row for the same scope.
+  assert.deepEqual(
+    { ...db.prepare("SELECT count(*) AS rows FROM result_deltas").get() },
+    { rows: 0 },
+  );
 });

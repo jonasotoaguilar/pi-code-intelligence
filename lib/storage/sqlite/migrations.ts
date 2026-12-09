@@ -111,9 +111,44 @@ CREATE TABLE leases (
 CREATE INDEX leases_expiry ON leases (expires_at);
 `;
 
+/**
+ * Semantic deltas (O04): one row per comparison of two captures of the same operation, scoped to
+ * workspace, session and branch like every other row and cascading with its session. `seq` is the
+ * insertion order, so "the newest delta for this operation" stays deterministic when two
+ * comparisons share a timestamp; the operation index makes that a single-row lookup.
+ */
+const RESULT_DELTAS = `
+CREATE TABLE result_deltas (
+  seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  operation_hash TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  baseline_id TEXT,
+  state TEXT NOT NULL CHECK (state IN ('unchanged', 'changed', 'unknown')),
+  changes TEXT NOT NULL,
+  reason TEXT,
+  total INTEGER CHECK (total IS NULL OR total >= 0),
+  added INTEGER NOT NULL CHECK (added >= 0),
+  removed INTEGER NOT NULL CHECK (removed >= 0),
+  modified INTEGER NOT NULL CHECK (modified >= 0),
+  unchanged_count INTEGER NOT NULL CHECK (unchanged_count >= 0),
+  outside_window INTEGER CHECK (outside_window IS NULL OR outside_window >= 0),
+  completeness TEXT NOT NULL CHECK (completeness IN ('complete', 'partial', 'unknown')),
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (workspace_id, session_id, branch_id)
+    REFERENCES sessions (workspace_id, session_id, branch_id) ON DELETE CASCADE
+);
+CREATE INDEX result_deltas_operation
+  ON result_deltas (workspace_id, session_id, branch_id, operation_hash, seq);
+`;
+
 export const MIGRATIONS: readonly Migration[] = Object.freeze([
   { version: 1, name: "gate-storage", sql: GATE_SCHEMA },
   { version: 2, name: "workspace-leases", sql: WORKSPACE_LEASES },
+  { version: 3, name: "result-deltas", sql: RESULT_DELTAS },
 ]);
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

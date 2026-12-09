@@ -21,6 +21,7 @@ import {
   type CleanupOptions,
 } from "../../../../lib/pi/commands/cleanup.ts";
 import { recallStorePaths, readStoreSchema, type StorePaths } from "../../../../lib/pi/commands/store.ts";
+import { LATEST_SCHEMA_VERSION } from "../../../../lib/storage/sqlite/migrations.ts";
 import { sha256Hex, textBytes } from "../../storage/support.ts";
 
 const roots: string[] = [];
@@ -172,11 +173,11 @@ test("cleanup refuses a database written by a newer build instead of touching it
   assert.deepEqual(report, {
     status: "refused",
     reason: "storage-unavailable",
-    detail: "database schema 99 is newer than supported 2",
+    detail: `database schema 99 is newer than supported ${LATEST_SCHEMA_VERSION}`,
   });
   assert.equal(
     formatCleanupReport(report),
-    "cleanup: refused (store unavailable: database schema 99 is newer than supported 2; nothing was deleted)",
+    `cleanup: refused (store unavailable: database schema 99 is newer than supported ${LATEST_SCHEMA_VERSION}; nothing was deleted)`,
   );
   assert.equal(existsSync(staleTemp), true);
 });
@@ -208,7 +209,7 @@ test("the store schema report reads the version and the warnings of the store it
   const schema = readStoreSchema(paths.database);
 
   assert.ok(schema);
-  assert.equal(schema.schemaVersion, 2);
+  assert.equal(schema.schemaVersion, LATEST_SCHEMA_VERSION);
   assert.ok(Array.isArray(schema.warnings));
 });
 
