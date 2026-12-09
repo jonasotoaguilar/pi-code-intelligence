@@ -112,7 +112,9 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
   integration: { mode: "augmented", replaceTools: [] },
   providers: { structural: "codegraph", textual: "ripgrep" },
   features: {
-    augmentation: true,
+    // E02 delivered behind this key: with it on, the owned `read` and the Bash hook add one
+    // delimited annotation block. Nothing has measured that yet, so it ships off.
+    augmentation: false,
     prefetch: false,
     failureRetrieval: false,
     changeRetrieval: false,

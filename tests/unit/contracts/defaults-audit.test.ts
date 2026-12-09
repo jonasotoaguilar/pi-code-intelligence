@@ -54,11 +54,13 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     evidence: "plan §12 literal fallback and W01 ripgrep provider",
   },
   "features.augmentation": {
-    value: true,
-    status: "inert",
+    value: false,
+    status: "off-until-gate",
     evidence:
-      "TOOL_CONTRACTS §5 baseline. No runtime path reads this key: the hooks in lib/pi/hooks/ are registered " +
-      "unconditionally, so `true` describes the only observable behaviour",
+      "E02 (selective annotation of read and Bash search results) is delivered behind this key and is " +
+      "now read by the owned `read` and by the Bash result hook, so it is no longer inert. It shipped " +
+      "`true` only while nothing read it; a default that changes model-facing results may not be " +
+      "promoted before B02's interface measurement, and none has run (owner decision: pilot off for now)",
   },
   "features.prefetch": {
     value: false,
@@ -266,6 +268,7 @@ describe("shipped defaults (B04 audit)", () => {
       .filter(([, entry]) => entry.status === "off-until-gate")
       .map(([path]) => path);
     assert.deepEqual(offUntilGate.sort(), [
+      "features.augmentation",
       "features.changeRetrieval",
       "features.deduplication",
       "features.executionReuse",

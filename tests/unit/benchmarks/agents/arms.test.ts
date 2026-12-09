@@ -103,7 +103,8 @@ test("the arm layer sets exactly the gate flags and leaves other features at the
     assert.deepEqual(resolved.config.features.outputShaping, arm.features.outputShaping, `${arm.id} shaping`);
     assert.equal(resolved.diagnostics.length, 0, `${arm.id} produced no diagnostics`);
     assert.equal(resolved.config.features.prefetch, false);
-    assert.equal(resolved.config.features.augmentation, true);
+    // E02 delivered the arm behind this key, so it now resolves to the shipped `false` too.
+    assert.equal(resolved.config.features.augmentation, false);
   }
 });
 

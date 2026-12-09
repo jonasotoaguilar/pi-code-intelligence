@@ -29,6 +29,15 @@ import Type, { type Static } from "typebox";
 import type { Evidence, EvidenceOutcome, ExtractedUnit, ExtractionState } from "../../../contracts/evidence.ts";
 import type { KnowledgeProvider } from "../../../contracts/ports.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
+import {
+  annotationBlock,
+  appendAnnotation,
+  pathTerms,
+  readCandidate,
+  relatedConstraintLine,
+  spanUnitLine,
+  type ReadCandidate,
+} from "../../intelligence/augmentation/index.ts";
 import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { cwdOf, sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
@@ -100,6 +109,11 @@ export interface ReadReplacementDeps {
   knowledge?(): KnowledgeProvider;
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { readonly role: string; readonly modelProfile: string };
+  /**
+   * Whether `features.augmentation` is on for this session (E02). Absent means off, so a composition
+   * that does not wire the arm keeps the native contract byte for byte.
+   */
+  augmentation?(): boolean;
 }
 
 type Rejected = { readonly status: "rejected"; readonly message: string };
@@ -303,14 +317,42 @@ interface SelectorCall {
   readonly ctx: unknown;
 }
 
-async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): Promise<SelectorOutcome> {
-  const { kind, value } = call;
+/**
+ * One provider lookup for one `read` call: the workspace-relative target, the request context the
+ * providers authorize against, and the abort wiring. Both halves of this tool go through it, so the
+ * scope, the deadline and the one provider instance are never constructed twice in one call.
+ */
+interface LookupScope {
+  readonly request: RequestContext;
+  readonly relativePath: string;
+  readonly provider: KnowledgeProvider;
+  /** Removes the abort listener; a lookup never outlives its call. */
+  close(): void;
+}
+
+type LookupOpen =
+  | { readonly status: "open"; readonly scope: LookupScope }
+  | Rejected
+  | { readonly status: "cancelled" };
+
+/** `label` names the thing being resolved, so a refusal reads as one sentence about this call. */
+async function openLookup(
+  deps: ReadReplacementDeps,
+  call: {
+    readonly toolCallId: string;
+    readonly signal: AbortSignal | undefined;
+    readonly ctx: unknown;
+    readonly path: string;
+    readonly label: string;
+    readonly policyVersion: string;
+  },
+): Promise<LookupOpen> {
   if (call.signal?.aborted === true) {
     return { status: "cancelled" };
   }
   const cwd = cwdOf(call.ctx);
   if (cwd === undefined) {
-    return reject(`read: the host did not provide a working directory, so ${labelOf(kind, value)} cannot be resolved`);
+    return reject(`read: the host did not provide a working directory, so ${call.label} cannot be resolved`);
   }
   const resolution = await deps.resolveWorkspace(cwd);
   if (resolution.status !== "resolved") {
@@ -322,8 +364,8 @@ async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): P
   // The path is resolved the way the native tool resolves it — against the call cwd — and then
   // expressed from the workspace root. A path that leaves the root is refused by the provider's own
   // read authorization instead of being read around it.
-  const absolute = isAbsolute(call.input.path) ? resolvePath(call.input.path) : resolvePath(cwd, call.input.path);
-  const target: SelectorTarget = { kind, value, relativePath: relative(workspace.root, absolute) || "." };
+  const absolute = isAbsolute(call.path) ? resolvePath(call.path) : resolvePath(cwd, call.path);
+  const relativePath = relative(workspace.root, absolute) || ".";
   const defaults = deps.defaults?.() ?? DEFAULT_DEFAULTS;
   const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
   const controller = new AbortController();
@@ -339,15 +381,44 @@ async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): P
     authorizedScope: {
       readRoots: [workspace.root],
       allowedTools: [READ_REPLACEMENT_TOOL_NAME],
-      policyVersion: "read:selector",
+      policyVersion: call.policyVersion,
     },
     deadlineMs: READ_SELECTOR_DEADLINE_MS,
     signal: controller.signal,
   };
   const provider = (deps.knowledge ?? createKnowledgeProvider)();
-  try {
-    const outcome = await provider.extract(
+  return {
+    status: "open",
+    scope: {
       request,
+      relativePath,
+      provider,
+      close: () => call.signal?.removeEventListener("abort", abort),
+    },
+  };
+}
+
+async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): Promise<SelectorOutcome> {
+  const { kind, value } = call;
+  const opened = await openLookup(deps, {
+    toolCallId: call.toolCallId,
+    signal: call.signal,
+    ctx: call.ctx,
+    path: call.input.path,
+    label: labelOf(kind, value),
+    policyVersion: "read:selector",
+  });
+  if (opened.status === "cancelled") {
+    return { status: "cancelled" };
+  }
+  if (opened.status === "rejected") {
+    return opened;
+  }
+  const { scope } = opened;
+  const target: SelectorTarget = { kind, value, relativePath: scope.relativePath };
+  try {
+    const outcome = await scope.provider.extract(
+      scope.request,
       kind === "section"
         ? { relativePath: target.relativePath, selector: { section: value } }
         : { relativePath: target.relativePath, selector: { propertyPath: value } },
@@ -357,7 +428,236 @@ async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): P
     const detail = error instanceof Error ? error.message : String(error);
     return reject(`read: ${labelOf(kind, value)} could not be resolved from ${target.relativePath}: ${detail}`);
   } finally {
-    call.signal?.removeEventListener("abort", abort);
+    scope.close();
+  }
+}
+
+/**
+ * The annotation of one selector result (E02). The unit line is built from the provider's own verified
+ * span — the same bytes the tool already returned — and a `key` read may add the one constraint a
+ * document carries about that key path. No second lookup of this file's bytes happens here.
+ */
+async function selectorAnnotation(
+  deps: ReadReplacementDeps,
+  call: {
+    readonly toolCallId: string;
+    readonly signal: AbortSignal | undefined;
+    readonly ctx: unknown;
+    readonly path: string;
+  },
+  details: ReadSelectorDetails,
+): Promise<string | undefined> {
+  const lines: string[] = [];
+  const unit = spanUnitLine({
+    relativePath: details.relativePath,
+    startLine: details.startLine,
+    endLine: details.endLine,
+    contentHash: details.contentHash,
+    unit: {
+      parser: details.parser,
+      ...(details.headingAncestry === undefined ? {} : { headingAncestry: details.headingAncestry }),
+      ...(details.propertyPath === undefined ? {} : { propertyPath: details.propertyPath }),
+    },
+  });
+  if (unit !== undefined) {
+    lines.push(unit);
+  }
+  if (details.selector === "key" && details.propertyPath !== undefined) {
+    // A configuration value is the case the requirement names: a document may state a rule the
+    // configuration does not carry. A document read is what was returned, so it adds none.
+    const constraint = await lookupConstraint(deps, call, {
+      relativePath: details.relativePath,
+      returnedText: details.value,
+      terms: pathTerms(details.relativePath, details.propertyPath),
+    });
+    if (constraint !== undefined) {
+      lines.push(constraint);
+    }
+  }
+  return annotationBlock(lines);
+}
+
+/** The one document a constraint lookup may read, and the one line it may quote from it. */
+interface ConstraintLookup {
+  readonly relativePath: string;
+  readonly returnedText: string;
+  readonly terms: readonly string[];
+}
+
+/** A plain read or an annotation may consult this many discovered documents, and reads only one. */
+const CONSTRAINT_CANDIDATES = 4;
+
+/**
+ * Discovery asks for documentation that names the terms of this result, and at most one document is
+ * extracted from current bytes; the first documented requirement that names a term and is not
+ * already in the returned bytes becomes the annotation. Everything is bounded and nothing throws:
+ * the arm is additive, so a lookup that cannot answer contributes nothing.
+ */
+async function constraintIn(scope: LookupScope, lookup: ConstraintLookup): Promise<string | undefined> {
+  if (lookup.terms.length === 0) {
+    return undefined;
+  }
+  const discovered = await scope.provider.discover(scope.request, {
+    terms: [...lookup.terms],
+    kinds: ["docs"],
+    maxCandidates: CONSTRAINT_CANDIDATES,
+  });
+  if (discovered.status !== "ok" && discovered.status !== "partial") {
+    return undefined;
+  }
+  const candidate = discovered.value.items.find((item) => item.relativePath !== lookup.relativePath);
+  if (candidate === undefined) {
+    return undefined;
+  }
+  const outcome = await scope.provider.extract(scope.request, { relativePath: candidate.relativePath });
+  if (outcome.status !== "ok" && outcome.status !== "partial") {
+    return undefined;
+  }
+  for (const item of outcome.value.items) {
+    if (item.kind !== "source" && item.kind !== "document-section") {
+      continue;
+    }
+    const ref = item.refs[0];
+    if (ref === undefined) {
+      continue;
+    }
+    const line = relatedConstraintLine({
+      document: {
+        relativePath: ref.relativePath,
+        contentHash: ref.contentHash,
+        text: item.text,
+        startLine: ref.startLine,
+      },
+      terms: lookup.terms,
+      returnedText: lookup.returnedText,
+    });
+    if (line !== undefined) {
+      return line;
+    }
+  }
+  return undefined;
+}
+
+/** One lookup with its own scope, for a caller that has no open one of its own. */
+async function lookupConstraint(
+  deps: ReadReplacementDeps,
+  call: {
+    readonly toolCallId: string;
+    readonly signal: AbortSignal | undefined;
+    readonly ctx: unknown;
+    readonly path: string;
+  },
+  lookup: ConstraintLookup,
+): Promise<string | undefined> {
+  if (lookup.terms.length === 0) {
+    return undefined;
+  }
+  const opened = await openLookup(deps, {
+    toolCallId: call.toolCallId,
+    signal: call.signal,
+    ctx: call.ctx,
+    path: call.path,
+    label: `a related constraint for ${lookup.relativePath}`,
+    policyVersion: "read:augmentation",
+  });
+  if (opened.status !== "open") {
+    return undefined;
+  }
+  try {
+    return await constraintIn(opened.scope, lookup);
+  } catch {
+    return undefined;
+  } finally {
+    opened.scope.close();
+  }
+}
+
+/** The text of a native result, or `undefined` when it is not exactly one text block. */
+function nativeText(result: { readonly content?: unknown }): string | undefined {
+  const content = result.content;
+  if (!Array.isArray(content) || content.length !== 1) {
+    return undefined;
+  }
+  const block = content[0] as { type?: unknown; text?: unknown };
+  return block.type === "text" && typeof block.text === "string" ? block.text : undefined;
+}
+
+/**
+ * The annotation of one plain read (E02), or `undefined` when there is nothing verified to say.
+ *
+ * A read that begins exactly at a Markdown heading or at a configuration key is resolved through the
+ * provider once; its verified span is what the block states. Anything else — a range that starts
+ * inside a unit, a JSON value, a code file — carries no unit claim, and a code file may instead
+ * contribute at most one documented constraint the returned bytes do not carry.
+ */
+async function plainReadAnnotation(
+  deps: ReadReplacementDeps,
+  call: {
+    readonly toolCallId: string;
+    readonly input: ReadReplacementInput;
+    readonly signal: AbortSignal | undefined;
+    readonly ctx: unknown;
+    readonly text: string;
+  },
+): Promise<string | undefined> {
+  const startLine = Math.max(1, Math.floor(call.input.offset ?? 1));
+  const candidate: ReadCandidate | undefined = readCandidate(call.text);
+  const opened = await openLookup(deps, {
+    toolCallId: call.toolCallId,
+    signal: call.signal,
+    ctx: call.ctx,
+    path: call.input.path,
+    label: `the range of ${call.input.path}`,
+    policyVersion: "read:augmentation",
+  });
+  if (opened.status !== "open") {
+    return undefined;
+  }
+  const { scope } = opened;
+  try {
+    if (candidate === undefined) {
+      const constraint = await constraintIn(scope, {
+        relativePath: scope.relativePath,
+        returnedText: call.text,
+        terms: pathTerms(scope.relativePath),
+      });
+      return constraint === undefined ? undefined : annotationBlock([constraint]);
+    }
+    const outcome = await scope.provider.extract(scope.request, {
+      relativePath: scope.relativePath,
+      selector: candidate.selector,
+    });
+    if (outcome.status !== "ok" && outcome.status !== "partial") {
+      // A code or binary shape, a stale file or an oversized one: the arm says nothing about it.
+      return undefined;
+    }
+    const item = outcome.value.items.length === 1 ? outcome.value.items[0] : undefined;
+    const ref = item?.refs[0];
+    const unit = ref?.unit;
+    const verified =
+      item !== undefined &&
+      item.confidence === "verified" &&
+      ref !== undefined &&
+      unit !== undefined &&
+      unit.extraction === "structured" &&
+      unit.truncated === false &&
+      ref.startLine === startLine;
+    if (!verified || unit === undefined || ref === undefined) {
+      return undefined;
+    }
+    return annotationBlock([
+      spanUnitLine({
+        relativePath: ref.relativePath,
+        startLine: ref.startLine,
+        endLine: ref.endLine,
+        contentHash: ref.contentHash,
+        unit,
+      }) ?? "",
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    scope.close();
   }
 }
 
@@ -377,7 +677,7 @@ export function createReadReplacementTool(
       }
       if (selector.status === "none") {
         const definition = createReadToolDefinition(cwdOf(ctx) ?? process.cwd());
-        return await definition.execute(
+        const native = await definition.execute(
           toolCallId,
           {
             path: params.path,
@@ -388,6 +688,26 @@ export function createReadReplacementTool(
           onUpdate,
           ctx,
         );
+        if (deps.augmentation?.() !== true) {
+          return native;
+        }
+        const text = nativeText(native);
+        if (text === undefined) {
+          return native;
+        }
+        const annotation = await plainReadAnnotation(deps, {
+          toolCallId,
+          input: params,
+          signal,
+          ctx,
+          text,
+        });
+        if (annotation === undefined) {
+          return native;
+        }
+        // The model-facing text gains one block; `structuredContent` and `details` stay native, so a
+        // programmatic caller sees exactly the bytes it saw before this arm existed.
+        return { ...native, content: [{ type: "text", text: appendAnnotation(text, annotation) }] };
       }
       const outcome = await resolveSelector(deps, {
         toolCallId,
@@ -404,10 +724,15 @@ export function createReadReplacementTool(
       if (outcome.status === "rejected") {
         throw new Error(outcome.message);
       }
+      const annotation =
+        deps.augmentation?.() === true
+          ? await selectorAnnotation(deps, { toolCallId, signal, ctx, path: params.path }, outcome.details)
+          : undefined;
       return {
-        content: [{ type: "text", text: outcome.text }],
+        content: [{ type: "text", text: appendAnnotation(outcome.text, annotation) }],
         details: outcome.details,
-        // The native read's structured content is its text; a selector keeps that shape.
+        // The native read's structured content is its text; a selector keeps that shape, and the
+        // annotation is model-facing addition only, so the verified bytes stay exactly as verified.
         structuredContent: outcome.text,
       };
     };

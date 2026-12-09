@@ -324,7 +324,7 @@ The example below represents an initial safe baseline, not all features activate
   "integration": { "mode": "augmented", "replaceTools": [] },
   "providers": { "structural": "codegraph", "textual": "ripgrep" },
   "features": {
-    "augmentation": true, "prefetch": false, "failureRetrieval": false,
+    "augmentation": false, "prefetch": false, "failureRetrieval": false,
     "changeRetrieval": false, "incrementalResults": false,
     "deduplication": false, "handoff": false, "indexSeeding": false,
     "executionReuse": false, "explore": false, "recall": false,
@@ -337,6 +337,21 @@ The example below represents an initial safe baseline, not all features activate
   "telemetry": { "enabled": true, "includeSource": false, "includePrompts": false }
 }
 ```
+
+**`features.augmentation` (E02, distinct from the integration mode named "augmented").** It gates one additive annotation block per result and ships `false`: nothing has measured its effect, so it may not be promoted on trust. While it is on:
+
+| Surface | The block states |
+|---|---|
+| `read`, plain | `Document <path>: section "<ancestry>"` or `Configuration <path>: key path "<path>"`, with the verified line range, the parser and the hash prefix — only when the returned range begins exactly at a unit the knowledge provider verifies |
+| `read`, `section`/`key` selector | the same verified unit line for the span the selector resolved, plus at most one `Related constraint <path> line <n>: "<sentence>"` when a discovered document states a requirement the returned bytes do not carry |
+| Bash | `Search:` for a capture the existing conservative classifier reads as one plain command and the existing adapter selection calls a literal search; the pipeline's own counts when it reported them, and never a second parse of the captured bytes |
+
+Rules, implemented in `lib/intelligence/augmentation/**` and applied where this package owns the result:
+
+- The block is delimited by `[pi-code-intelligence annotation]` … `[/pi-code-intelligence annotation]`, is bounded in lines and characters, and is appended after the native bytes, which stay an exact prefix; no match is hidden, reordered or rewritten.
+- The programmatic surface is unchanged: a plain `read` keeps its native `structuredContent` and `details`, and an annotated selector result keeps the verified bytes there.
+- At most one related constraint is added, it always names the file, the line and the hash it was verified against, and a requirement the returned bytes already carry is not repeated.
+- `grep` is **not** annotated in `augmented` mode, and that is a limitation rather than a gap: the only additive result surface there is `details` (display-only) and every model-facing rewrite replaces `content` and drops `structuredContent` ([ADR-0012](../docs/adrs/0012-same-name-replacement.md)). Annotating `grep` would require replacing it, which `augmented` mode does not allow.
 
 `features.explore`, `features.recall` and `features.outputShaping` are the gate flags, all `false` by default; `features.incrementalResults` gates the incremental output form and is also `false` by default; the two `knowledge*` keys exist in `contracts/config.ts` since `37afcef`, are validated, default `false` and are tighten-only (`PROJECT_TIGHTEN_ONLY_PATHS`).
 
