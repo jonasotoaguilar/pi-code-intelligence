@@ -384,6 +384,42 @@ describe("incremental arm: the session record refuses what it cannot prove", () 
     assert.equal(incremental.holdings().fulls, 2);
   });
 
+  test("the comparison reads the record without advancing it", () => {
+    const incremental = session();
+    // Nothing recorded yet: the failure arm has no baseline and must not invent one.
+    assert.equal(incremental.comparison(REQUEST), undefined);
+
+    incremental.remember(REQUEST);
+    const before = incremental.comparison({ ...REQUEST, record: { ...RECORD, commits: [] } });
+    assert.ok(before, "the recorded capture is the baseline of the next comparison");
+    assert.equal(before.delta.added, 0);
+    assert.equal(before.delta.removed, 1);
+    // Reading twice gives the same answer: `comparison` never advances the record.
+    assert.deepEqual(
+      incremental.comparison({ ...REQUEST, record: { ...RECORD, commits: [] } }),
+      before,
+    );
+
+    // Recording the same capture again keeps one entry and its counters: `remember` is idempotent
+    // with the render that already recorded it.
+    incremental.remember(REQUEST);
+    assert.equal(incremental.holdings().operations, 1);
+  });
+
+  test("a baseline recorded without a recovery reference is never cited by a delta", () => {
+    const incremental = session();
+    const { fullText, recall, ...capture } = REQUEST;
+    assert.ok(fullText.length > 0 && recall.id.length > 0);
+    // The failure arm records a capture of a call that had no recall reference.
+    incremental.remember(capture);
+    assert.equal(incremental.comparison({ ...capture, record: { ...RECORD, commits: [] } })?.delta.removed, 1);
+
+    // The incremental arm cannot name such a baseline, so it renders in full instead of citing "".
+    const rendered = incremental.render({ ...REQUEST, recall: { id: "R000001-009" } });
+    assert.equal(rendered.refusal, "no-baseline");
+    assert.equal(rendered.comparison, "none");
+  });
+
   test("the operation record is bounded and drops the oldest operation", () => {
     const incremental = session();
     for (let index = 0; index < MAX_TRACKED_OPERATIONS + 8; index += 1) {

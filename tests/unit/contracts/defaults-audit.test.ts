@@ -73,8 +73,9 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     value: false,
     status: "off-until-gate",
     evidence:
-      "E04 has no implementation; it depends on E02, whose result rewriting ADR-0010 rules out as " +
-      "non-additive. No runtime path reads this key",
+      "E04 is delivered: the Bash result hook asks this key for a capture the output pipeline parsed as a " +
+      "test or compiler report and appends one delimited block naming the exact current source of the new and " +
+      "modified failures. It ships off because nothing measured its cost or its effect on a model's next action",
   },
   "features.changeRetrieval": {
     value: false,

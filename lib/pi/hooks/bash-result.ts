@@ -5,12 +5,23 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 import type { Config } from "../../../contracts/config.ts";
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
 import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
+import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { CaptureLevels, CaptureRequest, RecallService } from "../../context/recall/service.ts";
 import { appendAnnotation, bashSearchObservation } from "../../intelligence/augmentation/index.ts";
+import {
+  failureAnnotationBlock,
+  isFailureReportAdapter,
+  retrieveFailures,
+} from "../../intelligence/failures/index.ts";
+import { DEFAULT_EXPLORE_BUDGETS } from "../../intelligence/retrieval/budgets.ts";
 import { selectAdapter } from "../../output/adapters/index.ts";
 import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
 import { classifyScript, type ScriptClassification } from "../../shell/classification.ts";
-import { createIncrementalResults, type IncrementalResults } from "./incremental-results.ts";
+import {
+  createIncrementalResults,
+  type IncrementalComparisonRequest,
+  type IncrementalResults,
+} from "./incremental-results.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
 /**
@@ -81,6 +92,8 @@ export interface BashResultDeps {
     incrementalResults?: boolean;
     /** E02: annotate a capture the pipeline already recognizes as a literal search. */
     augmentation?: boolean;
+    /** E04: retrieve the exact current source of the new and modified failures of a capture. */
+    failureRetrieval?: boolean;
   };
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
@@ -245,6 +258,60 @@ interface ObservedBashResult {
 }
 
 /**
+ * The capture E04 may compare: only a report the output pipeline already parsed and attributed to a
+ * failure adapter. `flag` is the arm's own gate, so a flag-off call builds nothing at all.
+ */
+function failureCaptureRequest(
+  facts: BashFacts,
+  shape: ShapeBashOutput | undefined,
+  flag: boolean,
+  recallId: string | undefined,
+): IncrementalComparisonRequest | undefined {
+  const record = shape?.normalized;
+  if (!flag || record === undefined || !isFailureReportAdapter(shape?.attribution.adapter)) {
+    return undefined;
+  }
+  return {
+    command: facts.command,
+    record,
+    execution: executionOutcome(facts.exitCode),
+    completeness: facts.completeness,
+    exhaustive: shape?.exhaustive === true,
+    ...(recallId === undefined ? {} : { recall: { id: recallId } }),
+  };
+}
+
+/**
+ * The request context of one failure read. A `tool_result` handler receives no deadline and no
+ * cancellation, so the call takes the same per-call bound `explore` uses and a signal nothing can
+ * abort; the bound is what limits it. Role and profile are recorded as unattributed because a Bash
+ * capture runs outside the role routing, and the verified reader never reads either field.
+ */
+function failureContext(deps: BashResultDeps, toolCallId: string): RequestContext | undefined {
+  const workspace = deps.workspace?.();
+  if (workspace === undefined) {
+    return undefined;
+  }
+  const scope = deps.scope();
+  return {
+    workspace: { id: scope.workspaceId, root: workspace.root },
+    sessionId: scope.sessionId,
+    branchId: scope.branchId,
+    callId: toolCallId,
+    role: "unattributed",
+    modelProfile: "unattributed",
+    authorizedScope: {
+      readRoots: [workspace.root],
+      // Tool permissions are not read grants: this arm grants the workspace root and nothing else.
+      allowedTools: [],
+      policyVersion: "bash-capture:failure-retrieval",
+    },
+    deadlineMs: DEFAULT_EXPLORE_BUDGETS.deadlineMs,
+    signal: new AbortController().signal,
+  };
+}
+
+/**
  * Pure step behind the registered handler: returns the hook result, or `undefined` to leave the
  * tool result exactly as the host produced it. `processed` is the per-session call-id guard, so a
  * call that reaches the hook twice is stored and shaped once.
@@ -252,33 +319,34 @@ interface ObservedBashResult {
  * The measurement is a side channel: it observes the same facts the hook already read and never
  * contributes to the returned result.
  */
-export function processBashResult(
+export async function processBashResult(
   event: unknown,
   deps: BashResultDeps | undefined,
   processed: Set<string>,
   incremental?: IncrementalResults,
-): ToolResultEventResult | undefined {
+): Promise<ToolResultEventResult | undefined> {
   if (deps === undefined) {
     return undefined;
   }
   const span = beginBashSpan(telemetryRecorder(deps), event);
   const session = incremental ?? deps.incremental;
-  const observed = observeBashResult(event, deps, processed, span?.recording === true, session);
+  const observed = await observeBashResult(event, deps, processed, span?.recording === true, session);
   endBashSpan(span, observed);
   return observed.result;
 }
 
-function observeBashResult(
+async function observeBashResult(
   event: unknown,
   deps: BashResultDeps,
   processed: Set<string>,
   recording: boolean,
   incremental: IncrementalResults | undefined,
-): ObservedBashResult {
+): Promise<ObservedBashResult> {
   try {
     const features = deps.features();
     const augment = features.augmentation === true;
-    if (!features.outputShaping && !features.recall && !augment && !recording) {
+    const failureRetrieval = features.failureRetrieval === true;
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !recording) {
       // With every arm off and nothing recording, the result is not even read.
       return {};
     }
@@ -286,7 +354,7 @@ function observeBashResult(
     if (facts === undefined) {
       return {};
     }
-    if (!features.outputShaping && !features.recall && !augment) {
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval) {
       // Nothing to store, shape or annotate; the call is still counted.
       return { facts };
     }
@@ -398,6 +466,14 @@ function observeBashResult(
       shape = shapeFor(recallId);
     }
 
+    // E04 failure-aware retrieval: only a capture the output pipeline already parsed as a failure
+    // report can be one, so the arm reads the pipeline's own attribution and never parses again. The
+    // comparison is taken from this session's record of the same operation before the incremental
+    // arm records this capture, so both arms of one call compare against the same previous capture.
+    const failureRequest = failureCaptureRequest(facts, shape, failureRetrieval && shapes, recallId);
+    const failureComparison =
+      failureRequest === undefined ? undefined : incremental?.comparison(failureRequest);
+
     let text = facts.visibleText;
     let changed = false;
 
@@ -446,6 +522,31 @@ function observeBashResult(
     if (annotated !== text) {
       text = annotated;
       changed = true;
+    }
+
+    // The failure statement is its own delimited block after the augmentation block: when both arms
+    // are on, the search observation keeps its exact bytes and neither claim is folded into the
+    // other. Nothing above is reordered or rewritten, so this stays an append-only addition.
+    if (failureRequest !== undefined && incremental !== undefined) {
+      // The record is advanced for every failure capture, so the next call of the same operation has
+      // a baseline to compare against even when this one had none.
+      incremental.remember(failureRequest);
+      const ctx = failureComparison === undefined ? undefined : failureContext(deps, toolCallId);
+      if (failureComparison !== undefined && ctx !== undefined) {
+        try {
+          const failures = await retrieveFailures(
+            { comparison: failureComparison, record: failureRequest.record, ctx },
+            { enabled: () => failureRetrieval },
+          );
+          const block = failureAnnotationBlock(failures);
+          if (block !== undefined) {
+            text = appendAnnotation(text, block);
+            changed = true;
+          }
+        } catch {
+          // A failed annotation never costs the result the rest of this hook already produced.
+        }
+      }
     }
 
     if (!changed) {

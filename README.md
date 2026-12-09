@@ -46,7 +46,8 @@ The documents describe the full proposed product; not every requirement is shipp
 | Workspace identity and leases, mutation invalidation, compatibility adapter, visibility registry | implemented; the registry carries unit-only evidence and never authorizes omission |
 | Documentation and configuration retrieval: knowledge provider over Markdown, JSON, YAML and TOML, `explore.content` routing | implemented behind the disabled `features.knowledgeRetrieval`; measured offline on one synthetic repository only |
 | `read` `section`/`key`, `read` symbol/outline/batch, `grep` `contextMode`, `grep`/Bash annotation | not delivered: the parameter additions need same-name replacement, which [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md) refuses on the pinned host, and annotating a match needs rewriting a result, which [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md)/[ADR-0010](docs/adrs/0010-context-visibility.md) rule out |
-| Incremental results, delta omission, preview, prefetch, failure-aware retrieval, handoff, index seeding, P1 intelligence (X01–X06) | planned, not delivered, off by default |
+| Failure-aware retrieval of the new and modified failures of a parsed test or compiler capture (E04) | implemented behind the disabled `features.failureRetrieval`; unmeasured, and it reads the report the output pipeline already parsed, so it also needs `features.outputShaping` |
+| Incremental results, delta omission, preview, prefetch, handoff, index seeding, P1 intelligence (X01–X06) | planned, not delivered, off by default |
 | Persistent documentation index (SQLite FTS5) and semantic retrieval | not implemented (EXP); FTS5 was observed on Node 22.23.4 and 26.8.1 and is unverified on the 22.19.0 floor, and enabling it needs a measured benefit ([ADR-0011](docs/adrs/0011-knowledge-retrieval-feasibility.md)) |
 
 Offline retrieval evidence exists for code on one synthetic fixture ([Stage A](benchmarks/reports/stage-a.md)) and for code, documentation and configuration on one synthetic fixture ([non-code retrieval](benchmarks/reports/non-code-retrieval.md)). Neither report involves a model, so neither says anything about task success, turns, cost or elapsed time, and neither promotes a default.
@@ -72,7 +73,9 @@ Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PL
 - `features.knowledgeRetrieval` — the whole non-code retrieval path, including `explore.content`; the offline half of `B-07` measured it, the live `B03a` pilot did not run.
 - `features.knowledgeIndex` — unimplemented and unadvertised; the provider reports `capabilities().index` false.
 - `features.incrementalResults`, `features.deduplication` — no omission, delta or preview is emitted; every result is delivered in full.
-- `features.executionReuse` (EXP05), `features.prefetch` (E03), `features.failureRetrieval` (E04), `features.changeRetrieval` (X01), `features.handoff` (X03), `features.indexSeeding` (X04) — declared, validated and off; none has a runtime path yet.
+- `features.failureRetrieval` (E04) — the Bash arm that appends the verified current source of the failures this
+  session's comparison calls new or modified; delivered, off, and unmeasured.
+- `features.executionReuse` (EXP05), `features.prefetch` (E03), `features.changeRetrieval` (X01), `features.handoff` (X03), `features.indexSeeding` (X04) — declared, validated and off; none has a runtime path yet.
 - `prompts.enabled` — the prompt hook exists (`lib/pi/prompts/`) and registers only when the flag is on; it has no plan §11 evidence row and no measured effect.
 - `output.mode` `adaptive` — selectable, unmeasured, and not the default; `aggressive` is deliberately not selectable (EXP04).
 
@@ -82,7 +85,7 @@ Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PL
 |---|---|
 | Replacement mode, `read` `section`/`key` (A02), `read`/`grep` parameter additions, `grep` `contextMode` | [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md): a same-name `read`/`grep` registration aborts the host on the pinned Gentle Shell stack, so this package keeps the native tools host-owned and publishes no replacement. Plan §11 correction 1 defers it to a bounded probe that has not produced evidence |
 | Annotation of `read`/`grep`/Bash-search matches (E02), delta omission and incremental rendering (O05/O06), preview | [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md) and [ADR-0010](docs/adrs/0010-context-visibility.md): a hook that returns content replaces it and drops `structuredContent`, and a later handler, a forced prompt, a payload rewrite or compaction's own summarization can remove evidence unobservably — so rewriting is not additive, omission stays disabled and the visibility registry may only claim "present in Pi's pre-request transcript" |
-| Prefetch (E03), failure-aware retrieval (E04) | They depend on prompt-injection evidence SPIKE-04 left unproven ([ADR-0010](docs/adrs/0010-context-visibility.md)) and stay past the gate in plan §12 |
+| Prefetch (E03) | It depends on prompt-injection evidence SPIKE-04 left unproven ([ADR-0010](docs/adrs/0010-context-visibility.md)) and stays past the gate in plan §12. Failure-aware retrieval (E04) injects no prompt — it appends one block to a Bash capture — so it is delivered behind its own flag instead, still unmeasured |
 | `B02`, `B03`, `B03a`, `X01`–`X06` | Paid evaluation: the owner's recorded decision is *pilot off for now*. The caps recorded for a future run (about 40 attempts or 5 USD, plan §11 Stage B row) belong to a run that has not been authorized, so no paid inference ran, no default is promoted and `features.knowledgeIndex` stays disabled |
 | Index seeding (X04) and shared caches | SPIKE-06 full isolation is still pending (plan §11) |
 
