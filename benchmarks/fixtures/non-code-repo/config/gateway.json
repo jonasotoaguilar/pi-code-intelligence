@@ -1,0 +1,11 @@
+{
+  "gateway": {
+    "shutdownTimeoutMs": 1500,
+    "maxAttempts": 3,
+    "backoffCeilingMs": 5000
+  },
+  "session": {
+    "ttlMinutes": 30,
+    "refreshAfterMinutes": 25
+  }
+}

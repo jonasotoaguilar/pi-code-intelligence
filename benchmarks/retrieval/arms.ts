@@ -193,7 +193,7 @@ async function rgTerm(root: string, term: string): Promise<{ hits: RawHit[]; err
  * query's terms matched that line (then path and line number). The rendered text is what a
  * `grep`-style answer shows; the same 2,000-token budget truncates it.
  */
-export async function runArmA(root: string, query: string, extraction: Extraction): Promise<ArmOutput> {
+export async function runArmA(root: string, extraction: Extraction): Promise<ArmOutput> {
   const started = performance.now();
   const failures: string[] = [];
   const byLocation = new Map<string, { hit: RawHit; terms: number[]; order: number }>();
@@ -390,7 +390,7 @@ export async function runArmB(root: string, query: string): Promise<ArmOutput> {
 }
 
 /** Per-item token cost of an `explore` item, using the pipeline's own cost model. */
-function exploreItemCost(item: ExploreItem): number {
+export function exploreItemCost(item: ExploreItem): number {
   return item.snippet === undefined ? LOCATION_TOKEN_COST : Math.ceil(Buffer.byteLength(item.snippet, "utf8") / 4);
 }
 

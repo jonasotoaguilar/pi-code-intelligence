@@ -291,7 +291,7 @@ async function coldStratum(
   const unindexed = await materializeFixture();
   created.push(unindexed);
   for (const extraction of armAExtractions(query.query)) {
-    outputs.push(await runArmA(unindexed.root, query.query, extraction));
+    outputs.push(await runArmA(unindexed.root, extraction));
   }
   const coldC = await createArmC(unindexed.root);
   try {
@@ -372,8 +372,8 @@ async function main(): Promise<void> {
         const repScores: Record<string, QueryScore[]> = { A: [], "A/identifier": [], "A/literal": [], B: [], C: [] };
         let textualVariance = false;
         for (let repetition = 0; repetition < args.warm; repetition += 1) {
-          const identifier = await runArmA(warmCopy.root, query.query, extractionAt(query.query, 0));
-          const literal = await runArmA(warmCopy.root, query.query, extractionAt(query.query, 1));
+          const identifier = await runArmA(warmCopy.root, extractionAt(query.query, 0));
+          const literal = await runArmA(warmCopy.root, extractionAt(query.query, 1));
           const b = await runArmB(warmCopy.root, query.query);
           const c = await warmRunner.run(query.query, `warm-${query.id}-${String(repetition)}`);
           latencies["A"]?.push(identifier.latencyMs, literal.latencyMs);
