@@ -3,7 +3,6 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_CONFIG, type Config } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
-import type { WorkspaceResolution } from "../workspace/identity.ts";
 import { createCodegraphProvider } from "../providers/codegraph.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
@@ -18,6 +17,7 @@ import {
 import { loadConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
+import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerPromptHook } from "./prompts/index.ts";
 import type { PromptDiagnostics } from "../policy/compose.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
@@ -26,6 +26,7 @@ import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
 import { createRepositoryTelemetrySink } from "../telemetry/sinks.ts";
+import { createWorkspaceResolutionCache } from "./workspace-cache.ts";
 
 /**
  * Composition point for the Pi adapter layer. Registers handlers only: no processes, no
@@ -330,6 +331,13 @@ function explorePlan(
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
   const agentDir = options.agentDir ?? getAgentDir;
   const box: SessionBox = { state: idleState() };
+  // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
+  // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
+  const mutations = createMutationTracker();
+  const workspaceCache = createWorkspaceResolutionCache({
+    resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
+    invalidated: () => mutations.take(),
+  });
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let promptHookRegistered = false;
@@ -360,6 +368,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
       releaseSession(box);
+      // A new session starts from no cached evidence, exactly as a fresh cache would.
+      workspaceCache.invalidate();
       try {
         box.state = await openSession(ctx as unknown as SessionContextLike, agentDir());
       } catch {
@@ -374,17 +384,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         }).registered;
       }
       if (box.state.features.explore === true && !exploreToolRegistered) {
-        const workspaceCache = new Map<string, Promise<WorkspaceResolution>>();
         exploreToolRegistered = registerExploreTool(pi, {
-          resolveWorkspace: (cwd) => {
-            const cached = workspaceCache.get(cwd);
-            if (cached !== undefined) {
-              return cached;
-            }
-            const pending = resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
-            workspaceCache.set(cwd, pending);
-            return pending;
-          },
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           authorization: () => explorePlan(box.state, pi),
           telemetry: () => box.state.telemetry,
         }).registered;
@@ -405,6 +406,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_shutdown", () => serialized(async () => releaseSession(box)));
 
+  // An observer, not a rewriter: it records the pending invalidation and never changes a result.
+  registerMutationResultHook(pi, mutations);
   registerBashResultHook(pi, {
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,

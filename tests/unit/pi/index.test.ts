@@ -211,12 +211,35 @@ after(async () => {
 });
 
 describe("extension wiring", () => {
-  test("registers the doctor command, both session events and one result hook", async () => {
+  test("registers the doctor command, both session events and the two result hooks", async () => {
     const { host } = await harness();
     assert.deepEqual(host.commands, ["code-intelligence"]);
     assert.equal(host.handlers.get("session_start")?.length, 1);
     assert.equal(host.handlers.get("session_shutdown")?.length, 1);
-    assert.equal(host.handlers.get("tool_result")?.length, 1);
+    // The mutation observer beside the Bash hook; neither replaces the other's result.
+    assert.equal(host.handlers.get("tool_result")?.length, 2);
+  });
+
+  test("a mutating tool result is observed, passed through unchanged and never captured", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await enableGateArms(agentDir);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const event = {
+      type: "tool_result",
+      toolName: "edit",
+      toolCallId: "edit-1",
+      input: { path: "src/a.ts", edits: [{ oldText: "const value = 0;", newText: "const value = 1;" }] },
+      content: [{ type: "text", text: "Successfully replaced 1 block(s) in src/a.ts." }],
+      isError: false,
+      details: { diff: "1 -const value = 0;\n1 +const value = 1;", patch: "@@ -1 +1 @@\n-const value = 0;\n+const value = 1;", firstChangedLine: 1 },
+    };
+    const before = JSON.stringify(event);
+
+    assert.equal(await emit(host, "tool_result", event, ctx), undefined);
+    assert.equal(JSON.stringify(event), before);
+    // Recall captures Bash output only: a mutation stores nothing.
+    assert.equal(toolResultCount(agentDir), 0);
   });
 
   test("with the gate arms off, nothing is stored, no tool appears and results are untouched", async () => {
@@ -695,7 +718,8 @@ describe("extension wiring", () => {
 
     assert.equal(host.handlers.get("session_start")?.length, 1);
     assert.equal(host.handlers.get("session_shutdown")?.length, 1);
-    assert.equal(host.handlers.get("tool_result")?.length, 1);
+    // Two observers: the Bash result hook and the native-mutation hook.
+    assert.equal(host.handlers.get("tool_result")?.length, 2);
     assert.equal(host.handlers.get("before_agent_start")?.length, 1);
     assert.deepEqual(
       tools(host).map((tool) => tool.name).sort(),

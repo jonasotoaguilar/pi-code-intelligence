@@ -1,0 +1,45 @@
+# Roadmap continuation (owner-directed, one PR per phase)
+
+Goal: continue docs/IMPLEMENTATION_PLAN.md in dependency order, one phase per pull request, each merged into `main` before the next starts. Branch per phase off `main`; no phase stacks on another.
+
+Scope: every work item in sections 3-9 of the plan that can be closed without a paid model run and without a new owner budget decision. Items whose definition of done requires billed inference (B02, B03, B03a) stay pending with their blocker recorded, because the owner recorded "pilot off for now" and no budget cap for this work.
+
+## Specs
+
+S1. "Haz pull aca main, luego continua implemento el roadmap."
+S2. "Por cada fase sacar pr y merge y actualizas main y pasas a la siguiente, usa single-pr."
+S3. "Para decisiones toma la que consideres recomendada."
+S4. "Yo me iré a dormir, para que trabajes sin detenerte hasta terminar el roadmap."
+S5. Every phase closes only with observed evidence in the plan's section 11 format: commit reference, requirement IDs, test command and result, deviations and next work.
+S6. A phase that cannot be closed honestly is reported as pending with the exact blocker; no phase is marked done without a green check behind it.
+
+## Tasks
+
+| ID | Task | Specs | Route | Commit |
+|---|---|---|---|---|
+Reconciled against the real tree before phase one (statuses per `docs/IMPLEMENTATION_PLAN.md` section 11 and a read-only map of `lib/**`, `tests/**`, `benchmarks/**`). One phase = one pull request = one merged commit on `main`.
+
+| ID | Task | Specs | Route | Commit |
+|---|---|---|---|---|
+| T1 | Merge the open gate (PRs #7, #8, #9 and the rebased #10 as #11) into `main` | S1,S2 | parent inline | — |
+| T2 | F06 gap: one shared real-host RPC harness for the integration suites, fixture-repository builder, replay parser already present; close with evidence | S2,S5 | worker | — |
+| T3 | F01 gap: CI workflow running typecheck, unit, integration and import boundaries | S2,S5 | worker | — |
+| T4 | W02 gap: provider leases, stale-lease and crash recovery beside the existing status/sync/lazy warm-up | S2,S5 | worker | — |
+| T5 | A03: preserve edit/write/find/ls, invalidate cached evidence after real mutations | S2,S5 | worker | — |
+| T6 | O01 gap: exact-search, Jest/node-test and TypeScript-diagnostic adapters plus mixed-report attribution | S2,S5 | worker | — |
+| T7 | O03/O04 gap: store normalized and rendered snapshots, operation fingerprints and semantic deltas | S2,S5 | worker | — |
+| T8 | O05/O06 gap: bounded visibility registry and additive incremental rendering with explicit full recovery | S2,S5 | worker | — |
+| T9 | E01/E01b gap: per-content-kind pools with reserved slots, evidence-based selection and multilingual fixtures | S2,S5 | worker | — |
+| T10 | E02: selective annotation of read/grep/search matches behind the augmentation arm | S2,S5 | worker | — |
+| T11 | E03/E04: scoped task prefetch and failure-aware retrieval behind their flags | S2,S5 | worker | — |
+| T12 | W03 gap: the knowledge provider (Markdown, JSON, YAML, TOML extraction with verified spans) | S2,S5 | worker | — |
+| T13 | A01/A02 gap: knowledge selector and section/key read behind `features.knowledgeRetrieval` | S2,S5 | worker | — |
+| T14 | A04: compatibility overlay, child metadata and role mapping without replacing native tools | S2,S5 | worker | — |
+| T15 | P03 gap: metrics, ownership, cleanup and status surfaces on the existing command pattern | S2,S5 | worker | —
+| T16 | B01/B04: non-code fixtures and report, full regression, docs and conservative defaults | S2,S5 | worker | —
+| T17 | X01-X06: change-aware evidence, architecture map, handoff, seeding and cache | S2,S5 | worker | —
+| T18 | Report B02/B03/B03a as pending with their budget blocker | S6 | parent inline | — |
+
+## Log
+
+L1: "Haz pull aca main, luego continua implemento el roadmap. Por cada fase sacar pr y merge y actualizas main y pasas a la siguiente, usa single-pr. Para decisiones toma la que consideres recomendada. Yo me iré a dormir, para que trabajes sin detenerte hasta terminar el roadmap."
