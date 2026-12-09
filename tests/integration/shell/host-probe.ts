@@ -2,22 +2,29 @@
  * SPIKE-03 driver: run one fixture through the real Pi host and through plain
  * `/bin/bash -c`, and return both sides in a comparable shape.
  *
- * The host run starts the installed `pi` binary with an isolated agent
- * directory, no session, no MCP, no network and the probe extension from this
- * directory, whose faux provider issues the tool call. It never reads auth,
- * never loads a real model and never touches the caller's Pi configuration.
+ * The host run is the shared harness (`../support/host-harness.ts`): it starts the installed `pi`
+ * with an isolated agent directory, no session, no MCP, no network and the probe extension from
+ * this directory, whose faux provider issues the tool call. Nothing here reads auth, loads a real
+ * model or touches the caller's Pi configuration.
  *
- * All scratch state lives in a fresh `mkdtemp` root under the OS temp directory;
- * the caller removes it with {@link disposeCaseRun}.
+ * All scratch state lives in a fresh `mkdtemp` root under the OS temp directory; the caller removes
+ * it with {@link disposeCaseRun}.
  */
 
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  makeScratch,
+  readRecords,
+  removeRoot,
+  runProcess,
+  runTextHost,
+  type ProcessOutcome,
+} from "../support/host-harness.ts";
 import type { FixtureCase } from "./fixtures.ts";
 import { baselineScript, scriptFor } from "./fixtures.ts";
 import type { ProbeCall, TextSummary } from "./probe-extension.ts";
@@ -26,8 +33,14 @@ import { PROBE_MODEL, PROBE_PROVIDER } from "./probe-extension.ts";
 /** The probe extension the host loads. */
 export const PROBE_EXTENSION = fileURLToPath(new URL("./probe-extension.ts", import.meta.url));
 
+/** Environment variables the shell probe reads; the caller of the harness names them. */
+const PLAN_ENV = "PI_SPIKE_PLAN";
+const OUT_ENV = "PI_SPIKE_OUT";
+
 /** How long a single host run may take before the driver kills it. */
 const HOST_TIMEOUT_MS = 120_000;
+
+export type { ProcessOutcome } from "../support/host-harness.ts";
 
 export interface ContentBlock {
 	type: string;
@@ -102,14 +115,6 @@ export interface CallObservation {
 	end?: ProbeRecord;
 }
 
-export interface ProcessOutcome {
-	exitCode: number | null;
-	signal: string | null;
-	timedOut: boolean;
-	stdout: Buffer;
-	stderr: Buffer;
-}
-
 export interface TreeFile {
 	path: string;
 	bytes: number;
@@ -140,7 +145,11 @@ export function findPiBinary(): string | undefined {
 /** `pi --version` output, or undefined when the binary cannot run. */
 export async function piVersion(binary: string): Promise<string | undefined> {
 	try {
-		const outcome = await runProcess(binary, ["--version"], { cwd: tmpdir(), env: process.env, timeoutMs: 30_000 });
+		const outcome = await runProcess(binary, ["--version"], {
+			cwd: tmpdir(),
+			env: process.env,
+			timeoutMs: 30_000,
+		});
 		if (outcome.exitCode !== 0 || outcome.timedOut) return undefined;
 		const text = outcome.stdout.toString("utf8").trim();
 		return text.length > 0 ? text : undefined;
@@ -148,62 +157,6 @@ export async function piVersion(binary: string): Promise<string | undefined> {
 		// A missing or non-executable binary is the documented skip condition, not a failure.
 		return undefined;
 	}
-}
-
-interface RunOptions {
-	cwd: string;
-	env: NodeJS.ProcessEnv;
-	timeoutMs: number;
-	/** Kill the whole process group on timeout, so background children cannot hold the pipes. */
-	killTree?: boolean;
-}
-
-function runProcess(command: string, args: string[], options: RunOptions): Promise<ProcessOutcome> {
-	return new Promise((resolve, reject) => {
-		const child = spawn(command, args, {
-			cwd: options.cwd,
-			env: options.env,
-			stdio: ["ignore", "pipe", "pipe"],
-			detached: options.killTree === true,
-		});
-		const stdout: Buffer[] = [];
-		const stderr: Buffer[] = [];
-		let timedOut = false;
-		let settled = false;
-		child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-		child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-		const timer = setTimeout(() => {
-			timedOut = true;
-			if (options.killTree === true && child.pid !== undefined) {
-				try {
-					process.kill(-child.pid, "SIGKILL");
-				} catch {
-					child.kill("SIGKILL");
-				}
-			} else {
-				child.kill("SIGKILL");
-			}
-		}, options.timeoutMs);
-		const settle = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			resolve({
-				exitCode,
-				signal,
-				timedOut,
-				stdout: Buffer.concat(stdout),
-				stderr: Buffer.concat(stderr),
-			});
-		};
-		child.once("error", (error: Error) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			reject(error);
-		});
-		child.once("close", (code, signal) => settle(code, signal));
-	});
 }
 
 function sha256(buffer: Buffer): string {
@@ -287,75 +240,47 @@ function groupCalls(records: readonly ProbeRecord[]): CallObservation[] {
 
 /** Run one fixture through the host and, in a second directory, through `/bin/bash -c`. */
 export async function runCase(binary: string, fixture: FixtureCase): Promise<CaseRun> {
-	const root = await mkdtemp(join(tmpdir(), `pi-spike-shell-${fixture.caseId}-`));
-	const piWorkDir = join(root, "pi");
-	const nativeWorkDir = join(root, "native");
-	const agentDir = join(root, "agent");
+	const created = makeScratch(`pi-spike-shell-${fixture.caseId}-`);
+	const root = created.root;
+	const piWorkDir = created.path("pi");
+	const nativeWorkDir = created.path("native");
+	const agentDir = created.path("agent");
 	for (const dir of [piWorkDir, nativeWorkDir, agentDir]) await mkdir(dir, { recursive: true });
 
-	const planPath = join(root, "plan.json");
-	const outPath = join(root, "observations.jsonl");
-	await writeFile(planPath, JSON.stringify(planFor(fixture)), "utf8");
-	await writeFile(outPath, "", "utf8");
-
-	const env: NodeJS.ProcessEnv = {
-		...process.env,
-		PI_SPIKE_PLAN: planPath,
-		PI_SPIKE_OUT: outPath,
-		PI_OFFLINE: "1",
-	};
+	const env: Record<string, string | undefined> = {};
 	if (fixture.unwritableTmp === true) {
-		const readOnly = join(root, "tmp-readonly");
+		const readOnly = created.path("tmp-readonly");
 		await mkdir(readOnly, { recursive: true });
 		await chmod(readOnly, 0o500);
 		env["TMPDIR"] = readOnly;
 	}
 
-	const host = await runProcess(
+	const { outPath, outcome: host } = await runTextHost({
 		binary,
-		[
-			"-e",
-			PROBE_EXTENSION,
-			"--agent-dir",
-			agentDir,
-			"--no-session",
-			"--no-mcp",
-			"--no-skills",
-			"--no-prompt-templates",
-			"--no-context-files",
-			"--no-themes",
-			"--offline",
-			"-na",
-			"--provider",
-			PROBE_PROVIDER,
-			"--model",
-			PROBE_MODEL,
-			"--tools",
-			"+codemode",
-			"-p",
-			"spike probe",
-			"--mode",
-			"text",
-		],
-		{ cwd: piWorkDir, env, timeoutMs: HOST_TIMEOUT_MS },
-	);
-
-	const raw = await readFile(outPath, "utf8");
-	const records = raw
-		.split("\n")
-		.filter((line) => line.trim().length > 0)
-		.map((line) => JSON.parse(line) as ProbeRecord);
+		probe: PROBE_EXTENSION,
+		plan: planFor(fixture),
+		planEnv: PLAN_ENV,
+		outEnv: OUT_ENV,
+		provider: { provider: PROBE_PROVIDER, model: PROBE_MODEL },
+		agentDir,
+		workDir: piWorkDir,
+		runDir: root,
+		prompt: "spike probe",
+		tools: "+codemode",
+		env,
+		timeoutMs: HOST_TIMEOUT_MS,
+	});
+	const records = readRecords<ProbeRecord>(outPath);
 
 	const nativeScript = baselineScript(fixture);
 	const nativeTimeoutMs = fixture.baselineTimeoutMs ?? 30_000;
 	const native =
 		nativeScript.length === 0
-			? { exitCode: 0, signal: null, timedOut: false, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
+			? { exitCode: 0, signal: null, timedOut: false, aborted: false, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
 			: await runProcess("/bin/bash", ["-c", nativeScript], {
 					cwd: nativeWorkDir,
 					env: { ...process.env },
 					timeoutMs: nativeTimeoutMs,
-					killTree: true,
 				});
 
 	return {
@@ -375,7 +300,7 @@ export async function runCase(binary: string, fixture: FixtureCase): Promise<Cas
 /** Remove the scratch root of a finished case run, and the spill files its fixtures made in the OS temp directory. */
 export async function disposeCaseRun(run: CaseRun): Promise<void> {
 	for (const path of spillPathsOf(run.records)) await rm(path, { force: true });
-	await rm(run.root, { recursive: true, force: true });
+	await removeRoot(run.root);
 }
 
 /** Host spill files this run created: only paths inside the OS temp directory that the host named. */

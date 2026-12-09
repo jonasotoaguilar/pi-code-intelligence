@@ -9,10 +9,14 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+import { assertTempPath, makeScratch, type Scratch } from "../support/host-harness.ts";
+
+export { assertTempPath, makeScratch, type Scratch };
 
 /** Default location of the reference checkout; `GENTLE_SHELL_ROOT` overrides it. */
 export const DEFAULT_GENTLE_SHELL_ROOT = join(homedir(), "dev", "upstream", "gentle-shell");
@@ -53,39 +57,6 @@ export function readGentleShellFile(relativePath: string): string {
 
 export function readGentleShellJson<T>(relativePath: string): T {
   return JSON.parse(readGentleShellFile(relativePath)) as T;
-}
-
-/** Refuses any external command whose cwd is not inside the OS temp directory. */
-export function assertTempPath(path: string): void {
-  const root = resolve(tmpdir());
-  const candidate = resolve(path);
-  assert.ok(
-    candidate === root || candidate.startsWith(`${root}/`),
-    `refusing to run an external tool outside the OS temp directory: ${candidate}`,
-  );
-}
-
-export interface Scratch {
-  root: string;
-  path(...segments: string[]): string;
-  dispose(): void;
-}
-
-/** A fresh temp root with a matching disposer; every path it hands out is asserted first. */
-export function makeScratch(prefix: string): Scratch {
-  const root = mkdtempSync(join(tmpdir(), prefix));
-  return {
-    root,
-    path(...segments: string[]): string {
-      const target = join(root, ...segments);
-      assertTempPath(target);
-      return target;
-    },
-    dispose(): void {
-      assertTempPath(root);
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
 }
 
 /**
