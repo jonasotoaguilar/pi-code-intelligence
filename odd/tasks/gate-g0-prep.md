@@ -30,3 +30,4 @@ Worktree: pi-code-intelligence-worktrees/foundation, branch feat/foundation. Con
 - L3: owner confirmed option A for arm B and delegated ordering ("puedes tomar decision tu, no pares"); T13 and T14 launched in parallel with disjoint surfaces; paid pilot still off.
 - L4: T13 review found the runner never indexes a cell worktree, so arm B would answer 'not initialized' and measure nothing; T15 fixes it (S1 requires wall time including index preparation).
 - L5: parent verification of the stabilization: 3 consecutive full integration runs green (137/137), 726 unit, boundaries 0; committed.
+- L6: SPIKE-07 verified by parent (42 spike cases, 179 integration x2 green, FTS5 confirmed on Node 22.23.4, scan of new files clean); committed e2bb291.
