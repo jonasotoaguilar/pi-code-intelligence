@@ -31,6 +31,13 @@ export interface ExploreBudgets {
   readonly lazyInitMs: number;
   /** Query terms looked up; a long natural-language query never fans out. */
   readonly maxTerms: number;
+  /** Knowledge resources one call may extract, after discovery returned their locations. */
+  readonly knowledgeCandidates: number;
+  /**
+   * Answer items reserved for each selected knowledge kind, so a pool of code matches can never
+   * outvote the documented constraint or configuration setting that was asked for.
+   */
+  readonly knowledgeSlots: number;
 }
 
 export const DEFAULT_EXPLORE_BUDGETS: ExploreBudgets = Object.freeze({
@@ -46,6 +53,8 @@ export const DEFAULT_EXPLORE_BUDGETS: ExploreBudgets = Object.freeze({
   deadlineMs: 30_000,
   lazyInitMs: 20_000,
   maxTerms: 2,
+  knowledgeCandidates: 3,
+  knowledgeSlots: 2,
 });
 
 /** Estimated model-visible tokens of one location line, when no source text is shown. */

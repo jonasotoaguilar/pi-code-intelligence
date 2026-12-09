@@ -1,4 +1,4 @@
-import type { ExploreItem, ExploreProviderReport, ExploreResult } from "../../../contracts/tools.ts";
+import type { ExploreGroup, ExploreItem, ExploreProviderReport, ExploreResult } from "../../../contracts/tools.ts";
 import { EXPLORE_EMPTY_STATEMENT } from "../../../contracts/tools.ts";
 
 /**
@@ -27,7 +27,7 @@ function location(item: ExploreItem): string {
   return `${item.relativePath}:${String(item.startLine)}-${String(item.endLine)}`;
 }
 
-function itemLine(item: ExploreItem): string {
+function itemLine(group: ExploreGroup, item: ExploreItem): string {
   const parts = [location(item)];
   if (item.symbol !== undefined) {
     parts.push(`— ${item.symbol}`);
@@ -38,7 +38,7 @@ function itemLine(item: ExploreItem): string {
   if (item.signature !== undefined && item.signature.length > 0) {
     parts.push(`— ${item.signature}`);
   }
-  let line = `${labelOf(item)}: ${parts.join(" ")}`;
+  let line = `${labelOf(group, item)}: ${parts.join(" ")}`;
   if (item.group === "test") {
     line += " (static match, not coverage)";
   }
@@ -55,8 +55,12 @@ const GROUP_PREFIX: Readonly<Record<ExploreItem["group"], string>> = {
   reference: "Reference",
 };
 
-function labelOf(item: ExploreItem): string {
-  return GROUP_PREFIX[item.group];
+function labelOf(group: ExploreGroup, item: ExploreItem): string {
+  // A knowledge pool carries its content kind in the group label (TOOL_CONTRACTS §2), so a
+  // documented constraint is never printed as generic code reference. Every other group keeps the
+  // stable shipped prefix, so a disabled capability never changes a rendered byte.
+  const knowledge = group.group === "reference" && group.label !== GROUP_PREFIX.reference;
+  return knowledge ? group.label : GROUP_PREFIX[item.group];
 }
 
 function snippetLines(item: ExploreItem): string[] {
@@ -103,7 +107,7 @@ export function formatExploreResult(result: ExploreResult): string {
   }
   for (const group of result.groups) {
     for (const item of group.items) {
-      lines.push(itemLine(item));
+      lines.push(itemLine(group, item));
       lines.push(...snippetLines(item));
       if (item.snippetTruncated === true) {
         lines.push("  … snippet truncated by the per-item line budget");

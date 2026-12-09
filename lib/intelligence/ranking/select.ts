@@ -1,5 +1,6 @@
 import type { ExploreGroupName } from "../../../contracts/tools.ts";
 import { bareSymbolName, type Candidate } from "../retrieval/candidates.ts";
+import type { KnowledgeKind } from "../retrieval/routing.ts";
 
 /**
  * Evidence grouping and selection (TECHNICAL_SPEC §3).
@@ -36,11 +37,19 @@ export interface SelectOptions {
   readonly perGroupLimit?: number;
   /** Lead with text evidence and fill with structural evidence after it (literal/path intent). */
   readonly textFirst?: boolean;
+  /**
+   * The selected knowledge kinds lead the answer, because the call asked for them: an explicit
+   * kind request reserves its items first. Without it they follow the code evidence and use the
+   * reserved slots the shaping step keeps for them.
+   */
+  readonly knowledgeFirst?: boolean;
 }
 
 export interface GroupedCandidate {
   readonly group: ExploreGroupName;
   readonly label: string;
+  /** Set when this bucket is a knowledge pool: the content kind its items were extracted as. */
+  readonly knowledge?: KnowledgeKind;
   readonly items: Candidate[];
 }
 
@@ -70,6 +79,21 @@ const GROUP_LABELS: Readonly<Record<ExploreGroupName, string>> = {
   test: "Test candidate",
   reference: "Reference",
 };
+
+/** TOOL_CONTRACTS §2: a non-code group label states the kind it carries. */
+const KNOWLEDGE_LABELS: Readonly<Record<KnowledgeKind, string>> = {
+  docs: "Documented constraint",
+  config: "Configuration",
+};
+
+const KNOWLEDGE_ORDER: readonly KnowledgeKind[] = ["docs", "config"];
+
+/** The knowledge pool a candidate belongs to; code candidates have none. */
+function knowledgeKindOf(candidate: Candidate): KnowledgeKind | undefined {
+  return candidate.contentKind === "docs" || candidate.contentKind === "config"
+    ? candidate.contentKind
+    : undefined;
+}
 
 const DECLARATION_KINDS: ReadonlySet<string> = new Set(["interface", "type", "enum", "trait"]);
 /** Graph nodes that locate a file or an import: evidence of a reference, not a definition. */
@@ -129,6 +153,12 @@ export function dedupeCandidates(candidates: readonly Candidate[]): Candidate[] 
     }
     if (overlapping.kind === "relation" && (candidate.kind === "symbol" || candidate.kind === "source")) {
       kept.push(candidate);
+      continue;
+    }
+    if (overlapping.kind === "text-match" && candidate.contentKind !== undefined) {
+      // A knowledge unit states its content kind and extraction provenance; the bare text hit it
+      // overlaps does not, so the same range is answered once, by the evidence that can be labelled.
+      kept[kept.indexOf(overlapping)] = candidate;
       continue;
     }
     // Otherwise the earlier, better-ranked candidate wins, as before.
@@ -263,8 +293,18 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
   const primaryLabel = bestQuality === undefined || bestQuality <= 1 ? GROUP_LABELS.primary : `${GROUP_LABELS.primary} (inexact match)`;
 
   const buckets = new Map<ExploreGroupName, Candidate[]>();
+  const knowledge = new Map<KnowledgeKind, Candidate[]>();
   for (const candidate of ordered) {
     const group = groupOf(candidate, primaryIds);
+    // Non-code evidence keeps its own pool whatever its path looks like, so its group label can
+    // state the kind it carries instead of a code path classification.
+    const kind = knowledgeKindOf(candidate);
+    if (kind !== undefined) {
+      const bucket = knowledge.get(kind) ?? [];
+      bucket.push(candidate);
+      knowledge.set(kind, bucket);
+      continue;
+    }
     const bucket = buckets.get(group) ?? [];
     bucket.push(candidate);
     buckets.set(group, bucket);
@@ -272,11 +312,9 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
 
   const dropped: string[] = [];
   const groups: GroupedCandidate[] = [];
-  const order = options.textFirst === true ? LEADING_TEXT_ORDER : GROUP_ORDER;
-  for (const group of order) {
-    const bucket = buckets.get(group);
-    if (bucket === undefined || bucket.length === 0) {
-      continue;
+  const push = (group: ExploreGroupName, label: string, bucket: readonly Candidate[], kind?: KnowledgeKind): void => {
+    if (bucket.length === 0) {
+      return;
     }
     const sorted = [...bucket].sort(
       (left, right) =>
@@ -290,7 +328,26 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
     for (const overflow of sorted.slice(perGroupLimit)) {
       dropped.push(overflow.id);
     }
-    groups.push({ group, label: group === "primary" ? primaryLabel : GROUP_LABELS[group], items });
+    groups.push({ group, label, ...(kind === undefined ? {} : { knowledge: kind }), items });
+  };
+  const pushKnowledge = (): void => {
+    for (const kind of KNOWLEDGE_ORDER) {
+      push("reference", KNOWLEDGE_LABELS[kind], knowledge.get(kind) ?? [], kind);
+    }
+  };
+  const order = options.textFirst === true ? LEADING_TEXT_ORDER : GROUP_ORDER;
+  for (const group of order) {
+    if (group === "reference") {
+      if (options.knowledgeFirst !== true) {
+        push(group, GROUP_LABELS[group], buckets.get(group) ?? []);
+        pushKnowledge();
+      } else {
+        pushKnowledge();
+        push(group, GROUP_LABELS[group], buckets.get(group) ?? []);
+      }
+      continue;
+    }
+    push(group, group === "primary" ? primaryLabel : GROUP_LABELS[group], buckets.get(group) ?? []);
   }
   return { groups, dropped };
 }

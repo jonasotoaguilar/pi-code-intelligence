@@ -1,9 +1,10 @@
 import { relative } from "node:path";
 
 import type { Evidence, Outcome, StaleLocation } from "../../../contracts/evidence.ts";
-import type { StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
+import type { KnowledgeProvider, StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type {
+  ExploreContent,
   ExploreGroup,
   ExploreItem,
   ExploreProviderReport,
@@ -16,6 +17,8 @@ import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
+import { retrieveKnowledge } from "./knowledge.ts";
+import { KNOWLEDGE_PROVIDER_NAME, contentKindLabel, routeContent } from "./routing.ts";
 import { selectEvidence } from "./selection.ts";
 
 /**
@@ -33,6 +36,8 @@ export const TEXTUAL_PROVIDER_NAME = "ripgrep";
 export interface ExploreRetrievalDeps {
   readonly structural?: StructuralProvider;
   readonly textual?: TextSearchProvider;
+  /** Composed only while knowledge retrieval is enabled; absent means the kinds cannot answer. */
+  readonly knowledge?: KnowledgeProvider;
   /** True when the composed structural provider may create an index lazily. */
   readonly lazyIndex?: boolean;
   /** Bound of that lazy creation, for the limitation text. */
@@ -44,6 +49,11 @@ export interface ExploreRetrievalDeps {
 export interface ExploreRequest {
   readonly query: string;
   readonly scope?: string;
+  /**
+   * The optional content selector. Absent is the shipped call: code evidence only, no knowledge
+   * provider is reached and no knowledge state is reported, so the result stays what it was.
+   */
+  readonly content?: ExploreContent;
   readonly ctx: RequestContext;
 }
 
@@ -128,7 +138,8 @@ function terminalMessage(outcome: Outcome<unknown>): string | undefined {
 }
 
 function setProvider(state: State, report: ExploreProviderReport): void {
-  const existing = state.providers.findIndex((provider) => provider.role === report.role);
+  // One report per provider name: the knowledge pool is a third provider, not a role override.
+  const existing = state.providers.findIndex((provider) => provider.name === report.name);
   const next = report;
   if (existing === -1) {
     state.providers.push(next);
@@ -159,6 +170,7 @@ function candidateFrom(
     confidence: evidence.confidence,
     freshness: evidence.freshness,
     contentHash: ref.contentHash,
+    ...(ref.contentKind === undefined ? {} : { contentKind: ref.contentKind }),
     rank,
     depth,
   } as const;
@@ -194,6 +206,11 @@ function candidateFrom(
       };
     case "text-match":
       return { ...base, kind: "text-match", preview: evidence.preview };
+    // A knowledge extraction keeps its unit in the ref and its kind in the pool: the item is a
+    // location with provenance, so it reuses the source shape without claiming to be code.
+    case "document-section":
+    case "configuration":
+      return { ...base, kind: "source" };
     default:
       return undefined;
   }
@@ -292,6 +309,15 @@ export async function retrieveExploration(
   const now = deps.now ?? Date.now;
   const state = emptyState();
   const intent = resolveIntent(request.query);
+  // The selector decides which providers this call may reach before anything is asked. Absent, it
+  // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
+  const routing = routeContent(intent, request.content, budgets.maxTerms);
+  const structuralProvider = routing.structural ? deps.structural : undefined;
+  const textualProvider = routing.textual ? deps.textual : undefined;
+  /** Shown when a composed provider was not asked, so a narrowed call is never a silent skip. */
+  const restricted = `content=${routing.selection} restricted this call to ${contentKindLabel(
+    routing.kinds,
+  )} evidence`;
   const startedAt = now();
   const deadlineAt = startedAt + Math.min(request.ctx.deadlineMs, budgets.deadlineMs);
   const remaining = (): number => deadlineAt - now();
@@ -329,15 +355,16 @@ export async function retrieveExploration(
 
     // ---- structural -------------------------------------------------------
     let structuralUsable = false;
-    if (deps.structural === undefined) {
+    if (structuralProvider === undefined) {
       setProvider(state, {
         name: STRUCTURAL_PROVIDER_NAME,
         role: "structural",
         status: "skipped",
-        detail: "no structural provider is composed",
+        detail:
+          deps.structural === undefined ? "no structural provider is composed" : restricted,
       });
     } else {
-      const structural = deps.structural;
+      const structural = structuralProvider;
       const opened = await safeCall(() => structural.open(phaseContext()));
       if (opened.status === "failed") {
         setProvider(state, {
@@ -414,8 +441,8 @@ export async function retrieveExploration(
       return finish("cancelled", "the call was cancelled during structural retrieval");
     }
 
-    if (structuralUsable && deps.structural !== undefined && wantsStructural(intent)) {
-      const structural = deps.structural;
+    if (structuralUsable && structuralProvider !== undefined && wantsStructural(intent)) {
+      const structural = structuralProvider;
       let asked = 0;
       let found = 0;
       let terminal = false;
@@ -531,12 +558,12 @@ export async function retrieveExploration(
       intent.mode !== "structural" ||
       !structuralUsable ||
       !definesQueriedTerm([...state.candidates.values()], structuralLookupTerms(intent));
-    if (deps.textual === undefined) {
+    if (textualProvider === undefined) {
       setProvider(state, {
         name: TEXTUAL_PROVIDER_NAME,
         role: "textual",
         status: "skipped",
-        detail: "no textual provider is composed",
+        detail: deps.textual === undefined ? "no textual provider is composed" : restricted,
       });
     } else if (!wantsText) {
       setProvider(state, {
@@ -549,7 +576,7 @@ export async function retrieveExploration(
       if (intent.mode === "structural" && !structuralUsable) {
         state.limits.push("text-fallback:structural-unavailable");
       }
-      const textual = deps.textual;
+      const textual = textualProvider;
       let asked = 0;
       let found = 0;
       let terminal = false;
@@ -641,8 +668,64 @@ export async function retrieveExploration(
       }
     }
 
+    // ---- knowledge --------------------------------------------------------
+    // Documentation and configuration are their own candidate pool beside the code pools. The
+    // selector decided whether this call may reach them; each provider state is reported next to
+    // that decision, and a call without the selector reports nothing here at all.
+    if (request.content !== undefined) {
+      if (deps.knowledge === undefined || !routing.knowledge) {
+        setProvider(state, {
+          name: KNOWLEDGE_PROVIDER_NAME,
+          role: "textual",
+          status: "skipped",
+          detail: `${routing.decision.step}: ${routing.decision.reason}`,
+        });
+        if (routing.knowledge) {
+          state.limits.push("knowledge-provider-missing");
+          state.unresolved.push(
+            "the knowledge provider is not composed; documentation and configuration were not searched",
+          );
+        }
+      } else {
+        const pool = await retrieveKnowledge({
+          provider: deps.knowledge,
+          routing,
+          ctx,
+          budgets,
+          remaining,
+          ...(scopePrefix === undefined ? {} : { scope: scopePrefix }),
+        });
+        if (pool.status === "cancelled") {
+          return finish("cancelled", "the call was cancelled during knowledge retrieval");
+        }
+        for (const limit of pool.pool.limits) {
+          state.limits.push(limit);
+        }
+        for (const entry of pool.pool.unresolved) {
+          state.unresolved.push(entry);
+        }
+        setProvider(state, pool.pool.report);
+        const ids = collectEvidence(state, pool.pool.items, KNOWLEDGE_PROVIDER_NAME, "extract", 0);
+        if (ids.length > 0) {
+          state.lists.push({ source: `${KNOWLEDGE_PROVIDER_NAME}:${routing.terms.join(" ")}`, ids });
+        }
+      }
+    }
+
+    if (request.ctx.signal.aborted) {
+      return finish("cancelled", "the call was cancelled before expansion");
+    }
+
     // ---- bounded expansion ------------------------------------------------
-    const expanded = await expand(deps, ctx, phaseContext, state, intent, budgets, remaining);
+    const expanded = await expand(
+      { ...deps, structural: structuralProvider },
+      ctx,
+      phaseContext,
+      state,
+      intent,
+      budgets,
+      remaining,
+    );
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
     }
@@ -705,7 +788,15 @@ export async function retrieveExploration(
       primarySlots: budgets.primarySlots,
       perGroupLimit: budgets.perGroupLimit,
       textFirst: textLeading,
+      knowledgeFirst: routing.knowledgeFirst,
     });
+    // A per-kind reservation, so a pool of code matches can never consume the whole answer when the
+    // call asked for documentation or configuration. Reserved items are never displaced.
+    const reserved = selection.groups.reduce(
+      (count, group) =>
+        group.knowledge === undefined ? count : count + Math.min(group.items.length, budgets.knowledgeSlots),
+      0,
+    );
 
     let estimated = 0;
     let shown = 0;
@@ -714,11 +805,12 @@ export async function retrieveExploration(
     let stop = false;
     for (const group of selection.groups) {
       const items: ExploreItem[] = [];
+      const itemLimit =
+        group.knowledge === undefined ? Math.max(shown, budgets.maxItems - reserved) : budgets.maxItems;
       for (const candidate of group.items) {
-        if (shown >= budgets.maxItems) {
+        if (shown >= itemLimit) {
           state.truncated = true;
           state.limits.push(`item-budget:${String(budgets.maxItems)}`);
-          stop = true;
           break;
         }
         let snippet: string | undefined;
