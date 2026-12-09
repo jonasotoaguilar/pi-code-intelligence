@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
+import type { ResultDelta } from "../../../contracts/comparison.ts";
 import type {
+  ResultDeltaRecord,
+  ResultDeltaRepository,
   SessionRepository,
   StorageScope,
   TelemetryRepository,
@@ -15,6 +18,7 @@ import type {
 } from "../../../contracts/ports.ts";
 import { openDatabase } from "../../../lib/storage/sqlite/database.ts";
 import { migrate } from "../../../lib/storage/sqlite/migrations.ts";
+import { createResultDeltaRepository } from "../../../lib/storage/repositories/deltas.ts";
 import { createLeaseRepository } from "../../../lib/storage/repositories/leases.ts";
 import { createSessionRepository } from "../../../lib/storage/repositories/sessions.ts";
 import { createTelemetryRepository } from "../../../lib/storage/repositories/telemetry.ts";
@@ -54,6 +58,7 @@ export interface TestStores {
   workspaces: WorkspaceRepository;
   sessions: SessionRepository;
   toolResults: ToolResultRepository;
+  deltas: ResultDeltaRepository;
   telemetry: TelemetryRepository;
   leases: WorkspaceLeaseRepository;
 }
@@ -65,6 +70,7 @@ export function openTestStores(root: TempRoot): TestStores {
     workspaces: createWorkspaceRepository(db),
     sessions: createSessionRepository(db),
     toolResults: createToolResultRepository(db),
+    deltas: createResultDeltaRepository(db),
     telemetry: createTelemetryRepository(db),
     leases: createLeaseRepository(db),
   };
@@ -143,4 +149,39 @@ export function toolResultRecord(
     receivedAt: new Date(0).toISOString(),
     ...overrides,
   };
+}
+
+/** A delta row with the shape the comparator produces for a changed operation. */
+export function resultDeltaRecord(
+  scope: TestScope,
+  overrides: Partial<ResultDeltaRecord> = {},
+): ResultDeltaRecord {
+  return {
+    id: "rd-1",
+    scope: storageScope(scope),
+    branchId: scope.branchId,
+    operationHash: "0".repeat(64),
+    snapshotId: "tr-1",
+    delta: {
+      state: "changed",
+      changes: ["items-added"],
+      total: 8,
+      added: 2,
+      removed: 0,
+      modified: 0,
+      unchanged: 6,
+      outsideWindow: 2,
+      completeness: "complete",
+    },
+    createdAt: new Date(0).toISOString(),
+    ...overrides,
+  };
+}
+
+export function deltaInput(
+  scope: TestScope,
+  delta: Partial<ResultDelta>,
+): ResultDeltaRecord {
+  const base = resultDeltaRecord(scope);
+  return { ...base, delta: { ...base.delta, ...delta } };
 }

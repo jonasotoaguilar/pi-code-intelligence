@@ -19,7 +19,7 @@ Rules that apply to every contract below:
 - **Opaque, scoped, versioned IDs.** All IDs are opaque, scoped and versioned.
 - **Host-independent.** Keep these contracts host-independent; never use Pi types in core contracts.
 - **No secrets by default.** Never persist secrets by default.
-- **Where the types live.** `contracts/evidence.ts` holds the evidence types and `contracts/ports.ts` the provider and storage ports; the knowledge provider (`KnowledgeProvider` below) is P1 and not implemented yet.
+- **Where the types live.** `contracts/evidence.ts` holds the evidence types, `contracts/ports.ts` the provider and storage ports, and `contracts/comparison.ts` the semantic-delta vocabulary; the knowledge provider (`KnowledgeProvider` below) is P1 and not implemented yet. The operation fingerprint itself is `lib/output/fingerprint.ts` (`OperationFingerprint`), because its adapter domain is the output engine's.
 - **Requirement IDs.** `E-12` is defined in [PRD section 5](../PRD.md#5-functional-requirements); P1 and EXP follow the [PRD release policy](../PRD.md#4-release-policy).
 
 ## Contents
@@ -210,9 +210,16 @@ interface ToolResultSnapshot {
 }
 interface ResultDelta {
   id: string; snapshotId: string; baselineId?: string;
-  state: "full" | "unchanged" | "changed" | "reused";
-  total?: number; added?: number; removed?: number; modified?: number; unchanged?: number;
-  // Typed changes include ordering/window semantics and previous/current records.
+  // As implemented in `contracts/comparison.ts` and produced by `lib/output/comparison.ts`:
+  // `full` and `reused` belong to the no-baseline and deduplication paths (O05/O06) and are not
+  // produced yet, and `unknown` was added because an exact comparison that cannot be proven must
+  // not read as `unchanged`.
+  state: "unchanged" | "changed" | "unknown";
+  changes: readonly DeltaChangeKind[]; // every observed change, not one exclusive label
+  reason?: "fingerprint-mismatch" | "record-kind-mismatch" | "format-mismatch" | "capture-not-exhaustive";
+  total?: number; added: number; removed: number; modified: number; unchanged: number;
+  // A full git log window explains departures instead of implying deletion.
+  outsideWindow?: number;
   completeness: "complete" | "partial" | "unknown";
 }
 interface ContextVisibility {
@@ -236,7 +243,7 @@ Rules for provider outcomes:
 
 ## 2. Storage schema and indexes
 
-Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs`, `telemetry_events` and `leases` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
+Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs`, `telemetry_events`, `leases` and (migration 3) `result_deltas` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
 
 | Table | Key / indexes | Purpose |
 |---|---|---|
@@ -248,7 +255,7 @@ Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/
 | task_contexts | session + task | authorized task metadata, bounded retention |
 | operations | operation hash, workspace/session/branch | comparison domain |
 | tool_results | id, operation+time, call ID | execution, capture/completeness, blob refs |
-| result_deltas | id, snapshot, baseline | semantic diff and chain |
+| result_deltas | id (unique), workspace+session+branch+operation+insertion order; snapshot, baseline | semantic diff and chain; counters, change kinds and completeness only, because the current normalized record is already stored with the current `tool_results` row |
 | source_references | workspace+path+hash+range | exact evidence anchors |
 | evidence_resources | id, workspace+revision | typed evidence cache; also holds `document-section` and `configuration` evidence with their `ExtractedUnit` metadata, so no parallel document registry exists |
 | context_visibility | session+branch+resource+epoch | observed delivery state |
@@ -292,6 +299,16 @@ Rules for storage:
 - Duplicate identity for non-code evidence is (workspace, resource hash, span, unit). The same path in another worktree is different evidence even with an identical hash, because its retrieval scope and coverage differ. Same hash plus same span plus same heading ancestry or property path is the same excerpt; that is the only condition under which repeating it may be avoided, and only when the earlier delivery is current and actually visible.
 - A documentation-versus-code disagreement is recorded as two verified references plus a conflict marker. No field stores a resolved winner, and no adapter may synthesize one.
 - `unknown` and `mixed` content kinds are valid outcomes and are never coerced into `docs` or `config` to make a query succeed. An `unsupported` extraction is preferable to a guessed structure.
+
+### 3.4 Operation fingerprints and semantic deltas
+
+Implemented by `lib/output/fingerprint.ts` (fingerprint rule), `lib/output/comparison.ts` (per-adapter comparison) and `lib/storage/repositories/deltas.ts` (storage). Two captures are comparable only when they belong to the same operation, which is decided by one SHA-256 over a canonical descriptor; the raw argument text is hashed and discarded, never stored or returned. The descriptor is: fingerprint and adapter-normalization versions, workspace (worktree), branch, session, tool name, comparison adapter, the actual cwd, and the command.
+
+- **Normalize only proven equivalences.** The existing conservative classifier (`lib/shell/classification.ts`) is the only tokenizer: it accepts one simple command only when every word is plain or quoted text and no construct could change which program runs or what it receives, and it already dequotes words and collapses whitespace. `'--oneline'`, `"--oneline"` and `--oneline` are therefore the same word. For any other shape (pipeline, list, mixed, opaque) the exact command bytes are the comparison domain.
+- **Paths are written workspace-relative.** A path word (absolute, `.`/`..`, dot-prefixed or containing `/`, never a flag or a URL) that resolves inside the workspace root becomes root-relative, so `/repo/src/a.ts` and `./src/a.ts` from that root are the same argument. A path resolving outside the root, and a relative path when the reported cwd is not absolute, keeps its exact spelling: a sibling worktree prefix stays a different operation.
+- **Everything else is exact.** Flag spelling (`-8` vs `--max-count=8`), argument order, an unrecognized command and the cwd itself are never rewritten. Bumping `FINGERPRINT_ADAPTER_VERSION` (or `FINGERPRINT_VERSION`) makes earlier stored fingerprints non-matching instead of wrong.
+- **Deviation from the proposed `OperationKey`:** the implemented type is `{ hash, basis, adapter? }` with `basis` stating `normalized-arguments` or `exact-command`. `operation`/`argsHash`/`scopeHash`/`environmentHash` are not separate stored columns because the descriptor is hashed whole, and no caller may read the raw arguments back.
+- **Comparison stays conservative.** A delta is compared only within one fingerprint, one record kind (and one runner format inside the JS test family) and two exhaustive captures; otherwise it is `unknown` with a reason and zero counters. Items are matched by a stable semantic key per adapter — commit id, status path, match `path:line:column`, diagnostic id, failing test `file`+`name` — so a moved item is an add plus a remove and changed content under the same identity is a modification. Order is reported only when both captures hold exactly the same items. A full `git log` window explains at most one departure per arrival and reports it as `outsideWindow` instead of a removal; a departure the window cannot explain is `removed`, which is still not a claim that history was rewritten.
 
 ## 4. Shell observations
 
