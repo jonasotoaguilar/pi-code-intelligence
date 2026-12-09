@@ -6,6 +6,8 @@ This repository holds the specification and the TypeScript package for a native 
 
 ## Start here
 
+Not sure which one to open? [docs/README.md](docs/README.md) maps each question to its document.
+
 | Document | Purpose |
 |---|---|
 | [PRD.md](PRD.md) | Authoritative product goals, scope, functional requirements, acceptance criteria and release policy. |
