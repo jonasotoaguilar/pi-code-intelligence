@@ -21,6 +21,7 @@
     "lib/",
     "contracts/",
     "assets/",
+    "docs/README.md",
     "docs/ARCHITECTURE.md",
     "docs/SHELL_EXECUTION.md",
     "docs/TECHNICAL_SPEC.md",

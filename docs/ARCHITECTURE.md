@@ -246,7 +246,7 @@ Use a single explicit manifest entry to prevent helpers from being interpreted a
   "type": "module",
   "keywords": ["pi-package", "pi-coding-agent"],
   "pi": { "extensions": ["./extensions/index.ts"] },
-  "files": ["extensions/", "lib/", "contracts/", "assets/", "docs/ARCHITECTURE.md", "docs/SHELL_EXECUTION.md", "docs/TECHNICAL_SPEC.md", "docs/METHODOLOGY.md", "docs/IMPLEMENTATION_PLAN.md", "docs/BENCHMARKS.md", "docs/adrs/", "PRD.md", "README.md", "LICENSE"],
+  "files": ["extensions/", "lib/", "contracts/", "assets/", "docs/README.md", "docs/ARCHITECTURE.md", "docs/SHELL_EXECUTION.md", "docs/TECHNICAL_SPEC.md", "docs/METHODOLOGY.md", "docs/IMPLEMENTATION_PLAN.md", "docs/BENCHMARKS.md", "docs/adrs/", "PRD.md", "README.md", "LICENSE"],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test --experimental-strip-types tests/**/*.test.ts"
