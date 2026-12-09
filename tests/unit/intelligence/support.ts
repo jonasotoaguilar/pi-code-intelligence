@@ -6,14 +6,19 @@ import { dirname, join } from "node:path";
 import type {
   Evidence,
   EvidenceOutcome,
+  EvidenceResult,
+  ExtractRequest,
   IndexStatus,
+  Outcome,
   ProviderOpenResult,
   RelationQuery,
+  ResourceCandidate,
+  ResourceQuery,
   SourceRef,
   SymbolQuery,
   TextSearchQuery,
 } from "../../../contracts/evidence.ts";
-import type { StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
+import type { KnowledgeProvider, StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 
 /**
@@ -239,6 +244,62 @@ export function fakeTextual(
     async search(_ctx, query) {
       searches.push(query);
       return handler(query);
+    },
+    async close() {},
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Knowledge provider double                                                  */
+/* -------------------------------------------------------------------------- */
+
+export type KnowledgeDiscover = (
+  query: ResourceQuery,
+) => Outcome<EvidenceResult<ResourceCandidate>> | Promise<Outcome<EvidenceResult<ResourceCandidate>>>;
+
+export interface KnowledgeScript {
+  discover?: KnowledgeDiscover;
+  extract?: (request: ExtractRequest) => EvidenceOutcome;
+}
+
+export interface RecordingKnowledge extends KnowledgeProvider {
+  /** Every discovery query the pipeline asked for; empty proves the provider was never reached. */
+  readonly discovers: ResourceQuery[];
+  /** Every extraction request, in call order. */
+  readonly extracts: ExtractRequest[];
+}
+
+const NO_RESOURCES: Outcome<EvidenceResult<ResourceCandidate>> = {
+  status: "no-matches",
+  value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] },
+};
+
+const NO_UNITS: EvidenceOutcome = {
+  status: "no-matches",
+  value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] },
+};
+
+/** A scripted knowledge provider that records what the pipeline asked it, like the others here. */
+export function fakeKnowledge(script: KnowledgeScript = {}): RecordingKnowledge {
+  const discovers: ResourceQuery[] = [];
+  const extracts: ExtractRequest[] = [];
+  return {
+    discovers,
+    extracts,
+    capabilities: () => ({
+      kinds: ["docs", "config"],
+      structuredFormats: ["markdown", "json", "yaml", "toml"],
+      lineFallback: true,
+      cancellation: true,
+      index: false,
+    }),
+    async discover(_ctx, query) {
+      discovers.push(query);
+      return await (script.discover?.(query) ?? NO_RESOURCES);
+    },
+    async extract(_ctx, request) {
+      extracts.push(request);
+      return script.extract?.(request) ?? NO_UNITS;
     },
     async close() {},
   };

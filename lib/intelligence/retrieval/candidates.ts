@@ -1,4 +1,4 @@
-import type { Confidence, Freshness } from "../../../contracts/evidence.ts";
+import type { Confidence, ContentKind, Freshness } from "../../../contracts/evidence.ts";
 import type { ExploreItemKind } from "../../../contracts/tools.ts";
 
 /**
@@ -31,6 +31,11 @@ export interface Candidate {
   readonly confidence: Confidence;
   readonly freshness: Freshness;
   readonly contentHash: string;
+  /**
+   * Content kind of a non-code candidate; absent means code, exactly as an absent `contentKind`
+   * on a source ref does. It selects the candidate's own pool and group label, nothing else.
+   */
+  readonly contentKind?: ContentKind;
   /** Zero-based rank inside the provider list this candidate came from. */
   readonly rank: number;
   /** Position in the fused order; when present it drives display order across providers. */

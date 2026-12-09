@@ -4,6 +4,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
+import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
@@ -463,12 +464,16 @@ function explorePlan(
   if (read.status === "unknown") {
     return { status: "denied", denial: { code: "authorization-unknown", reason: read.detail } };
   }
+  // Documentation and configuration are composed only while their own flag is on: with it off no
+  // provider is constructed, no discovery runs and the published surface stays the shipped one.
+  const knowledge = state.config.features.knowledgeRetrieval === true ? createKnowledgeProvider() : undefined;
   return {
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
       structural: structuralProviders(state),
       textual: textualProviders(state.config),
+      ...(knowledge === undefined ? {} : { knowledge }),
       lazyIndex: true,
       lazyIndexMs: EXPLORE_LAZY_INDEX_MS,
     },
@@ -549,6 +554,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           authorization: () => explorePlan(box.state, pi),
           telemetry: () => box.state.telemetry,
+          // The selector is part of this tool's own registration, so it is decided here.
+          knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
         }).registered;
       }
       if (box.state.config.prompts.enabled && !promptHookRegistered) {

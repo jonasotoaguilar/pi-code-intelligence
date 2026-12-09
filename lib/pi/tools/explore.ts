@@ -1,12 +1,13 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
-import type { StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
+import type { KnowledgeProvider, StructuralProvider, TextSearchProvider } from "../../../contracts/ports.ts";
 import {
-  EXPLORE_TOOL_DESCRIPTION,
   EXPLORE_TOOL_NAME,
   ExploreInputSchema,
   ExploreResultSchema,
+  exploreToolSurface,
   type ExploreInput,
+  type ExploreInputWithContent,
   type ExploreResult,
 } from "../../../contracts/tools.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
@@ -32,11 +33,19 @@ export const EXPLORE_TOOL_LABEL = "Explore";
 export interface ExploreProviderBundle {
   readonly structural?: StructuralProvider;
   readonly textual?: TextSearchProvider;
+  /** Composed only while `features.knowledgeRetrieval` is on; absent means code evidence only. */
+  readonly knowledge?: KnowledgeProvider;
   readonly lazyIndex?: boolean;
   readonly lazyIndexMs?: number;
 }
 
 export interface ExploreToolDeps {
+  /**
+   * Set from `features.knowledgeRetrieval` when the tool is registered. It decides the published
+   * surface: with it off, the shipped description and input schema are registered unchanged and an
+   * unexpected `content` argument is ignored, so no provider and no result byte changes.
+   */
+  knowledgeRetrieval?: boolean;
   /** Providers for one call, used only when the composition supplies no `authorization`. */
   providers?(): ExploreProviderBundle;
   /** Canonical workspace of the call cwd. */
@@ -246,11 +255,15 @@ export function createExploreTool(
   deps: ExploreToolDeps,
 ): ToolDefinition<typeof ExploreInputSchema, ExploreToolDetails> {
   const budgets = mergeBudgets(deps.budgets);
+  // The published surface is chosen once, at registration: with the flag off it is the shipped
+  // description and schema byte for byte, because tool metadata is part of the prompt prefix.
+  const surface = exploreToolSurface(deps.knowledgeRetrieval === true);
   return {
     name: EXPLORE_TOOL_NAME,
     label: EXPLORE_TOOL_LABEL,
-    description: EXPLORE_TOOL_DESCRIPTION,
-    parameters: ExploreInputSchema,
+    description: surface.description,
+    // The local type stays the shipped one; the selector is read through the gated schema below.
+    parameters: surface.parameters as typeof ExploreInputSchema,
     outputSchema: ExploreResultSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const toolContext = ctx as unknown as ToolSessionContext | undefined;
@@ -334,9 +347,17 @@ export function createExploreTool(
       recorder !== undefined && span !== undefined && span.recording
         ? { ...bundle, ...instrumentProviders(bundle, recorder, span) }
         : bundle;
+    // The selector exists only while the flag that registered this tool is on: a `content` argument
+    // that reaches a flag-off registration is ignored instead of narrowing the shipped call.
+    const content = deps.knowledgeRetrieval === true ? (params as ExploreInputWithContent).content : undefined;
     try {
       return await retrieveExploration(
-        { query: params.query, ...(params.scope === undefined ? {} : { scope: params.scope }), ctx: requestContext },
+        {
+          query: params.query,
+          ...(params.scope === undefined ? {} : { scope: params.scope }),
+          ...(content === undefined ? {} : { content }),
+          ctx: requestContext,
+        },
         { ...providers, budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
       );
     } finally {
