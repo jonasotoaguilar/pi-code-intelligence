@@ -1,7 +1,13 @@
 import { type Static, type TSchema } from "typebox";
 import Value from "typebox/value";
 
-import type { CommandRunner, StructuralProvider } from "../../contracts/ports.ts";
+import type {
+  CommandRunner,
+  LeaseOwner,
+  StorageScope,
+  StructuralProvider,
+  WorkspaceLeaseRepository,
+} from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
 import type {
   Evidence,
@@ -42,6 +48,8 @@ import {
 export const DEFAULT_STATUS_TIMEOUT_MS = 5_000;
 export const DEFAULT_QUERY_TIMEOUT_MS = 10_000;
 export const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
+/** A lease outlives the bounded step it protects, so a slow sync never lapses mid-flight. */
+export const DEFAULT_LEASE_TTL_MS = 120_000;
 
 /** Terminal outcomes, which are assignable to every `Outcome<T>`. */
 type TerminalOutcome = Extract<
@@ -57,6 +65,36 @@ type Preparation =
   | { readonly status: "usable"; readonly index: IndexStatus; readonly limits: readonly string[] }
   | { readonly status: "blocked"; readonly outcome: TerminalOutcome };
 
+/** The outcome of the guarded mutation region: prepared, blocked, or lease-skipped. */
+type Maintained =
+  | { readonly status: "prepared"; readonly index: IndexStatus; readonly limits: readonly string[] }
+  | { readonly status: "blocked"; readonly outcome: TerminalOutcome };
+
+/** The lease held for one operation; renewal is offered between bounded steps. */
+interface LeaseGuard {
+  /** Extends the live lease; returns the limit that explains a lost lease. */
+  renew(): string | undefined;
+}
+
+type GuardedRun<T> =
+  | { readonly status: "held"; readonly value: T }
+  | { readonly status: "skipped"; readonly reason: string };
+
+/**
+ * Cross-process coordination for index mutations.
+ *
+ * The workspace and session of each call come from its request context, so one provider
+ * serves every checkout of a session. Without this option the provider mutates the index
+ * uncoordinated, which is what every earlier release did.
+ */
+export interface CodegraphLeaseOptions {
+  readonly repository: WorkspaceLeaseRepository;
+  /** Process identity of the owner: two sessions in one process stay distinct owners. */
+  readonly processId: string;
+  /** Lease lifetime; defaults to `DEFAULT_LEASE_TTL_MS`, never below one bounded step. */
+  readonly ttlMs?: number;
+}
+
 export interface CodegraphProviderOptions {
   runner?: CommandRunner;
   binary?: string;
@@ -68,6 +106,8 @@ export interface CodegraphProviderOptions {
   syncBeforeQuery?: boolean;
   /** Allow `init` when the index is absent; defaults to false (report it instead). */
   allowLazyIndex?: boolean;
+  /** Coordinate index mutations through a workspace lease; absent means uncoordinated. */
+  lease?: CodegraphLeaseOptions;
 }
 
 function firstLine(text: string): string {
@@ -155,6 +195,9 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
   const syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
   const syncBeforeQuery = options.syncBeforeQuery ?? true;
   const allowLazyIndex = options.allowLazyIndex ?? false;
+  // A lease outlives every bounded step it protects: a mid-step lapse would let a second
+  // owner start before this one has finished. Renewal between steps extends it further.
+  const leaseTtlMs = Math.max(options.lease?.ttlMs ?? DEFAULT_LEASE_TTL_MS, syncTimeoutMs + statusTimeoutMs);
   let observed: ProviderCapabilities = {
     search: true,
     inspect: true,
@@ -231,29 +274,148 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
   }
 
   /**
-   * Decides whether the index may answer, and syncs once when it may not.
-   * A sync that fails, times out or leaves work pending becomes a limit on the
-   * evidence; it never blocks the answer.
+   * Runs one mutating step under the workspace lease.
+   *
+   * The lease is acquired before the step and released in `finally`, including when the
+   * step times out, is cancelled or the backend cannot spawn. A live lease held by another
+   * owner skips the step instead of writing the index concurrently. Without a configured
+   * lease the step runs exactly as before.
+   */
+  async function withIndexLease<T>(
+    ctx: RequestContext,
+    body: (guard: LeaseGuard) => Promise<T>,
+  ): Promise<GuardedRun<T>> {
+    const lease = options.lease;
+    if (lease === undefined) {
+      return { status: "held", value: await body({ renew: () => undefined }) };
+    }
+    const scope: StorageScope = { workspaceId: ctx.workspace.id, sessionId: ctx.sessionId };
+    const owner: LeaseOwner = { sessionId: ctx.sessionId, processId: lease.processId };
+    const acquired = lease.repository.acquire(scope, {
+      workspaceId: ctx.workspace.id,
+      owner,
+      ttlMs: leaseTtlMs,
+    });
+    if (acquired.status !== "found") {
+      return {
+        status: "skipped",
+        reason: acquired.status === "conflict" ? "lease-held" : `lease-${acquired.status}`,
+      };
+    }
+    try {
+      return {
+        status: "held",
+        value: await body({
+          renew(): string | undefined {
+            const renewed = lease.repository.renew(scope, {
+              workspaceId: ctx.workspace.id,
+              owner,
+              ttlMs: leaseTtlMs,
+            });
+            if (renewed.status === "found") {
+              return undefined;
+            }
+            return `lease-lost:${renewed.status === "conflict" ? "lease-held" : renewed.status}`;
+          },
+        }),
+      };
+    } finally {
+      // Releasing is owner-scoped: a lease already taken over by a newer owner stays theirs.
+      lease.repository.release(scope, { workspaceId: ctx.workspace.id, owner });
+    }
+  }
+
+  /** An honest terminal outcome for a mutation another owner's live lease prevented. */
+  function leaseRefusal(ctx: RequestContext, reason: string, index: IndexStatus): TerminalOutcome {
+    const pending = index.pendingChanges.added + index.pendingChanges.modified + index.pendingChanges.removed;
+    const state = index.initialized ? `state "${index.state}" with ${String(pending)} pending change(s)` : "not initialized";
+    const cause =
+      reason === "lease-held"
+        ? `another owner holds the workspace lease for ${ctx.workspace.root}`
+        : `the workspace lease for ${ctx.workspace.root} could not be acquired (${reason})`;
+    return {
+      status: "backend-failure",
+      reason: "lease-held",
+      detail: `${cause}; the index is ${state} and was not mutated`,
+    };
+  }
+
+  function missingIndex(detail: string): TerminalOutcome {
+    return { status: "backend-failure", reason: "missing-index", detail };
+  }
+
+  /** Limits that explain why a still-unusable index cannot answer fully. */
+  function unusableLimits(ctx: RequestContext, index: IndexStatus): readonly string[] {
+    if (isUsable(index)) {
+      return [];
+    }
+    const limits: string[] = [];
+    const pending = index.pendingChanges.added + index.pendingChanges.modified + index.pendingChanges.removed;
+    if (pending > 0) {
+      limits.push(`index-dirty:${pending}`);
+    }
+    if (index.state !== "ready") {
+      limits.push(`index-state:${index.state}`);
+    }
+    if (index.rebuildInProgress) {
+      limits.push(`rebuild-in-progress:${ctx.workspace.root}`);
+    }
+    return limits;
+  }
+
+  /**
+   * Creates the index when lazy indexing allows it, then syncs once when the index still
+   * cannot answer. Both steps mutate the index, so they run under the workspace lease; a
+   * sync that fails, times out or leaves work pending becomes a limit on the evidence and
+   * never blocks the answer, and a lease held elsewhere only skips the mutation.
    */
   async function prepare(ctx: RequestContext): Promise<Preparation> {
     const initial = await readStatus(ctx);
     if (initial.status !== "ok") {
       return { status: "blocked", outcome: initial };
     }
-    let index = initial.value;
+    if (isUsable(initial.value)) {
+      return { status: "usable", index: initial.value, limits: [] };
+    }
+    if (!initial.value.initialized && !allowLazyIndex) {
+      return {
+        status: "blocked",
+        outcome: missingIndex(
+          `CodeGraph index is not initialized for ${ctx.workspace.root}; run codegraph init or enable lazy indexing`,
+        ),
+      };
+    }
+
+    const maintained = await withIndexLease(ctx, (guard) => maintain(ctx, initial.value, guard));
+    if (maintained.status === "skipped") {
+      if (!initial.value.initialized) {
+        return { status: "blocked", outcome: leaseRefusal(ctx, maintained.reason, initial.value) };
+      }
+      // A dirty index still answers; the mutation this call skipped is a reported limit.
+      const limits = [`sync-skipped:${maintained.reason}`, ...unusableLimits(ctx, initial.value)];
+      return { status: "usable", index: initial.value, limits: [...new Set(limits)] };
+    }
+    if (maintained.value.status === "blocked") {
+      return { status: "blocked", outcome: maintained.value.outcome };
+    }
+    return {
+      status: "usable",
+      index: maintained.value.index,
+      limits: [...new Set(maintained.value.limits)],
+    };
+  }
+
+  /** One bounded mutation region: create the index if it is absent, then sync if unusable. */
+  async function maintain(
+    ctx: RequestContext,
+    initial: IndexStatus,
+    guard: LeaseGuard,
+  ): Promise<Maintained> {
+    let index = initial;
+    let created = false;
     const limits: string[] = [];
 
     if (!index.initialized) {
-      if (!allowLazyIndex) {
-        return {
-          status: "blocked",
-          outcome: {
-            status: "backend-failure",
-            reason: "missing-index",
-            detail: `CodeGraph index is not initialized for ${ctx.workspace.root}; run codegraph init or enable lazy indexing`,
-          },
-        };
-      }
       const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
       if (init.status !== "ok") {
         return { status: "blocked", outcome: init };
@@ -273,14 +435,11 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         return { status: "blocked", outcome: rechecked };
       }
       index = rechecked.value;
+      created = true;
       if (!index.initialized) {
         return {
           status: "blocked",
-          outcome: {
-            status: "backend-failure",
-            reason: "missing-index",
-            detail: `codegraph init did not initialize ${ctx.workspace.root}`,
-          },
+          outcome: missingIndex(`codegraph init did not initialize ${ctx.workspace.root}`),
         };
       }
     }
@@ -290,32 +449,28 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         limits.push(`rebuild-in-progress:${ctx.workspace.root}`);
       }
       if (syncBeforeQuery) {
-        const synced = await runSync(ctx);
-        if (synced.status !== "ok") {
-          limits.push(`sync-failed:${synced.status === "backend-failure" ? synced.reason : synced.status}`);
-        }
-        const rechecked = await readStatus(ctx);
-        if (rechecked.status === "ok") {
-          index = rechecked.value;
+        // The sync is a second bounded mutation: a slow init must not leave it unprotected,
+        // and a lease that cannot be extended is reported instead of writing anyway.
+        const lost = created ? guard.renew() : undefined;
+        if (lost !== undefined) {
+          limits.push(`sync-skipped:${lost}`);
         } else {
-          limits.push(`status-unavailable:${rechecked.status}`);
+          const synced = await runSync(ctx);
+          if (synced.status !== "ok") {
+            limits.push(`sync-failed:${synced.status === "backend-failure" ? synced.reason : synced.status}`);
+          }
+          const rechecked = await readStatus(ctx);
+          if (rechecked.status === "ok") {
+            index = rechecked.value;
+          } else {
+            limits.push(`status-unavailable:${rechecked.status}`);
+          }
         }
       }
-      if (!isUsable(index)) {
-        const pending = index.pendingChanges.added + index.pendingChanges.modified + index.pendingChanges.removed;
-        if (pending > 0) {
-          limits.push(`index-dirty:${pending}`);
-        }
-        if (index.state !== "ready") {
-          limits.push(`index-state:${index.state}`);
-        }
-        if (index.rebuildInProgress && !limits.some((limit) => limit.startsWith("rebuild-in-progress"))) {
-          limits.push(`rebuild-in-progress:${ctx.workspace.root}`);
-        }
-      }
+      limits.push(...unusableLimits(ctx, index));
     }
 
-    return { status: "usable", index, limits: [...new Set(limits)] };
+    return { status: "prepared", index, limits };
   }
 
   function generationOf(index: IndexStatus): string | undefined {
@@ -347,18 +502,29 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         if (!allowLazyIndex) {
           return { status: "missing", detail: `CodeGraph index is not initialized for ${ctx.workspace.root}` };
         }
-        const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
-        if (init.status !== "ok") {
-          return { status: "failed", detail: `codegraph init: ${init.status}` };
+        const warm = await withIndexLease(ctx, async (): Promise<ProviderOpenResult> => {
+          const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
+          if (init.status !== "ok") {
+            return { status: "failed", detail: `codegraph init: ${init.status}` };
+          }
+          if (init.exitCode !== 0) {
+            return { status: "failed", detail: firstLine(init.stderr) || `codegraph init exited with ${String(init.exitCode)}` };
+          }
+          const rechecked = await readStatus(ctx);
+          if (rechecked.status !== "ok") {
+            return { status: "failed", detail: `codegraph status after init: ${rechecked.status}` };
+          }
+          return { status: "ready", index: rechecked.value };
+        });
+        if (warm.status === "skipped") {
+          // Another owner is creating this index; report the state instead of racing it.
+          return {
+            status: "degraded",
+            index,
+            detail: `the workspace lease for ${ctx.workspace.root} is held elsewhere (${warm.reason}); lazy indexing was skipped`,
+          };
         }
-        if (init.exitCode !== 0) {
-          return { status: "failed", detail: firstLine(init.stderr) || `codegraph init exited with ${String(init.exitCode)}` };
-        }
-        const rechecked = await readStatus(ctx);
-        if (rechecked.status !== "ok") {
-          return { status: "failed", detail: `codegraph status after init: ${rechecked.status}` };
-        }
-        return { status: "ready", index: rechecked.value };
+        return warm.value;
       }
       switch (index.state) {
         case "ready":
@@ -707,24 +873,29 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         return before;
       }
       if (!before.value.initialized) {
+        return missingIndex(`CodeGraph index is not initialized for ${ctx.workspace.root}`);
+      }
+      type SyncStep =
+        | { readonly status: "ok"; readonly value: SyncResult }
+        | { readonly status: "failed"; readonly outcome: TerminalOutcome };
+      const synced = await withIndexLease(ctx, async (): Promise<SyncStep> => {
+        const run = await runSync(ctx);
+        if (run.status !== "ok") {
+          return { status: "failed", outcome: run };
+        }
+        const after = await readStatus(ctx);
+        if (after.status !== "ok") {
+          return { status: "failed", outcome: after };
+        }
         return {
-          status: "backend-failure",
-          reason: "missing-index",
-          detail: `CodeGraph index is not initialized for ${ctx.workspace.root}`,
+          status: "ok",
+          value: { pendingBefore: before.value.pendingChanges, pendingAfter: after.value.pendingChanges },
         };
+      });
+      if (synced.status === "skipped") {
+        return leaseRefusal(ctx, synced.reason, before.value);
       }
-      const synced = await runSync(ctx);
-      if (synced.status !== "ok") {
-        return synced;
-      }
-      const after = await readStatus(ctx);
-      if (after.status !== "ok") {
-        return after;
-      }
-      return {
-        status: "ok",
-        value: { pendingBefore: before.value.pendingChanges, pendingAfter: after.value.pendingChanges },
-      };
+      return synced.value.status === "ok" ? synced.value : synced.value.outcome;
     },
 
     async snapshot(_ctx: RequestContext): Promise<UnsupportedOutcome> {

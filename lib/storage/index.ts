@@ -1,5 +1,6 @@
 import type { BlobStoreImplementation } from "./blobs/store.ts";
 import { createBlobStore } from "./blobs/store.ts";
+import { createLeaseRepository } from "./repositories/leases.ts";
 import { createSessionRepository } from "./repositories/sessions.ts";
 import { createTelemetryRepository } from "./repositories/telemetry.ts";
 import { createToolResultRepository } from "./repositories/tool-results.ts";
@@ -76,6 +77,7 @@ export function openStorage(options: StorageOptions): OpenStorageResult {
     sessions: createSessionRepository(db),
     toolResults: createToolResultRepository(db),
     telemetry: createTelemetryRepository(db),
+    leases: createLeaseRepository(db),
     blobs,
     close(): void {
       db.close();

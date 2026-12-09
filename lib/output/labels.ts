@@ -32,6 +32,22 @@ export function filesTotals(counts: Counts): string {
   return `test files ${counts.total} total, ${counts.passed} passed, ${counts.failed} failed`;
 }
 
+export function errorTotals(errors: number): string {
+  return `errors ${errors}`;
+}
+
+export function matchesTotals(matches: number, files: number): string {
+  return `${matches} matches in ${files} files`;
+}
+
+/** One failing test, file or diagnostic, identified by everything the record actually holds. */
+export function failureIdentity(failure: { file?: string; name?: string }): string {
+  if (failure.file !== undefined && failure.name !== undefined) {
+    return `${failure.file} > ${failure.name}`;
+  }
+  return failure.file ?? failure.name ?? "";
+}
+
 /** `Partial: ...` is the required label for a capture that cannot support exhaustive totals. */
 export function partialLimitation(completeness: Completeness): string {
   const state = completeness === "partial" ? "capture is partial" : "capture completeness is unknown";

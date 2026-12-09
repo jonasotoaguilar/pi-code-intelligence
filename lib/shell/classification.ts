@@ -38,6 +38,13 @@ export type ClassificationReason =
   | "find-exec"
   | "parse-error";
 
+export interface CommandSegment {
+  startByte: number;
+  endByte: number;
+  /** Plain words of this top-level command segment. Hints only, like `candidateOperations`. */
+  words: readonly string[];
+}
+
 export interface ScriptClassification {
   shape: ScriptShape;
   reason: ClassificationReason;
@@ -47,6 +54,12 @@ export interface ScriptClassification {
   candidateOperations: readonly CandidateOperation[];
   /** Plain words of a single-command script; empty for every other shape. Hints only. */
   words: readonly string[];
+  /**
+   * The same top-level spans as `candidateOperations`, each with its own plain words, so a
+   * multi-command capture can be attributed per segment without re-parsing the script. Hints
+   * only: an alias or shell state may change what actually ran, and a segment may not have run.
+   */
+  segments: readonly CommandSegment[];
   limitations: readonly string[];
 }
 
@@ -96,7 +109,15 @@ function basename(word: string): string {
 }
 
 function opaque(reason: ClassificationReason, byteLength: number): ScriptClassification {
-  return { shape: "opaque", reason, byteLength, candidateOperations: [], words: [], limitations: [] };
+  return {
+    shape: "opaque",
+    reason,
+    byteLength,
+    candidateOperations: [],
+    words: [],
+    segments: [],
+    limitations: [],
+  };
 }
 
 export function classifyScript(command: string): ScriptClassification {
@@ -373,12 +394,19 @@ export function classifyScript(command: string): ScriptClassification {
     commandWord: (current.words[0] as Word).text,
   }));
 
+  const commandSegments: CommandSegment[] = segments.map((current) => ({
+    startByte: current.startByte,
+    endByte: current.endByte,
+    words: current.words.map((currentWord) => currentWord.text),
+  }));
+
   return {
     shape,
     reason: shape === "simple" ? "simple" : shape,
     byteLength,
     candidateOperations,
-    words: shape === "simple" ? segments[0]?.words.map((current) => current.text) ?? [] : [],
+    words: shape === "simple" ? commandSegments[0]?.words ?? [] : [],
+    segments: commandSegments,
     limitations: [HINT_LIMITATION],
   };
 }

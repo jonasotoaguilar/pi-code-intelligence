@@ -1,0 +1,3 @@
+./a.ts:2:const timeout = 2;
+./a.ts:3:// timeout again
+./b.ts:1:let b = timeout;

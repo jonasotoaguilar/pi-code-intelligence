@@ -45,6 +45,13 @@ export function parseGitStatus(input: AdapterInput): AdapterOutcome<NormalizedGi
         reason: `line does not start with two short-status columns: ${JSON.stringify(line.slice(0, 80))}`,
       };
     }
+    if (indexChar === " " && worktreeChar === " ") {
+      // git never prints an entry with no change in either column; such a line is other output.
+      return {
+        kind: "not-recognized",
+        reason: `line has no status change in either column: ${JSON.stringify(line.slice(0, 80))}`,
+      };
+    }
     if (line[2] !== " ") {
       return { kind: "not-recognized", reason: `short-status line has no space after the columns: ${JSON.stringify(line)}` };
     }

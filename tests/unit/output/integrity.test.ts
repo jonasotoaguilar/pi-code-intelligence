@@ -5,6 +5,8 @@ import { isOriginalPreserved, validateRenderedResult } from "../../../lib/output
 import { parseGitLog } from "../../../lib/output/adapters/git-log.ts";
 import { parseGitStatus } from "../../../lib/output/adapters/git-status.ts";
 import { parseVitestReport } from "../../../lib/output/adapters/vitest.ts";
+import { parseExactSearch } from "../../../lib/output/adapters/search.ts";
+import { parseTypeScriptDiagnostics } from "../../../lib/output/adapters/typescript.ts";
 import type {
   ExecutionOutcome,
   NormalizedGitLog,
@@ -12,7 +14,8 @@ import type {
   NormalizedTestReport,
   RenderedResult,
 } from "../../../contracts/results.ts";
-import { fixture, mulberry32 } from "./support.ts";
+import type { OutputRecord } from "../../../lib/output/adapters/records.ts";
+import { adapterFixture, fixture, mulberry32 } from "./support.ts";
 
 const exit = (code: number): ExecutionOutcome => ({
   executed: true,
@@ -49,7 +52,7 @@ const statusRecord = (): NormalizedGitStatus => {
   return outcome.record;
 };
 
-function rendered(record: NormalizedTestReport | NormalizedGitLog | NormalizedGitStatus, options: Partial<RenderOptions> = {}): RenderedResult {
+function rendered(record: OutputRecord, options: Partial<RenderOptions> = {}): RenderedResult {
   const execution = options.execution ?? exit(1);
   const completeness = options.completeness ?? "complete";
   const exhaustive = options.exhaustive ?? true;
@@ -254,5 +257,70 @@ describe("integrity under generated variations", () => {
       const dropped = tamper(result, (text) => text.replace(`${commits[0]?.id} ${commits[0]?.subject}\n`, ""));
       assert.ok(validateRenderedResult({ rendered: dropped, record, exhaustive: true }).length > 0);
     }
+  });
+});
+
+describe("validateRenderedResult: the O01 record kinds", () => {
+  const SEARCH = adapterFixture("exact-search/vimgrep.txt");
+  const TSC_ERRORS = adapterFixture("typescript/errors.txt");
+
+  const searchRecord = (): OutputRecord => {
+    const outcome = parseExactSearch({ outputText: SEARCH, hint: { words: ["rg", "--vimgrep"] } });
+    assert.equal(outcome.kind, "parsed");
+    if (outcome.kind !== "parsed") {
+      throw new Error("unreachable");
+    }
+    return outcome.record;
+  };
+  const tscRecord = (): OutputRecord => {
+    const outcome = parseTypeScriptDiagnostics({ outputText: TSC_ERRORS, hint: { words: ["tsc"] }, exitCode: 1 });
+    assert.equal(outcome.kind, "parsed");
+    if (outcome.kind !== "parsed") {
+      throw new Error("unreachable");
+    }
+    return outcome.record;
+  };
+
+  test("a well-formed search rendering passes", () => {
+    const record = searchRecord();
+    assert.deepEqual(
+      validateRenderedResult({ rendered: rendered(record, { execution: exit(0) }), record, exhaustive: true }),
+      [],
+    );
+  });
+
+  test("a dropped match is caught", () => {
+    const record = searchRecord();
+    const broken = tamper(rendered(record, { execution: exit(0) }), (text) =>
+      text.replace("  ./b.ts:1:9:let b = timeout;\n", ""),
+    );
+    const problems = validateRenderedResult({ rendered: broken, record, exhaustive: true });
+    assert.ok(problems.some((problem) => problem.includes("./b.ts")));
+  });
+
+  test("a matched column that changed is caught", () => {
+    const record = searchRecord();
+    const broken = tamper(rendered(record, { execution: exit(0) }), (text) =>
+      text.replace("./a.ts:2:7:", "./a.ts:2:8:"),
+    );
+    const problems = validateRenderedResult({ rendered: broken, record, exhaustive: true });
+    assert.ok(problems.some((problem) => problem.includes("./a.ts:2:7")));
+  });
+
+  test("a well-formed compiler rendering passes and a dropped diagnostic is caught", () => {
+    const record = tscRecord();
+    assert.deepEqual(validateRenderedResult({ rendered: rendered(record), record, exhaustive: true }), []);
+    const broken = tamper(rendered(record), (text) => text.replace("b.ts(1,14) TS2322\n", ""));
+    const problems = validateRenderedResult({ rendered: broken, record, exhaustive: true });
+    assert.ok(problems.some((problem) => problem.includes("b.ts(1,14)")));
+  });
+
+  test("an altered compiler message is caught", () => {
+    const record = tscRecord();
+    const broken = tamper(rendered(record), (text) =>
+      text.replace("Type 'number' is not assignable to type 'boolean'.", "Type 'number' is assignable to type 'boolean'."),
+    );
+    const problems = validateRenderedResult({ rendered: broken, record, exhaustive: true });
+    assert.ok(problems.some((problem) => problem.includes("b.ts(1,14)") || problem.includes("message")));
   });
 });

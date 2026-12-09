@@ -10,10 +10,12 @@ import type {
   TelemetryRepository,
   ToolResultRecord,
   ToolResultRepository,
+  WorkspaceLeaseRepository,
   WorkspaceRepository,
 } from "../../../contracts/ports.ts";
 import { openDatabase } from "../../../lib/storage/sqlite/database.ts";
 import { migrate } from "../../../lib/storage/sqlite/migrations.ts";
+import { createLeaseRepository } from "../../../lib/storage/repositories/leases.ts";
 import { createSessionRepository } from "../../../lib/storage/repositories/sessions.ts";
 import { createTelemetryRepository } from "../../../lib/storage/repositories/telemetry.ts";
 import { createToolResultRepository } from "../../../lib/storage/repositories/tool-results.ts";
@@ -53,6 +55,7 @@ export interface TestStores {
   sessions: SessionRepository;
   toolResults: ToolResultRepository;
   telemetry: TelemetryRepository;
+  leases: WorkspaceLeaseRepository;
 }
 
 export function openTestStores(root: TempRoot): TestStores {
@@ -63,6 +66,7 @@ export function openTestStores(root: TempRoot): TestStores {
     sessions: createSessionRepository(db),
     toolResults: createToolResultRepository(db),
     telemetry: createTelemetryRepository(db),
+    leases: createLeaseRepository(db),
   };
 }
 

@@ -3,7 +3,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_CONFIG, type Config } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
-import { createCodegraphProvider } from "../providers/codegraph.ts";
+import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
@@ -130,18 +130,35 @@ function projectTrusted(ctx: SessionContextLike): boolean {
 }
 
 /**
- * The structural provider is configured for the only automatic write `explore` may perform:
- * one lazy index creation inside its own bound. `syncMs` bounds that creation and later syncs.
+ * The workspace lease a session can hand its structural provider (W-02): the store's lease
+ * repository plus a stable owner — this session in this process. A session without an open store
+ * has nowhere to coordinate, so its provider stays unleased and behaves exactly as before.
  */
-function structuralProviders(config: Config): StructuralProvider | undefined {
-  if (config.providers.structural !== "codegraph") {
+function leaseOptions(state: SessionState): CodegraphLeaseOptions | undefined {
+  const store = state.store;
+  if (store === undefined) {
     return undefined;
   }
+  return { repository: store.storage.leases, processId: String(process.pid) };
+}
+
+/**
+ * The structural provider is configured for the only automatic write `explore` may perform:
+ * one lazy index creation inside its own bound. `syncMs` bounds that creation and later syncs.
+ * When a session store is open the creation and every later sync run under the workspace lease,
+ * so a second owner is refused through the reportable outcome instead of writing concurrently.
+ */
+function structuralProviders(state: SessionState): StructuralProvider | undefined {
+  if (state.config.providers.structural !== "codegraph") {
+    return undefined;
+  }
+  const lease = leaseOptions(state);
   return createCodegraphProvider({
     allowLazyIndex: true,
     syncTimeoutMs: EXPLORE_LAZY_INDEX_MS,
     statusTimeoutMs: 5_000,
     queryTimeoutMs: 10_000,
+    ...(lease === undefined ? {} : { lease }),
   });
 }
 
@@ -236,10 +253,14 @@ async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
   if (resolution.status !== "resolved") {
     return { enabled, provider: { status: "failed", detail: resolution.detail } };
   }
+  // The probe only reads status, so it takes no lease; the option is passed so the probe and the
+  // per-call provider always coordinate the same workspace through the same owner.
+  const lease = leaseOptions(state);
   const provider = createCodegraphProvider({
     allowLazyIndex: false,
     statusTimeoutMs: DOCTOR_STATUS_TIMEOUT_MS,
     syncBeforeQuery: false,
+    ...(lease === undefined ? {} : { lease }),
   });
   const controller = new AbortController();
   try {
@@ -319,7 +340,7 @@ function explorePlan(
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
-      structural: structuralProviders(state.config),
+      structural: structuralProviders(state),
       textual: textualProviders(state.config),
       lazyIndex: true,
       lazyIndexMs: EXPLORE_LAZY_INDEX_MS,

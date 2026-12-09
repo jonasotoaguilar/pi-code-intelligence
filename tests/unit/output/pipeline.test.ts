@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { shapeBashResult, type ShapeBashInput } from "../../../lib/output/pipeline.ts";
-import { fixture } from "./support.ts";
+import { adapterFixture, fixture } from "./support.ts";
 
 const FAILING = fixture("vitest/failing-5-of-100.txt");
+const TSC_ERRORS = adapterFixture("typescript/errors.txt");
+const TAP_NESTED = adapterFixture("node-test/nested.tap.txt");
+const TAP_MIXED = adapterFixture("node-test/mixed-results.tap.txt");
+const JEST_FAILING = adapterFixture("jest/failing.txt");
+const SEARCH = adapterFixture("exact-search/vimgrep.txt");
 const PASSING = fixture("vitest/passing.txt");
 const LOG_8 = fixture("git/log-oneline-8.txt");
 const STATUS = fixture("git/status-short.txt");
@@ -178,5 +183,106 @@ describe("shapeBashResult: fallbacks", () => {
       assert.equal(outcome.strategy, "original");
       assert.equal(outcome.text, input.outputText);
     }
+  });
+});
+
+describe("shapeBashResult: exact search and compiler diagnostics", () => {
+  test("TypeScript diagnostics keep every exact identifier and the reported exit status", () => {
+    const outcome = shape({ command: "npx tsc -p .", outputText: TSC_ERRORS, exitCode: 1, isError: true });
+    assert.equal(outcome.attribution.adapter, "typescript");
+    const record = outcome.attribution.record;
+    assert.equal(record?.kind, "typescript");
+    if (record?.kind !== "typescript") {
+      throw new Error("unreachable");
+    }
+    assert.equal(record.errors, 3);
+    assert.deepEqual(
+      record.diagnostics.map((diagnostic) => diagnostic.id),
+      ["a.ts(2,3) TS2322", "a.ts(4,7) TS2322", "b.ts(1,14) TS2322"],
+    );
+    assert.deepEqual(
+      record.diagnostics.map((diagnostic) => diagnostic.message),
+      [
+        "Type 'string' is not assignable to type 'number'.",
+        "Type 'string' is not assignable to type 'number'.",
+        "Type 'number' is not assignable to type 'boolean'.",
+      ],
+    );
+    // A diagnostic list is never smaller than the diagnostics themselves, so nothing is rewritten.
+    assert.equal(outcome.strategy, "original");
+    assert.equal(outcome.reason, "not-smaller-than-original");
+    assert.equal(outcome.text, TSC_ERRORS);
+  });
+
+  test("exact search keeps file, line, column and the number of matches", () => {
+    const outcome = shape({ command: "rg -n --vimgrep timeout .", outputText: SEARCH });
+    assert.equal(outcome.attribution.adapter, "search");
+    const record = outcome.attribution.record;
+    assert.equal(record?.kind, "search");
+    if (record?.kind !== "search") {
+      throw new Error("unreachable");
+    }
+    assert.equal(record.matches.length, 3);
+    assert.equal(record.fileCount, 2);
+    assert.deepEqual(
+      record.matches.map((match) => [match.path, match.line, match.column]),
+      [["./a.ts", 2, 7], ["./a.ts", 3, 4], ["./b.ts", 1, 9]],
+    );
+    assert.equal(outcome.strategy, "original");
+    assert.equal(outcome.text, SEARCH);
+  });
+
+  test("a compiler capture the adapter rejects is returned byte identical", () => {
+    const output = "some output\nthat is not a compiler report\n";
+    const outcome = shape({ command: "npx tsc -p .", outputText: output, exitCode: 1 });
+    assert.equal(outcome.strategy, "original");
+    assert.match(outcome.reason, /^adapter-not-recognized: /);
+    assert.equal(outcome.text, output);
+  });
+});
+
+describe("shapeBashResult: the JavaScript test-runner family", () => {
+  test("node:test TAP output is rendered with counts and the exact failing test", () => {
+    const outcome = shape({ command: "node --test", outputText: TAP_MIXED, exitCode: 1, isError: true });
+    assert.equal(outcome.strategy, "rendered");
+    assert.match(outcome.text, /^Execution: FAILED \(exit 1\)$/m);
+    assert.match(outcome.text, /node:test TAP report recognized/);
+    assert.match(outcome.text, /^Current: tests 4 total, 1 passed, 1 failed, 1 skipped, 1 todo\.$/m);
+    assert.ok(
+      outcome.text.includes("/workspace/tap/sum.test.mjs > subtracts"),
+      "the exact failing test must survive",
+    );
+    assert.ok(outcome.text.length < TAP_MIXED.length);
+    assert.equal(outcome.attribution.adapter, "js-test");
+  });
+
+  test("a nested TAP report with repeated aggregate failures is not made larger", () => {
+    const outcome = shape({ command: "node --test", outputText: TAP_NESTED, exitCode: 1, isError: true });
+    assert.equal(outcome.strategy, "original");
+    assert.equal(outcome.reason, "not-smaller-than-original");
+    assert.equal(outcome.text, TAP_NESTED);
+  });
+
+  test("Jest output keeps the failure identity even when nothing shrinks", () => {
+    const outcome = shape({ command: "npx jest", outputText: JEST_FAILING, exitCode: 1, isError: true });
+    assert.equal(outcome.strategy, "original");
+    assert.equal(outcome.reason, "not-smaller-than-original");
+    assert.equal(outcome.text, JEST_FAILING);
+    assert.equal(outcome.attribution.adapter, "js-test");
+    const record = outcome.attribution.record;
+    assert.equal(record?.kind, "js-test");
+    if (record?.kind !== "js-test") {
+      throw new Error("unreachable");
+    }
+    assert.equal(record.format, "jest");
+    assert.deepEqual(record.tests, { total: 3, passed: 2, failed: 1, skipped: 0, todo: 0 });
+  });
+
+  test("a TAP capture that is not a complete report is returned byte identical", () => {
+    const partial = adapterFixture("node-test/load-error.tap.txt");
+    const outcome = shape({ command: "node --test", outputText: partial, exitCode: 1, isError: true });
+    assert.equal(outcome.strategy, "original");
+    assert.match(outcome.reason, /^adapter-not-recognized: /);
+    assert.equal(outcome.text, partial);
   });
 });

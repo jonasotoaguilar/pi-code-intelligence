@@ -3,19 +3,25 @@ import { describe, test } from "node:test";
 import { parseGitLog } from "../../../lib/output/adapters/git-log.ts";
 import { parseGitStatus } from "../../../lib/output/adapters/git-status.ts";
 import { parseVitestReport } from "../../../lib/output/adapters/vitest.ts";
+import { parseExactSearch } from "../../../lib/output/adapters/search.ts";
+import { parseJsTestReport } from "../../../lib/output/adapters/js-test.ts";
+import { parseTypeScriptDiagnostics } from "../../../lib/output/adapters/typescript.ts";
 import { buildLabeledText, renderNormalizedResult, type RenderInput } from "../../../lib/output/rendering.ts";
-import type { ExecutionOutcome, NormalizedRecord, RecallReference } from "../../../contracts/results.ts";
-import { fixture } from "./support.ts";
+import type { ExecutionOutcome, RecallReference } from "../../../contracts/results.ts";
+import { adapterFixture, fixture } from "./support.ts";
 
 const FAILING = fixture("vitest/failing-5-of-100.txt");
 const PASSING = fixture("vitest/passing.txt");
 const DUPLICATES = fixture("vitest/duplicate-names.txt");
 const LOG_8 = fixture("git/log-oneline-8.txt");
 const STATUS = fixture("git/status-short.txt");
+const SEARCH = adapterFixture("exact-search/vimgrep.txt");
+const TSC_ERRORS = adapterFixture("typescript/errors.txt");
+const TAP_MIXED = adapterFixture("node-test/mixed-results.tap.txt");
 
 const exit = (code: number): ExecutionOutcome => ({ executed: true, status: code === 0 ? "success" : "failure", exitCode: code });
 
-function record<T extends NormalizedRecord>(outcome: { kind: string; record?: T }): T {
+function record<T>(outcome: { kind: string; record?: T }): T {
   assert.ok(outcome.record !== undefined, "expected a normalized record");
   return outcome.record;
 }
@@ -195,5 +201,67 @@ describe("buildLabeledText: git reports", () => {
     const text = buildLabeledText(source, { execution: exit(0), completeness: "complete", exhaustive: true });
     assert.match(text, /branch main/);
     assert.match(text, /^Current: 7 entries: /m);
+  });
+});
+
+describe("renderNormalizedResult: exact search and compiler diagnostics", () => {
+  const searchRecord = () => record(parseExactSearch({ outputText: SEARCH, hint: { words: ["rg", "--vimgrep"] } }));
+  const tscRecord = () =>
+    record(parseTypeScriptDiagnostics({ outputText: TSC_ERRORS, hint: { words: ["tsc"] }, exitCode: 1 }));
+
+  test("a search rendering states the match totals and keeps every match with its column", () => {
+    const source = searchRecord();
+    const text = buildLabeledText(source, { execution: exit(0), completeness: "complete", exhaustive: true });
+    assert.match(text, /^Current: 3 matches in 2 files\.$/m);
+    for (const match of source.matches) {
+      assert.ok(text.includes(`  ${match.path}:${match.line}:${match.column}:${match.text}`));
+    }
+    const outcome = renderNormalizedResult(input({ record: source, originalText: SEARCH, execution: exit(0) }));
+    assert.equal(outcome.kind, "rejected");
+    if (outcome.kind !== "rejected") {
+      throw new Error("unreachable");
+    }
+    assert.equal(outcome.reason, "not-smaller-than-original");
+  });
+
+  test("an empty search is rendered as an honest zero", () => {
+    const source = record(parseExactSearch({ outputText: "", hint: { words: ["rg"] }, exitCode: 1 }));
+    const text = buildLabeledText(source, { execution: exit(1), completeness: "complete", exhaustive: true });
+    assert.match(text, /^Current: 0 matches in 0 files\.$/m);
+    assert.match(text, /^Evidence: no matches were reported\.$/m);
+  });
+
+  test("a compiler rendering states the error count and every exact identifier and message", () => {
+    const source = tscRecord();
+    const text = buildLabeledText(source, { execution: exit(1), completeness: "complete", exhaustive: true });
+    assert.match(text, /^Current: errors 3\.$/m);
+    for (const diagnostic of source.diagnostics) {
+      assert.ok(text.includes(diagnostic.id));
+      assert.ok(text.includes(diagnostic.message));
+    }
+    const outcome = renderNormalizedResult(input({ record: source, originalText: TSC_ERRORS }));
+    assert.equal(outcome.kind, "rejected");
+  });
+
+  test("a non-exhaustive compiler rendering claims no totals", () => {
+    const source = tscRecord();
+    const text = buildLabeledText(source, { execution: exit(1), completeness: "partial", exhaustive: false });
+    assert.match(text, /^Partial: capture is partial; totals are not exhaustive\.$/m);
+    assert.doesNotMatch(text, /^Current:/m);
+    assert.doesNotMatch(text, /\berrors \d+\b/);
+    assert.ok(text.includes("a.ts(2,3) TS2322"));
+  });
+
+  test("a node:test TAP report renders its counts and keeps its exact failing test", () => {
+    const source = record(parseJsTestReport({ outputText: TAP_MIXED, hint: { words: ["node", "--test"] } }));
+    const outcome = renderNormalizedResult(input({ record: source, originalText: TAP_MIXED }));
+    assert.equal(outcome.kind, "rendered");
+    if (outcome.kind !== "rendered") {
+      throw new Error("unreachable");
+    }
+    assert.match(outcome.result.text, /^Current: tests 4 total, 1 passed, 1 failed, 1 skipped, 1 todo\.$/m);
+    assert.match(outcome.result.text, /node:test TAP report recognized/);
+    assert.ok(outcome.result.text.includes("/workspace/tap/sum.test.mjs > subtracts"));
+    assert.ok(outcome.result.text.length < TAP_MIXED.length);
   });
 });
