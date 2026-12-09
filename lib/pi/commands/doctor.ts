@@ -8,6 +8,7 @@ import {
 } from "../../../contracts/config.ts";
 import type { IndexState } from "../../../contracts/evidence.ts";
 import type { TelemetryEvent } from "../../../contracts/telemetry.ts";
+import type { ResultVisibility } from "../../context/visibility/states.ts";
 import { summarizeTelemetry } from "../../telemetry/aggregate.ts";
 import type { IntegrationModeReport } from "../compat/mode.ts";
 import type { CompatibilityReport, SessionProvenance } from "../compat/session.ts";
@@ -92,6 +93,22 @@ export interface DoctorTelemetryState {
   omitted?: number;
 }
 
+/**
+ * What the context-visibility registry holds (O05). It is a diagnostic, not a claim about the
+ * model's payload: the newest state is exactly what the registry can prove about the last result
+ * this runtime delivered, and `unknown` always names the evidence it lacked.
+ */
+export interface DoctorVisibilityState {
+  /** Captured results this runtime delivered (bounded). */
+  deliveries: number;
+  /** Pre-request transcript observations recorded (bounded). */
+  observations: number;
+  /** Recording steps the registry rejected; absent means none failed. */
+  failures?: number;
+  /** The newest delivered result and what is provable about it now. */
+  latest?: { id: string; state: ResultVisibility };
+}
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
@@ -103,6 +120,8 @@ export interface DoctorReport {
   metrics?: DoctorTelemetryState;
   /** The compatibility adapter's read of this session: mode, provenance and role mapping. */
   compat?: CompatibilityReport;
+  /** What the context-visibility registry holds, and the newest claim it can make. */
+  visibility?: DoctorVisibilityState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -117,6 +136,8 @@ export interface DoctorDeps {
   compat?(): CompatibilityReport | undefined;
   /** Optional: the measurements this session retained, when telemetry is running. */
   metrics?(): DoctorTelemetryState | undefined;
+  /** Optional: what the context-visibility registry holds, when one is recording. */
+  visibility?(): DoctorVisibilityState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
 }
@@ -264,6 +285,32 @@ function telemetryLines(
   return lines;
 }
 
+/** The newest claim in one clause; `unknown` names the evidence that is missing. */
+function claimLabel(state: ResultVisibility): string {
+  switch (state.state) {
+    case "present":
+      return `present at request ${state.request} (pre-request transcript only)`;
+    case "pending":
+      return "pending (no later request observed)";
+    case "absent":
+      return `absent at request ${state.request}`;
+    case "invalidated":
+      return `invalidated (${state.reason})`;
+    case "unknown":
+      return `unknown (${state.reason})`;
+  }
+}
+
+/** One bounded line: what the registry holds, and what it can prove about the newest result. */
+function visibilityLine(visibility: DoctorVisibilityState): string {
+  const parts = [`${visibility.deliveries} delivered`, `${visibility.observations} observations`];
+  if ((visibility.failures ?? 0) > 0) {
+    parts.push(`${visibility.failures} recorder errors`);
+  }
+  const claim = visibility.latest === undefined ? "none yet" : claimLabel(visibility.latest.state);
+  return `visibility: registry on (${parts.join(", ")}; newest claim: ${claim})`;
+}
+
 /** Plain-text doctor report: package version plus one line per documented host capability. */
 export function formatDoctorReport({
   version,
@@ -274,6 +321,7 @@ export function formatDoctorReport({
   config,
   metrics,
   compat,
+  visibility,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -301,6 +349,11 @@ export function formatDoctorReport({
   }
   if (compat !== undefined) {
     lines.push(...compatLines(compat));
+  }
+  // No configuration gate: the observer records whether or not an arm is on, so its line is the
+  // only place an operator can see that the claim machinery is live.
+  if (visibility !== undefined) {
+    lines.push(visibilityLine(visibility));
   }
   if (config !== undefined) {
     lines.push(`output: ${outputLine(config.config.output)}`);
@@ -344,6 +397,7 @@ interface SafeReport {
   config?: DoctorConfigState;
   metrics?: DoctorTelemetryState;
   compat?: CompatibilityReport;
+  visibility?: DoctorVisibilityState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -389,6 +443,12 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     compat = undefined;
   }
+  let visibility: DoctorVisibilityState | undefined;
+  try {
+    visibility = deps.visibility?.();
+  } catch {
+    visibility = undefined;
+  }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
@@ -397,6 +457,7 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(config === undefined ? {} : { config }),
     ...(metrics === undefined ? {} : { metrics }),
     ...(compat === undefined ? {} : { compat }),
+    ...(visibility === undefined ? {} : { visibility }),
   };
 }
 

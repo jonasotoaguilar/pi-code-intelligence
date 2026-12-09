@@ -10,6 +10,7 @@ import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
 import type { RecallService } from "../context/recall/service.ts";
+import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
   type DoctorConfigState,
@@ -24,6 +25,7 @@ import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
+import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook } from "./prompts/index.ts";
 import type { PromptDiagnostics } from "../policy/compose.ts";
 import type { ModelSignal } from "../policy/models.ts";
@@ -512,6 +514,18 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     return next;
   }
 
+  /**
+   * The context-visibility registry (O05) and its observer. It records what this runtime can prove
+   * about a delivered result and is read only by `doctor`: no gate arm is involved, because the
+   * observer neither emits output nor touches a result, and gating it would hide the very signal
+   * that says the claim machinery is live.
+   */
+  const visibility = createVisibilityRegistry();
+  const visibilityHook = registerVisibilityHook(pi, {
+    registry: () => visibility,
+    scope: () => ({ branchId: box.state.store?.scope.branchId ?? "main" }),
+  });
+
   registerDoctorCommand(pi, {
     features: () => box.state.features,
     storage: () => storageStateOf(box.state),
@@ -519,6 +533,18 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     config: () => configStateOf(box.state),
     compat: () => box.state.compat,
     metrics: () => telemetryStateOf(box.state),
+    // What the registry holds and what it can prove about the newest result; a failed recording
+    // step is counted beside it, so a silent observer is visible instead of looking live.
+    visibility: () => {
+      const held = visibility.holdings();
+      const failures = visibilityHook.failures();
+      return {
+        deliveries: held.deliveries,
+        observations: held.observations,
+        ...(failures === 0 ? {} : { failures }),
+        ...(held.latest === undefined ? {} : { latest: held.latest }),
+      };
+    },
     cleanup: () => {
       const output = box.state.config.output;
       return cleanupRecallStore({

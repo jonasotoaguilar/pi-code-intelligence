@@ -14,6 +14,7 @@ import {
   registerDoctorCommand,
   type DoctorConfigState,
   type DoctorExploreState,
+  type DoctorVisibilityState,
 } from "../../../../lib/pi/commands/doctor.ts";
 import {
   readCompatibilityReport,
@@ -787,4 +788,121 @@ test("the usage text names the supported arguments", async () => {
 
   assert.match(messages[0] ?? "", /^\/code-intelligence doctor — /m);
   assert.match(messages[0] ?? "", /^\/code-intelligence cleanup — /m);
+});
+
+// --- Context visibility (O05) -------------------------------------------------------------
+
+const VISIBILITY_CONFIG: DoctorConfigState = {
+  config: DEFAULT_CONFIG,
+  layers: [],
+  projectTrusted: false,
+};
+
+test("the doctor report prints one bounded visibility line with what the registry holds", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: VISIBILITY_CONFIG,
+    visibility: {
+      deliveries: 2,
+      observations: 3,
+      latest: {
+        id: "call-alpha",
+        state: { state: "unknown", reason: "parallel-unattributed", note: "a parallel batch straddled it" },
+      },
+    },
+  });
+
+  assert.match(
+    report,
+    /^visibility: registry on \(2 delivered, 3 observations; newest claim: unknown \(parallel-unattributed\)\)$/m,
+  );
+});
+
+test("the visibility line names the claim it can make, or that there is none yet", () => {
+  const cases: Array<[DoctorVisibilityState["latest"], string]> = [
+    [undefined, "none yet"],
+    [
+      { id: "call-a", state: { state: "present", request: 4, branchId: "branch-1", boundary: "pre-request-transcript", note: "note" } },
+      "present at request 4 (pre-request transcript only)",
+    ],
+    [{ id: "call-a", state: { state: "pending", note: "note" } }, "pending (no later request observed)"],
+    [{ id: "call-a", state: { state: "absent", request: 2, branchId: "branch-1", note: "note" } }, "absent at request 2"],
+    [
+      { id: "call-a", state: { state: "invalidated", reason: "compaction", note: "note" } },
+      "invalidated (compaction)",
+    ],
+    [
+      { id: "call-a", state: { state: "unknown", reason: "not-recorded", note: "note" } },
+      "unknown (not-recorded)",
+    ],
+  ];
+
+  for (const [latest, expected] of cases) {
+    const report = formatDoctorReport({
+      version: "0.1.0",
+      capabilities: ALL_PRESENT,
+      config: VISIBILITY_CONFIG,
+      visibility: { deliveries: 1, observations: 1, ...(latest === undefined ? {} : { latest }) },
+    });
+    assert.match(report, new RegExp(`newest claim: ${expected.replace(/[()]/g, "\\$&")}\\)$`, "m"), expected);
+  }
+});
+
+test("recorder failures are reported only when a recording step actually failed", () => {
+  const quiet = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: VISIBILITY_CONFIG,
+    visibility: { deliveries: 1, observations: 1 },
+  });
+  assert.match(quiet, /^visibility: registry on \(1 delivered, 1 observations; newest claim: none yet\)$/m);
+  assert.doesNotMatch(quiet, /recorder errors/);
+
+  const failing = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    config: VISIBILITY_CONFIG,
+    visibility: { deliveries: 1, observations: 1, failures: 2 },
+  });
+  assert.match(failing, /^visibility: registry on \(1 delivered, 1 observations, 2 recorder errors; /m);
+});
+
+test("the doctor command reads the visibility registry through its dependencies", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ recall: true }),
+    storage: () => ({ status: "opened" }),
+    visibility: () => ({
+      deliveries: 1,
+      observations: 2,
+      latest: { id: "call-alpha", state: { state: "present", request: 2, branchId: "branch-1", boundary: "pre-request-transcript", note: "note" } },
+    }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.match(messages[0] ?? "", /^visibility: registry on \(1 delivered, 2 observations; newest claim: present at request 2/m);
+});
+
+test("a visibility read that throws leaves the line out instead of failing the report", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({ recall: false }),
+    storage: () => ({ status: "not-opened" }),
+    visibility: () => {
+      throw new Error("registry exploded");
+    },
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+
+  assert.doesNotMatch(messages[0] ?? "", /visibility:/);
+  assert.match(messages[0] ?? "", /pi-code-intelligence doctor/);
 });
