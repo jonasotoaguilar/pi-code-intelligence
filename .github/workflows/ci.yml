@@ -1,0 +1,54 @@
+name: CI
+
+# Every gate the repository documents runs here: type check, import boundaries, unit tests and
+# the real-host integration suite. npm scripts are the single source of truth, so CI never
+# duplicates a command with different flags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: typecheck, boundaries, unit and integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # This repository uses the SHA-256 object format. Checkout before v6 always initialized a
+      # SHA-1 repository and then failed with `fatal: mismatched algorithms: client sha1; server
+      # sha256`, so the action is pinned to the first line that initializes with the remote's
+      # object format (actions/checkout#2439).
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Node 22 (the declared floor is >=22.19.0)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install
+        run: npm ci
+      # The integration suite exercises the native `grep` tool and the textual provider through
+      # ripgrep, which the runner image does not ship: without it those cases fail or skip. The
+      # CodeGraph CLI is optional by design, so its install may fail and the graph cases then skip.
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Install CodeGraph CLI (optional)
+        continue-on-error: true
+        run: npm install --global @colbymchenry/codegraph@1.6.5
+      - name: Type check
+        run: npm run typecheck
+      - name: Import boundaries
+        run: npm run check:boundaries
+      - name: Unit tests
+        run: npm test
+      # The suite spawns the real host from devDependencies and skips CodeGraph cases when the
+      # CLI is absent; it needs no credentials, no network beyond npm and no paid inference.
+      - name: Integration tests
+        run: npm run test:integration
