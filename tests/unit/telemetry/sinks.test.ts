@@ -42,6 +42,20 @@ describe("memory sink", () => {
     sink.write(event({ callId: "call-2" }));
     assert.equal(sink.events.length, 2);
     assert.equal(sink.events[0]?.durationMs, 7);
+    assert.equal(sink.omitted, 0);
+  });
+
+  test("a bounded sink keeps the bound and counts what it did not retain", () => {
+    const sink = createMemoryTelemetrySink({ max: 2 });
+    sink.write(event({ callId: "call-1" }));
+    sink.write(event({ callId: "call-2" }));
+    sink.write(event({ callId: "call-3" }));
+
+    assert.deepEqual(
+      sink.events.map((entry) => entry.callId),
+      ["call-1", "call-2"],
+    );
+    assert.equal(sink.omitted, 1);
   });
 });
 

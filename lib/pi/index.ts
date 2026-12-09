@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-import { DEFAULT_CONFIG, type Config } from "../../contracts/config.ts";
+import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
@@ -11,10 +11,14 @@ import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
 import type { RecallService } from "../context/recall/service.ts";
 import {
   registerDoctorCommand,
+  type DoctorConfigState,
   type DoctorExploreState,
   type DoctorStorageState,
+  type DoctorTelemetryState,
 } from "./commands/doctor.ts";
-import { loadConfig } from "./config/load.ts";
+import { cleanupRecallStore } from "./commands/cleanup.ts";
+import { readStoreSchema } from "./commands/store.ts";
+import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
@@ -25,7 +29,11 @@ import { registerExploreTool } from "./tools/explore.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
-import { createRepositoryTelemetrySink } from "../telemetry/sinks.ts";
+import {
+  createMemoryTelemetrySink,
+  createRepositoryTelemetrySink,
+  type MemoryTelemetrySink,
+} from "../telemetry/sinks.ts";
 import { createWorkspaceResolutionCache } from "./workspace-cache.ts";
 
 /**
@@ -43,6 +51,9 @@ export const EXPLORE_LAZY_INDEX_MS = DEFAULT_EXPLORE_BUDGETS.lazyInitMs;
 /** Bound of the read-only status probe `doctor` performs; it never initializes an index. */
 export const DOCTOR_STATUS_TIMEOUT_MS = 5_000;
 
+/** Bound of this session's retained measurements; `doctor` summarizes exactly these. */
+export const DOCTOR_METRICS_MAX_EVENTS = 256;
+
 export interface RegisterOptions {
   /** The Pi agent home; defaults to the host's `getAgentDir()`. Injected by tests. */
   agentDir?: () => string;
@@ -54,10 +65,14 @@ interface SessionState {
   config: Config;
   features: Record<string, boolean>;
   storage: DoctorStorageState;
+  /** Where the effective configuration came from and whether the project layer was allowed. */
+  loaded?: Pick<LoadedConfig, "sources"> & { projectTrusted: boolean };
   /** The opened session store; it carries recall results and telemetry events alike. */
   store?: RecallRuntime;
   /** Local-only measurement of this session; absent when telemetry is off or the store failed. */
   telemetry?: TelemetryRecorder;
+  /** The measurements `doctor` summarizes: this session's events, bounded. */
+  measurements?: MemoryTelemetrySink;
   cwd: string;
   /**
    * Set by `releaseSession` once this session is released: a call that outlives its session must not
@@ -91,6 +106,53 @@ function gateFlags(config: Config): Record<string, boolean> {
 
 function idleState(cwd = ""): SessionState {
   return { config: DEFAULT_CONFIG, features: gateFlags(DEFAULT_CONFIG), storage: { status: "not-opened" }, cwd };
+}
+
+/** Layer files that supplied at least one effective setting, in precedence order. */
+function configLayers(sources: LoadedConfig["sources"]): ConfigLayerName[] {
+  const present = new Set<ConfigLayerName>(Object.values(sources));
+  return (["global", "project", "session"] as const).filter((layer) => present.has(layer));
+}
+
+/** The effective configuration this session resolved; absent until a session start read it. */
+function configStateOf(state: SessionState): DoctorConfigState | undefined {
+  if (state.loaded === undefined) {
+    return undefined;
+  }
+  return {
+    config: state.config,
+    layers: configLayers(state.loaded.sources),
+    projectTrusted: state.loaded.projectTrusted,
+  };
+}
+
+/** This session's retained measurements; absent when telemetry never started a recorder. */
+function telemetryStateOf(state: SessionState): DoctorTelemetryState | undefined {
+  const measurements = state.measurements;
+  if (measurements === undefined) {
+    return undefined;
+  }
+  return {
+    events: measurements.events,
+    ...(measurements.omitted === 0 ? {} : { omitted: measurements.omitted }),
+  };
+}
+
+/**
+ * Store state plus the schema version and warnings of the database that actually exists. The
+ * schema is read only when this session opened the store, so a store that is off or unavailable is
+ * never opened by a diagnostic.
+ */
+function storageStateOf(state: SessionState): DoctorStorageState {
+  const store = state.store;
+  if (state.storage.status !== "opened" || store === undefined) {
+    return state.storage;
+  }
+  const schema = readStoreSchema(store.paths.database);
+  if (schema === undefined) {
+    return state.storage;
+  }
+  return { ...state.storage, schemaVersion: schema.schemaVersion, warnings: schema.warnings };
 }
 
 /** Any gate arm that emits telemetry; with none on there is nothing to measure. */
@@ -173,11 +235,13 @@ function textualProviders(config: Config): TextSearchProvider | undefined {
  * and leaves every tool result untouched.
  */
 async function openSession(ctx: SessionContextLike, agentDir: string): Promise<SessionState> {
-  const loaded = loadConfig({ agentDir, cwd: ctx.cwd, projectTrusted: projectTrusted(ctx) });
+  const trusted = projectTrusted(ctx);
+  const loaded = loadConfig({ agentDir, cwd: ctx.cwd, projectTrusted: trusted });
   const state: SessionState = {
     config: loaded.config,
     features: gateFlags(loaded.config),
     storage: { status: "not-opened" },
+    loaded: { sources: loaded.sources, projectTrusted: trusted },
     cwd: ctx.cwd,
   };
   const telemetryRequested = loaded.config.telemetry.enabled && emitsEvents(loaded.config);
@@ -203,7 +267,16 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
   state.store = opened.runtime;
   state.storage = { status: "opened" };
   if (telemetryRequested) {
-    state.telemetry = openTelemetry(loaded.config, opened.runtime, sessionIdOf(ctx), ctx.cwd, () => state.released === true);
+    // One recorder, two readers: the store keeps the rows, `doctor` summarizes the retained events.
+    state.measurements = createMemoryTelemetrySink({ max: DOCTOR_METRICS_MAX_EVENTS });
+    state.telemetry = openTelemetry(
+      loaded.config,
+      opened.runtime,
+      sessionIdOf(ctx),
+      ctx.cwd,
+      () => state.released === true,
+      state.measurements,
+    );
   }
   return state;
 }
@@ -212,6 +285,9 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
  * The session's recorder writes to the existing `telemetry_events` table: one sink, no second
  * metrics path. The Pi session is the run this adapter can observe; a benchmark runner injects its
  * own recorder instead of calling this composition.
+ *
+ * `measurements` is the same event stream, retained in memory up to a bound so `doctor` can
+ * summarize this session without a second query path into the store.
  */
 function openTelemetry(
   config: Config,
@@ -219,6 +295,7 @@ function openTelemetry(
   sessionId: string,
   cwd: string,
   released: () => boolean,
+  measurements: MemoryTelemetrySink,
 ): TelemetryRecorder {
   const sink = createRepositoryTelemetrySink(runtime.storage.telemetry, {
     scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
@@ -230,6 +307,7 @@ function openTelemetry(
       write: (event): void => {
         if (!released()) {
           sink.write(event);
+          measurements.write(event);
         }
       },
     },
@@ -382,8 +460,19 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   registerDoctorCommand(pi, {
     features: () => box.state.features,
-    storage: () => box.state.storage,
+    storage: () => storageStateOf(box.state),
     explore: () => exploreState(box),
+    config: () => configStateOf(box.state),
+    metrics: () => telemetryStateOf(box.state),
+    cleanup: () => {
+      const output = box.state.config.output;
+      return cleanupRecallStore({
+        agentDir: agentDir(),
+        retainRaw: output.retainRaw,
+        retentionDays: output.retentionDays,
+        maxStoreMiB: output.maxStoreMiB,
+      });
+    },
   });
 
   pi.on("session_start", (_event, ctx) =>
