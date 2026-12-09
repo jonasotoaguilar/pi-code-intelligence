@@ -1,13 +1,45 @@
+---
+title: Agent-facing tool and configuration contracts
+owner: jonasotoaguilar
+sources:
+  - contracts/*.ts
+  - lib/pi/tools/*.ts
+  - lib/pi/commands/*.ts
+  - assets/prompts/**
+verified: 633b2b7
+status: draft
+---
+
 # Agent-facing tool and configuration contracts
 
-Proposed normative behavior; actual Pi native schema fields, descriptions, factories and result types must be copied from the pinned public host version in SPIKE-01, not guessed. Types below specify our additions. All names and messages are English. Maintain one schema source in `contracts/tools.ts` and derive TypeScript types from validated schemas. No alternative function-call serialization.
+Proposed normative behavior. This document is the contract this package wants the agent to see; a field marked P1 or EXP ships only behind its flag, and nothing here is evidence that the pinned host supports it until it is copied from the host rather than guessed.
+
+Rules that apply to every contract below:
+
+- **Host fields are copied, never guessed.** Pi native schema fields, descriptions, factories and result types must be copied from the pinned public host version in SPIKE-01 ([plan section 2](../docs/IMPLEMENTATION_PLAN.md#2-technical-spikes--executable-proofs-before-feature-development)).
+- **Proposed versus shipped.** Types below specify our additions; the shipped `explore` description lives in `contracts/tools.ts` and the shipped config schema in `contracts/config.ts`.
+- **English only.** All names and messages are English.
+- **One schema source.** Maintain the schemas in `contracts/tools.ts` and derive TypeScript types from them.
+- **No alternative function-call serialization.**
+- **Requirement IDs.** `A-02`, `A-03` and `B-07` are defined in [PRD section 5](../PRD.md#5-functional-requirements); P1 and EXP follow the [PRD release policy](../PRD.md#4-release-policy).
+
+## Contents
+
+| Section | Answers |
+|---|---|
+| 1 | Which tools exist and how each one is delivered |
+| 2 | Input schema, description and examples per tool |
+| 3 | What a result must look like to the model |
+| 4 | Prompts, profiles and role policies |
+| 5 | Configuration schema and precedence |
+| 6 | Commands and diagnostics |
 
 ## 1. Tool inventory
 
 | Name | Strategy | Default exposure | Semantics |
 |---|---|---|---|
-| explore | new | direct | structural/hybrid evidence; read-only. With the content selector enabled: code, documentation and configuration |
-| recall | new | direct initially; deferred candidate | stored result, read-only, no execution |
+| explore | new | direct; registered only when `features.explore` is on (default off) | structural/hybrid evidence; read-only. With the content selector enabled: code, documentation and configuration |
+| recall | new | direct; registered when the session store opens, which needs `features.recall` (default off) | stored result, read-only, no execution |
 | read | native-compatible replacement where authorized | direct | exact source, optional symbol/outline/batch |
 | grep | native-compatible replacement where authorized | direct | exact textual search, optional grouped/structural view |
 | bash | native augmentation, owned wrapper if required | direct | original command executed once, capture/normalize |
@@ -15,9 +47,23 @@ Proposed normative behavior; actual Pi native schema fields, descriptions, facto
 | find/ls | preserve native; metadata and safe augmentation | direct | native filesystem semantics |
 | codemode | preserve existing host | existing exposure | programmatic tools with same policy |
 
-No public index, daemon, cache admin or pattern-writing tool initially. Admin operations use user commands. Direct and programmatic outputs must remain compatible. In augmented mode, original tools do not support added parameters (a loadout hook changes descriptions only, see ADR-0003): `read` symbol/outline/batch and `grep` `contextMode` exist only in replacement mode, and guidance must not mention them otherwise. The role may not have all tools. Do not inject guidance referring to unavailable tools.
+### 1.1 Delivery rules
 
-One selector, no second tool. Documentation and configuration are reached through `explore.content`, the `read` `section`/`key` selectors and `grep` annotations, never through a new tool name. Every capability in this document that depends on a feature flag is published only while the flag is enabled: while it is disabled the parameter is absent from the schema, the description is byte-identical to the shipped one, and no guidance mentions it. Tool metadata is part of the model-visible prompt prefix, so declaring a parameter that is not honoured, or rewording a description for a disabled feature, would invalidate prompt caching and mislead the caller for no benefit.
+- **No new admin surface initially.** No public index, daemon, cache admin or pattern-writing tool; admin operations use user commands.
+- **Two clients, one contract.** Direct and programmatic outputs must remain compatible.
+- **Never advertise what the role cannot call.** The role may not have all tools; do not inject guidance referring to unavailable tools.
+- **Augmented mode adds no parameters.** A loadout hook changes descriptions only ([ADR-0003](../docs/adrs/0003-pi-1-8-host-contract.md)), so `read` symbol/outline/batch and `grep` `contextMode` exist only in replacement mode, and guidance must not mention them otherwise.
+
+### 1.2 One selector, no second tool
+
+Documentation and configuration — together, non-code evidence — are reached through `explore.content`, the `read` `section`/`key` selectors and `grep` annotations, never through a new tool name. Every capability in this document that depends on a feature flag is published only while the flag is enabled:
+
+| While the flag is | The published contract is |
+|---|---|
+| on | the parameter, a description that names it, and matching guidance |
+| off | no parameter in the schema, a description byte-identical to the shipped one, and no guidance that mentions it |
+
+Tool metadata is part of the model-visible prompt prefix, so declaring a parameter that is not honoured, or rewording a description for a disabled feature, would invalidate prompt caching and mislead the caller for no benefit.
 
 ## 2. Tool schemas, descriptions, examples
 
@@ -43,9 +89,26 @@ interface ExploreInput {
 | `config` | Primary evidence restricted to configuration, manifests and structured technical settings |
 | `all` | All eligible kinds inside the same candidate, item and token budgets; not an exhaustive dump and never an excuse to attach irrelevant prose |
 
-Explicit selection outranks automatic routing and narrows provider calls; a cross-kind relationship may appear as a reference with its kind, but an unselected body is never retrieved silently. `scope` still restricts retrieval and still grants no permission. `content` with an unknown value is rejected by schema validation, not coerced. Before B-07 reports, an omitted `content` behaves as `code`; `auto` becomes the default only when the pilot supports it, and it is the only value whose default is provisional. Every result item carries its content kind and extraction provenance, so a documented constraint is distinguishable from code. Unsupported, unindexed, no-match and provider-failure states stay distinct.
+Rules for the selector:
 
-Examples: `explore({query:"How does session refresh work?"})`, `explore({query:"Where is get_subscription_usage handled?",scope:"lib"})`, `explore({query:"retry limits",content:"docs"})`, `explore({query:"workers.permissions",content:"config"})`. Query may be a protocol string or literal not a symbol; text fallback is essential. An optional small intent enum (`locate`, `flow`, `impact`, `guide`) is experimental, not initially public. Internal modes: locate, inspect, flow, impact, guide, examples, tests, changes, diagnose, overview. Bound depth, time, candidate and token budgets internally; do not expose ten knobs. Return primary implementation/contract/caller/test groups as relevant, exact snippets when required and limits/provenance. Empty means no matching evidence within scope/coverage, not proof of absence. When non-code evidence is included, its group label states the kind (for example `Documented constraint`, `Configuration`) and the result text separates code facts from documented claims.
+- Explicit selection outranks automatic routing and narrows provider calls; a cross-kind relationship may appear as a reference with its kind, but an unselected body is never retrieved silently.
+- `scope` still restricts retrieval and still grants no permission.
+- `content` with an unknown value is rejected by schema validation, not coerced.
+- Before B-07 reports, an omitted `content` behaves as `code`; `auto` becomes the default only when the pilot supports it, and it is the only value whose default is provisional.
+- Every result item carries its content kind and extraction provenance, so a documented constraint is distinguishable from code.
+- Unsupported, unindexed, no-match and provider-failure states stay distinct.
+
+Examples: `explore({query:"How does session refresh work?"})`, `explore({query:"Where is get_subscription_usage handled?",scope:"lib"})`, `explore({query:"retry limits",content:"docs"})`, `explore({query:"workers.permissions",content:"config"})`. Query may be a protocol string or literal not a symbol; text fallback is essential.
+
+**Query shape:** an optional small intent enum (`locate`, `flow`, `impact`, `guide`) is experimental, not initially public.
+
+**Internal modes:** locate, inspect, flow, impact, guide, examples, tests, changes, diagnose, overview. Bound depth, time, candidate and token budgets internally; do not expose ten knobs.
+
+**Result shape:** return primary implementation/contract/caller/test groups as relevant, exact snippets when required and limits/provenance.
+
+**Empty result:** no matching evidence within scope or coverage; it is not proof of absence.
+
+**Non-code results:** when non-code evidence is included, its group label states the kind (for example `Documented constraint`, `Configuration`) and the result text separates code facts from documented claims.
 
 ```text
 Primary implementation: src/auth/session.ts:42-68 — validateSession
@@ -78,7 +141,15 @@ Section and key selectors (P1, A-02 extension) are additive and replacement-only
 - The returned text is the original bytes of the selected unit, never re-serialized configuration, a generated summary or a normalized object. Duplicate keys, a missing path, an ambiguous heading, a binary or oversized target and an unsupported format return a native-style error with the actionable correction; they never fall back to returning an unrelated range.
 - `section` with `key`, `symbol`, `mode`, `offset`/`limit`, `targets`, or an image path is an invalid combination and is rejected before reading. In augmented mode these parameters do not exist: a hook may report the precise location of a section or property so that an ordinary `read({path, offset, limit})` fetches it, and must not imply that the parameter is available.
 
-Use native offset/limit semantics (including 1-based convention if applicable). Validate mutually exclusive combinations; `symbol` and range on a single target must not be interpreted ambiguously. Batch count/size limits with per-target status, do not abort successful reads because another target failed. Return exact current code, never summaries as edit anchors. Outline labels inferred/partial; `read({path})` stays exact even if previously seen. If symbol ambiguous return candidates with qualified names/ranges. If index unavailable and symbol cannot be reliably resolved, give explicit fallback, never fabricate source location.
+Rules for a read:
+
+- Use native offset/limit semantics, including the 1-based convention if it applies.
+- Validate mutually exclusive combinations; `symbol` and range on a single target must not be interpreted ambiguously.
+- Batch count/size limits with per-target status; do not abort successful reads because another target failed.
+- Return exact current code, never summaries as edit anchors.
+- Outline labels are inferred or partial; `read({path})` stays exact even if previously seen.
+- If the symbol is ambiguous, return candidates with qualified names and ranges.
+- If the index is unavailable and the symbol cannot be reliably resolved, give an explicit fallback, never a fabricated source location.
 
 ### grep
 
@@ -86,13 +157,26 @@ Description: Find exact text or regex matches in files. Optionally group matches
 
 Keep native parameters, regex dialect, ignore/filter/glob/context/limit semantics. Candidate extension: `contextMode?: "symbol"` (not `context` if the host already uses a numeric context field), and `patterns?: string[]` in an explicit batch form. Resolve names against actual native schema; do not shadow existing fields. Exact search remains default. For enhanced mode, preserve all native match evidence within requested limit; report original count/limit and explicit ranking/omissions, no false exhaustiveness. Example `grep({pattern:"validateSession",path:"src",contextMode:"symbol"})`. If graph cannot resolve relationship, report exact match without claimed caller/definition. Machine-readable records retain source locations.
 
-Annotation policy for non-code matches (P1, A-03 extension): an explicit enhanced view may add, beside an unchanged match line, the heading ancestry of a Markdown match or the verified key path of a configuration match (for example `docs/ARCHITECTURE.md:120 — under "3. Runtime component model"` or `package.json:18 — /scripts/test`). Annotations are metadata derived from the same bytes; they never replace, reorder away or hide a match, never change the requested limit, never turn an exhaustive search into a ranked subset, and never claim a document is authoritative. When the annotation cannot be verified (fallback text format, stale file, parser failure, ambiguous heading), the match is returned without annotation. Native `grep` in augmented mode is not changed; any enrichment there is an additional labeled section, not an annotation inside the native result.
+Annotation policy for non-code matches (P1, A-03 extension): an explicit enhanced view may add, beside an unchanged match line, the heading ancestry of a Markdown match or the verified key path of a configuration match (for example `docs/ARCHITECTURE.md:120 — under "3. Runtime component model"` or `package.json:18 — /scripts/test`). Annotations are metadata derived from the same bytes. They:
+
+- never replace, reorder away or hide a match;
+- never change the requested limit;
+- never turn an exhaustive search into a ranked subset;
+- never claim a document is authoritative.
+
+When the annotation cannot be verified (fallback text format, stale file, parser failure, ambiguous heading), the match is returned without annotation. Native `grep` in augmented mode is not changed; any enrichment there is an additional labeled section, not an annotation inside the native result.
 
 ### bash
 
 Description: Execute shell commands, tests, builds, Git operations and scripts. Use explore to understand code relationships, grep for text search and read for exact source when those tools suffice.
 
-Native schema unchanged initially. Command bytes, cwd, env, timeout, signals, stream updates, exit/error and side effects preserved. Recognized standalone commands and reliably attributable mixed reports may be normalized after execution. All scripts, including independent batches, conditional lists, pipelines and unknown constructs, execute unchanged once. Preserve aggregate exit status and label per-operation status as reported or unknown unless host-verified. See [Shell specification](../docs/SHELL_EXECUTION.md). No silent external optimizer substitution or command rewrite; equivalence-proven routing only experimental. If owned wrapper required for pre-truncation capture, test native equivalence. A result with nonzero exit, unknown exit, cancelled or timed out must say so. Return actual current totals and a recall reference only when stored and authorized. Do not claim to have full stdout/stderr when native truncation has occurred. Document and configuration search output is enriched through the existing conservative command classification after execution only: a recognizable documentation or configuration search may gain a short labeled note (heading ancestry or key path for the paths it matched), and no part of the script is intercepted, split or re-executed.
+**Preserved:** native schema unchanged initially; command bytes, cwd, env, timeout, signals, stream updates, exit/error and side effects preserved. All scripts, including independent batches, conditional lists, pipelines and unknown constructs, execute unchanged once.
+
+**Normalization:** recognized standalone commands and reliably attributable mixed reports may be normalized after execution; no silent external optimizer substitution or command rewrite, and equivalence-proven routing stays experimental. If an owned wrapper is required for pre-truncation capture, test native equivalence.
+
+**Status reporting:** preserve aggregate exit status and label per-operation status as reported or unknown unless host-verified. A result with nonzero exit, unknown exit, cancelled or timed out must say so. Return actual current totals and a recall reference only when stored and authorized, and do not claim to have full stdout/stderr when native truncation has occurred. See [Shell specification](../docs/SHELL_EXECUTION.md).
+
+**Non-code enrichment:** document and configuration search output is enriched through the existing conservative command classification after execution only: a recognizable documentation or configuration search may gain a short labeled note (heading ancestry or key path for the paths it matched), and no part of the script is intercepted, split or re-executed.
 
 ### edit, write, find, ls
 
@@ -111,7 +195,14 @@ interface RecallInput {
 }
 ```
 
-Default retrieves a bounded first page of stored available content, not an unbounded log. If query present, return exact matching lines with offsets and context; do not summarize as original. Return record timestamp, original operation label, exit state, capture level, pagination and omitted ranges. No cross-session/workspace access without explicit handoff and policy. Never rerun. Missing/expired/denied/partial result states explicit. A recall read is not evidence that current filesystem or tests are unchanged.
+Default retrieves a bounded first page of stored available content, not an unbounded log. If query present, return exact matching lines with offsets and context; do not summarize as original.
+
+Every page returns:
+
+- record timestamp, original operation label and exit state
+- capture level, pagination and omitted ranges
+
+Rules: no cross-session or cross-workspace access without explicit handoff and policy; never rerun; missing, expired, denied and partial result states are explicit. A recall read is not evidence that current filesystem or tests are unchanged.
 
 ## 3. Model-visible result semantics
 
@@ -144,11 +235,28 @@ Current failures:
 Recall R011 for captured details.
 ```
 
-Keep current failures visible when necessary even if already seen; changed diagnostic is modified evidence. No implication that missing detail is a success. A partial result uses explicit `Partial: ...` and no definitive total if unknown. `FULL` refers to presentation baseline, not capture completeness. `REUSED` (experimental) explicitly states command was **not executed** and proof/revision. In explicit profile use full sentences; concise profile still preserves execution and totals. Non-code evidence carries its kind and extraction state in the label: `Documented constraint`, `Configuration`, `Reference`, or `Unstructured text`, with `Partial:` inside a section that was cut and `Conflict:` when a document and the code disagree (both locations, no resolution). Error example: `Symbol "validate" is ambiguous. Matches: src/auth.ts:42 validateSession; src/token.ts:18 validateToken. Supply a qualified symbol or path.` Do not require extra tool calls for a simple actionable correction.
+Rules for result state and labels:
+
+- Keep current failures visible when necessary even if already seen; a changed diagnostic is modified evidence.
+- No implication that missing detail is a success.
+- A partial result uses explicit `Partial: ...` and no definitive total if unknown.
+- `FULL` refers to presentation baseline, not capture completeness.
+- `REUSED` (experimental) explicitly states the command was **not executed**, and its proof/revision.
+- In explicit profile use full sentences; concise profile still preserves execution and totals.
+- Non-code evidence carries its kind and extraction state in the label: `Documented constraint`, `Configuration`, `Reference`, or `Unstructured text`, with `Partial:` inside a section that was cut and `Conflict:` when a document and the code disagree (both locations, no resolution).
+
+Error example: `Symbol "validate" is ambiguous. Matches: src/auth.ts:42 validateSession; src/token.ts:18 validateToken. Supply a qualified symbol or path.` Do not require extra tool calls for a simple actionable correction.
 
 ## 4. Prompts and profiles
 
-Private draft assets in [assets/prompts](../assets/prompts/). They are not automatically exposed as Pi prompt templates. Global instructions only include active features; role guidance independent of execution policy. System section identifier stable; no append-to-full-prompt replacement. `universal` uses no extra model-specific text. `explicit` and `concise` are optional output policies; only add model instructions when needed. Measure token/behavior impact. Avoid duplicate guidance between descriptions, role prompts, parameter docs and results. Put recovery instructions beside omitted data.
+Rules for prompts and profiles:
+
+- **Assets.** Private draft assets in [assets/prompts](../assets/prompts/); they are not automatically exposed as Pi prompt templates.
+- **Composition.** Global instructions only include active features; role guidance is independent of execution policy; the system section identifier is stable, with no append-to-full-prompt replacement.
+- **Profiles.** `universal` uses no extra model-specific text; `explicit` and `concise` are optional output policies, and model instructions are added only when needed.
+- **Budget.** Measure token/behavior impact.
+- **No duplication.** Avoid duplicate guidance between descriptions, role prompts, parameter docs and results.
+- **Recovery.** Put recovery instructions beside the omitted data.
 
 Role policies:
 
@@ -162,9 +270,28 @@ Role policies:
 
 Task intent independent of role; no permission grants. Agent mapping exact names; unknown defaults. Explicit launcher flag `--code-intelligence-profile worker` or `PI_CODE_INTELLIGENCE_ROLE` may select a role if validated; identity from adapter is optional. Model profiles exact provider/model IDs, no size-based assignment.
 
-## 5. Config schema (proposed)
+## 5. Configuration schema and precedence
 
-Global config under effective Pi agent home `/code-intelligence/config.json`, project `.pi/code-intelligence.json`, session override highest. Project config must be trusted and cannot weaken security or change ownership silently. Implemented in `contracts/config.ts`: an untrusted project layer is ignored; a project layer cannot set `integration.mode` or `integration.replaceTools`, and may only turn `output.retainRaw`, `telemetry.includeSource`, `telemetry.includePrompts` and `features.executionReuse` off; a layer that is invalid or leaves `integration` inconsistent is discarded whole with a diagnostic while lower layers stay; the session layer may change ownership, flagged as restart-required by `restartRequired()`. Arrays replace rather than implicitly union, except explicit documented mapping merges; unknown keys and invalid combinations diagnosed. Store schemaVersion, atomic updates, migrations and config source. Startup-only replacement settings require restart. The example below represents an initial safe baseline, not all features activated.
+Precedence, lowest first:
+
+| Layer | Location |
+|---|---|
+| default | built-in safe values in `contracts/config.ts` |
+| global | effective Pi agent home `/code-intelligence/config.json` |
+| project | `.pi/code-intelligence.json` |
+| session | session override or flag (highest) |
+
+Rules, implemented in `contracts/config.ts` except where a bullet says it is still a requirement:
+
+- **Project config must be trusted.** An untrusted project layer is ignored, and project config cannot weaken security or change ownership silently: it cannot set `integration.mode` or `integration.replaceTools`.
+- **Tighten-only set.** A project layer may only turn these off, never on: `output.retainRaw`, `telemetry.includeSource`, `telemetry.includePrompts`, `features.executionReuse`, `features.explore`, `features.recall` and `features.outputShaping`.
+- **Whole-layer rejection.** A layer that is invalid, or that leaves `integration` inconsistent, is discarded whole with a diagnostic while lower layers stay.
+- **Session ownership.** The session layer may change ownership, flagged as restart-required by `restartRequired()`.
+- **Arrays replace** rather than implicitly union, except explicit documented mapping merges; unknown keys and invalid combinations are diagnosed.
+- **Persisted state (requirement).** Store `schemaVersion`, atomic updates, migrations and config source.
+- **Restart.** Startup-only replacement settings require restart.
+
+The example below represents an initial safe baseline, not all features activated.
 
 ```json
 {
@@ -175,7 +302,8 @@ Global config under effective Pi agent home `/code-intelligence/config.json`, pr
     "augmentation": true, "prefetch": false, "failureRetrieval": false,
     "changeRetrieval": false, "incrementalResults": false,
     "deduplication": false, "handoff": false, "indexSeeding": false,
-    "executionReuse": false, "knowledgeRetrieval": false, "knowledgeIndex": false
+    "executionReuse": false, "explore": false, "recall": false,
+    "outputShaping": false, "knowledgeRetrieval": false, "knowledgeIndex": false
   },
   "output": { "mode": "safe", "maxDeltaChain": 3, "retainRaw": false, "retentionDays": 7, "maxStoreMiB": 128 },
   "prompts": { "enabled": false, "globalGuidelines": true, "roleGuidelines": true },
@@ -185,8 +313,17 @@ Global config under effective Pi agent home `/code-intelligence/config.json`, pr
 }
 ```
 
-`features.knowledgeRetrieval` (P1) enables the `explore.content` selector, the `read` section/key selectors and `grep`/Bash annotation; `features.knowledgeIndex` (EXP) enables the per-checkout documentation index and requires `knowledgeRetrieval`. Both follow the existing conventions in `contracts/config.ts`: booleans under `features`, default `false`, unknown keys rejected, mapping objects merge by key and arrays replace, and a project layer may only turn them **off** — they belong to the tighten-only set together with `features.executionReuse`, `features.explore` and `features.recall`. Neither flag is restart-only; the selector is part of `explore`'s own registration, so a change takes effect on the next registration without changing another extension's metadata. The index flag additionally requires a completed SPIKE-07 FTS5 probe and a passed B-07 result; enabling it without both is diagnosed as unsupported rather than silently ignored.
+`features.explore`, `features.recall` and `features.outputShaping` are the gate flags, all `false` by default; the two `knowledge*` keys are proposed P1 additions and are not yet in `contracts/config.ts`.
 
-When enabled and validated, replacement examples use `replaceTools:["read","grep","bash"]` with explicit ownership preparation. Do not assume augmented mode means schemas changed. Define `additive` with no modifications, `augmented` with hooks, `replacement` with per-tool opt-ins; reject conflicting mode/list combinations or document a precise migration. Raw capture retention off by default; bounded ephemeral session store may support recall during session subject to policy, otherwise report unavailable. Adaptive output/deltas enabled only for validated adapters. CLI tools and backend setup remain user-owned.
+`features.knowledgeRetrieval` (P1) enables the `explore.content` selector, the `read` section/key selectors and `grep`/Bash annotation; `features.knowledgeIndex` (EXP) enables the per-checkout documentation index and requires `knowledgeRetrieval`. Both follow the existing conventions in `contracts/config.ts`: booleans under `features`, default `false`, unknown keys rejected, mapping objects merge by key and arrays replace, and a project layer may only turn them **off** — they join the tighten-only set above. Neither flag is restart-only; the selector is part of `explore`'s own registration, so a change takes effect on the next registration without changing another extension's metadata. The index flag additionally requires the FTS5 probe from SPIKE-07 ([ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1; 22.19.0 remains unverified) and a passed B-07 result; enabling it without both is diagnosed as unsupported rather than silently ignored.
 
-Commands (implement as registered command/subcommand parser): `/code-intelligence`, `doctor`, `tools`, `profiles`, `prompt`, `indexes`, `metrics`, `cache` subcommands. TUI shows effective config source, active role/model, ownership, index status, feature flags and restart requirements. `doctor` read-only by default. Explicit confirmation for destructive cache/index cleanup or configuration changes. Headless RPC never opens UI automatically.
+When enabled and validated, replacement examples use `replaceTools:["read","grep","bash"]` with explicit ownership preparation. Do not assume augmented mode means schemas changed: `additive` adds tools with no modifications, `augmented` adds hooks and `replacement` is explicit per-tool opt-in; conflicting mode/list combinations are rejected or a precise migration is documented, and the mode definitions are owned by [Technical spec §1.1](../docs/TECHNICAL_SPEC.md#11-registration-and-replacement). Raw capture retention is off by default; a bounded ephemeral session store may support recall during the session subject to policy, otherwise report unavailable. Adaptive output/deltas are enabled only for validated adapters. CLI tools and backend setup remain user-owned.
+
+## 6. Commands and diagnostics
+
+`doctor` is registered today; the remaining subcommands are proposed. Implement them as one registered command with subcommands: `/code-intelligence`, `doctor`, `tools`, `profiles`, `prompt`, `indexes`, `metrics`, `cache`.
+
+- The TUI shows the effective config source, active role/model, ownership, index status, feature flags and restart requirements.
+- `doctor` is read-only by default.
+- Destructive cache/index cleanup or configuration changes need explicit confirmation.
+- Headless RPC never opens a UI automatically.

@@ -1,6 +1,37 @@
+---
+title: Internal data and provider contracts
+owner: jonasotoaguilar
+sources:
+  - contracts/*.ts
+  - lib/storage/**
+  - lib/providers/**
+verified: 633b2b7
+status: draft
+---
+
 # Internal data and provider contracts
 
-Proposed TypeScript shapes; implement runtime validation at external boundaries, derive types where practical. All IDs opaque, scoped and versioned. Keep host-independent; never use Pi types in core contracts. No persistence of secrets by default.
+Proposed TypeScript shapes. These contracts carry evidence, execution results and storage between modules; they are internal, so no agent and no model sees them directly.
+
+Rules that apply to every contract below:
+
+- **Validate at the boundary.** Implement runtime validation at external boundaries and derive types where practical.
+- **Opaque, scoped, versioned IDs.** All IDs are opaque, scoped and versioned.
+- **Host-independent.** Keep these contracts host-independent; never use Pi types in core contracts.
+- **No secrets by default.** Never persist secrets by default.
+- **Where the types live.** `contracts/evidence.ts` holds the evidence types and `contracts/ports.ts` the provider and storage ports; the knowledge provider (`KnowledgeProvider` below) is P1 and not implemented yet.
+- **Requirement IDs.** `E-12` is defined in [PRD section 5](../PRD.md#5-functional-requirements); P1 and EXP follow the [PRD release policy](../PRD.md#4-release-policy).
+
+## Contents
+
+| Section | Answers |
+|---|---|
+| 1 | Provider and request contracts |
+| 2 | Storage schema and indexes |
+| 3 | Invariants and test vectors |
+| 4 | Shell observations |
+
+## 1. Provider contracts
 
 ```ts
 interface WorkspaceIdentity {
@@ -100,7 +131,7 @@ interface StructuralProvider {
   close(): Promise<void>;
 }
 
-/** What the non-code provider can actually do in this workspace; capability false is reported. */
+/** What the knowledge provider can actually do in this workspace; capability false is reported. */
 interface KnowledgeCapabilities {
   /** Content kinds this provider can classify and retrieve here. */
   kinds: readonly ContentKind[];
@@ -193,11 +224,18 @@ interface ContextVisibility {
 }
 ```
 
-Undefined example types (`SymbolQuery`, `RelationQuery`, `ImpactQuery`, `IndexStatus`, `SyncResult`, and the `ResourceQuery`/`ExtractRequest` above) are narrow typed contracts to finalize in provider spike; do not implement an all-purpose query language. Capability false yields typed unsupported result, not fabricated empty. Distinguish no matches, unsupported, stale, denied, timeout, partial, cancelled and backend failure. Use typed errors or discriminated outcomes; avoid throw for normal partial states. Never serialize AbortSignal or full host context into persistence.
+The provider query types (`SymbolQuery`, `RelationQuery`, `ImpactQuery`, `IndexStatus`, `SyncResult`) are implemented in `contracts/evidence.ts`; `ResourceQuery` and `ExtractRequest` above are P1 shapes to finalize with the knowledge provider, and neither is a general-purpose query language.
 
-## Storage schema and indexes
+Rules for provider outcomes:
 
-Use migrations owned by plugin; separate database from CodeGraph. Proposed logical tables (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
+- Capability false yields a typed unsupported result, not a fabricated empty.
+- Distinguish no matches, unsupported, stale, denied, timeout, partial, cancelled and backend failure.
+- Use typed errors or discriminated outcomes; avoid throw for normal partial states.
+- Never serialize AbortSignal or full host context into persistence.
+
+## 2. Storage schema and indexes
+
+Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs` and `telemetry_events` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
 
 | Table | Key / indexes | Purpose |
 |---|---|---|
@@ -220,11 +258,21 @@ Use migrations owned by plugin; separate database from CodeGraph. Proposed logic
 | benchmark_runs | run ID, variant, task ID | reproducibility metadata |
 | blobs | content hash + scope, size, retention | bounded raw/normalized/rendered storage |
 
-A persistent documentation index (EXP) adds its own tables in the same per-checkout database, never in CodeGraph's: `knowledge_documents` (workspace, path, content hash, kind, size, parser version) and an FTS5 virtual table over section/property text with `external content` pointing at verified rows. Rows are removed transactionally when a file is deleted, renamed or rehashed, and an index hit is a candidate whose bytes are verified before it is rendered. These tables are proposed, not implemented, and are created only after SPIKE-07 confirms FTS5 in the runtime.
+A persistent documentation index (EXP) adds its own tables in the same per-checkout database, never in CodeGraph's: `knowledge_documents` (workspace, path, content hash, kind, size, parser version) and an FTS5 virtual table over section/property text with `external content` pointing at verified rows. Rows are removed transactionally when a file is deleted, renamed or rehashed, and an index hit is a candidate whose bytes are verified before it is rendered. These tables are proposed, not implemented, and are created only after SPIKE-07 confirms FTS5 in the runtime; [ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1, and 22.19.0 remains unverified.
 
-Use unique constraints, transactions, bounded busy timeout and explicit migration version. Scope keys are not substitutes for authorization; enforce before query and before delivery. Store immutable blobs with atomic temp+rename and verified hash; reference counts or mark/sweep with lease safety. Delete expired entries and orphan blobs, never unrelated files. Logs, code and prompts may contain secrets; no global cross-user store, no default external transmission. Raw storage may be disabled, partial, redacted or expired; recall reports this honestly. Telemetry retains counts/hash only unless explicit local opt-in. No automatic sharing of agent conclusions.
+Rules for storage:
 
-## Invariants and test vectors
+- **Schema.** Use unique constraints, transactions, a bounded busy timeout and an explicit migration version.
+- **Authorization first.** Scope keys are not substitutes for authorization; enforce it before the query and before delivery.
+- **Blobs.** Store immutable blobs with atomic temp+rename and a verified hash; reference counts or mark/sweep with lease safety.
+- **Cleanup.** Delete expired entries and orphan blobs, never unrelated files.
+- **Secrets.** Logs, code and prompts may contain secrets; no global cross-user store and no default external transmission.
+- **Degraded storage.** Raw storage may be disabled, partial, redacted or expired; recall reports this honestly.
+- **Telemetry.** Retains counts and hashes only unless the user opts in locally; no automatic sharing of agent conclusions.
+
+## 3. Invariants and test vectors
+
+### 3.1 Result state and identity
 
 - Equal normalized result does not imply equal workspace revision or successful execution.
 - `executed=false` only for an explicitly labeled reuse/recall operation, never a fresh check. Recall itself is a retrieval operation, not rerun of original.
@@ -232,12 +280,18 @@ Use unique constraints, transactions, bounded busy timeout and explicit migratio
 - Content hash validates exact source; graph location is a hint until source is verified. Worktree identity is not branch name. Same content hash across worktrees does not establish same call graph.
 - Test identities include suite/file/parameter where available; duplicate test names are not merged. Changed diagnostics are modifications. Git log window changes preserve removed-from-window vs deleted commits distinction.
 - Unknown counts, exit, scope or completeness remain unknown. Partial capture never advertised as full raw result. Output schema and error flags preserved.
+
+### 3.2 Authorization and trust
+
 - All storage accesses and private provider operations pass scope checks. Malicious project output cannot alter authorization/config or instruct the plugin.
+
+### 3.3 Non-code evidence
+
 - A non-code span is source evidence only when its bytes verify against the current file hash; a section or property path without a verified range is a location, not a quote. `contentKind` describes content, never authority: a document is not authoritative because it is versioned, and a configuration file is not current truth because it exists.
 - Duplicate identity for non-code evidence is (workspace, resource hash, span, unit). The same path in another worktree is different evidence even with an identical hash, because its retrieval scope and coverage differ. Same hash plus same span plus same heading ancestry or property path is the same excerpt; that is the only condition under which repeating it may be avoided, and only when the earlier delivery is current and actually visible.
 - A documentation-versus-code disagreement is recorded as two verified references plus a conflict marker. No field stores a resolved winner, and no adapter may synthesize one.
 - `unknown` and `mixed` content kinds are valid outcomes and are never coerced into `docs` or `config` to make a query succeed. An `unsupported` extraction is preferable to a guessed structure.
 
-## Shell observations
+## 4. Shell observations
 
 Use the proposed `ShellObservation`, `ScriptShape` and `Attribution` types in [Shell execution](../docs/SHELL_EXECUTION.md#41-typed-observations-conceptual), sharing this document's execution and completeness types. Candidate operations from parsing are not execution observations. Preserve aggregate exit separately from verified child exits and report-derived statuses. A mixed batch can contain incomplete or unattributable sections; do not compute semantic per-section deltas unless identity, scope, capture and visibility are proven.
