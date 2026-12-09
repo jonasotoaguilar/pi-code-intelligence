@@ -30,7 +30,6 @@
     "docs/adrs/",
     "PRD.md",
     "README.md",
-    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
