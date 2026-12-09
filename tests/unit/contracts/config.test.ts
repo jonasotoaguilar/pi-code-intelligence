@@ -18,7 +18,7 @@ describe("DEFAULT_CONFIG", () => {
       integration: { mode: "augmented", replaceTools: [] },
       providers: { structural: "codegraph", textual: "ripgrep" },
       features: {
-        augmentation: true,
+        augmentation: false,
         prefetch: false,
         failureRetrieval: false,
         changeRetrieval: false,

@@ -6,7 +6,10 @@ import type { Config } from "../../../contracts/config.ts";
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
 import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
 import type { CaptureLevels, CaptureRequest, RecallService } from "../../context/recall/service.ts";
+import { appendAnnotation, bashSearchObservation } from "../../intelligence/augmentation/index.ts";
+import { selectAdapter } from "../../output/adapters/index.ts";
 import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
+import { classifyScript, type ScriptClassification } from "../../shell/classification.ts";
 import { createIncrementalResults, type IncrementalResults } from "./incremental-results.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
@@ -72,7 +75,13 @@ export interface BashFacts {
 }
 
 export interface BashResultDeps {
-  features(): { outputShaping: boolean; recall: boolean; incrementalResults?: boolean };
+  features(): {
+    outputShaping: boolean;
+    recall: boolean;
+    incrementalResults?: boolean;
+    /** E02: annotate a capture the pipeline already recognizes as a literal search. */
+    augmentation?: boolean;
+  };
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
   scope(): { workspaceId: string; sessionId: string; branchId: string };
@@ -90,6 +99,11 @@ export interface BashResultDeps {
   output?: () => Config["output"] | undefined;
   /** The session's incremental record; injected in tests, created by the registration otherwise. */
   incremental?: IncrementalResults;
+  /**
+   * The conservative classifier, injected only so a fixture can count parses: the arm must not
+   * classify a capture the output pipeline already classified, and never classifies one twice.
+   */
+  classify?: (command: string) => ScriptClassification;
 }
 
 export const RECALL_OMITTED_LABEL = "Recall: ";
@@ -263,7 +277,8 @@ function observeBashResult(
 ): ObservedBashResult {
   try {
     const features = deps.features();
-    if (!features.outputShaping && !features.recall && !recording) {
+    const augment = features.augmentation === true;
+    if (!features.outputShaping && !features.recall && !augment && !recording) {
       // With every arm off and nothing recording, the result is not even read.
       return {};
     }
@@ -271,8 +286,8 @@ function observeBashResult(
     if (facts === undefined) {
       return {};
     }
-    if (!features.outputShaping && !features.recall) {
-      // Nothing to store or shape; the call is still counted.
+    if (!features.outputShaping && !features.recall && !augment) {
+      // Nothing to store, shape or annotate; the call is still counted.
       return { facts };
     }
     const record = event as Record<string, unknown>;
@@ -285,6 +300,46 @@ function observeBashResult(
 
     // A nested Codemode call is stored, never shaped: its contract belongs to the host.
     const shapes = features.outputShaping && !nested;
+    /**
+     * E02's search observation. A nested call is never annotated, and the capture is classified at
+     * most once: when the output pipeline ran, its own verdict and report are what the observation
+     * restates, so the same bytes are never parsed a second time.
+     */
+    let classification: ScriptClassification | undefined;
+    let observation: string | undefined;
+    let observed = false;
+    const withAnnotation = (text: string, shape: ShapeBashOutput | undefined): string => {
+      if (!augment || nested) {
+        return text;
+      }
+      if (!observed) {
+        observed = true;
+        // The adapter selection is the pipeline's own rule; with no pipeline verdict it is applied to
+        // this capture's single classification, and never to a second parse of the same bytes.
+        let recognized: boolean;
+        if (shape === undefined) {
+          classification ??= (deps.classify ?? classifyScript)(facts.command);
+          recognized =
+            classification.shape === "simple" && selectAdapter({ words: classification.words }) === "search";
+        } else {
+          recognized = shape.attribution.adapter === "search";
+        }
+        const normalized = shape?.normalized;
+        const counts =
+          normalized !== undefined && normalized.kind === "search"
+            ? { matches: normalized.matches.length, files: normalized.fileCount }
+            : undefined;
+        observation = bashSearchObservation({
+          simple: classification === undefined ? true : classification.shape === "simple",
+          recognized,
+          ...(classification?.words[0] === undefined
+            ? {}
+            : { commandWord: classification.words[0].replace(/^.*\//u, "") }),
+          ...(counts === undefined ? {} : counts),
+        });
+      }
+      return appendAnnotation(text, observation);
+    };
     const shapeFor = (recallId?: string): ShapeBashOutput =>
       shapeBashResult({
         command: facts.command,
@@ -301,8 +356,20 @@ function observeBashResult(
     if (features.recall) {
       const service = deps.recallService();
       if (service === undefined) {
-        // No store, no reference: the result stays exactly as the host produced it.
-        return { facts };
+        // No store, no reference: the result stays exactly as the host produced it, apart from the
+        // search observation this session's augmentation arm may add.
+        const annotated = withAnnotation(facts.visibleText, shape);
+        if (annotated === facts.visibleText) {
+          return { facts };
+        }
+        return {
+          facts,
+          result: {
+            content: [{ type: "text", text: annotated }],
+            details: record["details"],
+            structuredContent: record["structuredContent"] as ToolResultEventResult["structuredContent"],
+          },
+        };
       }
       const outcome = service.capture({
         ...captureRequest(record, facts, deps),
@@ -370,6 +437,14 @@ function observeBashResult(
       facts.completeness === "complete"
     ) {
       text = `${text}${text.endsWith("\n") ? "" : "\n"}${recallOmittedLine(recallId, facts.displayOmitted)}`;
+      changed = true;
+    }
+
+    // The augmentation arm comes last, so the recovery line stays the final instruction and the
+    // observation describes the result the hook is delivering.
+    const annotated = withAnnotation(text, shape);
+    if (annotated !== text) {
+      text = annotated;
       changed = true;
     }
 

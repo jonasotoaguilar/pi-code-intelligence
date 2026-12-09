@@ -105,7 +105,7 @@ No document in this package reports any of the following, and none of them may b
 | Tool ownership | `augmented`, no replaced tools | ADR-0009 keeps native tools host-owned |
 | Gate arms | `explore`, `recall`, `outputShaping` off | They must be turned on explicitly; `B03` has not run |
 | Non-code retrieval | `knowledgeRetrieval` off, `knowledgeIndex` off and unimplemented | Offline measurement only; `B03a` has not run |
-| Remaining feature flags | all off | Each waits on a gate named in the audit ledger. `features.augmentation` is the only flag shipped on that no runtime path reads (the hooks are always registered); `features.knowledgeIndex` is off and unread because no index exists |
+| Remaining feature flags | all off | Each waits on a gate named in the audit ledger. `features.augmentation` now has a real runtime path (E02's annotation arm: one bounded extract per annotated `read`, one discovery plus one document extract for a related constraint) and ships `false` until something measures that cost; `features.knowledgeIndex` is off and unread because no index exists |
 | Providers | structural `codegraph`, textual `ripgrep` | ADR-0005 transport; plan §12 baseline |
 | Output | `mode: safe`, `maxDeltaChain: 3`, `retainRaw: false`, `retentionDays: 7`, `maxStoreMiB: 128` | ADR-0006 bounds and privacy; no measurement set them, and no delta is emitted |
 | Prompts and profiles | `prompts.enabled: false`, guidelines on but read only when prompts are on, role `default`, model profile `universal`, no routing | Conservative baseline; no measured prompt effect |

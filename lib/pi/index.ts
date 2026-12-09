@@ -547,6 +547,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         role: box.state.config.roles.default,
         modelProfile: box.state.config.modelProfiles.default,
       }),
+      // E02: the annotation arm, read live so a reloaded configuration is obeyed.
+      augmentation: () => box.state.config.features.augmentation,
     });
   }
   let recallToolRegistered = false;
@@ -669,6 +671,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       outputShaping: box.state.config.features.outputShaping,
       recall: box.state.config.features.recall,
       incrementalResults: box.state.config.features.incrementalResults,
+      augmentation: box.state.config.features.augmentation,
     }),
     // The workspace root and the call's cwd are the fingerprint's path base; the output profile is
     // what decides which increment is allowed. Both are read live, so a reloaded config is obeyed.

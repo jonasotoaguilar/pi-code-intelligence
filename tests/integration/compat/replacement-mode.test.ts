@@ -348,3 +348,79 @@ describe("augmented mode is untouched", () => {
     assert.deepEqual(report.mode.replaced, []);
   });
 });
+
+/**
+ * E02 on the real host: the annotation is a separate block after the bytes the host's tool would
+ * have returned, it is absent while `features.augmentation` ships off, and it never changes the
+ * programmatic surface. Both cases use the same fixture and the same calls, so the only difference
+ * between them is the flag.
+ */
+describe("the augmentation arm annotates the owned read on the real host", () => {
+  const ANNOTATION = /\[pi-code-intelligence annotation\]\n[\s\S]*?\n\[\/pi-code-intelligence annotation\]\n$/;
+
+  function augmentationConfig(enabled: boolean): unknown {
+    return {
+      integration: { mode: "replacement", replaceTools: ["read"] },
+      features: { augmentation: enabled },
+    };
+  }
+
+  function reads(): CompatProbePlan {
+    return {
+      steps: [
+        { calls: [{ tool: "read", args: { path: "docs/handbook.md" }, callId: "document" }] },
+        { calls: [{ tool: "read", args: { path: "settings.json", key: "/service/name" }, callId: "value" }] },
+      ],
+      finalText: "read augmentation complete",
+    };
+  }
+
+  test("with the arm on, a Markdown read and a configuration read each carry one delimited block", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "augmentation-on",
+      config: augmentationConfig(true),
+      env: SETTLED_ENV,
+      prepare: ({ workDir }) => writeDocs(workDir),
+      plan: reads(),
+    });
+    assertStarted(run);
+    assert.equal(readOwner(run)?.path, PROBE_EXTENSION, "the annotation lives in the owned read");
+
+    // The native bytes stay an exact prefix; the block is appended after them.
+    const document = text(resultOf(run, "probe-document"));
+    assert.equal(document.startsWith(HANDBOOK), true, document);
+    assert.match(document, ANNOTATION);
+    assert.match(document, /Document docs\/handbook\.md: section "Project handbook" — verified lines 1-\d+ \(markdown\/1, sha256:[0-9a-f]{12}\)/);
+    assert.match(document, /Setup body\./, "every native line stays visible");
+
+    const value = text(resultOf(run, "probe-value"));
+    assert.equal(value.startsWith('"widget-service"'), true, value);
+    assert.match(value, /Configuration settings\.json: key path "\/service\/name" — verified lines \d+-\d+/);
+    assert.equal(resultOf(run, "probe-value")?.structuredKeys, undefined);
+  });
+
+  test("with the arm off, the same two reads carry no annotation at all", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "augmentation-off",
+      config: augmentationConfig(false),
+      env: SETTLED_ENV,
+      prepare: ({ workDir }) => writeDocs(workDir),
+      plan: reads(),
+    });
+    assertStarted(run);
+
+    const document = text(resultOf(run, "probe-document"));
+    assert.equal(document, HANDBOOK, "a plain read is the host's own bytes, byte for byte");
+    assert.doesNotMatch(document, /pi-code-intelligence annotation/);
+
+    const value = text(resultOf(run, "probe-value"));
+    assert.equal(value, '"widget-service"');
+    assert.doesNotMatch(value, /pi-code-intelligence annotation/);
+  });
+});
