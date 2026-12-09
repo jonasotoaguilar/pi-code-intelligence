@@ -3,14 +3,16 @@ import { describe, test } from "node:test";
 
 import { RECALL_ID_PATTERN, RECALL_NOTE } from "../../../../contracts/tools.ts";
 import { createRecallIdAllocator, isRecallId } from "../../../../lib/context/recall/ids.ts";
+import { sha256Hex } from "../../../../lib/context/recall/hash.ts";
 import { formatRecallResult } from "../../../../lib/context/recall/render.ts";
 import {
   createRecallService,
   DEFAULT_RECALL_LIMITS,
+  type CaptureLevels,
   type CaptureOutcome,
   type CaptureRequest,
 } from "../../../../lib/context/recall/service.ts";
-import { createFakeBlobs, createFakeToolResults, createMemoryLabels } from "./support.ts";
+import { createFakeBlobs, createFakeToolResults, createMemoryLabels, type FakeBlobs } from "./support.ts";
 
 const SCOPE = { workspaceId: "ws-alpha", sessionId: "session-a" };
 const OTHER_SCOPE = { workspaceId: "ws-alpha", sessionId: "session-b" };
@@ -419,5 +421,264 @@ describe("recall ids", () => {
     assert.notEqual(id, "R001");
     assert.match(id, new RegExp(RECALL_ID_PATTERN));
     assert.equal(isRecallId("R000000-001") && id === "R000000-001", false);
+  });
+});
+
+const NORMALIZED_PAYLOAD = JSON.stringify({
+  kind: "git-log",
+  commits: [{ id: "abc1234", subject: "first commit" }],
+  windowSize: 8,
+});
+const RENDERED_PAYLOAD = [
+  "Execution: SUCCESS (exit 0)",
+  "Result: FULL — git log report recognized (format-recognized); capture complete; 1 commits.",
+  "Current: 1 commits.",
+  "Evidence:",
+  "  abc1234 first commit",
+  "Recall: R-placeholder for the exact captured output.",
+  "",
+].join("\n");
+
+/** The stored bytes of one content hash, as text, so a test reads what the store really holds. */
+function storedText(blobs: FakeBlobs, contentHash: string | undefined): string | undefined {
+  if (contentHash === undefined) return undefined;
+  const blob = blobs.get(SCOPE, contentHash);
+  return blob.status === "found" ? Buffer.from(blob.value.bytes).toString("utf8") : undefined;
+}
+
+function hashOf(payload: string): string {
+  return sha256Hex(new Uint8Array(Buffer.from(payload, "utf8")));
+}
+
+/** A capture whose pipeline produced both derived forms, remembering the id it was given. */
+function captureWithLevels(
+  service: ReturnType<typeof createRecallService>,
+  levels: CaptureLevels = { normalized: NORMALIZED_PAYLOAD, rendered: RENDERED_PAYLOAD },
+  overrides: Partial<CaptureRequest> = {},
+) {
+  const asked: string[] = [];
+  const outcome = captureOutcome(
+    service,
+    captureRequest({
+      ...overrides,
+      levels: (recordId: string) => {
+        asked.push(recordId);
+        return levels;
+      },
+    }),
+  );
+  return { outcome, asked };
+}
+
+/** Hides one stored level, as a blob that expired or was swept would be. */
+function hideBlob(blobs: FakeBlobs, contentHash: string): void {
+  const read = blobs.get.bind(blobs);
+  blobs.get = (scope, id) => (id === contentHash ? { status: "not-found" } : read(scope, id));
+}
+
+describe("capture: the normalized and rendered snapshots", () => {
+  test("stores both payloads beside the raw bytes and links them on the stored record", () => {
+    const { toolResults, blobs, service } = setup();
+    const { outcome, asked } = captureWithLevels(service);
+
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    // The snapshots are named after the record they belong to.
+    assert.deepEqual(asked, [row.id]);
+    assert.equal(row.rawBlobId, row.contentHash);
+    assert.equal(row.normalizedBlobId, hashOf(NORMALIZED_PAYLOAD));
+    assert.equal(row.renderedBlobId, hashOf(RENDERED_PAYLOAD));
+    assert.equal(outcome.record.normalizedBlobId, hashOf(NORMALIZED_PAYLOAD));
+    assert.equal(outcome.record.renderedBlobId, hashOf(RENDERED_PAYLOAD));
+
+    // Only the two derived payloads were added: the raw capture is still one write.
+    assert.equal(blobs.puts, 3);
+    assert.equal(storedText(blobs, row.normalizedBlobId), NORMALIZED_PAYLOAD);
+    assert.equal(storedText(blobs, row.renderedBlobId), RENDERED_PAYLOAD);
+    assert.equal(storedText(blobs, row.rawBlobId), captureRequest().outputText);
+  });
+
+  test("a capture that produced no derived form stores the raw bytes only", () => {
+    const { toolResults, blobs, service } = setup();
+    const { outcome } = captureWithLevels(service, {});
+
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    assert.equal(row.rawBlobId, row.contentHash);
+    assert.equal(row.normalizedBlobId, undefined);
+    assert.equal(row.renderedBlobId, undefined);
+    assert.equal(blobs.puts, 1);
+    assert.equal(outcome.record.normalizedBlobId, undefined);
+  });
+
+  test("a level the store rejects leaves the record with the levels it does have", () => {
+    const { toolResults, blobs, service } = setup();
+    const put = blobs.put.bind(blobs);
+    blobs.put = (scope, input) =>
+      Buffer.from(input.bytes).toString("utf8") === NORMALIZED_PAYLOAD
+        ? { status: "rejected", reason: "too-large" }
+        : put(scope, input);
+
+    captureWithLevels(service);
+
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    assert.equal(row.rawBlobId, row.contentHash);
+    assert.equal(row.normalizedBlobId, undefined);
+    assert.equal(row.renderedBlobId, hashOf(RENDERED_PAYLOAD));
+  });
+
+  test("a level the store cannot keep is never recorded as stored", () => {
+    const { toolResults, blobs, service } = setup();
+    const put = blobs.put.bind(blobs);
+    blobs.put = (scope, input) =>
+      Buffer.from(input.bytes).toString("utf8") === RENDERED_PAYLOAD
+        ? { status: "unavailable", reason: "blob-write-failed" }
+        : put(scope, input);
+
+    captureWithLevels(service);
+
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    assert.equal(row.normalizedBlobId, hashOf(NORMALIZED_PAYLOAD));
+    assert.equal(row.renderedBlobId, undefined);
+    // Nothing points at a payload the store does not hold.
+    assert.equal(storedText(blobs, row.renderedBlobId), undefined);
+  });
+
+  test("raw retention disabled stores no payload at all and recall claims none exists", () => {
+    const { toolResults, blobs, service } = setup();
+    blobs.putFailure = { status: "disabled", reason: "raw-retention-disabled" };
+
+    const outcome = service.capture(
+      captureRequest({
+        levels: () => ({ normalized: NORMALIZED_PAYLOAD, rendered: RENDERED_PAYLOAD }),
+      }),
+    );
+
+    assert.deepEqual(outcome, { status: "unavailable", reason: "raw-retention-disabled" });
+    assert.equal(toolResults.rows.size, 0);
+    // With no raw bytes, the derived levels are not written either.
+    assert.equal(blobs.puts, 1);
+    assert.equal(service.recall({ id: "Rabc123-001" }).status, "not-found");
+  });
+
+  test("a partial capture stores the levels it has and keeps saying partial", () => {
+    const { toolResults, service } = setup();
+    const { outcome } = captureWithLevels(service, undefined, {
+      completeness: "partial",
+      captureLevel: "partial",
+      callId: "call-partial",
+    });
+
+    assert.equal(outcome.status, "captured");
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    assert.equal(row.completeness, "partial");
+    assert.equal(row.captureLevel, "partial");
+
+    const result = service.recall({ id: outcome.id });
+    assert.equal(result.status, "partial");
+    if (result.status !== "partial") return;
+    // Storing more forms never upgrades what the capture really holds.
+    assert.equal(result.record.completeness, "partial");
+    assert.equal(result.record.captureLevel, "partial");
+  });
+});
+
+describe("recall: the stored snapshot it serves", () => {
+  test("serves the exact captured bytes while they are stored and says which level it is", () => {
+    const { service } = setup();
+    const { outcome } = captureWithLevels(service);
+
+    const result = service.recall({ id: outcome.id });
+
+    assert.equal(result.status, "found");
+    assert.equal(result.servedLevel, "raw");
+    if (result.status !== "found") return;
+    assert.deepEqual(result.lines?.[0], { number: 1, text: "1" });
+    assert.match(formatRecallResult(result, result.servedLevel), /^Snapshot: raw — the exact captured bytes\.$/m);
+  });
+
+  test("serves the normalized form when the exact bytes are gone, and says so", () => {
+    const { service, blobs } = setup();
+    const { outcome } = captureWithLevels(service);
+    hideBlob(blobs, outcome.record.rawBlobId as string);
+
+    const result = service.recall({ id: outcome.id });
+
+    assert.equal(result.status, "found");
+    assert.equal(result.servedLevel, "normalized");
+    if (result.status !== "found") return;
+    assert.equal(result.lines?.length, 1);
+    assert.equal(result.lines?.[0]?.text, NORMALIZED_PAYLOAD);
+    assert.equal(result.page.totalBytes, Buffer.byteLength(NORMALIZED_PAYLOAD, "utf8"));
+    const rendered = formatRecallResult(result, result.servedLevel);
+    assert.match(rendered, /^Snapshot: normalized — the exact captured bytes are no longer stored/m);
+    // The capture's own metadata is not upgraded by serving a derived form.
+    assert.equal(result.record.completeness, "complete");
+  });
+
+  test("serves the rendered form when only it remains, with the same paging and query bounds", () => {
+    const { service, blobs } = setup();
+    const { outcome } = captureWithLevels(service);
+    hideBlob(blobs, outcome.record.rawBlobId as string);
+    hideBlob(blobs, outcome.record.normalizedBlobId as string);
+
+    const page = service.recall({ id: outcome.id, offset: 1, limit: 2 });
+    assert.equal(page.status, "found");
+    assert.equal(page.servedLevel, "rendered");
+    if (page.status !== "found") return;
+    assert.equal(page.page.mode, "lines");
+    assert.equal(page.page.returned, 2);
+    assert.equal(page.page.totalLines, RENDERED_PAYLOAD.split("\n").length - 1);
+    assert.deepEqual(page.page.omittedAfter, { from: 3, to: 6 });
+
+    const matches = service.recall({ id: outcome.id, query: "Evidence" });
+    assert.equal(matches.status, "found");
+    if (matches.status !== "found") return;
+    assert.equal(matches.page.mode, "matches");
+    assert.deepEqual(matches.matches?.map((match) => match.text), ["Evidence:"]);
+    assert.match(
+      formatRecallResult(matches, matches.servedLevel),
+      /^Snapshot: rendered — the exact captured bytes are no longer stored/m,
+    );
+  });
+
+  test("every stored level gone is expired, not an empty page", () => {
+    const { service, blobs } = setup();
+    const { outcome } = captureWithLevels(service);
+    hideBlob(blobs, outcome.record.rawBlobId as string);
+    hideBlob(blobs, outcome.record.normalizedBlobId as string);
+    hideBlob(blobs, outcome.record.renderedBlobId as string);
+
+    const result = service.recall({ id: outcome.id });
+
+    assert.equal(result.status, "expired");
+    assert.equal("servedLevel" in result, false);
+    assert.equal("lines" in result, false);
+  });
+
+  test("a remaining level the store cannot read is unavailable, not silently skipped", () => {
+    const { service, blobs } = setup();
+    const { outcome } = captureWithLevels(service);
+    hideBlob(blobs, outcome.record.rawBlobId as string);
+    const read = blobs.get.bind(blobs);
+    blobs.get = (scope, id) =>
+      id === outcome.record.normalizedBlobId ? { status: "unavailable", reason: "blob-read-failed" } : read(scope, id);
+
+    const result = service.recall({ id: outcome.id });
+
+    assert.equal(result.status, "unavailable");
+    assert.match(result.message, /blob-read-failed/);
+  });
+
+  test("a capture without derived forms still serves its raw bytes", () => {
+    const { service } = setup();
+    const id = captureId(service, captureRequest());
+    const result = service.recall({ id });
+
+    assert.equal(result.status, "found");
+    assert.equal(result.servedLevel, "raw");
   });
 });

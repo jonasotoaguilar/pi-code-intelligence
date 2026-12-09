@@ -757,15 +757,18 @@ describe("extension wiring", () => {
     features: Record<string, boolean>;
     tools: string[];
     recall: boolean;
+    /** Captured snapshots the store holds: raw, plus normalized/rendered when shaping ran. */
+    blobs: number;
   }> = [
-    { name: "explore only", features: { explore: true }, tools: ["explore"], recall: false },
-    { name: "outputShaping only", features: { outputShaping: true }, tools: [], recall: false },
-    { name: "recall only", features: { recall: true }, tools: ["recall"], recall: true },
+    { name: "explore only", features: { explore: true }, tools: ["explore"], recall: false, blobs: 0 },
+    { name: "outputShaping only", features: { outputShaping: true }, tools: [], recall: false, blobs: 0 },
+    { name: "recall only", features: { recall: true }, tools: ["recall"], recall: true, blobs: 1 },
     {
       name: "all three",
       features: { explore: true, recall: true, outputShaping: true },
       tools: ["explore", "recall"],
       recall: true,
+      blobs: 3,
     },
   ];
 
@@ -790,7 +793,7 @@ describe("extension wiring", () => {
       );
       // A telemetry-only store never receives a tool result row or captured bytes.
       assert.equal(toolResultCount(agentDir), combination.recall ? 1 : 0);
-      assert.equal(await storedBlobCount(agentDir), combination.recall ? 1 : 0);
+      assert.equal(await storedBlobCount(agentDir), combination.blobs);
     });
   }
 

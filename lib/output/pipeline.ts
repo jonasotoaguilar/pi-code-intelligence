@@ -4,7 +4,7 @@ import type { OutputRecord } from "./adapters/records.ts";
 import { validateRenderedResult } from "./integrity.ts";
 import { renderNormalizedResult } from "./rendering.ts";
 import { toLines } from "./adapters/types.ts";
-import type { CaptureLevel, Completeness, ExecutionOutcome } from "../../contracts/results.ts";
+import type { CaptureLevel, Completeness, ExecutionOutcome, RenderedResult } from "../../contracts/results.ts";
 
 /**
  * The pure output entry point: classification -> adapter -> rendering -> integrity, with the
@@ -58,6 +58,16 @@ export interface ShapeBashOutput {
   reason: string;
   /** What was recognized, and what remained raw, without changing the execution model. */
   attribution: ShapeAttribution;
+  /**
+   * The structured form the adapter recognized, whether or not it was rendered: the normalized
+   * snapshot a caller may store. Absent when no adapter recognized the output.
+   */
+  normalized?: OutputRecord;
+  /**
+   * The rendering this call delivered. Present only for `strategy: "rendered"`: a rejected or
+   * cost-negative rendering was never the model-visible result, so it is not a snapshot.
+   */
+  rendered?: RenderedResult;
 }
 
 const NOTHING_ATTRIBUTED: ShapeAttribution = { blocks: [], rawLines: 0 };
@@ -106,6 +116,7 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
   }
   const attributed: ShapeAttribution = { adapter, record: outcome.record, blocks: [], rawLines: 0 };
 
+  const normalized = outcome.record;
   const exhaustive = input.completeness === "complete" && input.captureLevel !== "partial";
   const rendered = renderNormalizedResult({
     record: outcome.record,
@@ -116,15 +127,22 @@ export function shapeBashResult(input: ShapeBashInput): ShapeBashOutput {
     ...(input.recallId === undefined ? {} : { recall: { id: input.recallId } }),
   });
   if (rendered.kind === "rejected") {
-    return original(rendered.reason, attributed);
+    return { ...original(rendered.reason, attributed), normalized };
   }
 
   const problems = validateRenderedResult({ rendered: rendered.result, record: outcome.record, exhaustive });
   if (problems.length > 0) {
-    return original(`integrity: ${problems[0] as string}`, attributed);
+    return { ...original(`integrity: ${problems[0] as string}`, attributed), normalized };
   }
 
-  return { text: rendered.result.text, strategy: "rendered", reason: "rendered", attribution: attributed };
+  return {
+    text: rendered.result.text,
+    strategy: "rendered",
+    reason: "rendered",
+    attribution: attributed,
+    normalized,
+    rendered: rendered.result,
+  };
 }
 
 /**

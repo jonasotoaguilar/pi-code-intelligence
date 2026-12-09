@@ -10,9 +10,11 @@ import {
   RecallResultSchema,
   type RecallResult,
 } from "../../../../contracts/tools.ts";
-import { DEFAULT_RECALL_LIMITS } from "../../../../lib/context/recall/service.ts";
+import { createRecallIdAllocator } from "../../../../lib/context/recall/ids.ts";
+import { createRecallService, DEFAULT_RECALL_LIMITS } from "../../../../lib/context/recall/service.ts";
 import { commandLabel, formatRecallResult } from "../../../../lib/context/recall/render.ts";
 import { registerRecallTool } from "../../../../lib/pi/tools/recall.ts";
+import { createFakeBlobs, createFakeToolResults, createMemoryLabels } from "../../context/recall/support.ts";
 import { createFakeHost, createRecordingRecallService } from "../support.ts";
 
 const FOUND: RecallResult = {
@@ -209,5 +211,76 @@ describe("recall text formatting", () => {
     assert.match(text, /^  2 \| ERROR: boom$/m);
     assert.match(text, /^  3 : more$/m);
     assert.match(text, /continue with offset=2\./);
+  });
+});
+
+describe("recall tool: the stored level it serves", () => {
+  const SCOPE = { workspaceId: "ws-alpha", sessionId: "session-a" };
+  const NORMALIZED = JSON.stringify({ kind: "git-log", commits: [{ id: "abc1234", subject: "first commit" }] });
+  const RAW = "1\n2\n3\n";
+
+  function liveStore() {
+    const toolResults = createFakeToolResults();
+    const blobs = createFakeBlobs();
+    const service = createRecallService({
+      scope: SCOPE,
+      storage: toolResults.repository,
+      blobs,
+      labels: createMemoryLabels(),
+      ids: createRecallIdAllocator({ random: () => Uint8Array.of(1, 2, 3, 4) }),
+    });
+    const host = createFakeHost();
+    registerRecallTool(host.pi as never, { recallService: () => service });
+    const tool = registeredTools(host)[0];
+    assert.ok(tool);
+    return { toolResults, blobs, service, tool };
+  }
+
+  /** Captures one result whose exact bytes exist beside a normalized snapshot. */
+  function capture(service: ReturnType<typeof createRecallService>, toolResults: ReturnType<typeof createFakeToolResults>) {
+    const outcome = service.capture({
+      branchId: "branch-1",
+      callId: "call-1",
+      toolName: "bash",
+      command: "seq 1 3",
+      outputText: RAW,
+      exitCode: 0,
+      captureLevel: "host-received",
+      completeness: "complete",
+      levels: () => ({ normalized: NORMALIZED }),
+    });
+    assert.equal(outcome.status, "captured");
+    const row = [...toolResults.rows.values()][0];
+    assert.ok(row);
+    assert.ok(row.rawBlobId);
+    return { id: outcome.id, rawBlobId: row.rawBlobId };
+  }
+
+  test("a page served from the exact captured bytes says so", async () => {
+    const { toolResults, service, tool } = liveStore();
+    const { id } = capture(service, toolResults);
+
+    const outcome = await tool.execute("call-2", { id }, undefined, undefined, {});
+    const text = (outcome["content"] as Array<{ text: string }>)[0]?.text ?? "";
+
+    assert.match(text, /^Snapshot: raw — the exact captured bytes\.$/m);
+    assert.equal(Value.Check(RecallResultSchema, outcome["structuredContent"]), true);
+  });
+
+  test("a page served from the normalized form says so and still fits the contract result", async () => {
+    const { toolResults, blobs, service, tool } = liveStore();
+    const { id, rawBlobId } = capture(service, toolResults);
+    // The exact bytes are gone; only the normalized snapshot is left.
+    const read = blobs.get.bind(blobs);
+    blobs.get = (scope, contentHash) => (contentHash === rawBlobId ? { status: "not-found" } : read(scope, contentHash));
+
+    const outcome = await tool.execute("call-2", { id }, undefined, undefined, {});
+    const text = (outcome["content"] as Array<{ text: string }>)[0]?.text ?? "";
+    const structured = outcome["structuredContent"] as Record<string, unknown>;
+
+    assert.match(text, /^Snapshot: normalized — the exact captured bytes are no longer stored/m);
+    assert.equal("servedLevel" in structured, false);
+    assert.equal(Value.Check(RecallResultSchema, structured), true);
+    assert.deepEqual(structured["lines"], [{ number: 1, text: NORMALIZED }]);
   });
 });

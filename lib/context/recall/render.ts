@@ -1,4 +1,5 @@
 import type { RecallLine, RecallResult } from "../../../contracts/tools.ts";
+import type { RecallSnapshotLevel } from "./service.ts";
 import { executionLine, partialStatement } from "../../output/labels.ts";
 
 /**
@@ -20,7 +21,22 @@ export function commandLabel(command: string): string {
   return lines.length === 1 ? command : `${lines[0] ?? ""} … (${lines.length} lines)`;
 }
 
-export function formatRecallResult(result: RecallResult): string {
+/**
+ * Which stored snapshot this page came from. The exact captured bytes are the evidence, so a page
+ * served from a derived form always says that those bytes are no longer stored.
+ */
+export function snapshotLine(level: RecallSnapshotLevel): string {
+  switch (level) {
+    case "raw":
+      return "Snapshot: raw — the exact captured bytes.";
+    case "normalized":
+      return "Snapshot: normalized — the exact captured bytes are no longer stored; this is the stored normalized form.";
+    case "rendered":
+      return "Snapshot: rendered — the exact captured bytes are no longer stored; this is the stored rendered form.";
+  }
+}
+
+export function formatRecallResult(result: RecallResult, servedLevel?: RecallSnapshotLevel): string {
   const lines: string[] = [`Recall: ${result.status === "found" || result.status === "partial" ? result.record.id : result.id}`];
 
   if (result.status === "not-found" || result.status === "expired" || result.status === "denied" || result.status === "unavailable") {
@@ -35,6 +51,9 @@ export function formatRecallResult(result: RecallResult): string {
   lines.push(
     `Capture: ${result.record.captureLevel}, completeness ${result.record.completeness}; ${result.page.totalLines} lines, ${result.page.totalBytes} bytes stored`,
   );
+  if (servedLevel !== undefined) {
+    lines.push(snapshotLine(servedLevel));
+  }
   if (result.status === "partial") {
     lines.push(partialStatement(result.record.completeness));
   }

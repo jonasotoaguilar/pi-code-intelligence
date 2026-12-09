@@ -9,7 +9,7 @@ import {
   type RecallResult,
 } from "../../../contracts/tools.ts";
 import type { TelemetryOutcome } from "../../../contracts/telemetry.ts";
-import type { RecallService } from "../../context/recall/service.ts";
+import type { RecallService, RecallRead } from "../../context/recall/service.ts";
 import { formatRecallResult } from "../../context/recall/render.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
 
@@ -40,9 +40,11 @@ export function createRecallTool(deps: RecallToolDeps): ToolDefinition<typeof Re
     outputSchema: RecallResultSchema,
     async execute(toolCallId, params) {
       const span = beginRecallSpan(telemetryRecorder(deps), toolCallId);
-      const result: RecallResult = recallOutcome(deps, params);
-      const text = formatRecallResult(result);
-      endRecallSpan(span, result, text);
+      const read = recallOutcome(deps, params);
+      const text = formatRecallResult(read, read.servedLevel);
+      endRecallSpan(span, read, text);
+      // Which snapshot answered is stated in the text only: the contract result has no level field.
+      const { servedLevel: _servedLevel, ...result } = read;
       return {
         content: [{ type: "text", text }],
         details: { status: result.status },
@@ -103,7 +105,7 @@ function endRecallSpan(span: TelemetrySpan | undefined, result: RecallResult, te
 }
 
 /** A closed or failing store is an explicit state, never an exception in the host loop. */
-function recallOutcome(deps: RecallToolDeps, params: RecallInput): RecallResult {
+function recallOutcome(deps: RecallToolDeps, params: RecallInput): RecallRead {
   try {
     const service = deps.recallService();
     return service === undefined ? unavailableResult(params.id) : service.recall(params);
