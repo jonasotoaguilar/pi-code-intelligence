@@ -13,6 +13,50 @@ import Value from "typebox/value";
 const strict = { additionalProperties: false } as const;
 
 /* -------------------------------------------------------------------------- */
+/* Knowledge resources: classification, units and extraction                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Classification is by content, never by extension alone. `unknown` and `mixed` are valid
+ * outcomes and are never coerced into `docs` or `config` to make a query succeed.
+ */
+export const CONTENT_KINDS = ["code", "docs", "config", "unknown", "mixed"] as const;
+export const ContentKindSchema = Type.Enum(CONTENT_KINDS);
+export type ContentKind = Static<typeof ContentKindSchema>;
+
+export const EXTRACTED_UNIT_KINDS = ["section", "property", "text"] as const;
+export const ExtractedUnitKindSchema = Type.Enum(EXTRACTED_UNIT_KINDS);
+export type ExtractedUnitKind = Static<typeof ExtractedUnitKindSchema>;
+
+/** `structured` came from a verified parser range; a cut or a failed parse says so. */
+export const EXTRACTION_STATES = ["structured", "line-fallback", "unsupported"] as const;
+export const ExtractionStateSchema = Type.Enum(EXTRACTION_STATES);
+export type ExtractionState = Static<typeof ExtractionStateSchema>;
+
+/** One addressable unit inside a resource, with the exact bytes its range covers. */
+export const ExtractedUnitSchema = Type.Object(
+  {
+    kind: ExtractedUnitKindSchema,
+    /** Markdown heading ancestry, outermost first; it disambiguates duplicate headings. */
+    headingAncestry: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Documented key path: an RFC 6901 JSON Pointer for JSON, an equivalent path for YAML/TOML. */
+    propertyPath: Type.Optional(Type.String()),
+    extraction: ExtractionStateSchema,
+    /** Parser identity and version that produced the range, so a span is attributable. */
+    parser: Type.String({ minLength: 1 }),
+    /** True when a size or line bound cut the unit rather than the unit ending naturally. */
+    truncated: Type.Boolean(),
+  },
+  strict,
+);
+export type ExtractedUnit = Static<typeof ExtractedUnitSchema>;
+
+/** Formats with a verified-range parser; every other eligible text degrades to exact lines. */
+export const STRUCTURED_FORMATS = ["markdown", "json", "yaml", "toml"] as const;
+export const StructuredFormatSchema = Type.Enum(STRUCTURED_FORMATS);
+export type StructuredFormat = Static<typeof StructuredFormatSchema>;
+
+/* -------------------------------------------------------------------------- */
 /* Source references                                                          */
 /* -------------------------------------------------------------------------- */
 
@@ -20,6 +64,10 @@ const strict = { additionalProperties: false } as const;
  * An exact anchored location in a workspace file. `contentHash` is the SHA-256
  * of the whole file as verified at read time; a location without a matching
  * current hash is a hint, not source.
+ *
+ * `contentKind` and `unit` are the non-code extension: absent `contentKind` means `code`, so
+ * every existing ref stays valid, and the unit carries the heading ancestry or key path that
+ * makes a non-code span addressable. A span is a quote only once its bytes verify.
  */
 export const SourceRefSchema = Type.Object(
   {
@@ -30,6 +78,8 @@ export const SourceRefSchema = Type.Object(
     endLine: Type.Integer({ minimum: 1 }),
     symbol: Type.Optional(Type.String({ minLength: 1 })),
     indexGeneration: Type.Optional(Type.String({ minLength: 1 })),
+    contentKind: Type.Optional(ContentKindSchema),
+    unit: Type.Optional(ExtractedUnitSchema),
   },
   strict,
 );
@@ -151,6 +201,8 @@ export const ProvenanceSchema = Type.Object(
     provider: Type.String({ minLength: 1 }),
     operation: Type.String({ minLength: 1 }),
     revision: Type.String(),
+    /** How a non-code span was produced, for example `markdown-headings/1`. */
+    extraction: Type.Optional(Type.String()),
   },
   strict,
 );
@@ -206,11 +258,27 @@ export const TextMatchEvidenceSchema = Type.Object(
   strict,
 );
 
+/** A Markdown section: its ancestry and range travel in `refs[].unit`; `text` is the slice. */
+export const DocumentSectionEvidenceSchema = Type.Object(
+  { ...evidenceBase, kind: Type.Literal("document-section"), text: Type.String() },
+  strict,
+);
+export type DocumentSectionEvidence = Static<typeof DocumentSectionEvidenceSchema>;
+
+/** A configuration property block: its key path and range travel in `refs[].unit`. */
+export const ConfigurationEvidenceSchema = Type.Object(
+  { ...evidenceBase, kind: Type.Literal("configuration"), text: Type.String() },
+  strict,
+);
+export type ConfigurationEvidence = Static<typeof ConfigurationEvidenceSchema>;
+
 export const EvidenceSchema = Type.Union([
   SourceEvidenceSchema,
   SymbolEvidenceSchema,
   RelationEvidenceSchema,
   TextMatchEvidenceSchema,
+  DocumentSectionEvidenceSchema,
+  ConfigurationEvidenceSchema,
 ]);
 export type Evidence = Static<typeof EvidenceSchema>;
 
@@ -310,6 +378,84 @@ export const TextCapabilitiesSchema = Type.Object(
 );
 export type TextCapabilities = Static<typeof TextCapabilitiesSchema>;
 
+/** What the non-code provider can actually do here; a `false` capability is reported. */
+export const KnowledgeCapabilitiesSchema = Type.Object(
+  {
+    /** Content kinds this provider can classify and retrieve in this workspace. */
+    kinds: Type.Array(ContentKindSchema),
+    /** Formats with a verified-range parser; everything else degrades to exact lines. */
+    structuredFormats: Type.Array(StructuredFormatSchema),
+    lineFallback: Type.Boolean(),
+    cancellation: Type.Boolean(),
+    /** True only when a persistent index exists and passed its own probe. */
+    index: Type.Boolean(),
+  },
+  strict,
+);
+export type KnowledgeCapabilities = Static<typeof KnowledgeCapabilitiesSchema>;
+
+/** How discovery found a candidate resource; a candidate is a location, never a body. */
+export const RESOURCE_DISCOVERY_SOURCES = ["ripgrep", "filesystem", "explicit-path"] as const;
+export const ResourceDiscoverySourceSchema = Type.Enum(RESOURCE_DISCOVERY_SOURCES);
+export type ResourceDiscoverySource = Static<typeof ResourceDiscoverySourceSchema>;
+
+export const ResourceCandidateSchema = Type.Object(
+  {
+    relativePath: Type.String({ minLength: 1 }),
+    contentKind: ContentKindSchema,
+    sizeBytes: Type.Integer({ minimum: 0 }),
+    discoveredBy: ResourceDiscoverySourceSchema,
+  },
+  strict,
+);
+export type ResourceCandidate = Static<typeof ResourceCandidateSchema>;
+
+/** Terms, paths or property names only: language-neutral shapes, like the other queries. */
+export const ResourceQuerySchema = Type.Object(
+  {
+    terms: Type.Array(Type.String({ minLength: 1 })),
+    kinds: Type.Array(ContentKindSchema),
+    /** Paths relative to the workspace root; absent means the authorized read roots. */
+    paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Bound on candidate locations; the pipeline owns the value, not the contract. */
+    maxCandidates: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  strict,
+);
+export type ResourceQuery = Static<typeof ResourceQuerySchema>;
+
+/** One unit one way: a heading, a key path, or an explicit line range. */
+export const ExtractSelectorSchema = Type.Object(
+  {
+    /** Markdown heading text, qualified by its heading ancestry when the title repeats. */
+    section: Type.Optional(Type.String({ minLength: 1 })),
+    /** An RFC 6901 JSON Pointer, `""` for the root, or the documented YAML/TOML key path. */
+    propertyPath: Type.Optional(Type.String()),
+    lines: Type.Optional(
+      Type.Object(
+        { from: Type.Integer({ minimum: 1 }), to: Type.Integer({ minimum: 1 }) },
+        strict,
+      ),
+    ),
+  },
+  strict,
+);
+export type ExtractSelector = Static<typeof ExtractSelectorSchema>;
+
+export const ExtractRequestSchema = Type.Object(
+  {
+    relativePath: Type.String({ minLength: 1 }),
+    /** Expected SHA-256 of the whole file; a mismatch is reported as stale. */
+    expectedContentHash: Type.Optional(Type.String({ minLength: 1 })),
+    selector: Type.Optional(ExtractSelectorSchema),
+    /** Bound on the returned unit; a cut is reported, never hidden. */
+    maxLines: Type.Optional(Type.Integer({ minimum: 1 })),
+    maxBytes: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  strict,
+);
+export type ExtractRequest = Static<typeof ExtractRequestSchema>;
+
 /** Narrow typed queries: no all-purpose query language. */
 export const SymbolQuerySchema = Type.Object(
   {
@@ -407,3 +553,67 @@ export type ProviderOpenResult =
   | { readonly status: "missing"; readonly detail: string }
   | { readonly status: "unavailable"; readonly detail: string }
   | { readonly status: "failed"; readonly detail: string };
+
+/* -------------------------------------------------------------------------- */
+/* Knowledge routing, conflicts and counters                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The four ordered routing steps; each one can end the decision, and a recorded ambiguity is
+ * never resolved into a speculative single mode.
+ */
+export const KNOWLEDGE_ROUTING_STEPS = [
+  "explicit-selection",
+  "deterministic-analysis",
+  "evidence-based-selection",
+  "adaptive-expansion",
+] as const;
+export type KnowledgeRoutingStep = (typeof KNOWLEDGE_ROUTING_STEPS)[number];
+
+/** Why the pipeline searched the kinds it searched: a recorded reason, not a conclusion. */
+export interface KnowledgeRoutingDecision {
+  /** Evidence kinds the decision selected; `unknown` and `mixed` stay as observed. */
+  readonly kinds: readonly ContentKind[];
+  /** The ordered step that ended the decision. */
+  readonly step: KnowledgeRoutingStep;
+  /** Shown with the answer; it never claims semantic understanding of the query. */
+  readonly reason: string;
+  /** Set when the query stayed ambiguous, so the answer is explained rather than guessed. */
+  readonly ambiguous: boolean;
+  /** Observable signals the decision rested on, for example a path or a property name. */
+  readonly signals: readonly string[];
+}
+
+/** One side of a disagreement: a verified range and the exact bytes it covers. */
+export interface KnowledgeConflictSide {
+  readonly ref: SourceRef;
+  readonly text: string;
+}
+
+/**
+ * A documented statement that contradicts the retrieved code: both verified sides and no field
+ * that names a winner, because this package has no authority to decide which source is current.
+ */
+export interface KnowledgeConflict {
+  /** Content kind of the non-code side; `unknown` and `mixed` are never coerced to `docs`. */
+  readonly documentedKind: "docs" | "config";
+  readonly documented: KnowledgeConflictSide;
+  readonly code: KnowledgeConflictSide;
+  readonly detail: string;
+}
+
+/** Counts only, no text: what one knowledge retrieval actually did, including what it skipped. */
+export interface KnowledgeCounters {
+  /** Eligible resources discovery returned, before any extraction. */
+  readonly candidateResources: number;
+  /** Units whose span came from a verified parser range. */
+  readonly structuredUnits: number;
+  /** Units that degraded to exact matched lines. */
+  readonly lineFallbackUnits: number;
+  /** Selectors or formats with no structured representation. */
+  readonly unsupportedUnits: number;
+  /** Documented-versus-code disagreements reported; none was resolved. */
+  readonly conflicts: number;
+  /** Expansions skipped because no observable signal existed. */
+  readonly skippedExpansions: number;
+}

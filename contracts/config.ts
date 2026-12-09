@@ -45,6 +45,10 @@ const features = Type.Object(
     explore: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
+    /** Documentation and configuration retrieval; gates the `explore.content` selector. */
+    knowledgeRetrieval: Type.Boolean(),
+    /** Per-checkout documentation index; requires `knowledgeRetrieval` and stays unadvertised. */
+    knowledgeIndex: Type.Boolean(),
   },
   strict,
 );
@@ -120,6 +124,8 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     explore: false,
     recall: false,
     outputShaping: false,
+    knowledgeRetrieval: false,
+    knowledgeIndex: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
@@ -157,6 +163,8 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.explore",
   "features.recall",
   "features.outputShaping",
+  "features.knowledgeRetrieval",
+  "features.knowledgeIndex",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

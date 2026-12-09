@@ -1,4 +1,4 @@
-import Type, { type Static } from "typebox";
+import Type, { type Static, type TSchema } from "typebox";
 
 import { CompletenessSchema as EvidenceCompletenessSchema, ConfidenceSchema, FreshnessSchema } from "./evidence.ts";
 import { CaptureLevelSchema, CompletenessSchema, ExecutionOutcomeSchema } from "./results.ts";
@@ -23,19 +23,18 @@ export const EXPLORE_TOOL_DESCRIPTION =
   "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change.";
 
 /**
- * The whole public surface of `explore`: one query and an optional scope. Depth, time, candidate
- * and token budgets stay internal, and no index-admin knob is exposed.
+ * The properties of the published `explore` input: one query and an optional scope. The gated
+ * variant below reuses them, so the two schemas cannot drift. Depth, time, candidate and token
+ * budgets stay internal, and no index-admin knob is exposed.
  */
-export const ExploreInputSchema = Type.Object(
-  {
-    query: Type.String({ minLength: 1, maxLength: 500 }),
-    /** Workspace-relative path or directory; retrieval is restricted to it, never widened. */
-    scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
-  },
-  strict,
-);
-export type ExploreInput = Static<typeof ExploreInputSchema>;
+const exploreInputProperties = {
+  query: Type.String({ minLength: 1, maxLength: 500 }),
+  /** Workspace-relative path or directory; retrieval is restricted to it, never widened. */
+  scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+} as const;
 
+export const ExploreInputSchema = Type.Object(exploreInputProperties, strict);
+export type ExploreInput = Static<typeof ExploreInputSchema>;
 /** Group order is the reading order of the result, from primary evidence to references. */
 export const EXPLORE_GROUPS = ["primary", "contract", "caller", "dependency", "test", "reference"] as const;
 export const ExploreGroupNameSchema = Type.Enum(EXPLORE_GROUPS);
@@ -159,6 +158,49 @@ export type ExploreResult = Static<typeof ExploreResultSchema>;
 /** Shown whenever nothing matched: absence of evidence within coverage is not absence of code. */
 export const EXPLORE_EMPTY_STATEMENT =
   "Empty means no matching evidence within scope/coverage, not proof of absence.";
+
+/* -------------------------------------------------------------------------- */
+/* explore: content selector, published only while knowledge retrieval is on  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The selector that reaches documentation and configuration through the tool that already
+ * exists. An unknown value is rejected by validation, never coerced; an omitted value behaves as
+ * `code` until the `auto` routing is measured.
+ */
+export const EXPLORE_CONTENT_VALUES = ["auto", "code", "docs", "config", "all"] as const;
+export const ExploreContentSchema = Type.Enum(EXPLORE_CONTENT_VALUES);
+export type ExploreContent = Static<typeof ExploreContentSchema>;
+
+/** The shipped input plus the selector; never registered while the feature flag is off. */
+export const ExploreInputWithContentSchema = Type.Object(
+  { ...exploreInputProperties, content: Type.Optional(ExploreContentSchema) },
+  strict,
+);
+export type ExploreInputWithContent = Static<typeof ExploreInputWithContentSchema>;
+
+/** The one short sentence added to the shipped description while the selector is enabled. */
+export const EXPLORE_CONTENT_DESCRIPTION_SUFFIX =
+  " Documentation and configuration are searched when specified or when they carry relevant constraints; use `content` to restrict the search.";
+
+export const EXPLORE_TOOL_DESCRIPTION_WITH_CONTENT = `${EXPLORE_TOOL_DESCRIPTION}${EXPLORE_CONTENT_DESCRIPTION_SUFFIX}`;
+
+/** The model-visible surface of `explore` for one feature state. */
+export interface ExploreToolSurface {
+  readonly description: string;
+  readonly parameters: TSchema;
+}
+
+/**
+ * `false` returns the shipped surface byte-for-byte: tool metadata is part of the model-visible
+ * prompt prefix, so a disabled capability must not appear in the schema, the description or the
+ * guidance that refers to it.
+ */
+export function exploreToolSurface(knowledgeRetrieval: boolean): ExploreToolSurface {
+  return knowledgeRetrieval
+    ? { description: EXPLORE_TOOL_DESCRIPTION_WITH_CONTENT, parameters: ExploreInputWithContentSchema }
+    : { description: EXPLORE_TOOL_DESCRIPTION, parameters: ExploreInputSchema };
+}
 
 /* -------------------------------------------------------------------------- */
 /* recall                                                                     */

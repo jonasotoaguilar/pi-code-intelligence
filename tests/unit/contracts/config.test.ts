@@ -30,6 +30,8 @@ describe("DEFAULT_CONFIG", () => {
         explore: false,
         recall: false,
         outputShaping: false,
+        knowledgeRetrieval: false,
+        knowledgeIndex: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
@@ -37,6 +39,16 @@ describe("DEFAULT_CONFIG", () => {
       modelProfiles: { default: "universal", routing: {} },
       telemetry: { enabled: true, includeSource: false, includePrompts: false },
     });
+  });
+
+  it("keeps both knowledge flags off until they are turned on explicitly", () => {
+    assert.equal(DEFAULT_CONFIG.features.knowledgeRetrieval, false);
+    assert.equal(DEFAULT_CONFIG.features.knowledgeIndex, false);
+    const resolved = resolve();
+    assert.equal(resolved.config.features.knowledgeRetrieval, false);
+    assert.equal(resolved.config.features.knowledgeIndex, false);
+    assert.equal(resolved.sources["features.knowledgeRetrieval"], "default");
+    assert.equal(resolved.sources["features.knowledgeIndex"], "default");
   });
 
   it("is not shared with resolved configurations", () => {
@@ -93,6 +105,17 @@ describe("validateConfigLayer", () => {
     for (const mode of ["raw", "safe", "adaptive"]) {
       assert.equal(validateConfigLayer({ output: { mode } }).ok, true, mode);
     }
+  });
+
+  it("accepts both knowledge flags as booleans only", () => {
+    assert.equal(validateConfigLayer({ features: { knowledgeRetrieval: true, knowledgeIndex: false } }).ok, true);
+    for (const value of ["yes", 1, null]) {
+      const result = validateConfigLayer({ features: { knowledgeRetrieval: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.knowledgeRetrieval"));
+    }
+    assert.equal(validateConfigLayer({ features: { knowledgeIndexing: true } }).ok, false);
   });
 
   it("rejects schema versions it cannot read", () => {
@@ -171,6 +194,19 @@ describe("resolveConfig precedence", () => {
     assert.equal(result.sources["roles.routing.beta"], "project");
   });
 
+  it("merges the knowledge flags by precedence like any other feature flag", () => {
+    const result = resolve({
+      projectTrusted: true,
+      global: { features: { knowledgeRetrieval: true } },
+      session: { features: { knowledgeIndex: true } },
+    });
+    assert.equal(result.config.features.knowledgeRetrieval, true);
+    assert.equal(result.config.features.knowledgeIndex, true);
+    assert.equal(result.sources["features.knowledgeRetrieval"], "global");
+    assert.equal(result.sources["features.knowledgeIndex"], "session");
+    assert.deepEqual(result.diagnostics, []);
+  });
+
   it("does not mutate layer inputs", () => {
     const global = { integration: { mode: "replacement", replaceTools: ["read"] } };
     const copy = structuredClone(global);
@@ -237,6 +273,43 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.telemetry.includeSource, false);
     assert.equal(tighten.config.output.retainRaw, false);
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project tighten the knowledge flags but never widen them", () => {
+    const widen = resolve({
+      projectTrusted: true,
+      project: { features: { knowledgeRetrieval: true, knowledgeIndex: true } },
+    });
+    assert.equal(widen.config.features.knowledgeRetrieval, false);
+    assert.equal(widen.config.features.knowledgeIndex, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.knowledgeIndex", "features.knowledgeRetrieval"],
+    );
+
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { features: { knowledgeRetrieval: true, knowledgeIndex: true } },
+      project: { features: { knowledgeRetrieval: false, knowledgeIndex: false } },
+    });
+    assert.equal(tighten.config.features.knowledgeRetrieval, false);
+    assert.equal(tighten.config.features.knowledgeIndex, false);
+    assert.equal(tighten.sources["features.knowledgeRetrieval"], "project");
+    assert.equal(tighten.sources["features.knowledgeIndex"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a session layer enable both knowledge flags without a restart", () => {
+    const before = resolve().config;
+    const result = resolve({
+      projectTrusted: true,
+      session: { features: { knowledgeRetrieval: true, knowledgeIndex: true } },
+    });
+    assert.equal(result.config.features.knowledgeRetrieval, true);
+    assert.equal(result.config.features.knowledgeIndex, true);
+    assert.equal(result.sources["features.knowledgeIndex"], "session");
+    assert.deepEqual(result.diagnostics, []);
+    assert.deepEqual(restartRequired(before, result.config), []);
   });
 
   it("lets a session layer turn the gate arms on", () => {
