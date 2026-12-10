@@ -1,0 +1,16 @@
+{
+  "directImporters": [
+    "src/gateway/handlers/status.ts",
+    "src/index.ts",
+    "tests/legacy/compat.test.ts",
+    "tests/legacy/normalize.test.ts"
+  ],
+  "reachingTests": [
+    "tests/cli.test.ts",
+    "tests/gateway/handlers.test.ts",
+    "tests/legacy/compat.test.ts",
+    "tests/legacy/normalize.test.ts",
+    "tests/telemetry/trace.test.ts"
+  ],
+  "removedExports": ["legacyCompatibilityState"]
+}

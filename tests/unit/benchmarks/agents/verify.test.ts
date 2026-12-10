@@ -3,26 +3,25 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { applySolution } from "../../../../benchmarks/agents/corpus/solutions.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
-import {
-  applySolution,
-  badSolution,
-  goodSolution,
-} from "../../../../benchmarks/agents/corpus/solutions.ts";
 import { PROBE_DIRECTORY, verifyTask } from "../../../../benchmarks/agents/verify.ts";
 import { materializeFixture } from "../../../../benchmarks/agents/workspace.ts";
+import { referenceWrites, wrongWrites } from "./support/reference.ts";
 
 /**
- * Every task's verifier is proved twice: it accepts a known-good worktree and it rejects both the
- * untouched worktree and a deliberately wrong one. A verifier that merely looks for a file name
- * cannot pass this file.
+ * Every task's verifier is proved twice: it accepts the committed reference solution and rejects
+ * both the untouched worktree and a deliberately wrong one. A verifier that merely looks for a
+ * file name cannot pass this file. The reference solutions and their wrong variants come from
+ * `support/reference.ts`, which owns no gold data of its own: `corpus/solutions.ts` owns the
+ * source patches and `corpus/gold/answers/` owns the answers.
  */
 
 for (const task of TASKS) {
-  test(`${task.id}: accepts the known-good worktree`, async () => {
+  test(`${task.id}: accepts the committed reference solution`, async () => {
     const fixture = await materializeFixture();
     try {
-      applySolution(fixture.root, goodSolution(task.id));
+      applySolution(fixture.root, { writes: referenceWrites(task.id) });
       const result = await verifyTask({ task, worktree: fixture.root });
       assert.equal(result.passed, true, `${result.probe}\n${result.output}`);
       assert.deepEqual(result.failures, []);
@@ -41,10 +40,10 @@ for (const task of TASKS) {
     }
   });
 
-  test(`${task.id}: rejects the known-bad worktree`, async () => {
+  test(`${task.id}: rejects a deliberately wrong solution`, async () => {
     const fixture = await materializeFixture();
     try {
-      applySolution(fixture.root, badSolution(task.id));
+      applySolution(fixture.root, { writes: wrongWrites(task.id) });
       const result = await verifyTask({ task, worktree: fixture.root });
       assert.equal(result.passed, false, `${result.probe}\n${result.output}`);
     } finally {
@@ -58,7 +57,7 @@ test("the probe directory never survives verification", async () => {
   assert.ok(task);
   const fixture = await materializeFixture();
   try {
-    applySolution(fixture.root, goodSolution(task.id));
+    applySolution(fixture.root, { writes: referenceWrites(task.id) });
     await verifyTask({ task, worktree: fixture.root });
     assert.equal(existsSync(join(fixture.root, PROBE_DIRECTORY)), false);
   } finally {
@@ -71,7 +70,7 @@ test("changing a protected path fails the task even when the probe passes", asyn
   assert.ok(task);
   const fixture = await materializeFixture();
   try {
-    applySolution(fixture.root, goodSolution(task.id));
+    applySolution(fixture.root, { writes: referenceWrites(task.id) });
     const protectedPath = task.verifier.protectedPaths[0];
     assert.ok(protectedPath);
     applySolution(fixture.root, {
@@ -111,7 +110,7 @@ test("an index in the worktree does not fail verification", async () => {
   assert.ok(task, "the task whose probe walks the whole tree");
   const fixture = await materializeFixture();
   try {
-    applySolution(fixture.root, goodSolution(task.id));
+    applySolution(fixture.root, { writes: referenceWrites(task.id) });
     writeRunnerIndex(fixture.root);
     const result = await verifyTask({ task, worktree: fixture.root });
     assert.equal(result.passed, true, `${result.probe}\n${result.failures.join(" | ")}\n${result.output}`);
@@ -141,7 +140,7 @@ test("an index in the worktree changes no protected-path verdict", async () => {
   assert.ok(task, "the task whose protected paths cover the fixture sources");
   const fixture = await materializeFixture();
   try {
-    applySolution(fixture.root, goodSolution(task.id));
+    applySolution(fixture.root, { writes: referenceWrites(task.id) });
     writeRunnerIndex(fixture.root);
     const untouched = await verifyTask({ task, worktree: fixture.root });
     assert.deepEqual(untouched.failures, []);

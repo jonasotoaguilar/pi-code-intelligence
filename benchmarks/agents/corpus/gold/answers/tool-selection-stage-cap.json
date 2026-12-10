@@ -1,0 +1,5 @@
+{
+  "authoritativeFile": "config/pipeline.json",
+  "loadedBy": "src/config/load.ts",
+  "repeatedIn": ["config/services.json", "src/gateway/constants.ts"]
+}
