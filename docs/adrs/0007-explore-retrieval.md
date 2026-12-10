@@ -2,7 +2,7 @@
 
 **Summary:** `explore` runs one bounded pipeline over CodeGraph and ripgrep, fuses by rank only with reserved primary slots, re-verifies every range against current bytes before serving it, and prints a typed limitation for every gap.
 
-Status: accepted for the G0 gate (T6). Covers S14 (one primary structural discovery tool), S15 (rank fusion, reserved primary slots, budgets), S9 (scope denial) and S10 (verify ranges before serving them). Measured on the installed host: Node 26.8.1, `codegraph` CLI 1.6.5, ripgrep 16.0.0, Linux x64. Date: 2026-12-08.
+Status: accepted for the G0 gate (T6). Covers S14 (one primary structural discovery tool), S15 (rank fusion, reserved primary slots, budgets), §S9 (scope denial) and §S10 (verify ranges before serving them). Measured on the installed host: Node 26.8.1, `codegraph` CLI 1.6.5, ripgrep 16.0.0, Linux x64. Date: 2026-12-08.
 
 ## Context
 
@@ -31,7 +31,7 @@ Questions this record answers:
 | CodeGraph (structural, ADR-0005) | symbol definitions, relations, bounded expansion | index usable (`status` reports `complete`, no rebuild, no pending changes) |
 | ripgrep (textual) | literal strings, paths, configuration and protocol values | always for literal-looking queries; for everything else when the structural provider is unavailable, unsupported or not initialized |
 
-No second structural provider is ever started, and prose output (`codegraph explore`, `codegraph node`) is never parsed into edges. Scope is an authorization input, not a hint: a `scope` outside the authorized read roots is **denied** with no provider call and no widening (S9).
+No second structural provider is ever started, and prose output (`codegraph explore`, `codegraph node`) is never parsed into edges. Scope is an authorization input, not a hint: a `scope` outside the authorized read roots is **denied** with no provider call and no widening (§S9).
 
 ### 2. Pipeline
 

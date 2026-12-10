@@ -2,7 +2,7 @@
 
 **Summary:** `recall` reads a bounded, ephemeral store of the bytes the host already delivered, scoped to one workspace and one session; scope is the authorization and nothing is ever re-executed.
 
-Status: accepted for the G0 gate (T7b). Covers S12 (recall, bounded retrieval, explicit states), S13 (observed bash capture shape) and S6 (bounded store). Date: 2026-12-07.
+Status: accepted for the G0 gate (T7b). Covers S12 (recall, bounded retrieval, explicit states), S13 (observed bash capture shape) and §S6 (bounded store). Date: 2026-12-07.
 
 ## Context
 
