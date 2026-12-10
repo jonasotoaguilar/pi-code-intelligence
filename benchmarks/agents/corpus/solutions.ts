@@ -150,7 +150,7 @@ export function goodSolution(taskId: string): TaskSolution {
         writes: {
           "answer.json": answer({
             callers: ["src/session/refresh.ts", "src/session/store.ts"],
-            tests: ["tests/session/refresh.test.ts"],
+            tests: ["tests/session/refresh.test.ts", "tests/session/token.test.ts"],
           }),
         },
       };
