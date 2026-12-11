@@ -76,8 +76,117 @@ const ADAPTERS: ArmDefinition = {
 
 export const ARMS: readonly ArmDefinition[] = [NATIVE, CONVENTIONAL, EXPLORE, ADAPTERS];
 
+/* -------------------------------------------------------------------------- */
+/* B03a: the four K policies (BENCHMARKS §10.2)                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The non-code pilot's arms. They are **not** appended to {@link ARMS}: doing that would silently
+ * turn the 16-task screen into 128 cells and change the meaning of every recorded B03 number, so
+ * they are a second, separate list that only the `non-code` suite plans.
+ *
+ * Every K arm is `explore` plus native Pi; what separates them is the `explore.content` policy they
+ * ask for. Each arm states its selector in its own `contentPolicy` data, because a policy
+ * that lives only in prose cannot be checked against the host.
+ *
+ * Two of them cannot be applied by anything this repository can write into a cell:
+ *
+ * - `content` is a **tool-call argument**, chosen by the model on every call; the configuration
+ *   layer only decides whether the selector is published at all (`features.knowledgeRetrieval`).
+ * - the default an omitted selector resolves to is compiled in (`lib/intelligence/retrieval/
+ *   routing.ts` reads an omitted selector as `code`); no configuration key sets it, and the
+ *   benchmark may not invent one or wrap `explore` in an extension that rewrites its arguments.
+ *
+ * So K2 (`auto` as the default) and K3 (`all` on every call) are declared `unsettable`. Their cells
+ * abort as `error` instead of running as K1, which is the honest outcome: a cell that measures the
+ * wrong policy is worse than a missing cell. K0 and K1 are applied by the flag, so they run.
+ */
+
+const K_EXPLORE_TOOLS = [...NATIVE_TOOLS, "explore"] as const;
+
+const K0: ArmDefinition = {
+  id: "K0",
+  label: "explore-code-only",
+  summary: "Current explore baseline: knowledge retrieval off, so every call is code evidence only.",
+  features: { explore: true, recall: false, outputShaping: false, knowledgeRetrieval: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: K_EXPLORE_TOOLS,
+  backendTools: ["explore"],
+  contentPolicy: { selector: "code", appliedBy: "feature-flag" },
+};
+
+const K1: ArmDefinition = {
+  id: "K1",
+  label: "explore-explicit-selection",
+  summary:
+    "Explore with the content selector published: the shipped default is code and the model may " +
+    "override it explicitly on any call.",
+  features: { explore: true, recall: false, outputShaping: false, knowledgeRetrieval: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: K_EXPLORE_TOOLS,
+  backendTools: ["explore"],
+  contentPolicy: { selector: "code", appliedBy: "tool-default" },
+};
+
+const K2: ArmDefinition = {
+  id: "K2",
+  label: "explore-adaptive-auto",
+  summary: "Explore where an omitted selector routes adaptively (`auto`) instead of leading with code.",
+  features: { explore: true, recall: false, outputShaping: false, knowledgeRetrieval: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: K_EXPLORE_TOOLS,
+  backendTools: ["explore"],
+  contentPolicy: {
+    selector: "auto",
+    appliedBy: "unsettable",
+    requirement:
+      "an omitted `content` currently resolves to `code` inside routing, and no configuration key " +
+      "sets that default; a cell can publish the selector but cannot make `auto` the default, so " +
+      "K2 cannot be measured until the package ships such a key",
+  },
+};
+
+const K3: ArmDefinition = {
+  id: "K3",
+  label: "explore-all-kinds",
+  summary: "Explore that searches every eligible kind (`all`) on every call within the same budget.",
+  features: { explore: true, recall: false, outputShaping: false, knowledgeRetrieval: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: K_EXPLORE_TOOLS,
+  backendTools: ["explore"],
+  contentPolicy: {
+    selector: "all",
+    appliedBy: "unsettable",
+    requirement:
+      "`content` is a per-call argument the model chooses; nothing in the configuration layer can " +
+      "force every call to `all`, and rewriting the argument from an extension would measure a " +
+      "wrapper instead of the product policy, so K3 cannot be measured through a cell",
+  },
+};
+
+/** The non-code suite's arms, in policy order. Never merged into {@link ARMS}. */
+export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
+
+/**
+ * The K policies a cell can actually apply. K2 and K3 are declared unsettable above, so they are
+ * refused rather than launched as the nearest workable arm (BENCHMARKS §10.2): a cell that measures
+ * the wrong policy is worse than a missing cell. The non-code suite therefore runs two arms, and
+ * every plan prints the ones it did not measure.
+ */
+export const MEASURABLE_K_ARMS: readonly ArmDefinition[] = K_ARMS.filter(
+  (arm) => arm.contentPolicy?.appliedBy !== "unsettable",
+);
+
+/** One line per K policy no cell can apply, so a plan cannot hide what it skipped. */
+export const K_ARM_REFUSALS: readonly string[] = K_ARMS.filter(
+  (arm) => arm.contentPolicy?.appliedBy === "unsettable",
+).map(
+  (arm) =>
+    `not measured: arm ${arm.id} (${arm.label}) — ${arm.contentPolicy?.requirement ?? "no cell can set the policy"}`,
+);
+
 export function armById(id: ArmId): ArmDefinition {
-  const arm = ARMS.find((candidate) => candidate.id === id);
+  const arm = [...ARMS, ...K_ARMS].find((candidate) => candidate.id === id);
   if (arm === undefined) {
     throw new Error(`unknown arm ${id}`);
   }
@@ -91,6 +200,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
       explore: arm.features.explore,
       recall: arm.features.recall,
       outputShaping: arm.features.outputShaping,
+      // Written only for the arm that measures it, so the gate arms' layer is byte-identical.
+      ...(arm.features.knowledgeRetrieval === true ? { knowledgeRetrieval: true } : {}),
     },
   };
 }

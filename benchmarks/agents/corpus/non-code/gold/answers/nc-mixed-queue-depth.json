@@ -1,0 +1,9 @@
+{
+  "documents": ["docs/long/reference.md"],
+  "settings": ["workers.queue.depth"],
+  "constraints": {
+    "queueDepth": 32,
+    "waitMs": 250,
+    "rejectsImmediately": true
+  }
+}

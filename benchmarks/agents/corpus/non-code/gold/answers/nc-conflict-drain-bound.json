@@ -1,0 +1,8 @@
+{
+  "documents": ["docs/draining.md"],
+  "settings": ["draining.boundMs"],
+  "constraints": {
+    "documentedBoundMs": 5000,
+    "configuredBoundMs": 2000
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "documents": ["docs/retry-policy.md"],
+  "settings": ["/gateway/maxAttempts"],
+  "constraints": {
+    "documentedAttempts": 3,
+    "configuredAttempts": 3,
+    "implementedAttempts": 5
+  }
+}

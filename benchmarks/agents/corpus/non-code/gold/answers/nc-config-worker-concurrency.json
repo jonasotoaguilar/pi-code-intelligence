@@ -1,0 +1,7 @@
+{
+  "documents": [],
+  "settings": ["workers.limits.maxConcurrent"],
+  "constraints": {
+    "maxConcurrent": 8
+  }
+}

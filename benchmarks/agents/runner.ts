@@ -3,15 +3,26 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { ARMS, armExtensionPaths, featureLayerForArm } from "./arms.ts";
-import { TASKS } from "./corpus/tasks.ts";
+import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
+import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
+import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
-import { buildPlan, evaluateLaunch, formatPlan, type LaunchDecision, type LaunchOptions } from "./plan.ts";
+import {
+  DEFAULT_SUITE,
+  SUITE_NAMES,
+  buildPlan,
+  evaluateLaunch,
+  formatPlan,
+  suiteByName,
+  type LaunchDecision,
+  type LaunchOptions,
+} from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
 import { assertTempPath, materializeFixture, prepareCodegraphIndex } from "./workspace.ts";
 import { verifyTask } from "./verify.ts";
 import type {
   AgentTask,
+  AnswerEvidence,
   ArmDefinition,
   CellMetrics,
   CellOutcome,
@@ -28,8 +39,12 @@ import type {
  * Stage B pilot runner.
  *
  *   node benchmarks/agents/runner.ts --dry-run --model example/model
+ *   node benchmarks/agents/runner.ts --dry-run --suite non-code --model example/model
  *   PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts --model <provider/model> \
  *     --max-attempts 32 --budget-usd 5
+ *
+ * One runner serves two suites (`--suite agents|non-code`, default `agents`), chosen from the
+ * registry in `plan.ts` rather than by a branch here.
  *
  * A live run is refused unless the owner's approval variable, an attempt cap and a budget are
  * present, and the plan fits the cap. Each cell gets a fresh worktree copy with its scripted git
@@ -218,6 +233,53 @@ function needsCodegraphIndex(arm: ArmDefinition): boolean {
   return arm.externalProvider !== undefined;
 }
 
+/**
+ * The content policy an arm cannot apply through anything a cell writes. A cell of such an arm is
+ * refused before it starts instead of being recorded as the nearest workable arm (BENCHMARKS
+ * §10.2): measuring the wrong policy is worse than a missing cell.
+ */
+function unappliedPolicy(arm: ArmDefinition): string | undefined {
+  const policy = arm.contentPolicy;
+  if (policy === undefined || policy.appliedBy !== "unsettable") {
+    return undefined;
+  }
+  return (
+    `arm ${arm.id} cannot apply content selector \`${policy.selector}\`: ` +
+    `${policy.requirement ?? "no cell can set it"}; this cell is an error instead of a ` +
+    "measurement of a different policy"
+  );
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+    return undefined;
+  }
+  return value as string[];
+}
+
+/**
+ * What the cell's `answer.json` says it relied on, read from the resulting worktree before it is
+ * removed. An answer without both lists records no evidence rather than an empty one, so a cell
+ * that never wrote the schema cannot be scored as if it had named nothing.
+ */
+function readAnswerEvidence(worktree: string): AnswerEvidence | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(join(worktree, "answer.json"), "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const record = parsed as Record<string, unknown>;
+    const documents = stringList(record["documents"]);
+    const settings = stringList(record["settings"]);
+    if (documents === undefined || settings === undefined) {
+      return undefined;
+    }
+    return { documents, settings };
+  } catch {
+    return undefined;
+  }
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
@@ -231,9 +293,14 @@ async function runCell(
   let verifier = unverified(task, "not verified");
   const errors: string[] = [];
   let prepared: PreparedRun | undefined;
+  let evidence: AnswerEvidence | undefined;
   let indexPrepMs = 0;
 
   try {
+    const refusedPolicy = unappliedPolicy(arm);
+    if (refusedPolicy !== undefined) {
+      throw new Error(refusedPolicy);
+    }
     prepared = await deps.prepare({ task, arm });
     if (needsCodegraphIndex(arm)) {
       const preparation = await deps.indexPrep(prepared.worktree);
@@ -381,6 +448,7 @@ async function runCell(
     // A cell that never accepted a prompt reports exactly the preparation it paid for.
     metrics = { ...emptyMetrics(), indexPrepMs, wallTimeMs: indexPrepMs };
   } finally {
+    evidence = prepared === undefined ? undefined : readAnswerEvidence(prepared.worktree);
     prepared?.cleanup();
   }
 
@@ -403,6 +471,7 @@ async function runCell(
     metrics,
     verifier,
     errors,
+    ...(evidence === undefined ? {} : { evidence }),
   };
 }
 
@@ -531,16 +600,18 @@ export interface MainContext {
 
 interface ParsedArguments extends LaunchOptions {
   readonly outDir?: string;
+  readonly suite?: string;
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run --model <provider/model> [--provider <p>] [--thinking <level>]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x>",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
 function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let outDir: string | undefined;
+  let suite: string | undefined;
   let model: string | undefined;
   let provider: string | undefined;
   let thinking: string | undefined;
@@ -559,6 +630,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       case "--model":
       case "--provider":
       case "--thinking":
+      case "--suite":
       case "--out": {
         if (value === undefined) {
           return `${flag} needs a value`;
@@ -569,6 +641,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
           provider = value;
         } else if (flag === "--thinking") {
           thinking = value;
+        } else if (flag === "--suite") {
+          suite = value;
         } else {
           outDir = value;
         }
@@ -599,6 +673,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
 
   return {
     dryRun,
+    ...(suite === undefined ? {} : { suite }),
     ...(model === undefined ? {} : { model }),
     ...(provider === undefined ? {} : { provider }),
     ...(thinking === undefined ? {} : { thinking }),
@@ -621,9 +696,20 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     return EXIT_REFUSED;
   }
 
+  const suite = suiteByName(parsed.suite ?? DEFAULT_SUITE);
+  if (suite === undefined) {
+    // Its own message and its own exit, before a plan exists: nothing is prepared or launched.
+    context.writeError(
+      `unknown suite "${parsed.suite ?? ""}"; known suites: ${SUITE_NAMES.join(", ")} (default ${DEFAULT_SUITE})`,
+    );
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+
   const plan = buildPlan({
-    tasks: TASKS,
-    arms: ARMS,
+    tasks: suite.tasks,
+    arms: suite.arms,
+    suite: suite.name,
     model: parsed.model ?? "",
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
@@ -680,8 +766,9 @@ export function createLiveDependencies(): PilotDependencies {
   return {
     now: () => Date.now(),
     hostVersion: installedHostVersion,
-    prepare: async () => {
-      const fixture = await materializeFixture();
+    prepare: async (cell) => {
+      const fixture =
+        cell.task.fixture === "non-code" ? await materializeNonCodeFixture() : await materializeFixture();
       const agentDir = mkdtempSync(join(tmpdir(), "pi-pilot-agent-"));
       assertTempPath(agentDir);
       return {
@@ -696,7 +783,8 @@ export function createLiveDependencies(): PilotDependencies {
     },
     launch: spawnRpcChild,
     indexPrep: (worktree) => prepareCodegraphIndex(worktree),
-    verify: (task, worktree) => verifyTask({ task, worktree }),
+    verify: (task, worktree) =>
+      task.fixture === "non-code" ? verifyNonCodeTask({ task, worktree }) : verifyTask({ task, worktree }),
   };
 }
 
