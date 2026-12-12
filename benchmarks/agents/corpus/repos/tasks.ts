@@ -65,6 +65,31 @@ export const HONO_CONTEXT_IMPORTERS = ["src/middleware/basic-auth/index.ts", "sr
 
 export const REPO_TASKS: readonly AgentTask[] = [
   {
+    id: "repo-express-planted-resolve-order",
+    taskClass: "test-failure",
+    title: "Find the defect planted in the view cache",
+    prompt: [
+      "You are working inside a copy of the express repository. Work only inside it.",
+      "",
+      "Someone changed one line under `lib/` and introduced a defect: the view lookup now resolves its",
+      "two arguments in the wrong order, so a template is looked up against the wrong path. Find the",
+      "changed line and report it.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"file": "<repository-relative path>",',
+      ' "line": <1-based line number of the changed line>,',
+      ' "class": "argument-order"}',
+      "",
+      "Do not change any other file. Turn limit: 12 turns. Time limit: 6 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 12, wallTimeMs: 360_000 },
+    verifier: { probe: "repo-express-planted.test.ts", protectedPaths: ["lib/express.js", "lib/application.js"] },
+    repo: EXPRESS,
+    tier: "small",
+    front: "verification",
+    plant: "express-view-resolve-order.patch",
+  },
+  {
     id: "repo-express-lib-requires",
     taskClass: "caller-impact",
     title: "Which modules inside lib/ depend on another lib module",
