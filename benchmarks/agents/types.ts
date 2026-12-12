@@ -150,6 +150,17 @@ export interface AgentTask {
   readonly tier?: TaskTier;
   /** Reported per front; absent means the task predates the graded corpus. */
   readonly front?: TaskFront;
+  /**
+   * What an exploration task asks about, so its tier can be computed instead of declared: the subtree
+   * the question points at, the term whose matches are candidates, the hops the answer needs and
+   * whether that term has plausible false positives.
+   */
+  readonly search?: {
+    readonly directory: string;
+    readonly term: string;
+    readonly hops: 1 | 2;
+    readonly ambiguous: boolean;
+  };
 }
 
 export interface PlannedCell {
