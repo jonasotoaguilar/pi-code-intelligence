@@ -62,3 +62,21 @@ Per-task, one repetition (the large hono tasks flip between runs, so nothing her
 
 **T1-T3 accepted, T4 answered negatively.** The wording change stays: it is 31 words, it costs nothing
 measurable, and it is now the honest description of when the tool applies.
+
+**L5 (the root cause, found by exploration):** the package already ships tool-selection guidance —
+`assets/prompts/global.md:1` reads *"Use explore to understand code structure and relationships, grep
+for exact text, read for exact source, and bash to execute commands"* — and the model never sees it,
+because **`DEFAULT_CONFIG.prompts.enabled` is `false`** (`contracts/config.ts:148`) and that flag gates
+the whole prompt hook (`lib/pi/index.ts:710`). So the zero-call result is not a wording problem at all:
+the package ships guidance it does not deliver.
+
+**L6 (blocked by a contract, not by effort):** measuring what that guidance is worth needs an arm with
+the prompt layer on. Adding a fifth arm to `ARMS` breaks two pinned contracts - `ArmId` is a union of
+four and `tests/unit/benchmarks/agents/suite.test.ts` asserts "exactly four arms in gate order" and the
+16x4 plan. The established pattern for an extra measurement variant is the K-arm list, which is never
+appended to `ARMS`. Turning the layer on therefore belongs in its own task with that pattern, not as a
+quick edit, and it was reverted rather than forced.
+
+**The decision this leaves the owner**: `prompts.enabled` ships off. Either the guidance is worth
+delivering (and it must be measured through a K-style arm before any default changes), or the shipped
+guidance text is dead weight that misleads whoever reads the assets.
