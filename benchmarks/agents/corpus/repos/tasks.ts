@@ -60,6 +60,9 @@ export const HONO = {
  */
 export const HONO_MIDDLEWARE_UPWARD_IMPORTS = ["src/middleware/basic-auth/index.ts", "src/middleware/bearer-auth/index.ts", "src/middleware/body-limit/index.ts", "src/middleware/cache/index.ts", "src/middleware/combine/index.ts", "src/middleware/compress/index.ts", "src/middleware/context-storage/index.ts", "src/middleware/cors/index.ts", "src/middleware/csrf/index.ts", "src/middleware/etag/index.ts", "src/middleware/ip-restriction/index.ts", "src/middleware/jsx-renderer/index.ts", "src/middleware/jwk/jwk.ts", "src/middleware/jwt/index.ts", "src/middleware/jwt/jwt.ts", "src/middleware/language/language.ts", "src/middleware/logger/index.ts", "src/middleware/method-not-allowed/index.ts", "src/middleware/method-override/index.ts", "src/middleware/mount/index.ts", "src/middleware/powered-by/index.ts", "src/middleware/pretty-json/index.ts", "src/middleware/request-id/request-id.ts", "src/middleware/secure-headers/secure-headers.ts", "src/middleware/serve-static/index.ts", "src/middleware/timeout/index.ts", "src/middleware/timing/timing.ts", "src/middleware/trailing-slash/index.ts"] as const;
 
+/** Hop 2 on the large tier: locate the definition, then everything in one subtree that imports it. */
+export const HONO_CONTEXT_IMPORTERS = ["src/middleware/basic-auth/index.ts", "src/middleware/bearer-auth/index.ts", "src/middleware/body-limit/index.ts", "src/middleware/cache/index.ts", "src/middleware/combine/index.ts", "src/middleware/context-storage/index.ts", "src/middleware/cors/index.ts", "src/middleware/csrf/index.ts", "src/middleware/jsx-renderer/index.ts", "src/middleware/jwk/jwk.ts", "src/middleware/jwt/jwt.ts", "src/middleware/language/language.ts", "src/middleware/method-not-allowed/index.ts", "src/middleware/method-override/index.ts", "src/middleware/mount/index.ts", "src/middleware/request-id/request-id.ts", "src/middleware/secure-headers/secure-headers.ts", "src/middleware/serve-static/index.ts", "src/middleware/timeout/index.ts", "src/middleware/timing/timing.ts"] as const;
+
 export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-express-lib-requires",
@@ -159,7 +162,32 @@ export const REPO_TASKS: readonly AgentTask[] = [
     front: "exploration",
     search: { directory: "src", term: "from ['\"](\\.\\./){2,}", hops: 1, ambiguous: false },
   },
+  {
+    id: "repo-hono-context-importers",
+    taskClass: "caller-impact",
+    title: "Locate a class, then everything in a subtree that imports it",
+    prompt: [
+      "You are working inside a copy of the hono repository. Work only inside it.",
+      "",
+      "Two steps. First, find the single file under `src/` that declares the `Context` class",
+      "(`export class Context`). Then list every non-test file under `src/middleware/` that imports",
+      "it, with any relative specifier that ends in `context` or `context.ts`.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"definition": "<the file that declares Context>",',
+      ' "importers": ["<every matching file, repository-relative, sorted>"]}',
+      "",
+      "Do not change any other file. Turn limit: 15 turns. Time limit: 8 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 15, wallTimeMs: 480_000 },
+    verifier: { probe: "repo-hono-context.test.ts", protectedPaths: PROTECT_ALL },
+    repo: HONO,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "src", term: "export class Context", hops: 2, ambiguous: false },
+  },
 ]
+
 
 
 
