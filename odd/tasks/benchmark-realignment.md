@@ -576,3 +576,21 @@ direction to confirm — not a promotion. No default changes and the gates stay 
 **Verification front now covers two tiers** (small on express, medium on fastify), both planted by a
 committed patch and both verified by both arms: the front works, and at both sizes it shows the same
 one-turn cost as exploration.
+
+**Third large-tier task: prepared, not landed (2026-12-12).** To confirm the large-tier direction
+instead of re-measuring the same tree, the next task is on a second large repository. Everything needed
+is measured and recorded here so it is one edit, not a discovery:
+
+| Field | Value |
+|---|---|
+| Remote | `https://github.com/nestjs/nest` |
+| Pinned commit | `f4ec6fd9ff3881a2d8cc724b1c99de6be27048d3` (2 830 tracked files) |
+| Question | which non-test files under `packages/core/` import the helpers module via `../helpers` |
+| Search space | 321 TypeScript files under `packages/core` |
+| Gold | **26 paths**, computed with `rg -l "from '\\.\\./helpers" packages/core --glob '!**/*.spec.ts'` |
+| Tier / front | large / exploration, `hops: 1`, not ambiguous |
+
+Two automatic insertions of this task corrupted `corpus/repos/tasks.ts` (a 26-element array in a hand
+Edited file is exactly where a scripted edit goes wrong), and rather than keep forcing it the file was
+reverted and the recipe recorded. The edit is one task literal plus a probe of the same shape as
+`repo-nest-helpers.test.ts`'s siblings, with the gold read from this table.
