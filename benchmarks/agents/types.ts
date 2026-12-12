@@ -10,7 +10,7 @@ import type { RpcRecord } from "./rpc.ts";
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
 export type SuiteName = "agents" | "non-code" | "repos";
 
-export type ArmId = "A" | "B" | "C" | "D" | "K0" | "K1" | "K2" | "K3";
+export type ArmId = "A" | "B" | "C" | "D" | "P" | "K0" | "K1" | "K2" | "K3";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -83,6 +83,8 @@ export interface ArmDefinition {
   readonly externalProvider?: ExternalToolProvider;
   /** Only the non-code suite's K arms carry one; the gate arms measure no content policy. */
   readonly contentPolicy?: ContentPolicy;
+  /** Set only by the arm that measures the shipped prompt layer, which ships off. */
+  readonly promptsEnabled?: boolean;
 }
 
 export type TaskClass =

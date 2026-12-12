@@ -80,3 +80,33 @@ quick edit, and it was reverted rather than forced.
 **The decision this leaves the owner**: `prompts.enabled` ships off. Either the guidance is worth
 delivering (and it must be measured through a K-style arm before any default changes), or the shipped
 guidance text is dead weight that misleads whoever reads the assets.
+
+**L7 (measured with arm P, 24 cells, 20 verified): the guidance is inert.** Arm P is arm C with the
+shipped prompt layer written on (`prompts: {enabled, globalGuidelines, roleGuidelines}`), so
+`assets/prompts/global.md`'s "Use explore to understand code structure and relationships" line reaches
+the model. Result:
+
+| Task | A bare Pi | C (shipped defaults) | P (guidance delivered) |
+|---|---|---|---|
+| express-lib-requires | ok 3t bx0 | ok 5t bx0 | ok 4t bx0 |
+| express-requires-guided | ok 4t bx0 | ok 5t **bx1** | ok 5t **bx1** |
+| express-planted | ok 5t bx0 | ok 4t bx0 | ok 4t bx0 |
+| fastify-planted | ok 3t bx0 | ok 4t bx0 | ok 6t bx0 |
+| fastify-schemas | ok 5t bx0 | ok 4t bx0 | ok 6t bx0 |
+| hono-context | ok 6t bx0 | ok 7t bx0 | ok 4t bx0 |
+| hono-middleware | ok 7t bx0 | ok 7t bx0 | **fail 16t** bx0 |
+| nest | fail 13t bx0 | fail 13t bx0 | fail 13t bx0 |
+
+**`backendCalls` is 0 on every unguided task in all three arms.** Delivering the guidance changed
+nothing: the only cell that calls the tool in any arm is the one whose *task prompt* names it.
+
+So the root cause is not `prompts.enabled`. Both instruction levers - the tool's own description, and
+the package's system-level guidance - fail. The model does not select a non-native structural tool for
+these questions no matter what the text says, and turning the prompt layer on would spend tokens for
+zero behavioural change (P is also the only arm that lost a cell outright, at 16 turns).
+
+**What this means for the product**: `explore` gets used when the caller names it - which is exactly
+what this repository's own orchestration does ("Spec: ...", task handoffs) - and not because the model
+discovers it. Any claim that the tool "improves exploration on its own" is unsupported by 154 measured
+cells, and the prompt layer's guidance line is dead weight that should either be removed or rewritten
+as an instruction to the orchestrator rather than to the model.

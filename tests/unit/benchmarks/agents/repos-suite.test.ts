@@ -15,9 +15,13 @@ test("the repositories suite plans one task per front target against bare Pi", (
   assert.equal(suite.name, "repos");
   assert.deepEqual(
     suite.arms.map((arm) => arm.id),
-    ["A", "C"],
-    "bare Pi against bare Pi plus this package: nothing else differs",
+    ["A", "C", "P"],
+    "bare Pi, bare Pi plus this package, and the arm that measures its prompt layer",
   );
+  // The comparison arm is C; P exists only to answer whether the shipped guidance, which defaults
+  // off, would change tool selection if it reached the model.
+  const [, explore, prompts] = suite.arms;
+  assert.deepEqual(explore?.features, prompts?.features, "P differs from C in the prompt layer alone");
   assert.equal(suite.tasks, REPO_TASKS);
 
   const plan = buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: "repos" });
@@ -30,7 +34,10 @@ test("the repositories suite plans one task per front target against bare Pi", (
     budgetUsd: undefined,
     budgetTokens: undefined,
   });
-  assert.equal(lines[0], `Repository pilot plan: ${REPO_TASKS.length} tasks x 2 arms = ${plan.cells.length} cells, one run per cell`);
+  assert.equal(
+    lines[0],
+    `Repository pilot plan: ${REPO_TASKS.length} tasks x ${plan.arms.length} arms = ${plan.cells.length} cells, one run per cell`,
+  );
 });
 
 test("every repository task declares its tier, front and pinned commit", () => {
