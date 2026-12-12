@@ -83,3 +83,38 @@ redesign.
 **S5/S6 status**: a measured gap exists, but closing it is not a small fix - it means supporting
 exhaustive enumeration for "which files" questions, which is a retrieval design change. That is a
 multi-area change and it is not being started unasked.
+
+**L5 (measured with the tool's own `scope`, same probe, `--reps 2`): far better, and the defect is
+visible.**
+
+| Question (scoped) | warm | files | recall | precision |
+|---|---|---|---|---|
+| express, `lib` | 1.73 s | 6 | **3/3 (100%)** | 50% |
+| fastify, `lib` | 2.97 s | 6 | 2/4 (50%) | 33% |
+| hono upward, `src/middleware` | 2.00 s | 9 | 5/28 (18%) | 56% |
+| hono context, `src/middleware` | 2.02 s | 8 | 3/20 (15%) | 38% |
+| nest, `packages/core/injector` | 3.75 s | 7 | 3/7 (43%) | 43% |
+
+Latency drops (1.7-3.7 s against 3.1-4.3 s) and precision rises four- to five-fold. Recall correlates
+with **the size of the gold set, not with difficulty**: 100% for three answers, 43-50% at four to seven,
+15-18% at twenty to twenty-eight.
+
+**The defect, named.** One `explore` call returns 6-9 files. The pipeline is a budget-shaped,
+relevance-ranked top-k: it answers "show me the relevant code and where it is" and it says so in its own
+type (`coverage.estimatedTokens`, group budgets). Every failing question asks "which files", an
+exhaustive enumeration of 20-28 files. A top-k cannot answer an enumeration, and no amount of ranking
+quality fixes that: **the answer is incomplete by construction, and the tool does not present itself as
+paging**.
+
+**What this changes about the earlier verdicts.** The benchmark's negative results and the zero-call
+behaviour are explained: on enumeration questions the model's `grep` is not just preferred, it is
+correct. `explore` was never competing on the questions the corpus asks.
+
+**The two candidate fixes, both product decisions, neither started**:
+1. an enumeration mode: for "which files" questions return the complete file set, unbudgeted by tokens
+   and bounded by a path count instead, so a 28-file answer is possible; or
+2. honest truncation: if a call returned only part of the candidate set, the result text must say so and
+   name the paging call, so an agent can complete an enumeration instead of trusting a top-k.
+
+Option 2 is small and measurable with this same probe (it changes the text and the contract, not
+retrieval). Option 1 is a retrieval redesign across ranking, budgets and rendering.

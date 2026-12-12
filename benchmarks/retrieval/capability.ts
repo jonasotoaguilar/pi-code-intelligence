@@ -27,6 +27,8 @@ interface Probe {
   readonly id: string;
   readonly repo: { readonly url: string; readonly commit: string };
   readonly query: string;
+  /** The subtree the shipped question points at, passed as the tool's own `scope`. */
+  readonly scope: string;
   readonly gold: readonly string[];
 }
 
@@ -34,30 +36,35 @@ interface Probe {
 const PROBES: readonly Probe[] = [
   {
     id: "express-lib-requires",
+    scope: "lib",
     repo: EXPRESS,
     query: "which lib files require the express module",
     gold: EXPRESS_LIB_REQUIRERS,
   },
   {
     id: "fastify-schema-consumers",
+    scope: "lib",
     repo: FASTIFY,
     query: "which files consume the JSON schema compiler and where is it applied",
     gold: FASTIFY_SCHEMA_CONSUMERS,
   },
   {
     id: "hono-middleware-upward",
+    scope: "src/middleware",
     repo: HONO,
     query: "which middleware import from two or more directories up",
     gold: HONO_MIDDLEWARE_UPWARD_IMPORTS,
   },
   {
     id: "hono-context-importers",
+    scope: "src/middleware",
     repo: HONO,
     query: "which middleware files import the Context type",
     gold: HONO_CONTEXT_IMPORTERS,
   },
   {
     id: "nest-helpers-importers",
+    scope: "packages/core/injector",
     repo: NEST,
     query: "which core injector files import the helpers module",
     gold: NEST_HELPERS_IMPORTERS,
@@ -90,7 +97,7 @@ async function main(): Promise<void> {
       let last: readonly string[] = [];
       for (let rep = 0; rep < reps; rep += 1) {
         const started = performance.now();
-        const output = await arm.run(probe.query, `${probe.id}-${rep}`);
+        const output = await arm.run(probe.query, `${probe.id}-${rep}`, { scope: probe.scope });
         latencies.push(performance.now() - started);
         last = [...new Set(output.items.map((item) => item.file))];
       }
@@ -99,7 +106,7 @@ async function main(): Promise<void> {
       const warmLabel =
         warm.length === 0 ? "-" : `${(warm.reduce((a, b) => a + b, 0) / warm.length / 1000).toFixed(2)}s`;
       console.log(
-        `${probe.id.padEnd(28)} cold ${(cold / 1000).toFixed(2)}s  warm ${warmLabel}  ` +
+        `${probe.id.padEnd(28)} [scope ${probe.scope}] cold ${(cold / 1000).toFixed(2)}s  warm ${warmLabel}  ` +
           `files ${last.length}  ${score(probe.gold, last)}`,
       );
     } finally {
