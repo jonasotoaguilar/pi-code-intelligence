@@ -24,6 +24,8 @@ const MAX_REPORTED_CHANGES = 10;
 export const PROBE_DIRECTORY = ".pilot-verify";
 /** The answer file an answer-style task writes at the worktree root. */
 const ANSWER_FILE = "answer.json";
+/** Cache a tool under test may create inside the worktree; never an agent edit. */
+const TOOL_CACHE_DIRECTORY = ".codegraph";
 
 function listFiles(directory: string, prefix = ""): string[] {
   const files: string[] = [];
@@ -32,6 +34,12 @@ function listFiles(directory: string, prefix = ""): string[] {
     // `answer.json`, which is the declared deliverable of an answer-style task. Counting either
     // would report every repository task as a changed tree.
     if (prefix.length === 0 && (entry.name === PROBE_DIRECTORY || entry.name === ANSWER_FILE)) {
+      continue;
+    }
+    // Tool-generated caches are not agent edits. `explore` builds `.codegraph/` the first time it
+    // queries the structural provider; counting it made every cell that *used* the capability under
+    // test fail as a changed tree, which is the worst possible bias for this benchmark.
+    if (prefix.length === 0 && entry.name === TOOL_CACHE_DIRECTORY) {
       continue;
     }
     // `.git` is harness bookkeeping: any git command the agent runs refreshes the index, which is not
@@ -69,7 +77,17 @@ function protectedPathChanges(
       const expectedFiles = listFiles(expected);
       const actualFiles = listFiles(actual);
       if (expectedFiles.join("\n") !== actualFiles.join("\n")) {
-        changes.push(`protected path changed: ${relativePath} (file list differs)`);
+        // Naming the difference is the whole diagnosis: "file list differs" made a real defect cost a
+        // second paid run to identify.
+        const added = actualFiles.filter((file) => !expectedFiles.includes(file));
+        const removed = expectedFiles.filter((file) => !actualFiles.includes(file));
+        const detail = [
+          added.length === 0 ? undefined : `added ${added.slice(0, 5).join(", ")}`,
+          removed.length === 0 ? undefined : `removed ${removed.slice(0, 5).join(", ")}`,
+        ]
+          .filter((part) => part !== undefined)
+          .join("; ");
+        changes.push(`protected path changed: ${relativePath} (file list differs: ${detail})`);
         continue;
       }
       for (const file of expectedFiles) {
