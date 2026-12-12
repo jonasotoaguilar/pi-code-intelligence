@@ -518,3 +518,33 @@ fields exactly and the tier guard recomputes the hop count.
 Why this is the decisive unit: every task so far is `hops: 1`, one `grep` answers it, and the package
 therefore had nothing to add (24 cells, no front moved over three repetitions). If a two-hop task also
 ties, the honest conclusion is that the gates stay off.
+
+**Decisive run: 5 tasks x 2 arms x 3 repetitions (2026-12-12).** 30 cells, 29 verified, `$0.0522`.
+
+| Task | Tier / hops | A (bare Pi) | C (package) | Front |
+|---|---|---|---|---|
+| express lib-requires | small / 1 | 4.0 t · 6.9 s · $0.000815 | 4.0 t · 7.9 s · $0.000846 | tie turns, A cheaper |
+| express guided | small / 1 | **4.7 t · 9.4 s · $0.001128** | 5.3 t · 13.4 s · $0.001242 | A wins |
+| fastify schemas | medium / 1 | 5.3 t · 9.5 s · $0.001069 | **5.0 t · 8.4 s · $0.000955** | C wins, marginally |
+| **hono context-importers** | large / **2** | **5.0 t · 12.8 s · $0.001425** | 7.3 t · 18.9 s · $0.002110 | **A wins, 46% fewer turns** |
+| hono middleware-upward | large / 1 | **8.3 t · 29.5 s · $0.003424** | 9.3 t · 25.2 s · $0.003245 · **2/3 verified** | A wins; C failed one cell |
+
+**The two-hop hypothesis is falsified in the opposite direction.** The task designed to be where
+retrieval finally pays is where the package does worst: 7.3 turns against 5.0, half again the wall time
+and 48% more expensive. The one cell the package lost on correctness (`hono-middleware-upward`, 2/3) is
+the largest tier.
+
+**Verdict on this corpus, with repetitions: the package does not beat bare Pi on any front, and on the
+two decisive tasks it is measurably worse.** No default changes, `features.explore` stays off in
+shipped configuration, and the gates stay off.
+
+**What this says about the design, not the harness.** Every cell shows the model answering with `bash`
+and `grep`; `explore` was called once in 30 cells, and only when the prompt named it. So the retrieval
+tool is not competing with `grep` on these questions, and adding turns of tool selection costs exactly
+what it looks like it costs: one to two turns. The next design question is no longer "does retrieval
+help?" but "what question can `grep` not answer at all?" — the answer sets to date are all
+pattern-matchable, which may mean this corpus cannot show a retrieval win and a different front
+(implementation, or verification) is the honest place to look next.
+
+**Recorded as the session's honest close**: the harness is real, measured and reproducible; the
+capability it was built to defend has not shown a win.
