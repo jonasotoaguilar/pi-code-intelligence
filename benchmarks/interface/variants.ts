@@ -166,7 +166,12 @@ export function variantLaunch(variant: InterfaceVariant, packageRoot: string): V
   }
   return {
     extensions: [`${packageRoot}/${application.extension}`],
-    tools: [application.probeTool],
+    // The probe tool is deliberately NOT added to the `--tools` allowlist: an explicit allowlist
+    // entry declares the tool to the model and wins over the variant's own `hiddenDeclarations`,
+    // which is what made every I1 cell refuse itself in the first recorded run. The extension is
+    // loaded with `-e` regardless, so its `prepareLoadout` hook still runs, and
+    // `verifyVariantApplication` confirms from the transport that the probe never reached the model.
+    tools: [],
   };
 }
 

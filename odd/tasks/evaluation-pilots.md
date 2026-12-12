@@ -41,6 +41,7 @@ reported as billed tokens; a directional screen is reported as directional.
 | T5 | The interface microbench: variants, prompts, first-call observation, argument validity, output comprehension | S4 | worker | |
 | T6 | Run B03a (48 cells) and B02 within the caps | S1,S2 | parent | |
 | T7 | Apply §10.3 to the B03a numbers, report both suites, record the plan rows | S3,S5,S6 | parent | |
+| T8 | Fix the I1 carrier so the probe tool is never declared, and widen the cell turn budget so a cell is not failed by its own limit | S4,S6 | parent | |
 
 ## Log
 
@@ -72,3 +73,11 @@ description-rewrite carrier's probe tool reached the model's declaration set des
 hidden, so all 20 I1 cells refused themselves at zero cost. Two defects on the bench's own side were
 found by running it and are recorded rather than smoothed over: no per-cell evidence recall for
 §10.2, and a prompt set that is broader than a first-call budget.
+
+L6 (agent, decision): the I1 carrier failed for a mechanical reason, not a host limitation.
+`variantLaunch` put the probe tool in the `--tools` allowlist, and an explicit allowlist entry
+declares a tool to the model and wins over the variant's own `hiddenDeclarations`. The tool is now
+never allowlisted while the extension is still loaded with `-e`, so its `prepareLoadout` hook runs;
+the transport check that refused the cells is what will confirm it. The cell turn budget also rises
+(6 turns for answer and suite prompts, 8 for edits), because a cell that fails its own limit measures
+the limit rather than the interface. Both changes are pinned by tests that state the reason.
