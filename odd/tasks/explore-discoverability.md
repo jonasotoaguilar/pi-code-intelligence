@@ -49,3 +49,16 @@ whose prompt names the tool produced exactly 1 call. Discoverability, not reacha
 
 **L3 (evidence):** the package's total per-turn overhead is +60 prompt and +345 cache-read tokens
 (+6%/+9%), so a wording change is affordable and cannot excuse a large addition.
+
+**L4 (measured, one repetition, 16 cells, 13 verified):** with the new description the tool is still
+**not** invoked: `backendCalls: 0` on every unguided task; the one task whose prompt names the tool
+still shows `1`. So a better description does **not** change tool selection, and by S6 this is recorded
+against the product: the model does not consider a non-native tool for structural questions no matter
+how the tool describes itself.
+
+Per-task, one repetition (the large hono tasks flip between runs, so nothing here is a direction):
+`hono-middleware-upward` A failed at 8 turns while C answered in 4; `nest` failed in both arms at the
+13-turn cap.
+
+**T1-T3 accepted, T4 answered negatively.** The wording change stays: it is 31 words, it costs nothing
+measurable, and it is now the honest description of when the tool applies.
