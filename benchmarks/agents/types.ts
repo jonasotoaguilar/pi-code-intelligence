@@ -151,6 +151,12 @@ export interface AgentTask {
   /** Reported per front; absent means the task predates the graded corpus. */
   readonly front?: TaskFront;
   /**
+   * A patch applied to the worktree before the agent sees it, relative to `corpus/patches`. This is how
+   * a verification task plants the defect the agent has to find, so the defect is real code in a real
+   * repository rather than a description of one.
+   */
+  readonly plant?: string;
+  /**
    * What an exploration task asks about, so its tier can be computed instead of declared: the subtree
    * the question points at, the term whose matches are candidates, the hops the answer needs and
    * whether that term has plausible false positives.

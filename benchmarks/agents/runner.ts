@@ -18,7 +18,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
 import { rollupByTierAndFront } from "./rollup.ts";
-import { assertTempPath, materializeWorkspace, prepareCodegraphIndex } from "./workspace.ts";
+import { assertTempPath, materializeWorkspace, plantDefect, prepareCodegraphIndex } from "./workspace.ts";
 import { ensureRepository } from "../repos/cache.ts";
 import { verifyTask } from "./verify.ts";
 import type {
@@ -807,8 +807,10 @@ export function createLiveDependencies(): PilotDependencies {
     now: () => Date.now(),
     hostVersion: installedHostVersion,
     prepare: async (cell) => {
-      const fixture =
-        await materializeWorkspace(cell.task);
+      const fixture = await materializeWorkspace(cell.task);
+      if (cell.task.plant !== undefined) {
+        await plantDefect(fixture.root, cell.task.plant);
+      }
       const agentDir = mkdtempSync(join(tmpdir(), "pi-pilot-agent-"));
       assertTempPath(agentDir);
       return {

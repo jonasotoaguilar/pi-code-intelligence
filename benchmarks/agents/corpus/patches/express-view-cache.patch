@@ -1,0 +1,11 @@
+--- a/lib/view.js
++++ b/lib/view.js
+@@ -18,7 +18,7 @@
+  * @public
+  */
+ 
+-var cache = Object.create(null);
++var cache = {};
+ 
+ /**
+  * View class.
