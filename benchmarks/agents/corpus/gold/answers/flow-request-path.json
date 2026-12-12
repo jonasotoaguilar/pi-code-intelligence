@@ -1,0 +1,11 @@
+{
+  "path": [
+    "src/gateway/router.ts",
+    "src/gateway/handlers/index.ts",
+    "src/gateway/handlers/refresh.ts",
+    "src/session/refresh.ts",
+    "src/session/token.ts"
+  ],
+  "unresolvedHop": ["src/gateway/handlers/index.ts", "src/gateway/handlers/refresh.ts"],
+  "localAlias": "rotate"
+}

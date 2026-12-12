@@ -110,8 +110,14 @@ export function recordPlanCost(input: { readonly stageCount: number; readonly re
 }
 `;
 
-const INDEX_RENAMED = `export { dispatchStages } from "./pipeline/dispatch.ts";
+const INDEX_RENAMED = `export { CONFIG_RELATIVE_PATH, loadConfig } from "./config/load.ts";
+export { handleRefresh } from "./gateway/handlers/refresh.ts";
+export { handleStatus } from "./gateway/handlers/status.ts";
+export { routeRequest } from "./gateway/router.ts";
+export { legacyCompatibilityState } from "./legacy/compat.ts";
+export { dispatchStages } from "./pipeline/dispatch.ts";
 export { estimatePlanCost } from "./pipeline/plan.ts";
+export { runPipeline } from "./pipeline/runner.ts";
 export { MAX_ATTEMPTS, backoffMs, shouldRetry } from "./pipeline/retry.ts";
 export { buildStages, skippedEventName } from "./pipeline/stages.ts";
 export { refreshToken } from "./session/refresh.ts";

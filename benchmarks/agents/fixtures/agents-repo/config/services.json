@@ -1,0 +1,11 @@
+{
+  "gateway": {
+    "protocolVersion": "pipe/2.3",
+    "headerName": "x-pipe-gateway"
+  },
+  "limits": {
+    "maxStages": 16,
+    "retryAttempts": 5
+  },
+  "description": "Per-gateway limits captured for the pre-2.4 deployment."
+}

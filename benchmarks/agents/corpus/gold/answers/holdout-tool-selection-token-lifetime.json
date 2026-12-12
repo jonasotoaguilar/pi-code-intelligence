@@ -1,0 +1,6 @@
+{
+  "file": "src/session/token.ts",
+  "constant": "TOKEN_LIFETIME_MS",
+  "value": 60000,
+  "decoyFile": "src/gateway/ratelimit.ts"
+}
