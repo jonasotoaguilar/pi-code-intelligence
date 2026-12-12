@@ -2,10 +2,11 @@
 
 ## Specs
 
-**S1 — Baseline is gentle-shell, not bare Pi.** The owner's words: "El base no seria pi sin nada,
-seria una copia de mi pi o mas bien gentle-shell, aquí el base es gentle-shell." Every comparison
-is "gentle-shell (base) vs gentle-shell + this package", on the same model, thinking level, task and
-limits.
+**S1 — Baseline is bare Pi (revised).** Originally gentle-shell; the owner reversed it after the
+feasibility probe: "Entiendo, entonces mantén los benchamarts sean base pi pelado". The baseline is
+Pi with a fresh agent directory and no gentle-shell package, and the treatment is the same host plus
+this package, on the same model, thinking level, task and limits. Every recorded number so far
+already uses this comparison, so nothing has to be discarded.
 
 **S2 — The question is size-graded.** "Los benchmarts tienen el propósito de medir como lo hace una
 tarea chica, mediana y grande sin nuestro sistema vs con nuestros sistema." Each task belongs to a
@@ -15,11 +16,15 @@ declared size tier (small / medium / large), and the group is reported per tier.
 que usa) que le toma, consumo de tokens in/out/cache, tiempo total (desde cuando empezó a cuando
 termino)." Cost, turns, the tool mix, input/output/cache tokens, and wall time from start to finish.
 
-**S4 — What counts as an improvement.** "la mejora sería que la mismas tareas requieran menos turnos,
-sean mas rápidas, menos consumo. Otro factor es si mejor el resultado, por ejemplo un benchmsrts de
-detectar bugs o vulnerabilidades, evaluar el base vs con nuestro sistema/plugin." Two axes:
-efficiency (turns, wall time, cost, tokens) and outcome (did it find the bug / vulnerability /
-implement correctly).
+**S4 — What counts as an improvement (three fronts).** "la mejora sería que la mismas tareas
+requieran menos turnos, sean mas rápidas, menos consumo. Otro factor es si mejor el resultado, por
+ejemplo un benchmsrts de detectar bugs o vulnerabilidades, evaluar el base vs con nuestro
+sistema/plugin." Restated by the owner as: "el propósito es el mismo, reducir numero de turnos,
+reducir tiempo tarea, o mejorar analisis de tarea/resultado. Son diferentes frentes de mejora." So a
+change counts only if it wins on at least one declared front — **fewer turns**, **less wall time**
+(with cost and tokens reported alongside), or **better outcome** (correct analysis, bug or
+vulnerability found) — measured against bare Pi on the same task, model and limits. Cost and tokens
+are always reported; they are evidence, not a fourth front.
 
 **S5 — `docs/research/` is local only.** "la carpeta docs/resesrch (que no se debe versionar, va en
 ignore o demás, excluir, es solo de uso local)". Nothing under `docs/research/` is committed.
@@ -38,7 +43,7 @@ un gran problema, y se debe diseñar una solución."
 
 | S# | Requirement | What exists today | Verdict |
 |---|---|---|---|
-| S1 | Baseline = gentle-shell | Arm A is "native-pi": `extensions: []`, native tools, and **every arm shares one host binary** (`PI_BIN`, default `pi`) and one generated agent dir | **Wrong baseline**: the comparison is "bare Pi vs package", never "gentle-shell vs package" |
+| S1 | Baseline = bare Pi | Arm A is "native-pi": `extensions: []`, native tools; every arm shares one host binary (`PI_BIN`, default `pi`) and a fresh generated agent dir per cell | **Correct as decided**: bare Pi is the baseline; the comparison is "Pi vs Pi + this package" |
 | S2 | Size tiers | One 57-file fixture, 16 tasks; non-code suite on an 8-file fixture; no tier field anywhere | **Missing** |
 | S3 | Metrics | `metrics.ts` records `turns`, `directToolCalls`, `nestedToolCalls`, `backendCalls`, `commandExecutions`, `timeToFirstEditMs`, `wallTimeMs`, `toolCallsByName`, and `usage{input, output, cacheRead, cacheWrite, reasoning, total, costUsd}`, with `startedAt`/`finishedAt` | **Already correct**; needs only a per-tier rollup and a check that `cacheWrite` is non-zero where the host reports it |
 | S4 | Efficiency and outcome | Cells record cost/turns/time and a verifier verdict | **Half correct**: outcome exists per task, but there is no bug/vulnerability detection suite and no per-tier efficiency reporting |
@@ -56,12 +61,20 @@ broken tool: on these tasks, `bash` + `grep` + `read` answer everything, and thi
 a corpus alone does not fix "the task does not need retrieval" — the tasks and the tool surface both
 have to change.
 
+## Why the current numbers cannot show any of that
+
+The corpus is **saturated**: the last real-repo run is 32/32 verified against bare Pi, and the
+non-code runs are 23/24 each. A corpus every arm solves has no headroom to reduce turns, time or
+cost, and a task nobody fails cannot show a better analysis. So the redesign is not cosmetic: real
+repositories, graded sizes, and tasks with a wrong answer available are what give the three fronts
+something to measure.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
 |---|---|---|---|---|
 | T1 | Exclude `docs/research/` from version control and verify it | S5 | parent | |
-| T2 | Per-arm host: each arm names its own binary and agent directory, so the baseline can be gentle-shell | S1 | parent | |
+| ~~T2~~ | ~~Per-arm host, so the baseline can be gentle-shell~~ | ~~S1~~ | dropped | |
 | T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | |
 | T4 | Size tiers on tasks, and a per-tier rollup of cost, turns, tokens and wall time | S2,S3,S4 | parent | |
 | T5 | Detection suite: planted bugs/vulnerabilities in a cloned repo, scored on found/not found and on efficiency | S4,S6 | parent | |
@@ -111,6 +124,35 @@ is promoted and no default changes on the strength of any measurement taken so f
   That isolates this package as the only difference, which is the owner's "sin/con nuestro sistema".
   Today both C and D run bare `pi` with a generated agent dir, so the recorded numbers compare the
   package against bare Pi, not against gentle-shell.
-- Open question for T3, to settle by a free launch probe rather than by assumption: whether a fresh
+- Open question for T2, to settle by a free launch probe rather than by assumption: whether a fresh
   `--home` is sufficient for the host to start and answer (no model catalogue, no MCP servers), or
   whether it needs a non-secret subset of the real home's configuration.
+
+**L5 (owner, verbatim).** "Entiendo, entonces mantén los benchamarts sean base pi pelado"
+
+**L6 (evidence behind the reversal, 2026-12-12).** Three free launch probes, no model turn in the
+first two:
+
+- `gentle-shell --home <fresh> -- --mode rpc` starts and self-provisions (writes `settings.json`,
+  disables Pi's builtin codemode) and emits 20 `extension_ui_request` records that are
+  `notify`/`setStatus`/`setWidget` UI updates, not dialogs: they do not block.
+- It cannot answer, though: the prompt response is `success: false`, `error: "No API key found for
+  opencode-go."` A fresh home carries no provider sign-in material, and copying the host's is
+  forbidden by the private-material rule, so a gentle-shell baseline has no isolated,
+  credential-free way to authenticate.
+- Using the real home instead (`--link`) rewrites global state on every launch
+  (`~/.pi/gentle-ai/persona.json`, `~/.gentle-ai/state.json`), which a 32-cell loop must not do.
+- Bare Pi with a fresh agent dir authenticates from `OPENCODE_API_KEY` in the environment, which is
+  how every recorded paid run already worked.
+
+**L7 (decision, 2026-12-12).** S1 is rewritten as above, T2 is dropped, and the audit's other gaps
+(S2 size tiers, S3 per-tier rollup, S4 detection suite, S6 cloned repositories, S7 the `explore`
+usage defect) stand unchanged.
+
+**L8 (owner, verbatim).** "Peor el propósito es el mismo, reducir numero de turnos, reducir tiempo
+tarea, o mejorar analisis de tarea/resultado. Son diferentes frentes dd mejora"
+
+**L9 (decision, 2026-12-12).** S4 is restated above with the three fronts. The order of work follows
+from it: build the repository cache and graded tasks first (T3, T4), because without tasks that bare
+Pi struggles with, no front can move; then the detection suite (T5) and the `explore` usage fix (T6),
+each measured on the front it claims.
