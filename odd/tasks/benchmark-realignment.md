@@ -384,8 +384,12 @@ in 80 cells: 48 non-code, 32 agents on the 57-file fixture, plus every repositor
 | Task defect | The tasks are answerable with `bash` + `grep` + `read`; nothing in the prompt makes retrieval necessary | every cell solved without it, at 8 and at 57 files |
 | Tool defect | `explore` is reachable but not *preferred*: declared and callable are not the same as chosen | zero calls while the tool exists and works |
 
-**Experiment 1 (preferred, uses an existing Pi capability)**: a guideline in the arm's configuration
-that says to start a repository question with `explore`. That is a **new arm**, `C2`, never a silent
+**Experiment 1 (preferred, uses an existing Pi capability)**: a guideline that says to start a
+repository question with `explore`. **Correction from the source**: guidelines are not configuration —
+`lib/pi/prompts/index.ts` reads them from package assets (`readSafely(reader, "global", "global")`), and
+`prompts.*` only switches them on. So this experiment touches a **product asset**, not a config key,
+which means the guideline must be written as a candidate change, carried by arm `C2`, and kept only if
+the measurement supports it. That is the cycle working as intended, not a reason to skip it. That is a **new arm**, `C2`, never a silent
 change to `C` — the recorded `C` numbers stay valid and the comparison is `A` vs `C` vs `C2`. Measured
 on the same two tasks: does the call count move, and if it moves, do turns or wall time drop?
 
