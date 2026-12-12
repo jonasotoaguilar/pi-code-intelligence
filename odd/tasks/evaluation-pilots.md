@@ -42,6 +42,8 @@ reported as billed tokens; a directional screen is reported as directional.
 | T6 | Run B03a (48 cells) and B02 within the caps | S1,S2 | parent | |
 | T7 | Apply §10.3 to the B03a numbers, report both suites, record the plan rows | S3,S5,S6 | parent | |
 | T8 | Fix the I1 carrier so the probe tool is never declared, and widen the cell turn budget so a cell is not failed by its own limit | S4,S6 | parent | |
+| T9 | Make the `abort` bash-capture case tolerant of host load without weakening it: the assertion must still fail on a wrong result | S6 | worker | |
+| T10 | Record, per cell, which required documents and settings the answer named, so §10.2's evidence recall exists in the record and not only as a pass/fail | S3,S6 | worker | |
 
 ## Log
 
