@@ -69,7 +69,7 @@ Tool metadata is part of the model-visible prompt prefix, so declaring a paramet
 
 ### explore
 
-Description (shipped, selector disabled): Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change.
+Description (shipped, selector disabled): Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.
 
 Description (only when the content selector is enabled, one short sentence added): the same text plus "Documentation and configuration are searched when specified or when they carry relevant constraints; use `content` to restrict the search." Do not publish the second wording while the selector is disabled.
 
