@@ -69,18 +69,11 @@ export const NEST = {
 } as const;
 
 /**
- * Third large-tier task, on a second large repository, to confirm the large-tier direction instead of
- * re-measuring the same tree. Computed inside the clone by listing the files that import the helpers
- * module relatively and then dropping the test files: 26 of 321 TypeScript files under packages/core.
+ * Second repository for the exploration front. Narrowed from the whole of `packages/core` after both
+ * arms failed to enumerate 26 paths at a 15-turn and a 25-turn budget: 7 of 29 files under injector/.
+ * The 26-path question is recorded as unanswerable by either arm at both budgets, not as a result.
  */
 export const NEST_HELPERS_IMPORTERS = [
-  "packages/core/adapters/http-adapter.ts",
-  "packages/core/discovery/discovery-service.ts",
-  "packages/core/exceptions/base-exception-filter-context.ts",
-  "packages/core/exceptions/base-exception-filter.ts",
-  "packages/core/guards/guards-consumer.ts",
-  "packages/core/guards/guards-context-creator.ts",
-  "packages/core/helpers/external-proxy.ts",
   "packages/core/injector/injector.ts",
   "packages/core/injector/instance-loader.ts",
   "packages/core/injector/instance-wrapper.ts",
@@ -88,18 +81,6 @@ export const NEST_HELPERS_IMPORTERS = [
   "packages/core/injector/lazy-module-loader/lazy-module-loader.ts",
   "packages/core/injector/module-ref.ts",
   "packages/core/injector/module.ts",
-  "packages/core/inspector/serialized-graph.ts",
-  "packages/core/interceptors/interceptors-consumer.ts",
-  "packages/core/interceptors/interceptors-context-creator.ts",
-  "packages/core/middleware/container.ts",
-  "packages/core/middleware/middleware-module.ts",
-  "packages/core/pipes/pipes-consumer.ts",
-  "packages/core/pipes/pipes-context-creator.ts",
-  "packages/core/router/route-params-factory.ts",
-  "packages/core/router/router-execution-context.ts",
-  "packages/core/router/router-explorer.ts",
-  "packages/core/router/router-proxy.ts",
-  "packages/core/router/routes-resolver.ts",
 ] as const;
 
 export const REPO_TASKS: readonly AgentTask[] = [
@@ -282,21 +263,21 @@ export const REPO_TASKS: readonly AgentTask[] = [
     prompt: [
       "You are working inside a copy of the Nest repository. Work only inside it.",
       "",
-      "Which non-test files under `packages/core/` import the helpers module with a relative path that",
-      "ends in `../helpers`? Test files (`*.spec.ts`) do not count.",
+      "Under `packages/core/injector/`, which non-test files import the helpers module with a relative",
+      "path that ends in `../helpers`? Test files (`*.spec.ts`) do not count.",
       "",
       "Write the answer to `answer.json` in the repository root as exactly:",
       '{"files": ["<every matching file, repository-relative, sorted>"]}',
       "",
       "`files` lists the matching files and nothing else.",
-      "Do not change any other file. Turn limit: 15 turns. Time limit: 8 minutes.",
+      "Do not change any other file. Turn limit: 12 turns. Time limit: 6 minutes.",
     ].join("\n"),
-    limits: { maxTurns: 15, wallTimeMs: 480_000 },
+    limits: { maxTurns: 12, wallTimeMs: 360_000 },
     verifier: { probe: "repo-nest-helpers.test.ts", protectedPaths: PROTECT_ALL },
     repo: NEST,
-    tier: "large",
+    tier: "medium",
     front: "exploration",
-    search: { directory: "packages/core", term: "from '\\.\\./helpers", hops: 1, ambiguous: false },
+    search: { directory: "packages/core/injector", term: "from '\\.\\./helpers", hops: 1, ambiguous: false },
   },
 ]
 
