@@ -46,6 +46,12 @@ export interface FixtureCase {
 	timeoutSeconds?: number;
 	/** Abort the run from the first update carrying output, instead of letting the call finish. */
 	abort?: boolean;
+	/**
+	 * Files the fixture's script creates after the point where an abort can land. The host delivers
+	 * the abort asynchronously, so under load it can arrive before they exist; the native baseline
+	 * always has them because nothing interrupts it.
+	 */
+	abortMaySkip?: readonly string[];
 	/** Run the host with a TMPDIR that cannot be written, so the spill file cannot be saved. */
 	unwritableTmp?: boolean;
 	compare: OutputComparison;
@@ -174,6 +180,7 @@ export const FIXTURES: readonly FixtureCase[] = [
 		caseId: "abort",
 		calls: [{ tool: "bash", script: "printf 'begin\\n'; printf 'half\\n' >> abort.log; sleep 5; printf 'end\\n'" }],
 		abort: true,
+		abortMaySkip: ["abort.log"],
 		// The baseline finishes (nobody interrupts it); the comparison only covers the prefix.
 		baselineTimeoutMs: 500,
 		compare: "prefix",
