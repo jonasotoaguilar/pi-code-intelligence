@@ -233,3 +233,30 @@ probe directory and the task's declared `answer.json` were counted as agent chan
 repository's own test runner and installed dependencies inside the verifier, which the current
 `node --test` probe cannot provide; the `verification` front needs a planted defect the workspace
 applies, and the workspace has no patch step yet.
+
+**Run 2 (small + medium, measured).** 4 cells, 1 verified, $0.004296, `stopped: completed`.
+
+| Task | Tier/front | Arm | Outcome | Turns | Wall | Cost | Tools |
+|---|---|---|---|---|---|---|---|
+| `repo-express-lib-requires` | small/exploration | A | pass | 5 | 10.4 s | $0.001086 | bash 3, write 1 |
+| `repo-express-lib-requires` | small/exploration | C | fail | 5 | 10.5 s | $0.001228 | bash 2, grep 2, write 1 |
+| `repo-fastify-schema-consumers` | medium/exploration | C | fail | 5 | 9.2 s | $0.001066 | bash 4, write 1 |
+| `repo-fastify-schema-consumers` | medium/exploration | A | fail | 4 | 8.2 s | $0.000916 | bash 2, write 1 |
+
+`rollup`: `small/exploration` 2 cells / 1 verified / 10 turns / 20.8 s / $0.002314;
+`medium/exploration` 2 cells / 0 verified / 9 turns / 17.4 s / $0.001982.
+
+This run found two more defects, and neither is a measurement:
+
+1. **`.git/index` counted as a protected change** (`protected path changed: ./.git/index`) on every arm
+   that ran a git command. Fixed by excluding `.git` from the protected comparison: it is harness
+   bookkeeping, and a real edit still shows in the working-tree bytes. Not re-measured after the fix.
+2. **The probe cannot run inside a CommonJS repository.** `express` has no `type` field, so Node
+   reparses the probe as ESM with a warning; `fastify` declares `"type": "commonjs"`, so the same
+   `.ts` probe fails with `SyntaxError: Cannot use import statement outside a module` and **the cell
+   scores zero regardless of the answer** — both arms failed for this reason, not for their answer.
+   Not fixed here: it needs a verifier decision (copy the probe in with an `.mjs` extension, or ship
+   probes that do not use `import`), and that changes every suite, so it is its own unit.
+
+**Consequence to keep in view**: until defect 2 is fixed, any task on a repository with an explicit
+`"type"` field is unmeasurable, and a zero there must never be read as "the model got it wrong".

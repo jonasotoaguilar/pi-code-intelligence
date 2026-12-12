@@ -34,6 +34,11 @@ function listFiles(directory: string, prefix = ""): string[] {
     if (prefix.length === 0 && (entry.name === PROBE_DIRECTORY || entry.name === ANSWER_FILE)) {
       continue;
     }
+    // `.git` is harness bookkeeping: any git command the agent runs refreshes the index, which is not
+    // a change to the answer. A real edit still shows up in the working-tree bytes below.
+    if (prefix.length === 0 && entry.name === ".git") {
+      continue;
+    }
     const next = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
       files.push(...listFiles(join(directory, entry.name), next));
