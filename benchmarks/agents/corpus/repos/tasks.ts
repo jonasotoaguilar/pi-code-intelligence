@@ -65,6 +65,31 @@ export const HONO_CONTEXT_IMPORTERS = ["src/middleware/basic-auth/index.ts", "sr
 
 export const REPO_TASKS: readonly AgentTask[] = [
   {
+    id: "repo-fastify-planted-reply-guard",
+    taskClass: "test-failure",
+    title: "Find the weakened guard in the reply payload path",
+    prompt: [
+      "You are working inside a copy of the fastify repository. Work only inside it.",
+      "",
+      "Someone changed one line under `lib/` and weakened a guard: a payload that used to take one",
+      "branch now takes another, so a case that was handled is now let through. Find the changed line",
+      "and report it.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"file": "<repository-relative path>",',
+      ' "line": <1-based line number of the changed line>,',
+      ' "class": "wrong-guard"}',
+      "",
+      "Do not change any other file. Turn limit: 12 turns. Time limit: 6 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 12, wallTimeMs: 360_000 },
+    verifier: { probe: "repo-fastify-planted.test.ts", protectedPaths: PROTECT_ALL },
+    repo: FASTIFY,
+    tier: "medium",
+    front: "verification",
+    plant: "fastify-reply-guard.patch",
+  },
+  {
     id: "repo-express-planted-resolve-order",
     taskClass: "test-failure",
     title: "Find the defect planted in the view cache",
