@@ -76,7 +76,7 @@ something to measure.
 | T1 | Exclude `docs/research/` from version control and verify it | S5 | parent | |
 | ~~T2~~ | ~~Per-arm host, so the baseline can be gentle-shell~~ | ~~S1~~ | dropped | |
 | T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | `86ad718` |
-| T4 | Size tiers on tasks, and a per-tier rollup of cost, turns, tokens and wall time | S2,S3,S4 | parent | |
+| T4 | Size tiers on tasks, and a per-tier rollup of cost, turns, tokens and wall time | S2,S3,S4 | parent | `0a296b1`, this commit |
 | T5 | Detection suite: planted bugs/vulnerabilities in a cloned repo, scored on found/not found and on efficiency | S4,S6 | parent | |
 | T6 | Design and test a fix for "the agent does not use `explore`" (task shape, first-call nudge, tool surface), measured against gentle-shell | S7 | parent | |
 | T7 | Run the realigned pilot and report per tier and per front | S2,S3,S4 | parent | |
@@ -200,3 +200,10 @@ Honest limits recorded with the design:
 - `NodeGoat`'s defects are public, so a model may know them from training data. The cell records the
   answer path, and a detected defect with no retrieval and no file read is reported as suspicious
   rather than as a win.
+
+**T4 outcome.** A task declares `tier` (small/medium/large) and `front`
+(exploration/implementation/verification), a cell carries both, and `aggregate.json` now includes a
+`rollup` derived from the cells themselves so the two can never disagree: per `tier/front` it records
+cells, verified, failed, turns, wall time, cost, tokens in/out/cache and the tool mix. A task that
+declares neither is counted as `unclassified` rather than dropped, so the entries always add up to
+the run. Three cases cover the sums, the unclassified bucket and an empty run.

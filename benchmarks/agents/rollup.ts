@@ -1,0 +1,120 @@
+import type { CellResult, TaskFront, TaskTier } from "./types.ts";
+
+/**
+ * The three fronts the realignment measures, per tier.
+ *
+ * A run already reports turn, cost, token and time totals per arm. What it could not report is the
+ * question the owner actually asks — "is it faster, cheaper or better on a small task than on a large
+ * one?" — because nothing grouped the cells by size or by the kind of work. This does that, and it
+ * deliberately sums rather than scoring: a weighted "improvement number" across three different
+ * fronts would hide which front moved.
+ */
+export interface TokenTotals {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly reasoning: number;
+  readonly total: number;
+}
+
+export interface RollupEntry {
+  /** `tier/front`, or `unclassified/…` for tasks written before the graded corpus. */
+  readonly key: string;
+  readonly tier: TaskTier | "unclassified";
+  readonly front: TaskFront | "unclassified";
+  readonly cells: number;
+  readonly verified: number;
+  /** Cells whose outcome was not `verified-pass`, so a caller can see what is being averaged. */
+  readonly failed: number;
+  readonly turns: number;
+  readonly wallTimeMs: number;
+  readonly costUsd: number;
+  readonly tokens: TokenTotals;
+  readonly toolCalls: Readonly<Record<string, number>>;
+}
+
+const UNCLASSIFIED = "unclassified" as const;
+
+function numeric(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * Group a finished run by tier and front. Every cell lands in exactly one entry, so the entries add
+ * up to the run: a cell whose task declares no tier or front is counted as `unclassified` rather
+ * than dropped, which keeps the totals honest.
+ */
+export function rollupByTierAndFront(cells: readonly CellResult[]): readonly RollupEntry[] {
+  const entries = new Map<string, {
+    tier: TaskTier | typeof UNCLASSIFIED;
+    front: TaskFront | typeof UNCLASSIFIED;
+    cells: number;
+    verified: number;
+    failed: number;
+    turns: number;
+    wallTimeMs: number;
+    costUsd: number;
+    tokens: { -readonly [K in keyof TokenTotals]: number };
+    toolCalls: Record<string, number>;
+  }>();
+
+  for (const cell of cells) {
+    const tier = cell.tier ?? UNCLASSIFIED;
+    const front = cell.front ?? UNCLASSIFIED;
+    const key = `${tier}/${front}`;
+    const entry = entries.get(key) ?? {
+      tier,
+      front,
+      cells: 0,
+      verified: 0,
+      failed: 0,
+      turns: 0,
+      wallTimeMs: 0,
+      costUsd: 0,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
+      toolCalls: {},
+    };
+
+    const metrics = cell.metrics;
+    const usage = (metrics.usage ?? {}) as unknown as Record<string, unknown>;
+    entry.cells += 1;
+    if (cell.outcome === "verified-pass") {
+      entry.verified += 1;
+    } else {
+      entry.failed += 1;
+    }
+    entry.turns += numeric(metrics.turns);
+    entry.wallTimeMs += numeric(metrics.wallTimeMs);
+    entry.costUsd += numeric(usage["costUsd"]);
+    entry.tokens = {
+      input: entry.tokens.input + numeric(usage["input"]),
+      output: entry.tokens.output + numeric(usage["output"]),
+      cacheRead: entry.tokens.cacheRead + numeric(usage["cacheRead"]),
+      cacheWrite: entry.tokens.cacheWrite + numeric(usage["cacheWrite"]),
+      reasoning: entry.tokens.reasoning + numeric(usage["reasoning"]),
+      total: entry.tokens.total + numeric(usage["total"]),
+    };
+    for (const [tool, count] of Object.entries(metrics.toolCallsByName ?? {})) {
+      entry.toolCalls[tool] = (entry.toolCalls[tool] ?? 0) + numeric(count);
+    }
+    entries.set(key, entry);
+  }
+
+  return [...entries.values()]
+    .map((entry) => ({
+      key: `${entry.tier}/${entry.front}`,
+      tier: entry.tier,
+      front: entry.front,
+      cells: entry.cells,
+      verified: entry.verified,
+      failed: entry.failed,
+      turns: entry.turns,
+      wallTimeMs: entry.wallTimeMs,
+      // Rounded to the micro-dollar the usage records already carry, so the file stays readable.
+      costUsd: Math.round(entry.costUsd * 1e6) / 1e6,
+      tokens: entry.tokens,
+      toolCalls: entry.toolCalls,
+    }))
+    .sort((left, right) => left.key.localeCompare(right.key));
+}
