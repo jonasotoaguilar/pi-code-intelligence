@@ -118,3 +118,28 @@ correct. `explore` was never competing on the questions the corpus asks.
 
 Option 2 is small and measurable with this same probe (it changes the text and the contract, not
 retrieval). Option 1 is a retrieval redesign across ranking, budgets and rendering.
+
+**L6 (instrumented, one hono call with `scope: src/middleware`): the loss is a match cap, not ranking.**
+
+```
+candidates: 16   items: 16   (8 distinct files after dedupe)
+limits:     ["match-limit:200", "match-limit:50", ...36 "denied:<path>" entries]
+note:       outcome: found; intent: question/hybrid
+```
+
+Two facts, both actionable:
+
+1. **`match-limit:50` and `match-limit:200` are reached.** The textual and structural searches stop at a
+   fixed match count, so an enumeration of 20-28 importers is cut off before ranking even matters. This
+   is a retrieval parameter, not a prompt, not a description, and not a ranking quality problem.
+2. **The limits are reported to the harness but the model is not told.** The rendered result lists
+   `path:start-end` items; nothing says the search stopped early. An agent reading the answer cannot
+   distinguish "these are all the importers" from "these are the first 8 of at least 20".
+
+The `denied:` entries are the policy correctly refusing reads outside the requested `scope`, so they are
+not a defect.
+
+**So the two options sharpen into one real fix and one honest stopgap**: raise or remove the match cap
+for enumeration-shaped intent (the real fix, in `lib/intelligence/retrieval`), or make the cap visible in
+the result text so an agent knows to page (the stopgap). The stopgap does not improve recall; it stops the
+tool from being quietly wrong, which is its own defect.
