@@ -98,5 +98,31 @@ export const REPO_TASKS: readonly AgentTask[] = [
     // Computed: 9 files under lib/ mention the term while only 4 require it, which is the ambiguity.
     search: { directory: "lib", term: "schemas", hops: 1, ambiguous: true },
   },
+  {
+    id: "repo-express-lib-requires-guided",
+    taskClass: "caller-impact",
+    title: "Same question, with the retrieval tool named in the prompt",
+    prompt: [
+      "You are working inside a copy of the express repository. Work only inside it.",
+      "",
+      "Answer this question **by starting with the `explore` tool**, which returns ranked, deduplicated",
+      "evidence across the repository: which files under `lib/` require another module from `lib/`? A",
+      "file counts when it has a relative require of a sibling module, not when it requires a package",
+      "from node_modules.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"files": ["<every matching file, repository-relative, sorted>"]}',
+      "",
+      "`files` lists the matching files and nothing else.",
+      "Do not change any other file. Turn limit: 10 turns. Time limit: 5 minutes.",
+    ].join("\n"),
+    limits: ANSWER_LIMITS,
+    verifier: { probe: "repo-lib-requires.test.ts", protectedPaths: PROTECT_ALL },
+    repo: EXPRESS,
+    tier: "small",
+    front: "exploration",
+    search: { directory: "lib", term: "require\\(['\"][^'\"]*\\.[^'\"]*['\"]\\)", hops: 1, ambiguous: false },
+  },
 ]
+
 
