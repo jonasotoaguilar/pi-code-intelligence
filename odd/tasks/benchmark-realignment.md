@@ -594,3 +594,32 @@ Two automatic insertions of this task corrupted `corpus/repos/tasks.ts` (a 26-el
 Edited file is exactly where a scripted edit goes wrong), and rather than keep forcing it the file was
 reverted and the recipe recorded. The edit is one task literal plus a probe of the same shape as
 `repo-nest-helpers.test.ts`'s siblings, with the gold read from this table.
+
+**Third large task: a task defect, and the large-tier direction does not hold (2026-12-12).** 48 cells,
+45 verified, 8 tasks x 2 arms x 3 repetitions.
+
+| Task | Front / tier | A (bare Pi) | C (package) |
+|---|---|---|---|
+| express planted | verification / small | 4.7 t · 7.3 s · $0.00080 | 4.7 t · 7.7 s · $0.00089 |
+| fastify planted | verification / medium | 5.3 t · 9.7 s · $0.00098 | **5.0 t** · 9.7 s · $0.00099 |
+| fastify schemas | exploration / medium | **4.0 t · 6.9 s · $0.00084** | 4.3 t · 8.1 s · $0.00091 |
+| hono context-importers | exploration / large | 6.7 t · 17.3 s · $0.00186 | **6.3 t · 13.4 s · $0.00145** |
+| **hono middleware-upward** | exploration / large | **7.3 t · 21.5 s · $0.00283** | 7.7 t · 30.0 s · $0.00372 · **2/3** |
+| **nest helpers-importers** | exploration / large (new) | **0/3, turn-limit** at 16 | **0/3, turn-limit** at 16 |
+
+Two corrections, both necessary:
+
+1. **The nest task is a task defect, not a measurement.** Both arms hit the 15-turn limit in every
+   repetition (16, 16, 15 against 16, 16, 16) producing a 26-path answer out of 321 files. A cell where
+   both arms hit the cap measures the cap. Fix: either a narrower gold (a subtree where the answer is
+   ~8 paths) or a higher turn budget, decided by a cheap diagnostic before it is run again.
+2. **The large-tier direction does not survive a third run.** `hono middleware-upward` favoured the
+   package twice and bare Pi now (7.3 against 7.7 turns, and the package fails one repetition of three).
+   Over three runs that task has flipped twice. **The earlier claim that the package wins at the large
+   tier is withdrawn**: what the corpus shows is a tie inside noise, with the package's cost appearing
+   as one extra turn at small and medium sizes.
+
+**Standing conclusion after 114 cells across four runs**: no front shows a reliable win; the package
+ties or loses slightly on every task that both arms can finish; and the two tasks where a direction
+appeared reversed under repetition. No default changes, the gates stay off, and the only durable
+outputs are the harness, the seven closed verifier defects and the three falsifications recorded above.
