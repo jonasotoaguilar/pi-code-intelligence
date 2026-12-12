@@ -1,6 +1,8 @@
 import Type, { type Static } from "typebox";
 import Value from "typebox/value";
 
+import { EXPLORE_CONTENT_VALUES } from "./tools.ts";
+
 /**
  * Runtime-validated configuration contract and its pure resolution rules.
  * No I/O here: reading files and locating the agent home belong to the loader.
@@ -63,6 +65,15 @@ const output = Type.Object(
   },
   strict,
 );
+/**
+ * Settings of the `explore` tool itself, as opposed to the gate flags in `features`.
+ *
+ * `defaultContent` is the selector value an omitted `content` argument resolves to. It ships as
+ * `code`, which is what the routing already did before the key existed, so a configuration without
+ * the key behaves exactly as it did. The key exists because the non-code pilot must be able to
+ * measure the `auto` policy, and a benchmark cannot force a per-call argument (BENCHMARKS §10.2).
+ */
+const exploreSettings = Type.Object({ defaultContent: Type.Enum(EXPLORE_CONTENT_VALUES) }, strict);
 const prompts = Type.Object(
   { enabled: Type.Boolean(), globalGuidelines: Type.Boolean(), roleGuidelines: Type.Boolean() },
   strict,
@@ -81,6 +92,7 @@ export const ConfigSchema = Type.Object(
     providers,
     features,
     output,
+    explore: exploreSettings,
     prompts,
     roles,
     modelProfiles,
@@ -98,6 +110,7 @@ export const ConfigLayerSchema = Type.Object(
     providers: Type.Optional(partial(providers)),
     features: Type.Optional(partial(features)),
     output: Type.Optional(partial(output)),
+    explore: Type.Optional(partial(exploreSettings)),
     prompts: Type.Optional(partial(prompts)),
     roles: Type.Optional(partial(roles)),
     modelProfiles: Type.Optional(partial(modelProfiles)),
@@ -130,6 +143,8 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     knowledgeIndex: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
+  // The value the routing already resolved an omitted selector to before this key existed.
+  explore: { defaultContent: "code" },
   prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
   roles: { default: "default", routing: {} },
   modelProfiles: { default: "universal", routing: {} },

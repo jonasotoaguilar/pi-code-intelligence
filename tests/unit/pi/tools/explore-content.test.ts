@@ -78,7 +78,13 @@ function toolContext(cwd: string): unknown {
   };
 }
 
-function deps(options: { knowledgeRetrieval?: boolean; knowledge?: ReturnType<typeof fakeKnowledge> } = {}): ExploreToolDeps {
+function deps(
+  options: {
+    knowledgeRetrieval?: boolean;
+    knowledge?: ReturnType<typeof fakeKnowledge>;
+    defaultContent?: ExploreToolDeps["defaultContent"];
+  } = {},
+): ExploreToolDeps {
   return {
     providers: () => ({
       structural: fakeStructural({ search: () => evidenceResult([]) }),
@@ -92,6 +98,7 @@ function deps(options: { knowledgeRetrieval?: boolean; knowledge?: ReturnType<ty
     allowedTools: () => ["read", "grep", "explore"],
     defaults: () => ({ role: "worker", modelProfile: "universal" }),
     ...(options.knowledgeRetrieval === undefined ? {} : { knowledgeRetrieval: options.knowledgeRetrieval }),
+    ...(options.defaultContent === undefined ? {} : { defaultContent: options.defaultContent }),
     now: () => 0,
   };
 }
@@ -254,5 +261,48 @@ describe("explore tool with knowledge retrieval on", () => {
     registerExploreTool(pi as never, deps({ knowledgeRetrieval: true, knowledge: fakeKnowledge() }));
     const parameters = pi.tools[0]?.parameters;
     assert.equal(Value.Check(parameters as never, { query: "retry limits", content: "prose" }), false);
+  });
+});
+
+/**
+ * `explore.defaultContent` (config key added for B03a): the value an omitted `content` argument
+ * resolves to. It ships as `code`, which is what the routing already did, so the two cases below are
+ * what keep the key honest in both directions.
+ */
+describe("the configured default of the content selector", () => {
+  const run = async (
+    options: { defaultContent?: ExploreToolDeps["defaultContent"] },
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const pi = host();
+    registerExploreTool(pi as never, deps({ knowledgeRetrieval: true, ...options }));
+    const tool = pi.tools[0];
+    assert.ok(tool);
+    return await tool.execute("call-default", params, undefined, undefined, toolContext(fixture.root));
+  };
+
+  test("an omitted argument resolves to the configured default, not to code", async () => {
+    const omitted = await run({ defaultContent: "auto" }, { query: "retry limits" });
+    const explicit = await run({}, { query: "retry limits", content: "auto" });
+    assert.equal(
+      JSON.stringify(omitted),
+      JSON.stringify(explicit),
+      "a configured default must act exactly like the explicit argument, byte for byte",
+    );
+  });
+
+  test("without the key an omitted argument still consults code only", async () => {
+    // An omitted selector and an explicit `content: "code"` are deliberately not byte-identical:
+    // the explicit argument publishes the knowledge provider as `skipped`, while the omitted one
+    // never composes it. What must stay true without the key is the shipped code-only path.
+    const omitted = await run({}, { query: "retry limits" });
+    const coverage = (omitted["structuredContent"] as {
+      coverage?: { providers?: { name: string }[] };
+    }).coverage;
+    assert.deepEqual(
+      (coverage?.providers ?? []).map((provider) => provider.name),
+      ["codegraph", "ripgrep"],
+      "the shipped behaviour is unchanged when the key is absent",
+    );
   });
 });

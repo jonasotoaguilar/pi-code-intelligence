@@ -6,6 +6,7 @@ import {
   ExploreInputSchema,
   ExploreResultSchema,
   exploreToolSurface,
+  type ExploreContent,
   type ExploreInput,
   type ExploreInputWithContent,
   type ExploreResult,
@@ -47,6 +48,11 @@ export interface ExploreToolDeps {
    * unexpected `content` argument is ignored, so no provider and no result byte changes.
    */
   knowledgeRetrieval?: boolean;
+  /**
+   * What an omitted `content` argument resolves to while `knowledgeRetrieval` is on. Absent keeps the
+   * historical behaviour: the routing restricts evidence to code.
+   */
+  defaultContent?: ExploreContent;
   /** Providers for one call, used only when the composition supplies no `authorization`. */
   providers?(): ExploreProviderBundle;
   /** Canonical workspace of the call cwd. */
@@ -331,7 +337,10 @@ export function createExploreTool(
         : bundle;
     // The selector exists only while the flag that registered this tool is on: a `content` argument
     // that reaches a flag-off registration is ignored instead of narrowing the shipped call.
-    const content = deps.knowledgeRetrieval === true ? (params as ExploreInputWithContent).content : undefined;
+    const content =
+      deps.knowledgeRetrieval === true
+        ? ((params as ExploreInputWithContent).content ?? deps.defaultContent)
+        : undefined;
     try {
       return await retrieveExploration(
         {

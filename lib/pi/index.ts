@@ -704,6 +704,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           telemetry: () => box.state.telemetry,
           // The selector is part of this tool's own registration, so it is decided here.
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+          defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }
       if (box.state.config.prompts.enabled && !promptHookRegistered) {
