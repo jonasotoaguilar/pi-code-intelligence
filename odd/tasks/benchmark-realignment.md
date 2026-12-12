@@ -75,7 +75,7 @@ something to measure.
 |---|---|---|---|---|
 | T1 | Exclude `docs/research/` from version control and verify it | S5 | parent | |
 | ~~T2~~ | ~~Per-arm host, so the baseline can be gentle-shell~~ | ~~S1~~ | dropped | |
-| T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | |
+| T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | `86ad718` |
 | T4 | Size tiers on tasks, and a per-tier rollup of cost, turns, tokens and wall time | S2,S3,S4 | parent | |
 | T5 | Detection suite: planted bugs/vulnerabilities in a cloned repo, scored on found/not found and on efficiency | S4,S6 | parent | |
 | T6 | Design and test a fix for "the agent does not use `explore`" (task shape, first-call nudge, tool surface), measured against gentle-shell | S7 | parent | |
@@ -156,3 +156,13 @@ tarea, o mejorar analisis de tarea/resultado. Son diferentes frentes dd mejora"
 from it: build the repository cache and graded tasks first (T3, T4), because without tasks that bare
 Pi struggles with, no front can move; then the detection suite (T5) and the `explore` usage fix (T6),
 each measured on the front it claims.
+
+**T3 outcome.** `benchmarks/repos/cache.ts` materializes `{url, commit}` into an XDG cache outside the
+package: clone once, check out the pinned commit, reuse afterwards without touching the network. A
+commit the remote does not have is a hard error, never a silent fall back to `HEAD`, because a task
+measured at another commit is another task. Six cases build their own local git repositories, so the
+suite needs no network, and the boundaries check stays at 0 violations (335 files).
+
+**Slice boundary (2026-12-12).** The audit and this cache are ~406 authored lines across three
+commits: the doc PR (#47) and `feat/repo-cache` (`86ad718`) which is stacked on it. The graded task
+sets, the detection suite and the `explore` fix are the next slice, not a continuation of this one.
