@@ -1,0 +1,13 @@
+diff --git a/lib/view.js b/lib/view.js
+index d66b4a2d..9d87830a 100644
+--- a/lib/view.js
++++ b/lib/view.js
+@@ -111,7 +111,7 @@ View.prototype.lookup = function lookup(name) {
+     var root = roots[i];
+ 
+     // resolve the path
+-    var loc = resolve(root, name);
++    var loc = resolve(name, root);
+     var dir = dirname(loc);
+     var file = basename(loc);
+ 

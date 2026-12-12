@@ -25,6 +25,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** The committed fixture, as plain files. It is test data, not package code. */
 export const FIXTURE_DIR = resolve(HERE, "fixtures", "agents-repo");
+/** Committed corpus assets, such as the patches that plant a defect. */
+const CORPUS_DIR = resolve(HERE, "corpus");
 
 const GIT_TIMEOUT_MS = 60_000;
 const runner = createCommandRunner();
@@ -122,6 +124,19 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
  * The workspace a task asks for. A task names at most one source; naming two would measure a tree
  * that matches neither its prompt nor its gold.
  */
+/**
+ * Apply a task's planted defect to a materialized worktree. It is a normal `git apply` of a committed
+ * patch, so the defect is real code: the probe can assert where it is, and the agent sees a repository
+ * that looks ordinary.
+ */
+export async function plantDefect(root: string, patch: string): Promise<void> {
+  const file = join(CORPUS_DIR, "patches", patch);
+  if (!existsSync(file)) {
+    throw new Error(`planted patch not found: ${patch}`);
+  }
+  await gitOrThrow(root, ["apply", "--verbose", file]);
+}
+
 export async function materializeWorkspace(
   task: Pick<AgentTask, "fixture" | "repo"> | undefined,
 ): Promise<MaterializedFixture> {
