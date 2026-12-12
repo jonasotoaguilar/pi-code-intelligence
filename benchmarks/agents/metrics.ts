@@ -39,6 +39,20 @@ interface UsageAccumulator {
   reported: boolean;
 }
 
+/**
+ * The repository-relative path a tool call asked for, when it asked for one. `read`, `write` and
+ * `edit` carry it as `path`; a call that names no file is not a file read and adds nothing.
+ */
+function pathArgument(args: unknown): string | undefined {
+  const object = objectAt(args);
+  const path = object === undefined ? undefined : stringAt(object["path"]);
+  if (path === undefined || path.length === 0) {
+    return undefined;
+  }
+  const normalized = path.replace(/^\.\//, "").replace(/\/+/g, "/");
+  return normalized.startsWith("/") ? undefined : normalized;
+}
+
 function numberAt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -131,6 +145,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     reported: false,
   };
   const toolCallsByName: Record<string, number> = {};
+  const filesRead = new Set<string>();
   let turns = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
@@ -147,6 +162,13 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       case "tool_execution_start": {
         const toolName = stringAt(record["toolName"]) ?? "unknown";
         toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
+        // Exploration quality is not how many times a file was opened but how many distinct files
+        // were needed: two arms can both fail on turns and differ entirely on whether they read two
+        // files or twenty. The path is whatever the tool was asked for, normalised to the worktree.
+        const argumentPath = pathArgument(record["args"]);
+        if (argumentPath !== undefined) {
+          filesRead.add(argumentPath);
+        }
         if (stringAt(record["parentToolCallId"]) === undefined) {
           directToolCalls += 1;
         } else {
@@ -203,6 +225,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
     indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
+    filesRead: [...filesRead].sort(),
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,

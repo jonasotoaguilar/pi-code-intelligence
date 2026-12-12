@@ -199,6 +199,11 @@ export interface CellMetrics {
    */
   readonly indexPrepMs: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
+  /**
+   * Distinct repository-relative paths the cell named in a tool call, sorted. Exploration quality is
+   * the difference between reading two files and reading twenty, which no per-tool count shows.
+   */
+  readonly filesRead: readonly string[];
   readonly usage: TokenUsage;
   readonly usageSource: UsageSource;
   readonly costSource: CostSource;
