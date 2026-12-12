@@ -75,7 +75,7 @@ something to measure.
 |---|---|---|---|---|
 | T1 | Exclude `docs/research/` from version control and verify it | S5 | parent | |
 | ~~T2~~ | ~~Per-arm host, so the baseline can be gentle-shell~~ | ~~S1~~ | dropped | |
-| T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | |
+| T3 | Repository cache: clone on demand into a reusable local path outside the repository | S6 | parent | `86ad718` |
 | T4 | Size tiers on tasks, and a per-tier rollup of cost, turns, tokens and wall time | S2,S3,S4 | parent | |
 | T5 | Detection suite: planted bugs/vulnerabilities in a cloned repo, scored on found/not found and on efficiency | S4,S6 | parent | |
 | T6 | Design and test a fix for "the agent does not use `explore`" (task shape, first-call nudge, tool surface), measured against gentle-shell | S7 | parent | |
@@ -156,3 +156,47 @@ tarea, o mejorar analisis de tarea/resultado. Son diferentes frentes dd mejora"
 from it: build the repository cache and graded tasks first (T3, T4), because without tasks that bare
 Pi struggles with, no front can move; then the detection suite (T5) and the `explore` usage fix (T6),
 each measured on the front it claims.
+
+**T3 outcome.** `benchmarks/repos/cache.ts` materializes `{url, commit}` into an XDG cache outside the
+package: clone once, check out the pinned commit, reuse afterwards without touching the network. A
+commit the remote does not have is a hard error, never a silent fall back to `HEAD`, because a task
+measured at another commit is another task. Six cases build their own local git repositories, so the
+suite needs no network, and the boundaries check stays at 0 violations (335 files).
+
+**Slice boundary (2026-12-12).** The audit and this cache are ~406 authored lines across three
+commits: the doc PR (#47) and `feat/repo-cache` (`86ad718`) which is stacked on it. The graded task
+sets, the detection suite and the `explore` fix are the next slice, not a continuation of this one.
+
+## Task design: repositories, tiers and fronts (T4/T5)
+
+Four remotes, one per tier, all reachable and pinned (2026-12-12). The cache in T3 resolves the pin;
+a task never names a branch.
+
+| Tier | Remote | Pinned commit |
+|---|---|---|
+| small | `expressjs/express` | `43fca52d28a422c8be48fd489cbd4f2d6152bab6` |
+| medium | `fastify/fastify` | `979444f67fc5fc206d9c738e2ab6a3c65c36d56a` |
+| large | `honojs/hono` | `f6e5ce1473781ffa1fa245c78c4767a78988515c` |
+| vulnerable | `OWASP/NodeGoat` | `c5cb68a7084e4ae7dcc60e6a98768720a81841e8` |
+
+Task shapes, one per front, so a run can report a number per front instead of a single score:
+
+| Front | What the task asks | How the cell is scored | Which tier |
+|---|---|---|---|
+| Exploration | "Where is X handled and what else calls it?" | exact set of paths/symbols found (`deepEqual`, as today), plus turns and wall time | small, medium, large |
+| Implementation | "Add behaviour Y" against a written spec | the repository's own tests for that module | small, medium |
+| Verification | "This repo has a planted defect: find it" | the file, the line range and the defect class; a wrong-but-plausible answer scores zero | vulnerable |
+
+Why these four: `express` is small enough that `grep` can brute-force it (so it measures when the
+tool is *not* needed and must not be slower), `fastify` and `hono` are large enough that a targeted
+retrieval call should beat scanning, and `NodeGoat` ships defects on purpose, which is the
+"mejor análisis de tarea/resultado" front the owner named.
+
+Honest limits recorded with the design:
+
+- A pinned commit means the corpus ages; refreshing a pin is a corpus change, not a knob.
+- The three fronts do not share a score. A run reports turns, wall time, cost, tokens and outcome
+  per tier and per front; no single "improvement" number is invented.
+- `NodeGoat`'s defects are public, so a model may know them from training data. The cell records the
+  answer path, and a detected defect with no retrieval and no file read is reported as suspicious
+  rather than as a win.
