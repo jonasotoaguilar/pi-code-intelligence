@@ -11,7 +11,7 @@ S2. "Mismo presupuesto" means the envelope already recorded for a pilot run: abo
 5 USD per run, whichever hits first, enforced by the runner's own guards and never exceeded. A suite
 whose plan needs more cells than the attempt cap is refused, not granted a larger cap.
 
-S3. B03a is exactly [BENCHMARKS §10.2](../docs/BENCHMARKS.md): four policies K0 (current `explore`,
+S3. B03a is exactly [BENCHMARKS §10.2](../../docs/BENCHMARKS.md): four policies K0 (current `explore`,
 code only), K1 (explicit content selection, default `code`), K2 (adaptive `auto`), K3 (always all
 eligible kinds) over the same 12 tasks across the §10.1 fixture classes, one repetition, arm order
 rotated, model, reasoning setting, prompts, other tools, timeouts and output budgets held constant.
@@ -19,7 +19,7 @@ Correctness comes from deterministic acceptance checks and an independent check 
 change, never from model self-report. §10.3 thresholds and decision rules were pre-registered and
 are applied as written.
 
-S4. B02 is the interface microbench of [BENCHMARKS §2](../docs/BENCHMARKS.md) and §3: tool
+S4. B02 is the interface microbench of [BENCHMARKS §2](../../docs/BENCHMARKS.md) and §3: tool
 selection, argument validity, and output/delta comprehension measured separately from task quality,
 on variants that this package can actually ship (a description rewrite, a compact output, a delta),
 not on seams it does not have.
@@ -49,3 +49,26 @@ L1 (owner, verbatim): "Para las demás mismo presupuesto, lo apruebo. Continua."
 L2 (agent, decision): the K policies are a second suite rather than four more arms in `ARMS`,
 because adding them to the existing arm list would silently double the 16-task pilot to 128 cells
 and change the meaning of every recorded B03 number.
+
+L3 (agent, decision, superseding the arm count in S3): §10.2 asks for four policies, but only two
+can be applied from a cell. An omitted `content` selector resolves to `code` inside
+`lib/intelligence/retrieval/routing.ts`, compiled in, with no configuration key that changes it, so
+K2 (`auto` as the default) would need a product default change and K3 (`all` on every call) would
+measure an argument-rewriting wrapper instead of the policy. The suite therefore runs K0 and K1 (24
+cells) and every plan prints the two policies it does not measure with their reason. The attempt cap
+was not raised to fit 48 cells: a cap exists to bound spend and is not a target to reach. B03a as
+recorded can therefore answer "does publishing the selector help" and cannot answer §10.3's `auto`
+promotion rule, which stays unanswerable until a configuration key for the default content mode
+exists.
+
+L4 (agent, decision): slice boundaries on `phase/evaluation-pilots`: slice 1 `5ad0cfa` is the
+non-code suite, the K policies and the twelve tasks; slice 2 is the interface microbench; slice 3 is
+the two records and the plan rows.
+
+L5 (agent, evidence): both pilots ran on 2026-12-11 within the caps, $0.05449 (non-code, 24 cells,
+23 verified) and $0.01418 (interface, 40 cells, 14 observed). Neither produced a comparison: B03a
+lost two of its four policies to a compiled default, and B02 lost its only alternative because the
+description-rewrite carrier's probe tool reached the model's declaration set despite being declared
+hidden, so all 20 I1 cells refused themselves at zero cost. Two defects on the bench's own side were
+found by running it and are recorded rather than smoothed over: no per-cell evidence recall for
+§10.2, and a prompt set that is broader than a first-call budget.
