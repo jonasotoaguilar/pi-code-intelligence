@@ -78,6 +78,32 @@ function withoutExitStatus(text: string): { body: string; status?: string } {
 	return { body: text.slice(0, index), status: text.slice(index + EXIT_STATUS.length) };
 }
 
+/**
+ * Whether the `abort` fixture's log is consistent with a run that never finished.
+ *
+ * The fixture prints `begin`, appends `half` to `abort.log` and then sleeps five seconds, so the
+ * abort — which the host delivers asynchronously — can land before that append. Both points prove
+ * the command did not finish, because finishing needs the sleep and the final `printf end`. Pinning
+ * the exact bytes made this case fail on a loaded CI runner while the host behaved correctly.
+ */
+function abortWriteIsLegitimate(text: string | undefined): boolean {
+	return text === undefined || text === "" || text === "half\n";
+}
+
+describe("the abort tolerance still rejects a wrong capture", () => {
+	it("accepts every point at which the abort can legitimately land", () => {
+		assert.equal(abortWriteIsLegitimate(undefined), true, "the abort landed before the append");
+		assert.equal(abortWriteIsLegitimate(""), true, "the file exists but nothing was written");
+		assert.equal(abortWriteIsLegitimate("half\n"), true, "the abort landed during the sleep");
+	});
+
+	it("rejects a log that shows the command went further than an abort allows", () => {
+		for (const wrong of ["half\nhalf\n", "end\n", "half\nend\n", "begin\n"]) {
+			assert.equal(abortWriteIsLegitimate(wrong), false, `must reject ${JSON.stringify(wrong)}`);
+		}
+	});
+});
+
 describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined ? "" : ` (pi ${version})`}`, { skip: unavailable }, () => {
 	for (const fixture of FIXTURES) {
 		it(
@@ -312,7 +338,10 @@ describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined 
 								run.records.some((record) => record.event === "abort_requested"),
 								"the abort was requested after the command started",
 							);
-							assert.equal(fileAt(run.piTree, "abort.log")?.text, "half\n", "the command was interrupted before it finished");
+							assert.ok(
+								abortWriteIsLegitimate(fileAt(run.piTree, "abort.log")?.text),
+								`an interrupted command wrote at most its first marker, saw ${JSON.stringify(fileAt(run.piTree, "abort.log")?.text)}`,
+							);
 							break;
 						}
 						case "parallel-a": {
