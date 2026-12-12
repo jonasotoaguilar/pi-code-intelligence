@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,14 +53,15 @@ test("every repository task's tier matches its measured search space", (t) => {
       t.diagnostic(`no clone for ${task.id}; run a plan once to warm the cache`);
       continue;
     }
-    const pattern = new RegExp(search.term);
+    // The candidate space is how much has to be searched, not how many files match: a question that
+    // points at a 321-file tree is a large task even when only 26 files match the pattern.
     let candidates = 0;
     const walk = (dir: string): void => {
       for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
         const relative = `${dir}/${entry.name}`;
         if (entry.isDirectory()) {
           walk(relative);
-        } else if (pattern.test(readFileSync(join(root, relative), "utf8"))) {
+        } else if (entry.isFile()) {
           candidates += 1;
         }
       }

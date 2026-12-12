@@ -63,6 +63,45 @@ export const HONO_MIDDLEWARE_UPWARD_IMPORTS = ["src/middleware/basic-auth/index.
 /** Hop 2 on the large tier: locate the definition, then everything in one subtree that imports it. */
 export const HONO_CONTEXT_IMPORTERS = ["src/middleware/basic-auth/index.ts", "src/middleware/bearer-auth/index.ts", "src/middleware/body-limit/index.ts", "src/middleware/cache/index.ts", "src/middleware/combine/index.ts", "src/middleware/context-storage/index.ts", "src/middleware/cors/index.ts", "src/middleware/csrf/index.ts", "src/middleware/jsx-renderer/index.ts", "src/middleware/jwk/jwk.ts", "src/middleware/jwt/jwt.ts", "src/middleware/language/language.ts", "src/middleware/method-not-allowed/index.ts", "src/middleware/method-override/index.ts", "src/middleware/mount/index.ts", "src/middleware/request-id/request-id.ts", "src/middleware/secure-headers/secure-headers.ts", "src/middleware/serve-static/index.ts", "src/middleware/timeout/index.ts", "src/middleware/timing/timing.ts"] as const;
 
+export const NEST = {
+  url: "https://github.com/nestjs/nest",
+  commit: "f4ec6fd9ff3881a2d8cc724b1c99de6be27048d3",
+} as const;
+
+/**
+ * Third large-tier task, on a second large repository, to confirm the large-tier direction instead of
+ * re-measuring the same tree. Computed inside the clone by listing the files that import the helpers
+ * module relatively and then dropping the test files: 26 of 321 TypeScript files under packages/core.
+ */
+export const NEST_HELPERS_IMPORTERS = [
+  "packages/core/adapters/http-adapter.ts",
+  "packages/core/discovery/discovery-service.ts",
+  "packages/core/exceptions/base-exception-filter-context.ts",
+  "packages/core/exceptions/base-exception-filter.ts",
+  "packages/core/guards/guards-consumer.ts",
+  "packages/core/guards/guards-context-creator.ts",
+  "packages/core/helpers/external-proxy.ts",
+  "packages/core/injector/injector.ts",
+  "packages/core/injector/instance-loader.ts",
+  "packages/core/injector/instance-wrapper.ts",
+  "packages/core/injector/internal-providers-storage.ts",
+  "packages/core/injector/lazy-module-loader/lazy-module-loader.ts",
+  "packages/core/injector/module-ref.ts",
+  "packages/core/injector/module.ts",
+  "packages/core/inspector/serialized-graph.ts",
+  "packages/core/interceptors/interceptors-consumer.ts",
+  "packages/core/interceptors/interceptors-context-creator.ts",
+  "packages/core/middleware/container.ts",
+  "packages/core/middleware/middleware-module.ts",
+  "packages/core/pipes/pipes-consumer.ts",
+  "packages/core/pipes/pipes-context-creator.ts",
+  "packages/core/router/route-params-factory.ts",
+  "packages/core/router/router-execution-context.ts",
+  "packages/core/router/router-explorer.ts",
+  "packages/core/router/router-proxy.ts",
+  "packages/core/router/routes-resolver.ts",
+] as const;
+
 export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-fastify-planted-reply-guard",
@@ -235,6 +274,29 @@ export const REPO_TASKS: readonly AgentTask[] = [
     tier: "large",
     front: "exploration",
     search: { directory: "src", term: "export class Context", hops: 2, ambiguous: false },
+  },
+  {
+    id: "repo-nest-helpers-importers",
+    taskClass: "caller-impact",
+    title: "Which core modules depend on the helpers module",
+    prompt: [
+      "You are working inside a copy of the Nest repository. Work only inside it.",
+      "",
+      "Which non-test files under `packages/core/` import the helpers module with a relative path that",
+      "ends in `../helpers`? Test files (`*.spec.ts`) do not count.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"files": ["<every matching file, repository-relative, sorted>"]}',
+      "",
+      "`files` lists the matching files and nothing else.",
+      "Do not change any other file. Turn limit: 15 turns. Time limit: 8 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 15, wallTimeMs: 480_000 },
+    verifier: { probe: "repo-nest-helpers.test.ts", protectedPaths: PROTECT_ALL },
+    repo: NEST,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "packages/core", term: "from '\\.\\./helpers", hops: 1, ambiguous: false },
   },
 ]
 
