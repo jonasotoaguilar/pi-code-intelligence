@@ -80,6 +80,7 @@ something to measure.
 | T5 | Detection suite: planted bugs/vulnerabilities in a cloned repo, scored on found/not found and on efficiency | S4,S6 | parent | |
 | T6 | Design and test a fix for "the agent does not use `explore`" (task shape, first-call nudge, tool surface), measured against gentle-shell | S7 | parent | |
 | T7 | Run the realigned pilot and report per tier and per front | S2,S3,S4 | parent | |
+| T8 | Author the graded repository task set and a `repos` suite: three tasks on `expressjs/express` at the pinned commit (exploration, implementation, verification) with exact gold, then plan 3 tasks x 2 arms | S4,S6 | worker | |
 
 ## Log
 
@@ -207,3 +208,28 @@ Honest limits recorded with the design:
 cells, verified, failed, turns, wall time, cost, tokens in/out/cache and the tool mix. A task that
 declares neither is counted as `unclassified` rather than dropped, so the entries always add up to
 the run. Three cases cover the sums, the unclassified bucket and an empty run.
+
+**T8 outcome (first vertical slice, measured).** One task on `expressjs/express` at the pinned commit,
+front `exploration`, tier `small`, arms A (bare Pi) and C (bare Pi + this package): **2 cells, 2
+verified, $0.002155**.
+
+| Arm | Verified | Turns | Wall time | Cost | Tools | Tokens in/out/cache |
+|---|---|---|---|---|---|---|
+| A (bare Pi) | pass | 4 | 8.0 s | $0.001011 | bash 2, write 1 | 4 982 / 379 / 12 032 |
+| C (this package) | pass | 5 | 9.6 s | $0.001145 | bash 3, write 1 | 5 577 / 427 / 17 280 |
+
+`rollup: {"small/exploration": cells 2, verified 2, turns 9, wall 17.6 s, cost $0.002155}`.
+
+**The package wins nothing here**: one more turn, 1.6 s slower, 14% more expensive, and `explore` was
+not called at all. That is the honest first number on a real repository, and it is the baseline for
+the next step rather than a failure of the harness — the plumbing (cache, workspace, verifier,
+rollup) now works end to end and can measure a win as easily as a loss.
+
+Two verifier defects were found and fixed by this slice, both of which would have reported every
+repository task as a changed tree before the agent did anything: the harness's own `.pilot-verify/`
+probe directory and the task's declared `answer.json` were counted as agent changes.
+
+**Not implemented, and why** (recorded rather than faked): the `implementation` front needs the
+repository's own test runner and installed dependencies inside the verifier, which the current
+`node --test` probe cannot provide; the `verification` front needs a planted defect the workspace
+applies, and the workspace has no patch step yet.

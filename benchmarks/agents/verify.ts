@@ -22,10 +22,18 @@ const MAX_REPORTED_CHANGES = 10;
 
 /** Directory created inside the worktree for the probe; removed before verification returns. */
 export const PROBE_DIRECTORY = ".pilot-verify";
+/** The answer file an answer-style task writes at the worktree root. */
+const ANSWER_FILE = "answer.json";
 
 function listFiles(directory: string, prefix = ""): string[] {
   const files: string[] = [];
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    // Two root entries are the harness's, not the agent's: the probe the verifier copies in, and
+    // `answer.json`, which is the declared deliverable of an answer-style task. Counting either
+    // would report every repository task as a changed tree.
+    if (prefix.length === 0 && (entry.name === PROBE_DIRECTORY || entry.name === ANSWER_FILE)) {
+      continue;
+    }
     const next = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
       files.push(...listFiles(join(directory, entry.name), next));

@@ -1,5 +1,6 @@
-import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS } from "./arms.ts";
+import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, armById } from "./arms.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
 
@@ -35,11 +36,18 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     tasks: NON_CODE_TASKS,
     arms: MEASURABLE_K_ARMS,
   },
+  repos: {
+    name: "repos",
+    planLabel: "Repository pilot plan",
+    tasks: REPO_TASKS,
+    // Bare Pi against bare Pi plus this package: the comparison the owner asked for.
+    arms: [armById("A"), armById("C")],
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {

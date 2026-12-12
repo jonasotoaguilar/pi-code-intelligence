@@ -19,6 +19,7 @@ import {
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
 import { rollupByTierAndFront } from "./rollup.ts";
 import { assertTempPath, materializeWorkspace, prepareCodegraphIndex } from "./workspace.ts";
+import { ensureRepository } from "../repos/cache.ts";
 import { verifyTask } from "./verify.ts";
 import type {
   AgentTask,
@@ -822,7 +823,15 @@ export function createLiveDependencies(): PilotDependencies {
     launch: spawnRpcChild,
     indexPrep: (worktree) => prepareCodegraphIndex(worktree),
     verify: (task, worktree) =>
-      task.fixture === "non-code" ? verifyNonCodeTask({ task, worktree }) : verifyTask({ task, worktree }),
+      task.fixture === "non-code"
+        ? verifyNonCodeTask({ task, worktree })
+        : // A repository task is compared against the clone at its pinned commit, never against a
+          // shipped fixture: the fixture would report every file as changed.
+          verifyTask({
+            task,
+            worktree,
+            ...(task.repo === undefined ? {} : { fixtureDir: ensureRepository(task.repo).path }),
+          }),
   };
 }
 
