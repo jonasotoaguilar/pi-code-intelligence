@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { ARMS, K_ARM_REFUSALS, K_ARMS, MEASURABLE_K_ARMS, armById } from "../../../../benchmarks/agents/arms.ts";
+import {
+	ARMS,
+	K_ARM_REFUSALS,
+	K_ARMS,
+	MEASURABLE_K_ARMS,
+	armById,
+	featureLayerForArm,
+} from "../../../../benchmarks/agents/arms.ts";
 import { NON_CODE_TASKS } from "../../../../benchmarks/agents/corpus/non-code/tasks.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 import { SUITES, buildPlan, formatPlan } from "../../../../benchmarks/agents/plan.ts";
@@ -100,8 +107,8 @@ test("the registry is data: two suites, each with its own tasks and arms", () =>
   assert.equal(SUITES.agents.arms, ARMS);
   assert.equal(SUITES["non-code"].tasks, NON_CODE_TASKS);
   assert.equal(SUITES["non-code"].arms, MEASURABLE_K_ARMS);
-  assert.deepEqual(MEASURABLE_K_ARMS.map((arm) => arm.id), ["K0", "K1"], "K2 and K3 cannot be applied by a cell");
-  assert.equal(K_ARMS.length, 4, "the four policies stay declared even when two cannot run");
+  assert.deepEqual(MEASURABLE_K_ARMS.map((arm) => arm.id), ["K0", "K1", "K2", "K3"], "every policy has a knob");
+  assert.equal(K_ARMS.length, 4, "the four policies stay declared");
 });
 
 test("the agents suite still plans 16 x 4 = 64 cells with its own heading", () => {
@@ -122,7 +129,7 @@ test("the agents suite still plans 16 x 4 = 64 cells with its own heading", () =
   );
 });
 
-test("the non-code suite plans only the measurable policies and names the ones it does not measure", () => {
+test("the non-code suite plans every policy, now that each has a knob", () => {
   const plan = buildPlan({
     tasks: SUITES["non-code"].tasks,
     arms: SUITES["non-code"].arms,
@@ -130,10 +137,10 @@ test("the non-code suite plans only the measurable policies and names the ones i
     suite: "non-code",
   });
   assert.equal(NON_CODE_TASKS.length, 12);
-  assert.equal(plan.cells.length, 24);
+  assert.equal(plan.cells.length, 48);
   assert.deepEqual(
     [...new Set(plan.cells.map((cell) => cell.armId))].sort(),
-    ["K0", "K1"],
+    ["K0", "K1", "K2", "K3"],
   );
   const lines = formatPlan(plan, {
     allowed: true,
@@ -143,12 +150,12 @@ test("the non-code suite plans only the measurable policies and names the ones i
     budgetUsd: undefined,
     budgetTokens: undefined,
   });
-  assert.equal(lines[0], "Non-code pilot plan (B03a): 12 tasks x 2 arms = 24 cells, one run per cell");
-  assert.ok(lines.includes("estimated attempts: 24"), lines.join("\n"));
+  assert.equal(lines[0], "Non-code pilot plan (B03a): 12 tasks x 4 arms = 48 cells, one run per cell");
+  assert.ok(lines.includes("estimated attempts: 48"), lines.join("\n"));
   for (const refusal of K_ARM_REFUSALS) {
     assert.ok(lines.includes(refusal), `the plan states what it does not measure: ${refusal}`);
   }
-  assert.equal(K_ARM_REFUSALS.length, 2, "K2 and K3 are refused, with their reason");
+  assert.equal(K_ARM_REFUSALS.length, 0, "nothing is refused now that the default has a key");
   for (const task of NON_CODE_TASKS) {
     assert.ok(lines.some((line) => line.includes(task.id)), `plan lists ${task.id}`);
   }
@@ -165,10 +172,11 @@ test("the dry run prints the chosen suite's counts and launches nothing", async 
   });
   assert.equal(exitCode, 0, lines.join("\n"));
   assert.equal(nonCode.launches.length, 0);
-  assert.ok(lines.join("\n").includes("12 tasks x 2 arms = 24 cells"), lines.join("\n"));
-  assert.ok(
-    lines.join("\n").includes("not measured: arm K2"),
-    `the dry run states the policy it cannot measure: ${lines.join("\n")}`,
+  assert.ok(lines.join("\n").includes("12 tasks x 4 arms = 48 cells"), lines.join("\n"));
+  assert.equal(
+    lines.join("\n").includes("not measured: arm"),
+    false,
+    `nothing is skipped: ${lines.join("\n")}`,
   );
 
   const agents = harness();
@@ -182,6 +190,30 @@ test("the dry run prints the chosen suite's counts and launches nothing", async 
   assert.equal(agentExit, 0, agentLines.join("\n"));
   assert.equal(agents.launches.length, 0);
   assert.ok(agentLines.join("\n").includes("16 tasks x 4 arms = 64 cells"), agentLines.join("\n"));
+});
+
+test("--arms narrows the plan to the arms asked for, and never widens it", async () => {
+  const lines: string[] = [];
+  const fake = harness();
+  const exitCode = await main(["--dry-run", "--suite", "non-code", "--arms", "K2,K3", "--model", MODEL], {
+    env: {},
+    deps: fake.deps,
+    write: (line) => lines.push(line),
+    writeError: (line) => lines.push(line),
+  });
+  assert.equal(exitCode, 0, lines.join("\n"));
+  assert.ok(lines.join("\n").includes("12 tasks x 2 arms = 24 cells"), lines.join("\n"));
+  assert.equal(fake.launches.length, 0, "a dry run launches nothing");
+
+  const refused: string[] = [];
+  const unknown = await main(["--dry-run", "--suite", "non-code", "--arms", "K9", "--model", MODEL], {
+    env: {},
+    deps: harness().deps,
+    write: (line) => refused.push(line),
+    writeError: (line) => refused.push(line),
+  });
+  assert.equal(unknown, 2, "an unknown arm is refused instead of skipped");
+  assert.match(refused.join("\n"), /unknown arm K9 for suite "non-code"; known: K0, K1, K2, K3/);
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {
@@ -242,7 +274,7 @@ test("every K arm states in its own data which content selector it sets", () => 
   assert.deepEqual(selectors, ["code", "code", "auto", "all"]);
   assert.deepEqual(
     K_ARMS.map((arm) => arm.contentPolicy?.appliedBy),
-    ["feature-flag", "tool-default", "unsettable", "unsettable"],
+    ["feature-flag", "tool-default", "config-key", "config-key"],
   );
   for (const arm of K_ARMS) {
     assert.ok(arm.tools.includes("explore"), `${arm.id} uses explore`);
@@ -259,32 +291,27 @@ test("every K arm states in its own data which content selector it sets", () => 
   }
 });
 
-test("the arm that cannot apply its policy is refused instead of measured as another arm", async (t) => {
+test("the arms that set a default write it into their own configuration layer", () => {
   for (const id of ["K2", "K3"] as const) {
     const arm = K_ARMS.find((candidate) => candidate.id === id);
     assert.ok(arm);
-    const fake = harness();
-    const dir = outDir();
-    const plan = buildPlan({ tasks: [firstTask(NON_CODE_TASKS)], arms: [arm], model: MODEL, suite: "non-code" });
-    const summary = await runPilot(pilotOptions(plan, dir), fake.deps);
-    const [cell] = summary.cells;
-    assert.ok(cell !== undefined, `${id} produced a cell`);
-    await t.test(`${id} is an error cell`, () => {
-      assert.equal(cell.outcome, "error");
-      assert.equal(cell.armId, id);
-      assert.ok(
-        cell.errors.some((error) => /selector|content/i.test(error)),
-        `${id}: ${cell.errors.join(" | ")}`,
-      );
-      assert.equal(fake.launches.length, 0, `${id} never started a host`);
-      assert.equal(fake.prepared.length, 0, `${id} never materialized a worktree`);
-    });
-    rmSync(dir, { recursive: true, force: true });
+    const layer = featureLayerForArm(arm);
+    assert.equal(layer.explore?.defaultContent, arm.contentPolicy?.selector, `${id} writes its own selector`);
+    assert.equal(layer.features?.knowledgeRetrieval, true, `${id} publishes the selector too`);
+  }
+  for (const id of ["K0", "K1"] as const) {
+    const arm = K_ARMS.find((candidate) => candidate.id === id);
+    assert.ok(arm);
+    assert.equal(
+      featureLayerForArm(arm).explore,
+      undefined,
+      `${id} keeps the shipped default, so its layer stays byte-identical to the recorded runs`,
+    );
   }
 });
 
 test("a K arm whose policy a cell can apply runs as a normal cell", async (t) => {
-  for (const id of ["K0", "K1"] as const) {
+  for (const id of ["K0", "K1", "K2", "K3"] as const) {
     const arm = K_ARMS.find((candidate) => candidate.id === id);
     assert.ok(arm);
     const fake = harness();
@@ -296,12 +323,19 @@ test("a K arm whose policy a cell can apply runs as a normal cell", async (t) =>
     await t.test(`${id} runs and verifies`, () => {
       assert.equal(cell.outcome, "verified-pass", cell.errors.join(" | "));
       assert.equal(fake.launches.length, 1, `${id} started exactly one host`);
-      const config = fake.launches[0]?.agentConfig as { features?: Record<string, unknown> } | undefined;
+      const config = fake.launches[0]?.agentConfig as
+        | { features?: Record<string, unknown>; explore?: { defaultContent?: unknown } }
+        | undefined;
       assert.equal(config?.features?.explore, true, `${id} enables explore`);
       assert.equal(
         config?.features?.knowledgeRetrieval,
-        id === "K1" ? true : undefined,
+        id === "K0" ? undefined : true,
         `${id} writes the flag its policy needs`,
+      );
+      assert.equal(
+        config?.explore?.defaultContent,
+        arm.contentPolicy?.appliedBy === "config-key" ? arm.contentPolicy.selector : undefined,
+        `${id} writes the default exactly when its policy is the default`,
       );
     });
     rmSync(dir, { recursive: true, force: true });

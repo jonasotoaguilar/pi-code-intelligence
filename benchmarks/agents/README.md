@@ -131,16 +131,19 @@ is data on the arm (`contentPolicy`), never prose.
 |---|---|---|---|---|
 | K0 | current `explore`, code only | `code` | `feature-flag` (`features.knowledgeRetrieval` off) | yes |
 | K1 | explicit selection, default `code`, overrides allowed | `code` | `tool-default` (flag on publishes the selector) | yes |
-| K2 | adaptive default `auto` | `auto` | `unsettable` | **no** |
-| K3 | `all` eligible kinds on every call | `all` | `unsettable` | **no** |
+| K2 | adaptive default `auto` | `auto` | `config-key` (`explore.defaultContent: auto`) | yes |
+| K3 | `all` eligible kinds by default | `all` | `config-key` (`explore.defaultContent: all`) | yes |
 
-`content` is a **tool-call argument**: the configuration layer decides only whether the selector is
-published, and an omitted selector is read as `code` inside `lib/intelligence/retrieval/routing.ts`.
-K2 needs that compiled default changed and K3 needs every call rewritten; neither is reachable from
-a cell, and this benchmark does not invent a wrapper extension that would measure a wrapper. Their
-cells therefore abort as `error` before a worktree is prepared, naming the missing knob — a cell that
-measured the wrong policy would be worse than a missing cell. A dry run warns about both, so an
-operator sees it before spending an attempt.
+`content` is still a **tool-call argument**: an arm sets the default an omitted selector resolves to
+(`explore.defaultContent`, shipped as `code`), and a call that passes its own selector still wins —
+that is the product's rule, so the arms measure "the policy a user gets by configuring it", not
+"every call obeys". Before that key existed the default was compiled into
+`lib/intelligence/retrieval/routing.ts`, so K2 and K3 had no cells; they do now, and no arm is
+refused.
+
+Because the four arms are 48 cells together and a recorded cap bounds a run, the runner takes
+`--arms K2,K3` to plan a subset: an arm id the suite does not register is refused by name rather than
+skipped, so a typo cannot silently measure a different set of policies.
 
 ### Corpus, answers and probes
 

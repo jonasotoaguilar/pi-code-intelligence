@@ -49,9 +49,11 @@ export interface ContentPolicy {
   /**
    * `feature-flag` — the arm's own feature flag pins the effective policy with no selector written;
    * `tool-default` — enabling the selector makes the shipped default apply, overrides allowed;
+   * `config-key` — the arm writes `explore.defaultContent`, so an omitted selector resolves to the
+   *   arm's policy; an explicit per-call argument still wins, which is the product's own rule;
    * `unsettable` — no configuration a cell can write reaches this value.
    */
-  readonly appliedBy: "feature-flag" | "tool-default" | "unsettable";
+  readonly appliedBy: "feature-flag" | "tool-default" | "config-key" | "unsettable";
   /** Present exactly when no cell can apply the policy; it names the knob that is missing. */
   readonly requirement?: string;
 }
