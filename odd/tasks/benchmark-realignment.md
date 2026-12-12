@@ -623,3 +623,20 @@ Two corrections, both necessary:
 ties or loses slightly on every task that both arms can finish; and the two tasks where a direction
 appeared reversed under repetition. No default changes, the gates stay off, and the only durable
 outputs are the harness, the seven closed verifier defects and the three falsifications recorded above.
+
+**Nest, three budgets, no cell measures the package (2026-12-12).** The 26-path question failed at 15
+turns (both arms turn-limited) and again at 25 turns (both turn-limited at 26). Narrowed to
+`packages/core/injector` (29 files, 7-path answer, 12-turn budget) it still does not measure: A hit the
+turn limit at 13 turns and C answered wrongly at 12 turns (`verified-fail`, $0.00734).
+
+So enumeration of an exact file set on a deep TypeScript subtree sits at the edge of this model's
+capability in **both** arms, and the nest repository contributes no direction either way. Three budgets
+is enough: the task is dropped from the judgement corpus and kept in the suite only as a capability
+probe, with the numbers above as its record.
+
+**What is left after four runs and 130 cells**: exploration small/medium ties, verification small/medium
+ties, the two large hono tasks flip direction across runs, nest is unmeasurable in both arms. There is no
+front and no tier where this package reliably beats bare Pi on turns, time or cost. The honest report is
+that the package carries an overhead of about one turn at small sizes and no reliable saving anywhere,
+and that the durable value of this work is the harness itself: 8 tasks, 4 repositories, a verifier that
+patched seven real defects, and three falsified directions.
