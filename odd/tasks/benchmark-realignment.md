@@ -437,3 +437,33 @@ the judgement run waits for three repetitions.
 
 **Next**: the same three tasks x 3 repetitions, then the large tier on `hono` where the search space is
 245 files and narrowing has to pay.
+
+**Large tier measured, and it separates (2026-12-12).** 8 cells, 7 verified, 4 tasks x 2 arms.
+
+| Task | Tier | Arm | Outcome | Turns | Wall | Cost | Tools |
+|---|---|---|---|---|---|---|---|
+| express lib-requires | small | A | pass | **4** | 7.4 s | **$0.000851** | bash 2, write 1 |
+| express lib-requires | small | C | pass | 5 | 7.6 s | $0.001083 | bash 3, write 1 |
+| express lib-requires-guided | small | A | pass | 4 | **8.9 s** | $0.001101 | bash 2, write 1 |
+| express lib-requires-guided | small | C | pass | 4 | 10.7 s | **$0.000904** | explore 1, bash 2, write 1 |
+| fastify schema-consumers | medium | A | pass | 5 | 9.5 s | $0.001161 | bash 3, ls 1, write 1 |
+| fastify schema-consumers | medium | C | pass | 5 | **8.4 s** | **$0.001184** | bash 3, write 1 |
+| **hono middleware-upward** | **large** | A | **turn-limit** | **16** | 62.0 s | $0.006152 | bash 14, read 1 |
+| **hono middleware-upward** | **large** | C | **pass** | **7** | **21.8 s** | **$0.003181** | bash 10 |
+
+`rollup`: `small/exploration` 4 cells / 4 ok / 17 turns / 34.6 s / $0.003939;
+`medium/exploration` 2 / 2 / 10 turns / 18.0 s / $0.002345;
+`large/exploration` 2 / **1** / 23 turns / 83.8 s / $0.009333.
+
+**The first separation that is not marginal.** On a 245-file tree with a conjunction over it, bare Pi
+ran out of turns at 16 after 62 s and answered wrong; the package answered correctly in 7 turns, 21.8 s
+and about half the cost. That is 2.3x fewer turns, 2.8x faster and 52% cheaper, on the tier where
+narrowing has to pay — the shape the earlier small-tier cells could not produce.
+
+It is still one cell per arm, so the claim is "worth repeating", not "proven". The next run is the same
+8 cells three times; the medium and small tiers are where the package must *not* lose, and the large
+tier is where it may win.
+
+**Metric limitation recorded**: `filesRead` counts paths carried in tool arguments, so a cell that
+searches with `bash` reports zero. Every cell above is bash-heavy, which makes the metric real but
+narrow: it separates `explore`- and `read`-driven exploration, not shell-driven search.
