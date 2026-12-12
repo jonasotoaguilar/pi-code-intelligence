@@ -601,11 +601,13 @@ export interface MainContext {
 interface ParsedArguments extends LaunchOptions {
   readonly outDir?: string;
   readonly suite?: string;
+  /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
+  readonly arms?: readonly string[];
 }
 
 const USAGE = [
   "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x>",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
@@ -618,6 +620,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let maxAttempts: number | undefined;
   let budgetUsd: number | undefined;
   let budgetTokens: number | undefined;
+  let arms: string[] | undefined;
   let dryRun = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -646,6 +649,21 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         } else {
           outDir = value;
         }
+        index += 1;
+        break;
+      }
+      case "--arms": {
+        if (value === undefined) {
+          return "--arms needs a value";
+        }
+        const ids = value
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0);
+        if (ids.length === 0) {
+          return "--arms needs at least one arm id";
+        }
+        arms = ids;
         index += 1;
         break;
       }
@@ -681,6 +699,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(budgetUsd === undefined ? {} : { budgetUsd }),
     ...(budgetTokens === undefined ? {} : { budgetTokens }),
     ...(outDir === undefined ? {} : { outDir }),
+    ...(arms === undefined ? {} : { arms }),
   };
 }
 
@@ -706,9 +725,25 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     return EXIT_REFUSED;
   }
 
+  // An arm filter narrows the plan; it never widens it. An unknown id is refused instead of being
+  // skipped, so a typo cannot silently measure a different set of policies than the one asked for.
+  const unknownArms = (parsed.arms ?? []).filter((id) => !suite.arms.some((arm) => arm.id === id));
+  if (unknownArms.length > 0) {
+    context.writeError(
+      `unknown arm${unknownArms.length === 1 ? "" : "s"} ${unknownArms.join(", ")} for suite "${suite.name}"; ` +
+        `known: ${suite.arms.map((arm) => arm.id).join(", ")}`,
+    );
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+  const plannedArms =
+    parsed.arms === undefined
+      ? suite.arms
+      : parsed.arms.flatMap((id) => suite.arms.filter((arm) => arm.id === id));
+
   const plan = buildPlan({
     tasks: suite.tasks,
-    arms: suite.arms,
+    arms: plannedArms,
     suite: suite.name,
     model: parsed.model ?? "",
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),

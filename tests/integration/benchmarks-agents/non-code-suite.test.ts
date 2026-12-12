@@ -104,8 +104,11 @@ test("a non-code cell verifies on the non-code fixture and records its named evi
   assert.equal(existsSync(capture.launch.cwd), false, "the cell worktree was removed again");
 });
 
-test("a K arm that cannot apply its policy never starts a host", async (t) => {
+test("a K arm whose policy is the configured default now starts a host", async (t) => {
   requireHost(t);
+  // This test used to assert the opposite: with the default compiled into routing, K2 and K3 were
+  // refused before a worktree was prepared. `explore.defaultContent` removed that refusal, so the
+  // regression it guards is now "the refusal came back".
   for (const id of ["K2", "K3"] as const) {
     const arm = K_ARMS.find((candidate) => candidate.id === id);
     assert.ok(arm);
@@ -123,12 +126,12 @@ test("a K arm that cannot apply its policy never starts a host", async (t) => {
 
     const [cell] = result.summary.cells;
     assert.ok(cell !== undefined);
-    assert.equal(cell.outcome, "error");
     assert.equal(cell.armId, id);
-    assert.ok(
+    assert.equal(
       cell.errors.some((error) => error.includes("content selector")),
-      `${id}: ${cell.errors.join(" | ")}`,
+      false,
+      `${id} is no longer refused: ${cell.errors.join(" | ")}`,
     );
-    assert.equal(result.launches.length, 0, `${id} started no host`);
+    assert.equal(result.launches.length, 1, `${id} starts a host`);
   }
 });

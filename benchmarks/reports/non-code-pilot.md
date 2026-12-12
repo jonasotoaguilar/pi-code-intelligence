@@ -1,5 +1,13 @@
 # Non-code retrieval pilot (B03a, first live run)
 
+
+> **Correction, run 2.** Recomputing these 24 recorded cells gives `backendCalls: 0` and zero
+> `explore` entries in `toolCallsByName`: the agents never called the tool whose policy the arms
+> vary, and solved the tasks with `bash`, `read` and `grep`. The per-arm difference below is
+> therefore about task solving, not retrieval, and it is not evidence for or against any content
+> policy. See [non-code-pilot-2.md](non-code-pilot-2.md), which measured `K2` and `K3` after the
+> configuration key shipped and found the same zero calls.
+
 Status: one live paid screen of the non-code suite. Directional by construction — 12 tasks, one
 repetition — and narrower than [BENCHMARKS §10.2](../../docs/BENCHMARKS.md) asks for, for a reason this
 run makes concrete: two of the four policies it specifies cannot be applied by a cell.
