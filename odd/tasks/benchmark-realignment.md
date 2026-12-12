@@ -548,3 +548,31 @@ pattern-matchable, which may mean this corpus cannot show a retrieval win and a 
 
 **Recorded as the session's honest close**: the harness is real, measured and reproducible; the
 capability it was built to defend has not shown a win.
+
+**Verification medium added; the large tier repeats (2026-12-12).** 42 cells, 41 verified, 7 tasks x 2 arms
+x 3 repetitions.
+
+| Task | Front / tier | A (bare Pi) | C (package) | Outcome |
+|---|---|---|---|---|
+| express lib-requires | exploration / small | 3.7 t · 7.2 s · $0.00101 | **3.3 t · 6.3 s · $0.00079** | C |
+| express guided | exploration / small | **4.0 t · 8.5 s · $0.00104** | 5.3 t · 13.5 s · $0.00110 | A |
+| express planted resolve-order | verification / small | 4.3 t · 7.6 s · $0.00093 | 4.7 t · 8.2 s · $0.00093 | tie |
+| fastify planted reply-guard | **verification / medium** | **5.0 t · 9.7 s · $0.00105** | 6.0 t · 10.3 s · $0.00110 | A |
+| fastify schemas | exploration / medium | **4.3 t · 8.0 s · $0.00103** | 4.7 t · 8.6 s · $0.00103 | A |
+| **hono context-importers** | exploration / large | 7.7 t · 20.7 s · $0.00222 | **5.3 t · 13.9 s · $0.00152** | **C, 31% fewer turns** |
+| **hono middleware-upward** | exploration / large | 9.0 t · 34.7 s · $0.00407 · **2/3** | **6.3 t · 17.6 s · $0.00232 · 3/3** | **C, 30% fewer turns** |
+
+**The pattern holds across two consecutive runs: the package wins only where the search space is
+large.** Both large-tier tasks favour it now — 30-31% fewer turns, 33-49% less wall time, 32-43% cheaper,
+and on the largest task it is also the only arm that verifies every repetition (3/3 against 2/3). On the
+small and medium tiers it ties or loses by about one turn, which is what selecting a tool instead of
+calling `grep` costs.
+
+That is the first directional result this feature has produced that survives repetition, and it is
+consistent with everything measured before it: the value of retrieval appears exactly when the candidate
+set stops fitting in a glance. It is still two tasks on one large repository and one model, so it is a
+direction to confirm — not a promotion. No default changes and the gates stay off.
+
+**Verification front now covers two tiers** (small on express, medium on fastify), both planted by a
+committed patch and both verified by both arms: the front works, and at both sizes it shows the same
+one-turn cost as exploration.
