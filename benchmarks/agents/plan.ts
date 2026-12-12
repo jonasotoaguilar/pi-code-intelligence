@@ -1,4 +1,7 @@
-import type { AgentTask, ArmDefinition, PlannedCell, RunPlan } from "./types.ts";
+import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS } from "./arms.ts";
+import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { TASKS } from "./corpus/tasks.ts";
+import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
 
 /**
  * Plan construction and the live-run launch guard.
@@ -11,12 +14,46 @@ import type { AgentTask, ArmDefinition, PlannedCell, RunPlan } from "./types.ts"
 
 export const APPROVAL_ENV = "PI_CI_PILOT_APPROVED";
 
+/** One suite as data: its tasks, its arms and the heading its dry run prints. */
+export interface PilotSuite {
+  readonly name: SuiteName;
+  readonly tasks: readonly AgentTask[];
+  readonly arms: readonly ArmDefinition[];
+  /** First line of the printed plan; the `agents` value is the one recorded B03 runs used. */
+  readonly planLabel: string;
+}
+
+/**
+ * The suite registry. A suite is a pair of committed corpora, never a branch inside `main`: adding
+ * one cannot change another's tasks, arms, counts or heading.
+ */
+export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
+  agents: { name: "agents", planLabel: "Stage B pilot plan", tasks: TASKS, arms: ARMS },
+  "non-code": {
+    name: "non-code",
+    planLabel: "Non-code pilot plan (B03a)",
+    tasks: NON_CODE_TASKS,
+    arms: MEASURABLE_K_ARMS,
+  },
+};
+
+/** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
+export const DEFAULT_SUITE: SuiteName = "agents";
+export const SUITE_NAMES = ["agents", "non-code"] as const;
+
+/** The named suite, or `undefined` so the caller can refuse it with its own message. */
+export function suiteByName(name: string): PilotSuite | undefined {
+  return (SUITES as Readonly<Record<string, PilotSuite>>)[name];
+}
+
 export interface BuildPlanInput {
   readonly tasks: readonly AgentTask[];
   readonly arms: readonly ArmDefinition[];
   readonly model: string;
   readonly provider?: string;
   readonly thinking?: string;
+  /** Defaults to the `agents` suite, so a plan built without one keeps its old heading. */
+  readonly suite?: SuiteName;
 }
 
 /**
@@ -40,6 +77,7 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     model: input.model,
     ...(input.provider === undefined ? {} : { provider: input.provider }),
     ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
+    suite: input.suite ?? DEFAULT_SUITE,
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -119,6 +157,15 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
       `set ${provider?.envVar ?? ""} to that extension's entry point`
     );
   };
+  // An arm whose content policy no cell can apply is warned about, not hidden: its own cells abort
+  // as `error`, so a dry run is where an operator sees that before spending an attempt on it.
+  const unmeasurable = plan.arms.filter(
+    (arm) => arm.contentPolicy !== undefined && arm.contentPolicy.appliedBy === "unsettable",
+  );
+  const unmeasurableReason = (arm: ArmDefinition): string =>
+    `arm ${arm.id} cannot apply content selector \`${arm.contentPolicy?.selector ?? ""}\`: ` +
+    `${arm.contentPolicy?.requirement ?? "no cell can set it"}; its cells abort instead of ` +
+    "measuring another arm";
 
   if (options.dryRun) {
     if (env[APPROVAL_ENV] !== "1") {
@@ -132,6 +179,9 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     }
     for (const arm of missingExternal) {
       warnings.push(externalReason(arm));
+    }
+    for (const arm of unmeasurable) {
+      warnings.push(unmeasurableReason(arm));
     }
   } else {
     if (env[APPROVAL_ENV] !== "1") {
@@ -161,8 +211,9 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
 /** The dry-run output: cells, their rotated order, the caps and the estimated attempts. */
 export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   const cells = plan.cells.length;
+  const suite = plan.suite === undefined ? SUITES[DEFAULT_SUITE] : SUITES[plan.suite];
   const lines = [
-    `Stage B pilot plan: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`,
+    `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`,
     `model: ${plan.model.trim().length === 0 ? "(unset: --model is required)" : plan.model}`,
     `provider: ${plan.provider ?? "(host default; identical in every arm)"}`,
     `thinking: ${plan.thinking ?? "(host default; identical in every arm)"}`,
@@ -170,6 +221,12 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
     `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)}`,
     "order: rotated per task (every task starts one arm later than the previous one)",
   ];
+  // A plan must say what it did not measure, not only what it did (BENCHMARKS §10.2).
+  if (plan.suite === "non-code") {
+    for (const refusal of K_ARM_REFUSALS) {
+      lines.push(refusal);
+    }
+  }
   for (const [index, cell] of plan.cells.entries()) {
     const arm = plan.arms.find((candidate) => candidate.id === cell.armId);
     lines.push(

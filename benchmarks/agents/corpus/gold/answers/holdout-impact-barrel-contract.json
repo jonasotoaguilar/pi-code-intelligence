@@ -1,0 +1,5 @@
+{
+  "barrelImporters": ["src/telemetry/trace.ts"],
+  "directImporters": ["src/pipeline/registry.ts", "tests/pipeline/stages.test.ts"],
+  "failingTests": ["tests/cli.test.ts", "tests/telemetry/trace.test.ts"]
+}

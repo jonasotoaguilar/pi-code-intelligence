@@ -1,0 +1,5 @@
+{
+  "path": ["src/pipeline/runner.ts", "src/pipeline/registry.ts", "src/pipeline/stages.ts"],
+  "registryFile": "src/pipeline/registry.ts",
+  "dispatchAlias": "runStages"
+}

@@ -1,3 +1,4 @@
+import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
 
 /**
@@ -5,7 +6,10 @@ import type { RpcRecord } from "./rpc.ts";
  * Nothing here reads a file or starts a process.
  */
 
-export type ArmId = "A" | "B" | "C" | "D";
+/** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
+export type SuiteName = "agents" | "non-code";
+
+export type ArmId = "A" | "B" | "C" | "D" | "K0" | "K1" | "K2" | "K3";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -23,6 +27,33 @@ export interface ArmFeatures {
   readonly explore: boolean;
   readonly recall: boolean;
   readonly outputShaping: boolean;
+  /**
+   * The `explore` knowledge flag: it publishes the `content` selector and composes the knowledge
+   * provider. An arm that never measures documentation or configuration leaves it undefined, so
+   * its configuration layer keeps exactly the three gate flags it always wrote.
+   */
+  readonly knowledgeRetrieval?: boolean;
+}
+
+/**
+ * The `explore` content policy one arm stands for (BENCHMARKS §10.2, K0-K3).
+ *
+ * The value is data on the arm, not prose in a README: `selector` says what the arm asks every
+ * call to use, and `appliedBy` says which host-side surface makes it effective inside a cell. A
+ * policy this package cannot set through a cell is declared `unsettable` and its cells abort, so
+ * a cell can never be recorded as if it had measured that policy.
+ */
+export interface ContentPolicy {
+  /** The `explore.content` value the arm pins for every call. */
+  readonly selector: ExploreContent;
+  /**
+   * `feature-flag` — the arm's own feature flag pins the effective policy with no selector written;
+   * `tool-default` — enabling the selector makes the shipped default apply, overrides allowed;
+   * `unsettable` — no configuration a cell can write reaches this value.
+   */
+  readonly appliedBy: "feature-flag" | "tool-default" | "unsettable";
+  /** Present exactly when no cell can apply the policy; it names the knob that is missing. */
+  readonly requirement?: string;
 }
 
 /**
@@ -47,6 +78,8 @@ export interface ArmDefinition {
   /** Tools whose calls reach a retrieval backend; used for the backend-call count. */
   readonly backendTools: readonly string[];
   readonly externalProvider?: ExternalToolProvider;
+  /** Only the non-code suite's K arms carry one; the gate arms measure no content policy. */
+  readonly contentPolicy?: ContentPolicy;
 }
 
 export type TaskClass =
@@ -57,7 +90,14 @@ export type TaskClass =
   | "no-result"
   | "test-failure"
   | "git-history"
-  | "multi-file-refactor";
+  | "multi-file-refactor"
+  // BENCHMARKS §10.2 task classes. Two tasks each in the non-code suite.
+  | "docs-question"
+  | "config-question"
+  | "code-implementation"
+  | "mixed-contract"
+  | "conflicting-evidence"
+  | "multilingual-non-code";
 
 export interface TaskLimits {
   readonly maxTurns: number;
@@ -67,8 +107,14 @@ export interface TaskLimits {
 export interface TaskVerifier {
   /** Probe under `corpus/probes`, copied into the worktree and run with `node --test`. */
   readonly probe: string;
-  /** Fixture paths compared byte for byte before the probe runs. */
+  /**
+   * Fixture paths compared byte for byte before the probe runs. The non-code suite records `"."`:
+   * its verifier compares the whole fixture and allows no change except `answer.json` and the
+   * task's own `editable` files.
+   */
   readonly protectedPaths: readonly string[];
+  /** Non-code tasks: the only fixture files the cell may change besides `answer.json`. */
+  readonly editable?: readonly string[];
 }
 
 export interface AgentTask {
@@ -78,6 +124,8 @@ export interface AgentTask {
   readonly prompt: string;
   readonly limits: TaskLimits;
   readonly verifier: TaskVerifier;
+  /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
+  readonly fixture?: "agents" | "non-code";
 }
 
 export interface PlannedCell {
@@ -91,6 +139,8 @@ export interface RunPlan {
   readonly model: string;
   readonly provider?: string;
   readonly thinking?: string;
+  /** Which suite the plan belongs to; absent reads as the Stage B `agents` suite. */
+  readonly suite?: SuiteName;
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
@@ -152,6 +202,16 @@ export type CellOutcome =
   | "aborted"
   | "error";
 
+/**
+ * What a cell's `answer.json` said it relied on: the documentation files and configuration key
+ * paths it named. Required-document and required-setting recall (§10.2) is scored from this field
+ * and the gold, never from the answer's prose.
+ */
+export interface AnswerEvidence {
+  readonly documents: readonly string[];
+  readonly settings: readonly string[];
+}
+
 export interface CellResult {
   readonly runId: string;
   readonly taskId: string;
@@ -171,6 +231,8 @@ export interface CellResult {
   readonly metrics: CellMetrics;
   readonly verifier: VerifierResult;
   readonly errors: readonly string[];
+  /** Present when the cell's answer named documents or settings; absent means nothing was named. */
+  readonly evidence?: AnswerEvidence;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";

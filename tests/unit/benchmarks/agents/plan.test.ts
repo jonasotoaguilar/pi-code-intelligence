@@ -12,7 +12,7 @@ import {
 } from "../../../../benchmarks/agents/plan.ts";
 
 /**
- * The plan is the whole Stage B screen: 8 tasks x 4 arms, one run per cell, counterbalanced order.
+ * The plan is the whole Stage B screen: 16 tasks x 4 arms, one run per cell, counterbalanced order.
  * The launch guard is the only thing standing between this repository and a paid run, so every
  * refusal below is a hard promise and is asserted individually.
  */
@@ -33,7 +33,7 @@ function liveOptions(overrides: Partial<LaunchOptions> = {}): LaunchOptions {
   return {
     dryRun: false,
     model: MODEL,
-    maxAttempts: 32,
+    maxAttempts: 64,
     budgetUsd: 10,
     ...overrides,
   };
@@ -42,10 +42,10 @@ function liveOptions(overrides: Partial<LaunchOptions> = {}): LaunchOptions {
 const APPROVAL_ONLY = { [APPROVAL_ENV]: "1" };
 const APPROVED_ENV = { ...APPROVAL_ONLY, PI_PILOT_CODEGRAPH_EXTENSION: "/opt/codegraph/extension.ts" };
 
-test("the corpus holds exactly the eight required task classes", () => {
-  assert.equal(TASKS.length, 8);
+test("the corpus holds sixteen tasks over the eight required task classes", () => {
+  assert.equal(TASKS.length, 16);
   assert.deepEqual(
-    TASKS.map((task) => task.taskClass).sort(),
+    [...new Set(TASKS.map((task) => task.taskClass))].sort(),
     [...REQUIRED_CLASSES].sort(),
   );
   const ids = new Set(TASKS.map((task) => task.id));
@@ -60,14 +60,14 @@ test("the corpus holds exactly the eight required task classes", () => {
 
 test("the plan has one cell per task and arm pair", () => {
   const plan = buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL });
-  assert.equal(plan.cells.length, 32);
+  assert.equal(plan.cells.length, 64);
   const seen = new Set<string>();
   for (const cell of plan.cells) {
     const key = `${cell.taskId}/${cell.armId}`;
     assert.equal(seen.has(key), false, `duplicate cell ${key}`);
     seen.add(key);
   }
-  assert.equal(seen.size, 32);
+  assert.equal(seen.size, 64);
 });
 
 test("each task's cells are rotated so no arm always runs first", () => {
@@ -98,9 +98,9 @@ test("the printed plan names the model, the cells and the estimated attempts", (
     budgetTokens: undefined,
   }).join("\n");
   assert.match(lines, /example\/model/);
-  assert.match(lines, /32 cells/);
-  assert.match(lines, /8 tasks x 4 arms/);
-  assert.match(lines, /estimated attempts: 32/);
+  assert.match(lines, /64 cells/);
+  assert.match(lines, /16 tasks x 4 arms/);
+  assert.match(lines, /estimated attempts: 64/);
   for (const task of TASKS) {
     assert.ok(lines.includes(task.id), `plan lists ${task.id}`);
   }
@@ -155,7 +155,7 @@ test("a plan that does not fit the attempt cap is refused, not trimmed", () => {
   const decision = evaluateLaunch({ plan, options: liveOptions({ maxAttempts: 8 }), env: APPROVED_ENV });
   assert.equal(decision.allowed, false);
   assert.ok(
-    decision.refusals.some((reason) => reason.includes("32 attempts") && reason.includes("8")),
+    decision.refusals.some((reason) => reason.includes("64 attempts") && reason.includes("8")),
     decision.refusals.join(" | "),
   );
 });
@@ -177,7 +177,7 @@ test("the approved live run is allowed and carries its caps", () => {
   const plan = buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL });
   const decision = evaluateLaunch({ plan, options: liveOptions(), env: APPROVED_ENV });
   assert.equal(decision.allowed, true, decision.refusals.join(" | "));
-  assert.equal(decision.maxAttempts, 32);
+  assert.equal(decision.maxAttempts, 64);
   assert.equal(decision.budgetUsd, 10);
 });
 

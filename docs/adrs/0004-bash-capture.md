@@ -2,7 +2,7 @@
 
 **Summary:** hook-only capture; `tool_result` plus `tool_execution_end` deliver enough to state the shell status and the capture completeness honestly, so P0 needs no owned `bash` wrapper.
 
-Status: accepted for SPIKE-03. Observed on the installed host: `pi` 1.8.0 (`~/.pi/agent/install/releases/1.8.0`), Node 26.8.1, Linux x64, `/bin/bash` backend. Date: 2026-12-07. Covers S1, S2, S4, S5.
+Status: accepted for SPIKE-03. Observed on the installed host: `pi` 1.8.0 (`~/.pi/agent/install/releases/1.8.0`), Node 26.8.1, Linux x64, `/bin/bash` backend. Date: 2026-12-07. Covers §S1, §S2, §S4, §S5.
 
 ## Context
 
@@ -10,7 +10,7 @@ Status: accepted for SPIKE-03. Observed on the installed host: `pi` 1.8.0 (`~/.p
 
 This record replaces it with runtime evidence for the cases the plan names, and decides per case whether an owned wrapper is needed.
 
-Constraints from the plan: no paid model runs, no credentials in the test suite, no network. Real-host probes must therefore drive the native tool without calling a model (S4); the shell script must reach the tool unchanged and run exactly once, with no injected markers, `set -e`, `pipefail`, traps or extra commands (S5); the acceptance fixtures must prove status and completeness, execution count and side effects against native `/bin/bash` (S2).
+Constraints from the plan: no paid model runs, no credentials in the test suite, no network. Real-host probes must therefore drive the native tool without calling a model (§S4); the shell script must reach the tool unchanged and run exactly once, with no injected markers, `set -e`, `pipefail`, traps or extra commands (§S5); the acceptance fixtures must prove status and completeness, execution count and side effects against native `/bin/bash` (§S2).
 
 ## Method
 
@@ -24,7 +24,7 @@ pi -e tests/integration/shell/probe-extension.ts --agent-dir <temp> --no-session
    --provider faux --model faux-1 --tools +codemode -p "spike probe" --mode text
 ```
 
-Each fixture also runs through plain `/bin/bash -c <same script>` in a sibling directory with the same environment, and the two sides are compared: exit status, output bytes, truncation totals, spill file contents, files created, and **execution count** (each script starts with a marker line that appends its case id to `.executions.log`; the tool must run that line exactly once, and the marker is part of the script we write, never something the tool injects). `tool_execution_start.args.command` and `tool_result.input.command` are compared byte for byte with the script we sent, which is the S5 proof.
+Each fixture also runs through plain `/bin/bash -c <same script>` in a sibling directory with the same environment, and the two sides are compared: exit status, output bytes, truncation totals, spill file contents, files created, and **execution count** (each script starts with a marker line that appends its case id to `.executions.log`; the tool must run that line exactly once, and the marker is part of the script we write, never something the tool injects). `tool_execution_start.args.command` and `tool_result.input.command` are compared byte for byte with the script we sent, which is the §S5 proof.
 
 Fixtures live in `tests/integration/shell/fixtures.ts`, the driver in `host-probe.ts`, the assertions in `bash-capture.test.ts` (`node --test tests/integration/shell/`, 22 cases). The suite skips with a diagnostic when `pi --version` cannot run.
 
@@ -86,7 +86,7 @@ Structured bytes for the failed-spill structured case depend on where the accumu
 
 ## Decision
 
-**Hook-only capture; no owned bash wrapper in P0.** For every case the plan names, `tool_result` plus `tool_execution_end` deliver enough to state the shell status and the capture completeness honestly. A same-name wrapper would add execution risk (a second shell invocation path, its own timeout/cancellation behaviour) without adding a signal we need, and S5 argues against anything that touches the script.
+**Hook-only capture; no owned bash wrapper in P0.** For every case the plan names, `tool_result` plus `tool_execution_end` deliver enough to state the shell status and the capture completeness honestly. A same-name wrapper would add execution risk (a second shell invocation path, its own timeout/cancellation behaviour) without adding a signal we need, and §S5 argues against anything that touches the script.
 
 Per case, what the adapter may claim:
 
@@ -138,6 +138,6 @@ Rules this fixes for the future adapter:
 
 - **Owned wrapper via `createBashToolDefinition`/`createBashTool`** (same code the host runs, so semantics would match): rejected for P0 because it adds an execution path we must validate for timeout, cancellation and process-tree cleanup, and because it would need to be registered as a same-name replacement, which ADR-0003 shows happens silently and can collide with another extension. Revisit only if separated streams, per-segment attribution or a status for interrupted calls become required.
 - **Read `content` only**: simplest, but loses the exit code's machine field (it survives only as prose), loses the undecorated bytes, and cannot distinguish display truncation from capture incompleteness.
-- **Instrument the script** (markers, `trap`, `set -e`/`pipefail`): rejected by S5 and by SHELL_EXECUTION §2; it changes the script that runs and can change its status and output.
+- **Instrument the script** (markers, `trap`, `set -e`/`pipefail`): rejected by §S5 and by SHELL_EXECUTION §2; it changes the script that runs and can change its status and output.
 - **Always read the spill file and ignore structured output**: reintroduces a filesystem dependency for the common case and fails when no spill file is written (below the limits, or when the disk rejects it). The observed rules above use it only above 1 MiB.
-- **Drive the probe with a real provider**: rejected by S4; the faux provider proves the same thing without credentials, cost or network.
+- **Drive the probe with a real provider**: rejected by §S4; the faux provider proves the same thing without credentials, cost or network.

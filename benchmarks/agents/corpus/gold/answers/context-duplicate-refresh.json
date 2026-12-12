@@ -1,0 +1,9 @@
+{
+  "liveFile": "src/session/refresh.ts",
+  "callingModule": "src/gateway/handlers/refresh.ts",
+  "liveValue": "t:r",
+  "liveExpiresAt": 62000,
+  "vendoredFile": "src/legacy/refresh-compat.ts",
+  "vendoredValue": "t::legacy",
+  "vendoredExpiresAt": 32000
+}

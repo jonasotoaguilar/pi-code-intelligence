@@ -4,6 +4,8 @@
 
 Status: accepted for planning; observed by reading the installed package's declarations and docs (SPIKE-01, static part). Runtime smoke (package install + RPC) is verified by the F01 smoke test, not by this record. Date: 2026-12-07.
 
+Note (2026-12-10): the runtime half is now recorded. `npm run smoke:pack` loads the extension in a real `pi --mode rpc` and runs `/code-intelligence doctor` without a model, and plan §11 marks SPIKE-01 (runtime) and F01 done. The two-extension same-name outcome this record left unverified is settled by [ADR-0009](0009-gentle-shell-compatibility.md) and [ADR-0012](0012-same-name-replacement.md). The declarations recorded above are unchanged.
+
 ## Context
 
 SPIKE-01 requires exact Pi signatures rather than guesses. Source of truth: the installed `@earendil-works/pi-coding-agent` 1.8.0 (`dist/**/*.d.ts`, `docs/`). Paths below are relative to that package.

@@ -335,7 +335,7 @@ test("a live invocation without the approval variable is refused before any laun
   const { deps, launches } = harness();
   const outDir = outDirFor(t);
   const lines: string[] = [];
-  const exitCode = await main(["--model", MODEL, "--max-attempts", "32", "--budget-usd", "10", "--out", outDir], {
+  const exitCode = await main(["--model", MODEL, "--max-attempts", "64", "--budget-usd", "10", "--out", outDir], {
     env: {},
     deps,
     write: (line) => lines.push(line),
@@ -374,7 +374,7 @@ test("a dry run prints the plan and exits zero without launching anything", asyn
   assert.equal(exitCode, 0);
   assert.equal(launches.length, 0);
   const text = lines.join("\n");
-  assert.ok(text.includes("32 cells"), text);
+  assert.ok(text.includes("64 cells"), text);
   assert.ok(text.includes(MODEL), text);
 });
 

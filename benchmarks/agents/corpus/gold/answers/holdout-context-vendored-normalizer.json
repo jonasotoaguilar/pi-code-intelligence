@@ -1,0 +1,6 @@
+{
+  "liveFile": "src/text/normalize.ts",
+  "vendoredFile": "src/legacy/normalize.ts",
+  "runPipelineOutput": "alpha",
+  "vendoredOutput": "Alpha"
+}
