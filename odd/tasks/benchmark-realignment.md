@@ -467,3 +467,36 @@ tier is where it may win.
 **Metric limitation recorded**: `filesRead` counts paths carried in tool arguments, so a cell that
 searches with `bash` reports zero. Every cell above is bash-heavy, which makes the metric real but
 narrow: it separates `explore`- and `read`-driven exploration, not shell-driven search.
+
+**3 repetitions kill the large-tier "win" (2026-12-12).** 24 cells, 24 verified, 4 tasks x 2 arms x 3 reps.
+
+| Task | Tier | A (bare Pi) | C (package) | Front |
+|---|---|---|---|---|
+| express lib-requires | small | **3.7 t · 5.8 s · $0.000854** | 4.0 t · 7.3 s · $0.000962 | A wins |
+| express guided | small | 4.3 t · 8.9 s · **$0.001114** | 4.3 t · 11.8 s · $0.001183 | tie turns, A faster |
+| fastify schemas | medium | 4.7 t · 8.1 s · $0.001070 | 5.0 t · 8.9 s · **$0.000915** | C cheaper, more turns |
+| hono upward | large | **7.0 t · 24.1 s · $0.003148** | 7.3 t · 26.3 s · $0.003364 | tie, A slightly ahead |
+
+Per-cell turns, which is where the earlier claim died: hono A ran `8, 6, 7` and hono C ran `7, 7, 8`.
+The single run before this one had A hitting the turn limit at 16 — **an outlier, not a capability
+gap**. That one cell produced "2.3x fewer turns, 2.8x faster"; three repetitions turn it into a tie.
+
+**Honest conclusion on this corpus: the package does not beat bare Pi on any front.** All 24 cells
+verify for both arms, and on turns, wall time and cost the difference is inside run-to-run noise or
+slightly favours bare Pi.
+
+**Defect class (cycle step 3)**: *task defect*, and now with a clear mechanism. Every task is a
+"name the file set matching a single pattern" question, which one `grep` answers. The package's value —
+ranked, deduplicated evidence across kinds, coverage reporting — cannot show when a single pattern
+suffices. Two consequences:
+
+1. every task so far is `hops: 1`; the second hop (find X, then everything that reaches X) is where a
+   single grep stops working, and the design already reserved that shape for the large tier but the
+   authored task did not implement it;
+2. a task whose gold is a set of paths from one pattern also lets the model stop early: it never needs
+   to know *why* a file belongs, which is exactly what retrieval adds.
+
+**Next unit**: author one `hops: 2` task per tier (start from a symbol, then its reachable callers or
+importers) and re-run the same 3-repetition design. Expectation to falsify: if hop-2 still ties, the
+package's tooling adds nothing measurable to exploration and the honest report is that the gates stay
+off.
