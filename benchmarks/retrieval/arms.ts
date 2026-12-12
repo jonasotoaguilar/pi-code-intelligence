@@ -415,7 +415,8 @@ function exploreItems(result: ExploreResult): RetrievedItem[] {
 }
 
 export interface ArmCRunner {
-  run(query: string, callId: string): Promise<ArmOutput>;
+  /** `options.scope` restricts retrieval to a subtree, exactly as the shipped tool's `scope` does. */
+  run(query: string, callId: string, options?: { readonly scope?: string }): Promise<ArmOutput>;
   close(): Promise<void>;
 }
 
@@ -435,7 +436,7 @@ export async function createArmC(root: string): Promise<ArmCRunner> {
   const textual = createRipgrepProvider();
 
   return {
-    async run(query: string, callId: string): Promise<ArmOutput> {
+    async run(query: string, callId: string, options?: { readonly scope?: string }): Promise<ArmOutput> {
       const controller = new AbortController();
       const ctx: RequestContext = {
         workspace,
@@ -454,7 +455,7 @@ export async function createArmC(root: string): Promise<ArmCRunner> {
       };
       const started = performance.now();
       const result = await retrieveExploration(
-        { query, ctx },
+        { query, ctx, ...(options?.scope === undefined ? {} : { scope: options.scope }) },
         { structural, textual, lazyIndex: true, lazyIndexMs: 20_000 },
       );
       const latencyMs = performance.now() - started;
