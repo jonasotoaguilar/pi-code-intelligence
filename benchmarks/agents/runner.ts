@@ -173,6 +173,7 @@ function emptyMetrics(): CellMetrics {
     backendCalls: 0,
     commandExecutions: 0,
     timeToFirstEditMs: undefined,
+    filesRead: [],
     wallTimeMs: 0,
     indexPrepMs: 0,
     toolCallsByName: {},

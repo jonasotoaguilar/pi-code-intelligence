@@ -224,3 +224,24 @@ test("the declared tool set is read from the leading system message", () => {
 test("a stream without a system message has no declared tool set", () => {
   assert.equal(declaredTools([assistantUsage(usageRecord())]), undefined);
 });
+
+test("distinct files read come from tool-call arguments, deduplicated and path-normalised", () => {
+  const input = {
+    records: [
+      observed("tool_execution_start", 1_500, { toolName: "read", args: { path: "lib/a.js" } }),
+      observed("tool_execution_start", 1_600, { toolName: "read", args: { path: "./lib/a.js" } }),
+      observed("tool_execution_start", 1_700, { toolName: "edit", args: { path: "lib/b.js" } }),
+      // A call that names no repository path is not a file read.
+      observed("tool_execution_start", 1_800, { toolName: "bash", args: { command: "ls -la" } }),
+      observed("tool_execution_start", 1_900, { toolName: "read", args: { path: "/etc/hosts" } }),
+      observed("turn_start", 2_000),
+    ],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  } as Parameters<typeof extractMetrics>[0];
+
+  const metrics = extractMetrics(input);
+  assert.deepEqual(metrics.filesRead, ["lib/a.js", "lib/b.js"], "distinct, sorted, repository-relative");
+  assert.equal(metrics.toolCallsByName["read"], 3, "the counts themselves are unchanged");
+});
