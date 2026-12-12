@@ -52,7 +52,7 @@ const SHIPPED_EXPLORE_INPUT_JSON =
 
 /** Byte-for-byte copy of the shipped description. */
 const SHIPPED_EXPLORE_DESCRIPTION =
-  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change.";
+  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.";
 
 /** TOOL_CONTRACTS.md §2: the one short sentence added while the selector is enabled. */
 const CONTENT_DESCRIPTION_SENTENCE =
@@ -73,6 +73,23 @@ describe("explore content selector is feature gated", () => {
     assert.equal(EXPLORE_TOOL_DESCRIPTION, SHIPPED_EXPLORE_DESCRIPTION);
     assert.equal(exploreToolSurface(false).description, SHIPPED_EXPLORE_DESCRIPTION);
     assert.equal(exploreToolSurface(false).description.includes("Documentation and configuration"), false);
+  });
+
+  it("states when to prefer explore over the text tools", () => {
+    const description = EXPLORE_TOOL_DESCRIPTION;
+    for (const tool of ["grep", "read"]) {
+      assert.equal(description.includes(tool), true, `the description names ${tool}, so the model can contrast`);
+    }
+    assert.match(
+      description,
+      /one structural query replaces several text searches/,
+      "the description states the trade, not just the capability",
+    );
+    assert.equal(
+      exploreToolSurface(true).description.startsWith(description),
+      true,
+      "the gated surface keeps the same trigger story",
+    );
   });
 
   it("declares the documented selector values only when the flag is on", () => {

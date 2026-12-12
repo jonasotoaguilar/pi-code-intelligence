@@ -20,7 +20,7 @@ export const EXPLORE_TOOL_NAME = "explore";
 
 /** TOOL_CONTRACTS.md §2 wording: discovery in one call, not an index admin tool. */
 export const EXPLORE_TOOL_DESCRIPTION =
-  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change.";
+  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.";
 
 /**
  * The properties of the published `explore` input: one query and an optional scope. The gated
