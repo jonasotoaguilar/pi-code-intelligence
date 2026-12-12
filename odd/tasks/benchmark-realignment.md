@@ -370,3 +370,37 @@ Every iteration runs the same five steps, and skipping one is what turns a bench
 | T13 | Exploration large on `hono` (245 files in `src/`) | The missing tier of the only front that currently measures |
 
 Every task above is measured against bare Pi with three repetitions before anything is concluded.
+
+## S7 defect classification (cycle step 3), 2026-12-12
+
+**Evidence**: `explore` is declared and callable (`arms-real-host.test.ts` asserts the declared tool set
+equals `arm.tools` and that a scripted call lands in `toolCallsByName`), and it is chosen **zero times**
+in 80 cells: 48 non-code, 32 agents on the 57-file fixture, plus every repository cell since.
+
+**Class: tool defect plus task defect.** Two independent causes, and both have to be answered:
+
+| Class | Cause | Evidence |
+|---|---|---|
+| Task defect | The tasks are answerable with `bash` + `grep` + `read`; nothing in the prompt makes retrieval necessary | every cell solved without it, at 8 and at 57 files |
+| Tool defect | `explore` is reachable but not *preferred*: declared and callable are not the same as chosen | zero calls while the tool exists and works |
+
+**Experiment 1 (preferred, uses an existing Pi capability)**: a guideline that says to start a
+repository question with `explore`. **Correction from the source**: guidelines are not configuration —
+`lib/pi/prompts/index.ts` reads them from package assets (`readSafely(reader, "global", "global")`), and
+`prompts.*` only switches them on. So this experiment touches a **product asset**, not a config key,
+which means the guideline must be written as a candidate change, carried by arm `C2`, and kept only if
+the measurement supports it. That is the cycle working as intended, not a reason to skip it. That is a **new arm**, `C2`, never a silent
+change to `C` — the recorded `C` numbers stay valid and the comparison is `A` vs `C` vs `C2`. Measured
+on the same two tasks: does the call count move, and if it moves, do turns or wall time drop?
+
+**Experiment 2 (task shape)**: a large-tier task where `grep` returns dozens of candidates and the
+answer needs 2 hops — the case the design already names for `hono` (245 files in `src/`). If `C2` moves
+the call count but not the fronts, the tool is being used and not helping; if the large task moves the
+fronts without `C2`, the task shape was the real cause.
+
+**Rejected**: rewriting the arm's per-call arguments from an extension. It measures a wrapper, not the
+product, and the package cannot do that for a user either.
+
+**Diagnostic, not judgement** (see `pi-code-intelligence/benchmark-sequencing`): 2 cells per experiment,
+and only to answer "is it invoked now". The 18-cell judgement run waits until `explore`'s design is
+complete enough to be worth judging.
