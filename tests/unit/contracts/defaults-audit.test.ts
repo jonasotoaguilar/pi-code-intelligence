@@ -146,6 +146,15 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "unimplemented: the knowledge provider reports `capabilities().index` false and plan §11 keeps this " +
       "key unadvertised. No runtime path reads it",
   },
+  "explore.defaultContent": {
+    value: "code",
+    status: "documented",
+    evidence:
+      "the selector value an omitted `content` resolves to; `code` is what the routing did before the " +
+      "key existed, so a configuration without it behaves identically. It exists so the live B03a " +
+      "pilot can measure the `auto` policy (BENCHMARKS §10.2), which no cell could force otherwise; " +
+      "nothing has measured `auto`, so the default stays `code`",
+  },
   "output.mode": {
     value: "safe",
     status: "documented",

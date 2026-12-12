@@ -34,6 +34,8 @@ describe("DEFAULT_CONFIG", () => {
         knowledgeIndex: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
+      // What an omitted `content` argument already resolved to before the key existed.
+      explore: { defaultContent: "code" },
       prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
       roles: { default: "default", routing: {} },
       modelProfiles: { default: "universal", routing: {} },
