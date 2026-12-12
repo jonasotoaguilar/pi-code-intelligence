@@ -16,5 +16,5 @@ test("the answer names exactly the source files that call rotateToken", () => {
 });
 
 test("the answer names exactly the test files that call rotateToken", () => {
-  assert.deepEqual(answer()["tests"], ["tests/session/refresh.test.ts"]);
+  assert.deepEqual(answer()["tests"], ["tests/session/refresh.test.ts", "tests/session/token.test.ts"]);
 });
