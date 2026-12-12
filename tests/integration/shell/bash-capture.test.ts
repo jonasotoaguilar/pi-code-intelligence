@@ -90,11 +90,42 @@ function abortWriteIsLegitimate(text: string | undefined): boolean {
 	return text === undefined || text === "" || text === "half\n";
 }
 
+/**
+ * Whether the host's file set is consistent with a run an abort interrupted. The native baseline is
+ * never interrupted, so it always holds every file the script writes; the host can be missing the
+ * ones written after the abort landed. Anything else — a file the script never writes, or a set that
+ * drops something the abort cannot prevent — is a wrong capture.
+ */
+function fileSetIsLegitimate(
+	host: readonly string[],
+	native: readonly string[],
+	maySkip: readonly string[],
+): boolean {
+	const sorted = (files: readonly string[]): string => [...files].sort().join("\u0000");
+	if (sorted(host) === sorted(native)) return true;
+	return sorted(host) === sorted(native.filter((path) => !maySkip.includes(path)));
+}
+
 describe("the abort tolerance still rejects a wrong capture", () => {
 	it("accepts every point at which the abort can legitimately land", () => {
 		assert.equal(abortWriteIsLegitimate(undefined), true, "the abort landed before the append");
 		assert.equal(abortWriteIsLegitimate(""), true, "the file exists but nothing was written");
 		assert.equal(abortWriteIsLegitimate("half\n"), true, "the abort landed during the sleep");
+	});
+
+	it("accepts a file set missing only what the abort can prevent, and nothing else", () => {
+		assert.equal(fileSetIsLegitimate([".executions.log"], [".executions.log", "abort.log"], ["abort.log"]), true);
+		assert.equal(fileSetIsLegitimate([".executions.log", "abort.log"], [".executions.log", "abort.log"], ["abort.log"]), true);
+		assert.equal(
+			fileSetIsLegitimate([], [".executions.log", "abort.log"], ["abort.log"]),
+			false,
+			"a file the abort cannot prevent must not go missing",
+		);
+		assert.equal(
+			fileSetIsLegitimate(["stray.log"], [".executions.log", "abort.log"], ["abort.log"]),
+			false,
+			"a file the script never writes must fail",
+		);
 	});
 
 	it("rejects a log that shows the command went further than an abort allows", () => {
@@ -305,11 +336,12 @@ describe(`SPIKE-03 bash capture on the installed Pi host${version === undefined 
 					assert.equal(executionCount(run.piTree, fixture.caseId), expectedRuns, "each script ran exactly once");
 					assert.equal(executionCount(run.nativeTree, fixture.caseId), expectedRuns, "the baseline ran it once too");
 
-					// Side effects: identical file set and contents as the native run.
-					assert.deepEqual(
-						run.piTree.map((file) => file.path).sort(),
-						run.nativeTree.map((file) => file.path).sort(),
-						"the host run creates the same files as the native run",
+					// Side effects: the same file set as the native run, minus what an abort can prevent.
+					const hostFiles = run.piTree.map((file) => file.path);
+					const nativeFiles = run.nativeTree.map((file) => file.path);
+					assert.ok(
+						fileSetIsLegitimate(hostFiles, nativeFiles, fixture.abort === true ? (fixture.abortMaySkip ?? []) : []),
+						`the host run creates the same files as the native run, minus whatever the abort can prevent; host ${JSON.stringify([...hostFiles].sort())} native ${JSON.stringify([...nativeFiles].sort())}`,
 					);
 					for (const path of fixture.sideEffects ?? []) {
 						const piFile = fileAt(run.piTree, path);
