@@ -119,6 +119,18 @@ export interface TaskVerifier {
   readonly editable?: readonly string[];
 }
 
+/** A public repository a task is written against, pinned to the commit it was written for. */
+export interface RepositorySource {
+  readonly url: string;
+  readonly commit: string;
+}
+
+/** Size tier, so a run can report the three fronts per tier instead of one aggregate. */
+export type TaskTier = "small" | "medium" | "large";
+
+/** Which improvement front a task scores: fewer turns, less time, or a better analysis. */
+export type TaskFront = "exploration" | "implementation" | "verification";
+
 export interface AgentTask {
   readonly id: string;
   readonly taskClass: TaskClass;
@@ -128,6 +140,15 @@ export interface AgentTask {
   readonly verifier: TaskVerifier;
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
   readonly fixture?: "agents" | "non-code";
+  /**
+   * A cloned repository instead of a committed fixture. Exactly one source may be named: a task is
+   * either authored on a fixture this package ships or on a pinned remote, never both.
+   */
+  readonly repo?: RepositorySource;
+  /** Reported per tier; absent means the task predates the graded corpus. */
+  readonly tier?: TaskTier;
+  /** Reported per front; absent means the task predates the graded corpus. */
+  readonly front?: TaskFront;
 }
 
 export interface PlannedCell {

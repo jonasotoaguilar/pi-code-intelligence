@@ -4,7 +4,6 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
-import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
 import {
@@ -18,7 +17,7 @@ import {
   type LaunchOptions,
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
-import { assertTempPath, materializeFixture, prepareCodegraphIndex } from "./workspace.ts";
+import { assertTempPath, materializeWorkspace, prepareCodegraphIndex } from "./workspace.ts";
 import { verifyTask } from "./verify.ts";
 import type {
   AgentTask,
@@ -803,7 +802,7 @@ export function createLiveDependencies(): PilotDependencies {
     hostVersion: installedHostVersion,
     prepare: async (cell) => {
       const fixture =
-        cell.task.fixture === "non-code" ? await materializeNonCodeFixture() : await materializeFixture();
+        await materializeWorkspace(cell.task);
       const agentDir = mkdtempSync(join(tmpdir(), "pi-pilot-agent-"));
       assertTempPath(agentDir);
       return {

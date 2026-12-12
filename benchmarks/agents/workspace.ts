@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
+import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
+import { ensureRepository } from "../repos/cache.ts";
 import { HISTORY } from "./corpus/history.ts";
-import type { IndexPreparation } from "./types.ts";
+import type { AgentTask, IndexPreparation, RepositorySource } from "./types.ts";
 
 /**
  * Disposable materialization of the pilot fixture, including its scripted git history.
@@ -87,6 +89,51 @@ export interface MaterializedFixture {
   /** HEAD of the scripted history; identical for every materialization. */
   readonly fixtureCommit: string;
   cleanup(): void;
+}
+
+/**
+ * A cloned repository as a cell workspace.
+ *
+ * The cache is copied, never handed to a cell: a cell mutates its tree (edits, commits, even a
+ * `git clean`), and the cache must survive that unchanged for the next cell. `.git` comes along,
+ * because several tasks ask about history.
+ */
+export async function materializeRepository(repo: RepositorySource): Promise<MaterializedFixture> {
+  const cached = ensureRepository(repo);
+  const root = mkdtempSync(join(tmpdir(), "pi-pilot-repo-"));
+  assertTempPath(root);
+  copyTree(cached.path, root);
+  const fixtureCommit = (await gitOrThrow(root, ["rev-parse", "HEAD"])).trim();
+  let cleaned = false;
+  return {
+    root,
+    fixtureCommit,
+    cleanup(): void {
+      if (cleaned) {
+        return;
+      }
+      cleaned = true;
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * The workspace a task asks for. A task names at most one source; naming two would measure a tree
+ * that matches neither its prompt nor its gold.
+ */
+export async function materializeWorkspace(
+  task: Pick<AgentTask, "fixture" | "repo"> | undefined,
+): Promise<MaterializedFixture> {
+  if (task?.repo !== undefined && task.fixture !== undefined) {
+    throw new Error(
+      `task names both a fixture (${task.fixture}) and a repository (${task.repo.url}); a cell copies one source`,
+    );
+  }
+  if (task?.repo !== undefined) {
+    return await materializeRepository(task.repo);
+  }
+  return task?.fixture === "non-code" ? await materializeNonCodeFixture() : await materializeFixture();
 }
 
 export async function materializeFixture(): Promise<MaterializedFixture> {

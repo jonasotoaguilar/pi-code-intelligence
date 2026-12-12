@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { CACHE_ROOT_ENV } from "../../../../benchmarks/repos/cache.ts";
+import { materializeWorkspace } from "../../../../benchmarks/agents/workspace.ts";
+
+/**
+ * A task may name a pinned remote instead of a shipped fixture. These cases build their own
+ * repository, so nothing here needs the network, and they assert the two things that matter: the
+ * cell gets the pinned commit, and the shared cache survives the cell untouched.
+ */
+function localOrigin(): { path: string; commit: string } {
+  const path = mkdtempSync(join(tmpdir(), "pi-ws-repo-"));
+  const git = (args: string[]): string =>
+    execFileSync("git", args, { cwd: path, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  git(["init", "--quiet", "--initial-branch=main"]);
+  writeFileSync(join(path, "app.js"), "module.exports = 1;\n");
+  git(["add", "--all"]);
+  git(["-c", "user.email=b@example.com", "-c", "user.name=Bench", "commit", "--quiet", "-m", "first"]);
+  return { path, commit: git(["rev-parse", "HEAD"]).trim() };
+}
+
+function withCache<T>(root: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env[CACHE_ROOT_ENV];
+  process.env[CACHE_ROOT_ENV] = root;
+  return run().finally(() => {
+    if (previous === undefined) {
+      delete process.env[CACHE_ROOT_ENV];
+    } else {
+      process.env[CACHE_ROOT_ENV] = previous;
+    }
+  });
+}
+
+test("a repository-backed task materializes at its pinned commit", async () => {
+  const origin = localOrigin();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const workspace = await materializeWorkspace({ repo: { url: origin.path, commit: origin.commit } });
+    try {
+      assert.equal(readFileSync(join(workspace.root, "app.js"), "utf8"), "module.exports = 1;\n");
+      assert.equal(workspace.fixtureCommit, origin.commit, "the record carries the pinned commit");
+      assert.equal(existsSync(join(workspace.root, ".git")), true, "tasks about history still have it");
+    } finally {
+      workspace.cleanup();
+    }
+  });
+});
+
+test("the cell writes to its copy and the shared cache stays clean", async () => {
+  const origin = localOrigin();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const spec = { repo: { url: origin.path, commit: origin.commit } };
+    const first = await materializeWorkspace(spec);
+    writeFileSync(join(first.root, "scratch.txt"), "cell only\n");
+    first.cleanup();
+
+    const second = await materializeWorkspace(spec);
+    try {
+      assert.equal(
+        existsSync(join(second.root, "scratch.txt")),
+        false,
+        "a cell's writes must not reach the cache or the next cell",
+      );
+    } finally {
+      second.cleanup();
+    }
+  });
+});
+
+test("a task that names both a fixture and a repository is refused", async () => {
+  await assert.rejects(
+    () => materializeWorkspace({ fixture: "non-code", repo: { url: "/nowhere", commit: "0123456" } }),
+    /names both a fixture/,
+    "a cell copies exactly one source",
+  );
+});
