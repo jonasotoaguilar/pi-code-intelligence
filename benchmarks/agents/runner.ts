@@ -17,6 +17,7 @@ import {
   type LaunchOptions,
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
+import { rollupByTierAndFront } from "./rollup.ts";
 import { assertTempPath, materializeWorkspace, prepareCodegraphIndex } from "./workspace.ts";
 import { verifyTask } from "./verify.ts";
 import type {
@@ -455,6 +456,8 @@ async function runCell(
     runId,
     taskId: task.id,
     taskClass: task.taskClass,
+    ...(task.tier === undefined ? {} : { tier: task.tier }),
+    ...(task.front === undefined ? {} : { front: task.front }),
     armId: arm.id,
     armFeatures: arm.features,
     model: options.plan.model,
@@ -519,6 +522,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       },
       stopped: stop,
       cells: results,
+      rollup: rollupByTierAndFront(results),
     };
     writeJson(aggregatePath, aggregate);
   };

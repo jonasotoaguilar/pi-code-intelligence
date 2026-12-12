@@ -1,3 +1,4 @@
+import type { RollupEntry } from "./rollup.ts";
 import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
 
@@ -239,6 +240,10 @@ export interface CellResult {
   readonly runId: string;
   readonly taskId: string;
   readonly taskClass: TaskClass;
+  /** Size tier of the task, when it declares one: the rollup groups by it. */
+  readonly tier?: TaskTier;
+  /** The front the task scores, when it declares one. */
+  readonly front?: TaskFront;
   readonly armId: ArmId;
   readonly armFeatures: ArmFeatures;
   readonly model: string;
@@ -273,4 +278,6 @@ export interface PilotAggregate {
   };
   readonly stopped: PilotStop;
   readonly cells: readonly CellResult[];
+  /** Per tier and per front totals, derived from `cells` so the two can never disagree. */
+  readonly rollup?: readonly RollupEntry[];
 }
