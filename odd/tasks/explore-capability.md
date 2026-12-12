@@ -1,0 +1,85 @@
+# explore capability
+
+Compete on capability, not on wording. The instruction levers are falsified (see
+`explore-discoverability.md`, L7): the tool description and the package's own system guidance both name
+the use case and neither changes selection, with `backendCalls: 0` on every unguided cell across three
+arms and 154 cells. What is left is the only lever that does not depend on the model reading anything:
+the tool must be **worth choosing** — answer in one call, correctly, faster than the several rounds of
+`grep`/`read` it replaces.
+
+## Specs
+
+**S1.** The tool's capability is measured **without a model**: a fixed workspace, a query, and the set of
+repository-relative paths it returns. Latency and the returned set are the two numbers.
+
+**S2.** Quality is judged against the same gold the benchmark tasks use, so a capability claim and a task
+claim cannot diverge: recall of the gold set, precision against it, and the count of extra paths.
+
+**S3.** The measurement covers the corpus as it exists: express (small), fastify (medium), hono (large),
+nest (large). A capability claim on one repository is not a capability claim.
+
+**S4.** Latency is reported separately for a cold index and a warm one, because the index build is the
+cost the model never sees and the one that decides whether a single call can beat several rounds.
+
+**S5.** Only a measured gap gets fixed. A repository where the tool already returns the gold in one fast
+call is recorded as "already capable" and nothing is changed there.
+
+**S6.** After a change, the same repositories are measured again and the numbers reported as they are. If
+recall or precision does not improve, the change is reverted rather than kept as a theory.
+
+## Tasks
+
+| ID | Spec | Route | State |
+|---|---|---|---|
+| T1 | S1-S4 | map the programmatic entry point, then write the capability probe | in progress |
+| T2 | S3 | run it on all four repositories and record recall, precision, extras, cold and warm latency | pending |
+| T3 | S5 | fix the largest measured gap only | pending |
+| T4 | S6 | re-measure and keep or revert | pending |
+
+## Log
+
+**L1 (owner, verbatim):** "Competir por capacidad, no por texto" — chosen after the discoverability
+direction was exhausted: make `explore` win on merit, resolving in one query what `grep` needs several
+turns for on large repositories.
+
+**L2 (evidence carried over):** `explore` returns a usable answer when it is called (the guided cell
+passed in every arm that had the tool), and is never called otherwise. So the open question is not
+whether it works but whether it is **good and fast enough to be worth choosing**.
+
+**L3 (evidence):** the seven verifier defects found on real repositories included `.codegraph/` being
+counted as an agent edit, which proves the index is built inside the measured workspace and its build
+time lands in the cell's wall time.
+
+**L4 (measured, model-free, arm C composed exactly as the Pi adapter composes it): `explore` does not
+find the answers.**
+
+| Question | cold | warm | files returned | recall | precision |
+|---|---|---|---|---|---|
+| express-lib-requires | 5.66 s | 3.06 s | 15 | **2/3 (67%)** | 13% |
+| fastify-schema-consumers | 8.34 s | 3.10 s | 21 | **0/4 (0%)** | 0% |
+| hono-middleware-upward | 10.09 s | 3.49 s | 12 | **0/28 (0%)** | 0% |
+| hono-context-importers | 3.53 s | 3.50 s | 14 | **0/20 (0%)** | 0% |
+| nest-helpers-importers | 20.27 s | 4.26 s | 17 | **2/7 (29%)** | 12% |
+
+Probe: `benchmarks/retrieval/capability.ts` (`node benchmarks/retrieval/capability.ts --reps 2`), the
+same gold as the benchmark tasks, one call per question, no model, no paid request.
+
+**This overturns the discoverability framing.** The model does not call `explore` because the tool does
+not answer these questions: zero recall on three of five, and the files it does return are largely
+irrelevant (12-21 files, 0-13% precision). The model's choice of `grep` was correct behaviour, not a
+discovery failure.
+
+**The shape of the defect, from the numbers.** The pipeline returns a relevance-ranked top set under
+token budgets (`primary|contract|caller|dependency|test|reference`), which answers "show me the relevant
+code". Every benchmark question asks **which files**, an exhaustive enumeration. The tool and the
+questions disagree about the task, and any budget-shaped answer to an enumeration question is wrong by
+construction regardless of ranking quality.
+
+**One caveat stated rather than papered over**: `createArmC` exposes `run(query, callId)` with no `scope`,
+while the shipped tool accepts `scope` and the benchmark prompts name a directory. So this measures the
+**unscoped** pipeline; a scoped call may do better. That is the first thing to measure next, before any
+redesign.
+
+**S5/S6 status**: a measured gap exists, but closing it is not a small fix - it means supporting
+exhaustive enumeration for "which files" questions, which is a retrieval design change. That is a
+multi-area change and it is not being started unasked.
