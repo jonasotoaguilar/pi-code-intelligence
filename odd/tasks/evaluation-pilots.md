@@ -45,6 +45,8 @@ reported as billed tokens; a directional screen is reported as directional.
 | T9 | Make the `abort` bash-capture case tolerant of host load without weakening it: the assertion must still fail on a wrong result | S6 | worker | |
 | T10 | Record, per cell, which required documents and settings the answer named, so §10.2's evidence recall exists in the record and not only as a pass/fail | S3,S6 | parent | |
 
+| T13 | Make the non-code corpus require `explore`, since both runs invoked it zero times in 48 cells | S3,S5 | parent | |
+
 | T12 | Make K2 and K3 settable through that key and add `--arms` so a subset can be planned inside a recorded cap | S3,S5 | parent | |
 
 | T11 | Add the `explore.defaultContent` configuration key so the `auto` and `all` policies can be measured at all | S3,S5 | parent | |
@@ -52,6 +54,8 @@ reported as billed tokens; a directional screen is reported as directional.
 **T11 outcome.** The key ships as `"code"`, which is what the routing already resolved an omitted selector to, so a configuration without it behaves identically; it is documented, carries a defaults-ledger entry, and has two cases pinning both directions (a configured default acts like the explicit argument, and without the key the tool still consults code only). It exists because a benchmark cell cannot force a per-call argument, which is exactly why K2 and K3 had no cells.
 
 **T12 outcome.** `K2` and `K3` now write `explore.defaultContent` into their own configuration layer (`config-key`), and nothing is refused: `MEASURABLE_K_ARMS` is all four and `K_ARM_REFUSALS` is empty. `K0` and `K1` write no `explore` block, so their layer stays byte-identical to the recorded run. The runner gained `--arms`, which narrows a plan and refuses an unknown id by name, because four arms are 48 cells and the recorded cap is about 40 attempts per run: the two previously unmeasurable policies were run as 24 cells (`--arms K2,K3`, 24 attempts) and compared with the recorded `K0`/`K1` cells from the same fixture, model and caps, a cross-run comparison the report states as a limitation.
+
+**T13, recorded and not implemented tonight.** Both B03a runs report `backendCalls: 0` across all 48 cells, so the four policies were never invoked and no comparison is possible. The proposal is corpus work, not a knob: twelve tasks whose answer needs evidence that spans enough files that `grep` and `read` alone cost more than one `explore` call (the fixture is 8 files today, small enough that `grep` answers everything). A second option — forbidding the native tools in the K arms — changes what an arm measures and needs the owner's call. Either way it requires its own paid run to validate, so it is the next unit rather than a tail-end edit.
 
 **T10 outcome, recorded instead of implemented.** The check that T10 was written to add already
 exists: every non-code probe asserts exact equality against the gold for `documents`, `settings` and
