@@ -287,3 +287,86 @@ larger tier, not a conclusion.
 `explore` was still called zero times in every cell of every run: the tool is available, declared and
 callable, and the model reaches for `bash` instead. That remains the S7 defect and the largest single
 candidate for actually moving the fronts.
+
+## Design v2: tiers per front, and the correction cycle
+
+### What the research changed
+
+Three findings from prior art (2026-12-12) are now part of this spec:
+
+- **The tier is not one axis.** Implementation and verification measure the **size of the change**
+  (files touched, net lines); exploration measures the **search space** (candidate files, hops).
+  SWE-bench Verified ships a native human difficulty estimate and the patch proxy bands on
+  `files_touched`/`net_loc`; it also reports that lines changed predict difficulty 11x and that
+  multi-file tasks are 4x harder. GraphCode-Bench evaluates call-graph questions at 1 and 2 hops with
+  read-only tools and at most 10 turns. So a *small* task may legitimately cost many turns of
+  searching, and that cost is the measurement, not a defect.
+- **Exploration is its own capability.** SWE-Explore isolates it instead of collapsing it into
+  resolved/unresolved, which is exactly the mistake the first B03a runs made.
+- **The metric set is settled practice.** repowise-bench pairs tasks and reports cost/task, wall/task,
+  tool calls, **files read** and score. We record all of them except files read.
+
+### Tier definition (normative)
+
+| Tier | Implementation / verification (change size) | Exploration (search space) |
+|---|---|---|
+| small | 1 file, ≤ 10 net lines: a rename or a feature detail | ≤ 10 candidate files, 1 hop |
+| medium | ~3 files, ≤ 30 net lines | 11-60 candidates, or an ambiguous term that forces narrowing |
+| large | several files **plus tests**, hundreds of lines | > 60 candidates, ≥ 2 hops, subtree must be chosen before searching |
+
+A task declares `tier` and `front`, and a guard computes the axis for its front from the repository or
+the reference patch and fails when the declared tier does not match the measured bucket. A label
+nobody checks is the thing this feature exists to remove.
+
+### Metrics per front
+
+| Metric | Source | Status |
+|---|---|---|
+| cost, wall time, turns, tokens in/out/cache | `metrics.ts` | already recorded |
+| tool mix | `toolCallsByName` | already recorded |
+| outcome (verified, or the failing check) | verifier | already recorded |
+| **distinct files read** | derived from tool-call arguments | **to add**: it separates "explored well" from "explored a lot" |
+| patch files / net lines (implementation) | the diff the cell produced | to add with the implementation front |
+| detection precision at file granularity (verification) | seeded-defect list | to add with the detection front |
+
+### The six cells
+
+| Front | small | medium | large |
+|---|---|---|---|
+| Exploration | `express` task **measured** (6 candidates) | `fastify` task **measured** (32 candidates) | `hono`, 245 files in `src/` — **missing** |
+| Implementation | — missing | — missing | — missing |
+| Verification | — missing | — missing | — missing |
+
+### The correction cycle (the working loop)
+
+Every iteration runs the same five steps, and skipping one is what turns a benchmark into an opinion:
+
+1. **Measure** the six cells against bare Pi, three repetitions per cell, and read the per-tier and
+   per-front rollup.
+2. **Judge against the declared fronts**: fewer turns, less wall time, or a better outcome. A tie is a
+   tie; it is not "close enough".
+3. **If a front does not move, name the defect class before touching anything**:
+   - *task defect* — the task is answerable without the capability under test (this is what the
+     `explore` measurements showed: zero calls in every cell, at 8 files and at 57);
+   - *tool defect* — the capability is reachable but not chosen, or chosen and slow (declare, callable
+     and preferred are three different states, and only the third wins a benchmark);
+   - *harness defect* — the runner or verifier mis-measures (four such defects were already found this
+     way: `.pilot-verify/`, `answer.json`, `.git/index`, and the ESM probe).
+4. **Research the fix before designing it**: `docs/research/` for local notes, the literature named
+   above (SWE-Explore, GraphCode-Bench, repowise-bench, code-review-arena, CyberGym, SecLLMHolmes),
+   and Pi's own capabilities — a pre-existing approach is preferred over a new one, and an invented
+   mechanism must say which capability it relies on.
+5. **Re-measure the same cells** and record the before/after. A fix that cannot be measured is not a
+   fix; it is a hypothesis and it goes in the log as one.
+
+### Tasks for this slice, in order
+
+| ID | Task | Why first |
+|---|---|---|
+| T9 | Distinct files read per cell, from the tool-call arguments | Cheapest signal that separates exploring well from exploring a lot, and the missing metric repowise-bench uses |
+| T10 | Tier guard per front (computed, not declared) | Every later number is grouped by tier; a lying label poisons all of them |
+| T11 | Implementation front: one small (rename/detail, 1 file ≤ 10 lines) and one medium (~3 files, repo's own tests, `npm install` in the verifier) | The front that answers the owner's original question about change sizes |
+| T12 | Verification front: seeded defect in the disposable worktree, scored at file and line granularity | The adversarial review front, with the `detection_f_beta` shape |
+| T13 | Exploration large on `hono` (245 files in `src/`) | The missing tier of the only front that currently measures |
+
+Every task above is measured against bare Pi with three repetitions before anything is concluded.
