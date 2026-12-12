@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,6 +67,20 @@ const PACKAGE_ROOT = resolve(HERE, "..", "..");
 
 const ATTEMPTS_FILE = "attempts.json";
 const AGGREGATE_FILE = "aggregate.json";
+
+/** A plain copy of a tree, so a baseline can be patched without touching the shared clone. */
+function copyTreeInto(source: string, target: string): void {
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (entry.isDirectory()) {
+      mkdirSync(to, { recursive: true });
+      copyTreeInto(from, to);
+    } else if (entry.isFile()) {
+      writeFileSync(to, readFileSync(from));
+    }
+  }
+}
 const CELLS_DIRECTORY = "cells";
 const STATS_TIMEOUT_MS = 5_000;
 const EXIT_TIMEOUT_MS = 5_000;
@@ -825,16 +839,28 @@ export function createLiveDependencies(): PilotDependencies {
     },
     launch: spawnRpcChild,
     indexPrep: (worktree) => prepareCodegraphIndex(worktree),
-    verify: (task, worktree) =>
-      task.fixture === "non-code"
-        ? verifyNonCodeTask({ task, worktree })
-        : // A repository task is compared against the clone at its pinned commit, never against a
-          // shipped fixture: the fixture would report every file as changed.
-          verifyTask({
-            task,
-            worktree,
-            ...(task.repo === undefined ? {} : { fixtureDir: ensureRepository(task.repo).path }),
-          }),
+    verify: async (task, worktree) => {
+      if (task.fixture === "non-code") {
+        return await verifyNonCodeTask({ task, worktree });
+      }
+      // A repository task is compared against the clone at its pinned commit, never against a shipped
+      // fixture: the fixture would report every file as changed. A task with a planted defect is
+      // compared against that same clone *with the patch applied*, otherwise the planted line itself
+      // reads as an agent edit.
+      const clone = task.repo === undefined ? undefined : ensureRepository(task.repo).path;
+      if (clone === undefined || task.plant === undefined) {
+        return await verifyTask({ task, worktree, ...(clone === undefined ? {} : { fixtureDir: clone }) });
+      }
+      const baseline = mkdtempSync(join(tmpdir(), "pi-pilot-baseline-"));
+      assertTempPath(baseline);
+      try {
+        copyTreeInto(clone, baseline);
+        await plantDefect(baseline, task.plant);
+        return await verifyTask({ task, worktree, fixtureDir: baseline });
+      } finally {
+        rmSync(baseline, { recursive: true, force: true });
+      }
+    },
   };
 }
 

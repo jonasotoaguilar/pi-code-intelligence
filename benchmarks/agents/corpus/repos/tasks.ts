@@ -83,7 +83,7 @@ export const REPO_TASKS: readonly AgentTask[] = [
       "Do not change any other file. Turn limit: 12 turns. Time limit: 6 minutes.",
     ].join("\n"),
     limits: { maxTurns: 12, wallTimeMs: 360_000 },
-    verifier: { probe: "repo-express-planted.test.ts", protectedPaths: ["lib/express.js", "lib/application.js"] },
+    verifier: { probe: "repo-express-planted.test.ts", protectedPaths: PROTECT_ALL },
     repo: EXPRESS,
     tier: "small",
     front: "verification",
