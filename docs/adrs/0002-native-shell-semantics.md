@@ -4,6 +4,8 @@
 
 Status: accepted design direction; runtime proof pending SPIKE-03. Date: 2026-12-07.
 
+Note (2026-12-10): the runtime proof this status waits for has since been recorded. [ADR-0004](0004-bash-capture.md) reports 22 real-host cases against native `/bin/bash`, and plan §11 marks SPIKE-03 done with hook-only observation, no owned `bash` wrapper in P0. The decision above stands unchanged.
+
 ## Context
 
 Agents often combine unrelated commands in one shell call, and also compose dependent pipelines, conditional lists, redirects and background jobs. Reducing turns is desirable; command splitting or rewriting can change execution and conceal failures. Static analysis and command rewriting cannot establish reliable attribution for arbitrary mixed output. The design must distinguish native execution semantics, observed output and explicit execution boundaries (see [Shell specification](../SHELL_EXECUTION.md)).

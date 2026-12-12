@@ -78,7 +78,7 @@ G7. Establish a reproducible feedback loop for tool descriptions, schemas, outpu
 
 | ID | Decision |
 |---|---|
-| ADR-001 | TypeScript extension and host-independent TypeScript core first. All first-party implementation, tests and runners are TypeScript; any future language change is outside this scope and requires explicit approval. |
+| [ADR-0001](docs/adrs/0001-typescript-modular-extension.md) | TypeScript extension and host-independent TypeScript core first. All first-party implementation, tests and runners are TypeScript; any future language change is outside this scope and requires explicit approval. |
 | ADR-002 | CodeGraph initially, provider interface with bounded capability discovery; no required alternate graph engine. |
 | ADR-003 | Use hooks for safe augmentation, explicit registration/replacement for new schemas or execution control. |
 | ADR-004 | Deterministic runtime with no extra model calls. |

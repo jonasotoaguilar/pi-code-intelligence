@@ -19,7 +19,7 @@ Rules that apply to every contract below:
 - **Opaque, scoped, versioned IDs.** All IDs are opaque, scoped and versioned.
 - **Host-independent.** Keep these contracts host-independent; never use Pi types in core contracts.
 - **No secrets by default.** Never persist secrets by default.
-- **Where the types live.** `contracts/evidence.ts` holds the evidence types, `contracts/ports.ts` the provider and storage ports, and `contracts/comparison.ts` the semantic-delta vocabulary; the knowledge provider (`KnowledgeProvider` below) is P1 and not implemented yet. The operation fingerprint itself is `lib/output/fingerprint.ts` (`OperationFingerprint`), because its adapter domain is the output engine's.
+- **Where the types live.** `contracts/evidence.ts` holds the evidence types, `contracts/ports.ts` the provider and storage ports, and `contracts/comparison.ts` the semantic-delta vocabulary; the knowledge provider (`KnowledgeProvider` below) is implemented behind the knowledge flags, which ship off (plan §11 W03 and A01); it is P1 and no shipped default uses it yet. The operation fingerprint itself is `lib/output/fingerprint.ts` (`OperationFingerprint`), because its adapter domain is the output engine's.
 - **Requirement IDs.** `E-12` is defined in [PRD section 5](../PRD.md#5-functional-requirements); P1 and EXP follow the [PRD release policy](../PRD.md#4-release-policy).
 
 ## Contents

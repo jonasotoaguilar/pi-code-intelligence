@@ -4,6 +4,8 @@
 
 Status: accepted for planning as a bounded P1 capability. No code, measurement or runtime probe exists for it yet; implementation follows the core gate decision (plan §12). Covers E-12 (internal knowledge provider and classification), E-13 (four-step routing and multilingual handling), E-14 (selective inclusion, novelty and conflicts), E-15 (resource safety), the A-01/A-02/A-03 extensions (selector and selectors), E-11 (conditional index) and B-07 (evaluation). Date: 2026-12-08.
 
+Note (2026-12-10): code and a measurement exist now. SPIKE-07 recorded the feasibility probe ([ADR-0011](0011-knowledge-retrieval-feasibility.md), `fcfc34f`), and plan §11 records the knowledge provider (W03), the `explore.content` wiring (A01) and the opt-in `read` `section`/`key` replacement (A02). Nothing is enabled by default: the knowledge flag is off and the `read` selectors require the explicit `replacement` mode. No index exists and the decision above stands unchanged.
+
 ## Context
 
 `explore` ships today with `{query, scope?}`, a deterministic intent resolver, reciprocal rank fusion over CodeGraph and ripgrep, a workspace scope guard that fails closed, verified source ranges and a session recall store ([ADR-0007](./0007-explore-retrieval.md), [ADR-0005](./0005-codegraph-transport.md), [ADR-0006](./0006-session-recall-store.md)). Structural answers can be correct about current behavior while missing the intended contract, a deployment setting or a compatibility constraint that lives in Markdown or configuration. Agents then spend turns finding it with ordinary search and reads, or never find it.

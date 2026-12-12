@@ -5,7 +5,7 @@
 Status: accepted as a bounded probe result (SPIKE-07). It records only what was observed on the
 pinned host; it enables no feature and adds no dependency. Date: 2026-12-08.
 
-Covers S3-S8 and S11 of the specification amendment, plan items E-12..E-15, E01b and B-07, and the
+Covers §S3-§S8 and S11 of the specification amendment, plan items E-12..E-15, E01b and B-07, and the
 open questions [ADR-0008](./0008-document-and-configuration-retrieval.md) recorded as
 "verified versus hypothesis". No model call, no network, no paid run and no credential were used.
 
@@ -261,5 +261,5 @@ Consequences for the planned items, and nothing beyond them:
   runtimes, and the floor version is explicitly unverified.
 - **Repair the multilingual resolver inside the probe.** Rejected: the resolver is production code
   outside this task's surface. The observed term sets are the input to E01b, not a fix.
-- **An embeddings or model-based classifier for routing.** Out of scope and unchanged: S7 forbids
+- **An embeddings or model-based classifier for routing.** Out of scope and unchanged: §S7 forbids
   it as a baseline and this probe produced nothing that would justify it.
