@@ -260,3 +260,30 @@ This run found two more defects, and neither is a measurement:
 
 **Consequence to keep in view**: until defect 2 is fixed, any task on a repository with an explicit
 `"type"` field is unmeasurable, and a zero there must never be read as "the model got it wrong".
+
+**Run 3 (both fixes in, 4 cells, 4 verified, $0.004220).**
+
+| Task | Tier/front | Arm | Outcome | Turns | Wall | Cost | Tools |
+|---|---|---|---|---|---|---|---|
+| express lib-requires | small/exploration | A | pass | 5 | 12.0 s | $0.001259 | bash 4 |
+| express lib-requires | small/exploration | C | pass | **4** | **7.2 s** | **$0.000786** | bash 2, write 1 |
+| fastify schema-consumers | medium/exploration | C | pass | 5 | 12.0 s | **$0.001019** | bash 4, write 1 |
+| fastify schema-consumers | medium/exploration | A | pass | 5 | 9.9 s | $0.001156 | bash 3, write 1 |
+
+`rollup`: `small/exploration` 2 cells / 2 verified / 9 turns / 19.2 s / $0.002045;
+`medium/exploration` 2 cells / 2 verified / 10 turns / 21.9 s / $0.002175.
+
+**Both verifier defects are closed and the probe fix is confirmed by a real run**: the probe's own
+directory now carries `{"type":"module"}`, so a `.ts` probe runs as ESM inside a CommonJS repository
+and both fastify arms verified.
+
+**What this does not establish.** One cell per arm, and the small tier reversed between runs: the
+first run measured the package *losing* (5 turns against 4, 9.6 s against 8.0 s) and this one
+measures it *winning* (4 against 5, 7.2 s against 12.0 s). Same task, same model, opposite direction:
+that is run-to-run variance at n=1, not an effect. What the three runs do establish is that the
+harness now measures both tiers cleanly on real repositories, so the next step is repetition and a
+larger tier, not a conclusion.
+
+`explore` was still called zero times in every cell of every run: the tool is available, declared and
+callable, and the model reaches for `bash` instead. That remains the S7 defect and the largest single
+candidate for actually moving the fronts.

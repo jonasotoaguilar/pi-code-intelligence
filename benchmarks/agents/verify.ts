@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -130,6 +130,11 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
   let output = "";
 
   mkdirSync(probeDirectory, { recursive: true });
+  // The probe is ESM. Inside a repository that declares `"type": "commonjs"` Node would read a `.ts`
+  // probe as CommonJS and reject its `import` before a single assertion runs, scoring the cell zero
+  // for a reason that has nothing to do with the answer. A local package marker makes the probe's
+  // own directory ESM whatever the repository says.
+  writeFileSync(join(probeDirectory, "package.json"), '{"type":"module"}\n');
   copyFileSync(join(PROBE_SOURCE, probe), probeTarget);
   try {
     const result = await runner.run(process.execPath, {
