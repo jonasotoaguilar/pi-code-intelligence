@@ -48,6 +48,18 @@ export const FASTIFY = {
  */
 export const FASTIFY_SCHEMA_CONSUMERS = ["lib/error-handler.js", "lib/reply.js", "lib/route.js", "lib/schema-controller.js"] as const;
 
+export const HONO = {
+  url: "https://github.com/honojs/hono",
+  commit: "f6e5ce1473781ffa1fa245c78c4767a78988515c",
+} as const;
+
+/**
+ * Large tier: the question points at all of `src/` (245 files) and applies a conjunction, so the
+ * search space is the whole tree even though the answer is 28 paths. Computed inside the clone with:
+ *   rg -l "from ['\"](\\.\\./){2,}[^'\"]+['\"]" src/ | grep '^src/middleware/' | grep -v '\.test\.'
+ */
+export const HONO_MIDDLEWARE_UPWARD_IMPORTS = ["src/middleware/basic-auth/index.ts", "src/middleware/bearer-auth/index.ts", "src/middleware/body-limit/index.ts", "src/middleware/cache/index.ts", "src/middleware/combine/index.ts", "src/middleware/compress/index.ts", "src/middleware/context-storage/index.ts", "src/middleware/cors/index.ts", "src/middleware/csrf/index.ts", "src/middleware/etag/index.ts", "src/middleware/ip-restriction/index.ts", "src/middleware/jsx-renderer/index.ts", "src/middleware/jwk/jwk.ts", "src/middleware/jwt/index.ts", "src/middleware/jwt/jwt.ts", "src/middleware/language/language.ts", "src/middleware/logger/index.ts", "src/middleware/method-not-allowed/index.ts", "src/middleware/method-override/index.ts", "src/middleware/mount/index.ts", "src/middleware/powered-by/index.ts", "src/middleware/pretty-json/index.ts", "src/middleware/request-id/request-id.ts", "src/middleware/secure-headers/secure-headers.ts", "src/middleware/serve-static/index.ts", "src/middleware/timeout/index.ts", "src/middleware/timing/timing.ts", "src/middleware/trailing-slash/index.ts"] as const;
+
 export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-express-lib-requires",
@@ -123,6 +135,31 @@ export const REPO_TASKS: readonly AgentTask[] = [
     front: "exploration",
     search: { directory: "lib", term: "require\\(['\"][^'\"]*\\.[^'\"]*['\"]\\)", hops: 1, ambiguous: false },
   },
+  {
+    id: "repo-hono-middleware-upward",
+    taskClass: "caller-impact",
+    title: "Which middleware modules import from two or more levels up",
+    prompt: [
+      "You are working inside a copy of the hono repository. Work only inside it.",
+      "",
+      "Which non-test files under `src/` import another module using a relative path that climbs two",
+      "or more levels (`../../` or deeper) **and** live under a `middleware/` directory?",
+      "A file counts when its import specifier starts with `../../`. Test files do not count.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"files": ["<every matching file, repository-relative, sorted>"]}',
+      "",
+      "`files` lists the matching files and nothing else.",
+      "Do not change any other file. Turn limit: 15 turns. Time limit: 8 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 15, wallTimeMs: 480_000 },
+    verifier: { probe: "repo-hono-upward.test.ts", protectedPaths: PROTECT_ALL },
+    repo: HONO,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "src", term: "from ['\"](\\.\\./){2,}", hops: 1, ambiguous: false },
+  },
 ]
+
 
 
