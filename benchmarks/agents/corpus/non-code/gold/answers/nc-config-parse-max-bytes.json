@@ -1,0 +1,7 @@
+{
+  "documents": [],
+  "settings": ["stages.parse.maxBytes"],
+  "constraints": {
+    "maxParseBytes": 1048576
+  }
+}

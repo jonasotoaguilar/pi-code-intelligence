@@ -1,0 +1,7 @@
+{
+  "documents": ["docs/ja/セッション.md"],
+  "settings": ["/session/ttlMinutes"],
+  "constraints": {
+    "ttlMinutes": 30
+  }
+}

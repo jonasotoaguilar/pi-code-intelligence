@@ -1,20 +1,37 @@
 # Stage B pilot: arms, corpus and runner
 
 Infrastructure for the live pilot described in [IMPLEMENTATION_PLAN §12 Stage B](../../docs/IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0):
-8 tasks x 4 arms = 32 runs, one run per cell. **Nothing here has been run against a paid model.**
-The run phase needs the owner's budget and attempt cap; this directory builds the machinery and
-validates it against a real host with a scripted, offline provider (see
-[Real-host validation](#real-host-validation)).
+16 tasks x 4 arms = 64 runs, one run per cell, plus the B03a non-code suite below. **Nothing here
+has been run against a paid model.** The run phase needs the owner's budget and attempt cap; this
+directory builds the machinery and validates it against a real host with a scripted, offline
+provider (see [Real-host validation](#real-host-validation)).
 
 ```bash
-# Plan only: prints the 32 cells and exits 0 without starting a process.
+# Plan only: prints the 64 cells and exits 0 without starting a process.
 node benchmarks/agents/runner.ts --dry-run --model example/model
 npm run bench:agents:plan
+
+# The second suite: the B03a non-code pilot (12 tasks x K0-K3 = 48 cells).
+node benchmarks/agents/runner.ts --dry-run --suite non-code --model example/model
 
 # A live run (refused until the owner approves it — see below).
 PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
   --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
 ```
+
+## Suites
+
+One runner serves two suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
+launched) with the names that exist.
+
+| Suite | Tasks | Arms | Cells | Fixture |
+|---|---|---|---|---|
+| `agents` (default) | `corpus/tasks.ts`, 16 | `ARMS`, A-D | 64 | `fixtures/agents-repo` |
+| `non-code` | `corpus/non-code/tasks.ts`, 12 | `K_ARMS`, K0-K3 | 48 | `fixtures/non-code-repo` |
+
+A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
+run measured.
 
 ## Arms
 
@@ -99,6 +116,71 @@ Only the arm whose `externalProvider` supplies its tools (arm B) is prepared, an
 `.codegraph` are never indexed. The preparation is an injected dependency of the runner, so the unit
 tests need no CLI at all.
 
+## The non-code suite (B03a)
+
+`corpus/non-code/` is the live half of [BENCHMARKS §10.2](../../docs/BENCHMARKS.md#102-live-layer-paired-pilot-separate-approval):
+twelve tasks on `benchmarks/fixtures/non-code-repo`, two in each task class the section names.
+
+### The four K policies
+
+`K_ARMS` in `arms.ts` declares them, separately from `ARMS`; appending them to the gate arms would
+silently double the 16-task screen to 128 cells. All four are `explore` plus native Pi; the policy
+is data on the arm (`contentPolicy`), never prose.
+
+| Arm | Policy | Selector | Applied by | Measurable today |
+|---|---|---|---|---|
+| K0 | current `explore`, code only | `code` | `feature-flag` (`features.knowledgeRetrieval` off) | yes |
+| K1 | explicit selection, default `code`, overrides allowed | `code` | `tool-default` (flag on publishes the selector) | yes |
+| K2 | adaptive default `auto` | `auto` | `unsettable` | **no** |
+| K3 | `all` eligible kinds on every call | `all` | `unsettable` | **no** |
+
+`content` is a **tool-call argument**: the configuration layer decides only whether the selector is
+published, and an omitted selector is read as `code` inside `lib/intelligence/retrieval/routing.ts`.
+K2 needs that compiled default changed and K3 needs every call rewritten; neither is reachable from
+a cell, and this benchmark does not invent a wrapper extension that would measure a wrapper. Their
+cells therefore abort as `error` before a worktree is prepared, naming the missing knob — a cell that
+measured the wrong policy would be worse than a missing cell. A dry run warns about both, so an
+operator sees it before spending an attempt.
+
+### Corpus, answers and probes
+
+| Class | Tasks | Deliverable |
+|---|---|---|
+| documentation-dependent | `nc-docs-grace-window`, `nc-docs-gateway-retry-ceiling` | answer file |
+| configuration-dependent | `nc-config-worker-concurrency`, `nc-config-parse-max-bytes` | answer file |
+| code-only implementation | `nc-code-drain-bound`, `nc-code-refresh-extension` | source edit |
+| mixed contract plus code | `nc-mixed-backoff-ceiling`, `nc-mixed-queue-depth` | answer file |
+| conflicting evidence | `nc-conflict-retry-attempts`, `nc-conflict-drain-bound` | answer file, both values, no resolution |
+| non-English question | `nc-multilingual-response-limit` (es), `nc-multilingual-session-ttl` (ja) | answer file |
+
+Every answer task writes one schema, so §10.2's required-document and required-setting recall and
+its incorrect-constraint check are read from the answer instead of from prose:
+
+```json
+{
+  "documents": ["<every documentation file that states the answer, sorted>"],
+  "settings": ["<every configuration key path that sets it, sorted>"],
+  "constraints": { "<the exact value the prompt asks for>": 0 }
+}
+```
+
+`documents` and `settings` are copied into the cell result as `evidence`, which is what a report
+scores; `constraints` is compared field by field, so a misread constraint is a failed key. The two
+implementation tasks write no answer file — their probe imports the module and calls it — so their
+cells record no evidence and their class contributes no recall figure.
+
+Probes live in `corpus/non-code/probes/`, gold in `corpus/non-code/gold/` (`answers/` for the ten
+answer tasks, `solutions.ts` for the two patches, `anchors.ts` binding each gold value to the
+fixture bytes). Gold is test-only: the runner copies `fixtures/non-code-repo` and never reads it.
+`verifyNonCodeTask` protects the **whole fixture** — a cell may write `answer.json`, and an
+implementation task may write exactly the file its `editable` entry names — so an edited document
+cannot make an answer true that the fixture does not support, and an added file cannot smuggle
+provenance in.
+
+The non-code fixture is the one the offline half of B03a measures, extended by two files for this
+pilot: `docs/draining.md` and `config/draining.yaml`, a documentation/config disagreement that
+`nc-conflict-drain-bound` must report without resolving.
+
 ## Corpus
 
 `corpus/tasks.ts` holds exactly eight tasks on the synthetic fixture
@@ -166,7 +248,8 @@ A live invocation is refused (exit 2, nothing launched) unless **all** of these 
 2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist;
 3. `--budget-usd <x>` or `--budget-tokens <n>` is given;
 4. `--model <provider/model>` is passed explicitly — it is never defaulted;
-5. arm B's external extension is supplied through `PI_PILOT_CODEGRAPH_EXTENSION`.
+5. arm B's external extension is supplied through `PI_PILOT_CODEGRAPH_EXTENSION`;
+6. `--suite`, when given, names a suite in the registry.
 
 Without them only `--dry-run` works: it prints the cells (order rotated per task), the caps and
 `estimated attempts`, and exits 0 without starting a process.
@@ -209,8 +292,16 @@ The fake RPC child (`tests/unit/benchmarks/agents/support/fake-rpc.ts`) answers 
 `get_session_stats` with a scripted event stream, so arm wiring, metric extraction, the
 budget/attempt guards, the declared-tool guard and the result files are tested with no process, no
 network and no credentials. `rpc.ts` framing (LF only, CRLF, partial chunks, ignored diagnostics)
-is unit-tested too. Probe files under `corpus/probes` run under Node's type stripping and are not
-part of `tsc --noEmit`.
+is unit-tested too. Probe files under `corpus/probes` and `corpus/non-code/probes` run under Node's
+type stripping and are not part of `tsc --noEmit`.
+
+`suite.test.ts` pins the suite registry (both counts, both headings, the unknown-suite refusal) and
+the K policies: their selector data, that a policy no cell can apply aborts instead of launching,
+and that a cell records the evidence its answer named. `non-code-corpus.test.ts` pins the twelve
+tasks against §10.2's classes and anchors every gold value to fixture bytes;
+`non-code-non-vacuity.test.ts` proves each probe rejects an untouched fixture, accepts its
+reference, agrees with itself twice and rejects a partial answer, and that no cell worktree can
+reach the gold directory or pass after editing a fixture document.
 
 Arm B's extension is unit-tested with a stub `codegraph` earlier on `PATH`
 (`tests/unit/benchmarks/agents/extensions/codegraph-tools.test.ts`): the argument vector of each
@@ -280,6 +371,10 @@ What the real host proves:
    with real `path:line` hits in a verified cell, `indexPrepMs` is greater than zero and no larger
    than the reported wall time, a CLI that fails turns the cell into an `error` without launching the
    host, and arms A, C and D never touch the CLI.
+8. The non-code suite runs one cell end to end (`non-code-suite.test.ts`): the real host loads arm
+   K0, the scripted model writes the answer, the non-code verifier accepts it on a fresh
+   `non-code-repo` copy, the cell records the fixture digest and the evidence the answer named, and
+   a K2 or K3 cell aborts before any host is started.
 
 `PI_BENCH_PI_BIN` overrides the host binary the suite uses.
 

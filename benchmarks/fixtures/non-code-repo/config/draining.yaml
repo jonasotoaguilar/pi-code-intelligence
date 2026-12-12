@@ -1,0 +1,3 @@
+# Gateway drain bound applied at start-up.
+draining:
+  boundMs: 2000

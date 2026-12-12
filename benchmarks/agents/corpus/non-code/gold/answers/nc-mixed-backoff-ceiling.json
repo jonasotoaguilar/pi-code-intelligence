@@ -1,0 +1,9 @@
+{
+  "documents": ["docs/long/reference.md"],
+  "settings": ["/gateway/backoffCeilingMs"],
+  "constraints": {
+    "ceilingMs": 5000,
+    "initialDelayMs": 100,
+    "implementedIn": "src/retry.ts"
+  }
+}

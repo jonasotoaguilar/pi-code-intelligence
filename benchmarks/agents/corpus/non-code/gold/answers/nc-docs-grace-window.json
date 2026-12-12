@@ -1,0 +1,7 @@
+{
+  "documents": ["docs/quickstart.md"],
+  "settings": [],
+  "constraints": {
+    "graceWindowSeconds": 45
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "documents": ["docs/long/reference.md"],
+  "settings": [],
+  "constraints": {
+    "totalBackoffMs": 5000,
+    "connectCeilingMs": 100,
+    "responseCeilingMs": 4000
+  }
+}

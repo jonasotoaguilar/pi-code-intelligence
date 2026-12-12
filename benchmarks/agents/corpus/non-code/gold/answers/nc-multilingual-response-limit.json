@@ -1,0 +1,7 @@
+{
+  "documents": ["docs/es/limites.md", "docs/limits.md", "docs/pt/limites.md"],
+  "settings": [],
+  "constraints": {
+    "responseLimitMiB": 4
+  }
+}
