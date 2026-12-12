@@ -640,3 +640,18 @@ front and no tier where this package reliably beats bare Pi on turns, time or co
 that the package carries an overhead of about one turn at small sizes and no reliable saving anywhere,
 and that the durable value of this work is the harness itself: 8 tasks, 4 repositories, a verifier that
 patched seven real defects, and three falsified directions.
+
+**Where the overhead actually is, from data already paid for (2026-12-12).** The 16 cells of the last
+run, split by arm, with no new spend:
+
+| Arm | prompt/turn | cacheRead/turn | out/turn | reasoning/turn | $/cell |
+|---|---|---|---|---|---|
+| A bare Pi | 929 | 3 951 | 283 | 178 | $0.00184 |
+| C + package | 989 | 4 296 | 306 | 181 | $0.00216 |
+
+The package's injected context costs **+60 prompt tokens and +345 cached tokens per turn (+6% and
++9%)**, with essentially the same reasoning volume. It is not a heavyweight prompt, and there is no
+large surplus to trim: the cost gap is those percentages repeated over a few more turns, not a bloated
+system message. Trimming the injected context could recover at most about a tenth of it, so **the
+overhead is not the defect to attack** — the defect, if there is one, is that the package's value
+depends on a tool the model does not reach for on its own.
