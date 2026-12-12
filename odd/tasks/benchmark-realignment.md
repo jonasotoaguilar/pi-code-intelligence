@@ -500,3 +500,21 @@ suffices. Two consequences:
 importers) and re-run the same 3-repetition design. Expectation to falsify: if hop-2 still ties, the
 package's tooling adds nothing measurable to exploration and the honest report is that the gates stay
 off.
+
+**Hop-2 scoping measured, for the next unit (2026-12-12).** The second-hop task needs a gold whose size
+a model can still produce exactly, so the subtree has to be chosen carefully. Measured on the clones:
+
+| Candidate hop-2 question | Hop 1 | Hop 2 answer size | Verdict |
+|---|---|---|---|
+| express: definition of `res.send`, then callers in `lib/` | `lib/response.js` | 1 file | too trivial: one file both defines and calls it |
+| hono: definition of `Context`, then importers in `src/` | `src/context.ts` | 51 files | too large: an exact 51-path answer rewards bookkeeping, not retrieval |
+| hono: definition of `Context`, then importers in `src/middleware/` | `src/context.ts` | **20 files** | usable: large search space, 2 hops, an answer a careful agent can produce |
+
+So the task to author next is `repo-hono-context-importers`: two-hop, `src/context.ts` plus the 20
+middleware importers, `tier: large`, `front: exploration`, gold computed with
+`rg -l "from ['\"][^'\"]*context(\.ts)?['\"]" src/middleware/` minus test files. The probe asserts both
+fields exactly and the tier guard recomputes the hop count.
+
+Why this is the decisive unit: every task so far is `hops: 1`, one `grep` answers it, and the package
+therefore had nothing to add (24 cells, no front moved over three repetitions). If a two-hop task also
+ties, the honest conclusion is that the gates stay off.
