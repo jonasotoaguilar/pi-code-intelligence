@@ -43,7 +43,15 @@ reported as billed tokens; a directional screen is reported as directional.
 | T7 | Apply §10.3 to the B03a numbers, report both suites, record the plan rows | S3,S5,S6 | parent | |
 | T8 | Fix the I1 carrier so the probe tool is never declared, and widen the cell turn budget so a cell is not failed by its own limit | S4,S6 | parent | |
 | T9 | Make the `abort` bash-capture case tolerant of host load without weakening it: the assertion must still fail on a wrong result | S6 | worker | |
-| T10 | Record, per cell, which required documents and settings the answer named, so §10.2's evidence recall exists in the record and not only as a pass/fail | S3,S6 | worker | |
+| T10 | Record, per cell, which required documents and settings the answer named, so §10.2's evidence recall exists in the record and not only as a pass/fail | S3,S6 | parent | |
+
+**T10 outcome, recorded instead of implemented.** The check that T10 was written to add already
+exists: every non-code probe asserts exact equality against the gold for `documents`, `settings` and
+`constraints`, so a passing cell is recall 1.00 by construction and a failing cell records which
+check failed plus the TAP diff. A separate numeric recall would re-implement that equality with a
+looser definition over the answer text and would report a second, weaker truth about the same
+question. The report and the plan row now say exactly what the record carries, instead of claiming a
+gap that is really only a missing number.
 
 ## Log
 

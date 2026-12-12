@@ -82,12 +82,18 @@ of the run that failed.
   stays unbuilt**, and §10.1's requirement that the index prove a measured benefit before it is
   built remains unmet rather than satisfied by a screen.
 
-## 5. What the record does not contain
+## 5. What the record does and does not contain
 
 - §10.2 asks each run to record required-document recall, required-setting recall and incorrect
-  constraint interpretation per cell. The acceptance checks verify the answers deterministically, but
-  the per-cell record carries no evidence breakdown, so those three are **not recorded** here. The
-  classes and outcomes are; the recall figures are not.
+  constraint interpretation per cell. Every non-code probe asserts exact equality against the gold —
+  `assert.deepEqual(answer["documents"], REQUIRED_DOCUMENTS, "required-document recall")` and the
+  same for `settings` and `constraints` — so a `verified-pass` cell means **recall 1.00 by
+  construction**, and a failing cell records which of the three failed in `verifier.failures`
+  (`probe failed: required-document recall`) together with the TAP diff in `verifier.output`.
+- What is therefore missing is a *number* per cell, not the evidence: the record carries the check,
+  its name and the diff. A separate numeric recall was considered and deliberately not added: it
+  would re-implement the probe's equality with a looser definition (substring matching over the
+  answer text), so it would report a second, weaker truth about the same question.
 - One repetition. No interval is computed and none is implied.
 - K2 and K3 have zero cells, by design.
 - Cost is provider-reported session accounting, not a local price table.
