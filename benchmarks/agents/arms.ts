@@ -152,6 +152,23 @@ const K3: ArmDefinition = {
 };
 
 /** The non-code suite's arms, in policy order. Never merged into {@link ARMS}. */
+/**
+ * The one arm that measures the shipped prompt layer: `prompts.enabled` ships off, so the package's own
+ * tool guidance never reaches the model. Kept out of `ARMS` because the gate plan is pinned to four.
+ */
+const EXPLORE_PROMPTS: ArmDefinition = {
+  id: "P",
+  label: "explore-with-guidance",
+  summary: "Arm C with the shipped prompt layer on, so its tool-selection guidance reaches the model.",
+  features: { explore: true, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "explore"],
+  backendTools: ["explore"],
+  promptsEnabled: true,
+};
+
+export const PROMPT_ARMS: readonly ArmDefinition[] = [EXPLORE_PROMPTS];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -172,7 +189,7 @@ export const K_ARM_REFUSALS: readonly string[] = K_ARMS.filter(
 );
 
 export function armById(id: ArmId): ArmDefinition {
-  const arm = [...ARMS, ...K_ARMS].find((candidate) => candidate.id === id);
+  const arm = [...ARMS, ...PROMPT_ARMS, ...K_ARMS].find((candidate) => candidate.id === id);
   if (arm === undefined) {
     throw new Error(`unknown arm ${id}`);
   }
@@ -182,6 +199,10 @@ export function armById(id: ArmId): ArmDefinition {
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   return {
+    // The shipped layer has prompts off; the arm that measures it writes the layer explicitly.
+    ...(arm.promptsEnabled === true
+      ? { prompts: { enabled: true, globalGuidelines: true, roleGuidelines: true } }
+      : {}),
     features: {
       explore: arm.features.explore,
       recall: arm.features.recall,

@@ -1,4 +1,4 @@
-import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, armById } from "./arms.ts";
+import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, PROMPT_ARMS, armById } from "./arms.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
@@ -41,7 +41,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Repository pilot plan",
     tasks: REPO_TASKS,
     // Bare Pi against bare Pi plus this package: the comparison the owner asked for.
-    arms: [armById("A"), armById("C")],
+    arms: [armById("A"), armById("C"), ...PROMPT_ARMS],
   },
 };
 
