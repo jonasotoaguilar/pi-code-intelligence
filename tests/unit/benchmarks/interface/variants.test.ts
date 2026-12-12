@@ -51,7 +51,7 @@ test("I1 rewrites descriptions only, through the observed prepareLoadout seam", 
   }
 });
 
-test("a variant's launch additions are its extension and its probe tool, and nothing for I0", () => {
+test("a variant's launch additions are its extension alone, and nothing for I0", () => {
   const native = variantLaunch(variantById("I0"), "/repo");
   assert.deepEqual(native, { extensions: [], tools: [] });
 
@@ -59,7 +59,10 @@ test("a variant's launch additions are its extension and its probe tool, and not
   assert.deepEqual(described.extensions, [
     "/repo/benchmarks/interface/extensions/interface-descriptions.ts",
   ]);
-  assert.deepEqual(described.tools, ["interface_descriptions"]);
+  // Allowlisting the probe tool is what made the first recorded run unusable: the allowlist entry
+  // declared it to the model over the variant's own `hiddenDeclarations`, so all twenty I1 cells
+  // refused themselves. Loading the extension alone still runs its `prepareLoadout` hook.
+  assert.deepEqual(described.tools, [], "the probe tool is never allowlisted");
 
   assert.throws(() => variantLaunch(variantById("I2"), "/repo"), /is refused and cannot be launched/);
 });

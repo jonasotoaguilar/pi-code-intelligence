@@ -401,7 +401,11 @@ test("the launch carries the variant's extension and its probe tool, and nothing
     extensionsOf(described.launch.args).map((path) => path.split("/").pop()),
     ["interface-descriptions.ts"],
   );
-  assert.equal(toolsOf(described.launch.args).includes(DESCRIPTION_PROBE_TOOL), true, "the probe tool must be active for its hook to run");
+  // The first recorded run proved why the probe must stay out of the allowlist: an explicit
+  // `--tools` entry declares the tool to the model and overrides the variant's own
+  // `hiddenDeclarations`, so every I1 cell refused itself. The extension is loaded with `-e` either
+  // way, which is what makes its `prepareLoadout` hook run.
+  assert.equal(toolsOf(described.launch.args).includes(DESCRIPTION_PROBE_TOOL), false, "the probe tool must not be allowlisted: that would declare it to the model");
   assert.equal(toolsOf(described.launch.args).includes("read"), true, "the native surface stays the same");
 });
 
