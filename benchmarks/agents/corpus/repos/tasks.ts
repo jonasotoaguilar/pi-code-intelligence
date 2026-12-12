@@ -70,6 +70,8 @@ export const REPO_TASKS: readonly AgentTask[] = [
     repo: EXPRESS,
     tier: "small",
     front: "exploration",
+    // Computed: 3 files under lib/ require a sibling, 1 hop, no false positives.
+    search: { directory: "lib", term: "require\\(['\"][^'\"]*\\.[^'\"]*['\"]\\)", hops: 1, ambiguous: false },
   },
   {
     id: "repo-fastify-schema-consumers",
@@ -93,6 +95,8 @@ export const REPO_TASKS: readonly AgentTask[] = [
     repo: FASTIFY,
     tier: "medium",
     front: "exploration",
+    // Computed: 9 files under lib/ mention the term while only 4 require it, which is the ambiguity.
+    search: { directory: "lib", term: "schemas", hops: 1, ambiguous: true },
   },
 ]
 
