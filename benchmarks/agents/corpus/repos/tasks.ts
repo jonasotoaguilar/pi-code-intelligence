@@ -36,6 +36,18 @@ const PROTECT_ALL = ["."] as const;
  */
 export const EXPRESS_LIB_REQUIRERS = ["lib/application.js", "lib/express.js", "lib/response.js"] as const;
 
+export const FASTIFY = {
+  url: "https://github.com/fastify/fastify",
+  commit: "979444f67fc5fc206d9c738e2ab6a3c65c36d56a",
+} as const;
+
+/**
+ * Every file under `lib/` that requires the schemas module. Computed inside the clone with:
+ *   `rg -l "require\\(['\"][^'\"]*schemas(\\.js)?['\"]\\)" lib/ | sort`
+ * which returns exactly the files below, out of 32 JavaScript files in `lib/`.
+ */
+export const FASTIFY_SCHEMA_CONSUMERS = ["lib/error-handler.js", "lib/reply.js", "lib/route.js", "lib/schema-controller.js"] as const;
+
 export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-express-lib-requires",
@@ -59,4 +71,28 @@ export const REPO_TASKS: readonly AgentTask[] = [
     tier: "small",
     front: "exploration",
   },
-];
+  {
+    id: "repo-fastify-schema-consumers",
+    taskClass: "caller-impact",
+    title: "Which lib modules depend on the schema controller",
+    prompt: [
+      "You are working inside a copy of the fastify repository. Work only inside it.",
+      "",
+      "Which files under `lib/` require the schemas module (the module that resolves JSON schemas)?",
+      "Count a file when it has a relative require whose path ends in `schemas` or `schemas.js`,",
+      "however many `../` it uses. Do not count files that only mention schemas in a comment.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"files": ["<every matching file, repository-relative, sorted>"]}',
+      "",
+      "`files` lists the matching files and nothing else.",
+      "Do not change any other file. Turn limit: 12 turns. Time limit: 6 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 12, wallTimeMs: 360_000 },
+    verifier: { probe: "repo-fastify-schemas.test.ts", protectedPaths: PROTECT_ALL },
+    repo: FASTIFY,
+    tier: "medium",
+    front: "exploration",
+  },
+]
+
