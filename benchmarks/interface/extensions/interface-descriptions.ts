@@ -9,8 +9,11 @@
  * of the rewritten tools stay the host's own, which is what makes this a description-only variant.
  *
  * The tool it owns is hidden in the same hook, so the model sees the native tool set with different
- * words and no extra tool. `benchmarks/interface/variants.ts` re-reads the declarations the
- * transport received and refuses the cell when they do not carry the rewrite.
+ * words and no extra tool. Two things keep that honest, and neither is the transcript alone: this
+ * tool must be **allowlisted** for the host to collect its hook at all, and
+ * `benchmarks/interface/surface.test.ts` reads the request the host really sends to confirm both the
+ * rewritten text and the carrier's absence. `benchmarks/interface/variants.ts` still re-reads the
+ * transcript declarations, which is where a cell's own evidence comes from.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

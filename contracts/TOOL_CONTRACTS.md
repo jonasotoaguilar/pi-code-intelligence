@@ -40,10 +40,11 @@ Rules that apply to every contract below:
 |---|---|---|---|
 | explore | new | direct; registered only when `features.explore` is on (default off) | structural/hybrid evidence; read-only. With the content selector enabled: code, documentation and configuration |
 | recall | new | direct; registered when the session store opens, which needs `features.recall` (default off) | stored result, read-only, no execution |
-| read | native-compatible replacement where authorized | direct | exact source, optional symbol/outline/batch |
-| grep | native-compatible replacement where authorized | direct | exact textual search, optional grouped/structural view |
-| bash | native augmentation, owned wrapper if required | direct | original command executed once, capture/normalize |
-| edit/write | preserve native; observe and invalidate | existing permission | actual mutation only as host authorized |
+| read | native-compatible replacement where authorized | direct | exact source, optional `section`/`key`/`symbol` and a bounded batch |
+| grep | native-compatible replacement where authorized | direct | exact textual search, unchanged, plus a delimited structural block per matched symbol |
+| bash | native augmentation; same-name replacement where authorized, prompt metadata only | direct | the host's own command execution, unchanged; annotation behind `features.augmentation` |
+| edit | native-compatible replacement where authorized | direct | the host's exact-text edit, plus a bounded `files` batch of several files in one non-atomic call |
+| write | preserve native; observe and invalidate | existing permission | actual mutation only as host authorized |
 | find/ls | preserve native; metadata and safe augmentation | direct | native filesystem semantics |
 | codemode | preserve existing host | existing exposure | programmatic tools with same policy |
 
@@ -52,7 +53,7 @@ Rules that apply to every contract below:
 - **No new admin surface initially.** No public index, daemon, cache admin or pattern-writing tool; admin operations use user commands.
 - **Two clients, one contract.** Direct and programmatic outputs must remain compatible.
 - **Never advertise what the role cannot call.** The role may not have all tools; do not inject guidance referring to unavailable tools.
-- **Augmented mode adds no parameters.** A loadout hook changes descriptions only ([ADR-0003](../docs/adrs/0003-pi-1-8-host-contract.md)), so `read` symbol/outline/batch and `grep` `contextMode` exist only in replacement mode, and guidance must not mention them otherwise.
+- **Augmented mode adds no parameters.** A loadout hook changes descriptions only ([ADR-0003](../docs/adrs/0003-pi-1-8-host-contract.md)), so `read` `section`/`key`/`symbol`/`reads` and `edit` `files` exist only in replacement mode, and guidance must not mention them otherwise. `grep` adds no parameter in any mode.
 
 ### 1.2 One selector, no second tool
 
@@ -72,6 +73,16 @@ Tool metadata is part of the model-visible prompt prefix, so declaring a paramet
 Description (shipped, selector disabled): Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.
 
 Description (only when the content selector is enabled, one short sentence added): the same text plus "Documentation and configuration are searched when specified or when they carry relevant constraints; use `content` to restrict the search." Do not publish the second wording while the selector is disabled.
+
+Prompt snippet (shipped, unchanged by the content selector): `explore: callers, blast radius, flows and complete sets in one call`. The `<tools>` section of the system prompt is built from this field alone and a tool without it is dropped from that section, so it is required, not optional.
+
+Prompt guidelines (shipped, at most three, each naming the tool and the job it does better than a pattern):
+
+- Use explore for who calls a symbol: grep returns the matching lines, not the complete caller set.
+- Use explore before a change to see its blast radius across files; grep shows text, not what breaks.
+- Use explore to trace how a request flows across files; grep matches one pattern at a time.
+
+A test asserts the registration carries a non-empty snippet naming `explore` and guidelines that name it, because the metadata is not inherited and its absence removes the tool from the prompt without any runtime error.
 
 ```ts
 interface ExploreInput {
@@ -121,41 +132,85 @@ Unresolved: dynamic middleware registration; static analysis incomplete.
 
 ### read
 
-Description: Read exact file contents. Read a known file, line range, named symbol, outline, or multiple targets when supported. Use explore to discover code relationships.
+**Status of this text.** The sentences in this section describe the behaviour shipped by this commit; they are documentation, not guarantees. The authority is the tests under `tests/unit/pi/tools/` and the real-host cases under `tests/integration/compat/`. Only text quoted verbatim from the code (the snippet, the guidelines, the refusal messages) is compared mechanically by the contract tests, and a sentence that no test asserts can be wrong: when a sentence and a test disagree, the test is right and the sentence is the defect.
 
-Preserve host path/range/image/binary/truncation/error behavior for all existing valid inputs. Add a discriminated extension only when the plugin owns registration. Candidate additions:
+Strategy: native-compatible **replacement** (same name, same contract), registered only in `integration.mode: "replacement"` with `read` in `integration.replaceTools`, and only when the pre-registration gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it.
+
+**A call that names only `path` is the host's own read.** The replacement delegates to the host's own `createReadToolDefinition` and returns that result object as it is, so text, images, binary handling, `offset`/`limit` semantics, truncation and paging notices, `details`, `structuredContent`, the output schema and every error string are the host's (A-02). One arm changes only the model-facing text: with `features.augmentation` on, the text may gain one delimited annotation block after the host's bytes, while the native `structuredContent` stays the host's, and with the arm off the result object is the host's own.
+
+Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`; `offset` and `limit` are the host's own property objects, `path` is the host's object with one sentence added to its description ("Path to the file to read (relative or absolute) Required for a single-file read; name the paths inside `reads` items for a batch."), and `section`, `key`, `symbol` and `reads` are ours. **Nothing is composed at the root — no `oneOf`, `anyOf`, `allOf`, `not` or `enum`** — the conversion behaviour below is a source-cited description of the pinned host, not a pinned claim: Anthropic's non-strict rebuild keeps only `type`, `properties`, `required`, `additionalProperties`, `$schema`, `$defs` and `definitions` (`packages/ai/src/api/anthropic-messages.ts:1833-1842`), the OpenAI transports send `parameters` as given in non-strict mode (`api/openai-responses-shared.ts:510`), while with strict sampling set to `require` the host refuses locally instead (`Tool "read" requires JSON-schema constrained sampling, but oneOf schemas are unsupported`, `api/constrained-sampling.ts:60-64`), and the Google routes keep `oneOf`/`anyOf`/`not` (`api/google-shared.ts:461-481`). A root union is therefore not portable, so the form rule lives in the handler.
+
+**A copy of a host property stays a schema object.** `read`'s `path` — and `edit`'s `path` and `edits` — are re-issued with one sentence added to the description, and the code builds each copy with `Type.Unsafe` before the optional modifier so the builder's marker is not serialised. No serialised key of the shipped schemas starts with `~`.
+
+The form rule is the handler's and is enforced: the single-file form requires `path`, the batch form requires `reads`, an empty `reads` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself, and an item that carries two selectors is refused by name. The missing-`path` refusal carries the host's own leading text: `Validation failed for tool "read":` followed by `  - path: missing`. **The batch form refuses every single-file field it cannot honour** — `path`, `offset`, `limit`, `section`, `key` and `symbol` — by name and before anything is opened. A caller that passed one of them beside `reads` now gets an error instead of a batch with the field ignored.
 
 ```ts
-type ReadExtension =
-  | { path: string; symbol: string }
-  | { path: string; mode: "outline" }
-  | { path: string; section: string } // Markdown heading selector, replacement only
-  | { path: string; key: string } // JSON Pointer for JSON; key path for YAML/TOML, replacement only
-  | { targets: Array<{ path: string; symbol?: string; offset?: number; limit?: number }> };
+type ReadCall =
+  | { path: string; offset?: number; limit?: number; section?: string; key?: string; symbol?: string }
+  | { reads: Array<{ path: string; offset?: number; limit?: number; section?: string; key?: string; symbol?: string }> };
 ```
 
-Section and key selectors (P1, A-02 extension) are additive and replacement-only:
+Description (shipped): the host's description plus one sentence — "In replacement mode it also returns one Markdown `section`, one configuration `key`, or one `symbol`'s verified definition range, and it reads several files or ranges in one call through `reads`; offsets, keys and sections cannot be combined within one item."
 
-- `section` selects one Markdown section by heading text, qualified by its heading ancestry when the title is duplicated (`"Provider boundaries"` under `"3. Runtime"`), and returns the exact current bytes of that section including its heading line. Setext headings, fences, frontmatter and CRLF are handled as source text; a heading that matches nothing returns the available candidates rather than the whole file.
-- `key` accepts a JSON Pointer ([RFC 6901](https://www.rfc-editor.org/info/rfc6901/)) for JSON so nested selection has one documented meaning: `/scripts/test`, `/items/0/name`, with `~0`/`~1` escapes. A top-level literal key is the same syntax expressed as `/key`; the selector never silently accepts two interpretations of one string. YAML and TOML accept their own documented key path (dotted map keys, array indices); a rule that cannot be stated unambiguously is rejected with a correction and the exact supported form.
-- The returned text is the original bytes of the selected unit, never re-serialized configuration, a generated summary or a normalized object. Duplicate keys, a missing path, an ambiguous heading, a binary or oversized target and an unsupported format return a native-style error with the actionable correction; they never fall back to returning an unrelated range.
-- `section` with `key`, `symbol`, `mode`, `offset`/`limit`, `targets`, or an image path is an invalid combination and is rejected before reading. In augmented mode these parameters do not exist: a hook may report the precise location of a section or property so that an ordinary `read({path, offset, limit})` fetches it, and must not imply that the parameter is available.
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read file contents with read: a range, several files in one call, one Markdown section, one configuration key or one symbol's definition range". Guidelines, at most three, each naming `read`, with the host's own rule restated first:
+
+- Use read to examine files instead of cat or sed.
+- Use read with `reads` to return several files or ranges in one call instead of calling read once per file.
+- Use read `symbol` for a definition range and read `section`/`key` for one Markdown section or configuration value.
+
+A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes all three.
+
+#### `section` and `key` (documentation and configuration)
+
+- `section` selects one Markdown section by heading text, qualified by its heading ancestry when the title is duplicated (`"Provider boundaries"` under `"3. Runtime"`), and returns the section's current bytes including its heading line. Setext headings, fences, frontmatter and CRLF are handled as source text. A heading that matches nothing is refused with the label the provider could not resolve (`read: section "x" was not found in <path> (section-not-found:x)`), and a duplicated title is refused with the ancestry-qualified paths the provider reported, and the refusal names the ambiguity without resolving it.
+- `key` accepts a JSON Pointer ([RFC 6901](https://www.rfc-editor.org/info/rfc6901/)) for JSON — `/scripts/test`, `/items/0/name`, with `~0`/`~1` escapes — and a top-level literal key is the same syntax expressed as `/key`. YAML and TOML accept their own documented key path, and a key that cannot be stated unambiguously is refused with the supported form spelled out (`"service/name" is not an RFC 6901 JSON Pointer (it must be "" or start with "/", with ~0/~1 escapes)`).
+- The returned text is the bytes of the selected unit, not re-serialized configuration. A duplicate key, a missing path, an ambiguous heading, a binary or oversized target and an unsupported format are refusals, so they return an error instead of a range.
+- `section` with `key`, `symbol`, `offset`/`limit` or `reads` is refused by the handler. A `section` on a path that is not Markdown is refused by the provider with a format error instead of bytes: for a text or structured format such as `.txt` or `.json` the provider reads the file before refusing it, and for a recognised foreign path such as an image or a code file it refuses before reading (`lib/providers/knowledge/extract.ts:844-852`, `:928-932`). <!-- source-scoped: no test asserts the access order; the observation is the verifier's real-host run and the provider's own early-exit branches --> In augmented mode these parameters do not exist: a hook may report the precise location of a section or property so that an ordinary `read({path, offset, limit})` fetches it, and must not imply that the parameter is available.
+
+#### `symbol` (one verified definition range)
+
+`symbol` resolves through the structural port and the retrieval pipeline `explore` uses, scoped to the requested file. Only the primary group's `symbol` item whose path is the requested one is a definition; its range is then read by the host's own read, so the bytes and the paging notice are the native ones. The result begins with `[read: <path>:<start>-<end> (symbol "<name>")]`, and `details` is `{ selector: "symbol", symbol, relativePath, startLine, endLine }`.
+
+Every state is one entry and no state fabricates a range:
+
+- the graph answered and reported no definition for that path: `read: symbol "x" was not found in <path>`;
+- the index is missing, the provider is unavailable, skipped or failed: `read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]`;
+- no structural provider is composed in this session: `read: symbol "x" cannot be resolved from <path>: no structural provider is composed`;
+- the call is denied: `read: symbol "x" cannot be resolved from <path>: <denial reason>`.
+
+`symbol` cannot be combined with `offset`/`limit` or with `section`/`key`.
+
+**`outline` is not shipped.** The registered read schema declares no `outline`, and the structural port declares no file-scoped symbol enumeration (`contracts/ports.ts`), so an `outline` parameter would answer nothing today.
+
+#### `reads` (several files or ranges in one call)
+
+- `path`, `offset`, `limit`, `section`, `key` and `symbol` are the single-file form's fields, and each is refused beside `reads` instead of being dropped — `read: "section" and "reads" are mutually exclusive; name it inside each "reads" item, where it applies to that one read.` `reads` accepts 1 to 10 items, and more items are refused by name.
+- Each item is returned as its own delimited block `[read i/n: <targetLabel>]`, in the requested order, where a plain item's label is its path. A range keeps the native paging notice inside its block.
+- The call is bounded by `READ_BATCH_MAX_BYTES` (51 200 bytes, the host's own per-read bound). An item past the bound is not returned, the omitted items are reported `not-read`, and the result ends with the shipped notice `[read: the batch budget of 51200 bytes was reached after N of M items; the rest was not returned. Call read with a single path to read one of them.]`. The first item is returned even when its own block crosses the bound. One large item measured 51 283 bytes of result text with its header and the host's own paging notice, so the constant does not bound the result's text. Observed on the real host: with three items the second was read before being dropped and the third was not read.
+- An item that cannot be read is one entry, `[read i/n: <path> — not read: <message>]`, and the remaining items are still returned: one item never fails the call.
+- `details` for a batch is `{ items: [{ path, status: "read" | "not-read" | "error", selector?, value?, startLine?, endLine?, bytes?, error? }], omitted }`. A single-file or selector call keeps the host's `ReadToolDetails` or the selector's own details.
+- Batch items are not annotated even with `features.augmentation` on: the annotation is one block per call.
 
 Rules for a read:
 
-- Use native offset/limit semantics, including the 1-based convention if it applies.
-- Validate mutually exclusive combinations; `symbol` and range on a single target must not be interpreted ambiguously.
-- Batch count/size limits with per-target status; do not abort successful reads because another target failed.
+- Use native `offset`/`limit` semantics, including the 1-based convention.
+- Validate mutually exclusive combinations before reading.
+- Report a per-item status and never abort the successful items because another target failed.
 - Return exact current code, never summaries as edit anchors.
-- Outline labels are inferred or partial; `read({path})` stays exact even if previously seen.
-- If the symbol is ambiguous, return candidates with qualified names and ranges.
-- If the index is unavailable and the symbol cannot be reliably resolved, give an explicit fallback, never a fabricated source location.
 
 ### grep
 
-Description: Find exact text or regex matches in files. Optionally group matches by symbol or return related source context. Use explore for structural relationships and flows.
+Strategy: native-compatible **replacement** (same name, same contract), registered only under `integration.mode: "replacement"` with `grep` in `integration.replaceTools` and only when the pre-registration environment gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it; the default `augmented` mode leaves the native `grep` untouched.
 
-Keep native parameters, regex dialect, ignore/filter/glob/context/limit semantics. Candidate extension: `contextMode?: "symbol"` (not `context` if the host already uses a numeric context field), and `patterns?: string[]` in an explicit batch form. Resolve names against actual native schema; do not shadow existing fields. Exact search remains default. For enhanced mode, preserve all native match evidence within requested limit; report original count/limit and explicit ranking/omissions, no false exhaustiveness. Example `grep({pattern:"validateSession",path:"src",contextMode:"symbol"})`. If graph cannot resolve relationship, report exact match without claimed caller/definition. Machine-readable records retain source locations.
+**Matching is immutable; only the model-facing text grows.** The replacement does not reproduce the host's grep: it delegates to the host's own `createGrepToolDefinition` and returns that result object as it is. The ripgrep stream, the exact-hit order, the exhaustiveness, the `ignoreCase`/`literal`/`context`/`glob`/`limit` semantics, the match-limit notice, the truncation notice and every error message are therefore the host's, and `details` is literally the host's `GrepToolDetails` (`truncation?`, `matchLimitReached?`, `linesTruncated?`) because the renderer and the session state read it. `grep` declares no `outputSchema`, as the host does not. Enrichment travels in `content` only, after the unchanged matches, so dropping it leaves today's answer readable byte for byte.
+
+Parameters: the host's own objects, re-declared from its definition so names, descriptions and defaults cannot drift — `pattern` (required), `path`, `glob`, `ignoreCase`, `literal`, `context`, `limit`. The replacement adds none.
+
+Description (shipped): the host's description plus one sentence stating the bound — "When `pattern` is one identifier and there are at most 5 matches, each matched symbol also reports its definition, callers and referencing tests with line ranges; otherwise use `explore` for those."
+
+Structural block, delimited by `[Structural context — delimited: definition, callers and tests per matched symbol]` and `[End structural context]`: per matched symbol, its definition site, at most 3 callers and at most 2 test references, each as `path:startLine-endLine`. At most 3 symbols are enriched. A test reference is a static match in a test path, not coverage.
+
+Enrichment happens only for an identifier-shaped `pattern` with at most 5 verified matches (one past the bound is requested, so "more" is provable). Otherwise the plain matches are returned plus exactly one line naming the alternative `explore`, and no provider is reached when the bound itself excludes the call. The same single line is printed when `glob` is set (the textual provider honours `path`, not a glob, so symbols from outside the caller's filter would be a wrong answer), when no structural or text provider is composed, when the scope is denied, when the text search times out, and when no index answers — `grep` never creates one. If the graph cannot resolve a relationship, the symbol keeps its exact matches and no caller or definition is claimed.
 
 Annotation policy for non-code matches (P1, A-03 extension): an explicit enhanced view may add, beside an unchanged match line, the heading ancestry of a Markdown match or the verified key path of a configuration match (for example `docs/ARCHITECTURE.md:120 — under "3. Runtime component model"` or `package.json:18 — /scripts/test`). Annotations are metadata derived from the same bytes. They:
 
@@ -164,11 +219,35 @@ Annotation policy for non-code matches (P1, A-03 extension): an explicit enhance
 - never turn an exhaustive search into a ranked subset;
 - never claim a document is authoritative.
 
-When the annotation cannot be verified (fallback text format, stale file, parser failure, ambiguous heading), the match is returned without annotation. Native `grep` in augmented mode is not changed; any enrichment there is an additional labeled section, not an annotation inside the native result.
+When the annotation cannot be verified (fallback text format, stale file, parser failure, ambiguous heading), the match is returned without annotation. Native `grep` in augmented mode is not changed; under replacement the structural block is an additional labelled section after the matches, never an annotation inside a match line.
 
 ### bash
 
-Description: Execute shell commands, tests, builds, Git operations and scripts. Use explore to understand code relationships, grep for text search and read for exact source when those tools suffice.
+Strategy: native-compatible **replacement** under `integration.mode: "replacement"`, registered only with `bash` in `integration.replaceTools` and only when the pre-registration environment gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it; the default `augmented` mode leaves the native `bash` untouched.
+
+**Owning the name reaches the `<tools>` line (T18, S12).** Pi builds that section from `definition.promptSnippet` alone, and `prepareLoadout` reaches a tool's `description` only, so while `bash` stayed native the host's own line — "Execute bash commands (ls, grep, find, etc.)" — kept instructing the habit and no loadout could rewrite it. The replacement therefore spreads the host's own `createBashToolDefinition`: `parameters`, `outputSchema`, `constrainedSampling`, `label`, `prepareArguments` and the renderers are the host's own objects and functions, and this package supplies `promptSnippet`, `promptGuidelines` and a delegating `execute`.
+
+**The shipped text names no tool, deliberately.** The sentence that replaces the host's line points at a capability class — "the dedicated file tools this session declares" — and at the shell commands those tools replace. The choice is deliberate: another extension can narrow the active set at `session_start` or in its own `before_agent_start`, and a loadout can hide a declaration, at any time after this package has said what it says; a sentence about no particular tool cannot name one that is absent. This package therefore does not read the tool set for this text and does not try to follow a change to it. What it gives up is sharpness: the model is told to prefer the declared file tools rather than a list of names. Whether a named list steers better is an arm for the rolling measurement (T7), not a reason to ship a mechanism that cannot be kept.
+
+**`execute` is a delegating wrapper.** It builds the host definition per call with the session's live shell settings — `shellPath` normalized as described below and `shellCommandPrefix` verbatim, both read on every call so a reloaded setting is obeyed — and forwards all five arguments (`toolCallId`, `params`, `signal`, `onUpdate`, `ctx`) unchanged, returning the host's result unchanged. What it adds is exactly those settings: the host's own factory is never handed a session `shellPath` by an extension. It is not the host's function object, and a probe that compares function identity reports `false`, correctly. Everything the model and the caller receive is produced by the host's code: the command is spawned, streamed, truncated, saved and reported there, and `details` (`BashToolDetails | undefined`), `structuredContent` (`BashToolOutput`), `isError` and every error string are the host's.
+
+**Execution results are byte-identical with two exemptions.** A call reaches the host's own `execute`, so its text and status are the host's. Two values in the result are not comparable across two runs and the differential suite therefore exempts them, comparing what can be compared instead: the **spill path** — the temp file the host writes when a capture is truncated — differs per run by construction, so the suite compares the two files' *contents*; and **`wall_time_seconds`**, which differs by timing, so the suite requires the two runs to agree within one second. Everything else is compared exactly: the text, the error state, `details` keys and values, and `structuredContent` keys and values, across five cases (a successful command with stdout, a non-zero exit code, output on stderr, output large enough to truncate, and a timeout).
+
+**`shellPath` is normalized the way the host normalizes it before it is used.** The host never hands the raw setting to `createBashToolDefinition` — `SettingsManager.getShellPath()` returns `shellPath ? normalizePath(shellPath) : shellPath` (`dist/core/settings-manager.js:784-786`) and only that value reaches the definition the host builds (`dist/core/agent-session.js:3126-3135`). The normalized value is not on the extension surface (`getSettings()` returns the raw merged settings), so this package replicates the host's own normalization exactly — `~` and `~/<rest>` expansion against the home directory, a Windows drive path, a `file://` URL, and nothing else, because the host resolves nothing else — and a real-host matrix pins the agreement for a tilde, an absolute path and an unset value in both configurations.
+
+Prompt snippet (shipped): `Run programs and shell commands with bash` — one line, under 80 bytes, naming `bash` and no other tool.
+
+Prompt guidelines (shipped, three, each naming `bash`):
+
+- Use bash for builds, tests, Git and scripts. For viewing, searching and changing files, prefer the dedicated file tools this session declares over shell commands such as cat, sed, head, tail, rg or sed -i.
+- Reach for those bash shell commands only when no declared tool can answer, for example to compose a pipeline or to chain several steps in one call.
+- You can use bash to inspect PI_* environment variables for current model and session details.
+
+A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that no shipped text contains any tool name as a whole word in any letter case. The list is `read`, `grep`, `edit`, `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The same rule is asserted on the real host in four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row, the guidelines and the description sentence are the same text and name nothing.
+
+Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg." The owned definition declares no sentence of its own: it is the seam's line, so the arm is the only condition on the text — with the arm off the owned `bash` description is the host's own words, byte for byte, and with it on the line is added exactly once. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
+
+**A native `bash` — the default — keeps the host's own description, plus one line while the arm is on and a carrier is admitted** (in `augmented` mode with the arm on but no admitted carrier the seam does not run and the declaration stays the host's), added through the loadout seam: see [the loadout seam's three lines](#the-loadout-seams-three-lines-t4-s2s10s12). Its schema, execution and result are the host's, as they always were.
 
 **Preserved:** native schema unchanged initially; command bytes, cwd, env, timeout, signals, stream updates, exit/error and side effects preserved. All scripts, including independent batches, conditional lists, pipelines and unknown constructs, execute unchanged once.
 
@@ -178,9 +257,93 @@ Description: Execute shell commands, tests, builds, Git operations and scripts. 
 
 **Non-code enrichment:** document and configuration search output is enriched through the existing conservative command classification after execution only: a recognizable documentation or configuration search may gain a short labeled note (heading ancestry or key path for the paths it matched), and no part of the script is intercepted, split or re-executed.
 
-### edit, write, find, ls
+**Structural annotation of a literal search or read (T10, S2/S10):** behind `features.augmentation` (default `false`), a capture may gain **one** delimited block, appended after the host's bytes. Nothing native is reordered, truncated or reformatted: every added byte is after an exact prefix, and the block is marked as an addition by its own delimiters. Its job is the answer to "bash for everything": it names the tool that does the same job with structure, and gives the structural facts only when they are cheap.
 
-No schema change initially. Use exact native matching/edit/write behavior, no implicit source mutation or retry. Invalidate affected caches after actual changes; uncertain partial writes mark dirty. `find`/`ls` retain exact scopes, ordering/limits as requested. Optional structured hints must be separated from native results. Line-anchored reference and semantic edit are gated experiments.
+- **What earns one.** Exactly three shapes, each recognized from the existing conservative classifier's own verdict and never from a second parse of the command: a text search (`grep`, `rg`), a path search (`find`, `fd`), a plain read (`cat` with path arguments only, `sed -n <start>[,<end>]p <path>`). A text search that is one identifier also earns the one graph query; anything else gets the naming line and nothing invented.
+- **What never earns one.** A pipeline, a list, a redirection, a background job, a subshell, a glob, an expansion, a command substitution, an unknown wrapper or alias (`xargs`, `env`, `timeout`, …), a `find -exec`, a shell invocation, and any capture the classifier cannot bound. A nested codemode call is never annotated, and a result the hook cannot read passes through untouched.
+- **The one graph query.** At most one, only for a text search whose pattern is exactly one identifier, bounded by `BASH_ANNOTATION_DEADLINE_MS` (2 000 ms), with no source text, no expansion and at most three candidates. It passes **`lazyIndex: false`**, exactly as `grep` does: a `bash` call reads an index that already exists or reports it missing, and never pays a hidden index build. Only a range the graph marked current against the authoring bytes is printed. When the output pipeline already classified the same capture, its verdict is reused and no pattern is read a second time, so that path prints the naming line and the pipeline's own statement and asks the graph nothing.
+- **A graph that cannot answer.** One line naming `explore` and stating that no range was guessed, for every state: not initialized, unavailable, denied, timed out, failed, or authorized without a structural backend. A missing index is never reported as an empty answer and never as a definition.
+- **Bounds.** At most `BASH_ANNOTATION_MAX_LINES` (3) lines and `BASH_ANNOTATION_MAX_BYTES` (768) bytes, under the generic annotation bounds; a line is printed whole or dropped whole, so no claim is ever cut mid-sentence. A block that does not fit is dropped from the end, so the naming line is the last thing to go.
+- **The result keeps its shape.** The hook rewrites text content only. `details`, `isError` and `structuredContent` are returned exactly as the host produced them; a hook that replaced content without them would drop `structuredContent` for every downstream reader, which is a regression, not a feature.
+- **Off by default.** With `features.augmentation: false` the command is not even classified: the result is byte-identical to the host's.
+
+### edit
+
+The status note of the `read` section applies here too: documentation, not guarantees; the tests are the authority.
+
+Strategy: native-compatible **replacement** (same name, same contract), registered only in `integration.mode: "replacement"` with `edit` in `integration.replaceTools`, and only when the pre-registration gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it.
+
+**A call that names `path` and `edits` is the host's own edit.** `path` and `edits` are the host's own schema objects with one sentence added to each description, `prepareArguments` and the renderers are spread from its definition, its description is the host's plus one sentence, the prompt text is declared here because a replacement inherits neither prompt field (below), and the call is handed to the host's own `execute`, so matching, fuzzy normalization, BOM and CRLF splicing, the diff, `details` (`EditToolDetails`) and its error strings are the host's. The addition is `files`.
+
+Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`, carrying `path`, `edits` and `files`; `files` is an array of `{ path, edits }` items that reuse the host's own two objects, and at the top level `path` and `edits` are those same objects with one sentence added to each description. **Nothing is composed at the root**, for the reason the `read` section gives. **The two forms are exclusive in the handler**: `path` + `edits`, or `files`, with `path` and `edits` beside `files` each refused by name. An empty `files` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself. A call that carries `edits` without `path` is refused by this handler with `edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.`, which is this tool's own text rather than the host's missing-`path` message.
+
+```ts
+type EditCall =
+  | { path: string; edits: Array<{ oldText: string; newText: string }> }
+  | { files: Array<{ path: string; edits: Array<{ oldText: string; newText: string }> }> };
+```
+
+Description (shipped): the host's description plus one sentence — "In replacement mode it also edits several files in one call through `files`; the files are not applied atomically, so a file that fails leaves the other changed files changed."
+
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact text replacement, several blocks in one file and several files in one non-atomic call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
+
+- Use edit for targeted changes; batch changes to one file in a single edit call.
+- In edit, each edits[].oldText must exactly and uniquely match the original file; keep matches short and non-overlapping.
+- Use edit `files` to change several files in one call; each file applies independently, so a failed file leaves the others changed.
+
+The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the second bullet is guidance and not a condition the tool enforces.
+
+#### `files` (several files in one call)
+
+- Bounds, named: at most **8 files** (`EDIT_BATCH_MAX_FILES`) and at most **65536 bytes** of `oldText` plus `newText` across the call (`EDIT_BATCH_MAX_BYTES`). A call past either bound is refused before any file is touched, by a message that names the bound and the next call.
+- **Not atomic.** Each file is applied by the host's own edit execution, one file at a time, and nothing is rolled back: a file that fails leaves the files that succeeded changed. A batch with any error entry is reported as an error (`isError: true`).
+- **A refusal before the write changes no byte; a failed write is not a refusal.** The refusals that happen before the host's `writeFile` — a missing, ambiguous or empty `oldText`, overlapping or empty `edits`, the two bounds, the form errors — leave the file's bytes as they were; one test hashes the file before and after ten such refusals. A failure *during* the write is not made atomic by this package: the host writes in place with no temporary file and no rename, and an injected write failure left three bytes behind while the call reported an error.
+- One file's outcome is its own entry, in the requested order: `[edit i/n: <path> — edited <k> block(s)]`, or `[edit i/n: <path> — refused or failed: <message>]`. Both kinds of failure arrive as an error from the host's own execution and this result does not classify them, so every error entry uses that wording. A batch with any error entry ends with `[edit: X of N files reported edited and Y refused or failed; a file reported as refused or failed may still have changed bytes if its failure happened during the host's write.]`
+- `details` for a batch is `{ files: [{ path, status: "edited" | "error", replaced?, error? }], edited, failed }`, where `failed` counts the entries reported `error`. A single-file call keeps the host's own `EditToolDetails`.
+- **Every entry reported `edited` invalidates.** The mutating-tool observer reads `details.files` rather than the call's aggregate `isError` (`lib/pi/hooks/mutation-result.ts`), so a partial batch invalidates. The observer reports one fact naming one path per result and the consumer keeps one pending invalidation for the session, not a per-path ledger. It does not read or compare the file, so a path reported `edited` is taken as a change even when two such entries restore the original bytes. An entry reported `error` is treated as unchanged, and a write that failed part-way can leave bytes behind it: that case is not invalidated (T38).
+- **Concurrency.** Every file mutation is performed by the host's own `edit` execution, so each one enters the host's `withFileMutationQueue` (declared in the host package at `dist/core/tools/file-mutation-queue.d.ts`, re-exported from its root, and called by its own `edit` and `write`), keyed on the resolved absolute path. Two calls naming the same file serialise instead of both reading the original bytes, while disjoint files proceed independently. The batch does not wrap the host's execution in a second `withFileMutationQueue` for the same path: that queue is a per-path chain, and the nested form did not settle in a 2 000 ms probe against the pinned package (`@earendil-works/pi-coding-agent` 1.10.0).
+
+Rules for an edit:
+
+- Use exact native matching and splicing; never re-serialize the file.
+- Report each file's outcome by name, never abort the files that succeed because another failed, and never claim the batch is atomic.
+- Invalidate after an entry reported `edited`, even when the call is `isError: true`; an entry reported `error` invalidates nothing, because the result cannot tell a refusal from a write that failed part-way.
+
+### The loadout seam's three lines (T4, S2/S10/S12)
+
+`bash`, `find` and `ls` keep the host's schema, execution and result. What the model reads about them gains **one line each**, delivered through `prepareLoadout` as a `descriptions` change ([ADR-0003](../docs/adrs/0003-pi-1-8-host-contract.md), [ADR-0012](../docs/adrs/0012-same-name-replacement.md) §4): descriptions only, no parameter, no execution change, nothing native rewritten. The seam can replace a description but not append to one, so the text below is appended to **the host's own description, read from the loadout at call time** — the host's bytes stay an exact prefix and this package never copies them.
+
+Shipped text, verbatim:
+
+| Tool | The added line |
+|---|---|
+| `bash` | Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg. |
+| `find` | Use it to locate files by name pattern; to search their contents use `grep`, which returns matching lines with file paths and line numbers. |
+| `ls` | Use it to see a directory's entries; to search file contents use `grep`, which returns matching lines with file paths and line numbers. |
+
+**Byte budget: 420 bytes at most across all three descriptions together** (`LOADOUT_DESCRIPTION_MAX_ADDED_BYTES`), counted as each line plus the one space that joins it to the host's words. As shipped the three add **415**: 139 for `bash`, 140 for `find`, 136 for `ls`. The number is a contract, not a note: a test recomputes it from the strings and fails when the total exceeds 420. Arm P measured a global prompt block as zero `explore` calls plus the only lost cell, so the addition is the part that has to be justified and counted — three lines is the ceiling, not a target.
+
+**Gate: `features.augmentation`** (default `false`). The arm already means "this package annotates the host's own tools for the model" — the delimited block on a `read` result and on a `bash` capture are the shipped half, these three lines the declaration half — so it is the same owner, the same measurement and the same switch, and it does not add a flag nobody can close. With the flag off the arm registers no carrier of its own and every hook it does reach returns no rewrite, so **the declaration of every tool this package does not own** is byte-identical to the host's and a default install gains no byte from the seam. An *owned* definition keeps its `prepareLoadout` hook in either arm (it is the hook that carries the seam when the arm is on), and with the arm off that hook answers with no `descriptions` map at all.
+
+**What byte-identity does and does not cover.** The guarantee is about the seam, not about the session: it holds for the descriptions this seam rewrites, and it cannot hold for a tool this package owns, whose declaration carries its own `<tools>` metadata and its own words in either arm. The seam's added line is not always-there metadata: it appears only while `features.augmentation` is on. The arm gates that line and the registration of the fallback carrier; it does not gate a same-name registration. So in `integration.mode: "replacement"` turning the arm off reverts the seam's line on `find`, `ls` and the owned `bash` description, and leaves the owned `<tools>` metadata in place; `tests/integration/compat/descriptions-request.test.ts` measures exactly that split on the first request.
+
+**The carrier is a tool the session already declares.** A `prepareLoadout` hook runs only for an *admitted* tool, and admitting one means being named by the host's own tool selection, so the cheapest carrier is a tool the user already asked for. In `integration.mode: "replacement"` this package registers `read`, `grep`, `edit` and `bash` itself, so each of those definitions carries the hook through `withDescriptionLoadout` and nothing extra is declared — the common configuration needs no name of ours in `--tools`. Those carriers hide nothing: an owned tool is a real declaration, and the rule "the model sees the native set with different words and no extra tool" applies to a carrier that exists for the hook alone. When this package owns no declared tool — the default `augmented` mode — the session-start registration falls back to `surface_descriptions`, which owns no native name, declares no `promptSnippet` and is added to `hiddenDeclarations` in the same call: it stays active so the hook runs and is absent from every request. The interface probe verified that shape on the real host (`tests/integration/visibility/loadout-metadata.test.ts`), and `tests/integration/compat/descriptions-request.test.ts` verifies both shapes at request level.
+
+**The host filters what it does not admit, so the seam can be inert. Measured, with a cause.** A registered tool that the host's tool selection (`--tools`/`--exclude-tools`) does not name is filtered out of the definition registry *before* any loadout is computed (`_isAllowedTool` in `dist/core/agent-session.js` 1.10.0), and hooks are collected from the declared set only. No carrier in that set means no hook, no error and no line: the arm is on and every declaration stays the host's own. Two invocations were measured on 1.10.0 with `features.augmentation: true` and the same configuration — `--tools "read, grep, edit, bash, find, ls, surface_descriptions"` carries all three lines in the first request, and `--tools "read, grep, edit, bash, find, ls"` carries none. The remedies are to admit the carrier (`--tools "…,surface_descriptions"`) or to add it to the defaults instead of the allowlist (`-t "+surface_descriptions"`, which is the documented meaning of a `+name` entry). Ownership removes the question: with `read`, `grep`, `edit` or `bash` replaced there is no name to admit, because the user already named it. Silently running an arm that cannot apply is the defect this section exists to stop, so `doctor` reports the seam in one line, in one of five states: **on** (naming the carriers this session declares), **off** (the flag is off), **unknown** (the host did not report its inventory, or did not report its active tool set — either is enough — so reachability cannot be checked), **inert** (the selection admits no carrier; the line names both remedies above), and **inactive** (the carrier is registered and admitted and this session does not declare it, because it was deactivated through the API or the `/tools` switch after admission — no `prepareLoadout` hook runs for a tool in no request, so reporting `on` there would describe a line the model never receives).
+
+**Registration timing.** The fallback carrier is registered from `session_start`, when the effective configuration — and so the arm — is known; the owned carriers are registered at load because a same-name replacement has to be. Both are early enough for the first request: measured on 1.10.0, a `session_start` registration is in place before the host computes the loadout of the first run, in both `--mode rpc` and print mode. What must not move is the decision: the hook reads `features.augmentation` on every call, so a configuration reloaded mid-session stops or starts the rewrite without re-registering anything.
+
+**Delivery has three properties the seam imposes.** (1) A line that names a tool is added only when every tool it names is declared: `find` and `ls` name `grep`, so a session without it gets no half-true text — the §1.1 rule that guidance never names what the role cannot call. `bash` has no such condition because its line names no tool at all, which is what keeps it true in every session. (2) The map is a pure function of the declared set at the moment the hook runs, so a session whose declared set does not change carries identical bytes on every turn; a session that deactivates or hides a tool part-way can change which of `find` and `ls` get their line on the next request (with `grep` gone they lose it), while the `bash` line, which names nothing, stays. (3) A line is withheld when the declared description already carries it, so the model never reads the same sentence twice.
+
+**What the host actually does with the rewrite** (observed in `@earendil-works/pi-coding-agent` 1.10.0, `dist/core/agent-session.js`): `_applyToolLoadout` spreads the map onto each declared tool (`{...tool, description}`) and that object list is what the request carries, so the added line reaches the model in the tool declaration; a `parameters` change is never read, which is what keeps this metadata-only. `promptSnippet` is **not** reachable: the `<tools>` section is built from `_toolPromptSnippets`, so the host's own `bash` line — "Execute bash commands (ls, grep, find, etc.)" — is still in the system prompt. The seam rewrites the declaration beside that line, not the line itself; this package rewrites the snippet only by owning `bash` (same-name replacement, different execution), which an augmentation may not do; the seam never does, although any other extension can change the row through its own `before_agent_start` handler without registering a tool, and this package does not defend against that because its text names nothing. Prompt caching is unaffected in the ordinary case: the map is deterministic per session, so the rewrite is identical on every request and does not move a cached prefix mid-session.
+
+**Effect on selection: unmeasured.** No cell has run with this text. That the model's first tool changes because the declaration says what each tool is for is a hypothesis derived from the training prior and from arm P, not an observed result; the model-free probe (T1) and the paid run (T7) are what would judge it. Until one of them reports, this ships behind its gate with the byte count above, and nothing here is reported as a saving.
+
+**Not rewritten:** `read`, `grep` and `edit` already carry their own description and prompt metadata, and their own tests pin it; rewriting them here would contradict what they ship. `write` is untouched too.
+
+### write, find, ls
+
+No schema change. Use exact native write behavior, no implicit source mutation or retry. Invalidate affected caches after actual changes; uncertain partial writes mark dirty. `find`/`ls` retain exact scopes, ordering/limits as requested. Optional structured hints must be separated from native results. Line-anchored reference and semantic edit are gated experiments.
 
 ### recall
 
@@ -355,9 +518,9 @@ Rules, implemented in `lib/intelligence/augmentation/**` and applied where this 
 
 `features.explore`, `features.recall` and `features.outputShaping` are the gate flags, all `false` by default; `features.incrementalResults` gates the incremental output form and is also `false` by default; the two `knowledge*` keys exist in `contracts/config.ts` since `37afcef`, are validated, default `false` and are tighten-only (`PROJECT_TIGHTEN_ONLY_PATHS`).
 
-**`read` `section` and `key` (opt-in replacement only).** These selectors exist only when the host runs with `integration.mode: "replacement"`, the name `read` is listed in `integration.replaceTools`, and the pre-registration environment gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it; under the default `augmented` mode the native `read` is untouched and the selectors are not declared. With the selector present, `path`/`offset`/`limit` keep exactly the host's semantics and the host's own result shape, `section` addresses a Markdown section (duplicate headings by ancestry) and `key` addresses a JSON Pointer or a documented YAML/TOML key path, and both return exact current bytes or a refusal that names the conflict or the stale span. `offset`/`limit` together with a selector, both selectors at once, a `section` on a non-Markdown file and a `key` on code are rejected. `grep` is not replaced.
+**`read` `section` and `key` (opt-in replacement only).** These selectors exist only when the host runs with `integration.mode: "replacement"`, the name `read` is listed in `integration.replaceTools`, and the pre-registration environment gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it; under the default `augmented` mode the native `read` is untouched and the selectors are not declared. With the selector present, `path`/`offset`/`limit` keep exactly the host's semantics and the host's own result shape, `section` addresses a Markdown section (duplicate headings by ancestry) and `key` addresses a JSON Pointer or a documented YAML/TOML key path, and both return exact current bytes or a refusal that names the conflict or the stale span. `offset`/`limit` together with a selector, both selectors at once, a `section` on a non-Markdown file and a `key` on code are rejected. `grep` is a replacement of its own (see §2 `grep`), independent of this selector.
 
-`features.knowledgeRetrieval` (P1) enables the `explore.content` selector, the `read` section/key selectors and `grep`/Bash annotation; `features.knowledgeIndex` (EXP) enables the per-checkout documentation index and requires `knowledgeRetrieval`. Both follow the existing conventions in `contracts/config.ts`: booleans under `features`, default `false`, unknown keys rejected, mapping objects merge by key and arrays replace, and a project layer may only turn them **off** — they join the tighten-only set above. Neither flag is restart-only; the selector is part of `explore`'s own registration, so a change takes effect on the next registration without changing another extension's metadata. The index flag additionally requires the FTS5 probe from SPIKE-07 ([ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1; 22.19.0 remains unverified) and a passed B-07 result; enabling it without both is diagnosed as unsupported rather than silently ignored.
+`features.knowledgeRetrieval` (P1) enables the `explore.content` selector, the `read` section/key selectors and Bash annotation; `features.knowledgeIndex` (EXP) enables the per-checkout documentation index and requires `knowledgeRetrieval`. Both follow the existing conventions in `contracts/config.ts`: booleans under `features`, default `false`, unknown keys rejected, mapping objects merge by key and arrays replace, and a project layer may only turn them **off** — they join the tighten-only set above. Neither flag is restart-only; the selector is part of `explore`'s own registration, so a change takes effect on the next registration without changing another extension's metadata. The index flag additionally requires the FTS5 probe from SPIKE-07 ([ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1; 22.19.0 remains unverified) and a passed B-07 result; enabling it without both is diagnosed as unsupported rather than silently ignored.
 
 When enabled and validated, replacement examples use `replaceTools:["read","grep","bash"]` with explicit ownership preparation. Do not assume augmented mode means schemas changed: `additive` adds tools with no modifications, `augmented` adds hooks and `replacement` is explicit per-tool opt-in; conflicting mode/list combinations are rejected or a precise migration is documented, and the mode definitions are owned by [Technical spec §1.1](../docs/TECHNICAL_SPEC.md#11-registration-and-replacement). Raw capture retention is off by default; a bounded ephemeral session store may support recall during the session subject to policy, otherwise report unavailable. Adaptive output/deltas are enabled only for validated adapters. CLI tools and backend setup remain user-owned.
 

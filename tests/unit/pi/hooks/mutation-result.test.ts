@@ -136,6 +136,44 @@ describe("mutation invalidation", () => {
     assert.equal(tracker.take(), false);
   });
 
+  test("clean and partial edit batches invalidate workspace evidence", async () => {
+    for (const isError of [false, true]) {
+      const { host, tracker } = setup();
+      const files = [{ path: "a.txt", status: "edited", replaced: 1 }];
+      const event = {
+        ...eventFor("edit", { isError }),
+        input: { files: [{ path: "a.txt", edits: [{ oldText: "OLD", newText: "NEW" }] }] },
+        details: { files, edited: 1, failed: isError ? 1 : 0 },
+      };
+      assert.equal(await emit(host, "tool_result", event), undefined);
+      assert.equal(tracker.take(), true);
+    }
+  });
+
+  test("a partial edit batch names only the files it actually changed", () => {
+    const batch = (files: readonly Record<string, unknown>[]): Record<string, unknown> => ({
+      ...eventFor("edit"),
+      input: { files: [{ path: "a.txt", edits: [{ oldText: "OLD", newText: "NEW" }] }] },
+      details: { files, edited: 1, failed: 1 },
+    });
+
+    // A file whose edit failed is no evidence of a change this observer can prove: the fact is the file
+    // the batch reports as edited, and a batch that only failed reports no fact at all.
+    assert.deepEqual(
+      readMutationFacts(
+        batch([
+          { path: "done.txt", status: "edited", replaced: 1 },
+          { path: "kept.txt", status: "error", error: "Could not edit file: kept.txt. Error code: ENOENT." },
+        ]),
+      ),
+      { toolName: "edit", path: "done.txt" },
+    );
+    assert.equal(
+      readMutationFacts(batch([{ path: "kept.txt", status: "error", error: "Could not edit file: kept.txt." }])),
+      undefined,
+    );
+  });
+
   test("two mutations coalesce into one pending invalidation instead of growing", async () => {
     const { host, tracker } = setup();
     await emit(host, "tool_result", eventFor("edit", { toolCallId: "edit-1", path: "src/a.ts" }));

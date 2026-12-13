@@ -33,7 +33,9 @@ after(async () => {
 interface Registered {
   name: string;
   description: string;
-  parameters: unknown;
+  promptSnippet?: string;
+  promptGuidelines?: readonly string[];
+  parameters: { properties?: Record<string, unknown> };
   execute: (
     id: string,
     params: { query: string; scope?: string },
@@ -100,6 +102,27 @@ describe("explore tool", () => {
     assert.equal(Value.Check(ExploreInputSchema, {}), false);
     assert.equal(Value.Check(ExploreInputSchema, { query: "" }), false);
     assert.equal(Value.Check(ExploreInputSchema, { query: "x", depth: 3 }), false, "no extra public knobs");
+  });
+
+  test("the registration carries a promptSnippet and guidelines that name explore", () => {
+    const pi = host();
+    registerExploreTool(pi as never, deps());
+    const tool = pi.tools[0];
+
+    // The <tools> section is built from the snippet alone, and a tool without one is dropped.
+    const snippet = tool?.promptSnippet ?? "";
+    assert.notEqual(snippet.trim(), "", "a missing promptSnippet removes the tool from the system prompt");
+    assert.match(snippet, /explore/);
+    assert.equal(snippet.includes("\n"), false, "one line");
+    assert.equal(snippet.length <= 70, true, `snippet is ${String(snippet.length)} characters`);
+
+    const guidelines = tool?.promptGuidelines ?? [];
+    assert.equal(guidelines.length >= 1, true, "at least one guideline names the tool");
+    assert.equal(guidelines.length <= 3, true, "S7: at most three bullets per tool");
+    for (const guideline of guidelines) {
+      assert.match(guideline, /explore/, `every guideline names explore: ${guideline}`);
+      assert.doesNotMatch(guideline, /use this tool/i);
+    }
   });
 
   test("an execute returns labeled text plus a schema-valid structured result", async () => {

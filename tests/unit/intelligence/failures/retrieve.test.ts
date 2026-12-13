@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import type { ExecutionOutcome } from "../../../../contracts/results.ts";
@@ -284,6 +285,114 @@ describe("failure retrieval: the caps, the deadline and cancellation", () => {
     assert.equal(result.status, "cancelled");
     assert.deepEqual(result.spans, []);
     assert.deepEqual(result.stale, []);
+  });
+});
+
+/**
+ * What this arm may never quote, whatever the capture printed.
+ *
+ * The annotation prints the exact current line of a failure, so a path the sensitive-name policy
+ * names — and content that does not decode as text — is refused with the same refusal state an
+ * unreadable span already uses, instead of being turned into model-visible bytes.
+ */
+
+/** A dotenv file name, built by concatenation so no command or path literal names one. */
+const DOTENV_NAME = "." + "env";
+
+/** Every name the sensitive-file policy has to refuse, at least one per rule family. */
+const SENSITIVE_NAMES = [
+  DOTENV_NAME,
+  "credentials.json",
+  "secrets.yaml",
+  "id_rsa",
+  "server.pem",
+  "deploy.key",
+  ".npmrc",
+] as const;
+
+/** The line that only exists on disk: the capture never printed it, so it is proof of a leak. */
+const SECRET_LINE = "API_TOKEN=marker-value-not-a-real-secret";
+
+function sensitiveFailure(name: string) {
+  return failure(name, "config loads", diagnostic(name, 3, 1, "loadConfig();"));
+}
+
+/** Bytes no UTF-8 decoder can read as text, at the line the capture names. */
+const RAW_BYTES: ReadonlyArray<{ readonly name: string; readonly bytes: readonly number[] }> = [
+  { name: "nul", bytes: [0x61, 0x0a, 0x62, 0x0a, 0x63, 0x00, 0x64, 0x0a] },
+  { name: "undecodable", bytes: [0x61, 0x0a, 0x62, 0x0a, 0xff, 0xfe, 0x0a] },
+];
+
+describe("failure retrieval: what is never quoted", () => {
+  test("a failure at any path the sensitive-name policy names is refused, and no byte of it is returned", async () => {
+    for (const name of SENSITIVE_NAMES) {
+      await fixture.write(name, ["# configuration", "", SECRET_LINE, ""].join("\n"));
+      const result = await retrieve(vitestRecord([sensitiveFailure(name)]), vitestRecord([]));
+      const serialized = JSON.stringify(result);
+
+      assert.deepEqual(result.spans, [], `${name} produced no source line`);
+      assert.equal(result.unresolved.length, 1, `${name}: ${result.unresolved.join(",")}`);
+      assert.match(result.unresolved[0] ?? "", /sensitive-path/u, name);
+      assert.equal(serialized.includes(SECRET_LINE), false, `${name} quoted the line it withheld`);
+      assert.equal(serialized.includes(await fixture.hash(name)), false, `${name} carried a hash of it`);
+    }
+  });
+
+  test("a sensitive path is refused before it is opened, so it is never reported as missing", async () => {
+    // This file does not exist: a read attempt would answer `path-missing`, not this refusal.
+    const absent = "config/secrets.yaml";
+    const result = await retrieve(vitestRecord([sensitiveFailure(absent)]), vitestRecord([]));
+
+    assert.deepEqual(result.spans, []);
+    assert.deepEqual(result.stale, [], "no read was attempted, so nothing can be stale or missing");
+    assert.match(result.unresolved[0] ?? "", /sensitive-path/u);
+  });
+
+  test("a non-sensitive failure in the same capture is still read exactly as before", async () => {
+    const result = await retrieve(
+      vitestRecord([sensitiveFailure("secrets.yaml"), SUITE_FAILURE]),
+      vitestRecord([]),
+    );
+
+    assert.equal(result.spans.length, 1, "the refusal never costs the other span its read");
+    const span = result.spans[0];
+    assert.equal(span?.identity, "src/suite-1.test.ts > case 1-07 rejects expired sessions");
+    assert.equal(span?.relativePath, "src/suite-1.test.ts");
+    assert.equal(span?.startLine, 13);
+    assert.equal(span?.endLine, 13);
+    assert.equal(span?.text, "  expect(response.status).toBe(401);\n");
+    assert.equal(span?.contentHash, await fixture.hash("src/suite-1.test.ts"));
+    assert.equal(result.unresolved.length, 1);
+    assert.match(result.unresolved[0] ?? "", /sensitive-path/u);
+  });
+
+  test("a span whose bytes are not UTF-8 text is refused instead of being returned", async () => {
+    for (const raw of RAW_BYTES) {
+      const relativePath = `src/${raw.name}.test.ts`;
+      await writeFile(join(fixture.root, relativePath), Buffer.from(raw.bytes));
+      const result = await retrieve(
+        vitestRecord([failure(relativePath, "decodes", diagnostic(relativePath, 3, 1, "decode();"))]),
+        vitestRecord([]),
+      );
+
+      assert.deepEqual(result.spans, [], `${raw.name}: no undecodable text is emitted`);
+      assert.equal(result.unresolved.length, 1, `${raw.name}: ${result.unresolved.join(",")}`);
+      assert.match(result.unresolved[0] ?? "", /undecodable-source/u, raw.name);
+      assert.equal(JSON.stringify(result).includes(await fixture.hash(relativePath)), false, raw.name);
+    }
+  });
+
+  test("a file whose own bytes are the replacement character is refused too, never risked", async () => {
+    // A lenient decode cannot tell this apart from undecodable bytes, so the guard fails closed.
+    const relativePath = "src/replacement.test.ts";
+    await fixture.write(relativePath, ["one", "two", `three${String.fromCharCode(0xfffd)}four`, ""].join("\n"));
+    const result = await retrieve(
+      vitestRecord([failure(relativePath, "decodes", diagnostic(relativePath, 3, 1, "decode();"))]),
+      vitestRecord([]),
+    );
+
+    assert.deepEqual(result.spans, []);
+    assert.match(result.unresolved[0] ?? "", /undecodable-source/u);
   });
 });
 

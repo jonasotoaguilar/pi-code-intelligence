@@ -21,7 +21,14 @@ import { appendFileSync, readFileSync } from "node:fs";
 
 import Type from "typebox";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  collapseSystemMessages,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  getCurrentTools,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 
 import type { Config } from "../../../contracts/config.ts";
 import {
@@ -70,8 +77,12 @@ export interface ToolInventoryEntry {
 }
 
 export interface ProbeRecord {
-  event: "session_start" | "tool_call" | "tool_result" | "session_shutdown";
+  event: "session_start" | "provider_request" | "tool_call" | "tool_result" | "session_shutdown";
   at: number;
+  /** 1 for the first request the transport served, in order. */
+  requestIndex?: number;
+  /** Every tool the request declared, with the sorted root keys of its parameter schema. */
+  declaredTools?: Array<{ name: string; parameterRootKeys: string[] }>;
   tools?: ToolInventoryEntry[];
   activeTools?: string[];
   /** The compatibility adapter's read of this host, from the same loader and adapter `doctor` uses. */
@@ -206,10 +217,34 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
 
   let lastRecallId: string | undefined;
 
+  // What a request actually declares, read the way Pi's own transports read it: the tool list is
+  // resolved from the transcript's system messages (`collapseSystemMessages` then `getCurrentTools`),
+  // not from the registered definitions. That is the stock declaration path, and it is where the
+  // root keys live — the keys a provider parses before it runs anything, so a composed root keyword
+  // is visible here and nowhere else. What it does not cover: a transcript mode that keeps several
+  // system messages and replays them additively per request (mid-conversation tool changes), where
+  // this collapsed view reports the set the last message resolves to rather than each request's own
+  // intermediate set; and any transport other than the scripted provider used here.
+  let requestIndex = 0;
+  const recordRequest = (context: TranscriptContext): void => {
+    requestIndex += 1;
+    const collapsed = collapseSystemMessages(context);
+    record({
+      event: "provider_request",
+      at: Date.now(),
+      requestIndex,
+      declaredTools: getCurrentTools(collapsed.messages).map((tool) => ({
+        name: tool.name,
+        parameterRootKeys: Object.keys((tool.parameters ?? {}) as Record<string, unknown>).sort(),
+      })),
+    });
+  };
+
   const faux = fauxProvider({ api: PROBE_API, provider: PROBE_PROVIDER });
   pi.registerProvider(faux.provider);
   faux.setResponses([
-    ...plan.steps.map((step, stepIndex) => () => {
+    ...plan.steps.map((step, stepIndex) => (context: TranscriptContext) => {
+      recordRequest(context);
       const calls = step.calls.map((call, callIndex) => {
         const id = `probe-${call.callId ?? `${call.tool}-${String(stepIndex)}-${String(callIndex)}`}`;
         const args =
@@ -220,7 +255,10 @@ export default function compatProbeExtension(pi: ExtensionAPI): void {
       });
       return fauxAssistantMessage(calls, { stopReason: "toolUse" });
     }),
-    fauxAssistantMessage(plan.finalText ?? "compat probe complete", { stopReason: "stop" }),
+    (context: TranscriptContext) => {
+      recordRequest(context);
+      return fauxAssistantMessage(plan.finalText ?? "compat probe complete", { stopReason: "stop" });
+    },
   ]);
 
   const lateTool = process.env[LATE_TOOL_ENV];

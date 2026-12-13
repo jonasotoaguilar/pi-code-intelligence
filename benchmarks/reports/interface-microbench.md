@@ -84,3 +84,35 @@ formats or deltas. Nothing is promoted, and no product default depends on this r
 - Comprehension is scored from the recorded tool result and the assistant's next text, not from a
   final task outcome; it is a reading of one turn, not of a task.
 - Cost is provider-reported session accounting.
+
+## 6. Correction (T1, same host): the seam worked, the instrument read the wrong source
+
+Section 3's conclusion is **withdrawn**. The two refused attempts were not host limits; both were instrument defects, and the host seam delivers a description-only variant on the pinned 1.8.0.
+
+**Cause.** `prepareLoadout` is collected only from **active** tools, so the carrier must be allowlisted or the hook never runs. With the carrier allowlisted the hook runs, and the variant's own `hiddenDeclarations` then hide the carrier **from the request** while the transcript still declares it, which is the documented contract. The instrument verified the variant from the *transcript*, so it refused a variant the host had delivered. The refusals were the instrument disagreeing with the host about two different surfaces.
+
+**Reproduced, then fixed.** On the unfixed code, twenty I1 cells reported `0 observed` and the runner exited **0**: a silent zero. After the fix, the same command reports `20 cells, 20 observed`, exit 0, with the evidence line `the declarations carry the rewritten descriptions of read, grep; the carrier interface_descriptions is hidden from requests`. A run that measures no cell now exits `EXIT_NO_CELLS` (5) with one stderr line naming the first refusal, so a silent zero cannot recur. Delivery is verified at **request time**, which is where the model reads it.
+
+**Consequence for ADR-0012.** "Hiding a declaration through `prepareLoadout` does not hold in this shape" was wrong. It holds, provided the carrier is active and the observer reads the request rather than the transcript.
+
+### 6.1 The model-free probe
+
+`node benchmarks/interface/probe.ts --out <dir>` reports 12 real corpus prompts across 3 surface variants: 36 cells, deterministic (two runs produced byte-identical `probe.json`), zero API cost.
+
+| Variant | write | edit | read | find | explore |
+|---|---|---|---|---|---|
+| P0 native | 7 | 2 | 2 | 1 | 0 |
+| P1 description | 6 | 2 | 3 | 1 | 0 |
+| P2 guidelines | 5 | 2 | 1 | 1 | 3 |
+
+**Read it as a signal about wording, not as a model result.** The selection rule is lexical, and the corpus prompts open with "Write the answer …", so `write` leads in every variant; that is the proxy obeying the prompt. Two things follow, and both are actionable. First, guidelines move 3 of 12 prompts toward `explore` while a rewritten description alone moves none, which is the channel we have been leaving empty. Second, `caller-impact` — the canonical structural question — stays on `write` in all three variants, which says the **prompts themselves** spend their first sentence on the deliverable. Whether the model behaves the same is a paid question, and no paid cell was run: I0's 10/20 has not been re-run and no I1 comparison exists yet.
+
+### 6.2 Host versions: a claim withdrawn
+
+The devDependency pin moved to `1.10.0`, but the `pi` on PATH is `1.8.0`, and the integration suites resolve their host through `findPi()` = `PI_SPIKE_PI_BIN ?? "pi"`. An earlier version of this section reported `probe.json` as byte-identical on 1.8.0 and 1.10.0. **That comparison was invalid**: both runs used 1.8.0 — the default capture uses the pinned bundle, which was still 1.8.0 at the time, and the `PI_BIN` override pointed at `/home/sv-home/.pi/agent/bin/pi`, also 1.8.0. Two identical inputs produced identical output, and the agreement was read as a cross-version result.
+
+What is true: the declaration surface is whatever the host under test builds. Comparing two host versions requires proving the two binaries differ first and pinning both explicitly (`PI_SPIKE_PI_BIN` for the compat suite, `PI_BIN` for the capture). The replacement-surface compat cases recorded so far ran on 1.8.0; the 1.10.0 run is tracked in `odd/tasks/tool-surface.md` and its result belongs here once measured.
+
+**Measured, now with the version asserted first.** With `PI_SPIKE_PI_BIN=<repo>/node_modules/.bin/pi`, which prints `1.10.0`, the compat suites pass **13 of 13 with 0 skipped**; the same files on 1.8.0 pass 8 + 5. So the replacement surface — `read`, `grep` and `edit` registering under their own names — holds on both versions, and the claim this section withdrew is now true for the right reason: the host version is printed by the run, not inferred from the pin.
+
+

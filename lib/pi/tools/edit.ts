@@ -1,0 +1,401 @@
+/**
+ * The `edit` same-name replacement (T9, S2, S10): the host's own edit contract, plus one call that
+ * changes several files.
+ *
+ * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently.
+ * This tool therefore *is* the contract, and it does not reproduce the host's edit: `path` and
+ * `edits` are the host's own schema objects with one form sentence each, `prepareArguments`, the
+ * renderers, the description and the prompt text are spread from the host's definition, and a call
+ * that names `path` is handed to the host's own definition's `execute`. Matching, fuzzy
+ * normalization, BOM and CRLF splicing, the diff, `details` and every error string are therefore
+ * the host's, byte for byte.
+ *
+ * The addition is `files`: one array of `{ path, edits }`, each file applied independently. The
+ * batch is *not* atomic — a file that fails leaves the files that succeeded changed — and one
+ * sentence of the description says so, because a caller that assumes a rollback stops looking.
+ *
+ * Concurrency: every file mutation is performed by the host's own `edit` execution, so each one
+ * enters the host's `withFileMutationQueue` (declared in `dist/core/tools/file-mutation-queue.d.ts`
+ * and re-exported from the package root; the host's own `edit.js` and `write.js` call it), keyed on
+ * the resolved absolute path. A batch therefore shares one per-file queue with a concurrent native
+ * `edit` or `write`, and two calls that name the same file serialise instead of both reading the
+ * original bytes. This tool must not wrap the host's `execute` in a second `withFileMutationQueue`
+ * for the same path: that queue is a per-path chain, so the inner registration would wait for the
+ * outer one to finish and the call would never settle.
+ *
+ * Registered only by the composition, only in `integration.mode: "replacement"`, and only after the
+ * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
+ */
+
+import {
+  createEditToolDefinition,
+  type EditToolDetails,
+  type EditToolInput,
+  type ExtensionAPI,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import Type, { type Static } from "typebox";
+
+import { cwdOf } from "./session-context.ts";
+
+export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
+
+/** The host's own definition, read once for the parts that must not diverge. */
+const nativeEdit = createEditToolDefinition(process.cwd());
+
+/** The host's own definition for one call's cwd, so path resolution is the host's. */
+type NativeEditDefinition = ReturnType<typeof createEditToolDefinition>;
+
+/** Files one call may change; more is a split call, stated instead of silently cut. */
+export const EDIT_BATCH_MAX_FILES = 8;
+
+/** Bytes of `oldText` plus `newText` one call may carry: the payload is what this bounds. */
+export const EDIT_BATCH_MAX_BYTES = 65_536;
+
+/** The host's own cancellation message, so an aborted batch reads exactly as an aborted edit. */
+const OPERATION_ABORTED = "Operation aborted";
+
+export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION =
+  "Several files in one call: each item takes `path` and its `edits`, and each file is applied " +
+  "independently, so a file that fails is reported by name and the files that succeeded stay written.";
+
+/** The one sentence added to the host's own description; the native text stays byte-identical. */
+export const EDIT_MULTIFILE_DESCRIPTION_SUFFIX =
+  "In replacement mode it also edits several files in one call through `files`; the files are not " +
+  "applied atomically, so a file that fails leaves the other changed files changed.";
+
+/**
+ * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
+ * from the built-in it superseded, so both fields are declared here, not inherited.
+ */
+export const EDIT_PROMPT_SNIPPET =
+  "Edit files with edit: exact text replacement, several blocks in one file and several files in " +
+  "one non-atomic call";
+
+/** At most three bullets, each naming the tool (S7); the host's own two rules are restated. */
+export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
+  "Use edit for targeted changes; batch changes to one file in a single edit call.",
+  "In edit, each edits[].oldText must exactly and uniquely match the original file; keep matches short and non-overlapping.",
+  "Use edit `files` to change several files in one call; each file applies independently, so a failed file leaves the others changed.",
+];
+
+export const EDIT_BATCH_REQUIRED_MESSAGE =
+  'edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.';
+
+export const EDIT_BATCH_AND_PATH_MESSAGE =
+  'edit: "path" and "files" are mutually exclusive; pass "files" alone for a batch.';
+
+export const EDIT_BATCH_AND_EDITS_MESSAGE =
+  'edit: top-level "edits" and "files" are mutually exclusive; each file of a batch carries its own edits.';
+
+export const EDIT_BATCH_EMPTY_MESSAGE = 'edit: "files" is empty; name at least one file to edit.';
+
+export function editBatchTooManyMessage(): string {
+  return `edit: "files" accepts at most ${String(EDIT_BATCH_MAX_FILES)} files; split the call.`;
+}
+
+/** The one rejection a request over the byte budget gets: what it carried, and the next call. */
+export function editBatchBudgetMessage(bytes: number): string {
+  return (
+    `edit: the call carries ${String(bytes)} bytes of oldText/newText, over the ` +
+    `${String(EDIT_BATCH_MAX_BYTES)}-byte budget; split the call.`
+  );
+}
+
+/** One file's own outcome line, so a batch cannot be read as one file's result. */
+export function editBatchFileLine(index: number, total: number, path: string, replaced: number): string {
+  return `[edit ${String(index)}/${String(total)}: ${path} — edited ${String(replaced)} block(s)]`;
+}
+
+/**
+ * One file that was not reported edited. The wording is deliberately cautious: the host's own edit
+ * throws for a refusal before its write *and* for a failure during it, and neither the message shape
+ * nor the result tells the two apart, so this line claims only what is known — the file was not
+ * reported edited (T38).
+ */
+export function editBatchFileError(index: number, total: number, path: string, message: string): string {
+  return `[edit ${String(index)}/${String(total)}: ${path} — refused or failed: ${message}]`;
+}
+
+/**
+ * The line that makes a partial batch impossible to misread. It counts what is known — the files
+ * that reported an edit and the ones that did not — and says that the latter may still have changed
+ * bytes, because a failure during the host's in-place write leaves them behind an error status
+ * (T38). It never says a file reported as failed was left unchanged.
+ */
+export function editBatchPartialNotice(edited: number, failed: number): string {
+  return (
+    `[edit: ${String(edited)} of ${String(edited + failed)} files reported edited and ` +
+    `${String(failed)} refused or failed; a file reported as refused or failed may still have ` +
+    "changed bytes if its failure happened during the host's write.]"
+  );
+}
+
+/**
+ * The description a host schema object carries today. The parameter types are declared without it,
+ * so it is read structurally rather than by widening the host's own type.
+ */
+function hostDescriptionOf(property: unknown): string {
+  const description = (property as { readonly description?: unknown }).description;
+  return typeof description === "string" ? description : "";
+}
+
+/**
+ * The host's own `path` and `edits` properties, plus the sentences the flattened root no longer
+ * states: no form guard is composed at the root, so each property says which form requires it.
+ * Derived from the host's objects, so their type and every other keyword stay the host's.
+ *
+ * `Type.Unsafe` is what keeps each copy a *schema object* for TypeBox 1.x: its optional marker is
+ * then defined non-enumerable, as it is on the host's own properties, instead of being written into
+ * the serialised schema as `"~optional": true` (T34/L57).
+ */
+const editPathProperty = Type.Unsafe({
+  ...nativeEdit.parameters.properties.path,
+  description:
+    `${hostDescriptionOf(nativeEdit.parameters.properties.path)} Required for the single-file form; ` +
+    "omit it and name each file inside `files` instead.",
+});
+
+const editEditsProperty = Type.Unsafe({
+  ...nativeEdit.parameters.properties.edits,
+  description:
+    `${hostDescriptionOf(nativeEdit.parameters.properties.edits)} Required with \`path\`; each file ` +
+    "inside `files` carries its own edits.",
+});
+
+/** One file of a batch: the host's own `path` and `edits` objects, by reference. */
+const editFileParameters = {
+  path: nativeEdit.parameters.properties.path,
+  edits: nativeEdit.parameters.properties.edits,
+} as const;
+
+export const EditBatchFileSchema = Type.Object(editFileParameters);
+export type EditBatchFile = Static<typeof EditBatchFileSchema>;
+/** The replacement blocks one file takes: the host's own array item type. */
+export type EditReplacementEdits = EditBatchFile["edits"];
+
+const editParameters = {
+  path: Type.Optional(editPathProperty),
+  edits: Type.Optional(editEditsProperty),
+  files: Type.Optional(
+    Type.Array(EditBatchFileSchema, { minItems: 1, description: EDIT_MULTIFILE_PARAMETER_DESCRIPTION }),
+  ),
+} as const;
+
+/**
+ * The two forms of one call, as one plain object schema.
+ *
+ * Nothing is composed at the root (T34, L46): Anthropic rejects a top-level `oneOf`/`allOf`/`anyOf`,
+ * the OpenAI Responses API also rejects a top-level `enum`/`not`, and Gemini rejects `oneOf`, so the
+ * form rule cannot be a root union — one rejected schema fails every request that carries it, the
+ * whole session rather than one call. Every property is optional in the schema and the handler
+ * enforces exactly one form: the native `path` + `edits` pair, or `files`, never both. That keeps
+ * the check that fixed the silent loss of top-level `edits` in a batch call.
+ */
+const editObject = Type.Object(editParameters);
+
+export const EditReplacementInputSchema = Type.Unsafe<EditReplacementInput>({
+  ...editObject,
+  required: [],
+});
+
+/** The input as the handler sees it: every field optional in the schema, and the form rule decides. */
+export interface EditReplacementInput {
+  readonly path?: string;
+  readonly edits?: EditReplacementEdits;
+  readonly files?: readonly EditBatchFile[];
+}
+
+/** One file of a batch: what it asked for and what happened to it. */
+export interface EditBatchFileDetails {
+  readonly path: string;
+  readonly status: "edited" | "error";
+  readonly replaced?: number;
+  readonly error?: string;
+}
+
+/** The batch result: one entry per requested file, and how the call as a whole came out. */
+export interface EditBatchDetails {
+  readonly files: readonly EditBatchFileDetails[];
+  readonly edited: number;
+  readonly failed: number;
+}
+
+export type EditReplacementDetails = EditToolDetails | EditBatchDetails | undefined;
+
+export interface EditReplacementDeps {
+  /**
+   * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
+   * ships; the seam exists so a test can observe the operations the host's own execution performs,
+   * and therefore that its per-file mutation queue serialises them.
+   */
+  editDefinition?(cwd: string): NativeEditDefinition;
+}
+
+type EditExecute = NonNullable<
+  ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails>["execute"]
+>;
+type EditExecuteResult = Awaited<ReturnType<EditExecute>>;
+
+/** The host's definition for this call, so `ctx.cwd` resolves paths exactly as the host does. */
+function definitionFor(deps: EditReplacementDeps, ctx: unknown): NativeEditDefinition {
+  const cwd = cwdOf(ctx) ?? process.cwd();
+  return deps.editDefinition === undefined ? createEditToolDefinition(cwd) : deps.editDefinition(cwd);
+}
+
+/** One file's replacement list as the host's own input type; a malformed list is the host's error. */
+function nativeInput(path: string, edits: unknown): EditToolInput {
+  return { path, edits } as EditToolInput;
+}
+
+/** A replacement list only as far as this tool reads it: the host validates its contents. */
+function editsOf(file: EditBatchFile): readonly { readonly oldText?: unknown; readonly newText?: unknown }[] {
+  const edits = (file as { readonly edits?: unknown }).edits;
+  return Array.isArray(edits) ? (edits as readonly { readonly oldText?: unknown; readonly newText?: unknown }[]) : [];
+}
+
+/** Bytes of the payload the call carries, which is what the budget bounds. */
+function textBytes(value: unknown): number {
+  return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
+}
+
+export function editBatchBytes(files: readonly EditBatchFile[]): number {
+  let total = 0;
+  for (const file of files) {
+    for (const edit of editsOf(file)) {
+      total += textBytes(edit.oldText) + textBytes(edit.newText);
+    }
+  }
+  return total;
+}
+
+/** One file, applied by the host, framed by this tool; a failure is this file's own named line. */
+async function editOneFile(
+  definition: NativeEditDefinition,
+  toolCallId: string,
+  file: EditBatchFile,
+  position: { readonly index: number; readonly total: number },
+  signal: AbortSignal | undefined,
+  onUpdate: Parameters<EditExecute>[3],
+  ctx: Parameters<EditExecute>[4],
+): Promise<{ readonly block: string; readonly details: EditBatchFileDetails }> {
+  const { index, total } = position;
+  try {
+    // The host's own execution, which is also what carries the per-file mutation queue.
+    await definition.execute(toolCallId, nativeInput(file.path, file.edits), signal, onUpdate, ctx);
+    const replaced = editsOf(file).length;
+    return {
+      block: editBatchFileLine(index, total, file.path, replaced),
+      details: { path: file.path, status: "edited", replaced },
+    };
+  } catch (error) {
+    // A cancelled call is the host's own cancellation, not this file's failure.
+    if (signal?.aborted === true) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      block: editBatchFileError(index, total, file.path, message),
+      details: { path: file.path, status: "error", error: message },
+    };
+  }
+}
+
+/**
+ * The replacement. Everything the host defines is inherited from its own definition; only the
+ * parameter set (`files`) and the batch execution differ, and the host's own execution is what
+ * answers every file, because it is what carries the per-file mutation queue.
+ */
+export function createEditReplacementTool(
+  deps: EditReplacementDeps = {},
+): ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails> {
+  const execute: EditExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
+    const batch = params.files;
+    const path = params.path;
+    if (batch === undefined && path === undefined) {
+      throw new Error(EDIT_BATCH_REQUIRED_MESSAGE);
+    }
+    if (batch !== undefined && path !== undefined) {
+      throw new Error(EDIT_BATCH_AND_PATH_MESSAGE);
+    }
+    if (batch !== undefined && params.edits !== undefined) {
+      throw new Error(EDIT_BATCH_AND_EDITS_MESSAGE);
+    }
+    const definition = definitionFor(deps, ctx);
+    if (batch === undefined) {
+      // The host's own call: its validation, its queue, its errors and its result object.
+      return (await definition.execute(
+        toolCallId,
+        nativeInput(path ?? "", params.edits),
+        signal,
+        onUpdate,
+        ctx,
+      )) as EditExecuteResult;
+    }
+    if (batch.length === 0) {
+      throw new Error(EDIT_BATCH_EMPTY_MESSAGE);
+    }
+    if (batch.length > EDIT_BATCH_MAX_FILES) {
+      throw new Error(editBatchTooManyMessage());
+    }
+    const bytes = editBatchBytes(batch);
+    if (bytes > EDIT_BATCH_MAX_BYTES) {
+      throw new Error(editBatchBudgetMessage(bytes));
+    }
+
+    const blocks: string[] = [];
+    const files: EditBatchFileDetails[] = [];
+    for (const [position, file] of batch.entries()) {
+      if (signal?.aborted === true) {
+        throw new Error(OPERATION_ABORTED);
+      }
+      const outcome = await editOneFile(
+        definition,
+        toolCallId,
+        file,
+        { index: position + 1, total: batch.length },
+        signal,
+        onUpdate,
+        ctx,
+      );
+      blocks.push(outcome.block);
+      files.push(outcome.details);
+    }
+    const edited = files.filter((file) => file.status === "edited").length;
+    const failed = files.length - edited;
+    if (failed > 0) {
+      blocks.push(editBatchPartialNotice(edited, failed));
+    }
+    const text = blocks.join("\n");
+    return {
+      content: [{ type: "text" as const, text }],
+      details: { files, edited, failed },
+      // A partial batch is a failure of the call, reported without losing what it did change.
+      ...(failed > 0 ? { isError: true } : {}),
+    };
+  };
+
+  const definition = {
+    ...nativeEdit,
+    description: `${nativeEdit.description} ${EDIT_MULTIFILE_DESCRIPTION_SUFFIX}`,
+    promptSnippet: EDIT_PROMPT_SNIPPET,
+    promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
+    parameters: EditReplacementInputSchema,
+    execute,
+  };
+  /**
+   * One cast, at the seam: the host's own renderers are typed for its `EditToolDetails` and read
+   * only `details.diff`, which a batch result does not carry, so a native call draws exactly as it
+   * did and a batch draws its own text. Everything else is the host's definition unchanged.
+   */
+  return definition as unknown as ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails>;
+}
+
+/** Registers the tool; the composition decides whether the mode and the gate allow it. */
+export function registerEditReplacementTool(
+  pi: Pick<ExtensionAPI, "registerTool">,
+  deps: EditReplacementDeps = {},
+): { registered: boolean } {
+  pi.registerTool(createEditReplacementTool(deps));
+  return { registered: true };
+}

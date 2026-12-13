@@ -5,7 +5,7 @@ import type { Config } from "../../../../contracts/config.ts";
 import {
   evaluateReplacementGate,
   GENTLE_SHELL_APP,
-  GREP_NOT_REPLACED_REASON,
+  IMPLEMENTED_REPLACEMENTS,
   planReplacementRegistration,
   QUIET_TOOLS_ENV,
   replacementGateDiagnostic,
@@ -162,10 +162,24 @@ describe("the registration plan is the gate applied to the configured names", ()
     assert.equal(plan.gate?.status, "allowed");
   });
 
-  test("grep is requested, left native, and the reason says why", () => {
+  test("the admitted names are the ones whose replacement preserves the host's result object", () => {
+    assert.deepEqual(IMPLEMENTED_REPLACEMENTS, ["read", "grep", "edit", "bash"]);
+  });
+
+  test("grep is registered under a settled gate: its replacement preserves the host's result object", () => {
     const plan = planReplacementRegistration({ mode: "replacement", replaceTools: ["read", "grep"] }, SAFE);
-    assert.deepEqual(plan.registered, ["read"]);
-    assert.deepEqual(plan.skipped, [{ name: "grep", reason: GREP_NOT_REPLACED_REASON }]);
+    assert.deepEqual(plan.registered, ["read", "grep"]);
+    assert.deepEqual(plan.skipped, []);
+  });
+
+  test("bash is registered under a settled gate: its replacement delegates the whole result object", () => {
+    const plan = planReplacementRegistration({ mode: "replacement", replaceTools: ["bash"] }, SAFE);
+    assert.deepEqual(plan.requested, ["bash"]);
+    assert.deepEqual(plan.registered, ["bash"]);
+    assert.deepEqual(plan.skipped, []);
+    assert.equal(plan.gate?.status, "allowed");
+    // Augmented mode is the default and asks no question: the host keeps its own `bash` there.
+    assert.deepEqual(planReplacementRegistration({ mode: "augmented", replaceTools: ["bash"] }, SAFE).registered, []);
   });
 
   test("a native name this package does not replace keeps the host's own tool", () => {
@@ -173,15 +187,15 @@ describe("the registration plan is the gate applied to the configured names", ()
       { mode: "replacement", replaceTools: ["read", "bash", "edit", "write", "find", "ls"] },
       SAFE,
     );
-    assert.deepEqual(plan.registered, ["read"]);
+    assert.deepEqual(plan.registered, ["read", "bash", "edit"]);
     assert.deepEqual(
       plan.skipped.map((entry) => entry.name),
-      ["bash", "edit", "write", "find", "ls"],
+      ["write", "find", "ls"],
     );
     for (const entry of plan.skipped) {
       assert.equal(
         entry.reason,
-        `${entry.name} is not replaced by this package; only read is implemented, so it stays the host's own tool`,
+        `${entry.name} is not replaced by this package; only read, grep, edit and bash are implemented, so it stays the host's own tool`,
       );
     }
   });
@@ -203,8 +217,8 @@ describe("the registration plan is the gate applied to the configured names", ()
     );
     assert.ok(report);
     assert.equal(report.status, "allowed");
-    assert.deepEqual(report.registered, ["read"]);
-    assert.deepEqual(report.skipped.map((entry) => entry.name), ["grep"]);
+    assert.deepEqual(report.registered, ["read", "grep"]);
+    assert.deepEqual(report.skipped, []);
     assert.equal(replacementGateReport(planReplacementRegistration({ mode: "augmented", replaceTools: [] }, SAFE)), undefined);
   });
 

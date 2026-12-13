@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
@@ -46,7 +46,9 @@ const HANDBOOK = [
 const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', "  }", "}", ""].join("\n");
 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
-const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "section"];
+const NATIVE_BASH_PARAMETERS = ["command", "timeout"];
+const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "reads", "section", "symbol"];
+const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "path"];
 
 let binary: string | undefined;
 let binarySkip: string | undefined;
@@ -80,6 +82,18 @@ function compat(run: HostRun): NonNullable<ProbeRecord["compat"]> {
   const recorded = run.records.find((record) => record.event === "session_start")?.compat;
   assert.ok(recorded, "the probe recorded no compatibility report");
   return recorded;
+}
+
+/** Every tool the first provider request declared, with the root keys of its parameter schema. */
+function firstDeclarations(run: HostRun): NonNullable<ProbeRecord["declaredTools"]> {
+  const request = run.records.find((record) => record.event === "provider_request" && record.requestIndex === 1);
+  assert.ok(request !== undefined, "the probe recorded no first provider request");
+  return [...(request.declaredTools ?? [])];
+}
+
+/** Every provider request the probe recorded, in the order the transport served them. */
+function requestIndexes(run: HostRun): Array<number | undefined> {
+  return run.records.filter((record) => record.event === "provider_request").map((record) => record.requestIndex);
 }
 
 function readOwner(run: HostRun): ToolInventoryEntryList[number] | undefined {
@@ -237,32 +251,156 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.ok(report.mode.preserved.includes("grep"), `grep stays native: ${report.mode.preserved.join(",")}`);
   });
 
-  test("grep is requested but stays the host's own tool", async (t) => {
+  test("grep is requested and both native names are replaced", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
     const run = await runCase({
-      label: "grep-stays-native",
+      label: "both-replaced",
       config: replacementConfig(["read", "grep"]),
       env: SETTLED_ENV,
       tools: "read, grep",
       plan: {
         steps: [{ calls: [{ tool: "grep", args: { pattern: "BETA_MARKER" }, callId: "grep" }] }],
-        finalText: "grep native",
+        finalText: "both replaced",
       },
     });
     assertStarted(run);
 
-    assert.equal(owner(run, "grep")?.path, "builtin:grep", "grep is not replaced in this slice");
+    assert.equal(owner(run, "grep")?.path, PROBE_EXTENSION, "this package owns grep");
     assert.equal(readOwner(run)?.path, PROBE_EXTENSION, "read is still replaced");
+    // The host's own matches lead the result; the structural block is added after them, never instead.
     assert.match(text(resultOf(run, "probe-grep")), /BETA_MARKER/);
     const report = compat(run);
-    assert.deepEqual(report.mode.replaced, ["read"]);
-    assert.ok(report.mode.preserved.includes("grep"));
+    assert.deepEqual(report.mode.replaced, ["read", "grep"]);
+    assert.equal(report.mode.preserved.includes("grep"), false, "grep is no longer left to the host");
   });
 
-  test("the gate allows a Gentle Shell launcher once quiet tools are disabled", async (t) => {
+  test("edit is requested and exposes the additive multifile form", async (t) => {
     const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "edit-replaced",
+      config: replacementConfig(["edit"]),
+      env: SETTLED_ENV,
+      tools: "read, edit",
+      prepare: ({ workDir }) => {
+        writeFileSync(join(workDir, "one.txt"), "ALPHA\n", "utf8");
+        writeFileSync(join(workDir, "two.txt"), "BETA\n", "utf8");
+      },
+      plan: {
+        steps: [
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: {
+                  files: [
+                    { path: "one.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+                    { path: "two.txt", edits: [{ oldText: "BETA", newText: "beta" }] },
+                  ],
+                },
+                callId: "batch",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after-batch" }] },
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: {
+                  files: [
+                    { path: "one.txt", edits: [{ oldText: "alpha", newText: "ALPHA_AGAIN" }] },
+                    { path: "missing.txt", edits: [{ oldText: "X", newText: "y" }] },
+                  ],
+                },
+                callId: "partial",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after-partial" }] },
+        ],
+        finalText: "edit replacement complete",
+      },
+    });
+    assertStarted(run);
+
+    assert.doesNotMatch(run.outcome.stderr, /conflicts with/);
+    assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns edit");
+    assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
+
+    // Two files in one call, both written, each reported by its own line.
+    const batch = resultOf(run, "probe-batch");
+    assert.equal(batch?.isError, false, text(batch));
+    assert.match(text(batch), /\[edit 1\/2: one\.txt — edited 1 block\(s\)\]/);
+    assert.match(text(batch), /\[edit 2\/2: two\.txt — edited 1 block\(s\)\]/);
+    // The host's own read proves the bytes really changed on disk.
+    assert.equal(text(resultOf(run, "probe-after-batch")), "alpha\n");
+
+    // A partial batch is an error that names the failed file and keeps the successful write.
+    const partial = resultOf(run, "probe-partial");
+    assert.equal(partial?.isError, true);
+    // T38: an error entry is "refused or failed", and the footer never claims the file was untouched.
+    assert.match(
+      text(partial),
+      /\[edit 2\/2: missing\.txt — refused or failed: Could not edit file: missing\.txt\. Error code: ENOENT\.\]/,
+    );
+    assert.match(text(partial), /1 of 2 files reported edited and 1 refused or failed/);
+    assert.equal(text(partial).includes("did not"), false, "the footer does not claim a failed file was unchanged");
+    assert.equal(text(resultOf(run, "probe-after-partial")), "ALPHA_AGAIN\n");
+
+    const report = compat(run);
+    assert.deepEqual(report.mode.replaced, ["edit"]);
+  });
+
+  test("bash is requested: our prompt metadata is declared and the host's own execution answers", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "bash-replaced",
+      config: replacementConfig(["bash"]),
+      env: SETTLED_ENV,
+      tools: "bash",
+      plan: {
+        steps: [
+          { calls: [{ tool: "bash", args: { command: "printf 'ALPHA\\n'" }, callId: "host-runs" }] },
+          { calls: [{ tool: "bash", args: { command: "printf 'E1\\n' >&2; exit 3" }, callId: "host-fails" }] },
+        ],
+        finalText: "bash replacement complete",
+      },
+    });
+    assertStarted(run);
+
+    // One same-name registration, no conflict, and the host's own schema on the name.
+    assert.doesNotMatch(run.outcome.stderr, /conflicts with/);
+    assert.equal(owner(run, "bash")?.path, PROBE_EXTENSION, "this package owns bash");
+    assert.deepEqual(owner(run, "bash")?.parameterKeys, NATIVE_BASH_PARAMETERS, "the host's own parameters");
+    assert.equal(activeTools(run).includes("bash"), true);
+
+    // A command runs and the host's result object comes back: text, error state, structured keys.
+    const ok = resultOf(run, "probe-host-runs");
+    assert.equal(ok?.isError, false);
+    assert.equal(text(ok), "ALPHA\n");
+    assert.deepEqual(ok?.structuredKeys, ["exit_code", "output", "truncated", "wall_time_seconds"]);
+    const call = run.records.find((record) => record.event === "tool_call" && record.toolCallId === "probe-host-runs");
+    assert.equal(JSON.parse(call?.input ?? "{}").command, "printf 'ALPHA\\n'", "the command the model asked for");
+
+    // A non-zero exit is the host's error result, with its own status line.
+    const failed = resultOf(run, "probe-host-fails");
+    assert.equal(failed?.isError, true);
+    assert.match(text(failed), /E1\n/);
+    assert.match(text(failed), /Command exited with code 3$/);
+
+    const report = compat(run);
+    assert.equal(report.mode.mode, "replacement");
+    assert.deepEqual(report.mode.replaced, ["bash"]);
+    assert.equal(report.mode.preserved.includes("bash"), false, "bash is no longer left to the host");
+  });
+
+  test("the gate allows a Gentle Shell launcher once quiet tools are disabled", async (t) => {    const pi = requireHost(t);
     if (pi === undefined) return;
 
     const run = await runCase({
@@ -277,6 +415,215 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.deepEqual(readOwner(run)?.parameterKeys, REPLACEMENT_READ_PARAMETERS);
     assert.doesNotMatch(run.outcome.stderr, /pre-registration gate declined/);
     assert.equal(text(resultOf(run, "probe-plain")), SAMPLE_TEXT);
+  });
+});
+
+/**
+ * T34/L46 on the real host: no schema this package registers composes anything at its root.
+ *
+ * Anthropic rejects a top-level `oneOf`/`allOf`/`anyOf` in a tool `input_schema`, the OpenAI
+ * Responses API also rejects a top-level `enum`/`not`, and Gemini rejects `oneOf` — and one rejected
+ * schema fails every request that carries it, so the whole session, not one tool. Both `read` and
+ * `edit` are therefore a plain object at the root and their handler enforces exactly one form.
+ *
+ * Two observations, and they check each other. The first is the declaration itself, read out of the
+ * request the host really sent: the probe records every declared tool's parameter root keys, so a
+ * composed root is visible on the wire. The second is the consequence: the host validates each call
+ * against the declaration before it runs the handler, so a call the old root union refused never
+ * reaches our `execute` and leaves no `tool_call` observation — each refusal below is ours.
+ */
+describe("the flattened form rules reach the host as runtime refusals", () => {
+  test("the first request declares no composed root for read, edit, grep or bash", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "schema-root-keys",
+      config: replacementConfig(["read", "edit", "grep", "bash"]),
+      env: SETTLED_ENV,
+      tools: "read, edit, grep, bash",
+      plan: { steps: [{ calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "plain" }] }] },
+    });
+    assertStarted(run);
+
+    const declarations = firstDeclarations(run);
+    // The negative control: the probe recorded a schema shape for every tool it saw, so the
+    // keyword assertion below cannot pass because the field is empty or missing.
+    assert.ok(declarations.length > 0, "the first request declared tools");
+    for (const declared of declarations) {
+      assert.ok(
+        declared.parameterRootKeys.length > 0,
+        `${declared.name}: the probe recorded no root key, so the observation is blind`,
+      );
+      assert.ok(declared.parameterRootKeys.includes("type"), `${declared.name}: root type must be declared`);
+      assert.ok(
+        declared.parameterRootKeys.includes("properties"),
+        `${declared.name}: root properties must be declared`,
+      );
+    }
+
+    for (const name of ["read", "edit", "grep", "bash"] as const) {
+      const declared = declarations.find((entry) => entry.name === name);
+      assert.ok(declared !== undefined, `${name} is declared in the first request: ${declarations.map((d) => d.name).join(",")}`);
+      for (const keyword of ["oneOf", "anyOf", "allOf", "not", "enum"] as const) {
+        assert.equal(
+          declared.parameterRootKeys.includes(keyword),
+          false,
+          `${name}: root ${keyword} is refused by Anthropic, OpenAI and Gemini and fails the whole session`,
+        );
+      }
+      // The exact shape, so a keyword added under another spelling still fails here.
+      assert.deepEqual(declared.parameterRootKeys, ["properties", "required", "type"], `${name}: root keys`);
+    }
+  });
+
+  test("a call the old root union refused is admitted and refused by name instead", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "schema-forms",
+      config: replacementConfig(["read", "edit"]),
+      env: SETTLED_ENV,
+      tools: "read, edit",
+      prepare: ({ workDir }) => writeFileSync(join(workDir, "one.txt"), "ALPHA\n", "utf8"),
+      plan: {
+        steps: [
+          // The single-file form without its path, with and without a paging field.
+          { calls: [{ tool: "read", args: {}, callId: "read-empty" }] },
+          { calls: [{ tool: "read", args: { offset: 2 }, callId: "read-no-path" }] },
+          // Both read forms in one call, which the old `oneOf` excluded.
+          {
+            calls: [
+              { tool: "read", args: { path: "one.txt", reads: [{ path: "one.txt" }] }, callId: "read-both" },
+            ],
+          },
+          // The native `edit` form without its path, and both forms in one call.
+          { calls: [{ tool: "edit", args: { edits: [{ oldText: "ALPHA", newText: "alpha" }] }, callId: "edit-no-path" }] },
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: {
+                  path: "one.txt",
+                  edits: [{ oldText: "ALPHA", newText: "alpha" }],
+                  files: [{ path: "one.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }],
+                },
+                callId: "edit-both",
+              },
+            ],
+          },
+          // Nothing above may have read or written anything.
+          { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after" }] },
+        ],
+        finalText: "schema forms complete",
+      },
+    });
+    assertStarted(run);
+
+    // L57 (5): the probe must see every request this run makes, not just the first — six tool-use
+    // turns, then the final answer. A probe that silently stops recording would pass every
+    // assertion below it.
+    assert.deepEqual(requestIndexes(run), [1, 2, 3, 4, 5, 6, 7]);
+
+    // Both names are ours, with our parameter sets, so the declarations validated below are the ones
+    // this package built.
+    assert.equal(readOwner(run)?.path, PROBE_EXTENSION);
+    assert.deepEqual(readOwner(run)?.parameterKeys, REPLACEMENT_READ_PARAMETERS);
+    assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION);
+    assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
+
+    const refused: ReadonlyArray<readonly [string, string]> = [
+      ["read-empty", 'read: pass "path" or a non-empty "reads" list; one of them names what to read.'],
+      [
+        "read-no-path",
+        'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "offset": 2\n}',
+      ],
+      ["read-both", 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'],
+      ["edit-no-path", 'edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.'],
+      ["edit-both", 'edit: "path" and "files" are mutually exclusive; pass "files" alone for a batch.'],
+    ];
+    for (const [callId, message] of refused) {
+      // The host handed the call to a handler: the declaration admitted arguments the root union
+      // rejected, which is what "no root union keyword" means on the wire.
+      const dispatched = run.records.some(
+        (record) => record.event === "tool_call" && record.toolCallId === `probe-${callId}`,
+      );
+      assert.ok(dispatched, `${callId} reached a handler instead of being refused by the declaration`);
+      const result = resultOf(run, `probe-${callId}`);
+      assert.equal(result?.isError, true, `${callId} is reported as an error`);
+      assert.equal(text(result), message, callId);
+    }
+
+    // No refused call read or wrote anything: the file is exactly as it was seeded.
+    assert.equal(text(resultOf(run, "probe-after")), "ALPHA\n");
+  });
+
+  /**
+   * T38: the batch form refuses every single-file field by name, and the refusal happens before
+   * anything opens the target. The sentinel's access time is set to 2000, so a read of it would move
+   * it; its content is compared too, and a valid batch in the same run proves the form still works.
+   */
+  test("batch read refuses every top-level single-file field without accessing its target", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const frozen = new Date("2000-01-01T00:00:00Z");
+    let sentinelPath = "";
+    let sentinelAtime = 0;
+    const reads = [{ path: "sentinel.txt" }];
+    const fields: ReadonlyArray<readonly [string, unknown]> = [
+      ["offset", 0],
+      ["limit", 1],
+      ["section", "Setup"],
+      ["key", "/x"],
+      ["symbol", "found"],
+      ["path", "sentinel.txt"],
+    ];
+
+    const run = await runCase({
+      label: "read-batch-fields",
+      config: replacementConfig(["read"]),
+      env: SETTLED_ENV,
+      prepare: ({ workDir }) => {
+        sentinelPath = join(workDir, "sentinel.txt");
+        writeFileSync(sentinelPath, SAMPLE_TEXT, "utf8");
+        utimesSync(sentinelPath, frozen, frozen);
+        sentinelAtime = statSync(sentinelPath).atimeMs;
+      },
+      plan: {
+        steps: [
+          ...fields.map(([field, value]) => ({
+            calls: [{ tool: "read", args: { reads, [field]: value }, callId: `field-${field}` }],
+          })),
+          { calls: [{ tool: "read", args: { reads: [{ path: "seed.txt" }] }, callId: "valid-batch" }] },
+        ],
+        finalText: "read batch field refusals complete",
+      },
+    });
+    assertStarted(run);
+
+    for (const [field] of fields) {
+      const refused = resultOf(run, `probe-field-${field}`);
+      assert.equal(refused?.isError, true, `${field} is refused`);
+      assert.equal(
+        text(refused),
+        field === "path"
+          ? 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'
+          : `read: "${field}" and "reads" are mutually exclusive; name it inside each "reads" item, ` +
+              "where it applies to that one read.",
+        field,
+      );
+    }
+
+    // The target was never opened: a read of it would have moved the access time set above.
+    assert.equal(statSync(sentinelPath).atimeMs, sentinelAtime, "a refused batch never accessed the sentinel");
+    assert.equal(readFileSync(sentinelPath, "utf8"), SAMPLE_TEXT);
+
+    // A valid batch in the same run is framed and returned, so the refusals did not break the form.
+    const valid = resultOf(run, "probe-valid-batch");
+    assert.equal(valid?.isError, false, text(valid));
+    assert.equal(text(valid), `[read 1/1: seed.txt]\n${SAMPLE_TEXT}`);
   });
 });
 

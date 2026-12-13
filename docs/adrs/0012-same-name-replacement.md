@@ -140,6 +140,17 @@ automatic use beside Gentle Shell.
 6. **A04's adapter needs one correction**: it may no longer assume that a configured
    `replacement` mode is either refused or harmless — it must report whether the pre-registration
    gate declined, and why. Detecting Gentle Shell stays generic (markers, not process names).
+7. **`grep` is replaced under the same rule, once the rule was actually met.** The earlier
+   adopt-with-limits reason — a replacement "cannot keep the host's grep bytes, notices and details
+   identical yet" — is superseded by the shape that keeps them trivially: the replacement does not
+   reproduce the host's grep, it **delegates matching to the host's own
+   `createGrepToolDefinition`** and returns that result object unchanged, so `details` is literally
+   the host's `GrepToolDetails` and `grep` still declares no `outputSchema`. Exact-hit order,
+   exhaustiveness, ignore/filter/context/limit semantics, the match-limit and truncation notices and
+   every error message are the host's. The replacement's contribution is **appended to `content`
+   only**, delimited and bounded, so dropping it leaves the matches byte for byte. The gate's
+   admission rule follows from this: a name is admitted when its replacement preserves the host's
+   result object.
 
 ### Consequences for E02
 

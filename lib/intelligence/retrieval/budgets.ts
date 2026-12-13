@@ -75,9 +75,17 @@ export function mergeBudgets(overrides: Partial<ExploreBudgets> | undefined): Ex
  */
 const ENUMERATION_PATTERN = /\b(which|list|all|every|each|how many)\b/i;
 
+/**
+ * The relation shapes, which ask for a set too and in none of the enumeration words: `explore` owns
+ * callers, impact, flow and complete sets (odd/tasks/tool-surface.md, S4), and "who calls X" is the
+ * canonical structural question. It was answered with the lookup caps and truncated for exactly that
+ * reason. A bare identifier is still a lookup: these are phrases, not a word list a symbol matches.
+ */
+const RELATION_PATTERN = /\b(who calls|who uses|callers of|what breaks|depends on|references)\b/i;
+
 /** Whether the question asks for a set of files rather than the location of one thing. */
 export function asksForASet(query: string): boolean {
-  return ENUMERATION_PATTERN.test(query);
+  return ENUMERATION_PATTERN.test(query) || RELATION_PATTERN.test(query);
 }
 
 /** Widened caps for a set question; a lookup, or a caller's own wider budget, passes through. */

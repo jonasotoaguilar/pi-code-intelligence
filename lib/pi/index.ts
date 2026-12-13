@@ -27,7 +27,7 @@ import {
 } from "./commands/doctor.ts";
 import { cleanupRecallStore } from "./commands/cleanup.ts";
 import { readStoreSchema } from "./commands/store.ts";
-import type { ReplacementGateReport } from "./compat/mode.ts";
+import { readToolInventory, type ReplacementGateReport } from "./compat/mode.ts";
 import {
   planReplacementRegistration,
   replacementGateDiagnostic,
@@ -41,11 +41,15 @@ import { registerBashResultHook } from "./hooks/bash-result.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
+import { registerToolDescriptionLoadout, TOOL_DESCRIPTION_CARRIER, withDescriptionLoadout } from "./prompts/descriptions.ts";
 import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
-import { READ_REPLACEMENT_TOOL_NAME, registerReadReplacementTool } from "./tools/read.ts";
+import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
+import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
+import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
+import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
@@ -304,18 +308,19 @@ function leaseOptions(state: SessionState): CodegraphLeaseOptions | undefined {
 }
 
 /**
- * The structural provider is configured for the only automatic write `explore` may perform:
- * one lazy index creation inside its own bound. `syncMs` bounds that creation and later syncs.
- * When a session store is open the creation and every later sync run under the workspace lease,
- * so a second owner is refused through the reportable outcome instead of writing concurrently.
+ * The structural provider is configured for the one automatic index write a caller may accept.
+ * `explore` may create its index lazily inside its own bound; every other caller passes `false`, so
+ * a familiar tool never pays a hidden build. `syncMs` bounds creation and later syncs. When a
+ * session store is open the creation and every later sync run under the workspace lease, so a second
+ * owner is refused through the reportable outcome instead of writing concurrently.
  */
-function structuralProviders(state: SessionState): StructuralProvider | undefined {
+function structuralProviders(state: SessionState, allowLazyIndex = true): StructuralProvider | undefined {
   if (state.config.providers.structural !== "codegraph") {
     return undefined;
   }
   const lease = leaseOptions(state);
   return createCodegraphProvider({
-    allowLazyIndex: true,
+    allowLazyIndex,
     syncTimeoutMs: EXPLORE_LAZY_INDEX_MS,
     statusTimeoutMs: 5_000,
     queryTimeoutMs: 10_000,
@@ -494,21 +499,20 @@ function releaseSession(box: SessionBox): void {
 }
 
 /**
- * The plan for one tool call (A-11): the arm must be on in this session and the host must report its
- * tool allowlist, read once and validated. Everything the call uses later — the tool set, the
- * providers and the role/profile — is captured here from the session that authorized it, so a
- * reload during the call can neither widen nor swap them; unknown means denied.
+ * The plan for one tool call (A-11): the host's tool allowlist, read once and validated, plus the
+ * providers this session composes and the role/profile the call is recorded under. Everything the
+ * call uses later is captured here from the session that authorized it, so a reload during the call
+ * can neither widen nor swap them; unknown means denied. Shared by every tool this package
+ * registers, so one call cannot be authorized differently from another.
+ *
+ * `lazyIndex` is the caller's decision and the only one: `explore` owns the single automatic index
+ * write, every other caller reads an index that already exists or reports it missing.
  */
-function explorePlan(
+function authorizationPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
+  options: { readonly lazyIndex: boolean },
 ): ExplorePlan {
-  if (state.features.explore !== true) {
-    return {
-      status: "denied",
-      denial: { code: "feature-off", reason: "the explore arm is off in this session; no backend call was made" },
-    };
-  }
   const read = readActiveTools(host);
   if (read.status === "unknown") {
     return { status: "denied", denial: { code: "authorization-unknown", reason: read.detail } };
@@ -520,14 +524,31 @@ function explorePlan(
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
-      structural: structuralProviders(state),
+      structural: structuralProviders(state, options.lazyIndex),
       textual: textualProviders(state.config),
       ...(knowledge === undefined ? {} : { knowledge }),
-      lazyIndex: true,
-      lazyIndexMs: EXPLORE_LAZY_INDEX_MS,
+      lazyIndex: options.lazyIndex,
+      ...(options.lazyIndex ? { lazyIndexMs: EXPLORE_LAZY_INDEX_MS } : {}),
     },
     defaults: { role: state.config.roles.default, modelProfile: state.config.modelProfiles.default },
   };
+}
+
+/**
+ * The `explore` plan: the same authorization, denied while its own arm is off. The arm is explore's
+ * alone, so the other replacements are authorized by `authorizationPlan` directly.
+ */
+function explorePlan(
+  state: SessionState,
+  host: Pick<ExtensionAPI, "getActiveTools">,
+): ExplorePlan {
+  if (state.features.explore !== true) {
+    return {
+      status: "denied",
+      denial: { code: "feature-off", reason: "the explore arm is off in this session; no backend call was made" },
+    };
+  }
+  return authorizationPlan(state, host, { lazyIndex: true });
 }
 
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
@@ -594,21 +615,92 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }
   }
 
+  /**
+   * T4's carrier list, in registration order. A tool this package owns declares the seam itself, so
+   * the common configuration needs no name of its own and no entry in the host's tool selection;
+   * the session that owns nothing falls back to a carrier registered at session start (below).
+   *
+   * Every registered replacement carries it rather than one chosen in advance: any of them may be
+   * left out of the host's tool selection, and the hook is a pure function of the declared set, so
+   * whichever one is admitted produces the same bytes. Four identical calls per loadout computation
+   * is the price of not guessing which name a selection keeps.
+   */
+  const loadoutCarriers: string[] = [];
+  const descriptionLoadout = { enabled: () => box.state.config.features.augmentation };
+
   if (replacement.registered.includes(READ_REPLACEMENT_TOOL_NAME)) {
-    // One registration, at load: the host's own `read` is superseded silently from here on.
-    registerReadReplacementTool(pi, {
-      resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
-      defaults: () => ({
-        role: box.state.config.roles.default,
-        modelProfile: box.state.config.modelProfiles.default,
-      }),
-      // E02: the annotation arm, read live so a reloaded configuration is obeyed.
-      augmentation: () => box.state.config.features.augmentation,
-    });
+    // One registration, at load: the host's own `read` is superseded silently from here on. The
+    // definition is built here rather than through the module's `register*` helper because the
+    // description seam has to ride on it, and a hook can only live on the definition.
+    loadoutCarriers.push(READ_REPLACEMENT_TOOL_NAME);
+    pi.registerTool(
+      withDescriptionLoadout(
+        createReadReplacementTool({
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          defaults: () => ({
+            role: box.state.config.roles.default,
+            modelProfile: box.state.config.modelProfiles.default,
+          }),
+          // The `symbol` selector takes the same authorization `explore` and `grep` take, without
+          // explore's own arm or its index write: a read never pays a hidden index build.
+          authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
+          // E02: the annotation arm, read live so a reloaded configuration is obeyed.
+          augmentation: () => box.state.config.features.augmentation,
+        }),
+        descriptionLoadout,
+      ),
+    );
+  }
+  if (replacement.registered.includes(GREP_REPLACEMENT_TOOL_NAME)) {
+    // Same gate, same moment: the host's own `grep` is superseded silently from here on, and the
+    // matching half is still the host's own tool, so nothing about matching changes.
+    loadoutCarriers.push(GREP_REPLACEMENT_TOOL_NAME);
+    pi.registerTool(
+      withDescriptionLoadout(
+        createGrepReplacementTool({
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          // The same authorization `explore` takes, without explore's own arm or its index write:
+          // the structural block of a grep call belongs to grep's registration, and a familiar tool
+          // never pays a hidden index build.
+          authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
+        }),
+        descriptionLoadout,
+      ),
+    );
+  }
+  if (replacement.registered.includes(EDIT_REPLACEMENT_TOOL_NAME)) {
+    // Same gate, same moment, and nothing to compose: every file of a batch is applied by the
+    // host's own edit execution, so matching, splicing, the diff, the per-file mutation queue and
+    // every error string stay the host's. The replacement adds `files` and says it is not atomic.
+    loadoutCarriers.push(EDIT_REPLACEMENT_TOOL_NAME);
+    pi.registerTool(withDescriptionLoadout(createEditReplacementTool(), descriptionLoadout));
+  }
+  if (replacement.registered.includes(BASH_REPLACEMENT_TOOL_NAME)) {
+    // T18: the host's `<tools>` line for `bash` is built from its `promptSnippet`, and a loadout
+    // reaches `description` only, so replacing that line means owning the name. No feature arm
+    // gates this registration: the only things it changes are prompt metadata, and the description
+    // line it appends is the one `features.augmentation` also adds to a native `bash` — the loadout
+    // withholds a line the declared description already carries, so the two never duplicate it.
+    // The host's own shell settings are read per call, so a configured shell or prefix still runs.
+    // The tool normalizes the path exactly as the host does before it builds its definition; the raw
+    // setting is what the host hands the extension, and `getShellPath()` is not exposed.
+    loadoutCarriers.push(BASH_REPLACEMENT_TOOL_NAME);
+    pi.registerTool(
+      withDescriptionLoadout(
+        createBashReplacementTool({
+          shellSettings: () => {
+            const settings = pi.getSettings();
+            return { shellPath: settings.shellPath, commandPrefix: settings.shellCommandPrefix };
+          },
+        }),
+        descriptionLoadout,
+      ),
+    );
   }
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let promptHookRegistered = false;
+  let descriptionLoadoutRegistered = false;
   /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
   let lifecycle: Promise<void> = Promise.resolve();
 
@@ -661,6 +753,28 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // The newest prefetch decision of this session; the flag and prompt state `doctor` reports
     // come from the effective configuration, so a hook that never ran still explains itself.
     prefetch: () => box.state.prefetch,
+    // T4: whether the description seam can reach a request at all. `readToolInventory` is the same
+    // read the mode adapter takes, and it answers the first half of the only question that decides
+    // reachability: did the host's own tool selection admit a carrier? A registered tool it does not
+    // name never enters the definition registry, and a registered one the session does not declare
+    // never runs its hook, so admission alone is not enough — the active set is the second half. A
+    // carrier the session deactivated stays registered and stops carrying the line, and `doctor` has
+    // to say that instead of reading the registry and reporting `on`.
+    descriptionLoadout: () => {
+      const carriers =
+        loadoutCarriers.length > 0 ? [...loadoutCarriers] : [TOOL_DESCRIPTION_CARRIER];
+      const inventory = readToolInventory(pi);
+      const declaredTools = readActiveTools(pi);
+      const admitted =
+        inventory.status === "known"
+          ? carriers.filter((name) => inventory.owners.some((owner) => owner.name === name))
+          : ("unknown" as const);
+      const active =
+        declaredTools.status === "known"
+          ? carriers.filter((name) => declaredTools.tools.includes(name))
+          : ("unknown" as const);
+      return { enabled: box.state.config.features.augmentation, carriers, admitted, active };
+    },
     cleanup: () => {
       const output = box.state.config.output;
       return cleanupRecallStore({
@@ -707,6 +821,16 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }
+      // T4: `bash`, `find` and `ls` get one line each, carried by a tool of this package because a
+      // loadout hook only runs for a declared tool. The arm is `features.augmentation`, read live:
+      // with it off nothing registers and every declaration stays the host's own. In replacement
+      // mode an owned tool already carries the hook (`withDescriptionLoadout`), so this fallback
+      // carrier exists only for the session that owns nothing.
+      if (box.state.config.features.augmentation === true && !descriptionLoadoutRegistered && loadoutCarriers.length === 0) {
+        descriptionLoadoutRegistered = registerToolDescriptionLoadout(pi, {
+          enabled: () => box.state.config.features.augmentation,
+        }).registered;
+      }
       if (box.state.config.prompts.enabled && !promptHookRegistered) {
         promptHookRegistered = registerPromptHook(pi, {
           enabled: () => box.state.config.prompts.enabled,
@@ -741,6 +865,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     workspace: () => ({ root: box.state.cwd, cwd: box.state.cwd }),
     output: () => box.state.config.output,
     recallService: () => recallServiceOf(box.state),
+    // T10: the annotation's one graph query takes the same authorization `grep` and `read` take, and
+    // never explore's own index write: a `bash` call reads an index that already exists or reports
+    // it missing, so the annotation can never pay a hidden build.
+    authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
     scope: () => ({
       workspaceId: box.state.store?.scope.workspaceId ?? "",
       sessionId: box.state.store?.scope.sessionId ?? "",

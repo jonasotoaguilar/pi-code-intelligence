@@ -156,7 +156,7 @@ function textOf(result: Record<string, unknown>): string {
   return (content as Array<{ text?: string }>).map((block) => block.text ?? "").join("\n");
 }
 
-const native = (params: ReadReplacementInput) =>
+const native = (params: { path: string; offset?: number; limit?: number }) =>
   createReadToolDefinition(root).execute("call-1", params, undefined, undefined, toolContext() as never);
 
 /** The annotation block of a result, or `undefined` when the result carries none. */
@@ -316,5 +316,36 @@ describe("with the arm off nothing is read and nothing is added", () => {
     const value = await call(tool, { path: "settings.json", key: "/service/name" });
     assert.equal(textOf(value), '"widget-service"');
     assert.equal(annotationOf(value), undefined);
+  });
+});
+
+/**
+ * T38: the contract says a batch item is never annotated, and the reason is volume — one block per
+ * call is the bound, and one per item multiplies it for no evidence (S9, S17). The arm was applying
+ * the plain-read and selector annotations per item, so the promise was unbacked.
+ */
+describe("a batch is not annotated, because the annotation is one block per call", () => {
+  test("a batch item carries the native bytes only and no provider is reached", async () => {
+    const { provider, recording } = recordingProvider();
+    const result = await call(harness({ knowledge: provider }), {
+      reads: [{ path: "docs/handbook.md" }, { path: "values.yaml" }],
+    });
+    const text = textOf(result);
+    assert.equal(text.includes(AUGMENTATION_ANNOTATION_OPEN), false, "a batch item carries no annotation block");
+    assert.match(text, /\[read 1\/2: docs\/handbook\.md\]\n/);
+    assert.ok(text.includes(HANDBOOK), "the native bytes are still there, unchanged");
+    assert.equal(recording.constructions(), 0, "no provider was built to annotate a batch item");
+  });
+
+  test("a batch item that is a selector carries its verified bytes and no annotation", async () => {
+    const { provider, recording } = recordingProvider();
+    const result = await call(harness({ knowledge: provider }), {
+      reads: [{ path: "docs/handbook.md", section: "Project handbook > Setup" }],
+    });
+    const text = textOf(result);
+    assert.equal(text.includes(AUGMENTATION_ANNOTATION_OPEN), false, "a selector item of a batch is not annotated");
+    assert.ok(text.endsWith("Setup body.\n"), text);
+    // One extract for the selector itself, and none for an annotation.
+    assert.equal(recording.extracts.length, 1, "the selector's own lookup is the only one");
   });
 });

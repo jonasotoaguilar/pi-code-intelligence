@@ -70,6 +70,12 @@ export const EXIT_REFUSED = 2;
 export const EXIT_ATTEMPT_CAP = 3;
 /** The budget cap stopped the run, or a dollar cap the provider cannot confirm did. */
 export const EXIT_BUDGET_CAP = 4;
+/**
+ * The run finished but measured no cell: every cell was refused or errored. A run that answers
+ * nothing must not exit 0 — the recorded I1 run did, which is why twenty refused cells were read as
+ * a completed measurement.
+ */
+export const EXIT_NO_CELLS = 5;
 
 export type InterfaceStop = "completed" | "attempts" | "budget";
 
@@ -717,6 +723,16 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     context.writeError(
       `hard stop: ${summary.stopped} (exit ${String(summary.exitCode)}); no retry is attempted`,
     );
+    return summary.exitCode;
+  }
+  if (summary.cells.length > 0 && observed === 0) {
+    const reasons = summary.cells.flatMap((cell) =>
+      cell.outcome === "observed" ? [] : [cell.variantEvidence],
+    );
+    context.writeError(
+      `measured no cell: ${String(summary.cells.length)} cells ran and none was observed, so this run supports no comparison (exit ${String(EXIT_NO_CELLS)}); first reason: ${reasons[0] ?? "none recorded"}`,
+    );
+    return EXIT_NO_CELLS;
   }
   return summary.exitCode;
 }

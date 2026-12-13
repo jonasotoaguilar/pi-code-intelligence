@@ -29,6 +29,12 @@ export interface DeclaredTool {
  * `none` is the native baseline. `description-rewrite` loads one benchmark-only extension whose
  * `prepareLoadout` hook rewrites the descriptions below; the extension also hides the tool it owns,
  * so the model sees the native tool set with different words and nothing else.
+ *
+ * `hiddenDeclarations` is the names that hook hides. The carrier is one of them, and it must be
+ * listed here rather than inferred from the transcript: the host records a hidden declaration in
+ * the transcript by contract (`ToolLoadoutChanges`: "the transcript still declares them") and drops
+ * it from the request. Only the request says whether the model saw it, and `surface.test.ts` reads
+ * it there.
  */
 export type VariantApplication =
   | { readonly kind: "none"; readonly summary: string }
@@ -36,9 +42,11 @@ export type VariantApplication =
       readonly kind: "description-rewrite";
       /** Repository-relative extension entry point, loaded with `-e`. */
       readonly extension: string;
-      /** The tool the extension owns so its hook runs; it is hidden from the model. */
+      /** The tool the extension owns so its hook runs; the variant hides it from the request. */
       readonly probeTool: string;
       readonly rewrites: Readonly<Record<string, string>>;
+      /** Declarations the hook hides from requests while leaving them active. */
+      readonly hiddenDeclarations: readonly string[];
     };
 
 export interface InterfaceVariant {
@@ -98,6 +106,7 @@ export const VARIANTS: readonly InterfaceVariant[] = [
       extension: DESCRIPTION_EXTENSION,
       probeTool: DESCRIPTION_PROBE_TOOL,
       rewrites: DESCRIPTION_REWRITES,
+      hiddenDeclarations: [DESCRIPTION_PROBE_TOOL],
     },
   },
   {
@@ -166,12 +175,13 @@ export function variantLaunch(variant: InterfaceVariant, packageRoot: string): V
   }
   return {
     extensions: [`${packageRoot}/${application.extension}`],
-    // The probe tool is deliberately NOT added to the `--tools` allowlist: an explicit allowlist
-    // entry declares the tool to the model and wins over the variant's own `hiddenDeclarations`,
-    // which is what made every I1 cell refuse itself in the first recorded run. The extension is
-    // loaded with `-e` regardless, so its `prepareLoadout` hook still runs, and
-    // `verifyVariantApplication` confirms from the transport that the probe never reached the model.
-    tools: [],
+    // The carrier must be allowlisted: the host collects `prepareLoadout` hooks from the *active*
+    // tools (`agent-session.js`, `_applyToolLoadout`), so a tool outside `--tools` is never active
+    // and its hook never runs — the declarations then keep the host's own words, which is exactly
+    // what the second recorded attempt observed and what `surface.test.ts` pins at request level.
+    // Allowlisting it does not declare it to the model: the hook's own `hiddenDeclarations` removes
+    // it from every request, which the same test confirms.
+    tools: [...application.hiddenDeclarations],
   };
 }
 
@@ -182,9 +192,15 @@ export interface VariantApplicationCheck {
 }
 
 /**
- * Whether the host really applied the variant, read from the tool declarations the transport
- * received. A variant that could not be confirmed is reported as not applied, never assumed: the
- * runner records that cell as `variant-not-applied` instead of scoring it as `I0`.
+ * Whether the host applied the variant, read from the tool declarations the transport received. A
+ * variant that could not be confirmed is reported as not applied, never assumed: the runner records
+ * that cell as `variant-not-applied` instead of scoring it as `I0`.
+ *
+ * Two things are checked, and the carrier is not one of them by absence: the declarations must
+ * carry the rewritten text, and the variant must hide its own carrier. The transcript lists the
+ * active set, hidden declarations included, so a carrier appearing there is the documented shape of
+ * an applied variant rather than evidence against it; `surface.test.ts` reads the request, where a
+ * hidden declaration is absent, and pins both halves.
  */
 export function verifyVariantApplication(
   variant: InterfaceVariant,
@@ -203,11 +219,10 @@ export function verifyVariantApplication(
       evidence: "the host declared no tools, so the rewritten descriptions cannot be confirmed",
     };
   }
-  const hidden = declared.find((tool) => tool.name === application.probeTool);
-  if (hidden !== undefined) {
+  if (!application.hiddenDeclarations.includes(application.probeTool)) {
     return {
       applied: false,
-      evidence: `the probe tool \`${hidden.name}\` was declared to the model; the extension did not hide it`,
+      evidence: `the variant does not hide its carrier \`${application.probeTool}\`, so the model would be offered a tool the baseline does not have`,
     };
   }
   const mismatches: string[] = [];
@@ -223,6 +238,9 @@ export function verifyVariantApplication(
   }
   const rewritten = Object.keys(application.rewrites).join(", ");
   return mismatches.length === 0
-    ? { applied: true, evidence: `the declaration carries the rewritten descriptions of ${rewritten}` }
+    ? {
+        applied: true,
+        evidence: `the declarations carry the rewritten descriptions of ${rewritten}; the carrier \`${application.probeTool}\` is hidden from requests`,
+      }
     : { applied: false, evidence: `the declarations do not carry the variant: ${mismatches.join("; ")}` };
 }

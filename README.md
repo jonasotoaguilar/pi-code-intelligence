@@ -42,10 +42,10 @@ The documents describe the full proposed product; not every requirement is shipp
 |---|---|
 | `explore` with `{query, scope?, content?}`: deterministic intent, rank fusion, routing steps, verified current source, scope denial | implemented, off by default (`features.explore`); the `content` selector additionally needs `features.knowledgeRetrieval`. Measured offline only |
 | `recall`, SQLite session store with raw/normalized/rendered levels, config, `doctor`, local telemetry | implemented; `recall` needs `features.recall`, output shaping needs `features.outputShaping`, telemetry is local and on by default, and config and `doctor` are always available |
-| Bash observation, Git log/status, search, TypeScript-diagnostic and Vitest/`node:test` adapters, mixed-batch attribution, operation fingerprints and stored deltas | implemented; no delta is emitted and [`output.maxDeltaChain`](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) is unused by delivery |
+| Bash observation, Git log/status, search, TypeScript-diagnostic and Vitest/`node:test` adapters, mixed-batch attribution, operation fingerprints and stored deltas | implemented; a repeated capture renders as a delta only behind `features.incrementalResults`, and [`output.maxDeltaChain`](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) is enforced by delivery: at the bound the full form is redelivered |
 | Workspace identity and leases, mutation invalidation, compatibility adapter, visibility registry | implemented; the registry carries unit-only evidence and never authorizes omission |
 | Documentation and configuration retrieval: knowledge provider over Markdown, JSON, YAML and TOML, `explore.content` routing | implemented behind the disabled `features.knowledgeRetrieval`; measured offline on one synthetic repository only |
-| `read` `section`/`key`, `read` symbol/outline/batch, `grep` `contextMode`, `grep`/Bash annotation | not delivered: the parameter additions need same-name replacement, which [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md) refuses on the pinned host, and annotating a match needs rewriting a result, which [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md)/[ADR-0010](docs/adrs/0010-context-visibility.md) rule out |
+| `read` `section`/`key`, `read` batch (`reads`) and `symbol`, `grep` structural annotation | delivered in explicit `replacement` mode, which stays off by default ([ADR-0012](docs/adrs/0012-same-name-replacement.md)): the matching half is the host's own definition and only the model-facing text gains a delimited block, so `details`, ordering and notices stay the host's. Not delivered: `grep` `contextMode`, never built, and `read` `outline`, because the structural provider exposes no per-file symbol enumeration |
 | Failure-aware retrieval of the new and modified failures of a parsed test or compiler capture (E04) | implemented behind the disabled `features.failureRetrieval`; unmeasured, and it reads the report the output pipeline already parsed, so it also needs `features.outputShaping` |
 | Incremental results, delta omission, preview, prefetch, handoff, index seeding, P1 intelligence (X01–X06) | planned, not delivered, off by default |
 | Persistent documentation index (SQLite FTS5) and semantic retrieval | not implemented (EXP); FTS5 was observed on Node 22.23.4 and 26.8.1 and is unverified on the 22.19.0 floor, and enabling it needs a measured benefit ([ADR-0011](docs/adrs/0011-knowledge-retrieval-feasibility.md)) |
@@ -71,11 +71,10 @@ Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PL
 
 - `features.explore`, `features.recall` and `features.outputShaping` — the gate arms; each must be turned on explicitly and stays off until `B03` reports.
 - `features.knowledgeRetrieval` — the whole non-code retrieval path, including `explore.content`; the offline half of `B-07` measured it, the live `B03a` pilot did not run.
-- `features.knowledgeIndex` — unimplemented and unadvertised; the provider reports `capabilities().index` false.
-- `features.incrementalResults`, `features.deduplication` — no omission, delta or preview is emitted; every result is delivered in full.
+- `features.incrementalResults` — a repeated capture renders as a delta against the session's own baseline of the same operation; off, and no omission or preview is emitted either way.
 - `features.failureRetrieval` (E04) — the Bash arm that appends the verified current source of the failures this
   session's comparison calls new or modified; delivered, off, and unmeasured.
-- `features.executionReuse` (EXP05), `features.prefetch` (E03), `features.changeRetrieval` (X01), `features.handoff` (X03), `features.indexSeeding` (X04) — declared, validated and off; none has a runtime path yet.
+- `features.prefetch` (E03) — the prompt hook's bounded evidence arm; declared, validated and off.
 - `prompts.enabled` — the prompt hook exists (`lib/pi/prompts/`) and registers only when the flag is on; it has no plan §11 evidence row and no measured effect.
 - `output.mode` `adaptive` — selectable, unmeasured, and not the default; `aggressive` is deliberately not selectable (EXP04).
 
@@ -83,10 +82,10 @@ Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PL
 
 | Blocked capability | Blocking decision |
 |---|---|
-| Replacement mode, `read` `section`/`key` (A02), `read`/`grep` parameter additions, `grep` `contextMode` | [ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md): a same-name `read`/`grep` registration aborts the host on the pinned Gentle Shell stack, so this package keeps the native tools host-owned and publishes no replacement. [ADR-0012](docs/adrs/0012-same-name-replacement.md) later separated the three facts ADR-0009 had merged, and plan §11 records SPIKE-05b: replacing a **built-in** is silent and works, and the fatal load-time abort is extension-vs-extension. A02 therefore ships as an explicit `replacement` mode, still off by default, with no parameter added to a native tool and no model measurement |
+| `grep` `contextMode` and `read` `outline` | Not a decision any more, a capability gap: `contextMode` was never built, and codegraph 1.6.5 exposes no per-file symbol enumeration through the structural provider, so an `outline` selector today would either always reject or guess ranges. Replacement mode itself is no longer blocked — see [ADR-0012](docs/adrs/0012-same-name-replacement.md) and SPIKE-05b |
 | Annotation of `read`/`grep`/Bash-search matches (E02), delta omission and incremental rendering (O05/O06), preview | [ADR-0003](docs/adrs/0003-pi-1-8-host-contract.md) and [ADR-0010](docs/adrs/0010-context-visibility.md): a hook that returns content replaces it and drops `structuredContent`, and a later handler, a forced prompt, a payload rewrite or compaction's own summarization can remove evidence unobservably — so rewriting is not additive, omission stays disabled and the visibility registry may only claim "present in Pi's pre-request transcript" |
 | Prefetch (E03) | It depends on prompt-injection evidence SPIKE-04 left unproven ([ADR-0010](docs/adrs/0010-context-visibility.md)) and stays past the gate in plan §12. Failure-aware retrieval (E04) injects no prompt — it appends one block to a Bash capture — so it is delivered behind its own flag instead, still unmeasured |
-| `B02`, `B03`, `B03a`, `X01`–`X06` | Paid evaluation: the owner approved the recorded caps (about 40 attempts or 5 USD per run, plan §11 Stage B row) and `B03` ran twice inside them on 2026-12-09 — first 32 cells on a saturated corpus, then 192 cells on a widened one with three repetitions ([agent-pilot-2.md](benchmarks/reports/agent-pilot-2.md)) — which is why no default is promoted: no arm separates from the native baseline by more than the harness can resolve. `B02`, `B03a` and `X01`–`X06` still need their own approved budget, and `features.knowledgeIndex` stays disabled |
+| `B02`, `B03`, `B03a`, `X01`–`X06` | Paid evaluation: the owner approved the recorded caps (about 40 attempts or 5 USD per run, plan §11 Stage B row) and `B03` ran twice inside them on 2026-12-09 — first 32 cells on a saturated corpus, then 192 cells on a widened one with three repetitions ([agent-pilot-2.md](benchmarks/reports/agent-pilot-2.md)) — which is why no default is promoted: no arm separates from the native baseline by more than the harness can resolve. `B02`, `B03a` and `X01`–`X06` still need their own approved budget |
 | Index seeding (X04) and shared caches | SPIKE-06 full isolation is still pending (plan §11) |
 
 ### Never measured
@@ -101,17 +100,19 @@ No document in this package reports any of the following, and none of them may b
 
 ### Shipped defaults
 
-`tests/unit/contracts/defaults-audit.test.ts` pins every leaf of the shipped default set to the decision that established it: the test fails when a default changes without a matching ledger entry, and every flag that is waiting on a gate is asserted to ship `false`. No default was promoted in this slice, and both live pilot halves remain unrun.
+`tests/unit/contracts/defaults-audit.test.ts` pins every leaf of the shipped default set to the decision that established it: the test fails when a default changes without a matching ledger entry, every flag that is waiting on a gate is asserted to ship `false`, and every key the ledger calls alive must name the runtime reader that still reads it. No default was promoted in this slice, and both live pilot halves remain unrun.
+
+**Removed keys are rejected, never ignored.** `features.changeRetrieval`, `features.deduplication`, `features.handoff`, `features.indexSeeding`, `features.executionReuse` and `features.knowledgeIndex` were declared, validated and defaulted while no runtime path read them, so they were deleted from the contract ([S5](odd/tasks/tool-surface.md)). A configuration layer that still sets one fails validation as a whole and reports `Unknown key "<section>.<key>".` with code `unknown-key` at that path; nothing is silently accepted and nothing is partly applied. Check your agent-home and project configuration for those six keys after upgrading.
 
 | Area | Shipped default | Why |
 |---|---|---|
 | Tool ownership | `augmented`, no replaced tools | ADR-0009 keeps native tools host-owned |
 | Gate arms | `explore`, `recall`, `outputShaping` off | They must be turned on explicitly; `B03` has not run |
-| Non-code retrieval | `knowledgeRetrieval` off, `knowledgeIndex` off and unimplemented | Offline measurement only; `B03a` has not run |
+| Non-code retrieval | `knowledgeRetrieval` off | Offline measurement only; `B03a` has not run |
 | `explore` content default | `explore.defaultContent: "code"` | The value an omitted `content` argument resolves to, which is what the routing already did before the key existed. It exists so the `auto` policy can be measured at all: a benchmark cannot force a per-call argument, so without this key `B03a`'s K2 arm had no cells. Nothing has measured `auto`, so the default stays `code` |
-| Remaining feature flags | all off | Each waits on a gate named in the audit ledger. `features.augmentation` now has a real runtime path (E02's annotation arm: one bounded extract per annotated `read`, one discovery plus one document extract for a related constraint) and ships `false` until something measures that cost; `features.knowledgeIndex` is off and unread because no index exists |
+| Remaining feature flags | all off | Each waits on a gate named in the audit ledger. `features.augmentation` now has a real runtime path (E02's annotation arm: one bounded extract per annotated `read`, one discovery plus one document extract for a related constraint) and ships `false` until something measures that cost |
 | Providers | structural `codegraph`, textual `ripgrep` | ADR-0005 transport; plan §12 baseline |
-| Output | `mode: safe`, `maxDeltaChain: 3`, `retainRaw: false`, `retentionDays: 7`, `maxStoreMiB: 128` | ADR-0006 bounds and privacy; no measurement set them, and no delta is emitted |
+| Output | `mode: safe`, `maxDeltaChain: 3`, `retainRaw: false`, `retentionDays: 7`, `maxStoreMiB: 128` | ADR-0006 bounds and privacy; no measurement set them, and no delta is emitted at these defaults because `features.incrementalResults` is off |
 | Prompts and profiles | `prompts.enabled: false`, guidelines on but read only when prompts are on, role `default`, model profile `universal`, no routing | Conservative baseline; no measured prompt effect |
 | Telemetry | on, `includeSource` and `includePrompts` off | Local counters only; with every gate arm off no session store is opened and nothing is recorded |
 

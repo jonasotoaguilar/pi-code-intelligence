@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
 import { DEFAULT_CONFIG, resolveConfig } from "../../../contracts/config.ts";
@@ -16,13 +17,23 @@ import { DEFAULT_CONFIG, resolveConfig } from "../../../contracts/config.ts";
  * - `documented`     a committed contract or ADR fixes this value.
  * - `conservative`   a shipped safety bound. No measurement stands behind it.
  * - `off-until-gate` must stay `false` until the gate named in `evidence` reports.
- * - `inert`          the key is validated and defaulted, but no runtime path reads it.
+ * - `alive`          a runtime path reads this key, and this ledger names that reader (`readers`).
+ *
+ * There is no `inert` status: a key nothing reads is deleted from the contract, not recorded here.
  */
+
+/** A runtime reader of one default: the file, and the text that must still be in it. */
+interface DefaultReader {
+  readonly path: string;
+  readonly symbol: string;
+}
 
 interface DefaultEntry {
   readonly value: unknown;
-  readonly status: "documented" | "conservative" | "off-until-gate" | "inert";
+  readonly status: "documented" | "conservative" | "off-until-gate" | "alive";
   readonly evidence: string;
+  /** Every reader the evidence claims; the audit fails when one of them disappears. */
+  readonly readers?: readonly DefaultReader[];
 }
 
 const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
@@ -58,7 +69,10 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     status: "off-until-gate",
     evidence:
       "E02 (selective annotation of read and Bash search results) is delivered behind this key and is " +
-      "now read by the owned `read` and by the Bash result hook, so it is no longer inert. It shipped " +
+      "now read by the owned `read` and by the Bash result hook, so it is no longer inert. T4 adds the " +
+      "same arm's declaration half: one line each for `bash`, `find` and `ls` through `prepareLoadout` " +
+      "(`lib/pi/prompts/descriptions.ts`), 420 bytes across the three descriptions and unmeasured as " +
+      "text. It shipped " +
       "`true` only while nothing read it; a default that changes model-facing results may not be " +
       "promoted before B02's interface measurement, and none has run (owner decision: pilot off for now)",
   },
@@ -79,41 +93,16 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "test or compiler report and appends one delimited block naming the exact current source of the new and " +
       "modified failures. It ships off because nothing measured its cost or its effect on a model's next action",
   },
-  "features.changeRetrieval": {
-    value: false,
-    status: "off-until-gate",
-    evidence: "X01 P1 work depends on the P0 evaluation outcome; no runtime path reads this key",
-  },
   "features.incrementalResults": {
     value: false,
-    status: "off-until-gate",
+    status: "alive",
     evidence:
-      "O06 is not delivered: ADR-0010 keeps omission disabled and every result is delivered in full; " +
-      "no delta is emitted. No runtime path reads this key",
-  },
-  "features.deduplication": {
-    value: false,
-    status: "off-until-gate",
-    evidence:
-      "omission is unsafe per ADR-0010 (a later handler, a forced prompt or a payload rewrite can remove " +
-      "evidence unobservably). No runtime path reads this key",
-  },
-  "features.handoff": {
-    value: false,
-    status: "off-until-gate",
-    evidence: "X03 P1 work depends on the P0 evaluation outcome; no runtime path reads this key",
-  },
-  "features.indexSeeding": {
-    value: false,
-    status: "off-until-gate",
-    evidence: "X04 needs SPIKE-06 full isolation, still pending in plan §11; no runtime path reads this key",
-  },
-  "features.executionReuse": {
-    value: false,
-    status: "off-until-gate",
-    evidence:
-      "EXP05 in plan §9, tighten-only in contracts/config.ts; no formal dependency identity or negative " +
-      "fixtures exist. No runtime path reads this key",
+      "O06 is delivered behind this key: `lib/pi/hooks/bash-result.ts` reads it per result and only a " +
+      "normalized capture with a recovery reference and this flag on can render as a delta against the " +
+      "session's own baseline of the same operation; omission stays disabled (ADR-0010) and the stored " +
+      "`rendered` snapshot is always the complete form. It ships off because nothing measured the delta's " +
+      "effect on a model's next action",
+    readers: [{ path: "lib/pi/hooks/bash-result.ts", symbol: "features.incrementalResults" }],
   },
   "features.explore": {
     value: false,
@@ -129,8 +118,12 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
   },
   "features.outputShaping": {
     value: false,
-    status: "off-until-gate",
-    evidence: "gate arm, default off since b3705c7; needs B03 evidence before any promotion",
+    status: "alive",
+    evidence:
+      "gate arm, default off since b3705c7; `lib/pi/hooks/bash-result.ts` reads it (349,357,370) to decide " +
+      "whether a capture is stored and shaped at all, so this key gates the whole shaping path and not one " +
+      "increment of it. Promotion needs B03 evidence",
+    readers: [{ path: "lib/pi/hooks/bash-result.ts", symbol: "features.outputShaping" }],
   },
   "features.knowledgeRetrieval": {
     value: false,
@@ -138,13 +131,6 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     evidence:
       "37afcef, tighten-only. The offline half of B-07 (benchmarks/reports/non-code-retrieval.md) measured " +
       "the pipeline but cannot justify a default; promotion needs the live B03a pilot, which has no budget",
-  },
-  "features.knowledgeIndex": {
-    value: false,
-    status: "inert",
-    evidence:
-      "unimplemented: the knowledge provider reports `capabilities().index` false and plan §11 keeps this " +
-      "key unadvertised. No runtime path reads it",
   },
   "explore.defaultContent": {
     value: "code",
@@ -166,8 +152,10 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     value: 3,
     status: "conservative",
     evidence:
-      "documented bound in TOOL_CONTRACTS §5, reported by doctor, and unused by delivery because no delta is " +
-      "emitted (O04 row in plan §11)",
+      "documented bound in TOOL_CONTRACTS §5, reported by doctor, and enforced by delivery: " +
+      "`lib/output/incremental.ts` delivers the full form instead of a delta once the chain reaches this " +
+      "bound, so it is a periodic full refresh and not a warning (O04/O06 rows in plan §11)",
+    readers: [{ path: "lib/output/incremental.ts", symbol: "maxDeltaChain" }],
   },
   "output.retainRaw": {
     value: false,
@@ -281,16 +269,9 @@ describe("shipped defaults (B04 audit)", () => {
       .map(([path]) => path);
     assert.deepEqual(offUntilGate.sort(), [
       "features.augmentation",
-      "features.changeRetrieval",
-      "features.deduplication",
-      "features.executionReuse",
       "features.explore",
       "features.failureRetrieval",
-      "features.handoff",
-      "features.incrementalResults",
-      "features.indexSeeding",
       "features.knowledgeRetrieval",
-      "features.outputShaping",
       "features.prefetch",
       "features.recall",
       "integration.replaceTools",
@@ -306,5 +287,31 @@ describe("shipped defaults (B04 audit)", () => {
       shipped,
       "resolveConfig without layers must equal the frozen default configuration",
     );
+  });
+
+  it("names the runtime reader of every key it calls alive, and fails when one disappears", () => {
+    // A default whose evidence claims a runtime path must say where that path is. The claim is
+    // checked against the source, so an artefact that says "no runtime path reads this key" while
+    // the code reads it — or a reader that is later deleted — cannot pass the audit.
+    const alive = Object.entries(AUDITED_DEFAULTS)
+      .filter(([, entry]) => entry.status === "alive")
+      .map(([path]) => path);
+    assert.deepEqual(alive.sort(), ["features.incrementalResults", "features.outputShaping"]);
+
+    for (const path of alive) {
+      const readers = AUDITED_DEFAULTS[path]?.readers ?? [];
+      assert.ok(readers.length > 0, `${path} claims a runtime path without naming its reader`);
+    }
+
+    const claimed = Object.entries(AUDITED_DEFAULTS).flatMap(([path, entry]) =>
+      (entry.readers ?? []).map((reader) => ({ defaultPath: path, ...reader })),
+    );
+    for (const reader of claimed) {
+      const source = readFileSync(new URL(`../../../${reader.path}`, import.meta.url), "utf8");
+      assert.ok(
+        source.includes(reader.symbol),
+        `${reader.path} no longer reads ${reader.symbol} that ${reader.defaultPath} claims`,
+      );
+    }
   });
 });

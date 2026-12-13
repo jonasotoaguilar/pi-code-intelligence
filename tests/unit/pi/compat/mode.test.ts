@@ -136,8 +136,18 @@ test("replacement is never claimed from configuration alone", () => {
   assert.match(report.reason, /registered no same-name tool/);
 });
 
-test("another extension's same-name tool is not this package's replacement", () => {
+test("an owned bash is reported as replaced, the same way an owned read is", () => {
   const host = hostWith([
+    { name: "bash", path: OWN_EXTENSION },
+    { name: "read", path: "builtin:read" },
+  ]);
+  const report = reportIntegrationMode(host, REPLACEMENT);
+  assert.equal(report.mode, "replacement");
+  assert.deepEqual(report.replaced, ["bash"]);
+  assert.equal(report.preserved.includes("bash"), false, "a replaced name is never also reported as preserved");
+});
+
+test("another extension's same-name tool is not this package's replacement", () => {  const host = hostWith([
     { name: "read", path: OTHER_EXTENSION },
     { name: "grep", path: "builtin:grep" },
   ]);
@@ -179,7 +189,7 @@ test("a declined gate is named in the reason, not left looking like an accident"
     registered: [],
     skipped: [
       { name: "read", reason: "Gentle Shell markers are set (PI_PROGRAM_STATUS_APP) and GENTLE_PI_QUIET_TOOLS is not 0" },
-      { name: "grep", reason: "grep is not replaced in this slice" },
+      { name: "write", reason: "write is not replaced by this package; only read, grep, edit and bash are implemented" },
     ],
   });
 
@@ -193,21 +203,21 @@ test("a declined gate is named in the reason, not left looking like an accident"
 test("a settled gate reports what registered and what stayed native", () => {
   const host = hostWith([
     { name: "read", path: OWN_EXTENSION },
-    { name: "grep", path: "builtin:grep" },
+    { name: "bash", path: "builtin:bash" },
     ...PACKAGE_TOOL_NAMES.map((name) => ({ name, path: OWN_EXTENSION })),
   ]);
   const report = reportIntegrationMode(host, REPLACEMENT, {
     status: "allowed",
     reason: "no Gentle Shell marker is set, so no same-name registrar is expected",
     registered: ["read"],
-    skipped: [{ name: "grep", reason: "grep is not replaced in this slice" }],
+    skipped: [{ name: "write", reason: "write is not replaced by this package; only read, grep, edit and bash are implemented" }],
   });
 
   assert.equal(report.mode, "replacement");
   assert.deepEqual(report.replaced, ["read"]);
   assert.equal(report.replacement?.status, "allowed");
   assert.deepEqual(report.replacement?.registered, ["read"]);
-  assert.equal(report.replacement?.skipped[0]?.name, "grep");
+  assert.equal(report.replacement?.skipped[0]?.name, "write");
 });
 
 test("a mode that asks for no replacement reports no gate decision at all", () => {

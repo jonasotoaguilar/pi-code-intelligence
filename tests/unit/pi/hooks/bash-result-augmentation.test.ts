@@ -128,7 +128,7 @@ describe("a recognised Bash search is annotated from what the pipeline already e
   });
 });
 
-describe("a command that is not a recognised search is left alone", () => {
+describe("a command that is not a literal search or read is left alone", () => {
   test("an adapted non-search command is not annotated", async () => {
     const { text } = await run({
       augmentation: true,
@@ -139,17 +139,22 @@ describe("a command that is not a recognised search is left alone", () => {
     assert.equal(annotationOf(text), undefined);
   });
 
-  test("grep is not a search this package recognises, so it is not annotated", async () => {
+  test("grep is a literal search, so T10 names the tool that answers it and keeps the bytes", async () => {
+    // The adapter selection still does not recognise `grep`; the annotation arm does, because the
+    // classifier's own verdict says this is one plain command whose word is a text search.
     const capture = "./a.ts:2:const timeout = 2;\n./b.ts:1:let b = timeout;\n";
-    const { text, changed } = await run({
+    const { text } = await run({
       augmentation: true,
       outputShaping: false,
       command: "grep -rn timeout lib",
       contentText: capture,
       exitCode: 0,
     });
-    assert.equal(changed, false, "the host's own result is untouched");
-    assert.equal(text, capture);
+    const annotation = annotationOf(text);
+    assert.ok(annotation, `the capture is annotated: ${text}`);
+    assert.match(annotation, /`grep` tool/, "the block names the tool that answers the pattern");
+    assert.match(annotation, /`explore`/, "the block names the tool that answers the relations");
+    assert.equal(text.startsWith(capture), true, "the host's own bytes are an exact prefix");
   });
 
   test("a search that runs several commands is not annotated", async () => {

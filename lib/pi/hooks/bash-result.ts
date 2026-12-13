@@ -5,18 +5,42 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 import type { Config } from "../../../contracts/config.ts";
 import type { CaptureLevel, Completeness } from "../../../contracts/ports.ts";
 import type { TelemetryOutcome, TelemetryShapingOutcome } from "../../../contracts/telemetry.ts";
+import type { ExploreResult } from "../../../contracts/tools.ts";
+import {
+  BASH_ANNOTATION_DEADLINE_MS,
+  BASH_ANNOTATION_MAX_BYTES,
+  BASH_ANNOTATION_MAX_LINES,
+  BASH_PATH_SEARCH_ALTERNATIVE,
+  BASH_PATH_SEARCH_COMMANDS,
+  BASH_RANGED_READ_ALTERNATIVE,
+  BASH_RANGED_READ_COMMAND,
+  BASH_READ_ALTERNATIVE,
+  BASH_READ_COMMAND,
+  BASH_SEARCH_ALTERNATIVE,
+  BASH_SEARCH_COMMANDS,
+  bashDefinitionLine,
+  bashGraphSkippedLine,
+} from "../../../contracts/tools.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { CaptureLevels, CaptureRequest, RecallService } from "../../context/recall/service.ts";
-import { appendAnnotation, bashSearchObservation } from "../../intelligence/augmentation/index.ts";
+import {
+  AUGMENTATION_ANNOTATION_CLOSE,
+  AUGMENTATION_ANNOTATION_OPEN,
+  annotationBlock,
+  appendAnnotation,
+  bashSearchObservation,
+} from "../../intelligence/augmentation/index.ts";
 import {
   failureAnnotationBlock,
   isFailureReportAdapter,
   retrieveFailures,
 } from "../../intelligence/failures/index.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../../intelligence/retrieval/budgets.ts";
+import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { selectAdapter } from "../../output/adapters/index.ts";
 import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
 import { classifyScript, type ScriptClassification } from "../../shell/classification.ts";
+import type { ExplorePlan } from "../tools/explore.ts";
 import {
   createIncrementalResults,
   type IncrementalComparisonRequest,
@@ -112,6 +136,11 @@ export interface BashResultDeps {
   output?: () => Config["output"] | undefined;
   /** The session's incremental record; injected in tests, created by the registration otherwise. */
   incremental?: IncrementalResults;
+  /**
+   * The composed plan for the annotation's one graph query (T10), exactly as `grep` and `read` take
+   * it. Absent or denied, the block states the alternative and never a range.
+   */
+  authorization?: () => ExplorePlan;
   /**
    * The conservative classifier, injected only so a fixture can count parses: the arm must not
    * classify a capture the output pipeline already classified, and never classifies one twice.
@@ -222,6 +251,310 @@ export function recallOmittedLine(
     `(${omitted.bytes} of ${omitted.totalBytes} bytes); the complete output was captured and not re-executed. ` +
     `Use the recall tool with id "${id}" to read it.`
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* T10: one bounded annotation for a literal search or read                   */
+/* -------------------------------------------------------------------------- */
+
+/** The literal jobs a `bash` capture may be annotated for, one per tool that answers them. */
+export type LiteralKind = "search" | "path-search" | "read" | "ranged-read";
+
+/** A literal capture, read from the classifier's own verdict and nothing else. */
+export interface LiteralCapture {
+  readonly kind: LiteralKind;
+  /** The command word the classifier read, basename only: `/usr/bin/cat` is `cat`. */
+  readonly commandWord: string;
+  /** The one identifier a text search names; absent unless the pattern is exactly one. */
+  readonly symbol?: string;
+}
+
+/** One identifier and nothing else: only then is a pattern a name a graph can resolve. */
+const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** The only `sed` form that is a plain read: `-n`, one explicit range, one path. */
+const SED_RANGE_PATTERN = /^[0-9]+(?:,[0-9]+)?p$/;
+
+const SEARCH_COMMANDS: ReadonlySet<string> = new Set(BASH_SEARCH_COMMANDS);
+const PATH_SEARCH_COMMANDS: ReadonlySet<string> = new Set(BASH_PATH_SEARCH_COMMANDS);
+
+/**
+ * What a capture is, if it is a literal search or read, from the conservative classifier's own
+ * verdict: `words` exists only for a script that is one plain command, so a pipeline, a list, a
+ * redirection, a background job, a glob, an expansion or an unknown wrapper is refused here without
+ * anything being parsed a second time.
+ */
+export function literalCaptureOf(classification: ScriptClassification): LiteralCapture | undefined {
+  if (classification.shape !== "simple") {
+    return undefined;
+  }
+  const [command = "", ...args] = classification.words;
+  const commandWord = command.replace(/^.*\//u, "");
+  if (SEARCH_COMMANDS.has(commandWord)) {
+    const pattern = args.find((arg) => !arg.startsWith("-"));
+    return {
+      kind: "search",
+      commandWord,
+      // A regex, a `-A 3` argument or a path is not one symbol: no name, and so no graph query.
+      ...(pattern !== undefined && IDENTIFIER_PATTERN.test(pattern) ? { symbol: pattern } : {}),
+    };
+  }
+  if (PATH_SEARCH_COMMANDS.has(commandWord)) {
+    return { kind: "path-search", commandWord };
+  }
+  if (commandWord === BASH_READ_COMMAND) {
+    // Every argument of a plain read is a path, so any flag refuses the block instead of guessing.
+    if (args.length === 0 || args.some((arg) => arg.startsWith("-"))) {
+      return undefined;
+    }
+    return { kind: "read", commandWord };
+  }
+  if (
+    commandWord === BASH_RANGED_READ_COMMAND &&
+    args.length === 3 &&
+    args[0] === "-n" &&
+    SED_RANGE_PATTERN.test(args[1] ?? "") &&
+    !(args[2] ?? "").startsWith("-")
+  ) {
+    return { kind: "ranged-read", commandWord };
+  }
+  return undefined;
+}
+
+/**
+ * One block, or `undefined`. Lines are given up from the end until the block fits the published cap,
+ * so a claim is either printed whole or not at all: nothing is ever cut mid-sentence, and the naming
+ * line is the last thing to go.
+ */
+export function boundedAnnotationBlock(lines: readonly string[]): string | undefined {
+  const kept = lines.slice(0, BASH_ANNOTATION_MAX_LINES);
+  for (let count = kept.length; count > 0; count -= 1) {
+    const block = annotationBlock(kept.slice(0, count));
+    if (block !== undefined && Buffer.byteLength(block, "utf8") <= BASH_ANNOTATION_MAX_BYTES) {
+      return block;
+    }
+  }
+  return undefined;
+}
+
+/** What the one graph query answered, or the state that keeps the block to the alternative. */
+type BashDefinition =
+  | {
+      readonly status: "answered";
+      readonly relativePath: string;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly symbol?: string;
+    }
+  | { readonly status: "skipped"; readonly detail: string };
+
+function alternativeOf(kind: LiteralKind): string {
+  switch (kind) {
+    case "search":
+      return BASH_SEARCH_ALTERNATIVE;
+    case "path-search":
+      return BASH_PATH_SEARCH_ALTERNATIVE;
+    case "read":
+      return BASH_READ_ALTERNATIVE;
+    case "ranged-read":
+      return BASH_RANGED_READ_ALTERNATIVE;
+  }
+}
+
+/**
+ * The one block a literal capture gains: the tool that does this job with structure, then the graph's
+ * verified range when there is one, then the statement the output pipeline already established. It is
+ * appended after the host's bytes, never in front of them, and it is never a second result.
+ */
+export function bashLiteralAnnotation(input: {
+  readonly kind: LiteralKind;
+  /** Absent when the pipeline's own verdict was reused and the command word was never read. */
+  readonly commandWord?: string;
+  readonly definition?: BashDefinition;
+  readonly statement?: readonly string[];
+}): string | undefined {
+  const subject = input.commandWord === undefined ? "Search" : `\`${input.commandWord}\``;
+  const lines = [`${subject}: ${alternativeOf(input.kind)}`];
+  if (input.definition?.status === "answered") {
+    lines.push(
+      bashDefinitionLine({
+        relativePath: input.definition.relativePath,
+        startLine: input.definition.startLine,
+        endLine: input.definition.endLine,
+        ...(input.definition.symbol === undefined ? {} : { symbol: input.definition.symbol }),
+      }),
+    );
+  } else if (input.definition !== undefined) {
+    lines.push(bashGraphSkippedLine(input.definition.detail));
+  }
+  if (input.statement !== undefined) {
+    lines.push(...input.statement);
+  }
+  return boundedAnnotationBlock(lines);
+}
+
+/**
+ * The verified definition of the one identifier a literal search names: the same structural port,
+ * the same retrieval pipeline and the same request context shape the failure arm builds.
+ *
+ * `lazyIndex` is false exactly as `grep` passes it, so a `bash` call reads an index that already
+ * exists or reports it missing and never pays a hidden build, and no textual provider is composed: a
+ * graph that cannot answer is stated as such instead of being papered over with the text search the
+ * capture already performed.
+ */
+async function structuralDefinition(
+  deps: BashResultDeps,
+  toolCallId: string,
+  symbol: string,
+): Promise<BashDefinition> {
+  try {
+    const plan = deps.authorization?.();
+    if (plan === undefined) {
+      return { status: "skipped", detail: "is not composed for this session" };
+    }
+    if (plan.status !== "authorized") {
+      return { status: "skipped", detail: `was not authorized (${plan.denial.code})` };
+    }
+    const workspace = deps.workspace?.();
+    if (workspace === undefined) {
+      return { status: "skipped", detail: "has no workspace to query" };
+    }
+    const structural = plan.providers.structural;
+    if (structural === undefined) {
+      return { status: "skipped", detail: "is not composed for this workspace" };
+    }
+    const scope = deps.scope();
+    const result = await retrieveExploration(
+      {
+        query: symbol,
+        ctx: {
+          workspace: { id: scope.workspaceId, root: workspace.root },
+          sessionId: scope.sessionId,
+          branchId: scope.branchId,
+          callId: toolCallId,
+          role: "unattributed",
+          modelProfile: "unattributed",
+          authorizedScope: {
+            readRoots: [workspace.root],
+            // Tool permissions are not read grants: the workspace root and nothing else.
+            allowedTools: [],
+            policyVersion: "bash-capture:annotation",
+          },
+          deadlineMs: BASH_ANNOTATION_DEADLINE_MS,
+          // A `tool_result` handler receives no cancellation; the deadline is what bounds the call.
+          signal: new AbortController().signal,
+        },
+      },
+      {
+        structural,
+        lazyIndex: false,
+        // One location, no source text, no expansion: the block carries a range, not an answer.
+        budgets: {
+          deadlineMs: BASH_ANNOTATION_DEADLINE_MS,
+          maxItems: 3,
+          snippetMaxItems: 0,
+          expansionTargets: 0,
+        },
+      },
+    );
+    return definitionOf(result, symbol);
+  } catch {
+    // An annotation never costs the result the rest of this hook produced.
+    return { status: "skipped", detail: "failed" };
+  }
+}
+
+/**
+ * The definition the graph actually verified, or the provider's own state. A missing, unready,
+ * denied or failed provider is not an empty answer: it is the one line that names `explore`.
+ */
+function definitionOf(result: ExploreResult, symbol: string): BashDefinition {
+  const provider = result.coverage.providers.find((entry) => entry.role === "structural");
+  if (provider === undefined) {
+    return { status: "skipped", detail: "was not asked" };
+  }
+  if (provider.status !== "answered") {
+    const detail = provider.detail === undefined ? provider.status : `${provider.status}: ${provider.detail}`;
+    return { status: "skipped", detail };
+  }
+  const primary = result.groups.find((group) => group.group === "primary")?.items ?? [];
+  // Only a range the pipeline checked against current bytes is printed; a stale one is no range.
+  const item = primary.find((entry) => entry.kind === "symbol" && entry.freshness === "current");
+  if (item === undefined) {
+    return { status: "skipped", detail: "answered without a verified definition for that name" };
+  }
+  return {
+    status: "answered",
+    relativePath: item.relativePath,
+    startLine: item.startLine,
+    endLine: item.endLine,
+    symbol: item.symbol ?? symbol,
+  };
+}
+
+/**
+ * What the annotation arm says about one capture, or `undefined` when the capture is not a literal
+ * search or read. The classifier is asked at most once, and not at all when the output pipeline
+ * already classified the same bytes.
+ */
+async function bashAnnotation(input: {
+  readonly deps: BashResultDeps;
+  readonly toolCallId: string;
+  readonly classify: () => ScriptClassification;
+  readonly shape: ShapeBashOutput | undefined;
+}): Promise<string | undefined> {
+  if (input.shape === undefined) {
+    const classification = input.classify();
+    const capture = literalCaptureOf(classification);
+    if (capture === undefined) {
+      return undefined;
+    }
+    const definition =
+      capture.symbol === undefined ? undefined : await structuralDefinition(input.deps, input.toolCallId, capture.symbol);
+    const statement = bashSearchObservation({
+      simple: classification.shape === "simple",
+      recognized: classification.shape === "simple" && selectAdapter({ words: classification.words }) === "search",
+      ...(classification.words[0] === undefined
+        ? {}
+        : { commandWord: classification.words[0].replace(/^.*\//u, "") }),
+    });
+    return bashLiteralAnnotation({
+      kind: capture.kind,
+      commandWord: capture.commandWord,
+      ...(definition === undefined ? {} : { definition }),
+      ...(statement === undefined ? {} : { statement: blockLines(statement) }),
+    });
+  }
+  // The pipeline already classified the capture, so no command word and no pattern exist here and
+  // the arm never parses the same bytes twice; a recognised search report is still named.
+  if (input.shape.attribution.adapter !== "search") {
+    return undefined;
+  }
+  const normalized = input.shape.normalized;
+  const counts =
+    normalized !== undefined && normalized.kind === "search"
+      ? { matches: normalized.matches.length, files: normalized.fileCount }
+      : undefined;
+  const statement = bashSearchObservation({ simple: true, recognized: true, ...(counts ?? {}) });
+  return bashLiteralAnnotation({
+    kind: "search",
+    ...(statement === undefined ? {} : { statement: blockLines(statement) }),
+  });
+}
+
+/**
+ * The statement lines of a block the augmentation module already owns, so that wording has one source
+ * of truth. A block whose delimiters are not the published ones contributes nothing.
+ */
+function blockLines(block: string): string[] {
+  const lines = block.split("\n");
+  if (lines.length < 3 || lines[0] !== AUGMENTATION_ANNOTATION_OPEN) {
+    return [];
+  }
+  if (lines[lines.length - 1] !== AUGMENTATION_ANNOTATION_CLOSE) {
+    return [];
+  }
+  return lines.slice(1, -1);
 }
 
 function captureRequest(event: Record<string, unknown>, facts: BashFacts, deps: BashResultDeps): CaptureRequest {
@@ -369,41 +702,24 @@ async function observeBashResult(
     // A nested Codemode call is stored, never shaped: its contract belongs to the host.
     const shapes = features.outputShaping && !nested;
     /**
-     * E02's search observation. A nested call is never annotated, and the capture is classified at
-     * most once: when the output pipeline ran, its own verdict and report are what the observation
-     * restates, so the same bytes are never parsed a second time.
+     * E02's observation for this capture. A nested call is never annotated, and the capture is
+     * classified at most once: when the output pipeline ran, its own verdict and report are what the
+     * observation restates, so the same bytes are never parsed a second time (T10).
      */
     let classification: ScriptClassification | undefined;
     let observation: string | undefined;
     let observed = false;
-    const withAnnotation = (text: string, shape: ShapeBashOutput | undefined): string => {
+    const withAnnotation = async (text: string, shape: ShapeBashOutput | undefined): Promise<string> => {
       if (!augment || nested) {
         return text;
       }
       if (!observed) {
         observed = true;
-        // The adapter selection is the pipeline's own rule; with no pipeline verdict it is applied to
-        // this capture's single classification, and never to a second parse of the same bytes.
-        let recognized: boolean;
-        if (shape === undefined) {
-          classification ??= (deps.classify ?? classifyScript)(facts.command);
-          recognized =
-            classification.shape === "simple" && selectAdapter({ words: classification.words }) === "search";
-        } else {
-          recognized = shape.attribution.adapter === "search";
-        }
-        const normalized = shape?.normalized;
-        const counts =
-          normalized !== undefined && normalized.kind === "search"
-            ? { matches: normalized.matches.length, files: normalized.fileCount }
-            : undefined;
-        observation = bashSearchObservation({
-          simple: classification === undefined ? true : classification.shape === "simple",
-          recognized,
-          ...(classification?.words[0] === undefined
-            ? {}
-            : { commandWord: classification.words[0].replace(/^.*\//u, "") }),
-          ...(counts === undefined ? {} : counts),
+        observation = await bashAnnotation({
+          deps,
+          toolCallId,
+          classify: () => (classification ??= (deps.classify ?? classifyScript)(facts.command)),
+          shape,
         });
       }
       return appendAnnotation(text, observation);
@@ -425,8 +741,8 @@ async function observeBashResult(
       const service = deps.recallService();
       if (service === undefined) {
         // No store, no reference: the result stays exactly as the host produced it, apart from the
-        // search observation this session's augmentation arm may add.
-        const annotated = withAnnotation(facts.visibleText, shape);
+        // annotation this session's augmentation arm may add.
+        const annotated = await withAnnotation(facts.visibleText, shape);
         if (annotated === facts.visibleText) {
           return { facts };
         }
@@ -517,8 +833,8 @@ async function observeBashResult(
     }
 
     // The augmentation arm comes last, so the recovery line stays the final instruction and the
-    // observation describes the result the hook is delivering.
-    const annotated = withAnnotation(text, shape);
+    // annotation describes the result the hook is delivering.
+    const annotated = await withAnnotation(text, shape);
     if (annotated !== text) {
       text = annotated;
       changed = true;

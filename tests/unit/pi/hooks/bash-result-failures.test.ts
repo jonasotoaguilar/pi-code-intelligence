@@ -105,11 +105,52 @@ function annotationOf(text: string): string | undefined {
   return start === -1 ? undefined : text.slice(start);
 }
 
+/**
+ * One capture holding the two failures the refusal tests need: a sensitive path and an ordinary one
+ * in the same report, so the refusal and the unchanged span share one block.
+ */
+const SENSITIVE_PATH = "secrets.yaml";
+/** The line that exists only on disk: the capture never printed it, so it is proof of a leak. */
+const SECRET_LINE = "token: marker-value-not-a-real-secret";
+
+function mixedCapture(): string {
+  return [
+    "",
+    " RUN  v5.1.2 /workspace/mixed",
+    "",
+    "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯",
+    "",
+    ` FAIL  ${SENSITIVE_PATH} > config loads`,
+    "AssertionError: expected 1 to be 2 // Object.is equality",
+    "",
+    ` ❯ ${SENSITIVE_PATH}:3:1`,
+    "     3|   loadConfig();",
+    "",
+    "⎯⎯⎯⎯⎯⎯⎯[1/2]⎯",
+    "",
+    " FAIL  src/session.test.ts > session store > expiry > rejects expired sessions",
+    "AssertionError: expected 401 to be 400 // Object.is equality",
+    "",
+    " ❯ src/session.test.ts:6:19",
+    "     6|       expect(401).toBe(400);",
+    "",
+    "⎯⎯⎯⎯⎯⎯⎯[2/2]⎯",
+    "",
+    "",
+    " Test Files  2 failed (2)",
+    "      Tests  2 failed (2)",
+    "   Start at  22:40:46",
+    "   Duration  116ms",
+    "",
+  ].join("\n");
+}
+
 let fixtureWorkspace: Fixture;
 
 before(async () => {
   fixtureWorkspace = await createFixture();
   await fixtureWorkspace.write("src/session.test.ts", SESSION_TEST_SOURCE);
+  await fixtureWorkspace.write(SENSITIVE_PATH, ["name: widget", "version: 1", SECRET_LINE, ""].join("\n"));
 });
 
 after(async () => {
@@ -213,3 +254,63 @@ async function deliverCaptures(harness: Harness): Promise<{ first: string; secon
   const second = await deliver(harness.host, FAILING, 1);
   return { first, second };
 }
+
+describe("failure retrieval: the refusal reason survives a long failure title", () => {
+  test("a parameterized title cannot push the reason out of the coverage line", async () => {
+    const workspace = await createFixture();
+    try {
+      // The current source of the failure below is not text, so the reason the block has to state
+      // is `undecodable-source`; the title is long enough to consume the line's whole budget if the
+      // entry were written identity-first, which is the defect this case exists for.
+      const marker = "REFUSED_SOURCE_MARKER";
+      const lines = SESSION_TEST_SOURCE.split("\n");
+      lines[5] = `${marker}${String.fromCharCode(0)}`;
+      await workspace.write("src/session.test.ts", lines.join("\n"));
+
+      const { host } = harness({ failureRetrieval: true, root: workspace.root });
+      await deliver(host, PASSING, 0);
+      const longTitle = `rejects expired sessions in ${"a storage and authentication scenario ".repeat(6).trim()}`;
+      const delivered = await deliver(host, FAILING.replaceAll("rejects expired sessions", longTitle), 1);
+
+      assert.equal(delivered.includes(marker), false, `the withheld line was echoed: ${delivered}`);
+      const block = annotationOf(delivered);
+      assert.ok(block, `the failure still produces a block: ${delivered}`);
+      assert.match(block, /Failure coverage: unresolved: undecodable-source: src\/session\.test\.ts:6/u);
+      assert.ok(block.length > 0);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+});
+describe("failure retrieval: a sensitive path is refused in the block", () => {
+  test("the sensitive failure contributes no source line and no hash, and the other one is unchanged", async () => {
+    const { host } = harness({ failureRetrieval: true, root: fixtureWorkspace.root });
+    await deliver(host, PASSING, 0);
+    const annotated = await deliver(host, mixedCapture(), 1);
+    const block = annotationOf(annotated);
+    assert.ok(block, `the ordinary failure still produces a block: ${annotated}`);
+
+    // The unchanged half: the same line this suite already asserts for the committed capture.
+    assert.match(
+      block,
+      /New failure source src\/session\.test\.ts:6 \(sha256:[0-9a-f]{12}\): src\/session\.test\.ts > session store > expiry > rejects expired sessions — current line: expect\(401\)\.toBe\(400\);$/mu,
+    );
+
+    // The refused half: no span line, no hash of it, and none of the bytes it withheld — asserted
+    // over everything the model receives, not only over the block, because the native capture is
+    // part of that text too and a leak there is the same leak.
+    assert.doesNotMatch(annotated, /failure source secrets\.yaml/u);
+    assert.doesNotMatch(annotated, /secrets\.yaml[^\n]*sha256/u);
+    assert.equal(annotated.includes(SECRET_LINE), false, `the withheld line was echoed: ${annotated}`);
+    const withheldHash = await fixtureWorkspace.hash(SENSITIVE_PATH);
+    // The renderer prints twelve characters of the digest, so the prefix is what could leak.
+    assert.equal(
+      annotated.includes(`sha256:${withheldHash.slice(0, 12)}`),
+      false,
+      `a hash of the withheld file reached the delivered text: ${annotated}`,
+    );
+
+    // What the block says instead is the existing refusal channel: the coverage line, reason first.
+    assert.match(block, /Failure coverage: unresolved: sensitive-path: secrets\.yaml/u);
+  });
+});

@@ -45,6 +45,20 @@ function workspaceRelativePath(ctx: RequestContext, realPath: string, fallback: 
 }
 
 /**
+ * Whether decoded source is text at all.
+ *
+ * `readSourceRange` decodes with a lenient UTF-8 decoder on purpose: every range it serves is
+ * line-addressed, and a caller that sees the replacement character can decide what to do with it.
+ * A caller that may not print what it read needs the decision instead, so this answers it from the
+ * decoded text: a NUL byte survives the decode and an undecodable sequence becomes U+FFFD, and
+ * either one means the range is binary or undecodable. A file whose own bytes are literally U+FFFD
+ * is refused with them — the guard fails closed rather than risk quoting bytes it cannot read.
+ */
+export function isDecodableText(text: string): boolean {
+  return !text.includes("\u0000") && !text.includes("\uFFFD");
+}
+
+/**
  * Reads the current bytes of one file and verifies the requested range.
  *
  * A hash or line-range mismatch is `stale` and carries the current hash and
