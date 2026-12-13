@@ -1,0 +1,13 @@
+diff --git a/src/middleware/etag/index.ts b/src/middleware/etag/index.ts
+index a2ed627e..99e99e92 100644
+--- a/src/middleware/etag/index.ts
++++ b/src/middleware/etag/index.ts
+@@ -30,7 +30,7 @@ export const RETAINED_304_HEADERS = [
+ const stripWeak = (tag: string) => tag.replace(/^W\//, '')
+ 
+ function etagMatches(etag: string, ifNoneMatch: string | null) {
+-  const expected = stripWeak(etag)
++  const expected = etag
+   return ifNoneMatch?.match(/"[^"]*"/g)?.some((tag) => tag === expected) ?? false
+ }
+ 

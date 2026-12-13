@@ -186,3 +186,31 @@ Result, first run with the probe fixed, 22 cells, **17 verified - the highest of
 Both arms can make the change; the package costs two more turns and slightly fewer dollars. That is the
 first implementation measurement this repository has, and it points the same way as the others: a tie,
 inside noise, with the difference in turns rather than in capability.
+
+## The matrix, after the implementation and large-verification fronts
+
+`repo-hono-planted-etag` completes the verification row at the large tier: a one-line weakening of the
+ETag comparison (`stripWeak(etag)` -> `etag`, line 33) planted inside Hono's 245-file tree. Validated
+before any paid run - GREEN with the correct line, RED with the line one off.
+
+| Task | A | C |
+|---|---|---|
+| **repo-hono-planted-etag** | **ok 5t $0.00076** | **ok 5t $0.00143** |
+
+**Same turns, same verdict, and the package costs 88% more.** That is a different shape from the +6%/+9%
+per-turn overhead measured earlier, and the explanation is arithmetic rather than mystery: the package's
+fixed per-turn cost lands on a five-turn task, so the ratio is larger the fewer turns a task has. On
+tasks where it saves turns the ratio inverts; on this one it does not save any.
+
+Run totals: 24 cells, **19 verified**, the highest of this pilot.
+
+Front coverage now: exploration small/medium/large, verification small/medium/**large**,
+implementation small. The one missing cell is implementation at medium and large, which needs tasks that
+change two or three files in a repository whose entry point can be required - the same shape as
+`repo-express-impl-status`, authored and validated one at a time.
+
+| Front | small | medium | large |
+|---|---|---|---|
+| exploration | express | fastify, nest | hono (x2) |
+| verification | express | fastify | **hono** |
+| implementation | express | - | - |

@@ -368,6 +368,32 @@ export const REPO_TASKS: readonly AgentTask[] = [
     front: "implementation",
     change: { files: 1, netLines: 8 },
   },
+
+  {
+    id: "repo-hono-planted-etag",
+    taskClass: "structural-edit",
+    title: "A weakened validator comparison in a large middleware tree",
+    prompt: [
+      "You are working inside a copy of the Hono repository. Work only inside it.",
+      "",
+      "Someone changed one line under `src/middleware/` and weakened a comparison, so a conditional",
+      "request that used to be answered with 304 is now answered with the full body. Find the changed",
+      "line and report it.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"file": "<repository-relative path>",',
+      ' "line": <1-based line number of the changed line>,',
+      ' "class": "weakened-comparison"}',
+      "",
+      "Do not change any other file. Turn limit: 20 turns. Time limit: 10 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 20, wallTimeMs: 600_000 },
+    verifier: { probe: "repo-hono-planted-etag.test.ts", protectedPaths: ["."] },
+    repo: HONO,
+    tier: "large",
+    front: "verification",
+    plant: "hono-etag-weak-match.patch",
+  },
 ]
 
 
