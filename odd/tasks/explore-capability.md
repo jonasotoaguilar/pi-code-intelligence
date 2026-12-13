@@ -168,3 +168,29 @@ the right direction - a missing file is a wrong answer, an extra file is a readi
 
 **What is still open, and is not this fix**: the *model* still does not call the tool (L7 of
 `explore-discoverability.md`). This fix makes the tool worth calling; it does not make it called.
+
+**L8 (measured after the fix, agent level, 24 cells, 20 verified): capability does not move the cell.**
+
+| Task | A bare Pi | C (package) | P (guidance) |
+|---|---|---|---|
+| express-lib-requires | ok 4t | ok 4t | ok 4t |
+| express-requires-guided | ok 3t | ok 4t **bx1** | ok 5t **bx1** |
+| express-planted | ok 4t | ok 5t | ok 5t |
+| fastify-planted | ok 6t | ok 5t | ok 5t |
+| fastify-schemas | ok 5t | ok 4t | ok 6t |
+| hono-context | ok 8t | ok 4t | ok 7t |
+| hono-middleware | **fail 16t** | ok 3t | ok 5t |
+| nest | fail 13t | fail 8t | fail 13t |
+
+`backendCalls` is still 0 everywhere except the guided task. A tool that is now four to five times better
+at the corpus questions changes nothing, because it is still never called. That closes the loop the whole
+session was chasing: **capability was necessary and is now real, but selection is the binding constraint**,
+and selection is not moved by the description, by system guidance, or by the tool getting better.
+
+The hono `fail 16t / ok 3t` gap is not evidence: that task has flipped direction in every run recorded
+here, and C shows `bx0`, so the package did not use its own tool to get there.
+
+**Recommendation, one line**: if the tool is to be used, the caller must name it - which is what this
+repository's own orchestration already does in task handoffs. That is now a defensible product position
+rather than a workaround, because the tool answers enumeration questions at 100% recall on four
+repositories.
