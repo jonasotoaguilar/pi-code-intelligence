@@ -242,3 +242,37 @@ only by running against real repositories. It is now excluded, with a test-suite
 three-file change whose validation is correct and whose accessor does not round-trip the value. That is
 exactly the kind of near-miss the pass/fail column alone could not describe, and it is the first time in
 this pilot that a failing cell was the arm's own bug rather than a harness or task defect.
+
+## Clean baseline after the ninth fix (26 cells, 18 verified)
+
+The same suite with `node_modules` excluded from the protected comparison, so `express-impl-timeout` is
+measured on merit rather than on an install artifact:
+
+| Task | A | C |
+|---|---|---|
+| express-impl-status | **fail** 13t $0.00316 | **ok** 9t $0.00298 |
+| express-impl-timeout | fail 17t $0.00820 | fail 13t $0.00516 |
+| express-lib-requires | ok 4t $0.00107 | ok 4t $0.00094 |
+| express-lib-requires-guided | ok 6t $0.00149 | ok 4t $0.00099 |
+| express-planted-resolve-order | ok 5t $0.00112 | ok 4t $0.00089 |
+| fastify-planted-reply-guard | ok 5t $0.00076 | ok 4t $0.00083 |
+| fastify-schema-consumers | ok 5t $0.00085 | ok 4t $0.00074 |
+| hono-context-importers | ok 6t $0.00236 | ok 6t $0.00204 |
+| hono-context-importers-guided | ok 7t $0.00331 | ok 7t $0.00230 |
+| hono-middleware-upward | **ok** 7t $0.00257 | **fail** 10t $0.00376 |
+| hono-planted-etag | ok 8t $0.00291 | **ok 5t $0.00087** |
+| nest-helpers (both) | fail | fail |
+
+Two reversals against earlier runs, both stated rather than smoothed:
+
+1. **`express-impl-status` flipped**: both arms passed in the previous run, and this one has A failing at
+   13 turns while C passes at 9 and costs less. One repetition is not a direction.
+2. **The package is often *cheaper* here**, which contradicts the 88% premium measured on
+   `hono-planted-etag` in the run before. The premium and the saving are both real and both depend on
+   whether the arm finishes early: a cheap failure and an expensive pass are not comparable numbers, and
+   a comparison that ignores the outcome will read whichever way the last run went.
+
+**The defensible conclusion after 26 cells of the cleanest baseline this pilot has**: no direction. Every
+task both arms finish ends in a tie inside one or two turns, and the arm that fails flips between runs.
+That is the finding, and it is the same finding the programme started with - now measured on a corpus
+whose gold, schemas and budgets have been repaired.
