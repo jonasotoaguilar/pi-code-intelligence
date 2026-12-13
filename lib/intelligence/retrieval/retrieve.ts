@@ -21,7 +21,7 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, mergeBudgets, type ExploreBudgets } from "./budgets.ts";
+import { LOCATION_TOKEN_COST, mergeBudgets, widenForEnumeration, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -335,10 +335,11 @@ export async function retrieveExploration(
   request: ExploreRequest,
   deps: ExploreRetrievalDeps = {},
 ): Promise<ExploreResult> {
-  const budgets = mergeBudgets(deps.budgets);
   const now = deps.now ?? Date.now;
   const state = emptyState();
   const intent = resolveIntent(request.query);
+  // A question that asks for a set must not be cut by the caps that bound a lookup's relevance answer.
+  const budgets = widenForEnumeration(request.query, mergeBudgets(deps.budgets));
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
   let routing = routeContent(intent, request.content, budgets.maxTerms);

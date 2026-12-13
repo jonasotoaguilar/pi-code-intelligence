@@ -143,3 +143,28 @@ not a defect.
 for enumeration-shaped intent (the real fix, in `lib/intelligence/retrieval`), or make the cap visible in
 the result text so an agent knows to page (the stopgap). The stopgap does not improve recall; it stops the
 tool from being quietly wrong, which is its own defect.
+
+**L7 (measured after the fix, same probe, `--reps 2`): recall goes to 100% on four of five.**
+
+| Question (scoped) | before | after | warm | extras |
+|---|---|---|---|---|
+| express, `lib` | 3/3 (100%) | 3/3 (100%) | 1.73 s | 3 |
+| fastify, `lib` | 2/4 (50%) | **3/4 (75%)** | 2.96 s | 8 |
+| hono upward, `src/middleware` | 5/28 (18%) | **28/28 (100%)** | 2.52 s | 11 |
+| hono context, `src/middleware` | 3/20 (15%) | **20/20 (100%)** | 3.76 s | 17 |
+| nest, `injector` | 3/7 (43%) | **7/7 (100%)** | 3.87 s | 22 |
+
+The mechanism is the one the instrumentation named: `initialCandidates` 50 -> 400, `perGroupLimit` 8 -> 60,
+`maxItems` 24 -> 120, applied **only** when the query asks for a set (`asksForASet`, a documented word
+list) and never below a caller's own wider budget. `maxModelTokens` and `deadlineMs` are untouched, so
+cost bounds stay the caller's. Latency moved by less than half a second.
+
+**The price is precision**, and it is the honest trade for an enumeration: the sets are now supersets
+(24-72% precision), so a caller reads some files it did not need. For a "which files" question that is
+the right direction - a missing file is a wrong answer, an extra file is a reading cost.
+
+**S6 verdict: kept.** Recall improved on four repositories, no repository regressed, the suite is green
+(1952/1952 unit, 8/8 explore integration) and the cost bounds are unchanged.
+
+**What is still open, and is not this fix**: the *model* still does not call the tool (L7 of
+`explore-discoverability.md`). This fix makes the tool worth calling; it does not make it called.
