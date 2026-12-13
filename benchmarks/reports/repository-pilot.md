@@ -204,16 +204,19 @@ tasks where it saves turns the ratio inverts; on this one it does not save any.
 
 Run totals: 24 cells, **19 verified**, the highest of this pilot.
 
-Front coverage now: exploration small/medium/large, verification small/medium/**large**,
-implementation small. The one missing cell is implementation at medium and large, which needs tasks that
-change two or three files in a repository whose entry point can be required - the same shape as
-`repo-express-impl-status`, authored and validated one at a time.
-
 | Front | small | medium | large |
 |---|---|---|---|
 | exploration | express | fastify, nest | hono (x2) |
-| verification | express | fastify | **hono** |
-| implementation | express | - | - |
+| verification | express | fastify | hono |
+| implementation | express | express | **deliberately not built** |
+
+**Why the last cell is empty rather than filled.** The tier is graded on change size, so a large
+implementation task means a change of several files or roughly a hundred net lines. In these repositories
+that is no longer a task, it is a feature: `res.timeout` end to end, with docs, tests and types. Authoring
+one to occupy the cell would produce a task at the edge of both arms' capacity, and this pilot has already
+spent five attempts learning what that measures - `nest-helpers` failed five times for five different
+reasons and taught nothing about the package. A cell that both arms fail because the task was written to
+be hard is not a measurement, and it is exactly the kind of thing this session removed elsewhere.
 
 ## Implementation at the medium tier, and the ninth harness defect
 
