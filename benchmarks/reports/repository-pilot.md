@@ -92,3 +92,34 @@ answer indistinguishable from an empty one.
 3. Two repositories carry one large task each; a direction would need a third and a fourth before any
    default changes. No default was changed on the strength of any measurement here except the retrieval
    fix, which was verified model-free before and after.
+
+## The unmeasurable task was a schema mismatch, and is fixed
+
+`hono-context-importers-guided` asked for `{"files": [...]}` while its probe asserted `definition` and
+`importers`. The answer was `undefined` no matter what the agent did: **the cell was unanswerable by
+construction**, and four runs of "both arms fail identically" were four runs of a broken task.
+
+The probe's own output said so - `+ actual: undefined`, `- expected: 'src/context.ts'` - and nobody had
+read it because the pass/fail column did not ask why.
+
+Fixed by asking for the same two-step shape as the unguided task, and pinned by a new guard
+(`tests/unit/benchmarks/agents/answer-schema.test.ts`) that reads every probe's `answer()["key"]` accesses
+and asserts the task prompt asks for each one. That guard would have caught this before the first cell ran.
+
+Result on the next run, 20 cells, 16 verified, the highest of any run in this pilot:
+
+| Task | A | C |
+|---|---|---|
+| hono-context-importers-guided | **ok 7t r100%** | **ok 7t r100%** |
+| hono-middleware-upward | ok 18t r100% | ok 10t r100% |
+| nest-helpers-importers | fail 21t r0% | fail 21t r86%+1 |
+| nest-helpers-importers-guided | fail 21t **r100%** | fail 7t r0% |
+
+Two more things this run shows:
+
+- `nest-helpers-importers-guided` failed in arm A with **100% recall**: the answer set was exactly right
+  and the cell still failed, because that probe also asserts the answer's key set is exactly `{files}`.
+  Partial credit and the probe disagree on purpose here - one scores the content, the other the contract -
+  and the cell's failures name which. Reading `recall 100%` alone would have produced the wrong conclusion.
+- Every task both arms finish now passes in both arms. What remains failing is schema hygiene (an extra
+  key) and one difficult repository, not analysis quality.
