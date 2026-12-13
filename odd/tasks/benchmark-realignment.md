@@ -678,3 +678,24 @@ A defect found while validating it, and worth the whole exercise: the two-hop ta
 `{definition, importers}`, so the first version scored it **0%** instead of "not scored". `namedFiles`
 now reads `importers` too, and an answer with no file list is reported as unscored rather than as zero -
 a silent zero is a measurement lying about what it measured.
+
+**Partial credit, first real use: it found two task defects and one budget defect (2026-12-12).**
+
+1. **A wrong gold, now fixed.** `HONO_CONTEXT_IMPORTERS` omitted
+   `src/middleware/ip-restriction/index.ts`. Verified with a multiline-aware scan that resolves every
+   import to `src/context.ts`: the true set is **21**, and the corrected constant matches it exactly. A
+   line-based `rg` had missed the file because its import spans lines.
+2. **A budget defect, now fixed.** The large tasks were failing at 15 turns with the complete answer
+   already in hand (`hono-middleware-upward` was `turn-limit` at **28/28**). The exploration tasks now
+   have 20-28 turns. With that budget, `hono-middleware-upward` passes at 100% in both arms and `nest`
+   passes at 100% in one arm - the failures were the cap, not the work.
+3. **One task is unmeasurable and is recorded as such.** `hono-context-importers-guided` fails in **both**
+   arms with **100% recall plus exactly 6 extra files**, across four different wordings of the definition,
+   including one that names the declaring module. When both arms agree on the same "wrong" answer, three
+   times, the task is not measuring the package; the extras are files importing a different `Context` and
+   the corpus cannot separate them from the intended ones without the agents' own lists. It stays in the
+   suite as a probe and is excluded from judgement.
+
+**What the corrected numbers say**: every task both arms can finish now shows 100% recall in both arms.
+Where a cell fails, the partial credit says whether the work was wrong (0%), near (`+1`), or complete
+(100% at the turn limit). That is the difference the exact-match column hid for the whole session.
