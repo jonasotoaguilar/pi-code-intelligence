@@ -37,6 +37,17 @@ export interface RollupEntry {
    * distinguishable from a run of empty answers. Absent when no cell carries a gold set.
    */
   readonly answerScore?: { readonly recall: number; readonly precision: number; readonly scored: number };
+  /**
+   * The same averages, restricted to cells that passed. A failure that stops early is cheaper than a
+   * success and an aggregate that mixes them rewards giving up: measured on this corpus, the package
+   * looked 10% cheaper until the failed cells were removed and it was 3% cheaper instead.
+   */
+  readonly onSuccess?: {
+    readonly cells: number;
+    readonly turns: number;
+    readonly wallTimeMs: number;
+    readonly costUsd: number;
+  };
 }
 
 const UNCLASSIFIED = "unclassified" as const;
@@ -56,6 +67,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     front: TaskFront | typeof UNCLASSIFIED;
     cells: number;
     verified: number;
+    successTurns: number;
+    successWallTimeMs: number;
+    successCostUsd: number;
     scoredRecall: number;
     scoredPrecision: number;
     scored: number;
@@ -76,6 +90,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       front,
       cells: 0,
       verified: 0,
+      successTurns: 0,
+      successWallTimeMs: 0,
+      successCostUsd: 0,
       scoredRecall: 0,
       scoredPrecision: 0,
       scored: 0,
@@ -92,6 +109,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     entry.cells += 1;
     if (cell.outcome === "verified-pass") {
       entry.verified += 1;
+      entry.successTurns += numeric(metrics.turns);
+      entry.successWallTimeMs += numeric(metrics.wallTimeMs);
+      entry.successCostUsd += numeric(usage["costUsd"]);
     } else {
       entry.failed += 1;
     }
@@ -125,6 +145,16 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       front: entry.front,
       cells: entry.cells,
       verified: entry.verified,
+      ...(entry.verified === 0
+        ? {}
+        : {
+            onSuccess: {
+              cells: entry.verified,
+              turns: entry.successTurns / entry.verified,
+              wallTimeMs: entry.successWallTimeMs / entry.verified,
+              costUsd: entry.successCostUsd / entry.verified,
+            },
+          }),
       ...(entry.scored === 0
         ? {}
         : {
