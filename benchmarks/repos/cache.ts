@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -130,4 +130,29 @@ export function ensureRepository(
   }
   git(path, ["checkout", "--quiet", "--detach", spec.commit]);
   return { path, commit: git(path, ["rev-parse", "HEAD"]).trim(), reused: false };
+}
+
+/**
+ * Install a clone's runtime dependencies once, into the cache.
+ *
+ * An implementation task can only be verified through the repository's own module, and `require`
+ * resolves from `node_modules`. Installing in the cache means every cell copies an already-installed
+ * tree instead of reaching the network: a per-cell install would add minutes of network to each arm and
+ * make the comparison about the registry rather than about the code.
+ */
+export function installDependencies(path: string, options: { readonly timeoutMs?: number } = {}): void {
+  if (existsSync(join(path, "node_modules"))) {
+    return;
+  }
+  const result = spawnSync("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+    cwd: path,
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? 300_000,
+    env: { ...process.env, DO_NOT_TRACK: "1" },
+  });
+  if (result.status !== 0) {
+    throw new RepositoryCacheError(
+      `npm install failed in ${path}: ${(result.stderr ?? "").trim().split("\n").slice(-3).join(" ")}`,
+    );
+  }
 }

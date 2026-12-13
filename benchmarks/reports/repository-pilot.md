@@ -155,3 +155,34 @@ is 100% in both arms** and the only differences are turns inside each task's noi
 That is the finding the whole programme supports: on real repositories, at this model, this package's
 tool now answers set questions correctly, is used only when the caller names it, and makes no measurable
 difference to task outcomes that a reviewer could act on.
+
+## The implementation front, built (the last gap in the matrix)
+
+Verifying an implementation needs the repository's own module, not its source text: a probe that reads
+code would pass an edit that does not work. That needs `node_modules`, so the cache installs the clone's
+runtime dependencies **once** (`installDependencies`, `npm install --omit=dev`), and every cell copies an
+already-installed tree. A per-cell install would put the network in the measurement.
+
+The first task: `repo-express-impl-status`, small change (one file, ~8 net lines), front
+`implementation`, graded on change size. The probe requires the repository's own entry point and calls
+`res.status` with invalid codes. It was validated **before any paid run**: RED against the unmodified
+clone (`a code outside 100-999 is refused` fails) and GREEN after a correct patch.
+
+Two harness defects this first task found, both fixed:
+
+1. **The probe required `express` from inside the express repository**, which is not its own dependency:
+   `Cannot find module 'express'`. It now requires the repository's entry point.
+2. **`protectedPaths: ["."]` with an editable file compared `./lib/response.js` against `lib/response.js`**,
+   so every honest edit was reported as a protected-path change. The comparison now normalises the root
+   prefix, and an implementation task reuses the non-code suite's existing `editable` field instead of a
+   second field with the same meaning.
+
+Result, first run with the probe fixed, 22 cells, **17 verified - the highest of this pilot**:
+
+| Task | A | C |
+|---|---|---|
+| **repo-express-impl-status** | **ok 7t $0.00264** | **ok 9t $0.00227** |
+
+Both arms can make the change; the package costs two more turns and slightly fewer dollars. That is the
+first implementation measurement this repository has, and it points the same way as the others: a tie,
+inside noise, with the difference in turns rather than in capability.

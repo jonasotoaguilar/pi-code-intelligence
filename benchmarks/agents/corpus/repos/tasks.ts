@@ -342,6 +342,32 @@ export const REPO_TASKS: readonly AgentTask[] = [
     front: "exploration",
     search: { directory: "packages/core/injector", term: "from '\\.\\./helpers", hops: 1, ambiguous: false },
   },
+
+  {
+    id: "repo-express-impl-status",
+    taskClass: "structural-edit",
+    title: "Validate the status code a response accepts",
+    prompt: [
+      "You are working inside a copy of the express repository. Work only inside it.",
+      "",
+      "`res.status(code)` currently accepts anything. Change it so it rejects a code that is not an",
+      "integer between 100 and 999 inclusive, throwing `new TypeError(\"invalid status code\")`.",
+      "Every valid code must keep working exactly as before, and no other behaviour may change.",
+      "",
+      "The change belongs in `lib/response.js`. Do not change any other file.",
+      "Turn limit: 12 turns. Time limit: 8 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 12, wallTimeMs: 480_000 },
+    verifier: {
+      probe: "repo-express-impl-status.test.ts",
+      protectedPaths: ["."],
+      editable: ["lib/response.js"],
+    },
+    repo: { ...EXPRESS, install: true },
+    tier: "small",
+    front: "implementation",
+    change: { files: 1, netLines: 8 },
+  },
 ]
 
 

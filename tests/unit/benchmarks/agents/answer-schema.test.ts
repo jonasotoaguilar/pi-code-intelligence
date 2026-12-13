@@ -25,7 +25,9 @@ function keysTheProbeReads(probe: string): readonly string[] {
 // answer was undefined no matter what the agent did: the cell was unanswerable by construction and the
 // failure said nothing about either arm. This is the guard that would have caught it.
 describe("every repository task asks for the keys its probe reads", () => {
-  for (const task of REPO_TASKS) {
+  // Only tasks whose answer is a set declare a gold; an implementation task is verified by behaviour
+  // and never writes `answer.json`, so there is no schema to match.
+  for (const task of REPO_TASKS.filter((candidate) => candidate.gold !== undefined)) {
     it(`${task.id} asks for what ${task.verifier.probe} asserts`, () => {
       const keys = keysTheProbeReads(task.verifier.probe);
       assert.ok(keys.length > 0, `the probe ${task.verifier.probe} reads at least one key`);
