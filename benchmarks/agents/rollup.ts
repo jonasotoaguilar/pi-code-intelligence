@@ -32,6 +32,11 @@ export interface RollupEntry {
   readonly costUsd: number;
   readonly tokens: TokenTotals;
   readonly toolCalls: Readonly<Record<string, number>>;
+  /**
+   * Mean partial credit across the cells whose answer is a file set, so a run of near misses is
+   * distinguishable from a run of empty answers. Absent when no cell carries a gold set.
+   */
+  readonly answerScore?: { readonly recall: number; readonly precision: number; readonly scored: number };
 }
 
 const UNCLASSIFIED = "unclassified" as const;
@@ -51,6 +56,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     front: TaskFront | typeof UNCLASSIFIED;
     cells: number;
     verified: number;
+    scoredRecall: number;
+    scoredPrecision: number;
+    scored: number;
     failed: number;
     turns: number;
     wallTimeMs: number;
@@ -68,6 +76,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       front,
       cells: 0,
       verified: 0,
+      scoredRecall: 0,
+      scoredPrecision: 0,
+      scored: 0,
       failed: 0,
       turns: 0,
       wallTimeMs: 0,
@@ -95,6 +106,12 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       reasoning: entry.tokens.reasoning + numeric(usage["reasoning"]),
       total: entry.tokens.total + numeric(usage["total"]),
     };
+    const score = (cell as { verifier?: { score?: { recall?: unknown; precision?: unknown } } }).verifier?.score;
+    if (score !== undefined) {
+      entry.scored += 1;
+      entry.scoredRecall += numeric(score.recall);
+      entry.scoredPrecision += numeric(score.precision);
+    }
     for (const [tool, count] of Object.entries(metrics.toolCallsByName ?? {})) {
       entry.toolCalls[tool] = (entry.toolCalls[tool] ?? 0) + numeric(count);
     }
@@ -108,6 +125,15 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       front: entry.front,
       cells: entry.cells,
       verified: entry.verified,
+      ...(entry.scored === 0
+        ? {}
+        : {
+            answerScore: {
+              recall: entry.scoredRecall / entry.scored,
+              precision: entry.scoredPrecision / entry.scored,
+              scored: entry.scored,
+            },
+          }),
       failed: entry.failed,
       turns: entry.turns,
       wallTimeMs: entry.wallTimeMs,
