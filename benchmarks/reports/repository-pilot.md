@@ -335,3 +335,27 @@ onSuccess: { cells: 2, turns: 12, wallTimeMs: 2000, costUsd: 0.015 }
 A test pins the shape with a failed cell that costs a tenth of a passing one, asserting that the aggregate
 still counts it while the successful-only figure does not. The next person comparing arms cannot produce
 the "it is cheaper" line without also producing the number that explains why.
+
+## `onSuccess` verified live (26 cells, 20 verified)
+
+The metric is wired, not only unit-tested. One run, rolled up by tier and front:
+
+| Bucket | Total | On success only |
+|---|---|---|
+| large/exploration | $0.02398 | **$0.00400** (6 cells, 9.7t) |
+| large/verification | $0.00203 | $0.00101 (2 cells, 4.5t) |
+| medium/exploration | $0.02862 | **$0.00101** (2 cells, 5.5t) |
+| **medium/implementation** | $0.01145 | **none - no cell passed** |
+| medium/verification | $0.00209 | $0.00104 (2 cells, 5.0t) |
+| small/exploration | $0.00389 | $0.00097 (4 cells, 3.8t) |
+| small/implementation | $0.00301 | $0.00150 (2 cells, 5.0t) |
+| small/verification | $0.00214 | $0.00107 (2 cells, 4.5t) |
+
+The distance between the two columns is the whole argument. `large/exploration` looks six times more
+expensive than it is until the failures are removed; the implementation medium bucket spends $0.01145 and
+**passed nothing**, which an aggregate column reported as spending money without ever saying it bought
+anything.
+
+This is the last measurement of the pilot. Every number above comes from a corpus whose golds, answer
+schemas and budget caps were repaired during it, and every bucketed figure now carries the number that
+says whether it produced a result.
