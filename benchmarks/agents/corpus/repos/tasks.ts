@@ -394,6 +394,37 @@ export const REPO_TASKS: readonly AgentTask[] = [
     front: "verification",
     plant: "hono-etag-weak-match.patch",
   },
+
+  {
+    id: "repo-express-impl-timeout",
+    taskClass: "multi-file-refactor",
+    title: "Add a validated response timeout across three files",
+    prompt: [
+      "You are working inside a copy of the express repository. Work only inside it.",
+      "",
+      "Add a response timeout. Three files are involved and all three must change:",
+      "",
+      "- `lib/utils.js`: a shared validator that accepts only an integer between 0 and 2147483647.",
+      "- `lib/response.js`: `res.timeout(ms)` stores the value on the response and returns the response,",
+      "  and `res.timeout()` with no argument reads it back.",
+      "- `lib/application.js`: the `timeout` application setting is validated by the same rule.",
+      "",
+      "Anything else - a negative number, a fraction, a string, NaN - must throw",
+      '`new TypeError("invalid timeout")`. Every existing behaviour must keep working.',
+      "",
+      "Do not change any file other than those three. Turn limit: 16 turns. Time limit: 10 minutes.",
+    ].join("\n"),
+    limits: { maxTurns: 16, wallTimeMs: 600_000 },
+    verifier: {
+      probe: "repo-express-impl-timeout.test.ts",
+      protectedPaths: ["."],
+      editable: ["lib/utils.js", "lib/application.js", "lib/response.js"],
+    },
+    repo: { ...EXPRESS, install: true },
+    tier: "medium",
+    front: "implementation",
+    change: { files: 3, netLines: 40 },
+  },
 ]
 
 

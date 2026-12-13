@@ -48,6 +48,12 @@ function listFiles(directory: string, prefix = ""): string[] {
     if (prefix.length === 0 && entry.name === ".git") {
       continue;
     }
+    // `node_modules` is installed, not authored, and it is not versioned: an agent that runs an install
+    // command - or a version drift between two installs - would otherwise read as a changed tree. The
+    // task's own edits still show up, because every file it may change is tracked.
+    if (prefix.length === 0 && entry.name === "node_modules") {
+      continue;
+    }
     const next = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
       files.push(...listFiles(join(directory, entry.name), next));

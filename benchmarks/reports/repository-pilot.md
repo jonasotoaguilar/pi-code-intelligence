@@ -214,3 +214,28 @@ change two or three files in a repository whose entry point can be required - th
 | exploration | express | fastify, nest | hono (x2) |
 | verification | express | fastify | **hono** |
 | implementation | express | - | - |
+
+## Implementation at the medium tier, and the ninth harness defect
+
+`repo-express-impl-timeout`: a validated response timeout spanning `lib/utils.js`,
+`lib/application.js` and `lib/response.js`. The probe checks behaviour **and** the shape of the change:
+it reads each file's committed blob with `git show HEAD:<path>` and fails if any of the three is
+unchanged, so a one-file implementation that happens to pass the assertions is not the task that was set.
+Validated before the paid run: RED on the unmodified clone, GREEN against a reference implementation.
+
+First run, 26 cells, 20 verified:
+
+| Arm | Outcome | Turns | Cost | Why |
+|---|---|---|---|---|
+| A | fail | 16 | $0.00640 | three files changed and validation works, but the accessor does not read the value back |
+| C | fail | 15 | $0.00630 | reported as a changed tree |
+
+**Arm C's failure was the harness, not the arm**: `node_modules` is installed, not authored, and it is
+not versioned, yet the protected-path comparison walked it and reported every installed file as added.
+That is the same class as `.codegraph/` and `.git/index` before it, and the ninth defect of this kind found
+only by running against real repositories. It is now excluded, with a test-suite run at 1965/1965.
+
+**Arm A's failure is the interesting one, and it is a genuine measurement**: an agent produced a
+three-file change whose validation is correct and whose accessor does not round-trip the value. That is
+exactly the kind of near-miss the pass/fail column alone could not describe, and it is the first time in
+this pilot that a failing cell was the arm's own bug rather than a harness or task defect.
