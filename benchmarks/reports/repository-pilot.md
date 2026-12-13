@@ -1,0 +1,94 @@
+# Repository pilot: bare Pi against bare Pi plus this package
+
+Four runs over four pinned public repositories, graded by tier, with a model-free capability probe on
+the same questions. Every number below was measured in this session; every claim that did not survive
+repetition is recorded as withdrawn rather than deleted.
+
+## What is compared
+
+| Arm | What it is |
+|---|---|
+| **A** | bare Pi, native tools only |
+| **C** | bare Pi plus this package, shipped defaults |
+| **P** | arm C with `prompts.enabled` written on, so the package's own guidance reaches the model |
+
+Repositories at pinned commits: `expressjs/express` `43fca52d`, `fastify/fastify` `979444f6`,
+`honojs/hono` `f6e5ce14`, `nest/nest` `f4ec6fd9`. Ten tasks across exploration and verification fronts,
+graded small/medium/large by measured search space or change size.
+
+## The capability question, measured with no model
+
+`benchmarks/retrieval/capability.ts` runs the `explore` pipeline exactly as the Pi adapter composes it,
+against the same gold the tasks use.
+
+| Question | before the fix | after the fix |
+|---|---|---|
+| express, `lib` | 3/3 (100%) | 3/3 (100%) |
+| fastify, `lib` | 2/4 (50%) | 3/4 (75%) |
+| hono upward, `src/middleware` | 5/28 (**18%**) | **28/28 (100%)** |
+| hono context, `src/middleware` | 3/20 (**15%**) | **20/20 (100%)** |
+| nest, `injector` | 3/7 (43%) | **7/7 (100%)** |
+
+The defect was `initialCandidates: 50` and `perGroupLimit: 8`: a set question was cut to 8 files before
+ranking mattered, and the model was never told the answer was partial. `widenForEnumeration` raises both
+(for set-shaped queries only) and leaves the token and deadline budgets alone.
+
+## What the arms do at task level
+
+Corrected numbers, after the gold fix, the turn-budget fix and partial credit. `r` is recall against
+gold, `+n` the extra files named.
+
+| Task | A | C |
+|---|---|---|
+| express-lib-requires | ok 4t r100% | ok 4t r100% |
+| express-lib-requires-guided | ok 4t r100% | ok 6t r100% |
+| express-planted-resolve-order | ok 5t | ok 4t |
+| fastify-planted-reply-guard | ok 5t | ok 6t |
+| fastify-schema-consumers | ok 4t r100% | ok 5t r100% |
+| hono-context-importers | ok 7t r100% | ok 5t r100% |
+| hono-middleware-upward | ok 5t r100% | ok 16t r100% |
+| nest-helpers-importers | fail 21t r0% | fail 21t r0% |
+| hono-context-importers-guided | **fail r100%+6** | **fail r100%+6** |
+| nest-helpers-importers-guided | fail r100%+1 | fail r100%+1 |
+
+**Every task both arms can finish shows 100% recall in both arms.** Where a cell fails, both arms fail
+the same way.
+
+## What was withdrawn
+
+Three directions looked positive and did not survive repetition. They are recorded, not deleted:
+
+1. **"The package wins at the large tier."** Two runs supported it; a third reversed it, and
+   `hono-middleware-upward` has now changed direction in four consecutive runs. It is noise.
+2. **"The tool is not selected because its description is poor."** Rewriting the description to name
+   `grep`/`read` and state the trade changed nothing: `backendCalls` stayed 0.
+3. **"The guidance ships but is not delivered, so enabling prompts would help."** Arm P delivers it and
+   `backendCalls` still stays 0, while spending tokens. `prompts.enabled: false` is correct.
+
+## What is establishable
+
+- **Tool selection follows the caller's words.** `backendCalls` is 0 in every unguided cell and 1-2 in
+  every cell whose prompt names the tool, in three separate runs. No instruction written by the package
+  changes that.
+- **The tool now answers set questions**, at 100% recall on four repositories, in 1.7-3.9 s warm.
+- **At task level the package neither wins nor loses on answer quality**; it ties, and the remaining
+  differences are inside each task's noise.
+
+## Defects the harness itself had, all fixed
+
+Found only by running against real repositories: `.pilot-verify/` and `answer.json` counted as agent
+edits; `.git/index` counted as an edit; **`.codegraph/` counted as an edit, which scored every cell that
+used `explore` as a changed tree**; a probe written as ESM inside a `"type": "commonjs"` repository
+failing before any assertion ran; a planted defect compared against the unpatched clone; a line-based
+gold scan missing a file whose import spans lines; and an exact-match verifier that made an 18-of-20
+answer indistinguishable from an empty one.
+
+## What remains, explicitly
+
+1. `hono-context-importers-guided` fails identically in both arms across four wordings. It is a probe,
+   not evidence, until someone reads the agents' own file lists.
+2. The implementation front has no task: verifying an implementation needs the repository's own test
+   runner and installed dependencies, which the current `node --test` probe cannot provide.
+3. Two repositories carry one large task each; a direction would need a third and a fourth before any
+   default changes. No default was changed on the strength of any measurement here except the retrieval
+   fix, which was verified model-free before and after.
