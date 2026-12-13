@@ -73,3 +73,17 @@ test("a task that declares no tier or front is counted as unclassified, never dr
 test("a run with no cells has an empty rollup rather than a fabricated row", () => {
   assert.deepEqual(rollupByTierAndFront([]), []);
 });
+
+test("cost is reported for successful cells alone, so a cheap failure cannot look like a saving", () => {
+  const rollup = rollupByTierAndFront([
+    cell({ taskId: "a", tier: "small", front: "implementation", outcome: "turn-limit", metrics: { turns: 3, wallTimeMs: 1_000, usage: { costUsd: 0.001 } } as never }),
+    cell({ taskId: "a", tier: "small", front: "implementation", outcome: "verified-pass", metrics: { turns: 10, wallTimeMs: 2_000, usage: { costUsd: 0.01 } } as never }),
+    cell({ taskId: "a", tier: "small", front: "implementation", outcome: "verified-pass", metrics: { turns: 14, wallTimeMs: 2_000, usage: { costUsd: 0.02 } } as never }),
+  ]);
+
+  const entry = rollup[0];
+  assert.equal(entry?.cells, 3);
+  assert.equal(entry?.verified, 2);
+  assert.equal(entry?.costUsd, 0.031, "the aggregate still counts the failure");
+  assert.deepEqual(entry?.onSuccess, { cells: 2, turns: 12, wallTimeMs: 2_000, costUsd: 0.015 });
+});

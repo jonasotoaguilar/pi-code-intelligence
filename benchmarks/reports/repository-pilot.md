@@ -321,3 +321,17 @@ Per-task medians, for the record:
 finish, the package costs the same as bare Pi to within noise and succeeds as often. It reaches a
 conclusion faster on two tasks it cannot solve at all, which is cheaper and worth nothing. There is no
 front, no tier and no metric in this pilot where it earns a promotion.
+
+## The misleading number is now unproducible by the harness
+
+The 10%-cheaper figure came from a rollup that averages every cell together. That is a defect in the
+harness, not only in my summary, so `rollup` now also reports `onSuccess`: the same averages restricted to
+cells that passed.
+
+```
+onSuccess: { cells: 2, turns: 12, wallTimeMs: 2000, costUsd: 0.015 }
+```
+
+A test pins the shape with a failed cell that costs a tenth of a passing one, asserting that the aggregate
+still counts it while the successful-only figure does not. The next person comparing arms cannot produce
+the "it is cheaper" line without also producing the number that explains why.
