@@ -194,3 +194,29 @@ here, and C shows `bx0`, so the package did not use its own tool to get there.
 repository's own orchestration already does in task handoffs. That is now a defensible product position
 rather than a workaround, because the tool answers enumeration questions at 100% recall on four
 repositories.
+
+**L9 (measured, guided large tasks, 2 reps, 40 cells): naming the tool gets it called, and the tasks still
+fail in both arms.**
+
+| Task | A bare Pi | C (package) |
+|---|---|---|
+| hono-context-importers (unguided) | ok 6t / ok 9t | ok 4t / ok 5t |
+| **hono-context-importers-guided** | fail 6t / fail 6t | **fail 6t bx1 / fail 5t bx1** |
+| hono-middleware-upward | ok 7t / ok 8t | **fail 16t / fail 13t** |
+| nest-helpers (unguided) | fail 13t / fail 13t | fail 13t / fail 13t |
+| **nest-helpers-guided** | fail 13t / fail 13t | **fail 13t bx2 / fail 13t bx1** |
+
+Three facts, none of them a win:
+
+1. **Naming the tool works**: `backendCalls` goes from 0 to 1-2 in arm C on both guided tasks. The
+   selection lever is the caller's words, confirmed a third time.
+2. **Using it does not produce the answer.** Both guided tasks fail in both arms. The tool now returns a
+   superset at 100% recall (37 files for a 20-file gold, 29 for a 7-file gold) and the model still has to
+   transcribe an exactly sorted set; it does not.
+3. **`hono-middleware-upward` flipped again** (A ok, C failed at the turn limit twice). That task has now
+   reversed direction in four consecutive runs and is recorded as unmeasurable noise, not as evidence.
+
+So the chain is: capable tool (L7) -> still not selected (L8) -> selected by naming -> still not answered.
+**The binding constraint is no longer the tool; it is the exact-set answer format**, which the corpus
+demands and both arms miss. That is a task-design finding, and it is the third time the same shape has
+appeared (nest at 15, 25 and 12 turns).
