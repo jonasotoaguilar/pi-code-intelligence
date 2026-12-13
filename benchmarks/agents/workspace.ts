@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
-import { ensureRepository } from "../repos/cache.ts";
+import { ensureRepository, installDependencies } from "../repos/cache.ts";
 import { HISTORY } from "./corpus/history.ts";
 import type { AgentTask, IndexPreparation, RepositorySource } from "./types.ts";
 
@@ -102,6 +102,9 @@ export interface MaterializedFixture {
  */
 export async function materializeRepository(repo: RepositorySource): Promise<MaterializedFixture> {
   const cached = ensureRepository(repo);
+  if (repo.install === true) {
+    installDependencies(cached.path);
+  }
   const root = mkdtempSync(join(tmpdir(), "pi-pilot-repo-"));
   assertTempPath(root);
   copyTree(cached.path, root);

@@ -127,6 +127,11 @@ export interface TaskVerifier {
 export interface RepositorySource {
   readonly url: string;
   readonly commit: string;
+  /**
+   * Install the clone's runtime dependencies once, in the cache. Required by an implementation task:
+   * its probe has to `require` the repository's own module to see behaviour rather than source text.
+   */
+  readonly install?: boolean;
 }
 
 /** Size tier, so a run can report the three fronts per tier instead of one aggregate. */
@@ -169,6 +174,14 @@ export interface AgentTask {
    * the question points at, the term whose matches are candidates, the hops the answer needs and
    * whether that term has plausible false positives.
    */
+  /**
+   * What an implementation task changes, so its tier is graded on change size rather than declared:
+   * the files it touches and the net lines it adds or removes.
+   */
+  readonly change?: {
+    readonly files: number;
+    readonly netLines: number;
+  };
   readonly search?: {
     readonly directory: string;
     readonly term: string;

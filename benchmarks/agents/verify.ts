@@ -65,6 +65,7 @@ function protectedPathChanges(
   fixtureDir: string,
   worktree: string,
   paths: readonly string[],
+  writes: readonly string[] = [],
 ): string[] {
   const changes: string[] = [];
   for (const relativePath of paths) {
@@ -92,8 +93,14 @@ function protectedPathChanges(
         continue;
       }
       for (const file of expectedFiles) {
+        // "." + "/" + file must compare against the same string a task writes in `editable`.
+        const base = relativePath === "." ? "" : relativePath.endsWith("/") ? relativePath : `${relativePath}/`;
+        const changed = `${base}${file}`;
+        if (writes.includes(changed)) {
+          continue;
+        }
         if (!readFileSync(join(expected, file)).equals(readFileSync(join(actual, file)))) {
-          changes.push(`protected path changed: ${relativePath}${relativePath.endsWith("/") ? "" : "/"}${file}`);
+          changes.push(`protected path changed: ${changed}`);
         }
       }
       continue;
@@ -139,6 +146,8 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
     fixtureDir,
     options.worktree,
     options.task.verifier.protectedPaths,
+    // `editable` is the same idea the non-code suite already uses: the files this task may change.
+    options.task.verifier.editable ?? [],
   );
 
   const probe = options.task.verifier.probe;
