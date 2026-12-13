@@ -655,3 +655,26 @@ large surplus to trim: the cost gap is those percentages repeated over a few mor
 system message. Trimming the injected context could recover at most about a tenth of it, so **the
 overhead is not the defect to attack** — the defect, if there is one, is that the package's value
 depends on a tool the model does not reach for on its own.
+
+**Partial credit: the metric the owner asked for and the corpus never had (2026-12-12).** An
+exact-match probe collapses every difference to pass or fail: naming 18 of 20 required files scores the
+same as naming none. `benchmarks/agents/score.ts` now reports `matched/required/extra/recall/precision`
+per cell for tasks that declare a `gold`, and `rollup` averages it per tier/front (`answerScore`).
+
+Measured on 10 cells of arm C, and it changes what the runs mean:
+
+| Task | outcome | partial credit |
+|---|---|---|
+| hono-middleware-upward | **turn-limit** | **28/28, 100% recall** |
+| hono-context-importers-guided | **verified-fail** | **20/20 recall, 7 extras** |
+| hono-context-importers | verified-pass | 20/20 via the two-hop shape |
+| nest-helpers (both) | turn-limit | 0/7 |
+
+Two of the "failures" this session reported were not answer failures at all: one produced the full
+28-file answer and ran out of turns, the other named every required file plus seven extras. The
+pass/fail column hid both, which is exactly the blindness the owner asked to remove.
+
+A defect found while validating it, and worth the whole exercise: the two-hop task answers
+`{definition, importers}`, so the first version scored it **0%** instead of "not scored". `namedFiles`
+now reads `importers` too, and an answer with no file list is reported as unscored rather than as zero -
+a silent zero is a measurement lying about what it measured.

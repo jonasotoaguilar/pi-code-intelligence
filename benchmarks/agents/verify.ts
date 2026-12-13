@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { createCommandRunner } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
+import { namedFiles, scoreFileSet, type SetScore } from "./score.ts";
 import { FIXTURE_DIR } from "./workspace.ts";
 import type { AgentTask, VerifierResult } from "./types.ts";
 
@@ -167,6 +168,9 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
     rmSync(probeDirectory, { recursive: true, force: true });
   }
 
+  // Partial credit: the probe decides pass or fail, and this reports how near a failing answer came.
+  // An 18-of-20 answer and an empty one both fail, and they are not the same result.
+  const score = partialCredit(options.task, options.worktree);
   const failures = [...protectedChanges, ...parseProbeFailures(output, exitCode)];
   return {
     passed: exitCode === 0 && protectedChanges.length === 0,
@@ -174,5 +178,25 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
     exitCode,
     failures,
     output: tail(output),
+    ...(score === undefined ? {} : { score }),
   };
+}
+
+/**
+ * How near the answer came, for tasks whose answer is a file set. Read from `answer.json`, which the
+ * protected comparison excludes, so a passing cell and a failing one are scored the same way.
+ */
+function partialCredit(task: AgentTask, worktree: string): SetScore | undefined {
+  if (task.gold === undefined) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(worktree, "answer.json"), "utf8"));
+  } catch {
+    return scoreFileSet([], task.gold);
+  }
+  const named = namedFiles(parsed);
+  // A task whose answer is not a file set is not scored at all, rather than scored as empty.
+  return named === undefined ? undefined : scoreFileSet(named, task.gold);
 }

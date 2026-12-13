@@ -1,3 +1,4 @@
+import type { SetScore } from "./score.ts";
 import type { RollupEntry } from "./rollup.ts";
 import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
@@ -141,6 +142,11 @@ export interface AgentTask {
   readonly prompt: string;
   readonly limits: TaskLimits;
   readonly verifier: TaskVerifier;
+  /**
+   * The required answer set, when the answer is a file list. Absent for tasks whose answer is not a
+   * set. Used only for partial credit, never for the pass/fail verdict, which stays the probe's.
+   */
+  readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
   readonly fixture?: "agents" | "non-code";
   /**
@@ -240,6 +246,8 @@ export interface VerifierResult {
   readonly exitCode: number | null;
   readonly failures: readonly string[];
   readonly output: string;
+  /** Set for tasks whose answer is a file set: how near the answer came, independent of pass/fail. */
+  readonly score?: SetScore;
 }
 
 export type CellOutcome =
