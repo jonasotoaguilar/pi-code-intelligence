@@ -276,3 +276,48 @@ Two reversals against earlier runs, both stated rather than smoothed:
 task both arms finish ends in a tie inside one or two turns, and the arm that fails flips between runs.
 That is the finding, and it is the same finding the programme started with - now measured on a corpus
 whose gold, schemas and budgets have been repaired.
+
+## Three repetitions: the first dataset that can be summarised, and what the summary hides
+
+78 cells, 39 per arm, identical tasks and caps, medians per task.
+
+| | A bare Pi | C + package |
+|---|---|---|
+| Total cost (sum of medians) | $0.040 | **$0.036 (-10%)** |
+| Successful cells | 29/39 | **30/39** |
+| **Cost on tasks both arms win** | **$0.014** | **$0.014 (-3%)** |
+
+The three lines disagree with each other, and the disagreement is the finding.
+
+**The 10% saving is not a saving.** Restricted to the tasks both arms complete, the package is 3% cheaper -
+inside noise. The tenth of the difference comes from the *failing* cells: on `nest-helpers`, arm C stops
+after 11 turns and $0.004 while arm A burns 16 turns and $0.0097, and both fail. **Failing faster is
+cheaper and it is not better.** An aggregate cost comparison that includes failed cells rewards giving up,
+and reporting the -10% without this sentence would have been the most misleading number produced in this
+whole programme.
+
+**The one extra success is inside noise.** 30/39 against 29/39 is a single cell, on
+`hono-middleware-upward`, the task that has changed direction in every run this pilot has recorded.
+
+Per-task medians, for the record:
+
+| Task | A turns / cost | C turns / cost |
+|---|---|---|
+| express-impl-status | 5 / $0.00112 | 6 / $0.00174 |
+| express-impl-timeout | 17 / $0.00675 (0/3) | 17 / $0.00821 (0/3) |
+| express-lib-requires | 4 / $0.00090 | 4 / $0.00106 |
+| express-lib-requires-guided | 5 / $0.00126 | 5 / $0.00109 |
+| express-planted-resolve-order | 5 / $0.00098 | 5 / $0.00101 |
+| fastify-planted-reply-guard | 6 / $0.00112 | 5 / $0.00091 |
+| fastify-schema-consumers | 6 / $0.00109 | **4 / $0.00090** |
+| hono-context-importers | 7 / $0.00318 | 7 / $0.00247 |
+| hono-context-importers-guided | 9 / $0.00330 | 9 / $0.00296 |
+| hono-middleware-upward | **8 / $0.00438 (2/3)** | 11 / $0.00697 (3/3) |
+| hono-planted-etag | 4 / $0.00122 | 4 / $0.00164 |
+| nest-helpers-importers | 16 / $0.00974 (0/3) | **11 / $0.00394 (0/3)** |
+| nest-helpers-importers-guided | 13 / $0.00487 (0/3) | **9 / $0.00318 (0/3)** |
+
+**Conclusion the data supports, after three repetitions**: on real repositories and tasks this model can
+finish, the package costs the same as bare Pi to within noise and succeeds as often. It reaches a
+conclusion faster on two tasks it cannot solve at all, which is cheaper and worth nothing. There is no
+front, no tier and no metric in this pilot where it earns a promotion.
