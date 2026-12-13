@@ -123,3 +123,35 @@ Two more things this run shows:
   and the cell's failures name which. Reading `recall 100%` alone would have produced the wrong conclusion.
 - Every task both arms finish now passes in both arms. What remains failing is schema hygiene (an extra
   key) and one difficult repository, not analysis quality.
+
+## `nest-helpers`: unmeasurable, after five attempts and five different causes
+
+The honest closing entry for the one task that never measured anything:
+
+| Attempt | Cause addressed | Result |
+|---|---|---|
+| 15 turns | budget | both arms turn-limited |
+| 25 turns | budget again | both arms turn-limited at 26 |
+| 12 turns, narrowed to `injector/` (7 paths) | scope | A turn-limited, C wrong |
+| 21 turns, widened | budget again | both arms turn-limited |
+| definition names `packages/core/helpers/index.ts` | ambiguity | **both arms fail with 0% recall, faster** |
+
+The last attempt is the informative one: making the definition precise made the agents exclude *more*,
+until they returned sets with nothing in common with the gold. C reached an empty answer in 8 turns. So
+the failure is not wording and not budget - resolving `../../helpers` to `packages/core/helpers/index.ts`
+across a 29-file subtree is simply past this model's capacity in both arms, and no edit to the task text
+moves it.
+
+It stays in the suite as a capability probe, is excluded from judgement, and **no further attempt will be
+made on it**: five causes were addressed and the result did not change, which is the point at which more
+attempts stop being measurements and become noise.
+
+## Where the pilot ends
+
+Eight of ten tasks now pass in both arms. One (`hono-middleware-upward`) flips direction between runs and
+is noise. One (`nest-helpers`) is past both arms' capacity. Across every task both arms finish, **recall
+is 100% in both arms** and the only differences are turns inside each task's noise.
+
+That is the finding the whole programme supports: on real repositories, at this model, this package's
+tool now answers set questions correctly, is used only when the caller names it, and makes no measurable
+difference to task outcomes that a reviewer could act on.
