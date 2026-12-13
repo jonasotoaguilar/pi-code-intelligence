@@ -220,3 +220,29 @@ So the chain is: capable tool (L7) -> still not selected (L8) -> selected by nam
 **The binding constraint is no longer the tool; it is the exact-set answer format**, which the corpus
 demands and both arms miss. That is a task-design finding, and it is the third time the same shape has
 appeared (nest at 15, 25 and 12 turns).
+
+**L10 (open, diagnosed, not implemented): the extras are a ranking problem, and selection carries no
+ranking.**
+
+`lib/intelligence/retrieval/selection.ts` deliberately "adds no ranking of its own": it picks which
+backend is authoritative and hands the candidates on. The extras therefore survive because the grouping
+step admits every candidate up to `perGroupLimit` once the enumeration widening raised it to 60. The
+candidate set is the gap, not the ordering.
+
+Two mechanisms are available and neither was implemented here:
+
+1. **Import-position filter**: read the matched line and keep a file for a set question only when the
+   match sits in an import/require statement. Cheap and deterministic. It does not remove a file that
+   imports a *submodule* of the target (nest's `internal-core-module-factory.ts` imports
+   `../../helpers/external-context-creator.js`, which is a real import and still an extra against the
+   gold), so it would help and not finish the job.
+2. **Structural confirmation**: for set questions, keep only files the graph confirms, treating text
+   matches as supporting evidence. That is the correct shape - the answer is an import relation - but it
+   is a change to how the two backends are combined, with no ranking to lean on.
+
+**Why it is not done in this session**: it is behaviour surgery on the retrieval core, the worker
+delegated to do it died twice on provider quota (429 `FreeUsageLimitError`), and the acceptance test is a
+five-question probe that cannot tell a principled change from a lucky one at this sample size. Starting it
+under those conditions is how the three defective tasks in this pilot were produced. It is specified above
+so it can be done deliberately, with the probe as the gate, and with a second corpus question before any
+change is believed.
