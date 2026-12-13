@@ -63,3 +63,37 @@ export const LOCATION_TOKEN_COST = 8;
 export function mergeBudgets(overrides: Partial<ExploreBudgets> | undefined): ExploreBudgets {
   return { ...DEFAULT_EXPLORE_BUDGETS, ...(overrides ?? {}) };
 }
+
+/**
+ * The budgets a query needs, given what it asks for.
+ *
+ * `initialCandidates: 50` and `perGroupLimit: 8` are right for a lookup that asks where one thing is:
+ * they bound a relevance answer. They are wrong for a question that asks for a set, and measurably so:
+ * a 28-file enumeration came back as 8 files, because the answer was cut before ranking mattered
+ * (odd/tasks/explore-capability.md, L5-L6). An enumeration question widens the three caps that cut the
+ * set and keeps the two that bound cost, so the tokens and the deadline a caller pays stay theirs.
+ */
+const ENUMERATION_PATTERN = /\b(which|list|all|every|each|how many)\b/i;
+
+/** Whether the question asks for a set of files rather than the location of one thing. */
+export function asksForASet(query: string): boolean {
+  return ENUMERATION_PATTERN.test(query);
+}
+
+/** Widened caps for a set question; a lookup, or a caller's own wider budget, passes through. */
+export function widenForEnumeration(query: string, budgets: ExploreBudgets): ExploreBudgets {
+  if (!asksForASet(query)) {
+    return budgets;
+  }
+  const widened: ExploreBudgets = {
+    ...budgets,
+    initialCandidates: Math.max(budgets.initialCandidates, 400),
+    perGroupLimit: Math.max(budgets.perGroupLimit, 60),
+    maxItems: Math.max(budgets.maxItems, 120),
+  };
+  const unchanged =
+    widened.initialCandidates === budgets.initialCandidates &&
+    widened.perGroupLimit === budgets.perGroupLimit &&
+    widened.maxItems === budgets.maxItems;
+  return unchanged ? budgets : widened;
+}
