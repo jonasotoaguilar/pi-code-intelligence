@@ -71,6 +71,11 @@ test("counts turns and separates direct from nested tool calls", () => {
   assert.equal(metrics.commandExecutions, 1);
   assert.equal(metrics.backendCalls, 1);
   assert.deepEqual(metrics.toolCallsByName, { grep: 1, edit: 1, bash: 1, read: 1, explore: 1 });
+  assert.deepEqual(
+    metrics.toolSequence,
+    ["grep", "edit", "bash", "read", "explore"],
+    "the order the calls started in, so a flow can be read and not guessed",
+  );
 });
 
 test("time to first edit is measured from the prompt to the first edit or write", () => {

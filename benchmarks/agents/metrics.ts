@@ -203,6 +203,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     reported: false,
   };
   const toolCallsByName: Record<string, number> = {};
+  const toolSequence: string[] = [];
   const filesRead = new Set<string>();
   const readCounts = { calls: 0, ranges: 0 };
   const fileCounts = { calls: 0, files: 0 };
@@ -224,6 +225,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       case "tool_execution_start": {
         const toolName = stringAt(record["toolName"]) ?? "unknown";
         toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
+        // Order matters for diagnosis: two arms can make the same number of calls and differ on
+        // whether they inspected the repository before editing or went straight to the write.
+        toolSequence.push(toolName);
         // Exploration quality is not how many times a file was opened but how many distinct files
         // were needed: two arms can both fail on turns and differ entirely on whether they read two
         // files or twenty. The path is whatever the tool was asked for, normalised to the worktree.
@@ -313,6 +317,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
     indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
+    toolSequence,
     filesRead: [...filesRead].sort(),
     argumentCounts: {
       reads: readCounts,

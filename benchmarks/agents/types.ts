@@ -296,6 +296,8 @@ export interface CellMetrics {
    */
   readonly indexPrepMs: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
+  /** Every direct tool call in the order it started, so a flow can be read and not guessed. */
+  readonly toolSequence: readonly string[];
   /**
    * Distinct repository-relative paths the cell named in a tool call, sorted. Exploration quality is
    * the difference between reading two files and reading twenty, which no per-tool count shows.

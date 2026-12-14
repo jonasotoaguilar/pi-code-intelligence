@@ -208,6 +208,7 @@ function emptyMetrics(): CellMetrics {
     wallTimeMs: 0,
     indexPrepMs: 0,
     toolCallsByName: {},
+    toolSequence: [],
     usage: {
       input: 0,
       output: 0,
