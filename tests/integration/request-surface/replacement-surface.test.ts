@@ -38,8 +38,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
-import { GREP_ENRICHMENT_DESCRIPTION_SUFFIX } from "../../../contracts/tools.ts";
 import { BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
+import { GREP_PROMPT_SNIPPET } from "../../../lib/pi/tools/grep.ts";
 import {
   childEnvironment,
   findHost,
@@ -300,13 +300,16 @@ function assertPackageEdit(request: HostRequest): void {
   );
 }
 
-/** Requirement 2, `grep`: the schema is the host's, so the shipped sentence is the marker. */
+/**
+ * Requirement 2, `grep`: the declared schema and description are the host's own now, so the marker
+ * is the snippet this package writes into the `<tools>` section.
+ */
 function assertPackageGrep(request: HostRequest): void {
   const grep = named(request, "grep");
   assert.ok(grep !== undefined, "grep is declared");
   assert.ok(
-    grep.description.includes(GREP_ENRICHMENT_DESCRIPTION_SUFFIX.trim()),
-    `the declared grep is this package's: ${grep.description}`,
+    request.systemPrompt.includes(`- grep: ${GREP_PROMPT_SNIPPET}`),
+    "the declared grep carries this package's snippet",
   );
 }
 
@@ -464,9 +467,9 @@ test("negative control: without this package the four names are the host's own t
     "the host's own edit is the native parameter set, with no `files`",
   );
   assert.equal(
-    grep.description.includes(GREP_ENRICHMENT_DESCRIPTION_SUFFIX.trim()),
+    request.systemPrompt.includes(`- grep: ${GREP_PROMPT_SNIPPET}`),
     false,
-    `the host's own grep carries no enrichment sentence: ${grep.description}`,
+    `the host's own grep carries its own snippet, not this package's: ${grep.description}`,
   );
   assert.equal(
     request.systemPrompt.includes(HOST_BASH_SNIPPET),

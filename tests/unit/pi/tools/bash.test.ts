@@ -424,7 +424,7 @@ describe("the shipped bash guidance names no tool", () => {
     for (const guideline of BASH_PROMPT_GUIDELINES) {
       assert.match(guideline, /\bbash\b/, `the bullet names the tool it belongs to: ${guideline}`);
     }
-    assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "S7: at most three bullets");
+    assert.ok(BASH_PROMPT_GUIDELINES.length <= 2, "at most two short bullets");
     const all = BASH_PROMPT_GUIDELINES.join("\n");
     for (const command of ["cat", "sed", "rg"]) {
       assert.match(all, new RegExp(`\\b${command}\\b`), `the anti-pattern command ${command} is named`);

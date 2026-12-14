@@ -5,7 +5,6 @@ import { describe, test } from "node:test";
 import {
   EDIT_BATCH_MAX_BYTES,
   EDIT_BATCH_MAX_FILES,
-  EDIT_MULTIFILE_DESCRIPTION_SUFFIX,
   EDIT_PROMPT_GUIDELINES,
   EDIT_PROMPT_SNIPPET,
   editBatchPartialNotice,
@@ -46,16 +45,30 @@ const WITHDRAWN = [
 describe("edit contract", () => {
   test("the prompt metadata names edit and keeps the host's own two rules", () => {
     assert.match(EDIT_PROMPT_SNIPPET.toLowerCase(), /\bedit\b/);
-    assert.ok(EDIT_PROMPT_GUIDELINES.length > 0 && EDIT_PROMPT_GUIDELINES.length <= 3, "S7: one to three bullets");
+    assert.ok(EDIT_PROMPT_GUIDELINES.length > 0 && EDIT_PROMPT_GUIDELINES.length <= 2, "at most two short bullets");
     for (const guideline of EDIT_PROMPT_GUIDELINES) {
       assert.match(guideline.toLowerCase(), /\bedit\b/, guideline);
     }
   });
 
-  test("the description sentence names the multifile capability and the non-atomic contract", () => {
-    assert.ok(EDIT_MULTIFILE_DESCRIPTION_SUFFIX.includes("`files`"), EDIT_MULTIFILE_DESCRIPTION_SUFFIX);
-    assert.match(EDIT_MULTIFILE_DESCRIPTION_SUFFIX, /not applied atomically/);
-    assert.ok(editSection().includes(EDIT_MULTIFILE_DESCRIPTION_SUFFIX), "the contract quotes the shipped sentence");
+  test("the description is the host's own and the capabilities ride in prompt metadata", () => {
+    const section = editSection();
+    assert.match(section, /the host's own description, byte for byte/);
+    assert.equal(section.includes("Also edits several files in one call"), false, "the description sentence is gone");
+    assert.match(EDIT_PROMPT_SNIPPET, /`files`/);
+    assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
+  });
+
+  test("the compact item schema moves validation into the handler and names its refusals", () => {
+    const section = editSection();
+    assert.match(section, /`files` is a compact array of `{}` items with `minItems: 1`/);
+    for (const message of [
+      'edit: "files" item 2 must be an object with a string "path".',
+      'edit: "files" item 2 must carry a non-empty "edits" array.',
+      'edit: "files" item 2 edit 1 must be an object with string "oldText" and "newText".',
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the refusal: ${message}`);
+    }
   });
 
   test("both bounds are named once and stated the same way everywhere", () => {

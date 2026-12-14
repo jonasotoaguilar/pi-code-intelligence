@@ -18,7 +18,6 @@ import {
   READ_BATCH_AND_PATH_MESSAGE,
   READ_BATCH_REQUIRED_MESSAGE,
   READ_REPLACEMENT_TOOL_NAME,
-  READ_SELECTOR_DESCRIPTION_SUFFIX,
   registerReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
@@ -240,7 +239,7 @@ describe("the plain read is the host's own contract", () => {
     assert.match(String(ourPath.description), /single-file read/);
     assert.match(String(ourPath.description), /reads/);
     assert.deepEqual(tool.outputSchema, native.outputSchema);
-    assert.equal(tool.description, `${native.description} ${READ_SELECTOR_DESCRIPTION_SUFFIX}`);
+    assert.equal(tool.description, native.description, "the description is the host's own, byte for byte");
   });
 
   /**
@@ -269,6 +268,9 @@ describe("the plain read is the host's own contract", () => {
     const ours = tool.parameters as never;
     assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt" }] }), true);
     assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails validation");
+    // The item schema is compact and the handler owns item validation: malformed items reach it.
+    assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt", section: 7 }] }), true);
+    assert.equal(Value.Check(ours, { reads: ["not an object"] }), true);
     // Both forms in one call is admitted by the schema and refused by the handler, by name.
     const both = { path: "sample.txt", reads: [{ path: "sample.txt" }] };
     assert.equal(Value.Check(ours, both), true);
@@ -287,7 +289,7 @@ describe("the plain read is the host's own contract", () => {
     assert.match(snippet.toLowerCase(), /\bread\b/);
     const guidelines = tool.promptGuidelines ?? [];
     assert.ok(guidelines.length > 0, "the declaration carries guidelines");
-    assert.ok(guidelines.length <= 3, "S7: at most three bullets per tool");
+    assert.ok(guidelines.length <= 2, "the prompt metadata is at most two short bullets per tool");
     for (const guideline of guidelines) {
       assert.match(guideline.toLowerCase(), /\bread\b/, `the bullet names the tool: ${guideline}`);
     }

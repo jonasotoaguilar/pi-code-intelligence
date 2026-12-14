@@ -292,3 +292,44 @@ describe("the batch form is validated before anything is read", () => {
     );
   });
 });
+
+describe("malformed batch items are refused by name", () => {
+  test("a non-object item or one without a string path names the item", async () => {
+    const cases: Array<[string, unknown, string]> = [
+      ["a string item", ["alpha.txt"], 'read: "reads" item 1 must be an object with a string "path".'],
+      ["a null item", [null], 'read: "reads" item 1 must be an object with a string "path".'],
+      ["a missing path", [{ offset: 2 }], 'read: "reads" item 1 must be an object with a string "path".'],
+      ["a numeric path", [{ path: 7 }], 'read: "reads" item 1 must be an object with a string "path".'],
+      [
+        "a malformed second item",
+        [{ path: "alpha.txt" }, { path: false }],
+        'read: "reads" item 2 must be an object with a string "path".'],
+    ];
+    for (const [label, reads, expected] of cases) {
+      assert.equal(
+        await rejection(harness(), { reads } as unknown as ReadReplacementInput),
+        expected,
+        label,
+      );
+    }
+  });
+
+  test("a selector or paging field of the wrong type names the field", async () => {
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ["section number", { path: "sample.txt", section: 2 }, 'read: "reads" item 1: "section" must be a non-empty string.'],
+      ["section empty", { path: "sample.txt", section: "" }, 'read: "reads" item 1: "section" must be a non-empty string.'],
+      ["key number", { path: "sample.txt", key: 2 }, 'read: "reads" item 1: "key" must be a string.'],
+      ["symbol number", { path: "sample.txt", symbol: 2 }, 'read: "reads" item 1: "symbol" must be a non-empty string.'],
+      ["symbol empty", { path: "sample.txt", symbol: "" }, 'read: "reads" item 1: "symbol" must be a non-empty string.'],
+      ["offset string", { path: "sample.txt", offset: "2" }, 'read: "reads" item 1: "offset" must be a number.'],
+      ["limit string", { path: "sample.txt", limit: "1" }, 'read: "reads" item 1: "limit" must be a number.'],
+    ];
+    for (const [label, item, expected] of cases) {
+      assert.equal(
+        await rejection(harness(), { reads: [item] } as unknown as ReadReplacementInput),
+        expected,
+        label,
+      );
+    }
+  });
+});

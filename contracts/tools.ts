@@ -226,9 +226,6 @@ export const GREP_ENRICHMENT_MAX_TESTS = 2;
  * The one sentence added to the host's own description: it states the rule the tool applies, so the
  * bound is visible before a call is made and never discovered by trial.
  */
-export const GREP_ENRICHMENT_DESCRIPTION_SUFFIX =
-  ` With one identifier as \`pattern\` and at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches, ` +
-  "each matched symbol also reports its definition, callers and referencing tests.";
 
 /** Printed when a bound or a provider state keeps the answer at plain matches. */
 export const GREP_ENRICHMENT_SKIPPED_NOTE = "use `explore` for the definition, callers and tests of one symbol";
@@ -314,7 +311,7 @@ export function bashDefinitionLine(input: {
  * lines plus the space that joins each to the host's own words are {@link
  * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most, and a test enforces the number.
  */
-export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 420;
+export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 256;
 
 /**
  * `bash` is the host's snippet subject, not its description: "Execute bash commands (ls, grep,
@@ -333,15 +330,15 @@ export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 420;
  * declared.
  */
 export const BASH_DESCRIPTION_LINE =
-  "Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg.";
+  "Prefer the dedicated file tools this session declares over cat, sed or rg.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =
-  "Use it to locate files by name pattern; to search their contents use `grep`, which returns matching lines with file paths and line numbers.";
+  "Use it for files by name; use `grep` for content with file paths and line numbers.";
 
 /** The same for `ls`: a directory listing is not a content answer. */
 export const LS_DESCRIPTION_LINE =
-  "Use it to see a directory's entries; to search file contents use `grep`, which returns matching lines with file paths and line numbers.";
+  "Use it for directory entries; use `grep` for content with file paths and line numbers.";
 
 /** The three tools, and the one line each gains. No other tool is rewritten by this seam. */
 export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({

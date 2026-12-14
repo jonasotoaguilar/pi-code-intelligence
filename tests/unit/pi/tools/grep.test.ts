@@ -227,11 +227,10 @@ describe("grep replacement: registration and surface", () => {
     assert.equal(typeof tool?.promptSnippet, "string");
     assert.ok((tool?.promptSnippet ?? "").toLowerCase().includes("grep"), "the snippet names the tool");
     const guidelines = tool?.promptGuidelines ?? [];
-    assert.ok(guidelines.length >= 1, "at least one guideline bullet is declared");
-    assert.ok(
-      guidelines.some((line) => line.includes("grep")),
-      "a guideline bullet names the tool explicitly",
-    );
+    assert.ok(guidelines.length >= 1 && guidelines.length <= 2, "at most two short bullets are declared");
+    for (const line of guidelines) {
+      assert.match(line.toLowerCase(), /\bgrep\b/, `a guideline bullet names the tool explicitly: ${line}`);
+    }
     assert.notEqual(tool?.promptSnippet, native.promptSnippet, "the snippet is ours, not an inherited one");
     assert.deepEqual(tool?.parameters.required, ["pattern"]);
     // The familiar input stays: every field the host publishes is accepted, none is invented.
@@ -241,9 +240,7 @@ describe("grep replacement: registration and surface", () => {
         `the host's ${field} parameter stays available`,
       );
     }
-    assert.match(tool?.description ?? "", /at most 100 matches/);
-    assert.match(tool?.description ?? "", /definition, callers and referencing tests/);
-    assert.doesNotMatch(tool?.description ?? "", /explore/);
+    assert.equal(tool?.description, native.description, "the description is the host's own, byte for byte");
   });
 });
 

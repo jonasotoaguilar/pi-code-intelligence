@@ -32,7 +32,7 @@ import {
   type ReadToolDetails,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import Type, { type Static } from "typebox";
+import Type from "typebox";
 
 import type { Evidence, EvidenceOutcome, ExtractedUnit, ExtractionState } from "../../../contracts/evidence.ts";
 import type { KnowledgeProvider, StructuralProvider } from "../../../contracts/ports.ts";
@@ -70,22 +70,17 @@ export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range 
 
 export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each item is a `path` and at most one selector.";
 
-/** The one sentence added to the host's own description; the native text stays byte-identical. */
-export const READ_SELECTOR_DESCRIPTION_SUFFIX =
-  "Also reads a Markdown `section`, config `key`, `symbol` definition range, or several files via `reads`.";
-
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
 export const READ_PROMPT_SNIPPET =
-  "Read files with read: a range, `reads` for several files in one call, one Markdown `section`, " +
-  "configuration `key` or `symbol` definition";
+  "Read files with read: ranges, `reads`, `section`, `key` or `symbol`";
 
-/** At most three bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
+/** At most two short bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Use read `reads` for several files or ranges in one call; `symbol`, `section` or `key` select one unit.",
+  "Use read `reads` for several files; `symbol`, `section` or `key` selects one.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -175,33 +170,35 @@ const readPathProperty = Type.Unsafe({
     `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a single-file read; use \`reads\` for a batch.`,
 });
 
-/**
- * One item of a batch: a path and at most one selector for it. The item carries no descriptions:
- * the root properties above already document every field, and the same sentences serialised twice
- * are paid on every request of every turn whether a batch is used or not (measured: 6.3 KB of
- * declared tools against the host's 3.3 KB).
- */
-const readItemParameters = {
-  path: Type.Unsafe<string>({ ...nativeRead.parameters.properties.path, description: undefined }),
-  offset: Type.Optional(Type.Unsafe<number>({ ...nativeRead.parameters.properties.offset, description: undefined })),
-  limit: Type.Optional(Type.Unsafe<number>({ ...nativeRead.parameters.properties.limit, description: undefined })),
-  section: Type.Optional(Type.String({ minLength: 1 })),
-  // Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
-  key: Type.Optional(Type.String()),
-  symbol: Type.Optional(Type.String({ minLength: 1 })),
-} as const;
+const readSectionParameter = Type.String({ minLength: 1 });
+// Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
+const readKeyParameter = Type.String();
+const readSymbolParameter = Type.String({ minLength: 1 });
 
-export const ReadBatchItemSchema = Type.Object(readItemParameters);
-export type ReadBatchItem = Static<typeof ReadBatchItemSchema>;
+/**
+ * One item of a batch: a path and at most one selector for it. The declared item is compact on
+ * purpose — every item schema repeats bytes on every request of every turn whether a batch is used
+ * or not — and the handler validates each item before anything is read.
+ */
+export const ReadBatchItemSchema = Type.Any();
+
+export interface ReadBatchItem {
+  readonly path: string;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly section?: string;
+  readonly key?: string;
+  readonly symbol?: string;
+}
 
 const readParameters = {
   /** Optional in the schema, required by the single-file form and enforced by the handler below. */
   path: Type.Optional(readPathProperty),
   offset: nativeRead.parameters.properties.offset,
   limit: nativeRead.parameters.properties.limit,
-  section: readItemParameters.section,
-  key: readItemParameters.key,
-  symbol: readItemParameters.symbol,
+  section: readSectionParameter,
+  key: readKeyParameter,
+  symbol: readSymbolParameter,
   reads: Type.Optional(
     Type.Array(ReadBatchItemSchema, { minItems: 1, description: READ_READS_PARAMETER_DESCRIPTION }),
   ),
@@ -1094,6 +1091,57 @@ function rangeOf(details: ReadReplacementDetails): { readonly startLine?: number
   };
 }
 
+/** A batch item with no place to read: the schema no longer rejects it, so the handler does. */
+function readBatchItemShapeMessage(index: number): string {
+  return `read: "reads" item ${String(index)} must be an object with a string "path".`;
+}
+
+/** A field of an item that is present with the wrong type. */
+function readBatchItemFieldMessage(index: number, field: string, expected: string): string {
+  return `read: "reads" item ${String(index)}: "${field}" must be ${expected}.`;
+}
+
+/**
+ * Validates every batch item before anything is read, mirroring what the removed nested object
+ * schema enforced: an object with a string `path`, a number for paging, and strings for selectors;
+ * `section` and `symbol` are non-empty, while `key` admits `""`. Selector conflicts stay an item's
+ * own named refusal inside the batch.
+ */
+function validateReadBatchItems(batch: readonly unknown[]): void {
+  for (const [position, item] of batch.entries()) {
+    const index = position + 1;
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(readBatchItemShapeMessage(index));
+    }
+    const record = item as Record<string, unknown>;
+    if (typeof record["path"] !== "string") {
+      throw new Error(readBatchItemShapeMessage(index));
+    }
+    const fields: readonly (readonly [string, "number" | "string" | "non-empty string"])[] = [
+      ["offset", "number"],
+      ["limit", "number"],
+      ["section", "non-empty string"],
+      ["key", "string"],
+      ["symbol", "non-empty string"],
+    ];
+    for (const [field, expected] of fields) {
+      const value = record[field];
+      if (value === undefined) {
+        continue;
+      }
+      const valid =
+        expected === "number"
+          ? typeof value === "number"
+          : expected === "string"
+            ? typeof value === "string"
+            : typeof value === "string" && value.length > 0;
+      if (!valid) {
+        throw new Error(readBatchItemFieldMessage(index, field, `a ${expected}`));
+      }
+    }
+  }
+}
+
 /** The host's own execute signature, so nothing here re-states its callback or result types. */
 type ReadExecute = NonNullable<
   ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"]
@@ -1327,6 +1375,7 @@ export function createReadReplacementTool(
       if (batch.length > READ_BATCH_MAX_ITEMS) {
         throw new Error(readBatchTooManyMessage());
       }
+      validateReadBatchItems(batch);
       const blocks: string[] = [];
       const items: ReadBatchItemDetails[] = [];
       let used = 0;
@@ -1365,7 +1414,7 @@ export function createReadReplacementTool(
 
   const definition = {
     ...nativeRead,
-    description: `${nativeRead.description} ${READ_SELECTOR_DESCRIPTION_SUFFIX}`,
+    description: nativeRead.description,
     promptSnippet: READ_PROMPT_SNIPPET,
     promptGuidelines: [...READ_PROMPT_GUIDELINES],
     parameters: ReadReplacementInputSchema,

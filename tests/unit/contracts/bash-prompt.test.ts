@@ -52,9 +52,9 @@ describe("bash prompt metadata: the snippet is ours and names bash", () => {
 });
 
 describe("bash prompt metadata: guidelines name bash and nothing else", () => {
-  test("one to three bullets, each naming bash (S7)", () => {
+  test("at most two short bullets, each naming bash", () => {
     assert.ok(BASH_PROMPT_GUIDELINES.length > 0, "the declaration carries guidelines");
-    assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "S7: at most three bullets per tool");
+    assert.ok(BASH_PROMPT_GUIDELINES.length <= 2, "at most two short bullets per tool");
     for (const guideline of BASH_PROMPT_GUIDELINES) {
       assert.match(guideline, /\bbash\b/, `the bullet names the tool: ${guideline}`);
     }

@@ -34,7 +34,6 @@ import type { RequestContext } from "../../../contracts/workspace.ts";
 import {
   GREP_ENRICHMENT_BLOCK_END,
   GREP_ENRICHMENT_BLOCK_START,
-  GREP_ENRICHMENT_DESCRIPTION_SUFFIX,
   GREP_ENRICHMENT_MAX_CALLERS,
   GREP_ENRICHMENT_MAX_HITS,
   GREP_ENRICHMENT_MAX_SYMBOLS,
@@ -60,13 +59,12 @@ export const GREP_REPLACEMENT_TOOL_NAME = GREP_TOOL_NAME;
  * replaced tool's metadata: without these two the tool would be dropped from the `<tools>` list.
  */
 export const GREP_PROMPT_SNIPPET =
-  "Search contents with grep (respects .gitignore); an identifier pattern also reports each matched " +
-  "symbol's definition, callers and tests";
+  "Search with grep (respects .gitignore); an identifier adds definition, callers and tests";
 
-/** At most three bullets, each naming the tool (S7). */
+/** At most two short bullets, each naming the tool (S7). */
 export const GREP_PROMPT_GUIDELINES: readonly string[] = [
-  "Call grep with one identifier as `pattern` for matches plus that symbol's definition, callers and tests.",
-  "Use grep for a pattern, not for impact, a complete caller set or a request flow.",
+  "Use grep with one identifier `pattern` for matches and its definition, callers and tests.",
+  "Use grep for a pattern, not impact, complete caller sets or request flow.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge: schema and renderers. */
@@ -505,7 +503,7 @@ export function createGrepReplacementTool(
 
   return {
     ...nativeGrep,
-    description: `${nativeGrep.description} ${GREP_ENRICHMENT_DESCRIPTION_SUFFIX}`,
+    description: nativeGrep.description,
     promptSnippet: GREP_PROMPT_SNIPPET,
     promptGuidelines: [...GREP_PROMPT_GUIDELINES],
     parameters: GrepReplacementInputSchema,

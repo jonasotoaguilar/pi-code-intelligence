@@ -56,18 +56,17 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
  * `bash` is for. It names no other tool, so it is the same line in every session and cannot advertise
  * a tool the model does not have.
  */
-export const BASH_PROMPT_SNIPPET = "Run programs and shell commands with bash";
+export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * At most three bullets (S7), each naming `bash`, and none naming another tool: the replacement for a
- * shell command is "the dedicated file tools this session declares", a class the text does not have
- * to enumerate and cannot get wrong. The anti-patterns are named as the shell commands they are, and
- * the host's own `PI_*` rule is restated rather than dropped.
+ * At most two short bullets (S7), each naming `bash`, and none naming another tool: the replacement
+ * for a shell command is "the dedicated file tools this session declares", a class the text does not
+ * have to enumerate and cannot get wrong. The anti-patterns are named as the shell commands they
+ * are, and the host's own `PI_*` rule is restated rather than dropped.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git and scripts. For viewing, searching and changing files, prefer the dedicated file tools this session declares over shell commands such as cat, sed, head, tail, rg or sed -i.",
-  "Reach for those bash shell commands only when no declared tool can answer, for example to compose a pipeline or to chain several steps in one call.",
-  "You can use bash to inspect PI_* environment variables for current model and session details.",
+  "Use bash for builds, tests, Git, pipelines and scripts; for viewing, searching or changing files prefer the dedicated file tools this session declares over shell commands such as cat, sed or rg.",
+  "Use bash to inspect PI_* environment variables for current model and session details.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */

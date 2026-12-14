@@ -22,7 +22,6 @@ import {
   EDIT_BATCH_MAX_BYTES,
   EDIT_BATCH_MAX_FILES,
   EDIT_BATCH_REQUIRED_MESSAGE,
-  EDIT_MULTIFILE_DESCRIPTION_SUFFIX,
   EDIT_PROMPT_GUIDELINES,
   EDIT_PROMPT_SNIPPET,
   EDIT_REPLACEMENT_TOOL_NAME,
@@ -139,7 +138,7 @@ describe("a call that names a path is the host's own edit", () => {
     const ours = harness();
     const theirs = native(process.cwd());
     assert.equal(ours.name, EDIT_REPLACEMENT_TOOL_NAME);
-    assert.equal(ours.description, `${theirs.description} ${EDIT_MULTIFILE_DESCRIPTION_SUFFIX}`);
+    assert.equal(ours.description, theirs.description, "the description is the host's own, byte for byte");
     assert.deepEqual(ours.outputSchema, theirs.outputSchema);
     assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "path"]);
     // The native properties are the host's own objects: each keeps the host's type and its own
@@ -173,6 +172,9 @@ describe("a call that names a path is the host's own edit", () => {
     // The batch form is the only form that admits `files`, and an empty batch is still refused.
     assert.equal(Value.Check(ours, { files: [{ path: "a.txt", edits: edit }] }), true);
     assert.equal(Value.Check(ours, { files: [] }), false);
+    // The item schema is compact and the handler owns item validation: malformed items reach it.
+    assert.equal(Value.Check(ours, { files: [{ path: "a.txt", edits: [] }] }), true);
+    assert.equal(Value.Check(ours, { files: ["not an object"] }), true);
     // A call without a path and without files is refused by the handler, not by the schema.
     assert.equal(await rejection(tool, {}, root), EDIT_BATCH_REQUIRED_MESSAGE);
     assert.equal(await rejection(tool, { edits: edit }, root), EDIT_BATCH_REQUIRED_MESSAGE);
@@ -357,6 +359,56 @@ describe("one call edits several files", () => {
     assert.equal(await rejection(harness(), params, root), EDIT_BATCH_AND_EDITS_MESSAGE);
     await assert.rejects(call(harness(), params, root));
     assert.equal(read(root, "a.txt"), "OLD\n");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* malformed batch items: the handler refuses them before any file is touched  */
+/* -------------------------------------------------------------------------- */
+
+describe("malformed batch items are refused by name", () => {
+  test("every malformed file item is refused and no byte changes", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    const before = bytesOf(root, "alpha.txt");
+    const beforeHash = digest(root, "alpha.txt");
+    const edit = [{ oldText: "ALPHA", newText: "alpha" }];
+    const shape = 'edit: "files" item 1 must be an object with a string "path".';
+    const edits = 'edit: "files" item 1 must carry a non-empty "edits" array.';
+    const entry = 'edit: "files" item 1 edit 1 must be an object with string "oldText" and "newText".';
+    const cases: Array<[string, EditReplacementInput, string]> = [
+      ["a string file", { files: ["alpha.txt"] } as unknown as EditReplacementInput, shape],
+      ["a null file", { files: [null] } as unknown as EditReplacementInput, shape],
+      ["a missing path", { files: [{ edits: edit }] } as unknown as EditReplacementInput, shape],
+      ["a numeric path", { files: [{ path: 7, edits: edit }] } as unknown as EditReplacementInput, shape],
+      ["missing edits", { files: [{ path: "alpha.txt" }] } as unknown as EditReplacementInput, edits],
+      ["empty edits", { files: [{ path: "alpha.txt", edits: [] }] } as unknown as EditReplacementInput, edits],
+      ["edits not an array", { files: [{ path: "alpha.txt", edits: "x" }] } as unknown as EditReplacementInput, edits],
+      ["edit entry null", { files: [{ path: "alpha.txt", edits: [null] }] } as unknown as EditReplacementInput, entry],
+      ["edit entry missing newText", { files: [{ path: "alpha.txt", edits: [{ oldText: "ALPHA" }] }] } as unknown as EditReplacementInput, entry],
+      ["edit entry wrong type", { files: [{ path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: 1 }] }] } as unknown as EditReplacementInput, entry],
+    ];
+    for (const [label, params, expected] of cases) {
+      assert.equal(await rejection(harness(), params, root), expected, label);
+      assert.equal(bytesOf(root, "alpha.txt").equals(before), true, `${label} left the bytes as they were`);
+      assert.equal(digest(root, "alpha.txt"), beforeHash, `${label} left the content hash as it was`);
+    }
+  });
+
+  test("a malformed item after a valid one prevents that valid edit", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    const params = {
+      files: [
+        { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+        { path: "beta.txt", edits: [] },
+      ],
+    } as EditReplacementInput;
+    assert.equal(
+      await rejection(harness(), params, root),
+      'edit: "files" item 2 must carry a non-empty "edits" array.',
+    );
+    assert.equal(read(root, "alpha.txt"), "ALPHA\n", "no file was touched");
   });
 });
 
@@ -644,7 +696,7 @@ describe("edit prompt metadata", () => {
   });
 
   test("every guideline names edit and the host's own two rules are restated", () => {
-    assert.ok(EDIT_PROMPT_GUIDELINES.length > 0 && EDIT_PROMPT_GUIDELINES.length <= 3, "S7: one to three bullets");
+    assert.ok(EDIT_PROMPT_GUIDELINES.length > 0 && EDIT_PROMPT_GUIDELINES.length <= 2, "at most two short bullets");
     for (const guideline of EDIT_PROMPT_GUIDELINES) {
       assert.match(guideline.toLowerCase(), /\bedit\b/, guideline);
     }
@@ -654,9 +706,9 @@ describe("edit prompt metadata", () => {
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 
-  test("the description states that the files are not applied atomically", () => {
-    assert.match(EDIT_MULTIFILE_DESCRIPTION_SUFFIX, /not\s+applied atomically/);
-    assert.match(EDIT_MULTIFILE_DESCRIPTION_SUFFIX, /`files`/);
+  test("the guidelines state that the files are not applied atomically", () => {
+    assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
+    assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /`files`/);
   });
 });
 

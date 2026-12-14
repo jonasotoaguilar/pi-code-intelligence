@@ -138,7 +138,7 @@ Strategy: native-compatible **replacement** (same name, same contract), register
 
 **A call that names only `path` is the host's own read.** The replacement delegates to the host's own `createReadToolDefinition` and returns that result object as it is, so text, images, binary handling, `offset`/`limit` semantics, truncation and paging notices, `details`, `structuredContent`, the output schema and every error string are the host's (A-02). One arm changes only the model-facing text: with `features.augmentation` on, the text may gain one delimited annotation block after the host's bytes, while the native `structuredContent` stays the host's, and with the arm off the result object is the host's own.
 
-Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`; `offset` and `limit` are the host's own property objects, `path` is the host's object with one sentence added to its description ("Path to the file to read (relative or absolute) Required for a single-file read; name the paths inside `reads` items for a batch."), and `section`, `key`, `symbol` and `reads` are ours. **Nothing is composed at the root — no `oneOf`, `anyOf`, `allOf`, `not` or `enum`** — the conversion behaviour below is a source-cited description of the pinned host, not a pinned claim: Anthropic's non-strict rebuild keeps only `type`, `properties`, `required`, `additionalProperties`, `$schema`, `$defs` and `definitions` (`packages/ai/src/api/anthropic-messages.ts:1833-1842`), the OpenAI transports send `parameters` as given in non-strict mode (`api/openai-responses-shared.ts:510`), while with strict sampling set to `require` the host refuses locally instead (`Tool "read" requires JSON-schema constrained sampling, but oneOf schemas are unsupported`, `api/constrained-sampling.ts:60-64`), and the Google routes keep `oneOf`/`anyOf`/`not` (`api/google-shared.ts:461-481`). A root union is therefore not portable, so the form rule lives in the handler.
+Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`; `offset` and `limit` are the host's own property objects, `path` is the host's object with one sentence added to its description ("Path to the file to read (relative or absolute) Required for a single-file read; name the paths inside `reads` items for a batch."), and `section`, `key`, `symbol` and `reads` are ours. `reads` is a compact array of `{}` items with `minItems: 1` and the short description; item validation is the handler's: each item must be an object with a string `path`, `offset` and `limit` numbers, and string selectors (`section` and `symbol` non-empty, `key` may be `""`). A malformed item refuses the call before anything is read: `read: "reads" item 2 must be an object with a string "path".` or `read: "reads" item 2: "section" must be a non-empty string.` **Nothing is composed at the root — no `oneOf`, `anyOf`, `allOf`, `not` or `enum`** — the conversion behaviour below is a source-cited description of the pinned host, not a pinned claim: Anthropic's non-strict rebuild keeps only `type`, `properties`, `required`, `additionalProperties`, `$schema`, `$defs` and `definitions` (`packages/ai/src/api/anthropic-messages.ts:1833-1842`), the OpenAI transports send `parameters` as given in non-strict mode (`api/openai-responses-shared.ts:510`), while with strict sampling set to `require` the host refuses locally instead (`Tool "read" requires JSON-schema constrained sampling, but oneOf schemas are unsupported`, `api/constrained-sampling.ts:60-64`), and the Google routes keep `oneOf`/`anyOf`/`not` (`api/google-shared.ts:461-481`). A root union is therefore not portable, so the form rule lives in the handler.
 
 **A copy of a host property stays a schema object.** `read`'s `path` — and `edit`'s `path` and `edits` — are re-issued with one sentence added to the description, and the code builds each copy with `Type.Unsafe` before the optional modifier so the builder's marker is not serialised. No serialised key of the shipped schemas starts with `~`.
 
@@ -150,15 +150,14 @@ type ReadCall =
   | { reads: Array<{ path: string; offset?: number; limit?: number; section?: string; key?: string; symbol?: string }> };
 ```
 
-Description (shipped): the host's description plus one sentence — "Also reads a Markdown `section`, a configuration `key`, a `symbol`'s definition range, or several files/ranges in one call via `reads`."
+Description (shipped): the host's own description, byte for byte — no sentence is appended; the additions are advertised by the prompt metadata below.
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read files with read: a range, `reads` for several files in one call, one Markdown `section`, configuration `key` or `symbol` definition". Guidelines, at most three, each naming `read`, with the host's own rule restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read files with read: ranges, `reads`, `section`, `key` or `symbol`". Guidelines, at most two short bullets, each naming `read`, with the host's own rule restated first:
 
 - Use read instead of cat or sed.
-- Use read with `reads` to return several files or ranges in one call.
-- Use read `reads` for several files or ranges in one call; `symbol`, `section` or `key` select one unit.
+- Use read `reads` for several files; `symbol`, `section` or `key` selects one.
 
-A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes all three.
+A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes both bullets.
 
 #### `section` and `key` (documentation and configuration)
 
@@ -184,7 +183,7 @@ Every state is one entry and no state fabricates a range:
 
 #### `reads` (several files or ranges in one call)
 
-- `path`, `offset`, `limit`, `section`, `key` and `symbol` are the single-file form's fields, and each is refused beside `reads` instead of being dropped — `read: "section" and "reads" are mutually exclusive; name it inside each "reads" item, where it applies to that one read.` `reads` accepts 1 to 10 items, and more items are refused by name.
+- `path`, `offset`, `limit`, `section`, `key` and `symbol` are the single-file form's fields, and each is refused beside `reads` instead of being dropped — `read: "section" and "reads" are mutually exclusive; name it inside each "reads" item, where it applies to that one read.` `reads` accepts 1 to 10 items, and more items are refused by name. Each item is validated by the handler before anything is read: it must be an object with a string `path` and correctly typed optional fields, refused by name with the messages quoted above; an item carrying two selectors keeps its own per-item refusal in the result.
 - Each item is returned as its own delimited block `[read i/n: <targetLabel>]`, in the requested order, where a plain item's label is its path. A range keeps the native paging notice inside its block.
 - The call is bounded by `READ_BATCH_MAX_BYTES` (51 200 bytes, the host's own per-read bound). An item past the bound is not returned, the omitted items are reported `not-read`, and the result ends with the shipped notice `[read: the batch budget of 51200 bytes was reached after N of M items; the rest was not returned. Call read with a single path to read one of them.]`. The first item is returned even when its own block crosses the bound. One large item measured 51 283 bytes of result text with its header and the host's own paging notice, so the constant does not bound the result's text. Observed on the real host: with three items the second was read before being dropped and the third was not read.
 - An item that cannot be read is one entry, `[read i/n: <path> — not read: <message>]`, and the remaining items are still returned: one item never fails the call.
@@ -206,7 +205,10 @@ Strategy: native-compatible **replacement** (same name, same contract), register
 
 Parameters: the host's own objects, re-declared from its definition so names, descriptions and defaults cannot drift — `pattern` (required), `path`, `glob`, `ignoreCase`, `literal`, `context`, `limit`. The replacement adds none.
 
-Description (shipped): the host's description plus one sentence stating the bound — "When `pattern` is one identifier and there are at most 100 matches, each matched symbol also reports its definition, callers and referencing tests with line ranges; otherwise use `explore` for those."
+Description (shipped): the host's own description, byte for byte. The bound and the alternative are advertised by the prompt metadata: Snippet: "Search with grep (respects .gitignore); an identifier adds definition, callers and tests". Guidelines, at most two, each naming `grep`:
+
+- Use grep with one identifier `pattern` for matches and its definition, callers and tests.
+- Use grep for a pattern, not impact, complete caller sets or request flow.
 
 Structural block, delimited by `[Structural context — delimited: definition, callers and tests per matched symbol]` and `[End structural context]`: per matched symbol, its definition site, at most 3 callers and at most 2 test references, each as `path:startLine-endLine`. At most 3 symbols are enriched. A test reference is a static match in a test path, not coverage.
 
@@ -235,17 +237,16 @@ Strategy: native-compatible **replacement** under `integration.mode: "replacemen
 
 **`shellPath` is normalized the way the host normalizes it before it is used.** The host never hands the raw setting to `createBashToolDefinition` — `SettingsManager.getShellPath()` returns `shellPath ? normalizePath(shellPath) : shellPath` (`dist/core/settings-manager.js:784-786`) and only that value reaches the definition the host builds (`dist/core/agent-session.js:3126-3135`). The normalized value is not on the extension surface (`getSettings()` returns the raw merged settings), so this package replicates the host's own normalization exactly — `~` and `~/<rest>` expansion against the home directory, a Windows drive path, a `file://` URL, and nothing else, because the host resolves nothing else — and a real-host matrix pins the agreement for a tilde, an absolute path and an unset value in both configurations.
 
-Prompt snippet (shipped): `Run programs and shell commands with bash` — one line, under 80 bytes, naming `bash` and no other tool.
+Prompt snippet (shipped): `Run shell commands with bash` — one line, under 80 bytes, naming `bash` and no other tool.
 
-Prompt guidelines (shipped, three, each naming `bash`):
+Prompt guidelines (shipped, two short bullets, each naming `bash`):
 
-- Use bash for builds, tests, Git and scripts. For viewing, searching and changing files, prefer the dedicated file tools this session declares over shell commands such as cat, sed, head, tail, rg or sed -i.
-- Reach for those bash shell commands only when no declared tool can answer, for example to compose a pipeline or to chain several steps in one call.
-- You can use bash to inspect PI_* environment variables for current model and session details.
+- Use bash for builds, tests, Git, pipelines and scripts; for viewing, searching or changing files prefer the dedicated file tools this session declares over shell commands such as cat, sed or rg.
+- Use bash to inspect PI_* environment variables for current model and session details.
 
 A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that no shipped text contains any tool name as a whole word in any letter case. The list is `read`, `grep`, `edit`, `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The same rule is asserted on the real host in four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row, the guidelines and the description sentence are the same text and name nothing.
 
-Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg." The owned definition declares no sentence of its own: it is the seam's line, so the arm is the only condition on the text — with the arm off the owned `bash` description is the host's own words, byte for byte, and with it on the line is added exactly once. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
+Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Prefer the dedicated file tools this session declares over cat, sed or rg." The owned definition declares no sentence of its own: it is the seam's line, so the arm is the only condition on the text — with the arm off the owned `bash` description is the host's own words, byte for byte, and with it on the line is added exactly once. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
 
 **A native `bash` — the default — keeps the host's own description, plus one line while the arm is on and a carrier is admitted** (in `augmented` mode with the arm on but no admitted carrier the seam does not run and the declaration stays the host's), added through the loadout seam: see [the loadout seam's three lines](#the-loadout-seams-three-lines-t4-s2s10s12). Its schema, execution and result are the host's, as they always were.
 
@@ -273,9 +274,9 @@ The status note of the `read` section applies here too: documentation, not guara
 
 Strategy: native-compatible **replacement** (same name, same contract), registered only in `integration.mode: "replacement"` with `edit` in `integration.replaceTools`, and only when the pre-registration gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it.
 
-**A call that names `path` and `edits` is the host's own edit.** `path` and `edits` are the host's own schema objects with one sentence added to each description, `prepareArguments` and the renderers are spread from its definition, its description is the host's plus one sentence, the prompt text is declared here because a replacement inherits neither prompt field (below), and the call is handed to the host's own `execute`, so matching, fuzzy normalization, BOM and CRLF splicing, the diff, `details` (`EditToolDetails`) and its error strings are the host's. The addition is `files`.
+**A call that names `path` and `edits` is the host's own edit.** `path` and `edits` are the host's own schema objects with one sentence added to each description, `prepareArguments` and the renderers are spread from its definition, its description is the host's own, byte for byte, the prompt text is declared here because a replacement inherits neither prompt field (below), and the call is handed to the host's own `execute`, so matching, fuzzy normalization, BOM and CRLF splicing, the diff, `details` (`EditToolDetails`) and its error strings are the host's. The addition is `files`.
 
-Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`, carrying `path`, `edits` and `files`; `files` is an array of `{ path, edits }` items that reuse the host's own two objects, and at the top level `path` and `edits` are those same objects with one sentence added to each description. **Nothing is composed at the root**, for the reason the `read` section gives. **The two forms are exclusive in the handler**: `path` + `edits`, or `files`, with `path` and `edits` beside `files` each refused by name. An empty `files` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself. A call that carries `edits` without `path` is refused by this handler with `edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.`, which is this tool's own text rather than the host's missing-`path` message.
+Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`, carrying `path`, `edits` and `files`; at the top level `path` and `edits` are the host's own objects with one sentence added to each description, and `files` is a compact array of `{}` items with `minItems: 1` and the short description. Item validation is the handler's: each item must be an object with a string `path` and a non-empty `edits` array whose entries are objects with string `oldText` and `newText`; a malformed item refuses the call before any file is touched, with `edit: "files" item 2 must be an object with a string "path".`, `edit: "files" item 2 must carry a non-empty "edits" array.`, or `edit: "files" item 2 edit 1 must be an object with string "oldText" and "newText".` **Nothing is composed at the root**, for the reason the `read` section gives. **The two forms are exclusive in the handler**: `path` + `edits`, or `files`, with `path` and `edits` beside `files` each refused by name. An empty `files` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself. A call that carries `edits` without `path` is refused by this handler with `edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.`, which is this tool's own text rather than the host's missing-`path` message.
 
 ```ts
 type EditCall =
@@ -283,9 +284,9 @@ type EditCall =
   | { files: Array<{ path: string; edits: Array<{ oldText: string; newText: string }> }> };
 ```
 
-Description (shipped): the host's description plus one sentence — "Also edits several files in one call through `files`; not applied atomically."
+Description (shipped): the host's own description, byte for byte — no sentence is appended; the non-atomic contract and the `files` form are advertised by the prompt metadata and the result notice below.
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, several blocks in one file or several files in one call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, or several files in one call via `files`". Guidelines, at most two short bullets, each naming `edit`, with the host's own two rules restated first:
 
 - Use edit for targeted changes; batch one file's blocks in one call.
 - Use edit `files` for several files in one call (not atomic); each oldText must uniquely match.
@@ -316,11 +317,11 @@ Shipped text, verbatim:
 
 | Tool | The added line |
 |---|---|
-| `bash` | Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg. |
-| `find` | Use it to locate files by name pattern; to search their contents use `grep`, which returns matching lines with file paths and line numbers. |
-| `ls` | Use it to see a directory's entries; to search file contents use `grep`, which returns matching lines with file paths and line numbers. |
+| `bash` | Prefer the dedicated file tools this session declares over cat, sed or rg. |
+| `find` | Use it for files by name; use `grep` for content with file paths and line numbers. |
+| `ls` | Use it for directory entries; use `grep` for content with file paths and line numbers. |
 
-**Byte budget: 420 bytes at most across all three descriptions together** (`LOADOUT_DESCRIPTION_MAX_ADDED_BYTES`), counted as each line plus the one space that joins it to the host's words. As shipped the three add **415**: 139 for `bash`, 140 for `find`, 136 for `ls`. The number is a contract, not a note: a test recomputes it from the strings and fails when the total exceeds 420. Arm P measured a global prompt block as zero `explore` calls plus the only lost cell, so the addition is the part that has to be justified and counted — three lines is the ceiling, not a target.
+**Byte budget: 256 bytes at most across all three descriptions together** (`LOADOUT_DESCRIPTION_MAX_ADDED_BYTES`), counted as each line plus the one space that joins it to the host's words. As shipped the three add **245**: 75 for `bash`, 83 for `find`, 87 for `ls`. The number is a contract, not a note: a test recomputes it from the strings and fails when the total exceeds 256. Arm P measured a global prompt block as zero `explore` calls plus the only lost cell, so the addition is the part that has to be justified and counted — three lines is the ceiling, not a target.
 
 **Gate: `features.augmentation`** (default `false`). The arm already means "this package annotates the host's own tools for the model" — the delimited block on a `read` result and on a `bash` capture are the shipped half, these three lines the declaration half — so it is the same owner, the same measurement and the same switch, and it does not add a flag nobody can close. With the flag off the arm registers no carrier of its own and every hook it does reach returns no rewrite, so **the declaration of every tool this package does not own** is byte-identical to the host's and a default install gains no byte from the seam. An *owned* definition keeps its `prepareLoadout` hook in either arm (it is the hook that carries the seam when the arm is on), and with the arm off that hook answers with no `descriptions` map at all.
 
