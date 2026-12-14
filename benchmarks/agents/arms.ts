@@ -1,10 +1,18 @@
 import type { ConfigLayer } from "../../contracts/config.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
+import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmId } from "./types.ts";
 
 /**
  * The four gate arms from IMPLEMENTATION_PLAN §12. The only differences between arms are the
- * extension flags (`features.explore`, `features.recall`, `features.outputShaping`) and the tool
- * list; model, provider, reasoning, prompts and limits stay identical.
+ * extension flags (`features.explore`, `features.recall`, `features.outputShaping`), the tool list
+ * and, for the replacement arm below, the integration layer; model, provider, reasoning, prompts
+ * and limits stay identical.
+ *
+ * Three further lists live here and none of them is appended to {@link ARMS}, so the gate screen
+ * keeps its four arms and every recorded number keeps its meaning: the prompt arm
+ * ({@link PROMPT_ARMS}), the non-code K policies ({@link K_ARMS}) and the same-name replacement arm
+ * ({@link REPLACEMENT_ARMS}).
  *
  * Arm B's conventional CodeGraph tools are **not** part of this package. For the benchmark they are
  * supplied by `benchmarks/agents/extensions/codegraph-tools.ts`, a thin pass-through to the
@@ -169,6 +177,35 @@ const EXPLORE_PROMPTS: ArmDefinition = {
 
 export const PROMPT_ARMS: readonly ArmDefinition[] = [EXPLORE_PROMPTS];
 
+/**
+ * The arm that runs this package's **same-name surface**: the tool names are the host's own and the
+ * package answers them, so a cell can compare replacing against adding.
+ *
+ * It is named `R` and labelled separately because its tool list is identical to arm A's: a report
+ * that grouped arms by their `--tools` value would merge the baseline with the treatment. The
+ * features stay off, so the only difference from arm A is `integration.mode: "replacement"` with the
+ * three names the package implements as replacements, written into the same configuration layer as
+ * every other arm flag.
+ *
+ * It is deliberately outside {@link ARMS}: the gate screen is pinned to four arms, and appending a
+ * fifth would change every recorded B03 number. The `repos` suite plans it, and `--arms R` selects it.
+ */
+const REPLACEMENT: ArmDefinition = {
+  id: "R",
+  label: "replacement-surface",
+  summary:
+    "Arm A's native tool names, answered by this package's same-name grep, read and edit instead of " +
+    "the host's own, so replacing is measured against adding.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+export const REPLACEMENT_ARMS: readonly ArmDefinition[] = [REPLACEMENT];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -189,7 +226,9 @@ export const K_ARM_REFUSALS: readonly string[] = K_ARMS.filter(
 );
 
 export function armById(id: ArmId): ArmDefinition {
-  const arm = [...ARMS, ...PROMPT_ARMS, ...K_ARMS].find((candidate) => candidate.id === id);
+  const arm = [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].find(
+    (candidate) => candidate.id === id,
+  );
   if (arm === undefined) {
     throw new Error(`unknown arm ${id}`);
   }
@@ -214,16 +253,31 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     ...(arm.contentPolicy?.appliedBy === "config-key"
       ? { explore: { defaultContent: arm.contentPolicy.selector } }
       : {}),
+    // Only the replacement arm writes a mode: every other arm keeps the shipped `augmented`.
+    ...(arm.integration === undefined
+      ? {}
+      : { integration: { mode: arm.integration.mode, replaceTools: [...arm.integration.replaceTools] } }),
   };
 }
 
-/** Absolute `-e` entries: this package's extension plus any arm-specific external one. */
+/**
+ * Absolute `-e` entries: this package's extension, any arm-specific external one, and — for an arm
+ * that claims a same-name replacement — the benchmark's tool-ownership recorder.
+ *
+ * The recorder is appended from the claim rather than listed on the arm, so the two can never
+ * disagree: an arm that asks this package to own `read`/`grep`/`edit` is exactly the arm whose cells
+ * have to prove it did. It registers no tool and changes no result, and every other arm stays
+ * exactly the extension list it was recorded with.
+ */
 export function armExtensionPaths(
   arm: ArmDefinition,
   packageRoot: string,
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
   const paths = arm.extensions.map((extension) => `${packageRoot}/${extension}`);
+  if (arm.integration !== undefined) {
+    paths.push(`${packageRoot}/${TOOL_OWNER_RECORDER}`);
+  }
   const external = arm.externalProvider === undefined ? undefined : env[arm.externalProvider.envVar];
   if (external !== undefined && external.length > 0) {
     paths.push(external);

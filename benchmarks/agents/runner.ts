@@ -5,7 +5,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
-import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
+import { declaredTools, extractMetrics, withSessionStats, zeroArgumentCounts } from "./metrics.ts";
+import {
+  TOOL_OWNER_FILE,
+  TOOL_OWNER_OUT_ENV,
+  assessOwnership,
+  unknownOwnership,
+} from "./ownership.ts";
 import {
   DEFAULT_SUITE,
   SUITE_NAMES,
@@ -33,6 +39,7 @@ import type {
   PilotAggregate,
   PilotStop,
   RunPlan,
+  ToolOwnership,
   VerifierResult,
 } from "./types.ts";
 
@@ -64,6 +71,8 @@ import type {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(HERE, "..", "..");
+/** The entry point that registers the same-name replacements, as the host reports it. */
+const PACKAGE_EXTENSION_PATH = resolve(PACKAGE_ROOT, "extensions", "index.ts");
 
 const ATTEMPTS_FILE = "attempts.json";
 const AGGREGATE_FILE = "aggregate.json";
@@ -188,6 +197,7 @@ function emptyMetrics(): CellMetrics {
     commandExecutions: 0,
     timeToFirstEditMs: undefined,
     filesRead: [],
+    argumentCounts: zeroArgumentCounts(),
     wallTimeMs: 0,
     indexPrepMs: 0,
     toolCallsByName: {},
@@ -296,6 +306,19 @@ function readAnswerEvidence(worktree: string): AnswerEvidence | undefined {
   }
 }
 
+/**
+ * The tool inventory the benchmark's recorder wrote during the run, or `undefined` when it wrote
+ * nothing. A missing or unreadable record proves no ownership, so it is reported as `unknown`
+ * rather than repaired into the expected answer.
+ */
+function readToolOwnerRecord(agentDir: string): unknown | undefined {
+  try {
+    return JSON.parse(readFileSync(join(agentDir, TOOL_OWNER_FILE), "utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
@@ -311,6 +334,9 @@ async function runCell(
   let prepared: PreparedRun | undefined;
   let evidence: AnswerEvidence | undefined;
   let indexPrepMs = 0;
+  let ownership: ToolOwnership = unknownOwnership();
+  let ownershipChecked = false;
+  let ownershipFailures: readonly string[] | undefined;
 
   try {
     const refusedPolicy = unappliedPolicy(arm);
@@ -327,14 +353,21 @@ async function runCell(
         throw new Error(`CodeGraph index preparation failed: ${preparation.failure}`);
       }
     }
-    writeAgentConfig(prepared.agentDir, arm);
+    const agentDir = prepared.agentDir;
+    writeAgentConfig(agentDir, arm);
+    // The ownership recorder is loaded only for an arm that claims a replacement, so it is also
+    // told where to write only for that arm.
+    const ownershipRecord: Record<string, string> =
+      arm.integration === undefined ? {} : { [TOOL_OWNER_OUT_ENV]: join(agentDir, TOOL_OWNER_FILE) };
     // The prompt window opens after preparation; its duration is added back into the wall time.
     const promptAtMs = deps.now();
     const child = deps.launch({
       command: options.env[PI_BIN_ENV] ?? DEFAULT_PI_BIN,
-      args: rpcArguments(options, arm, prepared.agentDir),
+      args: rpcArguments(options, arm, agentDir),
       cwd: prepared.worktree,
-      env: childEnvironment(options.env),
+      // An arm that states an environment gets it, merged over the runner's own. Only the
+      // replacement arm states one, because registration is decided from the host's environment.
+      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
     });
 
     const records: ObservedRecord[] = [];
@@ -342,6 +375,15 @@ async function runCell(
     let limit: "turn-limit" | "wall-clock-limit" | undefined;
     let missingTools: readonly string[] | undefined;
     let toolsChecked = false;
+    const assessCellOwnership = (inventory: unknown): void => {
+      const assessment = assessOwnership(arm, inventory, PACKAGE_EXTENSION_PATH);
+      ownership = assessment.ownership;
+      ownershipChecked = true;
+      if (assessment.failures.length > 0) {
+        ownershipFailures = assessment.failures;
+        errors.push(...assessment.failures);
+      }
+    };
     let settled = false;
     let settleResolve: (() => void) | undefined;
     const settlePromise = new Promise<void>((resolveSettle) => {
@@ -362,6 +404,15 @@ async function runCell(
       // Pi drops a `--tools` name no extension registers and says nothing about it. The system
       // message is where the host declares what the model can really call, so a cell whose arm
       // declares a missing tool is aborted at once rather than measured as if the arm had run.
+      // The recorder writes at `before_agent_start`, which runs before this first message, so one
+      // read here decides who answered. A claimed replacement the record does not show is the
+      // defect the arm exists to catch: the cell would otherwise be recorded as a result.
+      if (record.type === "message_end" && !ownershipChecked) {
+        assessCellOwnership(readToolOwnerRecord(agentDir));
+        if (ownershipFailures !== undefined && !settled) {
+          child.send({ id: "abort-ownership", type: "abort" });
+        }
+      }
       if (record.type === "message_end" && !toolsChecked) {
         const declared = declaredTools(records);
         if (declared !== undefined) {
@@ -453,8 +504,13 @@ async function runCell(
       stats,
     );
     verifier = await deps.verify(task, prepared.worktree);
+    if (!ownershipChecked) {
+      // No message ever arrived, so nothing was read: a claiming arm is still judged on the record
+      // it should have written, instead of passing because the run failed for another reason.
+      assessCellOwnership(undefined);
+    }
     outcome =
-      missingTools !== undefined
+      missingTools !== undefined || ownershipFailures !== undefined
         ? "error"
         : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
@@ -488,6 +544,7 @@ async function runCell(
     outcome,
     metrics,
     verifier,
+    ownership,
     errors,
     ...(evidence === undefined ? {} : { evidence }),
   };

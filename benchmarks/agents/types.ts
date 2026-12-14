@@ -1,5 +1,6 @@
 import type { SetScore } from "./score.ts";
 import type { RollupEntry } from "./rollup.ts";
+import type { Config } from "../../contracts/config.ts";
 import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
 
@@ -11,7 +12,7 @@ import type { RpcRecord } from "./rpc.ts";
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
 export type SuiteName = "agents" | "non-code" | "repos";
 
-export type ArmId = "A" | "B" | "C" | "D" | "P" | "K0" | "K1" | "K2" | "K3";
+export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -86,6 +87,27 @@ export interface ArmDefinition {
   readonly contentPolicy?: ContentPolicy;
   /** Set only by the arm that measures the shipped prompt layer, which ships off. */
   readonly promptsEnabled?: boolean;
+  /**
+   * Same-name replacement the arm asks for, written through the same configuration layer as every
+   * other arm flag. Absent means the arm replaces nothing and keeps the shipped `augmented` mode.
+   */
+  readonly integration?: ArmIntegration;
+  /**
+   * Environment the arm's cells must run with, merged over the runner's environment.
+   *
+   * Only the replacement arm sets one. The pre-registration gate that decides same-name
+   * registration reads the host's environment, and a benchmark cell loads this package alone in a
+   * fresh agent directory, so no other same-name registrar can be present for those names. Without
+   * the gate's own switch a cell in such an environment would be recorded under this arm's id while
+   * running arm A's surface, which is the measurement error the arm exists to rule out.
+   */
+  readonly cellEnv?: Readonly<Record<string, string>>;
+}
+
+/** The configuration-layer fragment that asks this package to own the host's tool names. */
+export interface ArmIntegration {
+  readonly mode: "replacement";
+  readonly replaceTools: readonly Config["integration"]["replaceTools"][number][];
 }
 
 export type TaskClass =
@@ -222,6 +244,29 @@ export interface TokenUsage {
 export type UsageSource = "message-usage" | "session-stats" | "unreported";
 export type CostSource = "provider-billed" | "catalog-estimate" | "session-total" | "unreported";
 
+/** The selector arguments a same-name replacement accepts instead of, or beside, a path. */
+export type ArgumentSelector = "section" | "key" | "symbol" | "pattern" | "glob";
+
+/**
+ * What the calls asked for, not only which tool was called.
+ *
+ * A name count cannot tell a native call from the same-name replacement that answers it, and it
+ * cannot tell `cat` from `grep` inside `bash`. These counters read the arguments the stream already
+ * carries (`rpc.ts` keeps the whole record), so a run can say whether the batch or selector options
+ * were used and which shell commands the model kept typing. Every field is always present: a cell
+ * that passed none records zeros, so an absent key never has to be read as "not measured".
+ */
+export interface ArgumentCounts {
+  /** Calls whose arguments carried a non-empty `reads` array, and the ranges across those calls. */
+  readonly reads: { readonly calls: number; readonly ranges: number };
+  /** Calls whose arguments carried a non-empty `files` array, and the files across those calls. */
+  readonly files: { readonly calls: number; readonly files: number };
+  /** Per selector, the calls that passed it. All five keys are always present. */
+  readonly selectors: Readonly<Record<ArgumentSelector, number>>;
+  /** First token of every `bash` command, counted. Empty when the cell ran no bash call. */
+  readonly commandTokens: Readonly<Record<string, number>>;
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -242,10 +287,29 @@ export interface CellMetrics {
    * the difference between reading two files and reading twenty, which no per-tool count shows.
    */
   readonly filesRead: readonly string[];
+  /** What the calls asked for, so the replacements' own options are measurable. */
+  readonly argumentCounts: ArgumentCounts;
   readonly usage: TokenUsage;
   readonly usageSource: UsageSource;
   readonly costSource: CostSource;
 }
+
+/** The native names this package implements as same-name replacements (ADR-0012). */
+export const REPLACED_TOOL_NAMES = ["read", "grep", "edit"] as const;
+
+export type ReplacedToolName = (typeof REPLACED_TOOL_NAMES)[number];
+
+/**
+ * Which implementation answered a native name in one cell.
+ *
+ * `replacement` — this package's implementation answered; `native` — the host's own tool did, so an
+ * arm that claimed the replacement measured the baseline; `unknown` — nothing in the cell decided
+ * it, which is never read as a success.
+ */
+export type ToolOwner = "replacement" | "native" | "unknown";
+
+/** One state per name this package can replace; always present, never a partial record. */
+export type ToolOwnership = Readonly<Record<ReplacedToolName, ToolOwner>>;
 
 /** One record as the runner observed it: the protocol record plus its arrival time. */
 export interface ObservedRecord {
@@ -303,6 +367,11 @@ export interface CellResult {
   readonly outcome: CellOutcome;
   readonly metrics: CellMetrics;
   readonly verifier: VerifierResult;
+  /**
+   * Which implementation answered each name this package can replace, observed in this cell. An arm
+   * that claims a replacement and cannot show it answered is not a measurement of that arm.
+   */
+  readonly ownership: ToolOwnership;
   readonly errors: readonly string[];
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;

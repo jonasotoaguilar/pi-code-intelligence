@@ -13,6 +13,7 @@ import {
 	featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
 import { NON_CODE_TASKS } from "../../../../benchmarks/agents/corpus/non-code/tasks.ts";
+import { REPO_TASKS } from "../../../../benchmarks/agents/corpus/repos/tasks.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 import { SUITES, buildPlan, formatPlan } from "../../../../benchmarks/agents/plan.ts";
 import { main, runPilot, type PilotDependencies, type PilotOptions } from "../../../../benchmarks/agents/runner.ts";
@@ -214,6 +215,26 @@ test("--arms narrows the plan to the arms asked for, and never widens it", async
   });
   assert.equal(unknown, 2, "an unknown arm is refused instead of skipped");
   assert.match(refused.join("\n"), /unknown arm K9 for suite "non-code"; known: K0, K1, K2, K3/);
+});
+
+test("the replacement arm is selected by its own id and planned as itself, never as arm A", async () => {
+  const lines: string[] = [];
+  const fake = harness();
+  const exitCode = await main(["--dry-run", "--suite", "repos", "--arms", "R", "--model", MODEL], {
+    env: {},
+    deps: fake.deps,
+    write: (line) => lines.push(line),
+    writeError: (line) => lines.push(line),
+  });
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(
+    printed.includes(`Repository pilot plan: ${REPO_TASKS.length} tasks x 1 arms = ${REPO_TASKS.length} cells`),
+    printed,
+  );
+  assert.ok(printed.includes("arm R (replacement-surface)"), printed);
+  assert.equal(printed.includes("arm A"), false, "the narrowed plan plans no other arm");
+  assert.equal(fake.launches.length, 0, "a dry run launches nothing");
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {

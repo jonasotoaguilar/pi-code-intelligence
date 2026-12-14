@@ -699,3 +699,58 @@ a silent zero is a measurement lying about what it measured.
 **What the corrected numbers say**: every task both arms can finish now shows 100% recall in both arms.
 Where a cell fails, the partial credit says whether the work was wrong (0%), near (`+1`), or complete
 (100% at the turn limit). That is the difference the exact-match column hid for the whole session.
+
+**L10 (instrument: the replacement arm and the argument counters).** Two instrument gaps recorded by
+the tool-surface feature (`odd/tasks/tool-surface.md`, L66) are closed here, and neither cost a
+model call.
+
+1. **An arm that runs the same-name surface.** `REPLACEMENT_ARMS` declares one arm, `R`
+   (`replacement-surface`), with `integration.mode: "replacement"` and
+   `replaceTools: ["grep", "read", "edit"]`, written through the same configuration layer as every
+   other arm flag. Its `--tools` value is byte-identical to arm A's, so a report tells the two apart
+   only by arm id and label; grouping arms by their tool list would merge the baseline with the
+   treatment. It is planned by the `repos` suite (13 tasks x 4 arms = 52 cells) and selected with
+   `--arms R`; the `agents` and `non-code` plans are unchanged. Found while wiring it: registration
+   is decided at load from the host's environment, and an environment that already carries another
+   same-name registrar declines, which would have recorded the arm as its own baseline. The arm
+   therefore states a `cellEnv` and the runner merges it for that arm's cells only. What is **not**
+   verified: the record cannot say which implementation answered, because the replacement keeps the
+   host's names, so a cell of this arm is evidence that the configuration was written and the host
+   started, not that the replacement loaded.
+2. **Argument-shaped counters.** `CellMetrics.argumentCounts` reads the `args` the stream already
+   carries: calls that passed `reads` with the ranges across them, calls that passed `files` with the
+   files across them, per-selector call counts for `section`, `key`, `symbol`, `pattern` and `glob`,
+   and the first token of every `bash` command. `rollup.ts` sums them per tier and front, and every
+   field is present at zero for a cell that used none, so a missing key can never be read as "not
+   measured". `filesRead` keeps its meaning: the single `path` argument, deduplicated and sorted.
+
+Still pending, as L66 recorded it: the ledger run itself (replace / add-only / enrichment-off, three
+repetitions, cost per verified success) and the harness's missing repetition flag.
+
+**L11 (instrument: ownership evidence for the replacement arm).** L10's open risk — a cell of arm R
+proved the configuration was written and the host started, not which implementation answered — is
+closed by recording the owner instead of assuming it.
+**Where the answer is not.** The session event stream cannot decide it. `toolsAdded` carries the
+declarations Pi built with `toToolDeclaration` (name, description, parameters), no RPC command lists
+the tool registry (`get_state` reports the model, session and counters only, `get_commands` reports
+commands), and `tool_execution_*` carries only `toolName` and the result. A native name a
+replacement took over therefore looks exactly like the host's own tool in every record the pilot
+already kept — the same hole `declaredTools` has.
+**What was added.** `benchmarks/agents/extensions/tool-owner.ts` is a benchmark-only recorder: at
+`before_agent_start` it writes `getAllTools()` — name, `sourceInfo.path`, `sourceInfo.source` — to a
+file the runner names, then returns `undefined` and registers nothing. It is loaded only for an arm
+that claims a replacement, so the native baseline stays bare Pi and arms A-D keep the extension list
+they were recorded with. `benchmarks/agents/ownership.ts` reads that record as data:
+`path === <package>/extensions/index.ts` is `replacement`, `builtin:<name>` is `native`, and
+everything else — no file, no entry, a malformed record, another owner — is `unknown`. Every cell
+record now carries `ownership` for `read`, `grep` and `edit`, zero state all `unknown`; an arm that
+claims a name and did not get it records the cell as `error` with one failure line per unmet claim
+instead of a verified result.
+**Observed on the pinned host** (1.10.0 bundle, offline faux provider, three runs, no model turn):
+`replacement` mode with the gate switch → all three at `extensions/index.ts`; the same configuration
+with a launcher marker and no switch → `builtin:read`, `builtin:edit`, `builtin:grep`; default
+`augmented` → the same three builtins. So the fallback this exists to catch is reproducible, and the
+record distinguishes it.
+**Still unverified.** A paid cell (none was run); a package root the host reports through a symlink
+or a different absolute path reads `unknown` and fails loudly; the pinned host is the only one
+probed. Nothing outside `benchmarks/` and `tests/` changed.

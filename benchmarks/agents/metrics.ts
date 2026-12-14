@@ -1,4 +1,11 @@
-import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./types.ts";
+import type {
+  ArgumentCounts,
+  ArgumentSelector,
+  CellMetrics,
+  CostSource,
+  ObservedRecord,
+  TokenUsage,
+} from "./types.ts";
 
 /**
  * Metric extraction from the RPC event stream, per IMPLEMENTATION_PLAN §12 and BENCHMARKS §5.
@@ -9,6 +16,12 @@ import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./type
  * from assistant `message_end` records and is replaced by the session totals when the host
  * reports them, because those include nested tool usage. Nothing here estimates tokens: when the
  * provider reports no usage the metrics say so instead of inventing a number.
+ *
+ * A name count cannot say which arguments a call passed, and the same-name surface is only
+ * measurable through its arguments: `reads` and `files` are the batched forms, `section`, `key`,
+ * `symbol`, `pattern` and `glob` are the selectors, and the first token of a `bash` command is the
+ * shell habit itself. All of them arrive in the `args` the stream already carries, so they are read
+ * here rather than captured separately.
  *
  * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
  * for before that window opened, which is also kept as its own field.
@@ -51,6 +64,51 @@ function pathArgument(args: unknown): string | undefined {
   }
   const normalized = path.replace(/^\.\//, "").replace(/\/+/g, "/");
   return normalized.startsWith("/") ? undefined : normalized;
+}
+
+/** The selector arguments, in one place so a new selector can never be counted in only one reader. */
+export const ARGUMENT_SELECTORS: readonly ArgumentSelector[] = [
+  "section",
+  "key",
+  "symbol",
+  "pattern",
+  "glob",
+];
+
+/** Every selector at zero, written once so a new selector cannot default differently in two places. */
+function zeroSelectors(): Record<ArgumentSelector, number> {
+  return { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 };
+}
+
+/** The state of a cell that exercised none of these options: zeros, never missing fields. */
+export function zeroArgumentCounts(): ArgumentCounts {
+  return {
+    reads: { calls: 0, ranges: 0 },
+    files: { calls: 0, files: 0 },
+    selectors: zeroSelectors(),
+    commandTokens: {},
+  };
+}
+
+/** The array a batched call passed, when it passed a non-empty one. */
+function arrayArgument(args: unknown, key: string): readonly unknown[] {
+  const object = objectAt(args);
+  const value = object === undefined ? undefined : object[key];
+  return Array.isArray(value) && value.length > 0 ? value : [];
+}
+
+/**
+ * The first token of a `bash` command: the shell's own answer to "which program did the model run"
+ * (`cat`, `sed`, `grep`, `python`, `cd`). A compound command therefore counts by its first program,
+ * which is what makes the habit visible without guessing at intent.
+ */
+function commandToken(args: unknown): string | undefined {
+  const object = objectAt(args);
+  const command = object === undefined ? undefined : stringAt(object["command"]);
+  if (command === undefined) {
+    return undefined;
+  }
+  return command.trim().split(/\s+/)[0] || undefined;
 }
 
 function numberAt(value: unknown): number | undefined {
@@ -146,6 +204,10 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   };
   const toolCallsByName: Record<string, number> = {};
   const filesRead = new Set<string>();
+  const readCounts = { calls: 0, ranges: 0 };
+  const fileCounts = { calls: 0, files: 0 };
+  const selectors = zeroSelectors();
+  const commandTokens: Record<string, number> = {};
   let turns = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
@@ -168,6 +230,32 @@ export function extractMetrics(input: MetricInput): CellMetrics {
         const argumentPath = pathArgument(record["args"]);
         if (argumentPath !== undefined) {
           filesRead.add(argumentPath);
+        }
+        // The same-name replacements take `reads` and `files` instead of one path, and the
+        // selectors instead of a range. Counting them here is what lets a run say whether the
+        // batched or selected form was used at all; `filesRead` above keeps its old meaning.
+        const reads = arrayArgument(record["args"], "reads");
+        if (reads.length > 0) {
+          readCounts.calls += 1;
+          readCounts.ranges += reads.length;
+        }
+        const files = arrayArgument(record["args"], "files");
+        if (files.length > 0) {
+          fileCounts.calls += 1;
+          fileCounts.files += files.length;
+        }
+        const callArguments = objectAt(record["args"]);
+        if (callArguments !== undefined) {
+          for (const selector of ARGUMENT_SELECTORS) {
+            const value = stringAt(callArguments[selector]);
+            if (value !== undefined && value.length > 0) {
+              selectors[selector] += 1;
+            }
+          }
+          const token = commandToken(callArguments);
+          if (token !== undefined) {
+            commandTokens[token] = (commandTokens[token] ?? 0) + 1;
+          }
         }
         if (stringAt(record["parentToolCallId"]) === undefined) {
           directToolCalls += 1;
@@ -226,6 +314,12 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
     filesRead: [...filesRead].sort(),
+    argumentCounts: {
+      reads: readCounts,
+      files: fileCounts,
+      selectors,
+      commandTokens,
+    },
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,

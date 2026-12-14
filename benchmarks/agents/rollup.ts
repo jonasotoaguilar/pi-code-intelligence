@@ -1,4 +1,5 @@
-import type { CellResult, TaskFront, TaskTier } from "./types.ts";
+import { ARGUMENT_SELECTORS, zeroArgumentCounts } from "./metrics.ts";
+import type { ArgumentCounts, ArgumentSelector, CellResult, TaskFront, TaskTier } from "./types.ts";
 
 /**
  * The three fronts the realignment measures, per tier.
@@ -33,6 +34,12 @@ export interface RollupEntry {
   readonly tokens: TokenTotals;
   readonly toolCalls: Readonly<Record<string, number>>;
   /**
+   * The argument shapes summed across the entry's cells: how often the batched and selected forms
+   * were used, and which program each `bash` call started with. Present even when every counter is
+   * zero, so a reader never has to treat a missing object as "not measured".
+   */
+  readonly argumentCounts: ArgumentCounts;
+  /**
    * Mean partial credit across the cells whose answer is a file set, so a run of near misses is
    * distinguishable from a run of empty answers. Absent when no cell carries a gold set.
    */
@@ -56,36 +63,45 @@ function numeric(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+/** One entry while the run is being summed: the same fields a {@link RollupEntry} reports. */
+interface RollupAccumulator {
+  tier: TaskTier | typeof UNCLASSIFIED;
+  front: TaskFront | typeof UNCLASSIFIED;
+  cells: number;
+  verified: number;
+  successTurns: number;
+  successWallTimeMs: number;
+  successCostUsd: number;
+  scoredRecall: number;
+  scoredPrecision: number;
+  scored: number;
+  failed: number;
+  turns: number;
+  wallTimeMs: number;
+  costUsd: number;
+  tokens: { -readonly [K in keyof TokenTotals]: number };
+  toolCalls: Record<string, number>;
+  argumentCounts: {
+    reads: { calls: number; ranges: number };
+    files: { calls: number; files: number };
+    selectors: Record<ArgumentSelector, number>;
+    commandTokens: Record<string, number>;
+  };
+}
+
 /**
  * Group a finished run by tier and front. Every cell lands in exactly one entry, so the entries add
  * up to the run: a cell whose task declares no tier or front is counted as `unclassified` rather
  * than dropped, which keeps the totals honest.
  */
 export function rollupByTierAndFront(cells: readonly CellResult[]): readonly RollupEntry[] {
-  const entries = new Map<string, {
-    tier: TaskTier | typeof UNCLASSIFIED;
-    front: TaskFront | typeof UNCLASSIFIED;
-    cells: number;
-    verified: number;
-    successTurns: number;
-    successWallTimeMs: number;
-    successCostUsd: number;
-    scoredRecall: number;
-    scoredPrecision: number;
-    scored: number;
-    failed: number;
-    turns: number;
-    wallTimeMs: number;
-    costUsd: number;
-    tokens: { -readonly [K in keyof TokenTotals]: number };
-    toolCalls: Record<string, number>;
-  }>();
+  const entries = new Map<string, RollupAccumulator>();
 
   for (const cell of cells) {
     const tier = cell.tier ?? UNCLASSIFIED;
     const front = cell.front ?? UNCLASSIFIED;
     const key = `${tier}/${front}`;
-    const entry = entries.get(key) ?? {
+    const entry: RollupAccumulator = entries.get(key) ?? {
       tier,
       front,
       cells: 0,
@@ -102,6 +118,7 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       costUsd: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
       toolCalls: {},
+      argumentCounts: zeroArgumentCounts(),
     };
 
     const metrics = cell.metrics;
@@ -134,6 +151,17 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     }
     for (const [tool, count] of Object.entries(metrics.toolCallsByName ?? {})) {
       entry.toolCalls[tool] = (entry.toolCalls[tool] ?? 0) + numeric(count);
+    }
+    const cellArguments = metrics.argumentCounts;
+    entry.argumentCounts.reads.calls += numeric(cellArguments?.reads?.calls);
+    entry.argumentCounts.reads.ranges += numeric(cellArguments?.reads?.ranges);
+    entry.argumentCounts.files.calls += numeric(cellArguments?.files?.calls);
+    entry.argumentCounts.files.files += numeric(cellArguments?.files?.files);
+    for (const selector of ARGUMENT_SELECTORS) {
+      entry.argumentCounts.selectors[selector] += numeric(cellArguments?.selectors?.[selector]);
+    }
+    for (const [token, count] of Object.entries(cellArguments?.commandTokens ?? {})) {
+      entry.argumentCounts.commandTokens[token] = (entry.argumentCounts.commandTokens[token] ?? 0) + numeric(count);
     }
     entries.set(key, entry);
   }
@@ -171,6 +199,7 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       costUsd: Math.round(entry.costUsd * 1e6) / 1e6,
       tokens: entry.tokens,
       toolCalls: entry.toolCalls,
+      argumentCounts: entry.argumentCounts,
     }))
     .sort((left, right) => left.key.localeCompare(right.key));
 }

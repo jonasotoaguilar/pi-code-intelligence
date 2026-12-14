@@ -225,6 +225,94 @@ test("a stream without a system message has no declared tool set", () => {
   assert.equal(declaredTools([assistantUsage(usageRecord())]), undefined);
 });
 
+test("argument shapes are counted, so the same-name options are visible in the record", () => {
+  const metrics = extractMetrics({
+    records: [
+      observed("tool_execution_start", 1_200, {
+        toolName: "read",
+        args: { reads: [{ path: "lib/a.js" }, { path: "lib/b.js", offset: 10, limit: 5 }] },
+      }),
+      observed("tool_execution_start", 1_300, { toolName: "read", args: { reads: [{ path: "lib/c.js" }] } }),
+      observed("tool_execution_start", 1_400, {
+        toolName: "edit",
+        args: { files: [{ path: "lib/a.js", edits: [{}] }, { path: "lib/b.js", edits: [{}] }] },
+      }),
+      observed("tool_execution_start", 1_500, { toolName: "read", args: { path: "lib/d.md", section: "Usage" } }),
+      observed("tool_execution_start", 1_600, { toolName: "read", args: { path: "config.json", key: "/a/b" } }),
+      observed("tool_execution_start", 1_700, { toolName: "read", args: { symbol: "open" } }),
+      observed("tool_execution_start", 1_800, { toolName: "grep", args: { pattern: "open", glob: "*.ts" } }),
+    ],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  });
+
+  assert.deepEqual(metrics.argumentCounts.reads, { calls: 2, ranges: 3 });
+  assert.deepEqual(metrics.argumentCounts.files, { calls: 1, files: 2 });
+  assert.deepEqual(metrics.argumentCounts.selectors, {
+    section: 1,
+    key: 1,
+    symbol: 1,
+    pattern: 1,
+    glob: 1,
+  });
+  // The selector arguments are recorded by name, never merged into one "selector" count.
+  assert.deepEqual(metrics.argumentCounts.commandTokens, {});
+});
+
+test("bash commands are counted by their first token, so the shell habits are countable", () => {
+  const metrics = extractMetrics({
+    records: [
+      observed("tool_execution_start", 1_200, { toolName: "bash", args: { command: "cat lib/a.js lib/b.js" } }),
+      observed("tool_execution_start", 1_300, { toolName: "bash", args: { command: "  sed -n '1,20p' lib/a.js" } }),
+      observed("tool_execution_start", 1_400, { toolName: "bash", args: { command: "cat lib/c.js | head" } }),
+      observed("tool_execution_start", 1_500, { toolName: "bash", args: { command: "   " } }),
+      observed("tool_execution_start", 1_600, { toolName: "bash", args: {} }),
+      observed("tool_execution_start", 1_700, { toolName: "bash", args: { command: 42 } }),
+    ],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  });
+
+  assert.equal(metrics.commandExecutions, 6, "every bash call stays a command execution");
+  assert.deepEqual(metrics.argumentCounts.commandTokens, { cat: 2, sed: 1 });
+});
+
+test("a cell with no reads, files, selectors or bash records zeros instead of omitting them", () => {
+  const metrics = extractMetrics({
+    records: [observed("tool_execution_start", 1_200, { toolName: "read", args: { path: "lib/a.js" } })],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  });
+
+  assert.deepEqual(metrics.argumentCounts, {
+    reads: { calls: 0, ranges: 0 },
+    files: { calls: 0, files: 0 },
+    selectors: { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 },
+    commandTokens: {},
+  });
+  assert.deepEqual(metrics.filesRead, ["lib/a.js"], "the path-based file count is unchanged");
+});
+
+test("a batched read counts its ranges without changing what filesRead saw", () => {
+  const metrics = extractMetrics({
+    records: [
+      observed("tool_execution_start", 1_200, {
+        toolName: "read",
+        args: { reads: [{ path: "lib/a.js" }, { path: "lib/b.js" }] },
+      }),
+    ],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  });
+
+  assert.deepEqual(metrics.argumentCounts.reads, { calls: 1, ranges: 2 });
+  assert.deepEqual(metrics.filesRead, [], "filesRead still reads the single path argument only");
+});
+
 test("distinct files read come from tool-call arguments, deduplicated and path-normalised", () => {
   const input = {
     records: [

@@ -5,11 +5,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { NATIVE_TOOL_NAMES, resolveConfig } from "../../../../contracts/config.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV, planReplacementRegistration } from "../../../../lib/pi/compat/replacement-gate.ts";
+import { HOME_MARKER_ENV } from "../../../../lib/pi/compat/session.ts";
 import {
   ARMS,
   CODEGRAPH_EXTENSION_ENV,
   CONVENTIONAL_CODEGRAPH_TOOLS,
+  REPLACEMENT_ARMS,
   armById,
+  armExtensionPaths,
   featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
 
@@ -78,6 +82,83 @@ test("arm D is arm C plus recall and output shaping", () => {
   assert.ok(arm.tools.includes("explore"));
   assert.ok(arm.tools.includes("recall"));
   assert.deepEqual([...arm.backendTools].sort(), ["explore", "recall"]);
+});
+
+test("the replacement arm measures this package's same-name surface, not arm A's native tools", () => {
+  const arm = armById("R");
+  assert.equal(arm.label, "replacement-surface");
+  assert.deepEqual(arm.extensions, ["extensions/index.ts"]);
+  // The names are the host's own: what changes is who registers them, which is why the report
+  // cannot use the tool list to tell R from A.
+  assert.deepEqual([...arm.tools].sort(), [...armById("A").tools].sort());
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.integration, { mode: "replacement", replaceTools: ["grep", "read", "edit"] });
+  assert.deepEqual(REPLACEMENT_ARMS.map((candidate) => candidate.id), ["R"]);
+  assert.equal(
+    ARMS.some((candidate) => candidate.id === "R"),
+    false,
+    "the replacement arm never enters the four-arm gate screen",
+  );
+});
+
+test("only the replacement arm writes integration mode, and it resolves without diagnostics", () => {
+  const replacement = featureLayerForArm(armById("R"));
+  assert.deepEqual(replacement.integration, {
+    mode: "replacement",
+    replaceTools: ["grep", "read", "edit"],
+  });
+  const resolved = resolveConfig({ global: replacement, projectTrusted: false });
+  assert.equal(resolved.config.integration.mode, "replacement");
+  assert.deepEqual([...resolved.config.integration.replaceTools], ["grep", "read", "edit"]);
+  assert.equal(resolved.diagnostics.length, 0, JSON.stringify(resolved.diagnostics));
+
+  for (const arm of [...ARMS, ...REPLACEMENT_ARMS]) {
+    if (arm.id === "R") {
+      continue;
+    }
+    assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+  }
+});
+
+test("the replacement arm's cells run with the gate's own switch, and no other arm does", () => {
+  const arm = armById("R");
+  assert.deepEqual(arm.cellEnv, { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED });
+  for (const other of ARMS) {
+    assert.equal(other.cellEnv, undefined, `${other.id} inherits the runner environment unchanged`);
+  }
+});
+
+test("a claiming arm loads the ownership recorder, and no other arm does", () => {
+  const root = PACKAGE_ROOT;
+  const replacement = armExtensionPaths(armById("R"), root, {});
+  assert.deepEqual(replacement, [
+    `${root}/extensions/index.ts`,
+    `${root}/benchmarks/agents/extensions/tool-owner.ts`,
+  ]);
+  assert.ok(existsSync(replacement[1] ?? ""), "the recorder exists");
+  for (const other of ARMS) {
+    assert.deepEqual(
+      armExtensionPaths(other, root, {}),
+      other.extensions.map((extension) => `${root}/${extension}`),
+      `${other.id} loads exactly its own extensions`,
+    );
+  }
+});
+
+test("the arm's layer registers the three names under its own environment and nothing without it", () => {
+  const arm = armById("R");
+  const { config } = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+  // A launcher marker with the gate's switch absent: exactly the environment a session that
+  // already loaded another same-name registrar runs in, where the gate declines.
+  const launcher = { [HOME_MARKER_ENV]: "/tmp/agent-home" };
+  const declined = planReplacementRegistration(config.integration, launcher);
+  assert.equal(declined.gate?.status, "declined");
+  assert.deepEqual([...declined.registered], [], "the launcher alone registers nothing");
+
+  const allowed = planReplacementRegistration(config.integration, { ...launcher, ...arm.cellEnv });
+  assert.equal(allowed.gate?.status, "allowed");
+  assert.deepEqual([...allowed.registered], ["grep", "read", "edit"]);
+  assert.deepEqual([...allowed.skipped], [], "every requested name is one this package implements");
 });
 
 test("every declared extension path exists and is packaged", () => {

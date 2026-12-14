@@ -15,8 +15,8 @@ test("the repositories suite plans one task per front target against bare Pi", (
   assert.equal(suite.name, "repos");
   assert.deepEqual(
     suite.arms.map((arm) => arm.id),
-    ["A", "C", "P"],
-    "bare Pi, bare Pi plus this package, and the arm that measures its prompt layer",
+    ["A", "C", "P", "R"],
+    "bare Pi, bare Pi plus this package, the prompt arm, and the same-name replacement arm",
   );
   // The comparison arm is C; P exists only to answer whether the shipped guidance, which defaults
   // off, would change tool selection if it reached the model.

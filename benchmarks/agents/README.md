@@ -21,7 +21,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves two suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves three suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -29,13 +29,14 @@ launched) with the names that exist.
 |---|---|---|---|---|
 | `agents` (default) | `corpus/tasks.ts`, 16 | `ARMS`, A-D | 64 | `fixtures/agents-repo` |
 | `non-code` | `corpus/non-code/tasks.ts`, 12 | `K_ARMS`, K0-K3 | 48 | `fixtures/non-code-repo` |
+| `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured.
 
 ## Arms
 
-`arms.ts` declares the four arms. They differ only in extension flags
+`arms.ts` declares the four gate arms. They differ only in extension flags
 (`features.explore`, `features.recall`, `features.outputShaping`) and in the tool allowlist;
 model, provider, reasoning, prompts and limits are identical in every arm.
 
@@ -50,7 +51,67 @@ Arm B needs a Pi extension that wraps the installed `codegraph` CLI and register
 tool names. The benchmark's own one lives in this repository as
 `benchmarks/agents/extensions/codegraph-tools.ts`; nothing is installed, downloaded or vendored.
 The runner refuses to start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is
-set. Native `read` and `grep` stay untouched in every arm; no arm uses replacement mode.
+set.
+
+### The replacement arm (R)
+
+`REPLACEMENT_ARMS` is a second list, never appended to `ARMS`: the gate screen keeps its four arms
+and its recorded numbers. Its one arm runs this package's **same-name surface**.
+
+| Arm | Configuration | Extensions | Extra tools |
+|---|---|---|---|
+| R | A plus `integration.mode: "replacement"` with `replaceTools: ["grep", "read", "edit"]` | `extensions/index.ts` plus the benchmark's `benchmarks/agents/extensions/tool-owner.ts` recorder | none: the names are the host's own |
+
+Its `--tools` value is byte-identical to arm A's, so **only the arm id and label tell the two
+cells apart** in a report; grouping arms by their tool list would merge the baseline with the
+treatment. It is planned by the `repos` suite and selected with `--arms R`:
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite repos --arms R --model example/model
+```
+
+Two facts decide whether its cells measure anything:
+
+- **Registration is decided at load from the host's environment.** The pre-registration gate
+  (`lib/pi/compat/replacement-gate.ts`) registers nothing when a launcher marker is set and its own
+  switch is not `0`, which is exactly the environment a session that already loaded another
+  same-name registrar runs in. The arm therefore states a `cellEnv` and the runner merges it over
+  its own environment for that arm's cells only; every other arm inherits the runner environment
+  unchanged. Without it the arm would silently run as its native baseline while being recorded
+  under its own id, which is the defect it exists to remove.
+- **Which implementation answered is recorded, not assumed.** The replacement keeps the host's names,
+  so `--tools` and the declared-tool guard cannot tell it from the host's own tool, and the session
+  event stream cannot either: `toolsAdded` carries a tool's name, description and parameters
+  (`toToolDeclaration`) and no RPC command lists the registry. The one record that does carry an
+  owner is `getAllTools()`, where each entry names the resource path that registered it
+  (`builtin:<name>` for the host's own tools, the extension's entry point for a replacement). The
+  recorder writes exactly that list, once, at `before_agent_start` — after every extension has
+  registered and before the model can answer. It registers no tool and returns `undefined` from its
+  only handler, so the cell's behaviour is the host's, and it is loaded **only** for an arm that
+  claims a replacement, so the native baseline stays bare Pi.
+
+Every cell record therefore carries `ownership` with one state per replaced name:
+
+| State | Meaning |
+|---|---|
+| `replacement` | this package's entry point owns the name in that cell |
+| `native` | the host's own `builtin:<name>` answered: the arm measured its own baseline |
+| `unknown` | nothing decided it: no record, no entry, a malformed record, or a different owner |
+
+The zero state is all `unknown`, so a cell with no recorder says so instead of claiming a result.
+`assessOwnership` (`benchmarks/agents/ownership.ts`) turns that into a verdict: an arm that claims a
+name and did not get it pushes one failure line per unmet claim and the cell's outcome becomes
+`error`, never `verified-pass`. Observed on the pinned host (offline faux provider, three runs):
+`replacement` mode with the gate switch reports `read`/`grep`/`edit` at
+`extensions/index.ts`; the same configuration with a launcher marker and no switch reports
+`builtin:read`, `builtin:edit`, `builtin:grep`; default `augmented` mode reports the same three
+builtins.
+
+What this deliberately does **not** do: the recorder is loaded only by a claiming arm, so arms A,
+B, C, D and P record `unknown` for these names. That is the honest value — nothing in their stream
+decides it and they claim nothing — and their cells never fail on it. Comparing `sourceInfo.path`
+with the package entry point also means a package installed through a path that the host reports
+differently (a symlinked root, for example) reads `unknown` and fails loudly rather than passing.
 
 `--tools` is an allowlist over tools that are already registered. On Pi 1.8.0 a name that no loaded
 extension registers is dropped silently: the host exits 0, prints no warning, and simply never
@@ -217,12 +278,24 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
 - `turns`, `directToolCalls`, `nestedToolCalls` (a tool call made by another tool carries
   `parentToolCallId`), `backendCalls` (calls to the arm's retrieval tools), `commandExecutions`
   (`bash` calls), `toolCallsByName`;
+- `argumentCounts`: what the calls asked for, not only which tool was called. `reads` counts the
+  calls that passed the batched read form and the ranges across them; `files` counts the calls that
+  passed the multi-file edit form and the files across them; `selectors` counts, per name, the calls
+  that passed `section`, `key`, `symbol`, `pattern` or `glob`; `commandTokens` counts the first token
+  of every `bash` command, so `cat`, `sed`, `grep` and `python` habits are counted rather than
+  guessed. All five selector keys and all four groups are present even when zero, so a missing
+  object never has to be read as "not measured". `filesRead` keeps its own meaning: the single `path`
+  argument, deduplicated and sorted, and nothing else;
 - `timeToFirstEditMs` (prompt to the first `edit`/`write`), `wallTimeMs` (prompt accepted through
   `agent_settled`, plus `indexPrepMs`), and `indexPrepMs` itself (the arm B index preparation, 0 for
   every other arm);
 - token usage from assistant messages, replaced by `get_session_stats` totals when the host
   reports them (those include nested tool usage): uncached input, output, cache read/write,
   reasoning (a subset of output) and total, plus `usageSource` and `costSource`;
+- `ownership`: who answered `read`, `grep` and `edit` in this cell (`replacement`, `native` or
+  `unknown`), with the recorder described under [The replacement arm](#the-replacement-arm-r). An
+  arm that claims a replacement and did not get it records `outcome: "error"` with one failure line
+  per unmet claim, so a silent fallback to the baseline can never be read as a result;
 - verified outcome, the verifier's exit code, failures and clipped output;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
   prompt, limits, timestamps.

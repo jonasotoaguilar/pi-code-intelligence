@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { rollupByTierAndFront } from "../../../../benchmarks/agents/rollup.ts";
+import { zeroArgumentCounts } from "../../../../benchmarks/agents/metrics.ts";
 import type { CellResult } from "../../../../benchmarks/agents/types.ts";
 
 function cell(overrides: Partial<CellResult> & { taskId: string }): CellResult {
@@ -26,6 +27,7 @@ function cell(overrides: Partial<CellResult> & { taskId: string }): CellResult {
       nestedToolCalls: 0,
       backendCalls: 1,
       commandExecutions: 1,
+      argumentCounts: zeroArgumentCounts(),
       wallTimeMs: 1000,
       indexPrepMs: 0,
       toolCallsByName: { bash: 2, explore: 1 },
@@ -59,6 +61,35 @@ test("cells are summed per tier and per front, and the totals add up to the run"
 
   const summed = rollup.reduce((total, entry) => total + entry.cells, 0);
   assert.equal(summed, cells.length, "every cell lands in exactly one entry");
+});
+
+test("argument shapes are summed per tier and front, zeros included", () => {
+  const rollup = rollupByTierAndFront([
+    cell({
+      taskId: "s1",
+      tier: "small",
+      front: "exploration",
+      metrics: {
+        argumentCounts: {
+          reads: { calls: 2, ranges: 5 },
+          files: { calls: 1, files: 3 },
+          selectors: { section: 1, key: 0, symbol: 2, pattern: 3, glob: 0 },
+          commandTokens: { cat: 2, sed: 1 },
+        },
+      } as never,
+    }),
+    cell({ taskId: "s2", tier: "small", front: "exploration" }),
+  ]);
+
+  const small = rollup[0];
+  assert.ok(small);
+  assert.deepEqual(small.argumentCounts.reads, { calls: 2, ranges: 5 });
+  assert.deepEqual(small.argumentCounts.files, { calls: 1, files: 3 });
+  assert.deepEqual(small.argumentCounts.selectors, { section: 1, key: 0, symbol: 2, pattern: 3, glob: 0 });
+  assert.deepEqual(small.argumentCounts.commandTokens, { cat: 2, sed: 1 });
+
+  const zeros = rollupByTierAndFront([cell({ taskId: "s3", tier: "small", front: "exploration" })]);
+  assert.deepEqual(zeros[0]?.argumentCounts, zeroArgumentCounts(), "a cell with no such call adds zeros");
 });
 
 test("a task that declares no tier or front is counted as unclassified, never dropped", () => {

@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { armById } from "../../../../benchmarks/agents/arms.ts";
+import {
+  TOOL_OWNER_RECORD_VERSION,
+  assessOwnership,
+  ownershipFromInventory,
+  unknownOwnership,
+} from "../../../../benchmarks/agents/ownership.ts";
+
+/**
+ * Ownership evidence: which implementation answered a native name in a cell.
+ *
+ * The stream's `toolsAdded` declarations carry a tool's name, description and parameters only, so
+ * ownership has to come from the tool registry the host exposes to an extension. These cases read
+ * that record as data: what makes a name ours, what still makes it the host's, and what stays
+ * undecided instead of being guessed.
+ */
+
+const PACKAGE_EXTENSION = "/repo/extensions/index.ts";
+
+function record(tools: readonly unknown[]): unknown {
+  return { version: TOOL_OWNER_RECORD_VERSION, tools };
+}
+
+test("a name owned by this package's entry point is recorded as the replacement", () => {
+  const ownership = ownershipFromInventory(
+    record([
+      { name: "read", path: PACKAGE_EXTENSION },
+      { name: "grep", path: PACKAGE_EXTENSION },
+      { name: "edit", path: PACKAGE_EXTENSION },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.deepEqual(ownership, { read: "replacement", grep: "replacement", edit: "replacement" });
+});
+
+test("a name the host still owns is native, and the two halves of one record are read separately", () => {
+  const ownership = ownershipFromInventory(
+    record([
+      { name: "read", path: "builtin:read" },
+      { name: "grep", path: PACKAGE_EXTENSION },
+      { name: "edit", path: "builtin:edit" },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.deepEqual(ownership, { read: "native", grep: "replacement", edit: "native" });
+});
+
+test("a record that decides nothing is unknown for that name, never a guess", () => {
+  const cases: ReadonlyArray<readonly [string, unknown]> = [
+    ["no record at all", undefined],
+    ["an object with no tools", {}],
+    ["a tools field that is not a list", { tools: "read" }],
+    ["an entry with no path", record([{ name: "read" }])],
+    ["an entry owned by another extension", record([{ name: "read", path: "/elsewhere/ext.ts" }])],
+    ["an entry for a different name", record([{ name: "bash", path: PACKAGE_EXTENSION }])],
+  ];
+  for (const [label, inventory] of cases) {
+    assert.deepEqual(
+      ownershipFromInventory(inventory, PACKAGE_EXTENSION),
+      { read: "unknown", grep: "unknown", edit: "unknown" },
+      label,
+    );
+  }
+});
+
+test("the zero state is all unknown, so a cell without the record says so", () => {
+  assert.deepEqual(unknownOwnership(), { read: "unknown", grep: "unknown", edit: "unknown" });
+});
+
+test("an arm that claims replacements fails for every claimed name it did not get", () => {
+  const arm = armById("R");
+  const met = assessOwnership(
+    arm,
+    record([
+      { name: "read", path: PACKAGE_EXTENSION },
+      { name: "grep", path: PACKAGE_EXTENSION },
+      { name: "edit", path: PACKAGE_EXTENSION },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.deepEqual(met.failures, []);
+
+  const broken = assessOwnership(
+    arm,
+    record([
+      { name: "read", path: "builtin:read" },
+      { name: "grep", path: PACKAGE_EXTENSION },
+      { name: "edit", path: "/elsewhere/ext.ts" },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.deepEqual(broken.ownership, { read: "native", grep: "replacement", edit: "unknown" });
+  assert.equal(broken.failures.length, 2, "one line per unmet claim, never a summary that hides a name");
+  assert.match(broken.failures[0] ?? "", /arm R claims to replace read, but the host's own tool answered/);
+  assert.match(broken.failures[0] ?? "", /builtin:read/);
+  assert.match(broken.failures[1] ?? "", /arm R claims to replace edit, but no ownership record decided it/);
+  assert.match(broken.failures[1] ?? "", /\/elsewhere\/ext\.ts/);
+
+  const missing = assessOwnership(arm, undefined, PACKAGE_EXTENSION);
+  assert.equal(missing.failures.length, 3);
+  assert.match(missing.failures[0] ?? "", /no ownership record decided it/);
+  assert.match(missing.failures[0] ?? "", /no record was written/);
+});
+
+test("an arm that claims nothing never fails, and reports what it observed", () => {
+  const native = assessOwnership(
+    armById("A"),
+    record([
+      { name: "read", path: "builtin:read" },
+      { name: "grep", path: "builtin:grep" },
+      { name: "edit", path: "builtin:edit" },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.deepEqual(native.failures, []);
+  assert.deepEqual(native.ownership, { read: "native", grep: "native", edit: "native" });
+  assert.deepEqual(assessOwnership(armById("A"), undefined, PACKAGE_EXTENSION), {
+    ownership: unknownOwnership(),
+    failures: [],
+  });
+});

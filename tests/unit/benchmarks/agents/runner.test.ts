@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { ARMS } from "../../../../benchmarks/agents/arms.ts";
+import { ARMS, armById } from "../../../../benchmarks/agents/arms.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 import { buildPlan } from "../../../../benchmarks/agents/plan.ts";
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
@@ -15,7 +16,9 @@ import {
   type PilotDependencies,
   type PilotOptions,
 } from "../../../../benchmarks/agents/runner.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../../../lib/pi/compat/replacement-gate.ts";
 import type { AgentTask, IndexPreparation } from "../../../../benchmarks/agents/types.ts";
+import { TOOL_OWNER_FILE, TOOL_OWNER_RECORD_VERSION } from "../../../../benchmarks/agents/ownership.ts";
 import { createFakeLauncher } from "./support/fake-rpc.ts";
 
 /**
@@ -25,6 +28,7 @@ import { createFakeLauncher } from "./support/fake-rpc.ts";
 
 const MODEL = "example/model";
 const APPROVED_ENV = { PI_CI_PILOT_APPROVED: "1", PI_PILOT_CODEGRAPH_EXTENSION: "/opt/codegraph/ext.ts" };
+const PACKAGE_EXTENSION = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "extensions", "index.ts");
 
 function task(): AgentTask {
   const found = TASKS.find((candidate) => candidate.taskClass === "structural-edit");
@@ -90,6 +94,11 @@ function harness(
     readonly stats?: (call: number) => RpcRecord | undefined;
     readonly verified?: boolean;
     readonly indexPrep?: (worktree: string) => Promise<IndexPreparation>;
+    /**
+     * The tool record the benchmark's own recorder would have written during the run. `undefined`
+     * writes nothing, which is a cell whose ownership cannot be decided.
+     */
+    readonly ownerRecord?: unknown;
   } = {},
 ): Harness {
   const { launch, launches } = createFakeLauncher({
@@ -110,6 +119,9 @@ function harness(
       const agentDir = join(root, "agent");
       mkdirSync(worktree, { recursive: true });
       mkdirSync(agentDir, { recursive: true });
+      if (options.ownerRecord !== undefined) {
+        writeFileSync(join(agentDir, TOOL_OWNER_FILE), `${JSON.stringify(options.ownerRecord)}\n`);
+      }
       return {
         worktree,
         agentDir,
@@ -231,6 +243,109 @@ test("collects the Stage B metrics from the event stream", async (t) => {
   assert.equal(usage.reasoning, 3);
   assert.equal(metrics.usageSource, "session-stats");
   assert.equal(usage.costUsd, 0.4);
+});
+
+test("the replacement arm writes replacement mode and its gate switch, and arm A keeps neither", async (t) => {
+  const { deps, launches } = harness();
+  const replacement = armById("R");
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A"), replacement], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 2 });
+  const summary = await runPilot(pilot, deps);
+  assert.equal(summary.cells.length, 2);
+  assert.equal(launches.length, 2);
+
+  const [native, replacementCell] = launches;
+  assert.ok(native && replacementCell);
+  const nativeConfig = native.agentConfig as Record<string, unknown>;
+  assert.equal(nativeConfig.integration, undefined, "arm A keeps the shipped mode in its layer");
+  assert.equal(native.launch.env[QUIET_TOOLS_ENV], undefined, "arm A inherits the runner environment");
+
+  const replacementConfig = replacementCell.agentConfig as Record<string, unknown>;
+  assert.deepEqual(
+    replacementConfig.integration,
+    { mode: "replacement", replaceTools: ["grep", "read", "edit"] },
+    "the cell asks for the same-name surface through the configuration layer",
+  );
+  assert.equal(replacementCell.launch.env[QUIET_TOOLS_ENV], QUIET_TOOLS_DISABLED);
+
+  // Both arms declare the host's own tool names, so only the arm id tells the cells apart.
+  assert.deepEqual(
+    replacementCell.launch.args[replacementCell.launch.args.indexOf("--tools") + 1],
+    native.launch.args[native.launch.args.indexOf("--tools") + 1],
+  );
+  assert.equal(readCell(pilot.outDir, task().id, "R").armId, "R");
+});
+
+test("the replacement arm's cell records that this package answered, not that it was configured", async (t) => {
+  const owned = ["read", "grep", "edit"].map((name) => ({ name, path: PACKAGE_EXTENSION }));
+  const { deps } = harness({ ownerRecord: { version: TOOL_OWNER_RECORD_VERSION, tools: owned } });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "verified-pass", JSON.stringify(summary.cells[0]?.errors));
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "replacement", grep: "replacement", edit: "replacement" });
+});
+
+test("a replacement arm that silently fell back to the host fails loudly instead of measuring arm A", async (t) => {
+  const { deps } = harness({
+    ownerRecord: {
+      version: TOOL_OWNER_RECORD_VERSION,
+      tools: [
+        { name: "read", path: "builtin:read" },
+        { name: "grep", path: PACKAGE_EXTENSION },
+        { name: "edit", path: PACKAGE_EXTENSION },
+      ],
+    },
+  });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "error", "a cell that measured the baseline is not a result");
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "native", grep: "replacement", edit: "replacement" });
+  const errors = cell.errors as string[];
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? "", /arm R claims to replace read/);
+  assert.match(errors[0] ?? "", /builtin:read/);
+});
+
+test("a replacement cell with no ownership record is an error, never an assumed success", async (t) => {
+  const { deps } = harness();
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "error");
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "unknown", grep: "unknown", edit: "unknown" });
+  const errors = cell.errors as string[];
+  assert.equal(errors.length, 3);
+  assert.match(errors.join("\n"), /no record was written/);
+});
+
+test("an arm that claims no replacement records what it observed without failing on it", async (t) => {
+  const { deps } = harness({
+    ownerRecord: {
+      version: TOOL_OWNER_RECORD_VERSION,
+      tools: [
+        { name: "read", path: "builtin:read" },
+        { name: "grep", path: "builtin:grep" },
+        { name: "edit", path: "builtin:edit" },
+      ],
+    },
+  });
+  const pilot = fourCellOptions(t);
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells.length, 4);
+  for (const arm of ARMS) {
+    const cell = readCell(pilot.outDir, task().id, arm.id);
+    assert.equal(cell.outcome, "verified-pass", `${arm.id} does not fail on ownership it never claimed`);
+    assert.deepEqual(cell.ownership, { read: "native", grep: "native", edit: "native" }, arm.id);
+  }
 });
 
 test("a run over its turn limit sends abort and records the limit", async (t) => {
