@@ -55,14 +55,10 @@ export const EDIT_BATCH_MAX_BYTES = 65_536;
 /** The host's own cancellation message, so an aborted batch reads exactly as an aborted edit. */
 const OPERATION_ABORTED = "Operation aborted";
 
-export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION =
-  "Several files in one call: each item takes `path` and its `edits`, and each file is applied " +
-  "independently, so a file that fails is reported by name and the files that succeeded stay written.";
+export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: each item is a `path` and its `edits`.";
 
 /** The one sentence added to the host's own description; the native text stays byte-identical. */
-export const EDIT_MULTIFILE_DESCRIPTION_SUFFIX =
-  "In replacement mode it also edits several files in one call through `files`; the files are not " +
-  "applied atomically, so a file that fails leaves the other changed files changed.";
+export const EDIT_MULTIFILE_DESCRIPTION_SUFFIX = "Also edits several files in one call through `files`; not applied atomically.";
 
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing

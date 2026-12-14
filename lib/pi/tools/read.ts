@@ -62,28 +62,17 @@ export const READ_REPLACEMENT_TOOL_NAME = "read";
  */
 const nativeRead = createReadToolDefinition(process.cwd());
 
-export const READ_SECTION_PARAMETER_DESCRIPTION =
-  "Markdown heading to return, as its title or as its ancestry joined by ` > ` from the outermost " +
-  "title (for example `Project handbook > Configuration`). Returns that heading's exact current bytes.";
+export const READ_SECTION_PARAMETER_DESCRIPTION = "Markdown heading: title or `A > B` ancestry.";
 
-export const READ_KEY_PARAMETER_DESCRIPTION =
-  'Configuration value to return: an RFC 6901 JSON Pointer for JSON (`""` is the whole document) or ' +
-  "the documented key path for YAML and TOML. Returns that value's exact current bytes.";
+export const READ_KEY_PARAMETER_DESCRIPTION = 'JSON Pointer (`""` = whole document) or YAML/TOML key path.';
 
-export const READ_SYMBOL_PARAMETER_DESCRIPTION =
-  "Symbol whose definition to return, resolved through the structural graph. Returns the verified " +
-  "definition range and its exact current bytes; a symbol the graph cannot resolve is reported, " +
-  "never guessed.";
+export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range to return.";
 
-export const READ_READS_PARAMETER_DESCRIPTION =
-  "Several reads in one call: each item takes `path` plus at most one selector, and an item that " +
-  "cannot be read is reported by name instead of failing the call.";
+export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each item is a `path` and at most one selector.";
 
 /** The one sentence added to the host's own description; the native text stays byte-identical. */
 export const READ_SELECTOR_DESCRIPTION_SUFFIX =
-  "In replacement mode it also returns one Markdown `section`, one configuration `key`, or one " +
-  "`symbol`'s verified definition range, and it reads several files or ranges in one call through " +
-  "`reads`; offsets, keys and sections cannot be combined within one item.";
+  "Also reads a Markdown `section`, a configuration `key`, a `symbol`'s definition range, or several files/ranges in one call via `reads`.";
 
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
@@ -184,8 +173,7 @@ const hostPath = nativeRead.parameters.properties.path as { readonly description
 const readPathProperty = Type.Unsafe({
   ...nativeRead.parameters.properties.path,
   description:
-    `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a ` +
-    "single-file read; name the paths inside `reads` items for a batch.",
+    `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a single-file read; use \`reads\` for a batch.`,
 });
 
 /** One item of a batch: a path and at most one selector for it. */

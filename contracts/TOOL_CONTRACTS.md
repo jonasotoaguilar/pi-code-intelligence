@@ -150,7 +150,7 @@ type ReadCall =
   | { reads: Array<{ path: string; offset?: number; limit?: number; section?: string; key?: string; symbol?: string }> };
 ```
 
-Description (shipped): the host's description plus one sentence — "In replacement mode it also returns one Markdown `section`, one configuration `key`, or one `symbol`'s verified definition range, and it reads several files or ranges in one call through `reads`; offsets, keys and sections cannot be combined within one item."
+Description (shipped): the host's description plus one sentence — "Also reads a Markdown `section`, a configuration `key`, a `symbol`'s definition range, or several files/ranges in one call via `reads`."
 
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read file contents with read: a range, several files in one call, one Markdown section, one configuration key or one symbol's definition range". Guidelines, at most three, each naming `read`, with the host's own rule restated first:
 
@@ -283,7 +283,7 @@ type EditCall =
   | { files: Array<{ path: string; edits: Array<{ oldText: string; newText: string }> }> };
 ```
 
-Description (shipped): the host's description plus one sentence — "In replacement mode it also edits several files in one call through `files`; the files are not applied atomically, so a file that fails leaves the other changed files changed."
+Description (shipped): the host's description plus one sentence — "Also edits several files in one call through `files`; not applied atomically."
 
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact text replacement, several blocks in one file and several files in one non-atomic call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
 
