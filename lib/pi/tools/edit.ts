@@ -65,14 +65,13 @@ export const EDIT_MULTIFILE_DESCRIPTION_SUFFIX = "Also edits several files in on
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
 export const EDIT_PROMPT_SNIPPET =
-  "Edit files with edit: exact text replacement, several blocks in one file and several files in " +
-  "one non-atomic call";
+  "Edit files with edit: exact replacements, several blocks in one file or several files in one call";
 
 /** At most three bullets, each naming the tool (S7); the host's own two rules are restated. */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use edit for targeted changes; batch changes to one file in a single edit call.",
-  "In edit, each edits[].oldText must exactly and uniquely match the original file; keep matches short and non-overlapping.",
-  "Use edit `files` to change several files in one call; each file applies independently, so a failed file leaves the others changed.",
+  "Use edit for targeted changes; batch one file's blocks in a single edit call.",
+  "In edit, each oldText must uniquely match the original; keep matches short.",
+  "Use edit `files` to change several files in one call; not applied atomically.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
@@ -159,10 +158,29 @@ const editEditsProperty = Type.Unsafe({
     "inside `files` carries its own edits.",
 });
 
-/** One file of a batch: the host's own `path` and `edits` objects, by reference. */
+/**
+ * One file of a batch: the host's `path` and `edits` shapes without their descriptions. The root
+ * properties carry the sentences; serialising the same ones inside `files` again is paid on every
+ * request whether the batch form is used or not.
+ */
+const hostEdits = nativeEdit.parameters.properties.edits as {
+  readonly items: { readonly properties: Record<string, unknown> };
+};
+const leanEdits = Type.Unsafe<readonly { readonly oldText: string; readonly newText: string }[]>({
+  ...hostEdits,
+  description: undefined,
+  items: Type.Unsafe({
+    ...hostEdits.items,
+    properties: {
+      oldText: Type.Unsafe({ ...(hostEdits.items.properties["oldText"] as object), description: undefined }),
+      newText: Type.Unsafe({ ...(hostEdits.items.properties["newText"] as object), description: undefined }),
+    },
+  }),
+});
+
 const editFileParameters = {
-  path: nativeEdit.parameters.properties.path,
-  edits: nativeEdit.parameters.properties.edits,
+  path: Type.Unsafe<string>({ ...nativeEdit.parameters.properties.path, description: undefined }),
+  edits: leanEdits,
 } as const;
 
 export const EditBatchFileSchema = Type.Object(editFileParameters);

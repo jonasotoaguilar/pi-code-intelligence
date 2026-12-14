@@ -152,11 +152,11 @@ type ReadCall =
 
 Description (shipped): the host's description plus one sentence — "Also reads a Markdown `section`, a configuration `key`, a `symbol`'s definition range, or several files/ranges in one call via `reads`."
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read file contents with read: a range, several files in one call, one Markdown section, one configuration key or one symbol's definition range". Guidelines, at most three, each naming `read`, with the host's own rule restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read files with read: a range, `reads` for several files in one call, one Markdown `section`, configuration `key` or `symbol` definition". Guidelines, at most three, each naming `read`, with the host's own rule restated first:
 
-- Use read to examine files instead of cat or sed.
-- Use read with `reads` to return several files or ranges in one call instead of calling read once per file.
-- Use read `symbol` for a definition range and read `section`/`key` for one Markdown section or configuration value.
+- Use read instead of cat or sed.
+- Use read with `reads` to return several files or ranges in one call.
+- Use read `symbol` for a definition, `section` for Markdown, `key` for configuration.
 
 A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes all three.
 
@@ -285,11 +285,11 @@ type EditCall =
 
 Description (shipped): the host's description plus one sentence — "Also edits several files in one call through `files`; not applied atomically."
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact text replacement, several blocks in one file and several files in one non-atomic call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, several blocks in one file or several files in one call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
 
-- Use edit for targeted changes; batch changes to one file in a single edit call.
-- In edit, each edits[].oldText must exactly and uniquely match the original file; keep matches short and non-overlapping.
-- Use edit `files` to change several files in one call; each file applies independently, so a failed file leaves the others changed.
+- Use edit for targeted changes; batch one file's blocks in a single edit call.
+- In edit, each oldText must uniquely match the original; keep matches short.
+- Use edit `files` to change several files in one call; not applied atomically.
 
 The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the second bullet is guidance and not a condition the tool enforces.
 

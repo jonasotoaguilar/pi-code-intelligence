@@ -79,14 +79,14 @@ export const READ_SELECTOR_DESCRIPTION_SUFFIX =
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
 export const READ_PROMPT_SNIPPET =
-  "Read file contents with read: a range, several files in one call, one Markdown section, one " +
-  "configuration key or one symbol's definition range";
+  "Read files with read: a range, `reads` for several files in one call, one Markdown `section`, " +
+  "configuration `key` or `symbol` definition";
 
 /** At most three bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
-  "Use read to examine files instead of cat or sed.",
-  "Use read with `reads` to return several files or ranges in one call instead of calling read once per file.",
-  "Use read `symbol` for a definition range and read `section`/`key` for one Markdown section or configuration value.",
+  "Use read instead of cat or sed.",
+  "Use read with `reads` to return several files or ranges in one call.",
+  "Use read `symbol` for a definition, `section` for Markdown, `key` for configuration.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -176,15 +176,20 @@ const readPathProperty = Type.Unsafe({
     `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a single-file read; use \`reads\` for a batch.`,
 });
 
-/** One item of a batch: a path and at most one selector for it. */
+/**
+ * One item of a batch: a path and at most one selector for it. The item carries no descriptions:
+ * the root properties above already document every field, and the same sentences serialised twice
+ * are paid on every request of every turn whether a batch is used or not (measured: 6.3 KB of
+ * declared tools against the host's 3.3 KB).
+ */
 const readItemParameters = {
-  path: nativeRead.parameters.properties.path,
-  offset: nativeRead.parameters.properties.offset,
-  limit: nativeRead.parameters.properties.limit,
-  section: Type.Optional(Type.String({ minLength: 1, description: READ_SECTION_PARAMETER_DESCRIPTION })),
+  path: Type.Unsafe<string>({ ...nativeRead.parameters.properties.path, description: undefined }),
+  offset: Type.Optional(Type.Unsafe<number>({ ...nativeRead.parameters.properties.offset, description: undefined })),
+  limit: Type.Optional(Type.Unsafe<number>({ ...nativeRead.parameters.properties.limit, description: undefined })),
+  section: Type.Optional(Type.String({ minLength: 1 })),
   // Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
-  key: Type.Optional(Type.String({ description: READ_KEY_PARAMETER_DESCRIPTION })),
-  symbol: Type.Optional(Type.String({ minLength: 1, description: READ_SYMBOL_PARAMETER_DESCRIPTION })),
+  key: Type.Optional(Type.String()),
+  symbol: Type.Optional(Type.String({ minLength: 1 })),
 } as const;
 
 export const ReadBatchItemSchema = Type.Object(readItemParameters);

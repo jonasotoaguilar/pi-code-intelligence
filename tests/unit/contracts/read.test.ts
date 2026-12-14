@@ -52,7 +52,7 @@ describe("read contract", () => {
     for (const guideline of READ_PROMPT_GUIDELINES) {
       assert.match(guideline.toLowerCase(), /\bread\b/, guideline);
     }
-    assert.ok(READ_PROMPT_GUIDELINES.includes("Use read to examine files instead of cat or sed."));
+    assert.ok(READ_PROMPT_GUIDELINES.includes("Use read instead of cat or sed."));
   });
 
   test("the description sentence names the additive capabilities", () => {

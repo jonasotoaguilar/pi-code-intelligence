@@ -60,13 +60,13 @@ export const GREP_REPLACEMENT_TOOL_NAME = GREP_TOOL_NAME;
  * replaced tool's metadata: without these two the tool would be dropped from the `<tools>` list.
  */
 export const GREP_PROMPT_SNIPPET =
-  "Search file contents with grep (respects .gitignore); one identifier as the pattern also reports " +
-  "each matched symbol's definition, callers and tests";
+  "Search contents with grep (respects .gitignore); an identifier pattern also reports each matched " +
+  "symbol's definition, callers and tests";
 
 /** At most three bullets, each naming the tool (S7). */
 export const GREP_PROMPT_GUIDELINES: readonly string[] = [
-  "Call grep with one identifier as `pattern` to get the exact matches plus that symbol's definition, callers and referencing tests.",
-  "Use explore instead when you need impact, a complete caller set or how a request flows; grep answers a pattern, not a set.",
+  "Call grep with one identifier as `pattern` for the matches plus that symbol's definition, callers and tests.",
+  "Use grep for a pattern, not for impact, a complete caller set or a request flow.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge: schema and renderers. */

@@ -292,7 +292,7 @@ describe("the plain read is the host's own contract", () => {
       assert.match(guideline.toLowerCase(), /\bread\b/, `the bullet names the tool: ${guideline}`);
     }
     // The host's own guideline is restated, not dropped: it is the rule the model already follows.
-    assert.ok(guidelines.includes("Use read to examine files instead of cat or sed."));
+    assert.ok(guidelines.includes("Use read instead of cat or sed."));
   });
 
   test("a whole-file read returns the native bytes and shape", async () => {
