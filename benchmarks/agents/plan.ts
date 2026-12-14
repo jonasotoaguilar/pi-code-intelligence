@@ -73,23 +73,55 @@ export interface BuildPlanInput {
   readonly thinking?: string;
   /** Defaults to the `agents` suite, so a plan built without one keeps its old heading. */
   readonly suite?: SuiteName;
+  /** Cells per task x arm pair, `0` through `n - 1`; defaults to {@link DEFAULT_REPETITIONS}. */
+  readonly repetitions?: number;
+}
+
+/** Cells per task x arm pair when no `--repetitions` is given: every recorded plan so far. */
+export const DEFAULT_REPETITIONS = 1;
+
+/**
+ * The repetition cap. One repetition is a full paid suite, so the flag multiplies the bill: at ten,
+ * the largest suite is 640 cells. A larger value cannot be a plan — a paired read needs a handful of
+ * repetitions and every extra one is paid again — so it is refused instead of being rounded or
+ * trimmed.
+ */
+export const MAX_REPETITIONS = 10;
+
+/** Why a repetition count is not a plan, or `undefined` when it is one. */
+export function repetitionsRefusal(value: number): string | undefined {
+  if (!Number.isInteger(value) || value < DEFAULT_REPETITIONS) {
+    return `--repetitions must be a positive integer (got ${String(value)}); a plan has at least one repetition`;
+  }
+  if (value > MAX_REPETITIONS) {
+    return `--repetitions is capped at ${MAX_REPETITIONS} (got ${value}): each repetition is a full paid suite, and more than ${MAX_REPETITIONS} is an accident, not a plan`;
+  }
+  return undefined;
 }
 
 /**
- * One cell per task and arm pair, with the arm order rotated per task: task `i` starts at arm
- * `i mod arms.length`. Every task still sees every arm exactly once; the rotation only
- * counterbalances which arm runs first.
+ * One cell per task, arm and repetition, with the arm order rotated per task: task `i` starts at arm
+ * `i mod arms.length`. Every task still sees every arm exactly once per repetition; the rotation only
+ * counterbalances which arm runs first. Repetitions are grouped inside each task, in index order, so
+ * repetition `k` of every arm sits in one block and the pairs are readable down the plan.
  */
 export function buildPlan(input: BuildPlanInput): RunPlan {
+  const repetitions = input.repetitions ?? DEFAULT_REPETITIONS;
+  const refusal = repetitionsRefusal(repetitions);
+  if (refusal !== undefined) {
+    throw new Error(refusal);
+  }
   const cells: PlannedCell[] = [];
   for (const [index, task] of input.tasks.entries()) {
     const rotation = input.arms.length === 0 ? 0 : index % input.arms.length;
-    for (let order = 0; order < input.arms.length; order += 1) {
-      const arm = input.arms[(rotation + order) % input.arms.length];
-      if (arm === undefined) {
-        continue;
+    for (let repetition = 0; repetition < repetitions; repetition += 1) {
+      for (let order = 0; order < input.arms.length; order += 1) {
+        const arm = input.arms[(rotation + order) % input.arms.length];
+        if (arm === undefined) {
+          continue;
+        }
+        cells.push({ taskId: task.id, armId: arm.id, order, repetition });
       }
-      cells.push({ taskId: task.id, armId: arm.id, order });
     }
   }
   return {
@@ -97,6 +129,7 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     ...(input.provider === undefined ? {} : { provider: input.provider }),
     ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
     suite: input.suite ?? DEFAULT_SUITE,
+    repetitions,
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -227,17 +260,23 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
   };
 }
 
-/** The dry-run output: cells, their rotated order, the caps and the estimated attempts. */
+/** The dry-run output: cells, their rotated order, the repetitions, the caps and the attempts. */
 export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   const cells = plan.cells.length;
+  const repetitions = plan.repetitions;
   const suite = plan.suite === undefined ? SUITES[DEFAULT_SUITE] : SUITES[plan.suite];
+  const heading =
+    repetitions === DEFAULT_REPETITIONS
+      ? `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`
+      : `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms x ${repetitions} repetitions = ${cells} cells, one run per cell`;
   const lines = [
-    `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`,
+    heading,
     `model: ${plan.model.trim().length === 0 ? "(unset: --model is required)" : plan.model}`,
     `provider: ${plan.provider ?? "(host default; identical in every arm)"}`,
     `thinking: ${plan.thinking ?? "(host default; identical in every arm)"}`,
+    `repetitions: ${repetitions} (indices 0..${repetitions - 1}, grouped per task)`,
     `estimated attempts: ${cells}`,
-    `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)}`,
+    `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)} (per run: one cap across every cell and every repetition, never per repetition)`,
     "order: rotated per task (every task starts one arm later than the previous one)",
   ];
   // A plan must say what it did not measure, not only what it did (BENCHMARKS §10.2).
@@ -249,7 +288,7 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   for (const [index, cell] of plan.cells.entries()) {
     const arm = plan.arms.find((candidate) => candidate.id === cell.armId);
     lines.push(
-      `  ${String(index + 1).padStart(2, " ")}. ${cell.taskId} / arm ${cell.armId} (${arm?.label ?? "unknown"}) order ${cell.order}`,
+      `  ${String(index + 1).padStart(2, " ")}. ${cell.taskId} / arm ${cell.armId} (${arm?.label ?? "unknown"}) order ${cell.order} repetition ${cell.repetition}`,
     );
   }
   return lines;

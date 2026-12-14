@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { rollupByTierAndFront } from "../../../../benchmarks/agents/rollup.ts";
+import { rollupByRepetition, rollupByTierAndFront } from "../../../../benchmarks/agents/rollup.ts";
 import { zeroArgumentCounts } from "../../../../benchmarks/agents/metrics.ts";
 import type { CellResult } from "../../../../benchmarks/agents/types.ts";
 
@@ -12,6 +12,7 @@ function cell(overrides: Partial<CellResult> & { taskId: string }): CellResult {
     armId: "K0",
     armFeatures: { explore: true, recall: false, outputShaping: false },
     model: "model",
+    repetition: 0,
     provider: undefined,
     thinking: undefined,
     hostVersion: "1.8.0",
@@ -117,4 +118,49 @@ test("cost is reported for successful cells alone, so a cheap failure cannot loo
   assert.equal(entry?.verified, 2);
   assert.equal(entry?.costUsd, 0.031, "the aggregate still counts the failure");
   assert.deepEqual(entry?.onSuccess, { cells: 2, turns: 12, wallTimeMs: 2_000, costUsd: 0.015 });
+});
+
+test("cells are grouped by repetition without changing the tier and front report", () => {
+  const cells = [
+    cell({ taskId: "s1", tier: "small", front: "exploration", repetition: 0 }),
+    cell({ taskId: "s1", tier: "small", front: "exploration", repetition: 0, outcome: "verified-fail" }),
+    cell({
+      taskId: "s1",
+      tier: "small",
+      front: "exploration",
+      repetition: 1,
+      metrics: { turns: 6, wallTimeMs: 3_000, usage: { costUsd: 0.003 } } as never,
+    }),
+  ];
+
+  const byRepetition = rollupByRepetition(cells);
+  assert.deepEqual(byRepetition.map((entry) => entry.repetition), [0, 1], "one entry per repetition, in index order");
+  assert.equal(byRepetition[0]?.cells, 2);
+  assert.equal(byRepetition[0]?.verified, 1);
+  assert.equal(byRepetition[0]?.failed, 1, "a failure inside a repetition is counted, not hidden");
+  assert.equal(byRepetition[0]?.turns, 8);
+  assert.equal(byRepetition[0]?.costUsd, 0.002);
+  assert.deepEqual(byRepetition[0]?.onSuccess, { cells: 1, turns: 4, wallTimeMs: 1_000, costUsd: 0.001 });
+  assert.equal(byRepetition[1]?.cells, 1);
+
+  const byTier = rollupByTierAndFront(cells);
+  assert.equal(byTier.length, 1, "the tier and front report keeps one entry for the whole run");
+  assert.equal(byTier[0]?.cells, 3);
+  assert.equal(byTier[0]?.turns, 14);
+  assert.deepEqual(
+    rollupByRepetition([cell({ taskId: "s1", tier: "small", front: "exploration" })]),
+    [
+      {
+        repetition: 0,
+        cells: 1,
+        verified: 1,
+        failed: 0,
+        turns: 4,
+        wallTimeMs: 1_000,
+        costUsd: 0.001,
+        onSuccess: { cells: 1, turns: 4, wallTimeMs: 1_000, costUsd: 0.001 },
+      },
+    ],
+    "a one-repetition run reports exactly one repetition block",
+  );
 });

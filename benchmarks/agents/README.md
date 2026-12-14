@@ -14,6 +14,10 @@ npm run bench:agents:plan
 # The second suite: the B03a non-code pilot (12 tasks x K0-K3 = 48 cells).
 node benchmarks/agents/runner.ts --dry-run --suite non-code --model example/model
 
+# Three paired repetitions of two arms from one command (4 tasks x 2 arms x 3 = 24 cells).
+node benchmarks/agents/runner.ts --dry-run --suite headroom --arms A,R --repetitions 3 \
+  --model example/model
+
 # A live run (refused until the owner approves it — see below).
 PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
   --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
@@ -298,7 +302,7 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   per unmet claim, so a silent fallback to the baseline can never be read as a result;
 - verified outcome, the verifier's exit code, failures and clipped output;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
-  prompt, limits, timestamps.
+  prompt, limits, timestamps, and the cell's 0-based `repetition` index.
 
 ### Labeled usage proxy
 
@@ -321,18 +325,60 @@ the run after that cell, because the cap could not be enforced.
 A live invocation is refused (exit 2, nothing launched) unless **all** of these hold:
 
 1. `PI_CI_PILOT_APPROVED=1` — the owner's approval for this pilot;
-2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist;
+2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist (so the cap
+   covers every cell of every repetition: see [Repetitions](#repetitions-a-paired-run-from-one-command));
 3. `--budget-usd <x>` or `--budget-tokens <n>` is given;
 4. `--model <provider/model>` is passed explicitly — it is never defaulted;
 5. arm B's external extension is supplied through `PI_PILOT_CODEGRAPH_EXTENSION`;
-6. `--suite`, when given, names a suite in the registry.
+6. `--suite`, when given, names a suite in the registry;
+7. `--repetitions`, when given, is an integer from `1` to `10`; anything else is refused before a
+   plan is printed, because the flag multiplies the paid cells.
 
-Without them only `--dry-run` works: it prints the cells (order rotated per task), the caps and
-`estimated attempts`, and exits 0 without starting a process.
+Without them only `--dry-run` works: it prints the cells (order rotated per task), the repetition
+count, the caps and `estimated attempts`, and exits 0 without starting a process.
 
 During a live run the attempt counter is persisted in `attempts.json` before every cell and the
 run hard-stops (exit 3) when the cap or the budget is exhausted. There is no retry: a failed cell
 stays a failed cell.
+
+## Repetitions: a paired run from one command
+
+`--repetitions N` plans **N cells per task x arm pair**, each carrying its 0-based index, so
+repetition *k* of one arm and repetition *k* of every other arm answer the same task from the same
+command. Before this flag existed the three paired repetitions of the last pilot came from running
+the whole suite three times, which left the repetition identity out of the record.
+
+| Aspect | Value |
+|---|---|
+| Cells | `tasks x arms x repetitions`; `agents` at `N = 3` is `16 x 4 x 3 = 192` |
+| Plan order | grouped per task: repetition `0` of every arm in rotated order, then repetition `1`, and so on |
+| Default | `1`, and a one-repetition plan keeps the same cell ids in the same order as before (asserted per suite in `plan.test.ts`) |
+| Cap | `10`; each repetition is a full paid suite, so a larger count is a typo or an accident — at `10` the largest suite is 640 cells |
+| Record field | `repetition` on every planned cell (`plan.ts`) and on every `CellResult` (`cells/*.json`, `aggregate.json`) |
+| Cell file | `cells/<task>-arm-<arm>-rep-<k>.json` when `N > 1`; `cells/<task>-arm-<arm>.json` unchanged at `N = 1` |
+| Aggregate | `cells[]` keep their `repetition`, and `repetitionRollup[]` adds one summed entry per index |
+
+### Reading a paired record
+
+Pair on **three** fields at once: `taskId`, `repetition`, and then the two `armId`s you are
+comparing. The cell with `taskId: "<task>", armId: "R", repetition: 2` pairs with the cell
+`taskId: "<task>", armId: "<baseline arm>", repetition: 2` — same task, same index, other arm.
+That is the only pair: two cells of the same arm and task are repeats of each other, and
+`repetition: 0` of one arm is never paired with `repetition: 1` of another. Before pairing,
+`aggregate.json.repetitionRollup` reports the per-index totals (cells, verified, failed, turns,
+wall time, cost, and the mean over the passing cells), so a repetition that is slower or costlier
+overall is visible instead of being averaged away.
+
+### Caps are per run, never per repetition
+
+`--max-attempts` and `--budget-usd`/`--budget-tokens` are totals for the whole invocation: one
+attempt counter and one budget across every cell and every repetition. `N = 3` over the `agents`
+suite needs `--max-attempts 192`, not `64`, and a smaller cap is refused instead of trimming the
+plan. The dry run says so on its caps line:
+
+```text
+caps: attempts 192, budget $10 (per run: one cap across every cell and every repetition, never per repetition)
+```
 
 ## Isolation
 

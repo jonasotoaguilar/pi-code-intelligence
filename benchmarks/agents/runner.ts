@@ -19,12 +19,13 @@ import {
   buildPlan,
   evaluateLaunch,
   formatPlan,
+  repetitionsRefusal,
   suiteByName,
   type LaunchDecision,
   type LaunchOptions,
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
-import { rollupByTierAndFront } from "./rollup.ts";
+import { rollupByRepetition, rollupByTierAndFront } from "./rollup.ts";
 import { assertTempPath, materializeWorkspace, plantDefect, prepareCodegraphIndex } from "./workspace.ts";
 import { ensureRepository } from "../repos/cache.ts";
 import { verifyTask } from "./verify.ts";
@@ -62,6 +63,11 @@ import type {
  * counter is incremented before a cell starts and the run hard-stops when it is exhausted or the
  * budget is spent. The unit tests drive this file through a fake RPC child; the real `pi` path is
  * only used by an approved live run.
+ *
+ * `--repetitions N` plans N cells per task x arm, each with its own 0-based index in the plan and in
+ * the record and its own cell file, so the repetitions a paired read compares come from one command
+ * instead of three suite runs. The attempt and budget caps stay per run: they cover every cell and
+ * every repetition, never a single repetition.
  *
  * An arm whose tools are supplied by the external CodeGraph provider (arm B) needs an index in its
  * cell worktree, so the runner builds one there before it starts the host, records how long that
@@ -249,6 +255,8 @@ interface CellRun {
   readonly task: AgentTask;
   readonly arm: ArmDefinition;
   readonly runId: string;
+  /** 0-based repetition index, copied into the recorded cell so the record can pair repetitions. */
+  readonly repetition: number;
 }
 
 /**
@@ -325,7 +333,7 @@ async function runCell(
   options: PilotOptions,
   deps: PilotDependencies,
 ): Promise<CellResult> {
-  const { task, arm, runId } = cell;
+  const { task, arm, runId, repetition } = cell;
   const startedAtMs = deps.now();
   let finishedAtMs = startedAtMs;
   let outcome: CellOutcome = "error";
@@ -532,6 +540,7 @@ async function runCell(
     ...(task.tier === undefined ? {} : { tier: task.tier }),
     ...(task.front === undefined ? {} : { front: task.front }),
     armId: arm.id,
+    repetition,
     armFeatures: arm.features,
     model: options.plan.model,
     provider: options.plan.provider,
@@ -597,6 +606,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       stopped: stop,
       cells: results,
       rollup: rollupByTierAndFront(results),
+      repetitionRollup: rollupByRepetition(results),
     };
     writeJson(aggregatePath, aggregate);
   };
@@ -626,13 +636,16 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       break;
     }
 
-    const runId = `${task.id}-arm-${arm.id}`;
+    const runId =
+      options.plan.repetitions === 1
+        ? `${task.id}-arm-${arm.id}`
+        : `${task.id}-arm-${arm.id}-rep-${planned.repetition}`;
     const startedAt = new Date(deps.now()).toISOString();
     attempts.used += 1;
     attempts.cells.push({ runId, startedAt });
     writeJson(attemptsPath, attempts);
 
-    const result = await runCell({ task, arm, runId }, options, deps);
+    const result = await runCell({ task, arm, runId, repetition: planned.repetition }, options, deps);
     results.push(result);
     writeJson(join(cellsDirectory, `${runId}.json`), result);
     writeAggregate("completed");
@@ -678,13 +691,15 @@ export interface MainContext {
 interface ParsedArguments extends LaunchOptions {
   readonly outDir?: string;
   readonly suite?: string;
+  /** Cells per task x arm pair; validated by `repetitionsRefusal` before a plan is built. */
+  readonly repetitions?: number;
   /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
   readonly arms?: readonly string[];
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
@@ -697,6 +712,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let maxAttempts: number | undefined;
   let budgetUsd: number | undefined;
   let budgetTokens: number | undefined;
+  let repetitions: number | undefined;
   let arms: string[] | undefined;
   let dryRun = false;
 
@@ -746,7 +762,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       }
       case "--max-attempts":
       case "--budget-usd":
-      case "--budget-tokens": {
+      case "--budget-tokens":
+      case "--repetitions": {
         if (value === undefined) {
           return `${flag} needs a value`;
         }
@@ -755,6 +772,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
           maxAttempts = parsed;
         } else if (flag === "--budget-usd") {
           budgetUsd = parsed;
+        } else if (flag === "--repetitions") {
+          repetitions = parsed;
         } else {
           budgetTokens = parsed;
         }
@@ -775,6 +794,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(maxAttempts === undefined ? {} : { maxAttempts }),
     ...(budgetUsd === undefined ? {} : { budgetUsd }),
     ...(budgetTokens === undefined ? {} : { budgetTokens }),
+    ...(repetitions === undefined ? {} : { repetitions }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
   };
@@ -818,11 +838,21 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       ? suite.arms
       : parsed.arms.flatMap((id) => suite.arms.filter((arm) => arm.id === id));
 
+  // The repetition count is refused before a plan exists: it multiplies the paid cells, so a count
+  // outside the guard must never reach `buildPlan` and never print a plan that looks runnable.
+  const repetitionProblem = repetitionsRefusal(parsed.repetitions ?? 1);
+  if (repetitionProblem !== undefined) {
+    context.writeError(repetitionProblem);
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+
   const plan = buildPlan({
     tasks: suite.tasks,
     arms: plannedArms,
     suite: suite.name,
     model: parsed.model ?? "",
+    ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
   });

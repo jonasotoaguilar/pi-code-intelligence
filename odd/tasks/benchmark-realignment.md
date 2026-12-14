@@ -810,3 +810,37 @@ so a chain found with the wrong line scores as wrong — deliberate, because the
 but it is a harsh grade and the partial-credit path does not cover it (`gold` scores a file set, and
 this answer is not one). Only the mock-free `node --test` probe grades, so nothing here needs the
 repository's own toolchain.
+
+## T36 instrument: `--repetitions` (2026-12-12)
+
+**The gap, from `tool-surface.md:347`.** The harness had no repetition flag: the plan built one cell
+per task x arm ("one run per cell, no retries"), and the three paired repetitions of the last pilot
+came from running the whole suite three times (`odd/tasks/agent-pilot-evidence.md` L6). A paired
+comparison therefore needed three invocations, and the repetition identity never reached the record,
+so the analysis could not pair repetition *k* of one arm with repetition *k* of another.
+
+**The flag.** `--repetitions N` plans N cells per task x arm pair, groups them inside each task
+(repetition `0` of every arm in rotated order, then `1`, ...), and records the 0-based index on every
+planned cell and every `CellResult` as `repetition`. A repetition above one writes its own cell file
+(`cells/<task>-arm-<arm>-rep-<k>.json`); at `N = 1` nothing changes, and `plan.test.ts` asserts the
+same cell ids in the same order for every suite. The cap is `10`, because each repetition is a full
+paid suite and a paired read needs a handful; a count below `1` or above the cap is refused before a
+plan is printed.
+
+**Caps stay per run.** `--max-attempts`, `--budget-usd` and `--budget-tokens` already counted the
+whole invocation, so they cover every repetition and never a single one: `agents` at `N = 3` needs
+`--max-attempts 192`, not 64, and a smaller cap is refused rather than trimming the plan. The dry run
+states it on the caps line, and the README records [which field pairs with
+which](../../benchmarks/agents/README.md#repetitions-a-paired-run-from-one-command).
+
+**Record.** `aggregate.json` gains `repetitionRollup`, one summed entry per index, so drift between
+repetitions is visible before the cells are paired. `rollupByTierAndFront` is unchanged and still
+sums across repetitions.
+
+**Gates.** `npm test` 2245 / 2245 (0 skipped, +9 new), `npx tsc --noEmit` 0, `npm run
+check:boundaries` 0 violations (376 files). Dry runs: `headroom --arms A,R --repetitions 3` prints
+`4 tasks x 2 arms x 3 repetitions = 24 cells`, `repetitions: 3 (indices 0..2, grouped per task)` and
+`estimated attempts: 24`; the plain `agents` run still prints `16 tasks x 4 arms = 64 cells` and
+`estimated attempts: 64`. Differential check against the base commit in a temp copy: the cell ids and
+`order` of all four suites are identical (64, 48, 52, 12 cells), so no existing arm, suite or task
+moved. No paid cell was run.

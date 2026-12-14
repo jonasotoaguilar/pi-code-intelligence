@@ -1,5 +1,5 @@
 import type { SetScore } from "./score.ts";
-import type { RollupEntry } from "./rollup.ts";
+import type { RepetitionRollup, RollupEntry } from "./rollup.ts";
 import type { Config } from "../../contracts/config.ts";
 import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
@@ -224,6 +224,11 @@ export interface PlannedCell {
   readonly armId: ArmId;
   /** Position inside the task's rotated arm order, 0 through 3. */
   readonly order: number;
+  /**
+   * 0-based repetition index. Repetition `k` of one arm answers the same task as repetition `k` of
+   * every other arm, so the record can pair them; a plan of one repetition records one `0`.
+   */
+  readonly repetition: number;
 }
 
 export interface RunPlan {
@@ -232,6 +237,8 @@ export interface RunPlan {
   readonly thinking?: string;
   /** Which suite the plan belongs to; absent reads as the Stage B `agents` suite. */
   readonly suite?: SuiteName;
+  /** Cells planned per task x arm pair; every cell carries its 0-based index. Defaults to 1. */
+  readonly repetitions: number;
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
@@ -361,6 +368,8 @@ export interface CellResult {
   /** The front the task scores, when it declares one. */
   readonly front?: TaskFront;
   readonly armId: ArmId;
+  /** 0-based repetition index of the plan cell this result was produced from. */
+  readonly repetition: number;
   readonly armFeatures: ArmFeatures;
   readonly model: string;
   readonly provider: string | undefined;
@@ -401,4 +410,9 @@ export interface PilotAggregate {
   readonly cells: readonly CellResult[];
   /** Per tier and per front totals, derived from `cells` so the two can never disagree. */
   readonly rollup?: readonly RollupEntry[];
+  /**
+   * The same totals per repetition index, derived from `cells`. A one-repetition run records one
+   * `0` here, so the record always says how many repetitions it holds.
+   */
+  readonly repetitionRollup?: readonly RepetitionRollup[];
 }

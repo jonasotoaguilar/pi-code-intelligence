@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { ARMS, armById } from "../../../../benchmarks/agents/arms.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
-import { buildPlan } from "../../../../benchmarks/agents/plan.ts";
+import { MAX_REPETITIONS, buildPlan } from "../../../../benchmarks/agents/plan.ts";
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
 import {
   childEnvironment,
@@ -592,4 +592,64 @@ test("a failed index preparation is an error cell and never launches the host", 
   assert.equal(cell.metrics.wallTimeMs, 120_000, "no prompt was accepted, so the cell paid only for preparation");
   assert.equal(summary.exitCode, 3, "an error cell reports no usage, so the existing dollar-cap rule stops the run");
   assert.equal(summary.stopped, "budget");
+});
+
+/* -------------------------------------------------------------------------- */
+/* Repetitions: one record per repetition, and the count guarded before launch */
+/* -------------------------------------------------------------------------- */
+
+test("each repetition is a separate cell file and a separate record", async (t) => {
+  const { deps } = harness();
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL, repetitions: 2 });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 2 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells.length, 2);
+  assert.deepEqual(summary.cells.map((cell) => cell.repetition), [0, 1]);
+  for (const repetition of [0, 1]) {
+    const file = join(pilot.outDir, "cells", `${task().id}-arm-A-rep-${repetition}.json`);
+    const cell = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    assert.equal(cell.repetition, repetition, `repetition ${repetition} is recorded on its own cell`);
+  }
+
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    cells: Array<{ repetition: number }>;
+    repetitionRollup: Array<{ repetition: number; cells: number }>;
+  };
+  assert.deepEqual(aggregate.cells.map((cell) => cell.repetition), [0, 1]);
+  assert.deepEqual(aggregate.repetitionRollup.map((entry) => entry.repetition), [0, 1]);
+  assert.equal(aggregate.repetitionRollup[1]?.cells, 1);
+});
+
+test("a repetition count outside the guard is refused before any launch", async () => {
+  for (const value of ["0", "-2", "1.5", "abc", String(MAX_REPETITIONS + 1)]) {
+    const { deps, launches } = harness();
+    const lines: string[] = [];
+    const exitCode = await main(["--dry-run", "--model", MODEL, "--repetitions", value], {
+      env: {},
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    });
+    assert.equal(exitCode, 2, `${value}: ${lines.join("\n")}`);
+    assert.equal(launches.length, 0, `${value} starts nothing`);
+    assert.ok(lines.join("\n").includes("--repetitions"), `${value}: ${lines.join("\n")}`);
+  }
+});
+
+test("a dry run with repetitions prints the cell count, the repetition count and the caps scope", async () => {
+  const { deps, launches } = harness();
+  const lines: string[] = [];
+  const exitCode = await main(
+    ["--dry-run", "--suite", "headroom", "--arms", "A,R", "--repetitions", "3", "--model", MODEL],
+    { env: {}, deps, write: (line) => lines.push(line), writeError: (line) => lines.push(line) },
+  );
+
+  assert.equal(exitCode, 0, lines.join("\n"));
+  assert.equal(launches.length, 0);
+  const text = lines.join("\n");
+  assert.ok(text.includes("4 tasks x 2 arms x 3 repetitions = 24 cells"), text);
+  assert.ok(text.includes("repetitions: 3 (indices 0..2, grouped per task)"), text);
+  assert.ok(text.includes("estimated attempts: 24"), text);
+  assert.ok(text.includes("never per repetition"), text);
 });

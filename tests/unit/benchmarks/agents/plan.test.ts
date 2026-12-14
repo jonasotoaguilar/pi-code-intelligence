@@ -5,6 +5,9 @@ import { ARMS } from "../../../../benchmarks/agents/arms.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 import {
   APPROVAL_ENV,
+  MAX_REPETITIONS,
+  SUITE_NAMES,
+  SUITES,
   buildPlan,
   evaluateLaunch,
   formatPlan,
@@ -211,4 +214,121 @@ test("a dry run needs only the explicit model and warns instead of refusing", ()
   const noModel = evaluateLaunch({ plan, options: { dryRun: true }, env: {} });
   assert.equal(noModel.allowed, false);
   assert.ok(noModel.refusals.some((reason) => reason.includes("--model")));
+});
+
+/* -------------------------------------------------------------------------- */
+/* Repetitions: a paired run from one command                                 */
+/* -------------------------------------------------------------------------- */
+
+function noDecision(maxAttempts: number | undefined, budgetUsd: number | undefined) {
+  return { allowed: true, refusals: [], warnings: [], maxAttempts, budgetUsd, budgetTokens: undefined };
+}
+
+test("repetitions multiply the plan and every cell carries its 0-based index", () => {
+  const tasks = TASKS.slice(0, 2);
+  const arms = ARMS.slice(0, 2);
+  const plan = buildPlan({ tasks, arms, model: MODEL, repetitions: 3 });
+
+  assert.equal(plan.repetitions, 3);
+  assert.equal(plan.cells.length, tasks.length * arms.length * 3);
+  const keys = new Set(plan.cells.map((cell) => `${cell.taskId}/${cell.armId}/${cell.repetition}`));
+  assert.equal(keys.size, plan.cells.length, "every task x arm x repetition is its own cell");
+
+  for (const task of tasks) {
+    const cells = plan.cells.filter((cell) => cell.taskId === task.id);
+    assert.deepEqual(
+      cells.map((cell) => cell.repetition),
+      [0, 0, 1, 1, 2, 2],
+      `task ${task.id} groups its repetitions and keeps each arm set complete`,
+    );
+    for (const repetition of [0, 1, 2]) {
+      const paired = cells.filter((cell) => cell.repetition === repetition);
+      assert.deepEqual(
+        paired.map((cell) => cell.armId).sort(),
+        arms.map((arm) => arm.id).sort(),
+        `task ${task.id} repetition ${repetition} sees every arm once`,
+      );
+      assert.deepEqual(
+        paired.map((cell) => cell.order),
+        [0, 1],
+        `task ${task.id} repetition ${repetition} keeps the rotated arm order`,
+      );
+    }
+  }
+});
+
+test("the default repetition count is one and every suite's plan ids and order are unchanged", () => {
+  for (const name of SUITE_NAMES) {
+    const suite = SUITES[name];
+    const implicit = buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: name });
+    const explicit = buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: name, repetitions: 1 });
+
+    assert.equal(implicit.repetitions, 1, `${name} plans one repetition when none is asked for`);
+    assert.deepEqual(
+      explicit.cells.map((cell) => ({ taskId: cell.taskId, armId: cell.armId, order: cell.order })),
+      implicit.cells.map((cell) => ({ taskId: cell.taskId, armId: cell.armId, order: cell.order })),
+      `${name} keeps the same cell ids in the same order at one repetition`,
+    );
+    assert.deepEqual(
+      implicit.cells.map((cell) => cell.repetition),
+      implicit.cells.map(() => 0),
+      `${name} records repetition 0 for every cell of a one-repetition plan`,
+    );
+  }
+});
+
+test("a repeated plan prints the cell count, the repetition count and the scope of the caps", () => {
+  const plan = buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL, repetitions: 3 });
+  const lines = formatPlan(plan, noDecision(192, 10));
+  const text = lines.join("\n");
+
+  assert.equal(lines[0], "Stage B pilot plan: 16 tasks x 4 arms x 3 repetitions = 192 cells, one run per cell");
+  assert.ok(lines.includes("repetitions: 3 (indices 0..2, grouped per task)"), text);
+  assert.ok(lines.includes("estimated attempts: 192"), text);
+  assert.match(
+    text,
+    /caps: attempts 192, budget \$10 \(per run: one cap across every cell and every repetition, never per repetition\)/,
+  );
+  assert.ok(
+    plan.cells.every((cell) => text.includes(`order ${cell.order} repetition ${cell.repetition}`)),
+    "every planned cell line names its repetition, so a reader can pair them",
+  );
+});
+
+test("a one-repetition plan keeps its heading and still says how the caps apply", () => {
+  const plan = buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL });
+  const lines = formatPlan(plan, noDecision(64, 10));
+  const text = lines.join("\n");
+
+  assert.equal(lines[0], "Stage B pilot plan: 16 tasks x 4 arms = 64 cells, one run per cell");
+  assert.ok(lines.includes("repetitions: 1 (indices 0..0, grouped per task)"), text);
+  assert.match(
+    text,
+    /caps: attempts 64, budget \$10 \(per run: one cap across every cell and every repetition, never per repetition\)/,
+  );
+});
+
+test("a repetition count below one or above the cap is refused instead of planned", () => {
+  for (const repetitions of [0, -1, 1.5, Number.NaN, MAX_REPETITIONS + 1]) {
+    assert.throws(
+      () => buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL, repetitions }),
+      /--repetitions/,
+      `repetitions ${String(repetitions)} is not a plan`,
+    );
+  }
+
+  const capped = buildPlan({ tasks: TASKS.slice(0, 1), arms: ARMS.slice(0, 1), model: MODEL, repetitions: MAX_REPETITIONS });
+  assert.equal(capped.cells.length, MAX_REPETITIONS, "the cap itself is allowed");
+  assert.match(
+    (() => {
+      try {
+        buildPlan({ tasks: TASKS, arms: ARMS, model: MODEL, repetitions: MAX_REPETITIONS + 1 });
+        return "";
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    })(),
+    new RegExp(`capped at ${MAX_REPETITIONS}`),
+    "the refusal states the cap",
+  );
 });
