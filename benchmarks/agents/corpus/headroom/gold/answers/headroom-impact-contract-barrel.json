@@ -1,0 +1,11 @@
+{
+  "barrelImporters": [
+    "src/domain/ledger/list.ts",
+    "src/domain/ledger/projection.ts",
+    "src/http/handlers/search.ts",
+    "src/http/handlers/status.ts",
+    "src/observability/metrics.ts"
+  ],
+  "directImporters": ["src/cli/import.ts", "src/db/store.ts", "src/domain/ledger/append.ts"],
+  "unaffected": ["src/legacy/bridge.ts", "src/legacy/ledger-store.ts"]
+}

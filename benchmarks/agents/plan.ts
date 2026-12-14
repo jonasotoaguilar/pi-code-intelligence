@@ -1,5 +1,6 @@
 import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, PROMPT_ARMS, REPLACEMENT_ARMS, armById } from "./arms.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
@@ -44,11 +45,20 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // arm: the comparison the owner asked for, plus whether replacing beats adding.
     arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
   },
+  headroom: {
+    name: "headroom",
+    planLabel: "Headroom pilot plan",
+    tasks: HEADROOM_TASKS,
+    // The three arms this corpus needs and no more: bare Pi as the baseline, this package adding its
+    // own tools, and the same-name surface (`R`) answering the host's own names. Without `R` a cell
+    // cannot say whether replacing beats adding, which is the hypothesis the corpus is for.
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {

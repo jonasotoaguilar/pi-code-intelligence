@@ -103,7 +103,7 @@ function firstTask(tasks: readonly AgentTask[]): AgentTask {
 /* -------------------------------------------------------------------------- */
 
 test("the registry is data: each suite keeps its own tasks and arms", () => {
-  assert.deepEqual(Object.keys(SUITES).sort(), ["agents", "non-code", "repos"]);
+  assert.deepEqual(Object.keys(SUITES).sort(), ["agents", "headroom", "non-code", "repos"]);
   assert.equal(SUITES.agents.tasks, TASKS);
   assert.equal(SUITES.agents.arms, ARMS);
   assert.equal(SUITES["non-code"].tasks, NON_CODE_TASKS);

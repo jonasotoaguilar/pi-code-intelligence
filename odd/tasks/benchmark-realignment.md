@@ -754,3 +754,59 @@ record distinguishes it.
 **Still unverified.** A paid cell (none was run); a package root the host reports through a symlink
 or a different absolute path reads `unknown` and fails loudly; the pinned host is the only one
 probed. Nothing outside `benchmarks/` and `tests/` changed.
+
+**L12 (corpus with headroom: four tasks on a tree one pattern cannot describe, and the candidates
+that were rejected).** The corpus the S7 defect asked for, per `odd/tasks/tool-surface.md` T6. It is a
+fourth suite, `headroom`, on a committed fixture (`benchmarks/fixtures/headroom-repo`, 44 files under
+`src/`), because the three existing suites keep the cells their recorded numbers were taken with and a
+corpus with a different task shape is a different plan.
+**The tasks, their expected answers and why a text search fails.**
+| Task | Front / tier (computed) | Expected answer | Why `grep` + one `read` fails |
+|---|---|---|---|
+| `headroom-impact-contract-barrel` | exploration / large | 5 `barrelImporters`, 3 `directImporters`, 2 `unaffected` — a partition of the ten files that mention `LedgerStore` under `src/` once the three sleeves are excluded (13 files mention it in total) | the ten hits have four roles; the role is the module each specifier resolves to, and two of the ten are a vendored interface of the same name |
+| `headroom-callers-aliased` | exploration / large | 3 `callers` + 1 test file | nine hits, four callers (three sources and one test); one arrives through the ledger barrel, one as `recordEntry` from the domain barrel, one as `ledger.appendEntry` through a namespace, and five hits are decoys |
+| `headroom-flow-report-request` | exploration / large | ordered path of 5 modules, `dynamicHop: src/http/handlers/export.ts`, `executionAlias: executeReport` | the route table stores a handler id as a string, so the answering module has **no** incoming static import; neither hit a search for `runShell` returns orders a chain |
+| `headroom-vulnerability-chains` | verification / medium | three chains at `file:line:method` — `compose.ts:15:composeReport`, `resolve.ts:13:resolveAssetPath`, `search.ts:24:searchEntries` — with `command-injection`, `path-traversal`, `sql-injection` | every sink (`runShell`, `readTextFile`, `runStatement`) is correct code; the finding is the caller two or three files away, and five similar-but-safe chains must not be reported |
+**Verifiers.** One `node --test` probe per task under `corpus/probes/`, arriving with the cell and
+comparing `answer.json` with a literal `deepEqual` gold; no judge model, no prose. The gold is not
+trusted on its own: `headroom-corpus.test.ts` re-derives all four answers from the fixture bytes with
+its own import resolver (relative specifiers, `export *`, `export { } from`, aliasing, namespaces),
+re-reads every vulnerability line to prove it still sits inside the method it is attributed to,
+proves the dynamic hop has no static importer at all, and asserts the three impact lists partition
+exactly the files that mention the contract. `headroom-non-vacuity.test.ts` proves each probe rejects
+an untouched fixture, accepts the committed answer, is deterministic, rejects a *plausible* wrong
+answer (one role off, the decoy caller, the executor's declared name instead of its local alias, the
+benign sink reported as a finding) and fails a cell that rewrites a protected source file.
+**Tier.** `tier.ts` computes it, nothing declares it: the three exploration tasks take
+`tierForSearchSpace` over the candidate count **measured** from the fixture (`candidateCount("src")` =
+44 files, `hops: 2`) and the detection task takes `tierForChange` over the repair its ground truth
+bounds (3 files, 3 lines, no tests) → medium. The corpus test recomputes both.
+**The arm that runs the replacement surface.** `R` was already declared (`L10`); the `headroom` suite
+plans it beside `A` and `C`, so a cell of this corpus can say whether replacing beats adding. The
+plan is 4 tasks x 3 arms = **12 cells**.
+**Candidates rejected for having no headroom, with the reason for each.** Every one is a question a
+single textual search answers, which is exactly the S7 task defect this corpus exists to remove:
+- "which file declares `STORE_VERSION`" — one hit, one read, nothing to resolve;
+- "which files import `src/util/shell.ts`" — the specifier is the answer; a path search returns the set;
+- "list the handler modules under `src/http/handlers/`" — `ls` answers it and no relation is involved;
+- "which test file covers `appendEntry`" — the test name is the function name, one hit;
+- "find the hard-coded asset root" — one literal, one hit, no second hop;
+- "which modules import the contract module directly" — that is one of the three answers above, and it
+  was kept only as one list *inside* a partition that a text search cannot complete;
+- "who calls `runShell`" — the aliased import makes the call-site grep wrong but the answer is still a
+  single-file set, so it is a `hops: 1` question and it was folded into the flow task instead.
+**Dry run, before and after.** Before: `agents` 16 x 4 = 64, `non-code` 12 x 4 = 48, `repos` 13 x 4 =
+52 — 164 cells. After: the same three unchanged plus `headroom` 4 x 3 = 12, so **176 cells** across
+four suites; `--suite headroom` prints `4 tasks x 3 arms = 12 cells` and starts nothing. The existing
+suites' cells are asserted unchanged in `headroom-suite.test.ts`, and the registry assertion in
+`suite.test.ts` gained the one new key.
+**Gates.** `npm test` 2236 / 2236 (0 skipped, +41 new), `tsc --noEmit` 0, `check:boundaries` 0
+violations. No paid cell was run: this slice is the corpus, not the measurement, and T7's condition in
+`tool-surface.md` L15 still holds.
+**Recorded limits.** The fixture is synthetic and committed, so its vulnerabilities are visible to
+anyone who reads the corpus: the task measures whether a chain is traced, not whether a defect is
+discoverable in an unfamiliar repository. The detection answer is graded exactly at `file:line:method`,
+so a chain found with the wrong line scores as wrong — deliberate, because the line is the evidence,
+but it is a harsh grade and the partial-credit path does not cover it (`gold` scores a file set, and
+this answer is not one). Only the mock-free `node --test` probe grades, so nothing here needs the
+repository's own toolchain.

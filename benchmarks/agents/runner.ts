@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
+import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
 import { declaredTools, extractMetrics, withSessionStats, zeroArgumentCounts } from "./metrics.ts";
 import {
   TOOL_OWNER_FILE,
@@ -899,6 +900,12 @@ export function createLiveDependencies(): PilotDependencies {
     verify: async (task, worktree) => {
       if (task.fixture === "non-code") {
         return await verifyNonCodeTask({ task, worktree });
+      }
+      // A headroom task is authored on its own committed fixture, so the protected comparison has to
+      // run against those bytes: against any other fixture every protected path reads as a missing
+      // file, and the probe's verdict is never the one recorded.
+      if (task.fixture === "headroom") {
+        return await verifyTask({ task, worktree, fixtureDir: HEADROOM_FIXTURE_DIR });
       }
       // A repository task is compared against the clone at its pinned commit, never against a shipped
       // fixture: the fixture would report every file as changed. A task with a planted defect is

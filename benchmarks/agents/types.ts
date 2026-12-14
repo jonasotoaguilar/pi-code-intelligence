@@ -10,7 +10,7 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos";
+export type SuiteName = "agents" | "non-code" | "repos" | "headroom";
 
 export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3";
 
@@ -175,7 +175,14 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code";
+  readonly fixture?: "agents" | "non-code" | "headroom";
+  /**
+   * Why a plain text search cannot answer this task, when that is the reason the task exists.
+   *
+   * A corpus with headroom is a corpus whose tasks defeat `grep` plus one `read`; a task that states
+   * no reason is how one without headroom gets in, so the headroom corpus asserts this is present.
+   */
+  readonly headroom?: string;
   /**
    * A cloned repository instead of a committed fixture. Exactly one source may be named: a task is
    * either authored on a fixture this package ships or on a pinned remote, never both.

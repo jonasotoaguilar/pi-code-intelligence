@@ -1,0 +1,11 @@
+{
+  "path": [
+    "src/http/server.ts",
+    "src/http/router.ts",
+    "src/http/handlers/export.ts",
+    "src/domain/report/compose.ts",
+    "src/util/shell.ts"
+  ],
+  "dynamicHop": "src/http/handlers/export.ts",
+  "executionAlias": "executeReport"
+}
