@@ -11,6 +11,8 @@ import type { TaskTier } from "./types.ts";
  *   returns more noise than signal and the arm must choose a subtree before reading;
  * - change size: SWE-bench Verified bands on `files_touched`/`net_loc` and reports that lines changed
  *   predict difficulty 11x while multi-file tasks are 4x harder, so files dominate and lines refine.
+ *   Four to six mechanical files (within 30 net lines, no test edits) stay medium: the scale corpus
+ *   needs a medium multi-edit tier below the seven-file large boundary.
  */
 
 export interface SearchSpaceMeasurement {
@@ -42,7 +44,7 @@ export interface ChangeMeasurement {
 }
 
 export function tierForChange(measurement: ChangeMeasurement): TaskTier {
-  if (measurement.touchesTests || measurement.files > 3 || measurement.netLines > 30) {
+  if (measurement.touchesTests || measurement.files > 6 || measurement.netLines > 30) {
     return "large";
   }
   if (measurement.files > 1) {

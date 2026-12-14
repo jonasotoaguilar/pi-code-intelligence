@@ -698,7 +698,7 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");

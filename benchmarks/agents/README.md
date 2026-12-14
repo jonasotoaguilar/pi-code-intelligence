@@ -18,6 +18,10 @@ node benchmarks/agents/runner.ts --dry-run --suite non-code --model example/mode
 node benchmarks/agents/runner.ts --dry-run --suite headroom --arms A,R --repetitions 3 \
   --model example/model
 
+# The scale suite: small control plus medium/large multi-read and multi-edit tasks.
+node benchmarks/agents/runner.ts --dry-run --suite scale --arms A,R --repetitions 3 \
+  --model example/model
+
 # A live run (refused until the owner approves it — see below).
 PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
   --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
@@ -25,7 +29,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves three suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves five suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -34,6 +38,8 @@ launched) with the names that exist.
 | `agents` (default) | `corpus/tasks.ts`, 16 | `ARMS`, A-D | 64 | `fixtures/agents-repo` |
 | `non-code` | `corpus/non-code/tasks.ts`, 12 | `K_ARMS`, K0-K3 | 48 | `fixtures/non-code-repo` |
 | `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
+| `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
+| `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured.

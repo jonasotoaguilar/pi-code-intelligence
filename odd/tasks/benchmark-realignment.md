@@ -844,3 +844,40 @@ check:boundaries` 0 violations (376 files). Dry runs: `headroom --arms A,R --rep
 `estimated attempts: 64`. Differential check against the base commit in a temp copy: the cell ids and
 `order` of all four suites are identical (64, 48, 52, 12 cells), so no existing arm, suite or task
 moved. No paid cell was run.
+
+## T6 scale corpus: multi-read and multi-edit headroom (2026-12-12)
+
+**The gap, from the last paid headroom run.** The four headroom tasks need relations one pattern
+cannot give, but the cells read only one to three files on average: arm `R` used `reads` 0 times,
+`files` 0 times and no selector, so the multi-file options were never exercised. A corpus that never
+needs the batch surface cannot measure its adoption or its savings.
+
+**The suite.** A fifth suite `scale` on the same committed `headroom-repo` fixture (no fixture
+growth, same deterministic loader), 6 tasks x 3 arms (A, C, R) = 18 cells; the four existing suites
+keep 64, 48, 52 and 12 cells. Every task carries a `headroom` note about the turn cap and its tier is
+computed by `tier.ts`, not typed. The medium multi-edit tier adds a boundary clarification in
+`tier.ts`: four to six mechanical files within 30 net lines and no test edits are medium, while
+seven-plus files (or test edits, or more than 30 lines) remain large; the existing headroom and
+repository tiers are unchanged.
+
+| Task | Front / tier (computed) | Turn cap | What the verifier checks | Why one-call-per-file/native fails |
+|---|---|---|---|---|
+| `scale-handler-routes-read` | exploration / medium (44 candidates, ambiguous) | 6 | `answer.json`: every route's method, path, handler file and sorted query keys | router plus six handler files; one read per call spends the cap before answer.json |
+| `scale-handler-operations-read` | exploration / medium (44 candidates, ambiguous) | 6 | `answer.json`: every route's handler and first domain/db operation (ignoring `createStore`) | both sides of the mapping live in seven files; no single grep yields the table |
+| `scale-handler-imports-edit` | implementation / medium (6 files, 12 net lines) | 4 | exact final bytes of six handler files (contract import path rewritten) | six per-file edits exceed 4 turns; one `edit` with `files` does all six |
+| `scale-contract-revision-edit` | implementation / medium (4 files, 4 net lines) | 3 | exact final bytes of four contract files (revision line appended) | four per-file edits exceed 3 turns; one `edit` with `files` does all four |
+| `scale-contract-impact-edit` | implementation / large (8 files) | 8 | `answer.json` classification of `LedgerStore` mentions plus exact final bytes of eight importers with marker line | relation across the contract boundary (13 hits, 8 dependants) plus byte edits; per-file read and edit both exceed 8 turns, structural + batch fit |
+| `scale-single-constant-control` | exploration / small (4 candidates, 1 hop) | 4 | `answer.json`: declaring file and exact `STORE_VERSION` value | control: one grep + one read succeeds inside the cap; no batch needed |
+
+**Verifiers.** One `node --test` probe per task under `corpus/probes/`; answer tasks compare
+`answer.json` by `deepEqual`/equality, edit tasks compare the full resulting bytes of every target
+file. No judge model, no prose. `scale-corpus.test.ts` re-derives the route, query-key, operation and
+contract-impact answers from the committed fixture bytes and recomputes every tier;
+`scale-non-vacuity.test.ts` rejects untouched fixtures, accepts the committed reference answers and
+reference edit bytes, rejects plausible wrong answers and partial edits, and rejects a protected-file
+rewrite; `scale-suite.test.ts` pins the plan, the 18-cell default, the `A,R` x 3 = 36-cell dry run
+and the unchanged cells of the four existing suites.
+
+**Gates.** See the task report: `npm test`, `npx tsc --noEmit`, `npm run check:boundaries`, and the
+dry run `--suite scale --arms A,R --repetitions 3`. No paid cell was run and no commit was made.
+
