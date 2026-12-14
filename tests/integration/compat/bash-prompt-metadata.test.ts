@@ -181,7 +181,7 @@ test("the <tools> section carries our bash snippet in replacement mode, not the 
     const bash = declared(request, "bash");
     assert.ok(bash, "bash is declared");
     assert.equal(bash.description.includes(BASH_DESCRIPTION_LINE), false, bash.description);
-    assert.deepEqual(bash.parameterKeys, ["command", "timeout"], "the host's own parameter schema");
+    assert.deepEqual(bash.parameterKeys, ["command", "timeout", "workdir"], "the owned schema: the host's two plus `workdir`");
   } finally {
     await session.close();
   }
@@ -216,7 +216,7 @@ test("with only bash declared, the row is the same text and still names no tool"
     // seam's and no arm means no sentence, which is what keeps the arm the only gate on it.
     assert.equal(bash.description.includes(BASH_DESCRIPTION_LINE), false, bash.description);
     assert.deepEqual(forbiddenIn(bash.description), [], bash.description);
-    assert.deepEqual(bash.parameterKeys, ["command", "timeout"], "the host's own parameter schema");
+    assert.deepEqual(bash.parameterKeys, ["command", "timeout", "workdir"], "the owned schema: the host's two plus `workdir`");
   } finally {
     await session.close();
   }

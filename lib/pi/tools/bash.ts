@@ -27,9 +27,15 @@
  * wrapper* rather than the host's `execute`: it builds the host definition per call with the
  * session's live shell settings — `shellCommandPrefix` verbatim and `shellPath` normalized the way
  * the host normalizes it — and forwards all five arguments (`toolCallId`, `params`, `signal`,
- * `onUpdate`, `ctx`) unchanged. What it adds is exactly the shell settings the host's own factory is
- * never handed by an extension; identity with the host's function object is not claimed, and a probe
- * that compares function identity reports `false`, correctly.
+ * `onUpdate`, `ctx`) unchanged. When `workdir` is present, the wrapper resolves it against the call's
+ * cwd, replaces `ctx.cwd` with it and strips `workdir` from the params handed to the host; the host
+ * still validates the directory and spawns the command. What it adds is exactly the shell settings
+ * the host's own factory is never handed by an extension; identity with the host's function object is
+ * not claimed, and a probe that compares function identity reports `false`, correctly.
+ *
+ * The parameter schema is a plain-object root that keeps the host's `command` and `timeout`
+ * properties by reference and adds optional `workdir` (a non-empty string). No composition keyword is
+ * used at the root (T34/L46/L56), and `Type.Unsafe` keeps the optional marker out of the wire schema.
  *
  * The description is not ours either: the anti-pattern sentence is the loadout seam's
  * (`BASH_DESCRIPTION_LINE`), delivered behind `features.augmentation`. Keeping it there is the
@@ -43,10 +49,18 @@
  */
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createBashToolDefinition,
+  type BashToolDetails,
+  type ExtensionAPI,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import Type from "typebox";
+
+import { cwdOf } from "./session-context.ts";
 
 export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 
@@ -59,17 +73,40 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * At most two short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
+ * At most three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
  * explicitly as the tools to use instead of `cat`, `sed`, `rg` and python one-liners (reversing L53
- * for measurement); the second restates the host's own `PI_*` rule rather than dropping it.
+ * for measurement); the second restates the host's own `PI_*` rule rather than dropping it; the
+ * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
   "Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.",
   "Use bash to inspect PI_* environment variables for current model and session details.",
+  "Each bash call runs in a fresh shell: pass `workdir` instead of using `cd`.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */
 const nativeBash = createBashToolDefinition(process.cwd());
+
+export const BASH_WORKDIR_PARAMETER_DESCRIPTION =
+  "Working directory for this command. Defaults to the session working directory; a relative path is resolved against it.";
+
+/**
+ * `Type.Unsafe` keeps the new property a plain schema object, as the host's own properties are, so
+ * TypeBox's optional marker stays non-enumerable and never reaches the serialised wire schema.
+ */
+const bashWorkdirProperty = Type.Unsafe<string>({
+  ...Type.String({ minLength: 1 }),
+  description: BASH_WORKDIR_PARAMETER_DESCRIPTION,
+});
+
+const bashParameters = {
+  command: nativeBash.parameters.properties.command,
+  timeout: nativeBash.parameters.properties.timeout,
+  workdir: Type.Optional(bashWorkdirProperty),
+} as const;
+
+/** Plain-object root: the host's two properties by reference plus one optional non-empty string. */
+export const BashReplacementInputSchema = Type.Object(bashParameters);
 
 /**
  * A Windows drive path spelled the way the shell under it spells it. Copied from the host's own
@@ -123,6 +160,12 @@ export interface BashShellSettings {
 export interface BashReplacementDeps {
   /** The host's own shell settings, read per call so a reloaded setting is obeyed. */
   shellSettings(): BashShellSettings;
+  /**
+   * The host's own definition for one call. Absent means the host's factory with the live shell
+   * settings, which is what ships; the seam exists so a test can observe the params and ctx the
+   * wrapper hands to the host's own execute without reproducing the command.
+   */
+  bashDefinition?(): ReturnType<typeof createBashToolDefinition>;
 }
 
 /**
@@ -134,6 +177,7 @@ export interface BashReplacementDeps {
  * `shellPath` by an extension, so the definition has to be built here to carry it.
  */
 function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashToolDefinition> {
+  if (deps.bashDefinition !== undefined) return deps.bashDefinition();
   const settings = deps.shellSettings();
   const shellPath = normalizeShellPath(settings.shellPath);
   return createBashToolDefinition(process.cwd(), {
@@ -152,13 +196,33 @@ function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashTool
  */
 export function createBashReplacementTool(
   deps: BashReplacementDeps,
-): ReturnType<typeof createBashToolDefinition> {
-  const execute: typeof nativeBash.execute = async (toolCallId, params, signal, onUpdate, ctx) =>
-    await hostBashOf(deps).execute(toolCallId, params, signal, onUpdate, ctx);
+): ToolDefinition<typeof BashReplacementInputSchema, BashToolDetails | undefined> {
+  const execute: ToolDefinition<
+    typeof BashReplacementInputSchema,
+    BashToolDetails | undefined
+  >["execute"] = async (toolCallId, params, signal, onUpdate, ctx) => {
+    const host = hostBashOf(deps);
+    if (params.workdir === undefined) {
+      return await host.execute(toolCallId, params, signal, onUpdate, ctx);
+    }
+    const callCwd = cwdOf(ctx) ?? process.cwd();
+    const resolvedWorkdir = isAbsolute(params.workdir)
+      ? params.workdir
+      : resolvePath(callCwd, params.workdir);
+    const nativeParams =
+      params.timeout === undefined
+        ? { command: params.command }
+        : { command: params.command, timeout: params.timeout };
+    return await host.execute(toolCallId, nativeParams, signal, onUpdate, {
+      ...ctx,
+      cwd: resolvedWorkdir,
+    });
+  };
   return {
     ...nativeBash,
     // The description stays the host's: the sentence is the loadout seam's line, and the seam is the
     // only place the arm is known and re-read.
+    parameters: BashReplacementInputSchema,
     promptSnippet: BASH_PROMPT_SNIPPET,
     promptGuidelines: [...BASH_PROMPT_GUIDELINES],
     execute,

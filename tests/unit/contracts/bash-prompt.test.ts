@@ -59,12 +59,18 @@ describe("bash prompt metadata: the snippet is ours and names bash", () => {
 });
 
 describe("bash prompt metadata: guidelines name bash and the three file tools", () => {
-  test("at most two short bullets, each naming bash", () => {
+  test("at most three short bullets, each naming bash", () => {
     assert.ok(BASH_PROMPT_GUIDELINES.length > 0, "the declaration carries guidelines");
-    assert.ok(BASH_PROMPT_GUIDELINES.length <= 2, "at most two short bullets per tool");
+    assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "at most three short bullets per tool");
     for (const guideline of BASH_PROMPT_GUIDELINES) {
       assert.match(guideline, /\bbash\b/, `the bullet names the tool: ${guideline}`);
     }
+    assert.ok(
+      BASH_PROMPT_GUIDELINES.includes(
+        "Each bash call runs in a fresh shell: pass `workdir` instead of using `cd`.",
+      ),
+      "the workdir rule is stated as a bullet",
+    );
     // The host's own PI_* rule is restated, not dropped, and it names the tool like every other.
     const host = BASH_PROMPT_GUIDELINES.find((guideline) => guideline.includes("PI_*"));
     assert.ok(host !== undefined, "the host's own PI_* guideline is restated");
