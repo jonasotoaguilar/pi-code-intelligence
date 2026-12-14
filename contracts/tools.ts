@@ -211,7 +211,7 @@ export function exploreToolSurface(knowledgeRetrieval: boolean): ExploreToolSurf
 export const GREP_TOOL_NAME = "grep";
 
 /** Matched lines above this bound reach no graph: the bound is what keeps the block bounded. */
-export const GREP_ENRICHMENT_MAX_HITS = 5;
+export const GREP_ENRICHMENT_MAX_HITS = 100;
 
 /** Matched symbols enriched per call; matches beyond it keep the plain answer only. */
 export const GREP_ENRICHMENT_MAX_SYMBOLS = 3;
@@ -227,9 +227,8 @@ export const GREP_ENRICHMENT_MAX_TESTS = 2;
  * bound is visible before a call is made and never discovered by trial.
  */
 export const GREP_ENRICHMENT_DESCRIPTION_SUFFIX =
-  ` When \`pattern\` is one identifier and there are at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches, ` +
-  "each matched symbol also reports its definition, callers and referencing tests with line ranges; " +
-  "otherwise use `explore` for those.";
+  ` With one identifier as \`pattern\` and at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches, ` +
+  "each matched symbol also reports its definition, callers and referencing tests.";
 
 /** Printed when a bound or a provider state keeps the answer at plain matches. */
 export const GREP_ENRICHMENT_SKIPPED_NOTE = "use `explore` for the definition, callers and tests of one symbol";

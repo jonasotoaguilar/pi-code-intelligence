@@ -25,7 +25,8 @@ describe("grep contract", () => {
     assert.equal(sentence.split(".").filter((part) => part.trim().length > 0).length, 1, sentence);
     assert.match(sentence, new RegExp(`at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches`));
     assert.match(sentence, /identifier/);
-    assert.match(sentence, /explore/);
+    assert.match(sentence, /definition, callers and referencing tests/);
+    assert.doesNotMatch(sentence, /explore/, "the suffix must not name a tool the session may not declare");
   });
 
   test("only one identifier shape may be enriched", () => {

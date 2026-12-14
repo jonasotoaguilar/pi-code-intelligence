@@ -65,7 +65,7 @@ export const GREP_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool (S7). */
 export const GREP_PROMPT_GUIDELINES: readonly string[] = [
-  "Call grep with one identifier as `pattern` for the matches plus that symbol's definition, callers and tests.",
+  "Call grep with one identifier as `pattern` for matches plus that symbol's definition, callers and tests.",
   "Use grep for a pattern, not for impact, a complete caller set or a request flow.",
 ];
 

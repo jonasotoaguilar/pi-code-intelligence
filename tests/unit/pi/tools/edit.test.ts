@@ -648,9 +648,9 @@ describe("edit prompt metadata", () => {
     for (const guideline of EDIT_PROMPT_GUIDELINES) {
       assert.match(guideline.toLowerCase(), /\bedit\b/, guideline);
     }
-    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /batch one file's blocks in a single edit call/);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /batch one file's blocks in one call/);
     assert.match(EDIT_PROMPT_GUIDELINES[1] ?? "", /oldText must uniquely match/);
-    assert.match(EDIT_PROMPT_GUIDELINES[2] ?? "", /not applied atomically/);
+    assert.match(EDIT_PROMPT_GUIDELINES[1] ?? "", /not atomic/);
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 

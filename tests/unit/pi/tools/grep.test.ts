@@ -241,8 +241,9 @@ describe("grep replacement: registration and surface", () => {
         `the host's ${field} parameter stays available`,
       );
     }
-    assert.match(tool?.description ?? "", /at most 5 matches/);
-    assert.match(tool?.description ?? "", /explore/);
+    assert.match(tool?.description ?? "", /at most 100 matches/);
+    assert.match(tool?.description ?? "", /definition, callers and referencing tests/);
+    assert.doesNotMatch(tool?.description ?? "", /explore/);
   });
 });
 

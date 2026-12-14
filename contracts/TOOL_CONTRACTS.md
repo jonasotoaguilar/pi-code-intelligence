@@ -156,7 +156,7 @@ Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read fi
 
 - Use read instead of cat or sed.
 - Use read with `reads` to return several files or ranges in one call.
-- Use read `symbol` for a definition, `section` for Markdown, `key` for configuration.
+- Use read `reads` for several files or ranges in one call; `symbol`, `section` or `key` select one unit.
 
 A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes all three.
 
@@ -206,11 +206,11 @@ Strategy: native-compatible **replacement** (same name, same contract), register
 
 Parameters: the host's own objects, re-declared from its definition so names, descriptions and defaults cannot drift — `pattern` (required), `path`, `glob`, `ignoreCase`, `literal`, `context`, `limit`. The replacement adds none.
 
-Description (shipped): the host's description plus one sentence stating the bound — "When `pattern` is one identifier and there are at most 5 matches, each matched symbol also reports its definition, callers and referencing tests with line ranges; otherwise use `explore` for those."
+Description (shipped): the host's description plus one sentence stating the bound — "When `pattern` is one identifier and there are at most 100 matches, each matched symbol also reports its definition, callers and referencing tests with line ranges; otherwise use `explore` for those."
 
 Structural block, delimited by `[Structural context — delimited: definition, callers and tests per matched symbol]` and `[End structural context]`: per matched symbol, its definition site, at most 3 callers and at most 2 test references, each as `path:startLine-endLine`. At most 3 symbols are enriched. A test reference is a static match in a test path, not coverage.
 
-Enrichment happens only for an identifier-shaped `pattern` with at most 5 verified matches (one past the bound is requested, so "more" is provable). Otherwise the plain matches are returned plus exactly one line naming the alternative `explore`, and no provider is reached when the bound itself excludes the call. The same single line is printed when `glob` is set (the textual provider honours `path`, not a glob, so symbols from outside the caller's filter would be a wrong answer), when no structural or text provider is composed, when the scope is denied, when the text search times out, and when no index answers — `grep` never creates one. If the graph cannot resolve a relationship, the symbol keeps its exact matches and no caller or definition is claimed.
+Enrichment happens only for an identifier-shaped `pattern` with at most 100 verified matches (one past the bound is requested, so "more" is provable). Otherwise the plain matches are returned plus exactly one line naming the alternative `explore`, and no provider is reached when the bound itself excludes the call. The same single line is printed when `glob` is set (the textual provider honours `path`, not a glob, so symbols from outside the caller's filter would be a wrong answer), when no structural or text provider is composed, when the scope is denied, when the text search times out, and when no index answers — `grep` never creates one. If the graph cannot resolve a relationship, the symbol keeps its exact matches and no caller or definition is claimed.
 
 Annotation policy for non-code matches (P1, A-03 extension): an explicit enhanced view may add, beside an unchanged match line, the heading ancestry of a Markdown match or the verified key path of a configuration match (for example `docs/ARCHITECTURE.md:120 — under "3. Runtime component model"` or `package.json:18 — /scripts/test`). Annotations are metadata derived from the same bytes. They:
 
@@ -287,9 +287,8 @@ Description (shipped): the host's description plus one sentence — "Also edits 
 
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, several blocks in one file or several files in one call". Guidelines, at most three, each naming `edit`, with the host's own two rules restated first:
 
-- Use edit for targeted changes; batch one file's blocks in a single edit call.
-- In edit, each oldText must uniquely match the original; keep matches short.
-- Use edit `files` to change several files in one call; not applied atomically.
+- Use edit for targeted changes; batch one file's blocks in one call.
+- Use edit `files` for several files in one call (not atomic); each oldText must uniquely match.
 
 The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the second bullet is guidance and not a condition the tool enforces.
 

@@ -72,7 +72,7 @@ export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each
 
 /** The one sentence added to the host's own description; the native text stays byte-identical. */
 export const READ_SELECTOR_DESCRIPTION_SUFFIX =
-  "Also reads a Markdown `section`, a configuration `key`, a `symbol`'s definition range, or several files/ranges in one call via `reads`.";
+  "Also reads a Markdown `section`, config `key`, `symbol` definition range, or several files via `reads`.";
 
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
@@ -85,8 +85,7 @@ export const READ_PROMPT_SNIPPET =
 /** At most three bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Use read with `reads` to return several files or ranges in one call.",
-  "Use read `symbol` for a definition, `section` for Markdown, `key` for configuration.",
+  "Use read `reads` for several files or ranges in one call; `symbol`, `section` or `key` select one unit.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
