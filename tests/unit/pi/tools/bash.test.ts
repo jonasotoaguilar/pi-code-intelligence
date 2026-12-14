@@ -361,27 +361,24 @@ describe("the shell path reaches the command the way the host's own normalizatio
 });
 
 /* -------------------------------------------------------------------------- */
-/* the shipped guidance names no tool, so it cannot be stale                   */
+/* the shipped guidance names the file tools to use instead of shell commands */
 /* -------------------------------------------------------------------------- */
 
 /**
- * L53's decision: the guidance stops naming tools. Three rounds each closed one way the text could
- * name an absent tool and each opened another, because the text depended on a set other extensions
- * change after this package has spoken. Text that names no tool cannot be stale, so the rule is
- * mechanical: none of these words may appear as a whole word, in any letter case, in anything the
- * model reads from this package about `bash`. Plain English verbs ("viewing", "searching",
- * "changing") are allowed, and so are the shell commands the guidance replaces.
+ * Reverses L53 (`odd/tasks/tool-surface.md`) for measurement: the guidance names `read`, `grep`
+ * and `edit` explicitly so the model is told which tools replace `cat`, `sed`, `rg` and python
+ * one-liners. The rule is mechanical: those three names may appear in the guidelines, and no other
+ * tool name may appear as a whole word, in any letter case, in anything the model reads from this
+ * package about `bash`. Plain English verbs are allowed, and so are the shell commands the guidance
+ * replaces.
  */
-const FORBIDDEN_GUIDANCE_WORDS = [
-  "read",
-  "grep",
-  "edit",
-  "find",
-  "ls",
-  "write",
-  "explore",
-  "recall",
-] as const;
+const FORBIDDEN_GUIDANCE_WORDS = ["find", "ls", "write", "explore", "recall"] as const;
+
+const NAMED_FILE_TOOLS = ["read", "grep", "edit"] as const;
+
+function namedFileToolsIn(text: string): string[] {
+  return NAMED_FILE_TOOLS.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
+}
 
 /** The words that may not appear, plus the two-word phrase that means the same thing. */
 function forbiddenIn(text: string): string[] {
@@ -393,7 +390,7 @@ function forbiddenIn(text: string): string[] {
   return found;
 }
 
-describe("the shipped bash guidance names no tool", () => {
+describe("the shipped bash guidance names read, grep and edit and no other tool", () => {
   const shippedTexts = (): Array<[string, string]> => [
     ["the snippet", BASH_PROMPT_SNIPPET],
     ...[...BASH_PROMPT_GUIDELINES].map(
@@ -402,22 +399,26 @@ describe("the shipped bash guidance names no tool", () => {
     ["the description sentence", BASH_DESCRIPTION_LINE],
   ];
 
-  test("no shipped text contains a tool name as a whole word", () => {
+  test("no shipped text names a tool outside read, grep and edit", () => {
     for (const [label, text] of shippedTexts()) {
-      assert.deepEqual(forbiddenIn(text), [], `${label} names no tool: ${text}`);
+      assert.deepEqual(forbiddenIn(text), [], `${label} names no other tool: ${text}`);
     }
   });
 
-  test("the snippet still says what bash is for, and no text names a tool to use instead", () => {
+  test("the guidelines name read, grep and edit exactly, and the snippet names only bash", () => {
+    const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
+    assert.deepEqual(
+      namedFileToolsIn(guidelines).sort(),
+      [...NAMED_FILE_TOOLS].sort(),
+      "the guidance names the three file tools and no fourth tool",
+    );
+    assert.deepEqual(namedFileToolsIn(BASH_PROMPT_SNIPPET), [], "the snippet names only bash");
+    assert.deepEqual(namedFileToolsIn(BASH_DESCRIPTION_LINE), [], "the seam's description line names no tool");
+  });
+
+  test("the snippet still says what bash is for", () => {
     assert.match(BASH_PROMPT_SNIPPET, /\bbash\b/, "the snippet names the tool it belongs to");
     assert.ok(Buffer.byteLength(BASH_PROMPT_SNIPPET, "utf8") < 80, "one short line");
-    // The replacement is a capability class, not a name: "the dedicated file tools this session
-    // declares" is true whatever the session declares.
-    assert.match(
-      [BASH_PROMPT_SNIPPET, ...BASH_PROMPT_GUIDELINES, BASH_DESCRIPTION_LINE].join("\n"),
-      /dedicated file tools this session declares/,
-      "the guidance points at a class of tool, and says which session owns the set",
-    );
   });
 
   test("every bullet names bash and the shell commands it replaces are named as commands", () => {
@@ -426,7 +427,7 @@ describe("the shipped bash guidance names no tool", () => {
     }
     assert.ok(BASH_PROMPT_GUIDELINES.length <= 2, "at most two short bullets");
     const all = BASH_PROMPT_GUIDELINES.join("\n");
-    for (const command of ["cat", "sed", "rg"]) {
+    for (const command of ["cat", "sed", "rg", "python"]) {
       assert.match(all, new RegExp(`\\b${command}\\b`), `the anti-pattern command ${command} is named`);
     }
     // The host's own rule is restated, not dropped.

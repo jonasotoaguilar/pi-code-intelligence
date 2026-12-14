@@ -301,11 +301,11 @@ test("with bash not requested, the host's own snippet is what the model reads", 
 });
 
 /**
- * The words no shipped `bash` text may contain, as a whole word and in any letter case (L53's rule).
- * The shell commands the guidance replaces are allowed, and so is plain English: "viewing",
- * "searching" and "changing" are descriptions of a job, not names of a tool.
+ * The tool names the `bash` guidance must not mention. `read`, `grep` and `edit` are allowed there
+ * now (the named-file-tools rule), and so are the shell commands the guidance replaces: only the
+ * other tools stay absent, since naming a tool the guidance never points at is the stale case.
  */
-const FORBIDDEN = ["read", "grep", "edit", "find", "ls", "write", "explore", "recall"] as const;
+const FORBIDDEN = ["find", "ls", "write", "explore", "recall"] as const;
 
 function forbiddenIn(text: string): string[] {
   const found: string[] = FORBIDDEN.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));

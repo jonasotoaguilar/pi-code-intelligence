@@ -1,6 +1,6 @@
 /**
  * The `bash` same-name replacement (T18, S12): the host's own command execution, plus prompt
- * metadata that says what `bash` is for without naming any other tool.
+ * metadata that says what `bash` is for and names the file tools that replace shell commands.
  *
  * Pi builds the `<tools>` section of the system prompt from `definition.promptSnippet` alone
  * (`core/system-prompt.js`), and `prepareLoadout` reaches a tool's `description` only, so while
@@ -8,15 +8,15 @@
  * telling the model to run `ls`, `grep` and `find` in a shell, and no loadout could rewrite it
  * ([ADR-0012](../../../docs/adrs/0012-same-name-replacement.md), T4's recorded correction).
  *
- * **The shipped text names no tool, on purpose.** Rounds 1-3 kept the replacement honest about the
- * session's tool set, and each round closed one way the text could name an absent tool while opening
- * another: another extension can narrow the active set at `session_start` or in its own
+ * **The guidelines name the file tools, reversing L53 for measurement.** Rounds 1-3 kept the text
+ * tool-free because another extension can narrow the active set at `session_start` or in its own
  * `before_agent_start`, and a loadout can hide a declaration, after this package has already said
- * what it says. The text therefore points at a capability class — "the dedicated file tools this
- * session declares" — and at the shell commands those tools replace. A sentence about no particular
- * tool cannot name one that is absent, so this package does not check the set at all and does not
- * defend against another extension changing it. The cost is sharpness; whether a named list steers
- * better is a measurable arm, not a reason to carry a mechanism that cannot be kept.
+ * what it says; a sentence about no particular tool cannot name one that is absent. Measured on
+ * real repositories, the class-only wording did not move model behaviour: most tool calls stayed on
+ * `bash`. This iteration therefore names `read`, `grep` and `edit` in the guidelines and keeps the
+ * snippet tool-free. The cost is that the text can name a tool a narrowed session no longer
+ * declares; this package still does not check the set or defend against another extension changing
+ * it, and the named list is the measurement arm this reversal opens.
  *
  * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently,
  * and the host compares nothing against the tool it replaced. The host's own definition is spread, so
@@ -59,13 +59,12 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * At most two short bullets (S7), each naming `bash`, and none naming another tool: the replacement
- * for a shell command is "the dedicated file tools this session declares", a class the text does not
- * have to enumerate and cannot get wrong. The anti-patterns are named as the shell commands they
- * are, and the host's own `PI_*` rule is restated rather than dropped.
+ * At most two short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
+ * explicitly as the tools to use instead of `cat`, `sed`, `rg` and python one-liners (reversing L53
+ * for measurement); the second restates the host's own `PI_*` rule rather than dropping it.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git, pipelines and scripts; for viewing, searching or changing files prefer the dedicated file tools this session declares over shell commands such as cat, sed or rg.",
+  "Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.",
   "Use bash to inspect PI_* environment variables for current model and session details.",
 ];
 
@@ -144,11 +143,12 @@ function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashTool
 }
 
 /**
- * The same-name tool: the host's definition, its prompt metadata replaced by text that names no other
- * tool, and its `execute` replaced by a delegating wrapper that carries the session's shell settings.
+ * The same-name tool: the host's definition, its prompt metadata replaced by this package's text
+ * (the snippet names only `bash`; the guidelines name `read`, `grep` and `edit`), and its `execute`
+ * replaced by a delegating wrapper that carries the session's shell settings.
  *
- * The metadata is a value, not a getter, because it no longer depends on anything the host learns
- * later: a text about no particular tool is the same text in every session.
+ * The metadata is a value, not a getter, because it does not depend on anything the host learns
+ * later: the text is the same in every session, including a session that narrows its tool set.
  */
 export function createBashReplacementTool(
   deps: BashReplacementDeps,
