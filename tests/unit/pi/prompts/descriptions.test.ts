@@ -111,8 +111,8 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   for (const tool of ["read", "grep", "edit"]) {
     assert.equal(
       new RegExp(`\\b${tool}\\b`).test(bash.description),
-      false,
-      `the line names no tool: ${bash.description}`,
+      true,
+      `the line names the replacement tool ${tool}: ${bash.description}`,
     );
   }
   const find = described.find((tool) => tool.name === "find");
@@ -164,16 +164,18 @@ test("a configuration that turns the arm off mid-session stops rewriting", () =>
   assert.deepEqual([...(off.hiddenDeclarations ?? [])], [TOOL_DESCRIPTION_CARRIER], "the carrier stays hidden");
 });
 
-test("a session without the neighboring tools gets no line that names one, and bash's line anyway", () => {
+test("a session without the neighbouring tools gets no line that names one, bash included", () => {
   const declared = hostDeclarations().filter((tool) => tool.name !== "grep");
   const changes = carrier({ enabled: true }).changes(declared);
   assert.equal(changes.descriptions?.["find"], undefined, "find's line names grep, which is absent");
   assert.equal(changes.descriptions?.["ls"], undefined);
-  // `bash`'s line names no tool at all, so it has no neighbour to miss and is added either way: that
-  // is the whole point of the text (L53), not an oversight.
-  const bash = declared.find((tool) => tool.name === "bash");
+  // Every line now names the tools it points at: bash names read, grep and edit, so without grep
+  // it would name a tool the session cannot call. The condition withholds it instead.
+  assert.equal(changes.descriptions?.["bash"], undefined, "bash's line names grep, which is absent");
+  const withAll = carrier({ enabled: true }).changes(hostDeclarations());
+  const bash = hostDeclarations().find((tool) => tool.name === "bash");
   assert.ok(bash !== undefined);
-  assert.equal(changes.descriptions?.["bash"], `${bash.description} ${BASH_DESCRIPTION_LINE}`);
+  assert.equal(withAll.descriptions?.["bash"], `${bash.description} ${BASH_DESCRIPTION_LINE}`);
   const described = declaredAfter(declared, changes);
   for (const name of ["read", "edit", "find", "ls"]) {
     assert.equal(

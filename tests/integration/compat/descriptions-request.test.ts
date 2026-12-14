@@ -332,10 +332,12 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     const request = firstRequest(run.session);
 
     for (const name of ["read", "grep", "edit"]) {
-      assert.notEqual(
+      // The description is the host's own words again (the extra sentence was dropped for token
+      // cost); ownership now shows in the parameters (read, edit) and the prompt snippet (all three).
+      assert.equal(
         named(request, name)?.description,
         native.find((tool) => tool.name === name)?.description,
-        `${name} is owned, so its declaration is not the host's`,
+        `${name} keeps the host's own description`,
       );
     }
     // `bash` is owned in a different way: its declaration follows the seam (the sentence is the

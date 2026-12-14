@@ -326,42 +326,51 @@ interface Scenario {
   readonly fixture?: keyof typeof FIXTURES;
   /** The names the first request declares, in the host's own order. */
   readonly declared: readonly string[];
+  /** Whether the seam appends the bash sentence: it names read, grep and edit, so it needs all three. */
+  readonly bashLine: boolean;
 }
 
 /**
- * The reproduction set, one real host each. Three of these broke every earlier round of this task in
- * a different way; they pass now for one reason only: the text names nothing, so narrowing or hiding
- * a declaration cannot make it name something absent.
+ * The reproduction set, one real host each. The bash sentence now names `read`, `grep` and `edit`,
+ * and the seam adds it only when all three are admitted: the three narrowing scenarios drop at least
+ * one of them, so they must not see the sentence. Hiding one request declaration does not narrow the
+ * admitted set the seam sees, so the sentence still appears there naming a tool the request hides —
+ * the documented cost of naming tools, kept visible in this case.
  */
 const SCENARIOS: readonly Scenario[] = [
   {
     label: "the full native surface",
     tools: "read, grep, edit, bash, find, ls",
     declared: ["read", "grep", "edit", "bash", "find", "ls"],
+    bashLine: true,
   },
   {
     label: "an allowlist narrowed at session_start by another extension",
     tools: "bash,read,grep,edit,find",
     fixture: "sessionStartDeactivate",
     declared: ["bash"],
+    bashLine: false,
   },
   {
     label: "an extension that narrows the set in its own before_agent_start",
     tools: "bash,read,grep,edit,find",
     fixture: "beforeAgentDeactivate",
     declared: ["bash"],
+    bashLine: false,
   },
   {
     label: "an extension that reassigns the prompt's selected tools in its own before_agent_start",
     tools: "bash,read,grep,edit,find",
     fixture: "beforeAgentSelect",
     declared: ["bash"],
+    bashLine: false,
   },
   {
     label: "a loadout that hides one declaration from the request",
     tools: "bash,read,grep,edit,find,hide_edit",
     fixture: "hideEditDeclaration",
     declared: ["read", "grep", "bash", "find"],
+    bashLine: true,
   },
 ];
 
@@ -397,19 +406,22 @@ for (const scenario of SCENARIOS) {
         assert.deepEqual(forbiddenIn(guideline), [], `${scenario.label}: ${guideline}`);
       }
 
-      // The declaration carries the seam's sentence once, and it names no tool either.
+      // The declaration carries the seam's sentence only when every tool it names is declared:
+      // bash names read, grep and edit, so a scenario that narrowed them away must not see it.
       const bash = declared(request, "bash");
       assert.ok(bash, `${scenario.label}: bash is declared`);
       assert.equal(
         bash.description.endsWith(BASH_DESCRIPTION_LINE),
-        true,
-        `${scenario.label}: the sentence is appended: ${bash.description}`,
+        scenario.bashLine,
+        `${scenario.label}: the sentence is appended only when its tools are declared: ${bash.description}`,
       );
-      assert.equal(
-        bash.description.split(BASH_DESCRIPTION_LINE).length - 1,
-        1,
-        `${scenario.label}: the sentence appears once`,
-      );
+      if (scenario.bashLine) {
+        assert.equal(
+          bash.description.split(BASH_DESCRIPTION_LINE).length - 1,
+          1,
+          `${scenario.label}: the sentence appears once`,
+        );
+      }
       assert.deepEqual(
         forbiddenIn(bash.description),
         [],

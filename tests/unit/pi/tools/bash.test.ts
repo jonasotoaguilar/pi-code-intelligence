@@ -413,7 +413,7 @@ describe("the shipped bash guidance names read, grep and edit and no other tool"
       "the guidance names the three file tools and no fourth tool",
     );
     assert.deepEqual(namedFileToolsIn(BASH_PROMPT_SNIPPET), [], "the snippet names only bash");
-    assert.deepEqual(namedFileToolsIn(BASH_DESCRIPTION_LINE), [], "the seam's description line names no tool");
+    assert.deepEqual(namedFileToolsIn(BASH_DESCRIPTION_LINE).sort(), [...NAMED_FILE_TOOLS].sort(), "the seam's description line names the same three tools");
   });
 
   test("the snippet still says what bash is for", () => {

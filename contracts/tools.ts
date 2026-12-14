@@ -311,7 +311,7 @@ export function bashDefinitionLine(input: {
  * lines plus the space that joins each to the host's own words are {@link
  * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most, and a test enforces the number.
  */
-export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 256;
+export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
 
 /**
  * `bash` is the host's snippet subject, not its description: "Execute bash commands (ls, grep,
@@ -330,7 +330,7 @@ export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 256;
  * declared.
  */
 export const BASH_DESCRIPTION_LINE =
-  "Prefer the dedicated file tools this session declares over cat, sed or rg.";
+  "Do not use it to read, search or edit text files (cat, head, tail, sed -n, sed -i, rg, echo >, heredocs): read, grep and edit do that; for several files call them in parallel or pass `reads`/`files`.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =
@@ -357,6 +357,7 @@ export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Objec
  * those two carry a condition.
  */
 export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  bash: Object.freeze(["read", "grep", "edit"]),
   find: Object.freeze(["grep"]),
   ls: Object.freeze(["grep"]),
 });

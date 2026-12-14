@@ -86,11 +86,11 @@ describe("bash prompt metadata: guidelines name bash and the three file tools", 
 });
 
 describe("shipped bash text names only the three file tools", () => {
-  test("the guidelines name read, grep and edit; the snippet and description name no tool", () => {
+  test("the guidelines and the description name read, grep and edit; the snippet names only bash", () => {
     const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
     assert.deepEqual(namedFileTools(guidelines).sort(), [...NAMED_FILE_TOOLS].sort());
     assert.deepEqual(namedFileTools(BASH_PROMPT_SNIPPET), [], "the snippet names only bash");
-    assert.deepEqual(namedFileTools(BASH_DESCRIPTION_LINE), [], "the description sentence names no tool");
+    assert.deepEqual(namedFileTools(BASH_DESCRIPTION_LINE).sort(), [...NAMED_FILE_TOOLS].sort(), "the description sentence names the same three tools");
     const all = [BASH_PROMPT_SNIPPET, ...BASH_PROMPT_GUIDELINES, BASH_DESCRIPTION_LINE].join("\n");
     assert.deepEqual(forbiddenIn(all), [], `no other tool name appears anywhere: ${all}`);
   });
