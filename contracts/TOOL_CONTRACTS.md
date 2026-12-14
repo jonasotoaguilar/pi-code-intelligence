@@ -288,8 +288,8 @@ Description (shipped): the host's own description, byte for byte — no sentence
 
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, or several files in one call via `files`". Guidelines, at most two short bullets, each naming `edit`, with the host's own two rules restated first:
 
-- Use edit for targeted changes; batch one file's blocks in one call.
-- Use edit `files` for several files in one call (not atomic); each oldText must uniquely match.
+- Use edit for targeted changes; for several files call edit once with `files` (not atomic).
+- Call edit directly when oldText is known, without reading the file first; each oldText must uniquely match.
 
 The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the second bullet is guidance and not a condition the tool enforces.
 

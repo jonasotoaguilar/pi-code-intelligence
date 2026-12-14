@@ -66,8 +66,8 @@ export const EDIT_PROMPT_SNIPPET =
 
 /** At most two short bullets, each naming the tool (S7); the host's own two rules are restated. */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use edit for targeted changes; batch one file's blocks in one call.",
-  "Use edit `files` for several files in one call (not atomic); each oldText must uniquely match.",
+  "Use edit for targeted changes; for several files call edit once with `files` (not atomic).",
+  "Call edit directly when oldText is known, without reading the file first; each oldText must uniquely match.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
