@@ -77,7 +77,7 @@ test("one planned arm runs the replacement surface, so a cell can say what answe
   const replacement = arms.filter((arm) => arm.integration?.mode === "replacement");
   assert.equal(replacement.length, 1, "exactly one arm asks this package to own a native name");
   const [arm] = replacement;
-  assert.deepEqual(arm?.integration?.replaceTools, ["grep", "read", "edit"]);
+  assert.deepEqual(arm?.integration?.replaceTools, ["grep", "read", "edit", "bash"]);
   assert.equal(arm?.extensions.length, 1, "the replacement arm loads this package");
   assert.ok(arm?.cellEnv !== undefined, "the arm states the environment registration depends on");
   assert.equal(arms[0]?.extensions.length, 0, "the baseline stays bare Pi");

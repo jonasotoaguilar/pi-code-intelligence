@@ -92,7 +92,7 @@ test("the replacement arm measures this package's same-name surface, not arm A's
   // cannot use the tool list to tell R from A.
   assert.deepEqual([...arm.tools].sort(), [...armById("A").tools].sort());
   assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
-  assert.deepEqual(arm.integration, { mode: "replacement", replaceTools: ["grep", "read", "edit"] });
+  assert.deepEqual(arm.integration, { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] });
   assert.deepEqual(REPLACEMENT_ARMS.map((candidate) => candidate.id), ["R"]);
   assert.equal(
     ARMS.some((candidate) => candidate.id === "R"),
@@ -105,11 +105,11 @@ test("only the replacement arm writes integration mode, and it resolves without 
   const replacement = featureLayerForArm(armById("R"));
   assert.deepEqual(replacement.integration, {
     mode: "replacement",
-    replaceTools: ["grep", "read", "edit"],
+    replaceTools: ["grep", "read", "edit", "bash"],
   });
   const resolved = resolveConfig({ global: replacement, projectTrusted: false });
   assert.equal(resolved.config.integration.mode, "replacement");
-  assert.deepEqual([...resolved.config.integration.replaceTools], ["grep", "read", "edit"]);
+  assert.deepEqual([...resolved.config.integration.replaceTools], ["grep", "read", "edit", "bash"]);
   assert.equal(resolved.diagnostics.length, 0, JSON.stringify(resolved.diagnostics));
 
   for (const arm of [...ARMS, ...REPLACEMENT_ARMS]) {
@@ -157,7 +157,7 @@ test("the arm's layer registers the three names under its own environment and no
 
   const allowed = planReplacementRegistration(config.integration, { ...launcher, ...arm.cellEnv });
   assert.equal(allowed.gate?.status, "allowed");
-  assert.deepEqual([...allowed.registered], ["grep", "read", "edit"]);
+  assert.deepEqual([...allowed.registered], ["grep", "read", "edit", "bash"]);
   assert.deepEqual([...allowed.skipped], [], "every requested name is one this package implements");
 });
 

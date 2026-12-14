@@ -194,13 +194,15 @@ const REPLACEMENT: ArmDefinition = {
   id: "R",
   label: "replacement-surface",
   summary:
-    "Arm A's native tool names, answered by this package's same-name grep, read and edit instead of " +
-    "the host's own, so replacing is measured against adding.",
+    "Arm A's native tool names, answered by this package's same-name grep, read, edit and bash instead " +
+    "of the host's own, so replacing is measured against adding. bash is included because the host's " +
+    "own prompt snippet tells the model to use it for ls, grep and find; leaving it native keeps that " +
+    "instruction in the prompt and measures the replacements against a habit they were built to lift.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
   tools: NATIVE_TOOLS,
   backendTools: [],
-  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit"] },
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
 

@@ -263,7 +263,7 @@ test("the replacement arm writes replacement mode and its gate switch, and arm A
   const replacementConfig = replacementCell.agentConfig as Record<string, unknown>;
   assert.deepEqual(
     replacementConfig.integration,
-    { mode: "replacement", replaceTools: ["grep", "read", "edit"] },
+    { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
     "the cell asks for the same-name surface through the configuration layer",
   );
   assert.equal(replacementCell.launch.env[QUIET_TOOLS_ENV], QUIET_TOOLS_DISABLED);
@@ -277,7 +277,7 @@ test("the replacement arm writes replacement mode and its gate switch, and arm A
 });
 
 test("the replacement arm's cell records that this package answered, not that it was configured", async (t) => {
-  const owned = ["read", "grep", "edit"].map((name) => ({ name, path: PACKAGE_EXTENSION }));
+  const owned = ["read", "grep", "edit", "bash"].map((name) => ({ name, path: PACKAGE_EXTENSION }));
   const { deps } = harness({ ownerRecord: { version: TOOL_OWNER_RECORD_VERSION, tools: owned } });
   const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
   const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
@@ -285,7 +285,7 @@ test("the replacement arm's cell records that this package answered, not that it
 
   assert.equal(summary.cells[0]?.outcome, "verified-pass", JSON.stringify(summary.cells[0]?.errors));
   const cell = readCell(pilot.outDir, task().id, "R");
-  assert.deepEqual(cell.ownership, { read: "replacement", grep: "replacement", edit: "replacement" });
+  assert.deepEqual(cell.ownership, { read: "replacement", grep: "replacement", edit: "replacement", bash: "replacement" });
 });
 
 test("a replacement arm that silently fell back to the host fails loudly instead of measuring arm A", async (t) => {
@@ -296,6 +296,7 @@ test("a replacement arm that silently fell back to the host fails loudly instead
         { name: "read", path: "builtin:read" },
         { name: "grep", path: PACKAGE_EXTENSION },
         { name: "edit", path: PACKAGE_EXTENSION },
+        { name: "bash", path: PACKAGE_EXTENSION },
       ],
     },
   });
@@ -305,7 +306,7 @@ test("a replacement arm that silently fell back to the host fails loudly instead
 
   assert.equal(summary.cells[0]?.outcome, "error", "a cell that measured the baseline is not a result");
   const cell = readCell(pilot.outDir, task().id, "R");
-  assert.deepEqual(cell.ownership, { read: "native", grep: "replacement", edit: "replacement" });
+  assert.deepEqual(cell.ownership, { read: "native", grep: "replacement", edit: "replacement", bash: "replacement" });
   const errors = cell.errors as string[];
   assert.equal(errors.length, 1);
   assert.match(errors[0] ?? "", /arm R claims to replace read/);
@@ -320,9 +321,9 @@ test("a replacement cell with no ownership record is an error, never an assumed 
 
   assert.equal(summary.cells[0]?.outcome, "error");
   const cell = readCell(pilot.outDir, task().id, "R");
-  assert.deepEqual(cell.ownership, { read: "unknown", grep: "unknown", edit: "unknown" });
+  assert.deepEqual(cell.ownership, { read: "unknown", grep: "unknown", edit: "unknown", bash: "unknown" });
   const errors = cell.errors as string[];
-  assert.equal(errors.length, 3);
+  assert.equal(errors.length, 4);
   assert.match(errors.join("\n"), /no record was written/);
 });
 
@@ -334,6 +335,7 @@ test("an arm that claims no replacement records what it observed without failing
         { name: "read", path: "builtin:read" },
         { name: "grep", path: "builtin:grep" },
         { name: "edit", path: "builtin:edit" },
+        { name: "bash", path: "builtin:bash" },
       ],
     },
   });
@@ -344,7 +346,7 @@ test("an arm that claims no replacement records what it observed without failing
   for (const arm of ARMS) {
     const cell = readCell(pilot.outDir, task().id, arm.id);
     assert.equal(cell.outcome, "verified-pass", `${arm.id} does not fail on ownership it never claimed`);
-    assert.deepEqual(cell.ownership, { read: "native", grep: "native", edit: "native" }, arm.id);
+    assert.deepEqual(cell.ownership, { read: "native", grep: "native", edit: "native", bash: "native" }, arm.id);
   }
 });
 

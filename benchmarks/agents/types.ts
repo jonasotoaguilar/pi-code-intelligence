@@ -309,7 +309,7 @@ export interface CellMetrics {
 }
 
 /** The native names this package implements as same-name replacements (ADR-0012). */
-export const REPLACED_TOOL_NAMES = ["read", "grep", "edit"] as const;
+export const REPLACED_TOOL_NAMES = ["read", "grep", "edit", "bash"] as const;
 
 export type ReplacedToolName = (typeof REPLACED_TOOL_NAMES)[number];
 

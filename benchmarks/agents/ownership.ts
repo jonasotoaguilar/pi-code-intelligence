@@ -34,6 +34,7 @@ export function unknownOwnership(): ToolOwnership {
     read: "unknown",
     grep: "unknown",
     edit: "unknown",
+    bash: "unknown",
   };
   return ownership;
 }

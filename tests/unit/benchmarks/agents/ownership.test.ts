@@ -30,10 +30,11 @@ test("a name owned by this package's entry point is recorded as the replacement"
       { name: "read", path: PACKAGE_EXTENSION },
       { name: "grep", path: PACKAGE_EXTENSION },
       { name: "edit", path: PACKAGE_EXTENSION },
+      { name: "bash", path: PACKAGE_EXTENSION },
     ]),
     PACKAGE_EXTENSION,
   );
-  assert.deepEqual(ownership, { read: "replacement", grep: "replacement", edit: "replacement" });
+  assert.deepEqual(ownership, { read: "replacement", grep: "replacement", edit: "replacement", bash: "replacement" });
 });
 
 test("a name the host still owns is native, and the two halves of one record are read separately", () => {
@@ -45,7 +46,7 @@ test("a name the host still owns is native, and the two halves of one record are
     ]),
     PACKAGE_EXTENSION,
   );
-  assert.deepEqual(ownership, { read: "native", grep: "replacement", edit: "native" });
+  assert.deepEqual(ownership, { read: "native", grep: "replacement", edit: "native", bash: "unknown" });
 });
 
 test("a record that decides nothing is unknown for that name, never a guess", () => {
@@ -55,19 +56,19 @@ test("a record that decides nothing is unknown for that name, never a guess", ()
     ["a tools field that is not a list", { tools: "read" }],
     ["an entry with no path", record([{ name: "read" }])],
     ["an entry owned by another extension", record([{ name: "read", path: "/elsewhere/ext.ts" }])],
-    ["an entry for a different name", record([{ name: "bash", path: PACKAGE_EXTENSION }])],
+    ["an entry for a different name", record([{ name: "write", path: PACKAGE_EXTENSION }])],
   ];
   for (const [label, inventory] of cases) {
     assert.deepEqual(
       ownershipFromInventory(inventory, PACKAGE_EXTENSION),
-      { read: "unknown", grep: "unknown", edit: "unknown" },
+      { read: "unknown", grep: "unknown", edit: "unknown", bash: "unknown" },
       label,
     );
   }
 });
 
 test("the zero state is all unknown, so a cell without the record says so", () => {
-  assert.deepEqual(unknownOwnership(), { read: "unknown", grep: "unknown", edit: "unknown" });
+  assert.deepEqual(unknownOwnership(), { read: "unknown", grep: "unknown", edit: "unknown", bash: "unknown" });
 });
 
 test("an arm that claims replacements fails for every claimed name it did not get", () => {
@@ -78,6 +79,7 @@ test("an arm that claims replacements fails for every claimed name it did not ge
       { name: "read", path: PACKAGE_EXTENSION },
       { name: "grep", path: PACKAGE_EXTENSION },
       { name: "edit", path: PACKAGE_EXTENSION },
+      { name: "bash", path: PACKAGE_EXTENSION },
     ]),
     PACKAGE_EXTENSION,
   );
@@ -89,10 +91,11 @@ test("an arm that claims replacements fails for every claimed name it did not ge
       { name: "read", path: "builtin:read" },
       { name: "grep", path: PACKAGE_EXTENSION },
       { name: "edit", path: "/elsewhere/ext.ts" },
+      { name: "bash", path: PACKAGE_EXTENSION },
     ]),
     PACKAGE_EXTENSION,
   );
-  assert.deepEqual(broken.ownership, { read: "native", grep: "replacement", edit: "unknown" });
+  assert.deepEqual(broken.ownership, { read: "native", grep: "replacement", edit: "unknown", bash: "replacement" });
   assert.equal(broken.failures.length, 2, "one line per unmet claim, never a summary that hides a name");
   assert.match(broken.failures[0] ?? "", /arm R claims to replace read, but the host's own tool answered/);
   assert.match(broken.failures[0] ?? "", /builtin:read/);
@@ -100,7 +103,7 @@ test("an arm that claims replacements fails for every claimed name it did not ge
   assert.match(broken.failures[1] ?? "", /\/elsewhere\/ext\.ts/);
 
   const missing = assessOwnership(arm, undefined, PACKAGE_EXTENSION);
-  assert.equal(missing.failures.length, 3);
+  assert.equal(missing.failures.length, 4);
   assert.match(missing.failures[0] ?? "", /no ownership record decided it/);
   assert.match(missing.failures[0] ?? "", /no record was written/);
 });
@@ -112,11 +115,12 @@ test("an arm that claims nothing never fails, and reports what it observed", () 
       { name: "read", path: "builtin:read" },
       { name: "grep", path: "builtin:grep" },
       { name: "edit", path: "builtin:edit" },
+      { name: "bash", path: "builtin:bash" },
     ]),
     PACKAGE_EXTENSION,
   );
   assert.deepEqual(native.failures, []);
-  assert.deepEqual(native.ownership, { read: "native", grep: "native", edit: "native" });
+  assert.deepEqual(native.ownership, { read: "native", grep: "native", edit: "native", bash: "native" });
   assert.deepEqual(assessOwnership(armById("A"), undefined, PACKAGE_EXTENSION), {
     ownership: unknownOwnership(),
     failures: [],
