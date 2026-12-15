@@ -62,6 +62,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 21 | unified search `U` on real repos | repos A vs R vs U, 117 cells | all 35/39 pass; U cost/pass $0.00223 best (R $0.00241, A $0.00247); U tokens -5.5k vs R significant; search 29 calls (text 21, path 5, symbol 2, auto 1) | keep U as candidate; adjust playbook/search/nudge next |
 | 22 | lean playbook W/UW, adjusted search U, drift nudge N | arch, 90 cells | A/U/W/N 18/18, UW 15/18; W 21 explore calls, UW 97 search calls but +17.6k tokens and 3 fails; N turns 95, tokens 1.22M (lowest), cost/pass $0.00374 vs A $0.00358; U parity | playbook still costs and now breaks answers; nudge mild positive; U stable; next transparent interception arm I |
 | 23 | transparent interception arm I | arch, 54 cells | all 18/18; 0 blocks fired (simple-only detection vs 99.6% compound bash); I looked like A + noise (turns +0.67, tokens +18.7k) | mechanism untested; fix compound parsing and rerun |
+| 24 | interception I with compound parsing | arch, 54 cells | all 18/18; I turns +0.44 CI [0.17,0.83] worse, tokens +4.2k CI crosses 0; U parity (96 turns, tokens -3.7k) | I dropped; next arm DS (U + search first + tool-local bash redirect guidance, DSH-based) |
 
 ## What the ledger already says
 
