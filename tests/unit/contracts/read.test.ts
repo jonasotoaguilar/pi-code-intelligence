@@ -5,6 +5,7 @@ import { describe, test } from "node:test";
 import {
   READ_BATCH_MAX_BYTES,
   READ_BATCH_MAX_ITEMS,
+  READ_BATCH_REQUIRED_MESSAGE,
   READ_PROMPT_GUIDELINES,
   READ_PROMPT_SNIPPET,
   readBatchBudgetNotice,
@@ -72,6 +73,20 @@ describe("read contract", () => {
     ]) {
       assert.ok(section.includes(message), `the contract quotes the refusal: ${message}`);
     }
+  });
+
+  test("the contract quotes the shipped path suffix and both missing-path refusals", () => {
+    const section = readSection();
+    assert.ok(
+      section.includes(
+        "Path to the file to read (relative or absolute) Required for a single-file read; use `reads` for a batch.",
+      ),
+      "the contract quotes the shipped path description suffix",
+    );
+    assert.ok(section.includes(READ_BATCH_REQUIRED_MESSAGE), "the contract quotes the empty-call refusal");
+    assert.ok(section.includes('Validation failed for tool "read":'), "the contract quotes the host refusal");
+    assert.ok(section.includes("{offset:1}"), "the contract names the single-file call without path");
+    assert.ok(section.includes("read.ts:1322-1328"), "the contract cites the missing-path branch");
   });
 
   test("the bound is one budget and one item count, stated the same way everywhere", () => {

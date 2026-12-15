@@ -41,8 +41,17 @@ function payloadBytes(surface: Surface): number {
   );
 }
 
+/**
+ * The documented budget arithmetic: read 315 + grep 54 + edit 75 + bash 323 (including the 52-byte
+ * loadout line and its joining space) = 767 bytes, under the 800-byte budget.
+ */
+const TOTAL_BUDGET_BYTES = 800;
+const EXPECTED_TOTAL_BYTES = 767;
+const EXPECTED_BASH_LOADOUT_BYTES = 52;
+const EXPECTED_DELTAS = { read: 315, grep: 54, edit: 75, bash: 323 } as const;
+
 describe("the declared-plus-prompt payload budget", () => {
-  test("the four replaced tools stay within 800 bytes over the native definitions", () => {
+  test("the four replaced tools pin their per-tool deltas and stay within 800 bytes over native", () => {
     const cwd = process.cwd();
     const native: Record<string, Surface> = {
       read: createReadToolDefinition(cwd) as unknown as Surface,
@@ -66,16 +75,30 @@ describe("the declared-plus-prompt payload budget", () => {
     for (const name of ["read", "grep", "edit", "bash"] as const) {
       const ours = replacement[name] as Surface;
       const theirs = native[name] as Surface;
+      assert.ok(
+        typeof ours.promptSnippet === "string" && ours.promptSnippet.trim().length > 0,
+        `${name}: promptSnippet is non-empty`,
+      );
+      assert.ok(
+        Array.isArray(ours.promptGuidelines) &&
+          ours.promptGuidelines.some((guideline) => typeof guideline === "string" && guideline.trim().length > 0),
+        `${name}: at least one promptGuideline is non-empty`,
+      );
       // The loadout seam appends the bash line while the augmentation arm is on.
       const loadout = name === "bash" ? bytesOf(` ${BASH_DESCRIPTION_LINE}`) : 0;
+      if (name === "bash") {
+        assert.equal(loadout, EXPECTED_BASH_LOADOUT_BYTES, "the bash loadout line and its joining space");
+      }
       const delta = payloadBytes(ours) + loadout - payloadBytes(theirs);
       deltas[name] = delta;
       total += delta;
     }
 
+    assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "315 + 54 + 75 + 323 = 767");
     assert.ok(
-      total <= 800,
-      `declared-plus-prompt delta is ${String(total)} bytes, over the 800-byte budget: ${JSON.stringify(deltas)}`,
+      total <= TOTAL_BUDGET_BYTES,
+      `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,
     );
   });
 });

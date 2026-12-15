@@ -68,11 +68,14 @@ const CORRECTED_NEST_GOLD = [
   "packages/core/injector/module.ts",
 ];
 
-test("the timeout prompt names the response property its probe asserts", () => {
+test("the timeout prompt and probe use the public response method and property", () => {
   const timeoutTask = task("repo-express-impl-timeout");
   assert.match(timeoutTask.prompt, /`timeout` property/, "the prompt must name the `timeout` property the probe reads");
+  assert.match(timeoutTask.prompt, /`res\.responseTimeout\(ms\)`/, "the prompt names the public method");
   const probe = readFileSync(join(PROBES, timeoutTask.verifier.probe), "utf8");
   assert.match(probe, /\["timeout"\]/, "the probe reads the documented property");
+  assert.match(probe, /Object\.create\(express\.response\)/, "the probe uses a response inheriting the prototype");
+  assert.equal(probe.includes("express.response.responseTimeout.call"), false, "the probe calls through public dispatch");
 });
 
 test("an express timeout solved from the prompt alone passes and the untouched clone fails", async (t) => {

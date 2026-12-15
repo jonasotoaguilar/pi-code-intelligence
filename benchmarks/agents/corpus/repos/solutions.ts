@@ -5,9 +5,9 @@ import { join } from "node:path";
  * Reference solution for `repo-express-impl-timeout`, used only by the repository-validity tests.
  *
  * The prompt names the three files and the exact rule, so this patch is the answer an agent that
- * followed the prompt would write: the shared validator in `lib/utils.js`, the response accessor in
- * `lib/response.js` storing the `timeout` property, and the setting validation in
- * `lib/application.js`. The pilot never reads it and never applies it to a cell.
+ * followed the prompt would write: the shared validator in `lib/utils.js`, the response accessor
+ * `responseTimeout(ms)` in `lib/response.js` storing the `timeout` property, and the setting
+ * validation in `lib/application.js`. The pilot never reads it and never applies it to a cell.
  */
 
 const VALIDATOR = `
@@ -27,14 +27,14 @@ exports.validateTimeout = function validateTimeout(milliseconds) {
 
 const RESPONSE_METHOD = `
 /**
- * Get or set the response timeout in milliseconds.
+ * Get or set the response timeout in milliseconds through the public response method.
  *
  * @param {number} [milliseconds]
  * @return {ServerResponse|number}
  * @public
  */
 
-res.timeout = function timeout(milliseconds) {
+res.responseTimeout = function responseTimeout(milliseconds) {
   if (arguments.length === 0) {
     return this.timeout;
   }
@@ -68,7 +68,7 @@ export function applyExpressTimeoutSolution(root: string): void {
       "lib/response.js",
     );
   }
-  if (!response.includes("res.timeout = function timeout")) {
+  if (!response.includes("res.responseTimeout = function responseTimeout")) {
     response = replaceOnce(
       response,
       "/**\n * Set Link header field with the given `links`.",

@@ -915,13 +915,17 @@ the starting arm by repetition. Report shape and field definitions are documente
 ## Benchmark validity, floor denominator, decoupled caps and partial score
 
 **Task validity (item 1).**
-- `repo-express-impl-timeout`: the prompt said `res.timeout(ms)` "stores the value on the response"
-  while the probe asserted the `timeout` property. The prompt now names the `timeout` property and the
-  probe checks the honest shape (the setter stores it on the same response object it returns, the
-  getter reads it back, invalid values throw `TypeError("invalid timeout")` in `lib/response.js` and
-  the `timeout` app setting). A reference solution (`corpus/repos/solutions.ts`) proves the repaired
-  task passes when solved and the untouched clone fails; the test runs when the cached express clone
-  has `node_modules` installed, and skips with that reason otherwise. Not floor.
+- `repo-express-impl-timeout`: the prompt said `res.timeout(ms)` stored the value on the `timeout`
+  property, but on a real response inheriting `express.response` the first call set an own `timeout`
+  property and shadowed the method name, so the next `res.timeout()` threw. The public method is now
+  `res.responseTimeout(ms)`/`res.responseTimeout()` while still storing the value in the response's
+  `timeout` property; the probe calls it through a response created with
+  `Object.create(express.response)` rather than bypassing dispatch with `.call`. The prompt names the
+  method and property, the setter stores it on the same response object it returns, the getter reads
+  it back, invalid values throw `TypeError("invalid timeout")` in `lib/response.js`, and the `timeout`
+  app setting uses the same validator. A reference solution (`corpus/repos/solutions.ts`) proves the
+  repaired task passes when solved and the untouched clone fails; the test runs when the cached express
+  clone has `node_modules` installed, and skips with that reason otherwise. Not floor.
 - `repo-nest-helpers-importers` and `repo-nest-helpers-importers-guided`: **both were solvable and
   the prompt/probe/gold were broken**, not too hard. The prompt asked for files importing
   `packages/core/helpers/index.ts`, which no injector file does (so `files: []` was the right answer

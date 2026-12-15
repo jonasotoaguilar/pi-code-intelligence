@@ -286,13 +286,30 @@ export function exactMcNemarPValue(onlyA: number, onlyB: number): number {
     return 1;
   }
   const lower = Math.min(onlyA, onlyB);
-  let term = 0.5 ** total;
-  let tail = term;
-  for (let k = 0; k < lower; k += 1) {
-    term *= (total - k) / (k + 1);
-    tail += term;
+  // 0.5 ** total is a normal double up to 1022; above that the direct recurrence slips into
+  // subnormals and then underflows to zero. Keep the exact recurrence where it is precise and use
+  // a log-space, max-term-scaled recurrence for larger counts.
+  if (total <= 1022) {
+    let term = 0.5 ** total;
+    let tail = term;
+    for (let k = 0; k < lower; k += 1) {
+      term *= (total - k) / (k + 1);
+      tail += term;
+    }
+    return Math.min(1, 2 * tail);
   }
-  return Math.min(1, 2 * tail);
+  let logTerm = -total * Math.LN2;
+  for (let k = 0; k < lower; k += 1) {
+    logTerm += Math.log((total - k) / (k + 1));
+  }
+  // The binomial terms increase up to `lower` (<= total/2), so the largest term is at `lower`.
+  let term = 1;
+  let relativeTail = 1;
+  for (let k = lower - 1; k >= 0; k -= 1) {
+    term *= (k + 1) / (total - k);
+    relativeTail += term;
+  }
+  return Math.min(1, 2 * Math.exp(logTerm) * relativeTail);
 }
 
 interface PairObservation {

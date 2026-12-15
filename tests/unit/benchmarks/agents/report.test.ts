@@ -6,6 +6,7 @@ import {
   REPORT_BOOTSTRAP_RESAMPLES,
   REPORT_BOOTSTRAP_SEED,
   buildReport,
+  exactMcNemarPValue,
   formatReportSummary,
 } from "../../../../benchmarks/agents/report.ts";
 import type {
@@ -152,6 +153,16 @@ test("pass statistics are median and p95 over verified-pass cells only", () => {
   });
   const unclassified = report.byArmAndTierFront.filter((entry) => entry.key === "unclassified/unclassified");
   assert.equal(unclassified.length, 0, "a task with tier/front lands in its own group");
+});
+
+test("exact McNemar is stable for large discordant counts and keeps small exact values", () => {
+  assert.equal(exactMcNemarPValue(9, 3), 0.14599609375);
+  assert.equal(exactMcNemarPValue(0, 0), 1);
+  assert.equal(exactMcNemarPValue(1, 1), 1);
+  const large = exactMcNemarPValue(538, 538);
+  assert.ok(large >= 0 && large <= 1, `p stays a probability, got ${String(large)}`);
+  assert.ok(Math.abs(large - 1) < 1e-12, `(538,538) is ~1, got ${String(large)}`);
+  assert.equal(large, exactMcNemarPValue(538, 538), "symmetric inputs agree");
 });
 
 test("paired differences discard incomplete pairs, count them and test pass/not-pass with McNemar", () => {
