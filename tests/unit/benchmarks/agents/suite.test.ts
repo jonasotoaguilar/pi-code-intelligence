@@ -319,6 +319,26 @@ test("the new mechanism arms are selectable on arch and repos while default plan
     nudgePrinted,
   );
   assert.ok(nudgePrinted.includes("arm N (unified-search-drift-nudge)"), nudgePrinted);
+
+  const interceptLines: string[] = [];
+  const interceptExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,I", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => interceptLines.push(line),
+      writeError: (line) => interceptLines.push(line),
+    },
+  );
+  const interceptPrinted = interceptLines.join("\n");
+  assert.equal(interceptExit, 0, interceptPrinted);
+  assert.ok(
+    interceptPrinted.includes("6 tasks x 3 arms x 3 repetitions = 54 cells, one run per cell"),
+    interceptPrinted,
+  );
+  assert.ok(interceptPrinted.includes("arm I (native-interception)"), interceptPrinted);
+  assert.ok(interceptPrinted.includes("arm A (native-pi)"), interceptPrinted);
+  assert.ok(interceptPrinted.includes("arm U (unified-search)"), interceptPrinted);
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {

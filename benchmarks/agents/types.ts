@@ -12,7 +12,7 @@ import type { RpcRecord } from "./rpc.ts";
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
 export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard";
 
-export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N";
+export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N" | "I";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

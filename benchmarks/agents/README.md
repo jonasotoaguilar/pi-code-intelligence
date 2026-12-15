@@ -47,7 +47,7 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`) are selectable with `--arms` on
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`) are selectable with `--arms` on
 `arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
 52 cells) and the recorded arm lists stay unchanged.
 
@@ -103,7 +103,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-### New mechanism arms (`U`, `F`, `W`, `UW`, `N`)
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
 `REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
@@ -115,6 +115,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | `W` | Arm C plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm C's tools and features; `PI_BENCH_WORKFLOW=explore` |
 | `UW` | Arm U plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm U's tools and features; `PI_BENCH_WORKFLOW=unified` |
 | `N` | Arm U plus drift nudge (no prompt file) | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/drift-nudge.ts` | arm U's tools and features; no env |
+| `I` | Bare native Pi plus transparent discovery interception | `benchmarks/agents/extensions/intercept-discovery.ts` | arm A's native tools and features; `backendTools: []`; no env |
 
 **Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
 omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
@@ -141,6 +142,18 @@ is identical every turn and no forced prompt is returned. Prompt files are Engli
 `grep`/`find`/`ls`/`read`) without any `search` call, it injects one short reminder into the
 conversation with `pi.sendMessage` (`deliverAs: "steer"`). It fires at most once per drift episode
 and a `search` call resets the episode.
+
+**Transparent interception (`I`)** loads only `benchmarks/agents/extensions/intercept-discovery.ts`
+on arm A's bare native surface: no new tool, no prompt section, no replacement registration. Its
+single `tool_result` handler fires only for simple discovery calls — the native `grep`, `find` and
+`ls` tools, or one simple shell command whose first word is `grep`/`rg`/`find`/`cat`/`sed`/`ls`
+(compound pipelines, builds, tests and git stay untouched). It extracts at most two identifier
+candidates from the arguments and matched lines, runs this package's structural retrieval for
+definition/callers/tests under a 2 s hard timeout, and appends one compact delimited
+`[structural context for <symbol>] ... [end structural context]` block (at most 1200 bytes) after
+the host's bytes. The original content blocks, details, error flag and structured content are
+preserved; no identifier, unavailable retrieval, failure or timeout leaves the host result
+byte-identical and never turns into a tool error.
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
 `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard

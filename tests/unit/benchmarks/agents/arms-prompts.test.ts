@@ -47,13 +47,19 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW", "N"],
+      ["U", "F", "W", "UW", "N", "I"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
     assert.equal(armById("U").cellEnv, undefined, "U runs without the playbook env");
     assert.equal(armById("F").cellEnv?.[WORKFLOW_ENV], undefined, "F selects no playbook");
     assert.equal(armById("N").cellEnv, undefined, "N nudges without a playbook prompt file");
+    assert.equal(armById("I").cellEnv, undefined, "I augments results without a playbook prompt file");
+    assert.equal(
+      armById("I").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "I uses result interception, not a prompt section",
+    );
     assert.equal(
       armById("N").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
       false,

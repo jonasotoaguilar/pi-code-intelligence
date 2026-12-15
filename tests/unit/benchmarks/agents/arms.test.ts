@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW", "N"],
+    ["U", "F", "W", "UW", "N", "I"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -315,6 +315,19 @@ test("arm N is arm U plus the drift nudge extension and no prompt file", () => {
   assert.equal(n.cellEnv, undefined, "N selects no prompt file and no env");
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/drift-nudge.ts")));
   assert.equal(n.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"), false);
+});
+
+test("arm I is the bare native surface plus transparent discovery interception", () => {
+  const arm = armById("I");
+  assert.equal(arm.label, "native-interception");
+  assert.deepEqual(arm.tools, armById("A").tools, "the tool surface stays arm A's native tools");
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.extensions, ["benchmarks/agents/extensions/intercept-discovery.ts"]);
+  assert.equal(arm.extensions.includes("extensions/index.ts"), false, "the package extension is not loaded");
+  assert.deepEqual(arm.backendTools, []);
+  assert.equal(arm.integration, undefined);
+  assert.equal(arm.cellEnv, undefined, "I selects no env, prompt file or replacement mode");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/intercept-discovery.ts")));
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {

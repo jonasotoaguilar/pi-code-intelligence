@@ -39,6 +39,7 @@ const UNIFIED_SEARCH_EXTENSION = "benchmarks/agents/extensions/unified-search.ts
 const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
 const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playbook.ts";
 const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
+const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-discovery.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -299,6 +300,23 @@ const UNIFIED_SEARCH_DRIFT_NUDGE: ArmDefinition = {
 };
 
 /**
+ * Arm I: bare native Pi plus one transparent discovery-interception extension. No new tool, no
+ * prompt section and no replacement payload; only simple discovery calls get an appended bounded
+ * structural-context block.
+ */
+const NATIVE_INTERCEPTION: ArmDefinition = {
+  id: "I",
+  label: "native-interception",
+  summary:
+    "Bare native Pi plus one extension that appends bounded structural context to simple discovery " +
+    "tool results; no new tool, no prompt file and no replacement registration.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [INTERCEPT_DISCOVERY_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
  * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
@@ -308,6 +326,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   EXPLORE_PLAYBOOK,
   UNIFIED_SEARCH_PLAYBOOK,
   UNIFIED_SEARCH_DRIFT_NUDGE,
+  NATIVE_INTERCEPTION,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
