@@ -911,3 +911,68 @@ violations (380 files). Dry-run plans for `agents`, `non-code`, `repos`, `headro
 one repetition are byte-identical to the pre-change baseline; the headroom A,R x 3 plan alternates
 the starting arm by repetition. Report shape and field definitions are documented in
 `benchmarks/agents/README.md`. No commit, push or paid run.
+
+## Benchmark validity, floor denominator, decoupled caps and partial score
+
+**Task validity (item 1).**
+- `repo-express-impl-timeout`: the prompt said `res.timeout(ms)` "stores the value on the response"
+  while the probe asserted the `timeout` property. The prompt now names the `timeout` property and the
+  probe checks the honest shape (the setter stores it on the same response object it returns, the
+  getter reads it back, invalid values throw `TypeError("invalid timeout")` in `lib/response.js` and
+  the `timeout` app setting). A reference solution (`corpus/repos/solutions.ts`) proves the repaired
+  task passes when solved and the untouched clone fails; the test runs when the cached express clone
+  has `node_modules` installed, and skips with that reason otherwise. Not floor.
+- `repo-nest-helpers-importers` and `repo-nest-helpers-importers-guided`: **both were solvable and
+  the prompt/probe/gold were broken**, not too hard. The prompt asked for files importing
+  `packages/core/helpers/index.ts`, which no injector file does (so `files: []` was the right answer
+  to the written question); the probe and gold expected a line-search result for `../helpers/...`
+  that also wrongly included `lazy-module-loader/lazy-module-loader.ts` (`../helpers` there resolves
+  to `packages/core/injector/helpers/`) and omitted
+  `internal-core-module/internal-core-module-factory.ts` (`../../helpers/`). Both prompts now ask for
+  non-test injector files with a relative import resolving to a module inside
+  `packages/core/helpers/`, the gold is the re-derived 7-file set, and the probe asserts it. Both are
+  marked `floor: true` because they failed in both arms across recorded runs 9-12/13; they stay out
+  of the decision denominator until a fresh run re-measures the repaired task. The always-pass scale
+  control is not floor.
+
+**Floor denominator and buckets (item 2).** `AgentTask.floor?: boolean` (default false) mirrors onto
+every `CellResult` as `floor`. Reports keep the complete `byArmAndTask` view with `floor` flags and
+add a separate `floor` bucket. Each arm pair now carries `allTasks` and `decision` (non-floor tasks
+only) paired verdicts; top-level pair fields remain the `allTasks` verdict for compatibility, and the
+printed summary names both denominators. Tests cover the split, the floor bucket and the corpus flag.
+
+**Scale caps decoupled (item 3).** Turn caps are doubled while wall time is unchanged, prompts state
+the new limits, and each `headroom` note states that batching can finish in fewer turns while the cap
+no longer decides pass alone; the tight-cap question stays a separate future sensitivity run.
+
+| Task | maxTurns before | maxTurns after | wallTimeMs |
+|---|---:|---:|---:|
+| `scale-handler-routes-read` | 6 | 10 | 240 000 |
+| `scale-handler-operations-read` | 6 | 10 | 240 000 |
+| `scale-handler-imports-edit` | 4 | 8 | 180 000 |
+| `scale-contract-revision-edit` | 3 | 6 | 180 000 |
+| `scale-contract-impact-edit` | 8 | 10 | 480 000 |
+| `scale-single-constant-control` | 4 | 8 | 120 000 |
+
+**Partial score for multi-file edits (item 4).** `probePartialScore` in `score.ts` returns the
+fraction of editable files whose per-file byte probe test passed when the task names editable files
+and its probe names them; otherwise the fraction of probe subtests passed, and `undefined` when no
+test ran. `verifyTask` records it on `VerifierResult` and `CellResult` (`partialScore`, with gold
+tasks using their existing recall), and `report.ts` rolls it up per arm as `partialScore` with median
+over all scored cells and median over failing scored cells plus counts (`null` when empty). A failing
+3-of-4 edit now scores `0.75`, not `0`.
+
+**RED/GREEN.** RED observed per change before implementation: timeout/nest validity tests (3
+failures: prompt property, wrong gold set, probe accepted the old set); report/floor tests (missing
+`allTasks`, `floor` bucket and floor flags); scale caps test (6 !== 10); partial-score tests (missing
+helper, `partialScore` undefined on the 3-of-4 edit, absent from arm rollup, absent on the cell).
+GREEN: focused files pass, then full `npm test` 2340 / 2340 pass (0 fail, 0 skipped), `npx tsc
+--noEmit` 0, `npm run check:boundaries` 382 files / 0 violations, and dry runs exit 0 for `agents`
+(64 cells), `non-code` (48), `repos` (52), `headroom` (12), and `scale` (18). No paid run, no commit.
+
+**Where the brief differed from the tree.** `tool-surface.md` L68 records runs 9-12 and no per-cell
+artifacts for runs 9-13 are in the tree, so floor assignment rests on the brief's named nest tasks
+and the recorded review rather than a re-derived per-task table; `repo-express-impl-timeout` failed
+both arms in that record but is repaired here and is not floor. `docs/BENCHMARKS.md` was not edited
+because it is outside the allowed edit surfaces; report shape documentation lives in
+`benchmarks/agents/README.md`.
