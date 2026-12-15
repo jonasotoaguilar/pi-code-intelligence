@@ -40,6 +40,7 @@ const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
 const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playbook.ts";
 const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
 const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-discovery.ts";
+const DEEPSEEK_CONTROLS_EXTENSION = "benchmarks/agents/extensions/deepseek-controls.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -317,6 +318,23 @@ const NATIVE_INTERCEPTION: ArmDefinition = {
 };
 
 /**
+ * Arm DS: arm U plus `before_agent_start` mutations to `systemPromptOptions`: `search` listed
+ * first and tool-local bash/search snippet and guideline metadata. No prompt file and no custom
+ * section.
+ */
+const DEEPSEEK_CONTROLS: ArmDefinition = {
+  id: "DS",
+  label: "deepseek-controls",
+  summary:
+    "Arm U plus search listed first and tool-local bash redirect and search guidance via " +
+    "systemPromptOptions; no prompt file and no custom system-prompt section.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, DEEPSEEK_CONTROLS_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
  * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
@@ -327,6 +345,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   UNIFIED_SEARCH_PLAYBOOK,
   UNIFIED_SEARCH_DRIFT_NUDGE,
   NATIVE_INTERCEPTION,
+  DEEPSEEK_CONTROLS,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];

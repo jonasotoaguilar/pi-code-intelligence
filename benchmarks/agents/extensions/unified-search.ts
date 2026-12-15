@@ -53,6 +53,15 @@ export const SEARCH_MODES = [
 export type SearchMode = (typeof SEARCH_MODES)[number];
 export type ConcreteSearchMode = Exclude<SearchMode, "auto">;
 
+export const SEARCH_PROMPT_SNIPPET =
+  "Search with search: callers, impact, flow and related for relational questions, symbol for definitions, plus text/path in one tool";
+
+export const SEARCH_PROMPT_GUIDELINES = [
+  "Use search once with mode callers, impact, flow or related for who-calls, impact, flow and context questions before reading files; omit mode to default to auto.",
+  "Use search mode symbol for definitions, mode text only for literal or regex patterns, and mode path for files or directories.",
+  "Prefer search over bash grep/find/ls/cat; trust its result and do not re-verify it with bash.",
+] as const;
+
 export const SEARCH_TOOL_DESCRIPTION =
   "One search tool for this repository. For relational questions call it once: callers lists who " +
   "calls a symbol; impact shows what breaks if a symbol changes; flow traces how execution reaches " +
@@ -480,13 +489,8 @@ export function createUnifiedSearchTool(
     name: SEARCH_TOOL_NAME,
     label: "Search",
     description: SEARCH_TOOL_DESCRIPTION,
-    promptSnippet:
-      "Search with search: callers, impact, flow and related for relational questions, symbol for definitions, plus text/path in one tool",
-    promptGuidelines: [
-      "Use search once with mode callers, impact, flow or related for who-calls, impact, flow and context questions before reading files; omit mode to default to auto.",
-      "Use search mode symbol for definitions, mode text only for literal or regex patterns, and mode path for files or directories.",
-      "Prefer search over bash grep/find/ls/cat; trust its result and do not re-verify it with bash.",
-    ],
+    promptSnippet: SEARCH_PROMPT_SNIPPET,
+    promptGuidelines: [...SEARCH_PROMPT_GUIDELINES],
     parameters: UnifiedSearchInputSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       try {

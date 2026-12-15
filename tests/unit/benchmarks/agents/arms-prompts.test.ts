@@ -47,7 +47,7 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW", "N", "I"],
+      ["U", "F", "W", "UW", "N", "I", "DS"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
@@ -55,6 +55,12 @@ describe("the workflow playbook arms", () => {
     assert.equal(armById("F").cellEnv?.[WORKFLOW_ENV], undefined, "F selects no playbook");
     assert.equal(armById("N").cellEnv, undefined, "N nudges without a playbook prompt file");
     assert.equal(armById("I").cellEnv, undefined, "I augments results without a playbook prompt file");
+    assert.equal(armById("DS").cellEnv, undefined, "DS mutates prompt metadata without a prompt file");
+    assert.equal(
+      armById("DS").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "DS uses systemPromptOptions metadata, not the playbook prompt section",
+    );
     assert.equal(
       armById("I").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
       false,
