@@ -324,7 +324,7 @@ export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
  * arm is known and re-read, so the sentence appears exactly while the arm is on and the tool is
  * declared.
  */
-export const BASH_DESCRIPTION_LINE = "Use read, grep or edit for files, not cat, sed, rg.";
+export const BASH_DESCRIPTION_LINE = "Use read, grep or edit (parallel when independent), not cat, sed, rg.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =
