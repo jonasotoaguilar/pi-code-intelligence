@@ -44,6 +44,11 @@ launched) with the names that exist.
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured.
 
+The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
+still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
+unchanged), and the batch form is evaluated on fewer turns rather than on a cliff. A future
+tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
+
 ## Arms
 
 `arms.ts` declares the four gate arms. They differ only in extension flags
@@ -317,6 +322,12 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   arm that claims a replacement and did not get it records `outcome: "error"` with one failure line
   per unmet claim, so a silent fallback to the baseline can never be read as a result;
 - verified outcome, the verifier's exit code, failures and clipped output;
+- `partialScore` in `[0, 1]` when the verifier has one: for a task naming editable files, the
+  fraction of those files whose per-file byte test passed (so a 3-of-4 edit scores `0.75`); for a
+  `gold` file-set task, the gold recall; otherwise the fraction of probe subtests passed. It is
+  absent only when the probe reported no test at all, and it never changes the pass/fail verdict;
+- `floor`: mirrors the task's `floor` flag (default false) so a known-hard task's cells are reported
+  in their own bucket and kept out of the decision denominator;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
   prompt, limits, timestamps, and the cell's 0-based `repetition` index.
 
@@ -365,16 +376,21 @@ the complete/incomplete pair counts. The report shape is:
   "bootstrap": { "prng": "mulberry32", "seed": 20261212, "resamples": 2000, "confidence": 0.95, "cluster": "taskId" },
   "arms": [
     { "armId": "A", "cells": 8, "outcomes": { "verified-pass": 6, "verified-fail": 1, "turn-limit": 1, "wall-clock-limit": 0, "aborted": 0, "error": 0 },
-      "verifiedSuccesses": 6, "totalCostUsd": 0.012, "costPerVerifiedSuccessUsd": 0.002 }
+      "verifiedSuccesses": 6, "totalCostUsd": 0.012, "costPerVerifiedSuccessUsd": 0.002,
+      "partialScore": { "cells": 8, "medianAll": 1, "failures": 2, "medianFailures": 0.75 } }
   ],
   "byArmAndTask": [
-    { "armId": "A", "taskId": "...", "cells": 3, "outcomes": { "...": "..." },
+    { "armId": "A", "taskId": "...", "floor": false, "cells": 3, "outcomes": { "...": "..." },
       "passStats": { "count": 2,
         "turns": { "median": 5, "p95": 7 }, "tokens": { "median": 1200, "p95": 1800 },
         "costUsd": { "median": 0.001, "p95": 0.002 }, "wallTimeMs": { "median": 9000, "p95": 15000 } } }
   ],
   "byArmAndTierFront": [
     { "armId": "A", "key": "large/exploration", "tier": "large", "front": "exploration", "cells": 4,
+      "outcomes": { "...": "..." }, "passStats": { "...": "..." } }
+  ],
+  "floor": [
+    { "armId": "A", "taskId": "repo-nest-helpers-importers", "floor": true, "cells": 3,
       "outcomes": { "...": "..." }, "passStats": { "...": "..." } }
   ],
   "pairs": [
@@ -385,7 +401,11 @@ the complete/incomplete pair counts. The report shape is:
         "passRate": { "mean": -0.0, "median": 0, "ci95": { "lower": -0.25, "upper": 0.25 } },
         "turns": { "mean": -0.5, "median": -1, "ci95": { "lower": -1.5, "upper": 0.5 } },
         "tokens": { "...": "..." }, "costUsd": { "...": "..." }, "wallTimeMs": { "...": "..." }
-      } }
+      },
+      "allTasks": { "completePairs": 8, "incompletePairs": 0, "outcomes": { "...": "..." },
+        "mcnemar": { "...": "..." }, "pairedDifferences": { "...": "..." } },
+      "decision": { "completePairs": 6, "incompletePairs": 0, "outcomes": { "...": "..." },
+        "mcnemar": { "...": "..." }, "pairedDifferences": { "...": "..." } } }
   ]
 }
 ```
@@ -406,6 +426,13 @@ the complete/incomplete pair counts. The report shape is:
   interpolation. The same cells therefore always produce the same report.
 - **Cost per verified success** is all attempts' cost (failures included) divided by verified
   successes, and `null` when there are zero successes (BENCHMARKS §5).
+- **Floor tasks** (`task.floor === true`, carried onto every cell) are reported in the separate
+  `floor` bucket. Each arm pair carries its paired verdict twice: `allTasks` over every complete
+  pair, and `decision` over non-floor tasks only. The top-level pair fields mirror `allTasks`, and
+  the printed summary names both denominators.
+- **Partial score** per arm is the median `partialScore` over all cells carrying one (`medianAll`)
+  and over failing cells carrying one (`medianFailures`), with their counts; `null` when a group has
+  no scored cell. A failing 3-of-4 multi-file edit therefore reads `0.75`, never `0`.
 
 ## Guard: no accidental paid run
 

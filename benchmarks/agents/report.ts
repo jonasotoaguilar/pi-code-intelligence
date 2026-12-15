@@ -46,6 +46,8 @@ export interface PassStats {
 export interface ArmTaskSummary {
   readonly armId: ArmId;
   readonly taskId: string;
+  /** True for a known-hard floor task; those cells also appear in the separate `floor` bucket. */
+  readonly floor: boolean;
   readonly cells: number;
   readonly outcomes: OutcomeCounts;
   readonly passStats: PassStats;
@@ -61,6 +63,17 @@ export interface ArmTierFrontSummary {
   readonly passStats: PassStats;
 }
 
+export interface PartialScoreSummary {
+  /** Cells in this arm that carried a numeric partialScore. */
+  readonly cells: number;
+  /** Median partialScore over those cells; null when none carried one. */
+  readonly medianAll: number | null;
+  /** Non-passing cells in this arm that carried a partialScore. */
+  readonly failures: number;
+  /** Median partialScore over those failures; null when none carried one. */
+  readonly medianFailures: number | null;
+}
+
 export interface ArmSummary {
   readonly armId: ArmId;
   readonly cells: number;
@@ -70,6 +83,8 @@ export interface ArmSummary {
   readonly totalCostUsd: number;
   /** Total cost over verified successes; null when there are zero successes. */
   readonly costPerVerifiedSuccessUsd: number | null;
+  /** Partial-credit distribution, so a near miss is distinguishable from an empty answer. */
+  readonly partialScore: PartialScoreSummary;
 }
 
 export interface PairedDifference {
@@ -90,9 +105,7 @@ export interface PairedDifferences {
   readonly wallTimeMs: PairedDifference;
 }
 
-export interface ArmPairReport {
-  readonly armA: ArmId;
-  readonly armB: ArmId;
+export interface PairedVerdict {
   readonly completePairs: number;
   /** `(taskId, repetition)` slots where one arm has a cell and the other does not. */
   readonly incompletePairs: number;
@@ -113,6 +126,15 @@ export interface ArmPairReport {
   readonly pairedDifferences: PairedDifferences;
 }
 
+export interface ArmPairReport extends PairedVerdict {
+  readonly armA: ArmId;
+  readonly armB: ArmId;
+  /** The same verdict over every task, including floor tasks. Top-level fields mirror this one. */
+  readonly allTasks: PairedVerdict;
+  /** The verdict over non-floor tasks: the decision denominator. */
+  readonly decision: PairedVerdict;
+}
+
 export interface BenchmarkReport {
   readonly schemaVersion: number;
   readonly bootstrap: {
@@ -125,6 +147,8 @@ export interface BenchmarkReport {
   readonly arms: readonly ArmSummary[];
   readonly byArmAndTask: readonly ArmTaskSummary[];
   readonly byArmAndTierFront: readonly ArmTierFrontSummary[];
+  /** Floor-task cells, kept out of the decision denominators and reported in their own bucket. */
+  readonly floor: readonly ArmTaskSummary[];
   readonly pairs: readonly ArmPairReport[];
 }
 
@@ -239,6 +263,22 @@ function totalCostOf(cells: readonly CellResult[]): number {
   return cells.reduce((sum, cell) => sum + numeric(cell.metrics.usage.costUsd), 0);
 }
 
+function partialScoreOf(cells: readonly CellResult[]): PartialScoreSummary {
+  const scored = cells
+    .map((cell) => cell.partialScore)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const failureScores = cells
+    .filter((cell) => cell.outcome !== "verified-pass")
+    .map((cell) => cell.partialScore)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return {
+    cells: scored.length,
+    medianAll: medianOf(scored),
+    failures: failureScores.length,
+    medianFailures: medianOf(failureScores),
+  };
+}
+
 /** Exact two-sided McNemar p-value for discordant counts (binomial, no continuity correction). */
 export function exactMcNemarPValue(onlyA: number, onlyB: number): number {
   const total = onlyA + onlyB;
@@ -302,14 +342,12 @@ function pairedDifference(
   };
 }
 
-function buildPairReport(
-  armA: ArmId,
-  armB: ArmId,
+function computePairedVerdict(
   complete: readonly PairObservation[],
   incompletePairs: number,
   seed: number,
   resamples: number,
-): ArmPairReport {
+): PairedVerdict {
   let bothPass = 0;
   let onlyA = 0;
   let onlyB = 0;
@@ -380,8 +418,6 @@ function buildPairReport(
   }
 
   return {
-    armA,
-    armB,
     completePairs: complete.length,
     incompletePairs,
     outcomes: { bothPass, onlyA, onlyB, bothNotPass },
@@ -398,6 +434,27 @@ function buildPairReport(
       costUsd: pairedDifference(diffs.costUsd, samples.costUsd),
       wallTimeMs: pairedDifference(diffs.wallTimeMs, samples.wallTimeMs),
     },
+  };
+}
+
+function buildPairReport(
+  armA: ArmId,
+  armB: ArmId,
+  completeAll: readonly PairObservation[],
+  incompleteAll: number,
+  completeDecision: readonly PairObservation[],
+  incompleteDecision: number,
+  seed: number,
+  resamples: number,
+): ArmPairReport {
+  const allTasks = computePairedVerdict(completeAll, incompleteAll, seed, resamples);
+  const decision = computePairedVerdict(completeDecision, incompleteDecision, seed, resamples);
+  return {
+    armA,
+    armB,
+    ...allTasks,
+    allTasks,
+    decision,
   };
 }
 
@@ -422,6 +479,7 @@ export function buildReport(
         totalCostUsd: armCost,
         costPerVerifiedSuccessUsd:
           armOutcomes["verified-pass"] === 0 ? null : armCost / armOutcomes["verified-pass"],
+        partialScore: partialScoreOf(armCells),
       };
     });
 
@@ -446,12 +504,14 @@ export function buildReport(
       return {
         armId,
         taskId,
+        floor: groupCells.some((cell) => cell.floor === true),
         cells: groupCells.length,
         outcomes: countOutcomes(groupCells),
         passStats: passStatsOf(groupCells),
       };
     })
     .sort((left, right) => left.armId.localeCompare(right.armId) || left.taskId.localeCompare(right.taskId));
+  const floor = byArmAndTask.filter((entry) => entry.floor);
 
   const byArmAndTierFront: ArmTierFrontSummary[] = [...tierFrontGroups.entries()]
     .map(([key, groupCells]) => {
@@ -493,23 +553,43 @@ export function buildReport(
       const mapB = byArmTaskRep.get(armB) ?? new Map<string, CellResult>();
       const keys = [...new Set([...mapA.keys(), ...mapB.keys()])].sort((a, b) => a.localeCompare(b));
       const complete: PairObservation[] = [];
+      const completeDecision: PairObservation[] = [];
       let incompletePairs = 0;
+      let incompleteDecision = 0;
       for (const key of keys) {
         const cellA = mapA.get(key);
         const cellB = mapB.get(key);
         if (cellA === undefined || cellB === undefined) {
           incompletePairs += 1;
+          if ((cellA ?? cellB)?.floor !== true) {
+            incompleteDecision += 1;
+          }
           continue;
         }
         const [taskId, repetitionText] = key.split("\u0000");
-        complete.push({
+        const observation: PairObservation = {
           taskId: taskId ?? cellA.taskId,
           repetition: Number(repetitionText ?? cellA.repetition),
           a: cellA,
           b: cellB,
-        });
+        };
+        complete.push(observation);
+        if (cellA.floor !== true && cellB.floor !== true) {
+          completeDecision.push(observation);
+        }
       }
-      pairs.push(buildPairReport(armA, armB, complete, incompletePairs, seed, resamples));
+      pairs.push(
+        buildPairReport(
+          armA,
+          armB,
+          complete,
+          incompletePairs,
+          completeDecision,
+          incompleteDecision,
+          seed,
+          resamples,
+        ),
+      );
     }
   }
 
@@ -525,6 +605,7 @@ export function buildReport(
     arms,
     byArmAndTask,
     byArmAndTierFront,
+    floor,
     pairs,
   };
 }
@@ -546,10 +627,11 @@ export function formatReportSummary(report: BenchmarkReport): string {
     return `report: ${arms}`;
   }
   const pairs = report.pairs
-    .map(
-      (pair) =>
-        `${pair.armA}-${pair.armB} ${pair.completePairs} complete, ${pair.incompletePairs} incomplete`,
-    )
+    .map((pair) => {
+      const all = `${pair.allTasks.completePairs} complete, ${pair.allTasks.incompletePairs} incomplete`;
+      const decision = `${pair.decision.completePairs} complete, ${pair.decision.incompletePairs} incomplete`;
+      return `${pair.armA}-${pair.armB} ${all} (allTasks); ${pair.armA}-${pair.armB} ${decision} (decision)`;
+    })
     .join(", ");
   return `report: ${arms}; pairs: ${pairs}`;
 }

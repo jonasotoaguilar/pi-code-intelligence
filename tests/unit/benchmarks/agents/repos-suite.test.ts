@@ -89,3 +89,12 @@ test("the required-file gold matches the cloned repository at the pinned commit"
   assert.deepEqual(found.sort(), [...EXPRESS_LIB_REQUIRERS], "the gold equals what the repository contains");
   assert.equal(EXPRESS.commit.length, 40, "the pin is a full commit, not a branch");
 });
+
+test("the two nest tasks are floor while the repaired timeout task is not", () => {
+  const floorIds = REPO_TASKS.filter((task) => task.floor === true).map((task) => task.id).sort();
+  assert.deepEqual(floorIds, [
+    "repo-nest-helpers-importers",
+    "repo-nest-helpers-importers-guided",
+  ]);
+  assert.notEqual(REPO_TASKS.find((task) => task.id === "repo-express-impl-timeout")?.floor, true);
+});

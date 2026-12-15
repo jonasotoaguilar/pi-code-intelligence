@@ -69,16 +69,21 @@ export const NEST = {
 } as const;
 
 /**
- * Second repository for the exploration front. Narrowed from the whole of `packages/core` after both
- * arms failed to enumerate 26 paths at a 15-turn and a 25-turn budget: 7 of 29 files under injector/.
- * The 26-path question is recorded as unanswerable by either arm at both budgets, not as a result.
+ * Second repository for the exploration front: narrowed to `packages/core/injector` (29 non-test
+ * files) after the whole-`packages/core` 26-path question failed in both arms at 15 and 25 turns.
+ * Computed from the pinned clone by resolving every relative import: the 7 files below import a
+ * module inside `packages/core/helpers/` (including from nested directories). The old
+ * `../helpers/...` line search had the wrong set: it included
+ * `lazy-module-loader/lazy-module-loader.ts`, whose `../helpers/` resolves to
+ * `packages/core/injector/helpers/`, and missed
+ * `internal-core-module/internal-core-module-factory.ts`, which climbs with `../../helpers/`.
  */
 export const NEST_HELPERS_IMPORTERS = [
   "packages/core/injector/injector.ts",
   "packages/core/injector/instance-loader.ts",
   "packages/core/injector/instance-wrapper.ts",
+  "packages/core/injector/internal-core-module/internal-core-module-factory.ts",
   "packages/core/injector/internal-providers-storage.ts",
-  "packages/core/injector/lazy-module-loader/lazy-module-loader.ts",
   "packages/core/injector/module-ref.ts",
   "packages/core/injector/module.ts",
 ] as const;
@@ -264,14 +269,16 @@ export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-nest-helpers-importers",
     taskClass: "caller-impact",
+    floor: true,
     title: "Which core modules depend on the helpers module",
     prompt: [
       "You are working inside a copy of the Nest repository. Work only inside it.",
       "",
-      "Under `packages/core/injector/`, which non-test files import the helpers module with a relative",
-      "path that resolves to the helpers module itself, `packages/core/helpers/index.ts`. A file that",
-      "imports a module *inside* `helpers/` (for example `../../helpers/external-context-creator.js`)",
-      "does not count. Test files (`*.spec.ts`) do not count.",
+      "Under `packages/core/injector/`, which non-test files have a relative import whose path",
+      "resolves to a module inside `packages/core/helpers/` (for example `../helpers/barrier.js` from",
+      "`injector/`, or `../../helpers/external-context-creator.js` from a subdirectory)? An import that",
+      "resolves inside `packages/core/injector/helpers/` (for example `../helpers/silent-logger.js`",
+      "from `lazy-module-loader/`) does not count. Test files (`*.spec.ts`) do not count.",
       "",
       "Write the answer to `answer.json` in the repository root as exactly:",
       '{"files": ["<every matching file, repository-relative, sorted>"]}',
@@ -319,14 +326,15 @@ export const REPO_TASKS: readonly AgentTask[] = [
   {
     id: "repo-nest-helpers-importers-guided",
     taskClass: "caller-impact",
+    floor: true,
     title: "Same injector question, with the retrieval tool named in the prompt",
     prompt: [
       "You are working inside a copy of the Nest repository. Work only inside it.",
       "",
       "Answer this question **by starting with the `explore` tool**, which returns ranked evidence across",
-      "the repository: under `packages/core/injector/`, which non-test files import the helpers module",
-      "itself, meaning a relative path that resolves to `packages/core/helpers/index.ts`? A file that",
-      "imports a module inside `helpers/` does not count. Test files (`*.spec.ts`) do not count.",
+      "the repository: under `packages/core/injector/`, which non-test files have a relative import",
+      "whose path resolves to a module inside `packages/core/helpers/`? An import that resolves inside",
+      "`packages/core/injector/helpers/` does not count. Test files (`*.spec.ts`) do not count.",
       "",
       "Write the answer to `answer.json` in the repository root as exactly:",
       '{"files": ["<every matching file, repository-relative, sorted>"]}',
@@ -405,8 +413,8 @@ export const REPO_TASKS: readonly AgentTask[] = [
       "Add a response timeout. Three files are involved and all three must change:",
       "",
       "- `lib/utils.js`: a shared validator that accepts only an integer between 0 and 2147483647.",
-      "- `lib/response.js`: `res.timeout(ms)` stores the value on the response and returns the response,",
-      "  and `res.timeout()` with no argument reads it back.",
+      "- `lib/response.js`: `res.timeout(ms)` stores the value as the response\'s `timeout` property and",
+      "  returns the response, and `res.timeout()` with no argument reads that property back.",
       "- `lib/application.js`: the `timeout` application setting is validated by the same rule.",
       "",
       "Anything else - a negative number, a fraction, a string, NaN - must throw",

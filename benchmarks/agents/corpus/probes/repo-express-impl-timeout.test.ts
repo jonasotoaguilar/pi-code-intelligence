@@ -16,10 +16,16 @@ const express = requireFromRepo(process.cwd()) as {
 
 const FILES = ["lib/utils.js", "lib/application.js", "lib/response.js"];
 
-function timeoutOf(milliseconds?: unknown): Record<string, unknown> {
+function timeoutOf(milliseconds?: unknown): {
+  readonly response: Record<string, unknown>;
+  readonly returned: unknown;
+} {
   const response: Record<string, unknown> = {};
-  const returned = express.response.timeout.call(response, milliseconds);
-  return milliseconds === undefined ? response : (returned as Record<string, unknown>);
+  const returned =
+    arguments.length === 0 || milliseconds === undefined
+      ? express.response.timeout.call(response)
+      : express.response.timeout.call(response, milliseconds);
+  return { response, returned };
 }
 
 test("the three files the task names all changed", () => {
@@ -32,17 +38,19 @@ test("the three files the task names all changed", () => {
 test("an invalid timeout is refused with TypeError", () => {
   for (const value of [-1, 1.5, "1000", Number.NaN, 2 ** 31]) {
     assert.throws(
-      () => timeoutOf(value),
+      () => express.response.timeout.call({}, value),
       (error: Error) => error instanceof TypeError && /invalid timeout/.test(error.message),
       `${String(value)} must be refused`,
     );
   }
 });
 
-test("a valid timeout is stored and read back through the accessor", () => {
+test("a valid timeout is stored on the response and read back through the accessor", () => {
   for (const milliseconds of [0, 1000, 30000]) {
-    assert.equal(timeoutOf(milliseconds)["timeout"], milliseconds, `${milliseconds} is stored`);
-    assert.equal(express.response.timeout.call(timeoutOf(milliseconds)), milliseconds, "the getter reads it");
+    const set = timeoutOf(milliseconds);
+    assert.equal(set.returned, set.response, "the setter returns the same response");
+    assert.equal(set.response["timeout"], milliseconds, `${milliseconds} is stored on the response`);
+    assert.equal(express.response.timeout.call(set.response), milliseconds, "the getter reads it back");
   }
 });
 

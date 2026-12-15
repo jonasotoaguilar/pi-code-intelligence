@@ -261,3 +261,24 @@ test("the edit tasks touch four to eight committed files and their probes read t
     assert.match(entry.probe, /readFileSync/, `${entry.id}'s probe reads the resulting file bytes`);
   }
 });
+
+test("scale turn caps are decoupled from the verdict while wall time stays unchanged", () => {
+  const expected: Readonly<Record<string, { readonly turns: number; readonly wallTimeMs: number }>> = {
+    "scale-handler-routes-read": { turns: 10, wallTimeMs: 240_000 },
+    "scale-handler-operations-read": { turns: 10, wallTimeMs: 240_000 },
+    "scale-handler-imports-edit": { turns: 8, wallTimeMs: 180_000 },
+    "scale-contract-revision-edit": { turns: 6, wallTimeMs: 180_000 },
+    "scale-contract-impact-edit": { turns: 10, wallTimeMs: 480_000 },
+    "scale-single-constant-control": { turns: 8, wallTimeMs: 120_000 },
+  };
+  for (const task of SCALE_TASKS) {
+    const cap = expected[task.id];
+    assert.ok(cap !== undefined, `${task.id} has a pinned cap`);
+    assert.equal(task.limits.maxTurns, cap.turns, `${task.id} doubles its turn cap without a cliff`);
+    assert.equal(task.limits.wallTimeMs, cap.wallTimeMs, `${task.id} keeps its wall-clock cap`);
+    assert.ok(task.prompt.includes(`Turn limit: ${cap.turns} turns.`), `${task.id}'s prompt states its turn cap`);
+    const note = task.headroom ?? "";
+    assert.match(note, /cap no longer decides pass alone/i, `${task.id}'s headroom note states the new intent`);
+    assert.match(note, /fewer turns/i, `${task.id}'s headroom note states that batching saves turns`);
+  }
+});

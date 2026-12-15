@@ -212,3 +212,19 @@ for (const task of SCALE_TASKS) {
     }
   });
 }
+
+test("a partial multi-file edit records the fraction of files that are byte-correct", async () => {
+  const task = SCALE_TASKS.find((candidate) => candidate.id === "scale-contract-revision-edit");
+  assert.ok(task, "the four-file revision task is in the corpus");
+  const fixture = await materializeHeadroomFixture();
+  try {
+    for (const file of REVISION_EDIT_FILES.slice(0, REVISION_EDIT_FILES.length - 1)) {
+      appendLine(fixture.root, file, REVISION_LINE);
+    }
+    const result = await verifyTask({ task, worktree: fixture.root, fixtureDir: HEADROOM_FIXTURE_DIR });
+    assert.equal(result.passed, false, "a partial edit is still a failing cell");
+    assert.equal(result.partialScore, 0.75, "three of the four files are byte-correct, not zero");
+  } finally {
+    fixture.cleanup();
+  }
+});

@@ -177,6 +177,11 @@ export interface AgentTask {
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
   readonly fixture?: "agents" | "non-code" | "headroom";
   /**
+   * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
+   * reported in their own bucket and excluded from the `decision` paired denominator. Default false.
+   */
+  readonly floor?: boolean;
+  /**
    * Why a plain text search cannot answer this task, when that is the reason the task exists.
    *
    * A corpus with headroom is a corpus whose tasks defeat `grep` plus one `read`; a task that states
@@ -359,6 +364,11 @@ export interface VerifierResult {
   readonly output: string;
   /** Set for tasks whose answer is a file set: how near the answer came, independent of pass/fail. */
   readonly score?: SetScore;
+  /**
+   * Partial score in [0, 1]: fraction of target files byte-correct when the task names editable
+   * files, else fraction of probe subtests passed. Absent when the probe reported no test.
+   */
+  readonly partialScore?: number;
 }
 
 export type CellOutcome =
@@ -387,6 +397,8 @@ export interface CellResult {
   readonly tier?: TaskTier;
   /** The front the task scores, when it declares one. */
   readonly front?: TaskFront;
+  /** Mirrors the task's `floor` flag so a report can split the decision denominator. */
+  readonly floor?: boolean;
   readonly armId: ArmId;
   /** 0-based repetition index of the plan cell this result was produced from. */
   readonly repetition: number;
@@ -403,6 +415,8 @@ export interface CellResult {
   readonly outcome: CellOutcome;
   readonly metrics: CellMetrics;
   readonly verifier: VerifierResult;
+  /** Mirrors `verifier.partialScore` on the cell so a report rolls it up without reaching inside. */
+  readonly partialScore?: number;
   /**
    * Which implementation answered each name this package can replace, observed in this cell. An arm
    * that claims a replacement and cannot show it answered is not a measurement of that arm.

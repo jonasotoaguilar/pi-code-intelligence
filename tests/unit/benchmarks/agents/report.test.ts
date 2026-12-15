@@ -33,6 +33,8 @@ function cell(overrides: {
   readonly wallTimeMs?: number;
   readonly tier?: TaskTier;
   readonly front?: TaskFront;
+  readonly floor?: boolean;
+  readonly partialScore?: number;
 }): CellResult {
   const outcome = overrides.outcome ?? "verified-pass";
   const turns = overrides.turns ?? 4;
@@ -43,6 +45,8 @@ function cell(overrides: {
     runId: `${overrides.taskId}-${overrides.armId}`,
     taskId: overrides.taskId,
     taskClass: "structural-edit",
+    ...(overrides.floor === true ? { floor: true } : {}),
+    ...(overrides.partialScore === undefined ? {} : { partialScore: overrides.partialScore }),
     ...(overrides.tier === undefined ? {} : { tier: overrides.tier }),
     ...(overrides.front === undefined ? {} : { front: overrides.front }),
     armId: overrides.armId,
@@ -229,4 +233,69 @@ test("the printed summary line names each arm's verified success and cost per su
   assert.match(line, /A 2\/2 verified \$0\.010000\/success/);
   assert.match(line, /C 0\/1 verified \$null\/success/);
   assert.match(line, /A-C 1 complete, 1 incomplete/);
+});
+
+test("paired verdicts are computed for allTasks and for decision, which excludes floor tasks", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", repetition: 0, outcome: "verified-pass" }),
+    cell({ taskId: "t1", armId: "A", repetition: 1, outcome: "verified-fail" }),
+    cell({ taskId: "t1", armId: "B", repetition: 0, outcome: "verified-fail" }),
+    cell({ taskId: "t1", armId: "B", repetition: 1, outcome: "verified-pass" }),
+    cell({ taskId: "floor-task", armId: "A", repetition: 0, outcome: "verified-pass", floor: true }),
+    cell({ taskId: "floor-task", armId: "B", repetition: 0, outcome: "verified-fail", floor: true }),
+    cell({ taskId: "floor-incomplete", armId: "A", repetition: 0, outcome: "verified-pass", floor: true }),
+  ];
+  const report = buildReport(cells);
+  const pair = report.pairs.find((entry) => entry.armA === "A" && entry.armB === "B");
+  assert.ok(pair);
+  assert.equal(pair.allTasks.completePairs, 3);
+  assert.equal(pair.allTasks.incompletePairs, 1);
+  assert.deepEqual(pair.allTasks.outcomes, { bothPass: 0, onlyA: 2, onlyB: 1, bothNotPass: 0 });
+  assert.equal(pair.decision.completePairs, 2, "the floor task is outside the decision pairs");
+  assert.equal(pair.decision.incompletePairs, 0, "a floor task's missing cell is not decision-incomplete");
+  assert.deepEqual(pair.decision.outcomes, { bothPass: 0, onlyA: 1, onlyB: 1, bothNotPass: 0 });
+  assert.deepEqual(pair.decision.mcnemar, { onlyA: 1, onlyB: 1, discordant: 2, pValue: 1 });
+  assert.equal(pair.completePairs, pair.allTasks.completePairs, "top-level fields keep the allTasks verdict");
+  assert.deepEqual(pair.outcomes, pair.allTasks.outcomes);
+
+  const floorEntries = report.floor;
+  assert.deepEqual(
+    floorEntries.map((entry) => [entry.armId, entry.taskId, entry.cells, entry.floor]),
+    [
+      ["A", "floor-incomplete", 1, true],
+      ["A", "floor-task", 1, true],
+      ["B", "floor-task", 1, true],
+    ],
+  );
+  assert.equal(report.byArmAndTask.find((entry) => entry.taskId === "t1")?.floor, false);
+  assert.equal(report.byArmAndTask.find((entry) => entry.taskId === "floor-task")?.floor, true);
+
+  const line = formatReportSummary(report);
+  assert.match(line, /allTasks/);
+  assert.match(line, /decision/);
+});
+
+test("partialScore is rolled up per arm as median among all scored cells and among failures", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", outcome: "verified-fail", partialScore: 0.25 }),
+    cell({ taskId: "t2", armId: "A", outcome: "verified-fail", partialScore: 0.75 }),
+    cell({ taskId: "t3", armId: "A", outcome: "verified-pass", partialScore: 1 }),
+    cell({ taskId: "t4", armId: "A", outcome: "turn-limit", partialScore: 0.5 }),
+    cell({ taskId: "t1", armId: "B", outcome: "verified-fail" }),
+  ];
+  const report = buildReport(cells);
+  const armA = report.arms.find((entry) => entry.armId === "A");
+  assert.deepEqual(armA?.partialScore, {
+    cells: 4,
+    medianAll: 0.625,
+    failures: 3,
+    medianFailures: 0.5,
+  });
+  const armB = report.arms.find((entry) => entry.armId === "B");
+  assert.deepEqual(armB?.partialScore, {
+    cells: 0,
+    medianAll: null,
+    failures: 0,
+    medianFailures: null,
+  });
 });

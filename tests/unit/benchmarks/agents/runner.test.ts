@@ -95,6 +95,7 @@ function harness(
     readonly records?: (message: string, call: number) => readonly RpcRecord[];
     readonly stats?: (call: number) => RpcRecord | undefined;
     readonly verified?: boolean;
+    readonly partialScore?: number;
     readonly indexPrep?: (worktree: string) => Promise<IndexPreparation>;
     /**
      * The tool record the benchmark's own recorder would have written during the run. `undefined`
@@ -146,6 +147,7 @@ function harness(
       exitCode: options.verified === false ? 1 : 0,
       failures: options.verified === false ? ["probe failed"] : [],
       output: "",
+      ...(options.partialScore === undefined ? {} : { partialScore: options.partialScore }),
     }),
   };
   return { deps, launches, prepCalls };
@@ -841,4 +843,12 @@ test("a dry run with repetitions prints the cell count, the repetition count and
   assert.ok(text.includes("repetitions: 3 (indices 0..2, grouped per task)"), text);
   assert.ok(text.includes("estimated attempts: 24"), text);
   assert.ok(text.includes("never per repetition"), text);
+});
+
+test("a verifier partialScore is recorded on the cell", async (t) => {
+  const { deps } = harness({ verified: false, partialScore: 0.75 });
+  const pilot = fourCellOptions(t);
+  await runPilot(pilot, deps);
+  const cell = readCell(pilot.outDir, task().id, "A");
+  assert.equal(cell.partialScore, 0.75);
 });

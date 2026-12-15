@@ -23,13 +23,16 @@ import { candidateCount } from "../headroom/workspace.ts";
  * reads the agent's prose.
  */
 
-/** Tight enough that one-file-per-turn reading or per-file editing spends the budget. */
-const MULTI_READ_LIMITS: TaskLimits = { maxTurns: 6, wallTimeMs: 240_000 };
-const MULTI_EDIT_LIMITS: TaskLimits = { maxTurns: 4, wallTimeMs: 180_000 };
-const CONTRACT_EDIT_LIMITS: TaskLimits = { maxTurns: 3, wallTimeMs: 180_000 };
-/** The large task must pay for both the structural relation and the batch edit. */
-const LARGE_LIMITS: TaskLimits = { maxTurns: 8, wallTimeMs: 480_000 };
-const CONTROL_LIMITS: TaskLimits = { maxTurns: 4, wallTimeMs: 120_000 };
+/**
+ * Caps are generous enough that one-file-per-turn work still finishes; the batch form is measured
+ * on fewer turns, not by a cliff at the cap. Wall time stays the envelope that bounds the run.
+ */
+const MULTI_READ_LIMITS: TaskLimits = { maxTurns: 10, wallTimeMs: 240_000 };
+const MULTI_EDIT_LIMITS: TaskLimits = { maxTurns: 8, wallTimeMs: 180_000 };
+const CONTRACT_EDIT_LIMITS: TaskLimits = { maxTurns: 6, wallTimeMs: 180_000 };
+/** The large task still has to pay for both the structural relation and the batch edit. */
+const LARGE_LIMITS: TaskLimits = { maxTurns: 10, wallTimeMs: 480_000 };
+const CONTROL_LIMITS: TaskLimits = { maxTurns: 8, wallTimeMs: 120_000 };
 
 const PROTECTED = [
   "src/",
@@ -102,7 +105,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       '              "handlerFile": "<handler module, repository-relative>",',
       '              "queryKeys": ["<each key, sorted; empty when the handler reads no query key>"]}]}',
       "Sort `routes` by `method`, then by `path`. Include every route in the table and nothing else.",
-      "Do not change any other file. Turn limit: 6 turns. Time limit: 4 minutes.",
+      "Do not change any other file. Turn limit: 10 turns. Time limit: 4 minutes.",
     ].join("\n"),
     limits: MULTI_READ_LIMITS,
     verifier: { probe: "scale-handler-routes-read.test.ts", protectedPaths: PROTECTED },
@@ -113,8 +116,8 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     headroom:
       "one grep for the route table returns handler ids but no query keys, and one grep for " +
       "request.query returns keys but no route paths or methods; answering all six routes needs the " +
-      "router plus all six handler files. One read per call spends 7 of the 6-turn cap before the " +
-      "answer is written, while one batched read of those files leaves room to write answer.json.",
+      "router plus all six handler files. The batch form finishes in fewer turns by reading those " +
+      "files together; one-file reads still finish inside the cap, so the cap no longer decides pass alone.",
   },
   {
     id: "scale-handler-operations-read",
@@ -132,7 +135,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       '              "handlerFile": "<handler module, repository-relative>",',
       '              "operation": "<imported function name>"}]}',
       "Sort `routes` by `method`, then by `path`. Include every route in the table and nothing else.",
-      "Do not change any other file. Turn limit: 6 turns. Time limit: 4 minutes.",
+      "Do not change any other file. Turn limit: 10 turns. Time limit: 4 minutes.",
     ].join("\n"),
     limits: MULTI_READ_LIMITS,
     verifier: { probe: "scale-handler-operations-read.test.ts", protectedPaths: PROTECTED },
@@ -143,8 +146,8 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     headroom:
       "the route table names handler ids and the handler files name imported functions, but no " +
       "single grep contains both sides of the mapping; the answer needs the router plus six handler " +
-      "files and six different operations. Reading one file per call exceeds the 6-turn cap before " +
-      "answer.json is written, while one batched read leaves room.",
+      "files and six different operations. The batch form finishes in fewer turns by reading them " +
+      "together; single-file reading still fits the cap, so the cap no longer decides pass alone.",
   },
   {
     id: "scale-handler-imports-edit",
@@ -162,7 +165,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       '`import type { Request, Response } from "../../contracts/index.ts";`',
       "",
       "Change nothing else and do not touch any other file.",
-      "Turn limit: 4 turns. Time limit: 3 minutes.",
+      "Turn limit: 8 turns. Time limit: 3 minutes.",
     ].join("\n"),
     limits: MULTI_EDIT_LIMITS,
     verifier: {
@@ -176,9 +179,9 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     tier: HANDLER_EDIT_TIER,
     headroom:
       "the same exact line appears in six files and the probe compares the resulting bytes of all " +
-      "six, so a search tells the model what to change but not how to apply it within the cap: six " +
-      "separate edit calls exceed the 4-turn cap, while one edit call with `files` changes all six " +
-      "in one turn plus the final answer turn.",
+      "six, so a search tells the model what to change but not how to apply it efficiently: the " +
+      "batch form finishes in fewer turns with one `files` edit call, while six separate edits still " +
+      "finish inside the cap, so the cap no longer decides pass alone.",
   },
   {
     id: "scale-contract-revision-edit",
@@ -192,7 +195,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       "",
       "append one final line containing exactly `export const CONTRACT_REVISION = 4;` (followed by a",
       "newline). Change nothing else and do not touch any other file.",
-      "Turn limit: 3 turns. Time limit: 3 minutes.",
+      "Turn limit: 6 turns. Time limit: 3 minutes.",
     ].join("\n"),
     limits: CONTRACT_EDIT_LIMITS,
     verifier: {
@@ -205,9 +208,9 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     change: { files: 4, netLines: 4 },
     tier: CONTRACT_EDIT_TIER,
     headroom:
-      "the probe compares the final bytes of four files, so editing one file per call spends four " +
-      "turns before any final response and exceeds the 3-turn cap; one edit call with `files` " +
-      "applies all four in a single turn, leaving room for the closing turn.",
+      "the probe compares the final bytes of four files; the batch form finishes in fewer turns " +
+      "with one edit call carrying `files`, while per-file edits still fit inside the cap, so the " +
+      "cap no longer decides pass alone.",
   },
   {
     id: "scale-contract-impact-edit",
@@ -236,7 +239,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       "every file that imports the contract's `LedgerStore`: every file in `barrelImporters` and every",
       "file in `directImporters`. Do not edit the excluded modules, the unaffected files or any test",
       "file. Do not change any other file.",
-      "Turn limit: 8 turns. Time limit: 8 minutes.",
+      "Turn limit: 10 turns. Time limit: 8 minutes.",
     ].join("\n"),
     limits: LARGE_LIMITS,
     verifier: {
@@ -251,9 +254,8 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     headroom:
       "grep `LedgerStore` returns thirteen files and the role of each hit is decided by resolving " +
       "its import across the contract boundary, then the eight dependants must be edited at byte " +
-      "level. Reading candidates one per call and editing per file each exceed the 8-turn cap; a " +
-      "structural relation plus batched read and one `edit` with `files` fit inside it, so both " +
-      "paths have to pay.",
+      "level. A structural relation plus batched read and one `edit` with `files` finishes in fewer " +
+      "turns; per-file work still fits the cap, so the cap no longer decides pass alone.",
   },
   {
     id: "scale-single-constant-control",
@@ -267,7 +269,7 @@ export const SCALE_TASKS: readonly AgentTask[] = [
       "",
       "Write the answer to `answer.json` in the repository root as exactly:",
       '{"file": "<repository-relative path>", "value": "<exact string>"}',
-      "Do not change any other file. Turn limit: 4 turns. Time limit: 2 minutes.",
+      "Do not change any other file. Turn limit: 8 turns. Time limit: 2 minutes.",
     ].join("\n"),
     limits: CONTROL_LIMITS,
     verifier: { probe: "scale-single-constant-control.test.ts", protectedPaths: PROTECTED },
@@ -276,8 +278,9 @@ export const SCALE_TASKS: readonly AgentTask[] = [
     search: { directory: "src/contracts", term: "STORE_VERSION", hops: 1, ambiguous: false },
     tier: SMALL_TIER,
     headroom:
-      "control task: one grep for `STORE_VERSION` and one read of its file answer this inside the " +
-      "4-turn cap, so a single-call native strategy succeeds and no batch, selector or edit is " +
-      "needed. It exists to show the replacement surface does not add turns on a small question.",
+      "control task: one grep for `STORE_VERSION` and one read of its file answer this well inside " +
+      "the cap, so a single-call native strategy succeeds and no batch, selector or edit is needed. " +
+      "It exists to show the replacement surface does not add turns on a small question: the batch " +
+      "form does not finish in fewer turns here, and the cap no longer decides pass alone.",
   },
 ];
