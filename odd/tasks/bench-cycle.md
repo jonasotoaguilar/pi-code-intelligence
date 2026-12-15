@@ -58,6 +58,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 17 | arch suite: A vs C (explore first, new text) vs R | discovery tasks, 60 cells | all arms 20/20; C explore calls 0 (declared first, triggers + example in prompt); turns 105/109/108, tokens 1,037k/1,134k/1,054k, CIs cross 0 | separate explore not selected; R holds; test on a large repo next |
 | 18 | arch + two large-repo (vitest) tasks | 90 cells | all arms 29/30, McNemar p=1; explore used once in 30 C cells; C tokens +6,725 vs A CI [1,784,12,620]; turns 162/167/167 | separate explore question closed; R embedded stays; parity end state |
 | 19 | mechanisms: unified search `U`, playbook `W`, combined `UW`, alias find `F` | arch, 108 cells | A/R/U/F/W 18/18, UW 16/18; playbook moved selection (W explore 20, UW search 59); W turns +0.61, tokens +18.7k vs A; U 18/18 cost/pass $0.00355 best; F 0 calls, tokens +12.2k vs R | playbook is the first selection lever but needs adjustment; U promising at parity; F dropped |
+| 20 | hard suite (vuln audit, fix, nest/vitest renames) with A,R,U,W,UW,F | 72 cells | all arms 12/12 full score; U 48 turns/325k ~ A 48/319k, cost/pass $0.00185 vs R $0.00291; R +1.92 turns and +24.6k tokens vs A; W +19.4k tokens | U holds on hard while R regresses; test U on repos next |
 
 ## What the ledger already says
 
