@@ -303,8 +303,23 @@ test("a cell with no reads, files, selectors or bash records zeros instead of om
     files: { calls: 0, files: 0 },
     selectors: { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 },
     commandTokens: {},
+    commandCd: { calls: 0, first: 0 },
   });
   assert.deepEqual(metrics.filesRead, ["lib/a.js"], "the path-based file count is unchanged");
+});
+
+test("a cd word is counted anywhere in a bash command and only first when it leads", () => {
+  const metrics = extractMetrics({
+    records: [
+      observed("tool_execution_start", 1_000, { toolName: "bash", args: { command: "cd src && ls" } }),
+      observed("tool_execution_start", 1_100, { toolName: "bash", args: { command: "set -o pipefail; cd src && ls" } }),
+      observed("tool_execution_start", 1_200, { toolName: "bash", args: { command: "ls -la" } }),
+    ],
+    backendTools: BACKEND_TOOLS,
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+  });
+  assert.deepEqual(metrics.argumentCounts.commandCd, { calls: 2, first: 1 });
 });
 
 test("a batched read counts its ranges without changing what filesRead saw", () => {

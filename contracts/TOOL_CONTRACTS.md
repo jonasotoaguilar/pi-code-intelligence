@@ -243,7 +243,7 @@ Prompt guidelines (shipped, three short bullets, each naming `bash`):
 
 - Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.
 - Use bash to inspect PI_* environment variables for current model and session details.
-- Each bash call runs in a fresh shell: pass `workdir` instead of using `cd`.
+- Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.
 
 A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that the guidelines and the description sentence name exactly `read`, `grep` and `edit` as whole words in any letter case while the snippet names only `bash`. The names that may not appear anywhere are `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The real-host suite covers four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row, the guidelines and the description sentence are the same text — the row and description name nothing, while the guidelines name `read`, `grep` and `edit`.
 

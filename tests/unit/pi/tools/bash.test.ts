@@ -564,7 +564,7 @@ describe("the shipped bash guidance names read, grep and edit and no other tool"
     assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "at most three short bullets");
     assert.ok(
       BASH_PROMPT_GUIDELINES.includes(
-        "Each bash call runs in a fresh shell: pass `workdir` instead of using `cd`.",
+        "Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.",
       ),
       "the workdir guideline is declared",
     );

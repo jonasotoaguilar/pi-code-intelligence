@@ -78,6 +78,7 @@ interface RollupAccumulator {
     files: { calls: number; files: number };
     selectors: Record<ArgumentSelector, number>;
     commandTokens: Record<string, number>;
+    commandCd: { calls: number; first: number };
   };
 }
 
@@ -212,6 +213,8 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     for (const [token, count] of Object.entries(cellArguments?.commandTokens ?? {})) {
       entry.argumentCounts.commandTokens[token] = (entry.argumentCounts.commandTokens[token] ?? 0) + numeric(count);
     }
+    entry.argumentCounts.commandCd.calls += numeric(cellArguments?.commandCd?.calls);
+    entry.argumentCounts.commandCd.first += numeric(cellArguments?.commandCd?.first);
     entries.set(key, entry);
   }
 

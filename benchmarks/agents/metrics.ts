@@ -90,6 +90,7 @@ export function zeroArgumentCounts(): ArgumentCounts {
     files: { calls: 0, files: 0 },
     selectors: zeroSelectors(),
     commandTokens: {},
+    commandCd: { calls: 0, first: 0 },
   };
 }
 
@@ -105,6 +106,9 @@ function arrayArgument(args: unknown, key: string): readonly unknown[] {
  * (`cat`, `sed`, `grep`, `python`, `cd`). A compound command therefore counts by its first program,
  * which is what makes the habit visible without guessing at intent.
  */
+/** A `cd` shell command word anywhere in a command line (start, after a separator or a preamble). */
+const CD_COMMAND = /(^|[\s;&|(])cd(\s|$)/;
+
 function commandToken(args: unknown): string | undefined {
   const object = objectAt(args);
   const command = object === undefined ? undefined : stringAt(object["command"]);
@@ -259,6 +263,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const fileCounts = { calls: 0, files: 0 };
   const selectors = zeroSelectors();
   const commandTokens: Record<string, number> = {};
+  const commandCd = { calls: 0, first: 0 };
   let turns = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
@@ -313,6 +318,13 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           const token = commandToken(callArguments);
           if (token !== undefined) {
             commandTokens[token] = (commandTokens[token] ?? 0) + 1;
+          }
+          const command = stringAt(callArguments["command"]);
+          if (command !== undefined && CD_COMMAND.test(command)) {
+            commandCd.calls += 1;
+            if (/^cd(\s|$)/.test(command.trim())) {
+              commandCd.first += 1;
+            }
           }
         }
         if (stringAt(record["parentToolCallId"]) === undefined) {
@@ -379,6 +391,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       files: fileCounts,
       selectors,
       commandTokens,
+      commandCd,
     },
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",

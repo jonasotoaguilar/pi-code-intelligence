@@ -281,6 +281,8 @@ export interface ArgumentCounts {
   readonly selectors: Readonly<Record<ArgumentSelector, number>>;
   /** First token of every `bash` command, counted. Empty when the cell ran no bash call. */
   readonly commandTokens: Readonly<Record<string, number>>;
+  /** Bash calls whose command contains a `cd` command word anywhere, and how many start with it. */
+  readonly commandCd: { readonly calls: number; readonly first: number };
 }
 
 export interface CellMetrics {

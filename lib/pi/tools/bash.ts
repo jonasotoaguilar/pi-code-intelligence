@@ -81,7 +81,7 @@ export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
   "Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.",
   "Use bash to inspect PI_* environment variables for current model and session details.",
-  "Each bash call runs in a fresh shell: pass `workdir` instead of using `cd`.",
+  "Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */
