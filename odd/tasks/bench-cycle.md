@@ -63,6 +63,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 22 | lean playbook W/UW, adjusted search U, drift nudge N | arch, 90 cells | A/U/W/N 18/18, UW 15/18; W 21 explore calls, UW 97 search calls but +17.6k tokens and 3 fails; N turns 95, tokens 1.22M (lowest), cost/pass $0.00374 vs A $0.00358; U parity | playbook still costs and now breaks answers; nudge mild positive; U stable; next transparent interception arm I |
 | 23 | transparent interception arm I | arch, 54 cells | all 18/18; 0 blocks fired (simple-only detection vs 99.6% compound bash); I looked like A + noise (turns +0.67, tokens +18.7k) | mechanism untested; fix compound parsing and rerun |
 | 24 | interception I with compound parsing | arch, 54 cells | all 18/18; I turns +0.44 CI [0.17,0.83] worse, tokens +4.2k CI crosses 0; U parity (96 turns, tokens -3.7k) | I dropped; next arm DS (U + search first + tool-local bash redirect guidance, DSH-based) |
+| 25 | DSH-style controls arm DS (search first + tool-local bash redirect) | arch, 54 cells | A 18/18, U/DS 17/18 (same one stringify failure class); DS search 26 calls vs U 5; tokens DS 1.36M ~ A 1.38M, U 1.69M; turns DS 102 ~ A 100; cost/pass A $0.00396, DS $0.00415, U $0.00476 | DS moved selection at baseline-level cost; test on repos next |
 
 ## What the ledger already says
 
