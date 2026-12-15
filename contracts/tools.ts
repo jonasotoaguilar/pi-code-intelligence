@@ -210,17 +210,17 @@ export function exploreToolSurface(knowledgeRetrieval: boolean): ExploreToolSurf
 /** The host's own name: the model's habitual `grep` call is answered by this engine (S3). */
 export const GREP_TOOL_NAME = "grep";
 
-/** Matched lines above this bound reach no graph: the bound is what keeps the block bounded. */
-export const GREP_ENRICHMENT_MAX_HITS = 100;
+/** Matched lines above this bound reach no graph: the bound is what keeps the block rare. */
+export const GREP_ENRICHMENT_MAX_HITS = 20;
 
 /** Matched symbols enriched per call; matches beyond it keep the plain answer only. */
 export const GREP_ENRICHMENT_MAX_SYMBOLS = 3;
 
 /** Callers shown per symbol; a graph answer is never printed unbounded. */
-export const GREP_ENRICHMENT_MAX_CALLERS = 3;
+export const GREP_ENRICHMENT_MAX_CALLERS = 2;
 
 /** Test references shown per symbol. */
-export const GREP_ENRICHMENT_MAX_TESTS = 2;
+export const GREP_ENRICHMENT_MAX_TESTS = 1;
 
 /**
  * The one sentence added to the host's own description: it states the rule the tool applies, so the
@@ -316,21 +316,15 @@ export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
 /**
  * `bash` is the host's snippet subject, not its description: "Execute bash commands (ls, grep,
  * find, etc.)" teaches the anti-pattern. This line is the counterweight, one line, declarative.
- *
- * **It names no tool on purpose.** Any sentence that named one would be a claim about a set other
- * extensions change after this package has spoken (`odd/tasks/tool-surface.md` L53): the *active*
- * set can be narrowed at `session_start` or in another extension's `before_agent_start`, and a
- * loadout can hide a declaration. So the sentence points at a capability class — "the dedicated file
- * tools this session declares" — and at the shell commands those tools replace, which are commands,
- * not tools. A sentence about no particular tool cannot name one that is absent.
+ * It stays short (S17, token economy): it names the three file tools and the common shell commands
+ * they replace, while the owned tool's guidelines carry the longer batch and `workdir` rules.
  *
  * It belongs to the loadout seam, not to the owned definition, because the arm is resolved per
  * session (`session_start`, reload) while the definition is built once at load: the seam is where the
  * arm is known and re-read, so the sentence appears exactly while the arm is on and the tool is
  * declared.
  */
-export const BASH_DESCRIPTION_LINE =
-  "Do not use it to read, search or edit text files (cat, head, tail, sed -n, sed -i, rg, echo >, heredocs): read, grep and edit do that; for several files call them in parallel or pass `reads`/`files`.";
+export const BASH_DESCRIPTION_LINE = "Use read, grep or edit for files, not cat, sed, rg.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =
@@ -350,11 +344,8 @@ export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Objec
 /**
  * The tools each line names. A line is added only when all of them are declared: guidance that names
  * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
- * is absent is withheld rather than half-true.
- *
- * `bash` is deliberately absent: its line names no tool (`BASH_DESCRIPTION_LINE`), so it has no
- * neighbour condition and no set can make it false. Only `find` and `ls` still name `grep`, and only
- * those two carry a condition.
+ * is absent is withheld rather than half-true. `bash` names `read`, `grep` and `edit`; `find` and
+ * `ls` name `grep`.
  */
 export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   bash: Object.freeze(["read", "grep", "edit"]),

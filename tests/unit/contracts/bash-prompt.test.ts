@@ -67,7 +67,7 @@ describe("bash prompt metadata: guidelines name bash and the three file tools", 
     }
     assert.ok(
       BASH_PROMPT_GUIDELINES.includes(
-        "Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.",
+        "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
       ),
       "the workdir rule is stated as a bullet",
     );

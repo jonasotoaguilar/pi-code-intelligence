@@ -74,13 +74,11 @@ export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const READ_PROMPT_SNIPPET =
-  "Read files with read: ranges, `reads`, `section`, `key` or `symbol`";
+export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `symbol`";
 
-/** At most two short bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
+/** One short bullet naming the tool (S7); the host's own rule is restated, not dropped. */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Use read `reads` for several files; `symbol`, `section` or `key` selects one.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */

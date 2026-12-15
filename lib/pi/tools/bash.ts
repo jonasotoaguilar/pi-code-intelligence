@@ -73,15 +73,15 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * At most three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
+ * Three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
  * explicitly as the tools to use instead of `cat`, `sed`, `rg` and python one-liners (reversing L53
  * for measurement); the second restates the host's own `PI_*` rule rather than dropping it; the
  * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.",
-  "Use bash to inspect PI_* environment variables for current model and session details.",
-  "Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.",
+  "Use bash for builds, tests, Git; use read, grep, edit for files, not cat, sed, rg, python.",
+  "Use bash to inspect PI_* variables.",
+  "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */

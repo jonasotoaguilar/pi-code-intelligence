@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import {
+  GREP_ENRICHMENT_MAX_CALLERS,
+  GREP_ENRICHMENT_MAX_HITS,
+  GREP_ENRICHMENT_MAX_TESTS,
   GREP_ENRICHMENT_SKIPPED_NOTE,
   GREP_TOOL_NAME,
   isIdentifierShapedGrepPattern,
@@ -33,7 +36,15 @@ describe("grep contract", () => {
     const section = grepSection();
     assert.match(section, /the host's own description, byte for byte/);
     assert.equal(section.includes("each matched symbol also reports its definition"), false);
-    assert.match(section, /at most 100 verified matches/);
+    assert.match(section, new RegExp(`at most ${String(GREP_ENRICHMENT_MAX_HITS)} verified matches`));
+  });
+
+  test("the enrichment caps stay bounded and the contract quotes them", () => {
+    assert.equal(GREP_ENRICHMENT_MAX_HITS, 20);
+    assert.equal(GREP_ENRICHMENT_MAX_CALLERS, 2);
+    assert.equal(GREP_ENRICHMENT_MAX_TESTS, 1);
+    const section = grepSection();
+    assert.match(section, /at most 2 callers and at most 1 test reference/);
   });
 
   test("the prompt snippet and guidelines name grep and the contract quotes them", () => {

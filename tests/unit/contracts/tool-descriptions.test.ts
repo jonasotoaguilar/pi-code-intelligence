@@ -50,7 +50,7 @@ describe("the loadout description text", () => {
     for (const command of ["cat", "sed", "rg"]) {
       assert.ok(new RegExp(`\\b${command}\\b`).test(BASH_DESCRIPTION_LINE), `the shell command ${command} is named`);
     }
-    assert.match(BASH_DESCRIPTION_LINE, /^Do not use it to/, "the measured wording is an imperative, not a preference");
+    assert.match(BASH_DESCRIPTION_LINE, /^Use /, "the line stays an imperative, not a preference");
     for (const tool of ["read", "grep", "edit"]) {
       assert.ok(new RegExp(`\\b${tool}\\b`, "i").test(BASH_DESCRIPTION_LINE), `the replacement tool ${tool} is named`);
     }

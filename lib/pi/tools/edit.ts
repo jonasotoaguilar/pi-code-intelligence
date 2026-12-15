@@ -61,13 +61,11 @@ export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: 
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const EDIT_PROMPT_SNIPPET =
-  "Edit files with edit: exact replacements, or several files in one call via `files`";
+export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files in one call";
 
-/** At most two short bullets, each naming the tool (S7); the host's own two rules are restated. */
+/** One short bullet naming the tool (S7); the host's rules and the batch form are kept. */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use edit for targeted changes; for several files call edit once with `files` (not atomic).",
-  "Call edit directly when oldText is known, without reading the file first; each oldText must uniquely match.",
+  "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =

@@ -58,13 +58,11 @@ export const GREP_REPLACEMENT_TOOL_NAME = GREP_TOOL_NAME;
  * The system prompt lists a tool only through this snippet, and a replacement does not inherit the
  * replaced tool's metadata: without these two the tool would be dropped from the `<tools>` list.
  */
-export const GREP_PROMPT_SNIPPET =
-  "Search with grep (respects .gitignore); an identifier adds definition, callers and tests";
+export const GREP_PROMPT_SNIPPET = "Search with grep; identifiers add definition, callers, tests";
 
-/** At most two short bullets, each naming the tool (S7). */
+/** One short bullet naming the tool (S7). */
 export const GREP_PROMPT_GUIDELINES: readonly string[] = [
-  "Use grep with one identifier `pattern` for matches and its definition, callers and tests.",
-  "Use grep for a pattern, not impact, complete caller sets or request flow.",
+  "Use grep for patterns, not impact or caller sets.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge: schema and renderers. */

@@ -269,7 +269,7 @@ describe("grep replacement: structural enrichment", () => {
     assert.match(text, /test: tests\/session\.test\.ts:4-4/);
   });
 
-  test("each category is capped: at most 3 callers and 2 tests per symbol", async () => {
+  test("each category is capped: at most 2 callers and 1 test per symbol", async () => {
     const hits = [
       ...(await matchedHits()),
       await hit("tests/session.test.ts", 3, "export function testRefresh(): void {"),
@@ -281,6 +281,8 @@ describe("grep replacement: structural enrichment", () => {
 
     const callers = text.split("\n").filter((line) => line.trimStart().startsWith("caller:")).length;
     const tests = text.split("\n").filter((line) => line.trimStart().startsWith("test:")).length;
+    assert.equal(callers, 2);
+    assert.equal(tests, 1);
     assert.equal(callers, GREP_ENRICHMENT_MAX_CALLERS);
     assert.equal(tests, GREP_ENRICHMENT_MAX_TESTS);
   });
@@ -298,9 +300,9 @@ describe("grep replacement: structural enrichment", () => {
     assert.match(text, /explore/);
   });
 
-  test("more matches than the bound never reaches the graph and states the alternative", async () => {
+  test("more than 20 matches never reaches the graph and states the alternative", async () => {
     const many: Evidence[] = [];
-    for (let index = 0; index < GREP_ENRICHMENT_MAX_HITS + 1; index += 1) {
+    for (let index = 0; index < 21; index += 1) {
       many.push(await hit("src/session.ts", 10, `refreshSession ${String(index)}`));
     }
     const doubles: Doubles = { structural: await structuralWith(1), textual: fakeTextual(() => evidenceResult(many)) };

@@ -152,12 +152,11 @@ type ReadCall =
 
 Description (shipped): the host's own description, byte for byte — no sentence is appended; the additions are advertised by the prompt metadata below.
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read files with read: ranges, `reads`, `section`, `key` or `symbol`". Guidelines, at most two short bullets, each naming `read`, with the host's own rule restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read with read: `reads`, `section`, `key`, `symbol`". Guideline, one short bullet naming `read`, with the host's own rule restated:
 
 - Use read instead of cat or sed.
-- Use read `reads` for several files; `symbol`, `section` or `key` selects one.
 
-A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes both bullets.
+A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes the snippet and the bullet.
 
 #### `section` and `key` (documentation and configuration)
 
@@ -205,14 +204,13 @@ Strategy: native-compatible **replacement** (same name, same contract), register
 
 Parameters: the host's own objects, re-declared from its definition so names, descriptions and defaults cannot drift — `pattern` (required), `path`, `glob`, `ignoreCase`, `literal`, `context`, `limit`. The replacement adds none.
 
-Description (shipped): the host's own description, byte for byte. The bound and the alternative are advertised by the prompt metadata: Snippet: "Search with grep (respects .gitignore); an identifier adds definition, callers and tests". Guidelines, at most two, each naming `grep`:
+Description (shipped): the host's own description, byte for byte. The bound and the alternative are advertised by the prompt metadata: Snippet: "Search with grep; identifiers add definition, callers, tests". Guideline, one naming `grep`:
 
-- Use grep with one identifier `pattern` for matches and its definition, callers and tests.
-- Use grep for a pattern, not impact, complete caller sets or request flow.
+- Use grep for patterns, not impact or caller sets.
 
-Structural block, delimited by `[Structural context — delimited: definition, callers and tests per matched symbol]` and `[End structural context]`: per matched symbol, its definition site, at most 3 callers and at most 2 test references, each as `path:startLine-endLine`. At most 3 symbols are enriched. A test reference is a static match in a test path, not coverage.
+Structural block, delimited by `[Structural context — delimited: definition, callers and tests per matched symbol]` and `[End structural context]`: per matched symbol, its definition site, at most 2 callers and at most 1 test reference, each as `path:startLine-endLine`. At most 3 symbols are enriched. A test reference is a static match in a test path, not coverage.
 
-Enrichment happens only for an identifier-shaped `pattern` with at most 100 verified matches (one past the bound is requested, so "more" is provable). Otherwise the plain matches are returned plus exactly one line naming the alternative `explore`, and no provider is reached when the bound itself excludes the call. The same single line is printed when `glob` is set (the textual provider honours `path`, not a glob, so symbols from outside the caller's filter would be a wrong answer), when no structural or text provider is composed, when the scope is denied, when the text search times out, and when no index answers — `grep` never creates one. If the graph cannot resolve a relationship, the symbol keeps its exact matches and no caller or definition is claimed.
+Enrichment happens only for an identifier-shaped `pattern` with at most 20 verified matches (one past the bound is requested, so "more" is provable). Otherwise the plain matches are returned plus exactly one line naming the alternative `explore`, and no provider is reached when the bound itself excludes the call. The same single line is printed when `glob` is set (the textual provider honours `path`, not a glob, so symbols from outside the caller's filter would be a wrong answer), when no structural or text provider is composed, when the scope is denied, when the text search times out, and when no index answers — `grep` never creates one. If the graph cannot resolve a relationship, the symbol keeps its exact matches and no caller or definition is claimed.
 
 Annotation policy for non-code matches (P1, A-03 extension): an explicit enhanced view may add, beside an unchanged match line, the heading ancestry of a Markdown match or the verified key path of a configuration match (for example `docs/ARCHITECTURE.md:120 — under "3. Runtime component model"` or `package.json:18 — /scripts/test`). Annotations are metadata derived from the same bytes. They:
 
@@ -241,13 +239,13 @@ Prompt snippet (shipped): `Run shell commands with bash` — one line, under 80 
 
 Prompt guidelines (shipped, three short bullets, each naming `bash`):
 
-- Use bash for builds, tests, Git, pipelines and scripts; to read, search or change files use read, grep or edit instead of cat, sed, rg or python one-liners.
-- Use bash to inspect PI_* environment variables for current model and session details.
-- Each bash call runs in a fresh shell: never use `cd`; pass `workdir` instead.
+- Use bash for builds, tests, Git; use read, grep, edit for files, not cat, sed, rg, python.
+- Use bash to inspect PI_* variables.
+- Each bash call is a fresh shell: never use `cd`; pass `workdir`.
 
-A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that the guidelines and the description sentence name exactly `read`, `grep` and `edit` as whole words in any letter case while the snippet names only `bash`. The names that may not appear anywhere are `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The real-host suite covers four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row, the guidelines and the description sentence are the same text — the row and description name nothing, while the guidelines name `read`, `grep` and `edit`.
+A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that the guidelines and the description sentence name exactly `read`, `grep` and `edit` as whole words in any letter case while the snippet names only `bash`. The names that may not appear anywhere are `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The real-host suite covers four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row is this package's snippet while the guidelines and the description sentence name `read`, `grep` and `edit`.
 
-Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Do not use it to read, search or edit text files (cat, head, tail, sed -n, sed -i, rg, echo >, heredocs): read, grep and edit do that; for several files call them in parallel or pass `reads`/`files`." The owned definition declares no sentence of its own: it is the seam's line, so its two conditions are the arm and the declared set — with the arm off, or with any of `read`, `grep` and `edit` not declared, the owned `bash` description is the host's own words byte for byte; with both conditions met the line is added exactly once. The imperative wording is the measured one: a live A/B in another harness found the softer "prefer" wording left the model at 52-61% terminal file reads while an imperative sentence appended to the terminal description cut it to 17% (and 0% composed), for a handful of tokens. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
+Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Use read, grep or edit for files, not cat, sed, rg." The owned definition declares no sentence of its own: it is the seam's line, so its two conditions are the arm and the declared set — with the arm off, or with any of `read`, `grep` and `edit` not declared, the owned `bash` description is the host's own words byte for byte; with both conditions met the line is added exactly once. The line is an imperative and was shortened for the S17 token budget (run 13): the longer anti-pattern list and the batch pointer live in the owned tool's guidelines instead. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
 
 **A native `bash` — the default — keeps the host's own description, plus one line while the arm is on and a carrier is admitted** (in `augmented` mode with the arm on but no admitted carrier the seam does not run and the declaration stays the host's), added through the loadout seam: see [the loadout seam's three lines](#the-loadout-seams-three-lines-t4-s2s10s12). Its schema, execution and result are the host's, as they always were.
 
@@ -289,12 +287,11 @@ type EditCall =
 
 Description (shipped): the host's own description, byte for byte — no sentence is appended; the non-atomic contract and the `files` form are advertised by the prompt metadata and the result notice below.
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit files with edit: exact replacements, or several files in one call via `files`". Guidelines, at most two short bullets, each naming `edit`, with the host's own two rules restated first:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit with edit: `files` edits several files in one call". Guideline, one short bullet naming `edit`, with the host's own rules and the batch form kept:
 
-- Use edit for targeted changes; for several files call edit once with `files` (not atomic).
-- Call edit directly when oldText is known, without reading the file first; each oldText must uniquely match.
+- Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).
 
-The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the second bullet is guidance and not a condition the tool enforces.
+The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the uniqueness wording is guidance and not a condition the tool enforces.
 
 #### `files` (several files in one call)
 
@@ -320,11 +317,11 @@ Shipped text, verbatim:
 
 | Tool | The added line |
 |---|---|
-| `bash` | Do not use it to read, search or edit text files (cat, head, tail, sed -n, sed -i, rg, echo >, heredocs): read, grep and edit do that; for several files call them in parallel or pass `reads`/`files`. |
+| `bash` | Use read, grep or edit for files, not cat, sed, rg. |
 | `find` | Use it for files by name; use `grep` for content with file paths and line numbers. |
 | `ls` | Use it for directory entries; use `grep` for content with file paths and line numbers. |
 
-**Byte budget: 512 bytes at most across all three descriptions together** (`LOADOUT_DESCRIPTION_MAX_ADDED_BYTES`), counted as each line plus the one space that joins it to the host's words. As shipped the three add **370**: 200 for `bash`, 83 for `find`, 87 for `ls`. The number is a contract, not a note: a test recomputes it from the strings and fails when the total exceeds 512. Arm P measured a global prompt block as zero `explore` calls plus the only lost cell, so the addition is the part that has to be justified and counted — three lines is the ceiling, not a target.
+**Byte budget: 512 bytes at most across all three descriptions together** (`LOADOUT_DESCRIPTION_MAX_ADDED_BYTES`), counted as each line plus the one space that joins it to the host's words. As shipped the three add **222**: 52 for `bash`, 83 for `find`, 87 for `ls`. The number is a contract, not a note: a test recomputes it from the strings and fails when the total exceeds 512. Arm P measured a global prompt block as zero `explore` calls plus the only lost cell, so the addition is the part that has to be justified and counted — three lines is the ceiling, not a target.
 
 **Gate: `features.augmentation`** (default `false`). The arm already means "this package annotates the host's own tools for the model" — the delimited block on a `read` result and on a `bash` capture are the shipped half, these three lines the declaration half — so it is the same owner, the same measurement and the same switch, and it does not add a flag nobody can close. With the flag off the arm registers no carrier of its own and every hook it does reach returns no rewrite, so **the declaration of every tool this package does not own** is byte-identical to the host's and a default install gains no byte from the seam. An *owned* definition keeps its `prepareLoadout` hook in either arm (it is the hook that carries the seam when the arm is on), and with the arm off that hook answers with no `descriptions` map at all.
 
@@ -336,7 +333,7 @@ Shipped text, verbatim:
 
 **Registration timing.** The fallback carrier is registered from `session_start`, when the effective configuration — and so the arm — is known; the owned carriers are registered at load because a same-name replacement has to be. Both are early enough for the first request: measured on 1.10.0, a `session_start` registration is in place before the host computes the loadout of the first run, in both `--mode rpc` and print mode. What must not move is the decision: the hook reads `features.augmentation` on every call, so a configuration reloaded mid-session stops or starts the rewrite without re-registering anything.
 
-**Delivery has three properties the seam imposes.** (1) A line that names a tool is added only when every tool it names is declared: `find` and `ls` name `grep`, and `bash` names `read`, `grep` and `edit`, so a session missing any of them gets no half-true text — the §1.1 rule that guidance never names what the role cannot call. (2) The map is a pure function of the declared set at the moment the hook runs, so a session whose declared set does not change carries identical bytes on every turn; a session that deactivates or hides a tool part-way can change which of `find` and `ls` get their line on the next request (with `grep` gone they lose it), while the `bash` line, which names nothing, stays. (3) A line is withheld when the declared description already carries it, so the model never reads the same sentence twice.
+**Delivery has three properties the seam imposes.** (1) A line that names a tool is added only when every tool it names is declared: `find` and `ls` name `grep`, and `bash` names `read`, `grep` and `edit`, so a session missing any of them gets no half-true text — the §1.1 rule that guidance never names what the role cannot call. (2) The map is a pure function of the declared set at the moment the hook runs, so a session whose declared set does not change carries identical bytes on every turn; a session that deactivates or hides a tool part-way can change which lines appear on the next request: `find` and `ls` need `grep`, and `bash` needs `read`, `grep` and `edit`, so a session missing any of them loses that line. (3) A line is withheld when the declared description already carries it, so the model never reads the same sentence twice.
 
 **What the host actually does with the rewrite** (observed in `@earendil-works/pi-coding-agent` 1.10.0, `dist/core/agent-session.js`): `_applyToolLoadout` spreads the map onto each declared tool (`{...tool, description}`) and that object list is what the request carries, so the added line reaches the model in the tool declaration; a `parameters` change is never read, which is what keeps this metadata-only. `promptSnippet` is **not** reachable: the `<tools>` section is built from `_toolPromptSnippets`, so the host's own `bash` line — "Execute bash commands (ls, grep, find, etc.)" — is still in the system prompt. The seam rewrites the declaration beside that line, not the line itself; this package rewrites the snippet only by owning `bash` (same-name replacement, different execution), which an augmentation may not do; the seam never does, although any other extension can change the row through its own `before_agent_start` handler without registering a tool, and this package does not defend against that because its text is static and does not follow the session's declared set. Prompt caching is unaffected in the ordinary case: the map is deterministic per session, so the rewrite is identical on every request and does not move a cached prefix mid-session.
 
