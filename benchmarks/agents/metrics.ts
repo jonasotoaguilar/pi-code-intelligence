@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type {
   ArgumentCounts,
   ArgumentSelector,
@@ -5,6 +7,7 @@ import type {
   CostSource,
   ObservedRecord,
   TokenUsage,
+  ToolResultSummary,
 } from "./types.ts";
 
 /**
@@ -125,6 +128,53 @@ function stringAt(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** The model-visible text of a tool result: a string or its text content blocks, joined in order. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const part of content) {
+    const block = objectAt(part);
+    if (block !== undefined && stringAt(block["type"]) === "text") {
+      const text = stringAt(block["text"]);
+      if (text !== undefined) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.join("");
+}
+
+function cacheHitRatioFor(input: number, cacheRead: number, cacheWrite: number): number | undefined {
+  const promptTokens = input + cacheRead + cacheWrite;
+  return promptTokens > 0 ? cacheRead / promptTokens : undefined;
+}
+
+/**
+ * Summarize every finalized tool result as model-visible text bytes and a 16-hex SHA-256 prefix.
+ * The list preserves arrival order; per-tool totals are the sums of `bytes` for entries of that
+ * tool, so repeated results can be spotted without keeping the transcripts.
+ */
+export function summarizeToolResults(records: readonly ObservedRecord[]): readonly ToolResultSummary[] {
+  const summaries: ToolResultSummary[] = [];
+  for (const observed of records) {
+    if (observed.record.type !== "tool_execution_end") {
+      continue;
+    }
+    const tool = stringAt(observed.record["toolName"]) ?? "unknown";
+    const result = objectAt(observed.record["result"]);
+    const text = contentText(result?.["content"]);
+    const bytes = Buffer.byteLength(text, "utf8");
+    const hash = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+    summaries.push({ tool, bytes, hash });
+  }
+  return summaries;
+}
+
 function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): void {
   const input = numberAt(usage["input"]);
   const output = numberAt(usage["output"]);
@@ -215,6 +265,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   let backendCalls = 0;
   let commandExecutions = 0;
   let timeToFirstEditMs: number | undefined;
+  let timeToFirstToolMs: number | undefined;
 
   for (const observed of input.records) {
     const record = observed.record;
@@ -223,6 +274,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
         turns += 1;
         break;
       case "tool_execution_start": {
+        if (timeToFirstToolMs === undefined) {
+          timeToFirstToolMs = Math.max(0, observed.atMs - input.startedAtMs);
+        }
         const toolName = stringAt(record["toolName"]) ?? "unknown";
         toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
         // Order matters for diagnosis: two arms can make the same number of calls and differ on
@@ -314,6 +368,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     backendCalls,
     commandExecutions,
     timeToFirstEditMs,
+    timeToFirstToolMs,
     wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
     indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
@@ -328,6 +383,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,
+    cacheHitRatio: cacheHitRatioFor(usage.input, usage.cacheRead, usage.cacheWrite),
   };
 }
 
@@ -340,18 +396,22 @@ export function withSessionStats(metrics: CellMetrics, stats: unknown): CellMetr
     return metrics;
   }
   const cost = data === undefined ? undefined : numberAt(data["cost"]);
+  const input = numberAt(tokens["input"]) ?? 0;
+  const cacheRead = numberAt(tokens["cacheRead"]) ?? 0;
+  const cacheWrite = numberAt(tokens["cacheWrite"]) ?? 0;
   return {
     ...metrics,
     usage: {
-      input: numberAt(tokens["input"]) ?? 0,
+      input,
       output: numberAt(tokens["output"]) ?? 0,
-      cacheRead: numberAt(tokens["cacheRead"]) ?? 0,
-      cacheWrite: numberAt(tokens["cacheWrite"]) ?? 0,
+      cacheRead,
+      cacheWrite,
       reasoning: metrics.usage.reasoning,
       total,
       costUsd: cost,
     },
     usageSource: "session-stats",
     costSource: "session-total",
+    cacheHitRatio: cacheHitRatioFor(input, cacheRead, cacheWrite),
   };
 }

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -6,7 +7,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
-import { declaredTools, extractMetrics, withSessionStats, zeroArgumentCounts } from "./metrics.ts";
+import {
+  declaredTools,
+  extractMetrics,
+  summarizeToolResults,
+  withSessionStats,
+  zeroArgumentCounts,
+} from "./metrics.ts";
 import {
   TOOL_OWNER_FILE,
   TOOL_OWNER_OUT_ENV,
@@ -14,6 +21,7 @@ import {
   unknownOwnership,
 } from "./ownership.ts";
 import {
+  COUNTERBALANCE_RULE,
   DEFAULT_SUITE,
   SUITE_NAMES,
   buildPlan,
@@ -25,6 +33,7 @@ import {
   type LaunchOptions,
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
+import { buildReport, formatReportSummary, type BenchmarkReport } from "./report.ts";
 import { rollupByRepetition, rollupByTierAndFront } from "./rollup.ts";
 import { assertTempPath, materializeWorkspace, plantDefect, prepareCodegraphIndex } from "./workspace.ts";
 import { ensureRepository } from "../repos/cache.ts";
@@ -83,6 +92,13 @@ const PACKAGE_EXTENSION_PATH = resolve(PACKAGE_ROOT, "extensions", "index.ts");
 
 const ATTEMPTS_FILE = "attempts.json";
 const AGGREGATE_FILE = "aggregate.json";
+const REPORT_FILE = "report.json";
+
+/** The pricing/usage source recorded with every run; no local price table is fabricated. */
+const PRICE_TABLE_NOTE =
+  "usage from get_session_stats when reported, else assistant message usage; " +
+  "cost is provider-billed when costSource is provider-billed, catalog-estimate when catalog-estimate, " +
+  "unreported otherwise; no runner-side price table";
 
 /** A plain copy of a tree, so a baseline can be patched without touching the shared clone. */
 function copyTreeInto(source: string, target: string): void {
@@ -122,6 +138,8 @@ export interface PilotDependencies {
   readonly indexPrep: (worktree: string) => Promise<IndexPreparation>;
   readonly launch: (launch: RpcLaunch) => RpcChild;
   readonly verify: (task: AgentTask, worktree: string) => Promise<VerifierResult>;
+  /** Package commit override for tests; the default runs `git rev-parse HEAD` or returns `unknown`. */
+  readonly packageCommit?: () => string;
 }
 
 export interface PilotOptions {
@@ -131,6 +149,8 @@ export interface PilotOptions {
   readonly budgetTokens?: number;
   readonly outDir: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** Persist per-cell raw RPC records JSONL beside the cell; default off. */
+  readonly keepRaw?: boolean;
 }
 
 export interface PilotSummary {
@@ -138,6 +158,8 @@ export interface PilotSummary {
   readonly exitCode: number;
   readonly stopped: PilotStop;
   readonly aggregatePath: string;
+  readonly reportPath: string;
+  readonly report: BenchmarkReport;
 }
 
 interface AttemptState {
@@ -152,6 +174,20 @@ function installedHostVersion(): string {
       readFileSync(join(PACKAGE_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf8"),
     ) as { version?: string };
     return manifest.version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** `git rev-parse HEAD` of this package, or `"unknown"` when the directory is not a git tree. */
+export function installedPackageCommit(cwd: string = PACKAGE_ROOT): string {
+  try {
+    const output = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(output) ? output : "unknown";
   } catch {
     return "unknown";
   }
@@ -203,6 +239,7 @@ function emptyMetrics(): CellMetrics {
     backendCalls: 0,
     commandExecutions: 0,
     timeToFirstEditMs: undefined,
+    timeToFirstToolMs: undefined,
     filesRead: [],
     argumentCounts: zeroArgumentCounts(),
     wallTimeMs: 0,
@@ -220,6 +257,7 @@ function emptyMetrics(): CellMetrics {
     },
     usageSource: "unreported",
     costSource: "unreported",
+    cacheHitRatio: undefined,
   };
 }
 
@@ -258,6 +296,14 @@ interface CellRun {
   readonly runId: string;
   /** 0-based repetition index, copied into the recorded cell so the record can pair repetitions. */
   readonly repetition: number;
+  /** True once a previous cell in this run has run; the provider cache is shared across cells. */
+  readonly warmCache: boolean;
+}
+
+interface CellExecution {
+  readonly cell: CellResult;
+  /** Every RPC record this cell observed, in arrival order, for optional raw persistence. */
+  readonly records: readonly ObservedRecord[];
 }
 
 /**
@@ -333,14 +379,15 @@ async function runCell(
   cell: CellRun,
   options: PilotOptions,
   deps: PilotDependencies,
-): Promise<CellResult> {
-  const { task, arm, runId, repetition } = cell;
+): Promise<CellExecution> {
+  const { task, arm, runId, repetition, warmCache } = cell;
   const startedAtMs = deps.now();
   let finishedAtMs = startedAtMs;
   let outcome: CellOutcome = "error";
   let metrics = emptyMetrics();
   let verifier = unverified(task, "not verified");
   const errors: string[] = [];
+  const records: ObservedRecord[] = [];
   let prepared: PreparedRun | undefined;
   let evidence: AnswerEvidence | undefined;
   let indexPrepMs = 0;
@@ -380,7 +427,6 @@ async function runCell(
       env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
     });
 
-    const records: ObservedRecord[] = [];
     let turns = 0;
     let limit: "turn-limit" | "wall-clock-limit" | undefined;
     let missingTools: readonly string[] | undefined;
@@ -534,7 +580,7 @@ async function runCell(
     prepared?.cleanup();
   }
 
-  return {
+  const result: CellResult = {
     runId,
     taskId: task.id,
     taskClass: task.taskClass,
@@ -556,9 +602,12 @@ async function runCell(
     metrics,
     verifier,
     ownership,
+    resultTools: summarizeToolResults(records),
+    warmCache,
     errors,
     ...(evidence === undefined ? {} : { evidence }),
   };
+  return { cell: result, records };
 }
 
 function readAttempts(path: string, maxAttempts: number): AttemptState {
@@ -584,6 +633,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   mkdirSync(cellsDirectory, { recursive: true });
   const attemptsPath = join(options.outDir, ATTEMPTS_FILE);
   const aggregatePath = join(options.outDir, AGGREGATE_FILE);
+  const reportPath = join(options.outDir, REPORT_FILE);
   const attempts = readAttempts(attemptsPath, options.maxAttempts);
   const results: CellResult[] = [];
   let stopped: PilotStop = "completed";
@@ -597,8 +647,12 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       generatedAt: new Date(deps.now()).toISOString(),
       hostVersion: deps.hostVersion(),
       model: options.plan.model,
-      provider: options.plan.provider,
-      thinking: options.plan.thinking,
+      provider: options.plan.provider ?? "unknown",
+      thinking: options.plan.thinking ?? "default",
+      packageCommit: deps.packageCommit?.() ?? installedPackageCommit(),
+      repetitionSeed: options.plan.seed,
+      counterbalanceRule: COUNTERBALANCE_RULE,
+      priceTable: PRICE_TABLE_NOTE,
       caps: {
         maxAttempts: options.maxAttempts,
         budgetUsd: options.budgetUsd,
@@ -646,9 +700,18 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
     attempts.cells.push({ runId, startedAt });
     writeJson(attemptsPath, attempts);
 
-    const result = await runCell({ task, arm, runId, repetition: planned.repetition }, options, deps);
+    const execution = await runCell(
+      { task, arm, runId, repetition: planned.repetition, warmCache: results.length > 0 },
+      options,
+      deps,
+    );
+    const result = execution.cell;
     results.push(result);
     writeJson(join(cellsDirectory, `${runId}.json`), result);
+    if (options.keepRaw === true) {
+      const raw = execution.records.map((observed) => `${JSON.stringify(observed.record)}\n`).join("");
+      writeFileSync(join(cellsDirectory, `${runId}.raw.jsonl`), raw);
+    }
     writeAggregate("completed");
 
     const cellUsd = result.metrics.usage.costUsd ?? 0;
@@ -674,11 +737,15 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   }
 
   writeAggregate(stopped);
+  const report = buildReport(results, { seed: options.plan.seed });
+  writeJson(reportPath, report);
   return {
     cells: results,
     exitCode: stopped === "completed" ? 0 : EXIT_STOPPED,
     stopped,
     aggregatePath,
+    reportPath,
+    report,
   };
 }
 
@@ -696,11 +763,13 @@ interface ParsedArguments extends LaunchOptions {
   readonly repetitions?: number;
   /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
   readonly arms?: readonly string[];
+  /** Persist raw RPC records JSONL next to each cell; default off. */
+  readonly keepRaw?: boolean;
 }
 
 const USAGE = [
   "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
@@ -716,6 +785,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let repetitions: number | undefined;
   let arms: string[] | undefined;
   let dryRun = false;
+  let keepRaw = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -723,6 +793,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     switch (flag) {
       case "--dry-run":
         dryRun = true;
+        break;
+      case "--keep-raw":
+        keepRaw = true;
         break;
       case "--model":
       case "--provider":
@@ -798,6 +871,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(repetitions === undefined ? {} : { repetitions }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
+    ...(keepRaw ? { keepRaw: true } : {}),
   };
 }
 
@@ -889,6 +963,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       maxAttempts: decision.maxAttempts ?? plan.cells.length,
       ...(decision.budgetUsd === undefined ? {} : { budgetUsd: decision.budgetUsd }),
       ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
+      ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
       outDir,
       env: context.env,
     },
@@ -899,6 +974,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   context.write(
     `pilot: ${summary.cells.length} cells, ${passed} verified, stopped: ${summary.stopped}, results: ${summary.aggregatePath}`,
   );
+  context.write(`${formatReportSummary(summary.report)}; results: ${summary.reportPath}`);
   if (summary.stopped !== "completed") {
     context.writeError(`hard stop: ${summary.stopped} (exit ${EXIT_STOPPED}); no retry is attempted`);
   }

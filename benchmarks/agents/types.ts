@@ -239,6 +239,8 @@ export interface RunPlan {
   readonly suite?: SuiteName;
   /** Cells planned per task x arm pair; every cell carries its 0-based index. Defaults to 1. */
   readonly repetitions: number;
+  /** Seed recorded with the run and used by the paired report's bootstrap PRNG. */
+  readonly seed: number;
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
@@ -288,6 +290,8 @@ export interface CellMetrics {
   readonly backendCalls: number;
   readonly commandExecutions: number;
   readonly timeToFirstEditMs: number | undefined;
+  /** Prompt accepted to the first `tool_execution_start`; undefined when no tool was called. */
+  readonly timeToFirstToolMs: number | undefined;
   /** Prompt accepted through the final settle, plus index preparation. */
   readonly wallTimeMs: number;
   /**
@@ -308,7 +312,19 @@ export interface CellMetrics {
   readonly usage: TokenUsage;
   readonly usageSource: UsageSource;
   readonly costSource: CostSource;
+  /** `cacheRead / (input + cacheRead + cacheWrite)` as reported; undefined with no prompt tokens. */
+  readonly cacheHitRatio: number | undefined;
 }
+
+/** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
+export interface ToolResultSummary {
+  readonly tool: string;
+  readonly bytes: number;
+  readonly hash: string;
+}
+
+/** Default seed for the paired report's deterministic task-clustered bootstrap resampling. */
+export const DEFAULT_RUN_SEED = 20_261_212;
 
 /** The native names this package implements as same-name replacements (ADR-0012). */
 export const REPLACED_TOOL_NAMES = ["read", "grep", "edit", "bash"] as const;
@@ -390,6 +406,10 @@ export interface CellResult {
    * that claims a replacement and cannot show it answered is not a measurement of that arm.
    */
   readonly ownership: ToolOwnership;
+  /** One entry per finalized tool result, in arrival order; totals per tool are their sums. */
+  readonly resultTools: readonly ToolResultSummary[];
+  /** True once a previous cell in the same run has run (the provider cache is shared). */
+  readonly warmCache: boolean;
   readonly errors: readonly string[];
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;
@@ -401,8 +421,16 @@ export interface PilotAggregate {
   readonly generatedAt: string;
   readonly hostVersion: string;
   readonly model: string;
-  readonly provider: string | undefined;
-  readonly thinking: string | undefined;
+  readonly provider: string;
+  readonly thinking: string;
+  /** `git rev-parse HEAD` of this package, or `"unknown"` outside a git tree. */
+  readonly packageCommit: string;
+  /** Seed recorded for the repetition/report resampling schedule. */
+  readonly repetitionSeed: number;
+  /** The fixed arm-order schedule: `(taskIndex + repetition) % arms.length`. */
+  readonly counterbalanceRule: string;
+  /** Where usage and cost numbers came from; no local price table is invented. */
+  readonly priceTable: string;
   readonly caps: {
     readonly maxAttempts: number;
     readonly budgetUsd: number | undefined;

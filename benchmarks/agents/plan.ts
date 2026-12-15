@@ -4,6 +4,7 @@ import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
+import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
 
 /**
@@ -83,7 +84,12 @@ export interface BuildPlanInput {
   readonly suite?: SuiteName;
   /** Cells per task x arm pair, `0` through `n - 1`; defaults to {@link DEFAULT_REPETITIONS}. */
   readonly repetitions?: number;
+  /** Seed recorded with the plan and used by the paired report bootstrap. */
+  readonly seed?: number;
 }
+
+/** The pre-registered arm-order rule: task `i`, repetition `r` starts at `(i + r) mod arms.length`. */
+export const COUNTERBALANCE_RULE = "(taskIndex + repetition) % arms.length";
 
 /** Cells per task x arm pair when no `--repetitions` is given: every recorded plan so far. */
 export const DEFAULT_REPETITIONS = 1;
@@ -108,10 +114,12 @@ export function repetitionsRefusal(value: number): string | undefined {
 }
 
 /**
- * One cell per task, arm and repetition, with the arm order rotated per task: task `i` starts at arm
- * `i mod arms.length`. Every task still sees every arm exactly once per repetition; the rotation only
- * counterbalances which arm runs first. Repetitions are grouped inside each task, in index order, so
- * repetition `k` of every arm sits in one block and the pairs are readable down the plan.
+ * One cell per task, arm and repetition, with the arm order rotated per `(taskId, repetition)`:
+ * task `i` repetition `r` starts at arm `(i + r) mod arms.length`. Every task still sees every arm
+ * exactly once per repetition; the rotation only counterbalances which arm runs first, and at one
+ * repetition (`r = 0`) it is the original per-task schedule. Repetitions are grouped inside each
+ * task, in index order, so repetition `k` of every arm sits in one block and the pairs are readable
+ * down the plan.
  */
 export function buildPlan(input: BuildPlanInput): RunPlan {
   const repetitions = input.repetitions ?? DEFAULT_REPETITIONS;
@@ -121,8 +129,8 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
   }
   const cells: PlannedCell[] = [];
   for (const [index, task] of input.tasks.entries()) {
-    const rotation = input.arms.length === 0 ? 0 : index % input.arms.length;
     for (let repetition = 0; repetition < repetitions; repetition += 1) {
+      const rotation = input.arms.length === 0 ? 0 : (index + repetition) % input.arms.length;
       for (let order = 0; order < input.arms.length; order += 1) {
         const arm = input.arms[(rotation + order) % input.arms.length];
         if (arm === undefined) {
@@ -138,6 +146,7 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
     suite: input.suite ?? DEFAULT_SUITE,
     repetitions,
+    seed: input.seed ?? DEFAULT_RUN_SEED,
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -285,7 +294,9 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
     `repetitions: ${repetitions} (indices 0..${repetitions - 1}, grouped per task)`,
     `estimated attempts: ${cells}`,
     `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)} (per run: one cap across every cell and every repetition, never per repetition)`,
-    "order: rotated per task (every task starts one arm later than the previous one)",
+    repetitions === DEFAULT_REPETITIONS
+      ? "order: rotated per task (every task starts one arm later than the previous one)"
+      : `order: rotated per task and repetition (${COUNTERBALANCE_RULE}; every repetition starts one arm later)`,
   ];
   // A plan must say what it did not measure, not only what it did (BENCHMARKS §10.2).
   if (plan.suite === "non-code") {

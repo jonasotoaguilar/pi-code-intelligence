@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { zeroArgumentCounts } from "../../../../benchmarks/agents/metrics.ts";
+import {
+  REPORT_BOOTSTRAP_RESAMPLES,
+  REPORT_BOOTSTRAP_SEED,
+  buildReport,
+  formatReportSummary,
+} from "../../../../benchmarks/agents/report.ts";
+import type {
+  ArmId,
+  CellOutcome,
+  CellResult,
+  TaskFront,
+  TaskTier,
+} from "../../../../benchmarks/agents/types.ts";
+
+/**
+ * The paired report: outcome buckets, pass-only distributions, paired differences, exact McNemar
+ * and a task-clustered bootstrap whose PRNG seed is fixed so two reports of the same cells are the
+ * same bytes.
+ */
+
+function cell(overrides: {
+  readonly taskId: string;
+  readonly armId: ArmId;
+  readonly repetition?: number;
+  readonly outcome?: CellOutcome;
+  readonly turns?: number;
+  readonly tokens?: number;
+  readonly costUsd?: number;
+  readonly wallTimeMs?: number;
+  readonly tier?: TaskTier;
+  readonly front?: TaskFront;
+}): CellResult {
+  const outcome = overrides.outcome ?? "verified-pass";
+  const turns = overrides.turns ?? 4;
+  const tokens = overrides.tokens ?? 100;
+  const costUsd = overrides.costUsd ?? 0.01;
+  const wallTimeMs = overrides.wallTimeMs ?? 1_000;
+  return {
+    runId: `${overrides.taskId}-${overrides.armId}`,
+    taskId: overrides.taskId,
+    taskClass: "structural-edit",
+    ...(overrides.tier === undefined ? {} : { tier: overrides.tier }),
+    ...(overrides.front === undefined ? {} : { front: overrides.front }),
+    armId: overrides.armId,
+    repetition: overrides.repetition ?? 0,
+    armFeatures: { explore: true, recall: false, outputShaping: false },
+    model: "example/model",
+    provider: "example",
+    thinking: "high",
+    hostVersion: "1.0.0",
+    fixtureCommit: "0123456789abcdef0123456789abcdef01234567",
+    prompt: "prompt",
+    limits: { maxTurns: 10, wallTimeMs: 60_000 },
+    startedAt: "2026-12-12T00:00:00.000Z",
+    finishedAt: "2026-12-12T00:00:01.000Z",
+    outcome,
+    metrics: {
+      turns,
+      directToolCalls: 2,
+      nestedToolCalls: 0,
+      backendCalls: 1,
+      commandExecutions: 1,
+      timeToFirstEditMs: 500,
+      timeToFirstToolMs: 100,
+      wallTimeMs,
+      indexPrepMs: 0,
+      toolCallsByName: { bash: 1 },
+      toolSequence: ["bash"],
+      filesRead: [],
+      argumentCounts: zeroArgumentCounts(),
+      usage: {
+        input: 100,
+        output: 10,
+        cacheRead: 50,
+        cacheWrite: 0,
+        reasoning: 5,
+        total: tokens,
+        costUsd,
+      },
+      usageSource: "session-stats",
+      costSource: "session-total",
+      cacheHitRatio: 50 / 150,
+    },
+    verifier: { passed: outcome === "verified-pass", probe: "p.test.ts", exitCode: 0, failures: [], output: "" },
+    ownership: { read: "native", grep: "native", edit: "native", bash: "native" },
+    resultTools: [],
+    warmCache: false,
+    errors: [],
+  } as CellResult;
+}
+
+test("outcomes are kept in separate buckets per arm x task and arm x tier/front", () => {
+  const outcomes: readonly CellOutcome[] = [
+    "verified-pass",
+    "verified-fail",
+    "turn-limit",
+    "wall-clock-limit",
+    "aborted",
+    "error",
+  ];
+  const cells = outcomes.map((outcome) =>
+    cell({ taskId: "t-all", armId: "A", outcome, tier: "small", front: "exploration" }),
+  );
+  const report = buildReport(cells);
+  const task = report.byArmAndTask.find((entry) => entry.armId === "A" && entry.taskId === "t-all");
+  assert.ok(task);
+  assert.deepEqual(task.outcomes, {
+    "verified-pass": 1,
+    "verified-fail": 1,
+    "turn-limit": 1,
+    "wall-clock-limit": 1,
+    aborted: 1,
+    error: 1,
+  });
+  assert.equal(task.cells, 6);
+  assert.equal(task.passStats.count, 1, "only verified-pass cells enter passStats");
+  const group = report.byArmAndTierFront.find((entry) => entry.armId === "A" && entry.key === "small/exploration");
+  assert.deepEqual(group?.outcomes, task.outcomes);
+});
+
+test("pass statistics are median and p95 over verified-pass cells only", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", repetition: 0, turns: 4, tokens: 100, costUsd: 0.01, wallTimeMs: 1_000, tier: "small", front: "exploration" }),
+    cell({ taskId: "t1", armId: "A", repetition: 1, outcome: "verified-fail", turns: 2, tokens: 20, costUsd: 0.005, wallTimeMs: 500, tier: "small", front: "exploration" }),
+    cell({ taskId: "t3", armId: "A", repetition: 0, turns: 8, tokens: 200, costUsd: 0.02, wallTimeMs: 2_000, tier: "medium", front: "exploration" }),
+    cell({ taskId: "t3", armId: "A", repetition: 1, turns: 10, tokens: 300, costUsd: 0.03, wallTimeMs: 3_000, tier: "medium", front: "exploration" }),
+  ];
+  const report = buildReport(cells);
+  const smallTask = report.byArmAndTask.find((entry) => entry.armId === "A" && entry.taskId === "t1");
+  assert.deepEqual(smallTask?.passStats, {
+    count: 1,
+    turns: { median: 4, p95: 4 },
+    tokens: { median: 100, p95: 100 },
+    costUsd: { median: 0.01, p95: 0.01 },
+    wallTimeMs: { median: 1_000, p95: 1_000 },
+  });
+  const medium = report.byArmAndTierFront.find((entry) => entry.armId === "A" && entry.key === "medium/exploration");
+  assert.deepEqual(medium?.passStats, {
+    count: 2,
+    turns: { median: 9, p95: 10 },
+    tokens: { median: 250, p95: 300 },
+    costUsd: { median: 0.025, p95: 0.03 },
+    wallTimeMs: { median: 2_500, p95: 3_000 },
+  });
+  const unclassified = report.byArmAndTierFront.filter((entry) => entry.key === "unclassified/unclassified");
+  assert.equal(unclassified.length, 0, "a task with tier/front lands in its own group");
+});
+
+test("paired differences discard incomplete pairs, count them and test pass/not-pass with McNemar", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", repetition: 0, outcome: "verified-pass", turns: 4, tokens: 100, costUsd: 0.01, wallTimeMs: 1_000 }),
+    cell({ taskId: "t1", armId: "A", repetition: 1, outcome: "verified-fail", turns: 8, tokens: 100, costUsd: 0.01, wallTimeMs: 1_000 }),
+    cell({ taskId: "t2", armId: "A", repetition: 0, outcome: "verified-fail", turns: 8, tokens: 80, costUsd: 0.008, wallTimeMs: 800 }),
+    cell({ taskId: "t2", armId: "A", repetition: 1, outcome: "verified-fail", turns: 8, tokens: 80, costUsd: 0.008, wallTimeMs: 800 }),
+    cell({ taskId: "t1", armId: "B", repetition: 0, outcome: "verified-pass", turns: 6, tokens: 200, costUsd: 0.02, wallTimeMs: 1_500 }),
+    cell({ taskId: "t1", armId: "B", repetition: 1, outcome: "verified-fail", turns: 2, tokens: 20, costUsd: 0.005, wallTimeMs: 500 }),
+    cell({ taskId: "t2", armId: "B", repetition: 0, outcome: "verified-pass", turns: 3, tokens: 50, costUsd: 0.003, wallTimeMs: 300 }),
+    cell({ taskId: "t2", armId: "B", repetition: 1, outcome: "verified-pass", turns: 3, tokens: 50, costUsd: 0.003, wallTimeMs: 300 }),
+    cell({ taskId: "t3", armId: "A", repetition: 0, outcome: "verified-fail" }),
+  ];
+  const report = buildReport(cells);
+  const pair = report.pairs.find((entry) => entry.armA === "A" && entry.armB === "B");
+  assert.ok(pair);
+  assert.equal(pair.completePairs, 4);
+  assert.equal(pair.incompletePairs, 1, "t3/0 has A but no B, so it is discarded and counted");
+  assert.deepEqual(pair.outcomes, { bothPass: 1, onlyA: 0, onlyB: 2, bothNotPass: 1 });
+  assert.deepEqual(pair.mcnemar, { onlyA: 0, onlyB: 2, discordant: 2, pValue: 0.5 });
+  assert.equal(pair.pairedDifferences.turns.mean, -3.5);
+  assert.equal(pair.pairedDifferences.turns.median, -5);
+  assert.equal(pair.pairedDifferences.tokens.mean, -10);
+  assert.equal(pair.pairedDifferences.costUsd.mean, (0.02 - 0.01 + 0.005 - 0.01 + 0.003 - 0.008 + 0.003 - 0.008) / 4);
+  assert.equal(pair.pairedDifferences.wallTimeMs.mean, (500 + -500 + -500 + -500) / 4, "wall time paired difference");
+  assert.equal(pair.pairedDifferences.passRate.mean, 0.5, "B pass rate minus A pass rate over complete pairs");
+});
+
+test("bootstrap confidence intervals are reproducible, clustered by task and exactly constant on constant differences", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", repetition: 0, turns: 4 }),
+    cell({ taskId: "t1", armId: "A", repetition: 1, turns: 4 }),
+    cell({ taskId: "t1", armId: "B", repetition: 0, turns: 6 }),
+    cell({ taskId: "t1", armId: "B", repetition: 1, turns: 6 }),
+    cell({ taskId: "t2", armId: "A", repetition: 0, turns: 5 }),
+    cell({ taskId: "t2", armId: "A", repetition: 1, turns: 5 }),
+    cell({ taskId: "t2", armId: "B", repetition: 0, turns: 7 }),
+    cell({ taskId: "t2", armId: "B", repetition: 1, turns: 7 }),
+  ];
+  const first = buildReport(cells);
+  const second = buildReport(cells);
+  assert.deepEqual(first, second, "same input produces the same report bytes");
+  assert.equal(first.bootstrap.seed, REPORT_BOOTSTRAP_SEED);
+  assert.equal(first.bootstrap.resamples, REPORT_BOOTSTRAP_RESAMPLES);
+  assert.equal(first.bootstrap.prng, "mulberry32");
+
+  const pair = first.pairs.find((entry) => entry.armA === "A" && entry.armB === "B");
+  assert.ok(pair);
+  assert.deepEqual(pair.pairedDifferences.turns.ci95, { lower: 2, upper: 2 });
+  assert.equal(pair.pairedDifferences.turns.mean, 2);
+});
+
+test("cost per verified success includes failed attempts and is null with zero successes", () => {
+  const cells = [
+    cell({ taskId: "t1", armId: "A", outcome: "verified-pass", costUsd: 0.01 }),
+    cell({ taskId: "t1", armId: "A", outcome: "verified-fail", costUsd: 0.02 }),
+    cell({ taskId: "t2", armId: "A", outcome: "verified-pass", costUsd: 0.03 }),
+    cell({ taskId: "t1", armId: "C", outcome: "verified-fail", costUsd: 0.04 }),
+  ];
+  const report = buildReport(cells);
+  const armA = report.arms.find((entry) => entry.armId === "A");
+  assert.equal(armA?.verifiedSuccesses, 2);
+  assert.ok(Math.abs((armA?.totalCostUsd ?? 0) - 0.06) < 1e-12);
+  assert.ok(Math.abs((armA?.costPerVerifiedSuccessUsd ?? 0) - 0.03) < 1e-12);
+  const armC = report.arms.find((entry) => entry.armId === "C");
+  assert.equal(armC?.verifiedSuccesses, 0);
+  assert.equal(armC?.costPerVerifiedSuccessUsd, null, "undefined cost per success is null in JSON");
+});
+
+test("the printed summary line names each arm's verified success and cost per success", () => {
+  const report = buildReport([
+    cell({ taskId: "t1", armId: "A", outcome: "verified-pass", costUsd: 0.01 }),
+    cell({ taskId: "t2", armId: "A", outcome: "verified-pass", costUsd: 0.01 }),
+    cell({ taskId: "t1", armId: "C", outcome: "verified-fail", costUsd: 0.02 }),
+  ]);
+  const line = formatReportSummary(report);
+  assert.ok(line.startsWith("report: "), line);
+  assert.match(line, /A 2\/2 verified \$0\.010000\/success/);
+  assert.match(line, /C 0\/1 verified \$null\/success/);
+  assert.match(line, /A-C 1 complete, 1 incomplete/);
+});

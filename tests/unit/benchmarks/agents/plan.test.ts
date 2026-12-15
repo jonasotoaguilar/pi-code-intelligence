@@ -274,6 +274,37 @@ test("the default repetition count is one and every suite's plan ids and order a
       implicit.cells.map(() => 0),
       `${name} records repetition 0 for every cell of a one-repetition plan`,
     );
+    for (const [taskIndex, task] of suite.tasks.entries()) {
+      const arms = implicit.cells.filter((cell) => cell.taskId === task.id).map((cell) => cell.armId);
+      assert.deepEqual(
+        arms,
+        suite.arms.map((_, order) => suite.arms[(taskIndex + order) % suite.arms.length]?.id),
+        `${name} task ${task.id} keeps the pre-repetition rotation at one repetition`,
+      );
+    }
+  }
+});
+
+test("arm order rotates per task and repetition, so repetitions do not all start with the same arm", () => {
+  const tasks = TASKS.slice(0, 2);
+  const arms = ARMS.slice(0, 3);
+  const plan = buildPlan({ tasks, arms, model: MODEL, repetitions: 3 });
+
+  for (const [taskIndex, task] of tasks.entries()) {
+    for (let repetition = 0; repetition < 3; repetition += 1) {
+      const cells = plan.cells.filter((cell) => cell.taskId === task.id && cell.repetition === repetition);
+      const rotation = (taskIndex + repetition) % arms.length;
+      assert.deepEqual(
+        cells.map((cell) => cell.armId),
+        arms.map((_, order) => arms[(rotation + order) % arms.length]?.id),
+        `${task.id} repetition ${repetition} starts at arm index ${rotation}`,
+      );
+      assert.deepEqual(
+        cells.map((cell) => cell.order),
+        arms.map((_, order) => order),
+        `${task.id} repetition ${repetition} records each cell's rotated order`,
+      );
+    }
   }
 });
 

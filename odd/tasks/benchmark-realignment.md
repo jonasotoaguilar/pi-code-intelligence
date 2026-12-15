@@ -881,3 +881,33 @@ and the unchanged cells of the four existing suites.
 **Gates.** See the task report: `npm test`, `npx tsc --noEmit`, `npm run check:boundaries`, and the
 dry run `--suite scale --arms A,R --repetitions 3`. No paid cell was run and no commit was made.
 
+
+## Instrument: paired verdict support, counterbalance, metadata and raw capture
+
+**Arm-aware report.** `benchmarks/agents/report.ts` adds the pure `buildReport(cells)` and the runner
+writes it as `report.json` beside `aggregate.json`, plus one printed summary line. Per arm × task and
+arm × tier/front it records all six outcome buckets separately, pass-only median/p95 for turns,
+tokens, cost and wall time, complete/incomplete pairs sharing `(taskId, repetition)`, exact
+two-sided McNemar on paired pass/not-pass results, task-clustered bootstrap 95% intervals
+(`mulberry32`, seed `20261212`, 2000 resamples), and total cost per verified success (all attempts;
+`null` with zero successes). `aggregate.json` and both existing rollups keep their shape and input
+bytes.
+
+**Counterbalance.** A repeated plan now rotates per `(taskIndex + repetition) % arms.length`, so
+repetitions of a task no longer all start with arm A. Every suite's one-repetition cell ids and order
+are unchanged.
+
+**Metadata.** `aggregate.json` now carries `thinking` (or `"default"`), `provider` (or `"unknown"`),
+`packageCommit` (`git rev-parse HEAD`, or `"unknown"` outside a git tree), `repetitionSeed`,
+`counterbalanceRule`, and the `priceTable` usage/cost source note. Every cell carries `warmCache`
+(false for the first cell of the run, true afterwards).
+
+**Raw capture and metrics.** `--keep-raw` (default off) writes `cells/<runId>.raw.jsonl` next to the
+cell JSON. Cells add `resultTools` (`{tool, bytes, hash}` per finalized result: model-visible text
+bytes and 16-hex SHA-256 prefix); metrics add `cacheHitRatio` and `timeToFirstToolMs`.
+
+**Gates.** `npm test` 2324 / 2324 (0 skipped), `npx tsc --noEmit` 0, `npm run check:boundaries` 0
+violations (380 files). Dry-run plans for `agents`, `non-code`, `repos`, `headroom` and `scale` at
+one repetition are byte-identical to the pre-change baseline; the headroom A,R x 3 plan alternates
+the starting arm by repetition. Report shape and field definitions are documented in
+`benchmarks/agents/README.md`. No commit, push or paid run.

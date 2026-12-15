@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,12 +11,14 @@ import { MAX_REPETITIONS, buildPlan } from "../../../../benchmarks/agents/plan.t
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
 import {
   childEnvironment,
+  installedPackageCommit,
   main,
   runPilot,
   type PilotDependencies,
   type PilotOptions,
 } from "../../../../benchmarks/agents/runner.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../../../lib/pi/compat/replacement-gate.ts";
+import { DEFAULT_RUN_SEED } from "../../../../benchmarks/agents/types.ts";
 import type { AgentTask, IndexPreparation } from "../../../../benchmarks/agents/types.ts";
 import { TOOL_OWNER_FILE, TOOL_OWNER_RECORD_VERSION } from "../../../../benchmarks/agents/ownership.ts";
 import { createFakeLauncher } from "./support/fake-rpc.ts";
@@ -99,6 +101,7 @@ function harness(
      * writes nothing, which is a cell whose ownership cannot be decided.
      */
     readonly ownerRecord?: unknown;
+    readonly packageCommit?: () => string;
   } = {},
 ): Harness {
   const { launch, launches } = createFakeLauncher({
@@ -136,6 +139,7 @@ function harness(
       return options.indexPrep === undefined ? { ms: 0 } : options.indexPrep(worktree);
     },
     launch,
+    ...(options.packageCommit === undefined ? {} : { packageCommit: options.packageCommit }),
     verify: async (verifiedTask) => ({
       passed: options.verified ?? true,
       probe: verifiedTask.verifier.probe,
@@ -621,6 +625,189 @@ test("each repetition is a separate cell file and a separate record", async (t) 
   assert.deepEqual(aggregate.cells.map((cell) => cell.repetition), [0, 1]);
   assert.deepEqual(aggregate.repetitionRollup.map((entry) => entry.repetition), [0, 1]);
   assert.equal(aggregate.repetitionRollup[1]?.cells, 1);
+});
+
+test("aggregate records the run metadata and per-cell warm cache", async (t) => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const { deps } = harness({ packageCommit: () => commit });
+  const plan = buildPlan({
+    tasks: [task()],
+    arms: ARMS,
+    model: MODEL,
+    provider: "example-provider",
+    thinking: "high",
+  });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 4 });
+  await runPilot(pilot, deps);
+
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    thinking: string;
+    provider: string;
+    model: string;
+    hostVersion: string;
+    packageCommit: string;
+    repetitionSeed: number;
+    counterbalanceRule: string;
+    priceTable: string;
+    cells: Array<{ warmCache: boolean }>;
+  };
+  assert.equal(aggregate.thinking, "high");
+  assert.equal(aggregate.provider, "example-provider");
+  assert.equal(aggregate.model, MODEL);
+  assert.equal(aggregate.hostVersion, "1.8.0-test");
+  assert.equal(aggregate.packageCommit, commit);
+  assert.equal(aggregate.repetitionSeed, DEFAULT_RUN_SEED);
+  assert.equal(aggregate.counterbalanceRule, "(taskIndex + repetition) % arms.length");
+  assert.ok(aggregate.priceTable.length > 0, "the pricing/usage source note is recorded");
+  assert.deepEqual(aggregate.cells.map((cell) => cell.warmCache), [false, true, true, true]);
+});
+
+test("aggregate records default thinking and unknown provider/commit without fabricating values", async (t) => {
+  const { deps } = harness({ packageCommit: () => "unknown" });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  await runPilot(pilot, deps);
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    thinking: string;
+    provider: string;
+    packageCommit: string;
+    repetitionSeed: number;
+  };
+  assert.equal(aggregate.thinking, "default");
+  assert.equal(aggregate.provider, "unknown");
+  assert.equal(aggregate.packageCommit, "unknown");
+  assert.equal(aggregate.repetitionSeed, DEFAULT_RUN_SEED);
+});
+
+test("the package commit is git rev-parse HEAD or unknown outside a git tree", (t) => {
+  assert.match(installedPackageCommit(), /^[0-9a-f]{40}([0-9a-f]{24})?$/, "inside this repository the commit is real");
+  const outside = mkdtempSync(join(tmpdir(), "pilot-not-git-"));
+  t.after(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+  assert.equal(installedPackageCommit(outside), "unknown");
+});
+
+function recordsWithResult(): readonly RpcRecord[] {
+  return [
+    { type: "agent_start" },
+    { type: "turn_start" },
+    { type: "tool_execution_start", toolCallId: "call_1", toolName: "read", args: { path: "a.ts" } },
+    {
+      type: "tool_execution_end",
+      toolCallId: "call_1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "hello" }] },
+      isError: false,
+    },
+    { type: "agent_settled", aborted: false },
+  ];
+}
+
+test("raw transcripts are written beside the cell only with --keep-raw and resultTools is recorded", async (t) => {
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL });
+
+  const off = harness({ records: recordsWithResult });
+  const offPilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  await runPilot(offPilot, off.deps);
+  const offRaw = join(offPilot.outDir, "cells", `${task().id}-arm-A.raw.jsonl`);
+  assert.throws(() => readFileSync(offRaw, "utf8"), /ENOENT/, "default runs keep no raw transcript");
+  const offCell = readCell(offPilot.outDir, task().id, "A");
+  assert.deepEqual(offCell.resultTools, [
+    {
+      tool: "read",
+      bytes: 5,
+      hash: "2cf24dba5fb0a30e",
+    },
+  ]);
+  const offMetrics = offCell.metrics as Record<string, unknown>;
+  assert.ok(typeof offMetrics.cacheHitRatio === "number");
+  assert.ok(typeof offMetrics.timeToFirstToolMs === "number" && (offMetrics.timeToFirstToolMs as number) >= 0);
+
+  const on = harness({ records: recordsWithResult });
+  const onPilot = fourCellOptions(t, { plan, maxAttempts: 1, keepRaw: true });
+  await runPilot(onPilot, on.deps);
+  const raw = readFileSync(join(onPilot.outDir, "cells", `${task().id}-arm-A.raw.jsonl`), "utf8");
+  const records = raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type?: string });
+  assert.ok(records.some((record) => record.type === "tool_execution_start"));
+  assert.ok(records.some((record) => record.type === "tool_execution_end"));
+});
+
+test("the CLI accepts --keep-raw on a live run and persists one transcript per cell", async (t) => {
+  const { deps, launches } = harness({ records: recordsWithResult });
+  const outDir = outDirFor(t);
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--suite",
+      "headroom",
+      "--arms",
+      "A",
+      "--model",
+      MODEL,
+      "--max-attempts",
+      "4",
+      "--budget-usd",
+      "100",
+      "--keep-raw",
+      "--out",
+      outDir,
+    ],
+    {
+      env: APPROVED_ENV,
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  assert.equal(exitCode, 0, lines.join("\n"));
+  assert.equal(launches.length, 4);
+  const rawFiles = readdirSync(join(outDir, "cells")).filter((name) => name.endsWith(".raw.jsonl"));
+  assert.equal(rawFiles.length, 4);
+});
+
+test("a run writes report.json and prints its paired summary line", async (t) => {
+  const { deps } = harness();
+  const outDir = outDirFor(t);
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--suite",
+      "headroom",
+      "--arms",
+      "A,C",
+      "--model",
+      MODEL,
+      "--max-attempts",
+      "8",
+      "--budget-usd",
+      "100",
+      "--out",
+      outDir,
+    ],
+    {
+      env: APPROVED_ENV,
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  assert.equal(exitCode, 0, lines.join("\n"));
+  const report = JSON.parse(readFileSync(join(outDir, "report.json"), "utf8")) as {
+    arms: Array<{ armId: string; cells: number }>;
+    pairs: Array<{ armA: string; armB: string; completePairs: number; incompletePairs: number }>;
+  };
+  assert.deepEqual(report.arms.map((arm) => arm.armId), ["A", "C"]);
+  assert.equal(report.arms[0]?.cells, 4);
+  assert.deepEqual(report.pairs.map((pair) => [pair.armA, pair.armB, pair.completePairs, pair.incompletePairs]), [
+    ["A", "C", 4, 0],
+  ]);
+  const printed = lines.join("\n");
+  assert.match(printed, /report: A 4\/4 verified /);
+  assert.match(printed, /A-C 4 complete, 0 incomplete/);
 });
 
 test("a repetition count outside the guard is refused before any launch", async () => {

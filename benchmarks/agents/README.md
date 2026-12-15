@@ -296,12 +296,22 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   guessed. All five selector keys and all four groups are present even when zero, so a missing
   object never has to be read as "not measured". `filesRead` keeps its own meaning: the single `path`
   argument, deduplicated and sorted, and nothing else;
-- `timeToFirstEditMs` (prompt to the first `edit`/`write`), `wallTimeMs` (prompt accepted through
+- `timeToFirstEditMs` (prompt to the first `edit`/`write`), `timeToFirstToolMs` (prompt to the
+  first `tool_execution_start`, `undefined` when no tool ran), `wallTimeMs` (prompt accepted through
   `agent_settled`, plus `indexPrepMs`), and `indexPrepMs` itself (the arm B index preparation, 0 for
   every other arm);
 - token usage from assistant messages, replaced by `get_session_stats` totals when the host
   reports them (those include nested tool usage): uncached input, output, cache read/write,
-  reasoning (a subset of output) and total, plus `usageSource` and `costSource`;
+  reasoning (a subset of output) and total, plus `usageSource`, `costSource` and `cacheHitRatio`
+  (`cacheRead / (input + cacheRead + cacheWrite)` as reported; `undefined` when the denominator is
+  zero);
+- `resultTools`: one entry `{ tool, bytes, hash }` per finalized `tool_execution_end` record, in
+  arrival order. `bytes` is the UTF-8 length of the result's model-visible text (its text content
+  blocks joined in order) and `hash` is the first 16 lowercase hex characters of that text's
+  SHA-256; a tool's total result bytes are the sum of `bytes` over its entries, and repeating
+  results are visible as repeated hashes;
+- `warmCache`: `false` for the first cell of the run and `true` for every later cell, because the
+  provider prompt cache is shared across cells of one run;
 - `ownership`: who answered `read`, `grep` and `edit` in this cell (`replacement`, `native` or
   `unknown`), with the recorder described under [The replacement arm](#the-replacement-arm-r). An
   arm that claims a replacement and did not get it records `outcome: "error"` with one failure line
@@ -309,6 +319,14 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
 - verified outcome, the verifier's exit code, failures and clipped output;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
   prompt, limits, timestamps, and the cell's 0-based `repetition` index.
+
+### Raw transcripts (`--keep-raw`)
+
+By default the runner keeps only the derived record. With `--keep-raw`, each cell also writes
+`cells/<runId>.raw.jsonl` next to its cell JSON: the raw RPC record objects the cell observed, one
+JSON object per line in arrival order (the same records `tool_execution_end`/`message_end` metrics
+and `resultTools` are derived from). Without the flag no `.raw.jsonl` file is created, so runs stay
+small.
 
 ### Labeled usage proxy
 
@@ -326,6 +344,69 @@ provider-reported token counts as the usage proxy, labeled as such; they are nev
 billed currency. A dollar cap the provider cannot confirm (`costSource: unreported`) hard-stops
 the run after that cell, because the cap could not be enforced.
 
+### Run metadata and the paired report (`report.json`)
+
+`aggregate.json` keeps its existing fields and adds the run metadata (BENCHMARKS §4): `thinking`
+(the plan's effort level or `"default"`), `provider` (or `"unknown"` when none was passed), `model`,
+`hostVersion`, `packageCommit` (`git rev-parse HEAD`, or `"unknown"` outside a git tree),
+`repetitionSeed` (the plan seed, default `20261212`), `counterbalanceRule`
+(`"(taskIndex + repetition) % arms.length"`) and `priceTable` (the usage/cost source note: session
+stats when reported else assistant message usage; provider-billed or catalog-estimated; no runner
+price table is invented). Every cell also carries `warmCache`, `resultTools` and the two new metric
+fields above.
+
+The runner also writes `report.json` beside `aggregate.json`, from the pure `buildReport(cells)` in
+`report.ts`, and prints one summary line naming each arm's verified count and cost per success plus
+the complete/incomplete pair counts. The report shape is:
+
+```json
+{
+  "schemaVersion": 1,
+  "bootstrap": { "prng": "mulberry32", "seed": 20261212, "resamples": 2000, "confidence": 0.95, "cluster": "taskId" },
+  "arms": [
+    { "armId": "A", "cells": 8, "outcomes": { "verified-pass": 6, "verified-fail": 1, "turn-limit": 1, "wall-clock-limit": 0, "aborted": 0, "error": 0 },
+      "verifiedSuccesses": 6, "totalCostUsd": 0.012, "costPerVerifiedSuccessUsd": 0.002 }
+  ],
+  "byArmAndTask": [
+    { "armId": "A", "taskId": "...", "cells": 3, "outcomes": { "...": "..." },
+      "passStats": { "count": 2,
+        "turns": { "median": 5, "p95": 7 }, "tokens": { "median": 1200, "p95": 1800 },
+        "costUsd": { "median": 0.001, "p95": 0.002 }, "wallTimeMs": { "median": 9000, "p95": 15000 } } }
+  ],
+  "byArmAndTierFront": [
+    { "armId": "A", "key": "large/exploration", "tier": "large", "front": "exploration", "cells": 4,
+      "outcomes": { "...": "..." }, "passStats": { "...": "..." } }
+  ],
+  "pairs": [
+    { "armA": "A", "armB": "C", "completePairs": 8, "incompletePairs": 0,
+      "outcomes": { "bothPass": 5, "onlyA": 1, "onlyB": 1, "bothNotPass": 1 },
+      "mcnemar": { "onlyA": 1, "onlyB": 1, "discordant": 2, "pValue": 1 },
+      "pairedDifferences": {
+        "passRate": { "mean": -0.0, "median": 0, "ci95": { "lower": -0.25, "upper": 0.25 } },
+        "turns": { "mean": -0.5, "median": -1, "ci95": { "lower": -1.5, "upper": 0.5 } },
+        "tokens": { "...": "..." }, "costUsd": { "...": "..." }, "wallTimeMs": { "...": "..." }
+      } }
+  ]
+}
+```
+
+- **Outcome buckets stay separate** per arm × task and arm × tier/front (`verified-pass`,
+  `verified-fail`, `turn-limit`, `wall-clock-limit`, `aborted`, `error`); an unclassified task uses
+  `unclassified/unclassified`.
+- **Pass statistics** use only `verified-pass` cells: median is the middle value (mean of the two
+  middle values for an even count) and p95 is nearest-rank (`ceil(0.95 * n)`-th sorted value).
+- **Pairs** share `(taskId, repetition)`; a slot present for one arm and not the other is discarded
+  and counted in `incompletePairs` for that arm pair. Pair differences are `armB - armA`; positive
+  means `armB` is larger. `passRate` differences are over complete pairs (`1` for pass, `0` for
+  not-pass).
+- **McNemar** is the exact two-sided binomial test on the discordant pairs (`onlyA`, `onlyB`), no
+  continuity correction.
+- **Bootstrap 95% intervals** resample whole `taskId` clusters with replacement for 2000 draws,
+  using `mulberry32` seeded with `seed` (`20261212` by default); 2.5/97.5 percentiles use linear
+  interpolation. The same cells therefore always produce the same report.
+- **Cost per verified success** is all attempts' cost (failures included) divided by verified
+  successes, and `null` when there are zero successes (BENCHMARKS §5).
+
 ## Guard: no accidental paid run
 
 A live invocation is refused (exit 2, nothing launched) unless **all** of these hold:
@@ -341,7 +422,9 @@ A live invocation is refused (exit 2, nothing launched) unless **all** of these 
    plan is printed, because the flag multiplies the paid cells.
 
 Without them only `--dry-run` works: it prints the cells (order rotated per task), the repetition
-count, the caps and `estimated attempts`, and exits 0 without starting a process.
+count, the caps and `estimated attempts`, and exits 0 without starting a process. `--keep-raw` is
+an optional live-run flag (default off) that writes the per-cell raw transcript described under
+[What the runner collects](#what-the-runner-collects).
 
 During a live run the attempt counter is persisted in `attempts.json` before every cell and the
 run hard-stops (exit 3) when the cap or the budget is exhausted. There is no retry: a failed cell
@@ -357,7 +440,7 @@ the whole suite three times, which left the repetition identity out of the recor
 | Aspect | Value |
 |---|---|
 | Cells | `tasks x arms x repetitions`; `agents` at `N = 3` is `16 x 4 x 3 = 192` |
-| Plan order | grouped per task: repetition `0` of every arm in rotated order, then repetition `1`, and so on |
+| Plan order | grouped per task: repetition `0` of every arm in rotated order, then repetition `1`, and so on; task `i` repetition `r` starts at arm `(i + r) % arms.length`, so repetitions counterbalance which arm runs first and at `N = 1` the per-task order is unchanged |
 | Default | `1`, and a one-repetition plan keeps the same cell ids in the same order as before (asserted per suite in `plan.test.ts`) |
 | Cap | `10`; each repetition is a full paid suite, so a larger count is a typo or an accident — at `10` the largest suite is 640 cells |
 | Record field | `repetition` on every planned cell (`plan.ts`) and on every `CellResult` (`cells/*.json`, `aggregate.json`) |

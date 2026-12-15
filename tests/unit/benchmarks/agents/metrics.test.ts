@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
-import { declaredTools, extractMetrics, withSessionStats } from "../../../../benchmarks/agents/metrics.ts";
+import {
+  declaredTools,
+  extractMetrics,
+  summarizeToolResults,
+  withSessionStats,
+} from "../../../../benchmarks/agents/metrics.ts";
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
 import type { ObservedRecord } from "../../../../benchmarks/agents/types.ts";
 
@@ -316,6 +322,72 @@ test("a batched read counts its ranges without changing what filesRead saw", () 
 
   assert.deepEqual(metrics.argumentCounts.reads, { calls: 1, ranges: 2 });
   assert.deepEqual(metrics.filesRead, [], "filesRead still reads the single path argument only");
+});
+
+test("time to first tool is measured from the prompt to the first tool call", () => {
+  const metrics = extractMetrics({
+    records: stream(),
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(metrics.timeToFirstToolMs, 200, "first tool_execution_start at 1_200 against prompt at 1_000");
+
+  const noTools = extractMetrics({
+    records: [observed("turn_start", 1_100), assistantUsage(usageRecord())],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(noTools.timeToFirstToolMs, undefined, "a run with no tool call has no first tool time");
+});
+
+test("cache hit ratio divides cache reads by all reported prompt tokens", () => {
+  const metrics = extractMetrics({
+    records: [assistantUsage(usageRecord())],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.ok(Math.abs((metrics.cacheHitRatio ?? -1) - 50 / 160) < 1e-12);
+
+  const merged = withSessionStats(metrics, {
+    tokens: { input: 500, output: 60, cacheRead: 400, cacheWrite: 5, total: 965 },
+    cost: 0.45,
+  });
+  assert.ok(Math.abs((merged.cacheHitRatio ?? -1) - 400 / 905) < 1e-12, "session totals recompute the ratio");
+
+  const unreported = extractMetrics({
+    records: [observed("agent_start", 1_050)],
+    startedAtMs: STARTED_AT,
+    finishedAtMs: FINISHED_AT,
+    backendTools: BACKEND_TOOLS,
+  });
+  assert.equal(unreported.cacheHitRatio, undefined, "no prompt tokens reported means no ratio, not zero");
+});
+
+test("tool result summaries record each result's text bytes and a 16-hex sha256 prefix", () => {
+  const first = "alpha\nbeta\n";
+  const second = "gamma";
+  const results = summarizeToolResults([
+    observed("tool_execution_end", 1_200, {
+      toolName: "read",
+      result: { content: [{ type: "text", text: first }] },
+      isError: false,
+    }),
+    observed("tool_execution_end", 1_300, {
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "gam" }, { type: "text", text: "ma" }] },
+      isError: true,
+    }),
+    observed("tool_execution_end", 1_400, { toolName: "grep", result: { content: [] }, isError: false }),
+  ]);
+  const hash = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+  assert.deepEqual(results, [
+    { tool: "read", bytes: Buffer.byteLength(first, "utf8"), hash: hash(first) },
+    { tool: "bash", bytes: Buffer.byteLength(second, "utf8"), hash: hash(second) },
+    { tool: "grep", bytes: 0, hash: hash("") },
+  ]);
 });
 
 test("distinct files read come from tool-call arguments, deduplicated and path-normalised", () => {
