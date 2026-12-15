@@ -1,0 +1,20 @@
+{
+  "old": "deepMerge",
+  "new": "mergeDeepObjects",
+  "targets": {
+    "packages/browser/src/node/commands/screenshotMatcher/utils.ts": 2,
+    "packages/utils/src/helpers.ts": 3,
+    "packages/vitest/src/node/config/resolveConfig.ts": 4,
+    "packages/vitest/src/node/core.ts": 2,
+    "packages/vitest/src/node/plugins/testConfig.ts": 3,
+    "packages/vitest/src/node/project.ts": 2,
+    "packages/vitest/src/node/reporters/github-actions.ts": 2,
+    "test/unit/test/utils.spec.ts": 4
+  },
+  "deepClone": {
+    "packages/utils/src/helpers.ts": 1,
+    "packages/vitest/src/node/config/resolveConfig.ts": 2,
+    "packages/vitest/src/node/core.ts": 2,
+    "test/unit/test/utils.spec.ts": 16
+  }
+}

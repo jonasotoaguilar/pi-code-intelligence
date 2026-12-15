@@ -10,7 +10,7 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch";
+export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard";
 
 export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW";
 
@@ -175,7 +175,7 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard";
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.

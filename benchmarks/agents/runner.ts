@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
+import { HARD_FIXTURE_DIR } from "./corpus/hard/workspace.ts";
 import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
 import {
   declaredTools,
@@ -770,7 +771,7 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
@@ -1015,6 +1016,9 @@ export function createLiveDependencies(): PilotDependencies {
       // A headroom task is authored on its own committed fixture, so the protected comparison has to
       // run against those bytes: against any other fixture every protected path reads as a missing
       // file, and the probe's verdict is never the one recorded.
+      if (task.fixture === "hard") {
+        return await verifyTask({ task, worktree, fixtureDir: HARD_FIXTURE_DIR });
+      }
       if (task.fixture === "headroom") {
         return await verifyTask({ task, worktree, fixtureDir: HEADROOM_FIXTURE_DIR });
       }

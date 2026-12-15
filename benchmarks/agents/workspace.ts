@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
+import { materializeHardFixture } from "./corpus/hard/workspace.ts";
 import { materializeHeadroomFixture } from "./corpus/headroom/workspace.ts";
 import { ensureRepository, installDependencies } from "../repos/cache.ts";
 import { HISTORY } from "./corpus/history.ts";
@@ -157,6 +158,9 @@ export async function materializeWorkspace(
   }
   if (task?.fixture === "headroom") {
     return await materializeHeadroomFixture();
+  }
+  if (task?.fixture === "hard") {
+    return await materializeHardFixture();
   }
   return await materializeFixture();
 }

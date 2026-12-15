@@ -8,6 +8,7 @@ import {
   armById,
 } from "./arms.ts";
 import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
+import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
@@ -88,11 +89,18 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
     selectableArms: SEARCH_WORKFLOW_ARMS,
   },
+  hard: {
+    name: "hard",
+    planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
+    tasks: HARD_TASKS,
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch", "hard"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {
