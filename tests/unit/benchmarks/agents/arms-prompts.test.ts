@@ -47,12 +47,18 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW"],
+      ["U", "F", "W", "UW", "N"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
     assert.equal(armById("U").cellEnv, undefined, "U runs without the playbook env");
     assert.equal(armById("F").cellEnv?.[WORKFLOW_ENV], undefined, "F selects no playbook");
+    assert.equal(armById("N").cellEnv, undefined, "N nudges without a playbook prompt file");
+    assert.equal(
+      armById("N").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "N uses the drift nudge, not the playbook prompt",
+    );
   });
 
   it("injects the playbook through the extension list without touching the shipped prompt layer", () => {

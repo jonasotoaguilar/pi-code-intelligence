@@ -47,13 +47,14 @@ function workspaceRoot(): WorkspaceIdentity {
 interface ToolResult {
   readonly content: readonly { readonly type?: string; readonly text?: string }[];
   readonly isError?: boolean;
+  readonly details?: unknown;
 }
 
 async function call(
   tool: ReturnType<typeof createUnifiedSearchTool>,
   params: Record<string, unknown>,
   cwd: string,
-): Promise<{ readonly text: string; readonly isError: boolean | undefined }> {
+): Promise<{ readonly text: string; readonly isError: boolean | undefined; readonly details: unknown }> {
   const result = (await tool.execute(
     "call-1",
     params as never,
@@ -61,7 +62,11 @@ async function call(
     undefined,
     { cwd } as ExtensionToolContext,
   )) as unknown as ToolResult;
-  return { text: result.content.map((block) => block.text ?? "").join(""), isError: result.isError };
+  return {
+    text: result.content.map((block) => block.text ?? "").join(""),
+    isError: result.isError,
+    details: result.details,
+  };
 }
 
 function item(overrides: Partial<ExploreItem> & Pick<ExploreItem, "group" | "relativePath">): ExploreItem {
@@ -147,11 +152,30 @@ test("registers exactly one wide search tool whose mode enum covers all eight mo
   for (const word of ["grep", "find", "list", "symbol", "callers", "impact", "flow", "related"]) {
     assert.match(description, new RegExp(word, "i"), `description names ${word}`);
   }
+  assert.match(description, /defaults to auto/i, "description states an omitted mode defaults to auto");
+  assert.ok(
+    description.search(/callers/i) < description.search(/grep/i),
+    "the description leads with the relational triggers before text/grep",
+  );
+  const modeSchema = (tool.parameters as unknown as { properties: { mode: { description?: string } } }).properties.mode;
+  assert.match(modeSchema.description ?? "", /callers/i, "mode description leads with relational triggers");
+  assert.match(modeSchema.description ?? "", /defaults to auto/i, "mode description states the default");
   for (const mode of SEARCH_MODES) {
     assert.equal(Value.Check(tool.parameters, { mode }), true, `${mode} validates`);
   }
   assert.equal(Value.Check(tool.parameters, { mode: "bogus" }), false);
-  assert.equal(Value.Check(tool.parameters, {}), false, "mode is required");
+  assert.equal(Value.Check(tool.parameters, {}), true, "mode may be omitted and defaults to auto");
+  const snippet = tool.promptSnippet ?? "";
+  assert.match(snippet, /callers/i, "prompt snippet names the relational triggers");
+  assert.match(snippet, /impact/i);
+  assert.match(snippet, /flow/i);
+  assert.match(snippet, /related/i);
+  const guidelines = tool.promptGuidelines ?? [];
+  assert.ok(guidelines.length > 0 && guidelines.length <= 3, "at most three guideline bullets");
+  for (const guideline of guidelines) {
+    assert.match(guideline, /search/i, `guideline names the tool: ${guideline}`);
+  }
+  assert.ok(guidelines.some((guideline) => /callers/i.test(guideline)), "a guideline names callers");
 });
 
 test("text mode runs the textual path and never reaches structural retrieval", async () => {
@@ -237,6 +261,61 @@ test("symbol, callers, impact and flow all route through structural retrieval wi
     assert.equal(requests[0]?.structural, true, `${mode} composes the structural provider`);
     assert.match(response.text, /src\/session\.ts:4-8/, `${mode} renders the verified location`);
   }
+});
+
+test("auto routes relational questions to callers/impact/flow/related and literal shapes to text or path", async () => {
+  const workspace = workspaceRoot();
+  const retrieved: string[] = [];
+  const textCalls: SearchTextRequest[] = [];
+  const pathCalls: SearchPathRequest[] = [];
+  const tool = createUnifiedSearchTool({
+    resolveWorkspace: async () => ({ status: "resolved", workspace }),
+    retrieve: async (request) => {
+      retrieved.push(request.query);
+      return found(request.query);
+    },
+    runText: async (request) => {
+      textCalls.push(request);
+      return "text result";
+    },
+    runPath: async (request) => {
+      pathCalls.push(request);
+      return "path result";
+    },
+  });
+
+  const relational: ReadonlyArray<readonly [string, string, string, RegExp]> = [
+    ["who calls refreshSession", "callers", "callers", /who calls refreshSession/i],
+    ["what breaks if I change refreshSession", "impact", "impact", /what breaks/i],
+    ["how does a request flow through the middleware", "flow", "flow", /flow|reach/i],
+    ["related context for refreshSession", "related", "related", /refreshSession/],
+  ];
+  for (const [query, expectedMode, label, queryShape] of relational) {
+    retrieved.length = 0;
+    const response = await call(tool, { mode: "auto", query }, workspace.root);
+    assert.equal(
+      (response.details as { mode?: string } | undefined)?.mode,
+      expectedMode,
+      `${label}: auto routes "${query}" to ${expectedMode}`,
+    );
+    assert.ok(retrieved.length >= 1, `${label}: structural retrieval was used`);
+    assert.match(retrieved[0] ?? "", queryShape, `${label}: relational query shape`);
+  }
+
+  const omitted = await call(tool, { query: "who calls refreshSession" }, workspace.root);
+  assert.equal((omitted.details as { mode?: string } | undefined)?.mode, "callers", "omitted mode defaults to auto");
+
+  const literalPattern = await call(tool, { mode: "auto", pattern: "maxRetries = 5" }, workspace.root);
+  assert.equal((literalPattern.details as { mode?: string } | undefined)?.mode, "text");
+  assert.equal(textCalls.at(-1)?.pattern, "maxRetries = 5");
+
+  const regexQuery = await call(tool, { mode: "auto", query: "refreshSession\\\\(" }, workspace.root);
+  assert.equal((regexQuery.details as { mode?: string } | undefined)?.mode, "text");
+  assert.equal(textCalls.at(-1)?.pattern, "refreshSession\\\\(");
+
+  const globQuery = await call(tool, { mode: "auto", query: "src/**/*.ts" }, workspace.root);
+  assert.equal((globQuery.details as { mode?: string } | undefined)?.mode, "path");
+  assert.equal(pathCalls.at(-1)?.kind, "find");
 });
 
 test("auto routes identifiers structurally, globs to path and pattern-only calls to text", async () => {

@@ -47,9 +47,9 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`) are selectable with `--arms` on `arch`
-and `repos` through each suite's `selectableArms`, while the default plans (18 and 52 cells) and
-the recorded arm lists stay unchanged; the `hard` suite is not registered here.
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`) are selectable with `--arms` on
+`arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
+52 cells) and the recorded arm lists stay unchanged.
 
 The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
@@ -103,10 +103,10 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-### New mechanism arms (`U`, `F`, `W`, `UW`)
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
-`REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch` and `repos` with `--arms`.
+`REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
 
 | Arm | Mechanism | Extensions | Tools / env |
 |---|---|---|---|
@@ -114,22 +114,33 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | `F` | Same-name `find` alias backed by the structural/explore pipeline | `extensions/index.ts`, `benchmarks/agents/extensions/alias-find.ts` (+ ownership recorder) | arm A's native names; arm R's replacement mode for `read`/`grep`/`edit`/`bash` and the same quiet-tools `cellEnv`; `backendTools: ["find"]` |
 | `W` | Arm C plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm C's tools and features; `PI_BENCH_WORKFLOW=explore` |
 | `UW` | Arm U plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm U's tools and features; `PI_BENCH_WORKFLOW=unified` |
+| `N` | Arm U plus drift nudge (no prompt file) | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/drift-nudge.ts` | arm U's tools and features; no env |
 
-**Unified `search` (`U`)** registers one tool with `mode`: `auto`, `text` (grep-like),
-`path` (find/ls), `symbol`, `callers`, `impact`, `flow` and `related`. `text` and `path` delegate to
-the host's grep/find/ls definitions; structural modes reuse this package's CodeGraph/ripgrep
-providers and `retrieveExploration` (the same provider composition `explore` uses), with `related`
-merging definition, references, callers, tests and imports into one answer. When the structural
-provider is unavailable or cannot answer, the tool falls back to text or path matching and says so.
+**Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
+omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
+`impact`, `flow` and `related`. The declaration leads with the relational triggers; `auto` routes
+callers/impact/flow/related questions and identifiers to structural modes and literal/regex/glob
+shapes to text/path. `text` and `path` delegate to the host's grep/find/ls definitions; structural
+modes reuse this package's CodeGraph/ripgrep providers and `retrieveExploration` (the same provider
+composition `explore` uses), with `related` merging definition, references, callers, tests and
+imports into one answer. When the structural provider is unavailable or cannot answer, the tool
+falls back to text or path matching and says so.
 
 **Alias `find` (`F`)** keeps the native tool name. Glob/path patterns use native path matching;
 symbols, identifiers and questions go through the same structural/explore pipeline; an empty or
 unavailable structural answer falls back to a path glob derived from the pattern's term.
 
 **Workflow playbook (`W`, `UW`)** injects exactly one stable section (`bench_workflow`) in
-`before_agent_start` from `benchmarks/agents/prompts/explore.md` or `unified.md`, selected by
+`before_agent_start` from the compact `benchmarks/agents/prompts/explore.md` or `unified.md`
+(tool-vs-tool negative rule, relational routing and a final-answer verification rule), selected by
 `PI_BENCH_WORKFLOW`. With the env unset (or unknown) the host event is untouched; the injected text
 is identical every turn and no forced prompt is returned. Prompt files are English bench artifacts.
+
+**Drift nudge (`N`)** leaves the system prompt untouched and never registers a prompt section. When
+`tool_result` shows two discovery-class calls (shell `grep`/`rg`/`cat`/`find`/`sed`/`awk`, or
+`grep`/`find`/`ls`/`read`) without any `search` call, it injects one short reminder into the
+conversation with `pi.sendMessage` (`deliverAs: "steer"`). It fires at most once per drift episode
+and a `search` call resets the episode.
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
 `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard

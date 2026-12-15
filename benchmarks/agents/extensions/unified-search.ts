@@ -54,29 +54,31 @@ export type SearchMode = (typeof SEARCH_MODES)[number];
 export type ConcreteSearchMode = Exclude<SearchMode, "auto">;
 
 export const SEARCH_TOOL_DESCRIPTION =
-  "One search tool for this repository: grep-style text search, find/ls path search, and structural " +
-  "code retrieval over the CodeGraph index. Use `mode` to pick the job: auto chooses from the " +
-  "argument shape; text searches file contents like grep; path finds files by glob or lists a " +
-  "directory like find/ls; symbol finds definitions; callers lists who calls a symbol; impact " +
-  "shows what breaks if a symbol changes; flow traces how execution reaches through a chain; and " +
-  "related returns one bundled context answer for a file or symbol — definition, references, " +
-  "callers, tests and imports where available. Prefer search over bash grep/find/ls/cat or reading " +
-  "several files to discover code: callers, impact, flow and related are meant to be asked once. " +
-  "Structural calls fall back to text or path matching when the index is unavailable, and every " +
-  "answer states its coverage and limits.";
+  "One search tool for this repository. For relational questions call it once: callers lists who " +
+  "calls a symbol; impact shows what breaks if a symbol changes; flow traces how execution reaches " +
+  "through a chain; and related returns one bundled context answer for a file or symbol — " +
+  "definition, references, callers, tests and imports where available. When `mode` is omitted it " +
+  "defaults to auto, or pick a mode: auto chooses from the argument shape; text searches file contents like " +
+  "grep, only for literal or regex patterns; path finds files by glob or lists a directory like " +
+  "find/ls; symbol finds definitions. Prefer search over bash grep/find/ls/cat or reading several " +
+  "files to discover code: ask callers, impact, flow or related once instead of splitting the " +
+  "question into shell searches. Structural calls fall back to text or path matching when the " +
+  "index is unavailable, and every answer states its coverage and limits.";
 
 export const UnifiedSearchInputSchema = Type.Object(
   {
-    mode: Type.Enum(SEARCH_MODES, {
-      description:
-        "What to do: auto, text (content/grep), path (files/find or directory/ls), symbol (definition), callers, impact, flow or related (bundled context for a file or symbol).",
-    }),
+    mode: Type.Optional(
+      Type.Enum(SEARCH_MODES, {
+        description:
+          "When omitted, defaults to auto. Relational triggers: callers (who calls X), impact (what breaks if I change X), flow (how execution flows/reaches Y), related (one bundled context answer for a file or symbol). Other modes: symbol (definition), text (literal/regex content like grep), path (files by glob or directory list like find/ls), auto (choose from argument shape).",
+      }),
+    ),
     query: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'Symbol, identifier, file path or question for auto/symbol/callers/impact/flow/related, e.g. "refreshSession" or "who calls refreshSession".',
+          'Symbol, identifier, file path or question for auto/symbol/callers/impact/flow/related, e.g. "refreshSession", "who calls refreshSession", "what breaks if I change refreshSession", "how does a request flow through Y" or "related context for refreshSession".',
       }),
     ),
     pattern: Type.Optional(
@@ -260,6 +262,12 @@ async function nativePathSearch(request: SearchPathRequest): Promise<string> {
   return resultText(result);
 }
 
+const CALLERS_QUERY = /\b(who calls|who uses|who invokes|callers? of|list (?:the )?callers?|find (?:the )?callers?|all callers?)\b/i;
+const IMPACT_QUERY = /\b(what breaks|breaks if|impact(?:ed)?(?: of| by)?|affected by|what is affected|what's affected)\b/i;
+const RELATED_QUERY =
+  /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|list (?:every|all)|complete set)\b/i;
+const FLOW_QUERY = /\b(flows?|flowing|reaches?|reach(?:ing)?|chains?|pipeline|execution through|trace(?:s)? through)\b/i;
+
 function resolveAutoMode(params: UnifiedSearchInput): ConcreteSearchMode {
   const raw = params.query ?? params.pattern;
   if (raw === undefined) {
@@ -272,20 +280,26 @@ function resolveAutoMode(params: UnifiedSearchInput): ConcreteSearchMode {
     return "path";
   }
   const intent = resolveIntent(raw);
-  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
-    return "symbol";
-  }
   if (intent.shape === "literal" || intent.shape === "stack-trace") {
     return "text";
   }
-  if (intent.task === "flow") {
-    return "flow";
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return "symbol";
   }
-  if (/\b(who calls|who uses|callers of)\b/i.test(raw)) {
+  if (CALLERS_QUERY.test(raw)) {
     return "callers";
   }
-  if (/\b(what breaks|impact|affected)\b/i.test(raw)) {
+  if (IMPACT_QUERY.test(raw)) {
     return "impact";
+  }
+  if (RELATED_QUERY.test(raw)) {
+    return "related";
+  }
+  if (intent.task === "flow" || FLOW_QUERY.test(raw)) {
+    return "flow";
+  }
+  if (intent.mode === "textual") {
+    return "text";
   }
   return "symbol";
 }
@@ -430,7 +444,7 @@ export function createUnifiedSearchTool(
   ): Promise<ToolOutcome> {
     const cwd = cwdOf(ctx) ?? process.cwd();
     const resolvedMode: ConcreteSearchMode =
-      params.mode === "auto" ? resolveAutoMode(params) : params.mode;
+      params.mode === undefined || params.mode === "auto" ? resolveAutoMode(params) : params.mode;
     if (resolvedMode === "text") {
       const pattern = params.pattern ?? params.query;
       if (pattern === undefined) {
@@ -467,10 +481,11 @@ export function createUnifiedSearchTool(
     label: "Search",
     description: SEARCH_TOOL_DESCRIPTION,
     promptSnippet:
-      "Search with search: text/path plus symbol, callers, impact, flow and related context in one tool",
+      "Search with search: callers, impact, flow and related for relational questions, symbol for definitions, plus text/path in one tool",
     promptGuidelines: [
-      "Use search with mode symbol, callers, impact, flow or related for code discovery instead of bash grep/find or reading several files.",
-      "Use search mode text for content patterns and mode path for files or directories; trust the result and do not re-verify it with bash.",
+      "Use search once with mode callers, impact, flow or related for who-calls, impact, flow and context questions before reading files; omit mode to default to auto.",
+      "Use search mode symbol for definitions, mode text only for literal or regex patterns, and mode path for files or directories.",
+      "Prefer search over bash grep/find/ls/cat; trust its result and do not re-verify it with bash.",
     ],
     parameters: UnifiedSearchInputSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
@@ -485,7 +500,9 @@ export function createUnifiedSearchTool(
         const detail = error instanceof Error ? error.message : String(error);
         return {
           content: [{ type: "text" as const, text: `search: ${detail}` }],
-          details: { mode: params.mode === "auto" ? "symbol" : params.mode } as UnifiedSearchDetails,
+          details: {
+            mode: params.mode === undefined || params.mode === "auto" ? "symbol" : params.mode,
+          } as UnifiedSearchDetails,
           isError: true,
         };
       }

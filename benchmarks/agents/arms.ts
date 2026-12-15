@@ -38,6 +38,7 @@ const PACKAGE_EXTENSION = "extensions/index.ts";
 const UNIFIED_SEARCH_EXTENSION = "benchmarks/agents/extensions/unified-search.ts";
 const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
 const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playbook.ts";
+const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -282,15 +283,31 @@ const UNIFIED_SEARCH_PLAYBOOK: ArmDefinition = {
 };
 
 /**
+ * Arm N: arm U plus the drift nudge extension, with no prompt file. The reminder is a conversation
+ * message injected only after repeated discovery calls without a `search` call.
+ */
+const UNIFIED_SEARCH_DRIFT_NUDGE: ArmDefinition = {
+  id: "N",
+  label: "unified-search-drift-nudge",
+  summary:
+    "Arm U plus a conversation-only drift nudge after repeated discovery calls without `search`; " +
+    "no prompt file and no system-prompt change.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, DRIFT_NUDGE_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
- * counts keep their meaning. `arch` and `repos` allow them through `--arms`, and the `hard` suite
- * will plan them when its own corpus is registered.
+ * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
 export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   UNIFIED_SEARCH,
   FIND_ALIAS,
   EXPLORE_PLAYBOOK,
   UNIFIED_SEARCH_PLAYBOOK,
+  UNIFIED_SEARCH_DRIFT_NUDGE,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];

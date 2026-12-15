@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW"],
+    ["U", "F", "W", "UW", "N"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -299,6 +299,22 @@ test("arms W and UW declare the playbook extension and select a prompt by env", 
     "benchmarks/agents/extensions/workflow-playbook.ts",
   ]);
   assert.deepEqual(uw.cellEnv, { [WORKFLOW_ENV]: "unified" });
+});
+
+test("arm N is arm U plus the drift nudge extension and no prompt file", () => {
+  const u = armById("U");
+  const n = armById("N");
+  assert.deepEqual(n.tools, u.tools);
+  assert.deepEqual(n.features, u.features);
+  assert.deepEqual(n.backendTools, u.backendTools);
+  assert.deepEqual(n.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/drift-nudge.ts",
+  ]);
+  assert.equal(n.cellEnv, undefined, "N selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/drift-nudge.ts")));
+  assert.equal(n.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"), false);
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {

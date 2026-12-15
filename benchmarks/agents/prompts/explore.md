@@ -1,8 +1,9 @@
 ## Workflow playbook (explore)
 
-- Use `explore` for every code discovery question — definitions, callers, impact, request flows and complete sets — before any `grep`, `find`, `ls` or `cat`.
-- Ask `explore` once for callers, impact or flow: pass the question (for example "who calls X", "what breaks if I change X", "how does a request reach Y") instead of splitting it into shell searches.
-- Trust an `explore` answer: do not re-verify the same symbol with `grep`, `find` or `bash cat` unless the result itself states a limitation.
-- Use `bash` for builds, tests, Git and running programs; do not use `bash grep`, `bash find` or `bash cat` for discovery.
-- Use `read` only to inspect a file the exploration step already identified.
-- If `explore` reports a limitation, narrow the query or scope once instead of repeating the same call.
+- Use `explore` for all code discovery — definitions, callers, impact, flows and complete sets — before `grep`, `find`, `ls` or `cat`.
+- Ask `explore` once with the question: "who calls X" (callers), "what breaks if I change X" (impact), "how does a request reach Y" (flow), "list every X" (complete set) — do not split it into shell searches.
+- Trust an `explore` answer: do not re-verify the same result with `grep`, `find`, `read` or `bash cat` unless it reports a limit.
+- Use `bash` for builds, tests, Git and programs only — never `bash grep`, `bash find`, `bash cat`, `sed` or `awk` for discovery.
+- Use `read` only to inspect a range `explore` already identified.
+- If `explore` reports a limitation, narrow the query or scope once instead of repeating it.
+- Before answering, re-read the requested output format and verify it: complete set, sorted paths exactly as they exist in the repository, no typos.

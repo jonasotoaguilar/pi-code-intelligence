@@ -150,6 +150,27 @@ test("a selected playbook injects exactly one section equal to its prompt file",
   });
 });
 
+test("both playbooks stay compact with a negative rule, routing rules and a final-answer verification rule", () => {
+  const explore = readFileSync(resolve(PROMPT_DIR, "explore.md"), "utf8");
+  const unified = readFileSync(resolve(PROMPT_DIR, "unified.md"), "utf8");
+  for (const [name, text] of [["explore", explore], ["unified", unified]] as const) {
+    const bullets = text.split("\n").filter((line) => line.trimStart().startsWith("- "));
+    assert.ok(bullets.length > 0 && bullets.length <= 8, `${name} has 1..8 bullets (got ${bullets.length})`);
+    assert.ok(text.length < 1_500, `${name} stays compact (${text.length} bytes)`);
+    assert.match(text, /do not re-verify/i, `${name} keeps the trust/no-re-verify rule`);
+    assert.match(text, /before answering[^\n]*verify/i, `${name} verifies before answering`);
+    assert.match(text, /sorted/i, `${name} checks sorted paths`);
+    assert.match(text, /typo/i, `${name} checks typos`);
+  }
+  assert.match(unified, /search`? for all discovery/i);
+  assert.match(unified, /mode:\s*"text"[^\n]*literal/i);
+  assert.match(unified, /definitions[^\n]*symbol/i);
+  for (const mode of ["callers", "impact", "flow", "related"]) {
+    assert.match(unified, new RegExp(mode, "i"), `unified names ${mode}`);
+  }
+  assert.match(unified, /once/i);
+});
+
 test("the injected section is identical on every turn and never accumulates", () => {
   const fake = host();
   workflowPlaybookExtension(fake.pi as never);
