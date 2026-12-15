@@ -1,0 +1,192 @@
+# Auto-test module: transitive tests after an edit, and a test-result store
+
+Feature: a new module of the package (own layer over the structural engine, which is used read-only) that,
+after an edit or write, finds the tests that transitively depend on the changed symbols, runs them in the
+same hook, appends a short summary to the tool result with the detail stored for retrieval, and keeps a
+per-test result store so a later full-suite run can recycle unaffected passing tests while always re-running
+the rest. Status: **designed, not implemented**. Implementation starts only after the current refinement and
+its benchmarks are closed. Branch: to be created.
+
+Evidence and named sources: `docs/research/AUTO_TEST_MODULE_EVIDENCE.md` (local dossier, gitignored).
+
+## Specs
+
+**S1 — The hook.** An auto-test hook attached to our `edit` (and to `write`, if we own it or can hook it)
+that, after a file is edited or written, determines the affected tests and runs them immediately, so the
+turn sequence edit -> run tests becomes one step.
+
+**S2 — Transitive tests by symbol.** "un hook de auto test, que con una tool se obtengan los test transitivos por
+simbolo, o sea los test directo que usan esa funcion, y los test de las funciones que usan esas funcion, ahi
+habria que ver hasta cuantos niveles estos, porque podria extenderse mucho." Direct tests of the changed
+symbols plus tests of the symbols that transitively call them, bounded depth and bounded count.
+
+**S3 — Result in the tool output, detail in the store.** Append to the tool result something like
+"Transitive tests 13/14 PASSED, detail in <ref>" — short, English, deterministic. The full output is stored
+(DB, file, or the store chosen in the design below) and readable in part or in full through a tool.
+
+**S4 — TDD shape.** If the edited file is a test file, there are no transitive tests: run the changed/created
+tests themselves and report "Test changed 5/8 PASSED, detail in <ref>" (red is an expected first colour). If
+the write is a test file, run the whole file; if the write is a normal code file, obtain the transitive tests
+of every symbol in it.
+
+**S5 — Test engine discovery and granularity.** Detect the project's test engine/runner (once, cached, retried
+when it fails), run the affected tests, parse machine-readable results. Use per-symbol/test-name selection
+where the runner supports it; otherwise the file; decide with the measured startup cost whether symbol-level
+selection is faster than the full file.
+
+**S6 — Test-result store (the "test graph").** Every test executed by the hook or by bash is recorded with its
+outcome. When bash runs the full suite, only the tests affected by changes since their last recorded run are
+executed for real; unaffected passing tests recycle their recorded pass; **failures are always re-run**
+("los failed diria que si se reejecutaran siempre, los pass se reciclan resultados").
+
+**S7 — No test may ever be missed.** "no puede faltar ningun test nunca", "para no dar info erronea o algun
+falso positivo, o positivo falso". Soundness outranks savings: when the graph cannot prove that a test is
+unaffected, the test runs. Wide fallbacks and explicit invalidation are part of the design, not an apology.
+
+**S8 — Read-only over engines, gaps closed on our side.** "no modifiques repos ajenos. Sino que nuestra tool si lo
+usa que sume por cuenta propia lo que le falta." The structural engine is used through its public API; every
+missing capability (same-file tests, dynamic imports, doctests, test classification, runner adapters) is built
+in our layer (or an optional LSP sidecar), never by patching a foreign repository.
+
+**S9 — Schema and languages exhaustively covered.** Per-language test mapping through the structural engine's
+coverage and our own extractors; test runners and their selection granularity documented per language; a
+language with no runner adapter keeps the conservative fallback (whole suite) rather than a guess.
+
+**S10 — Measured before trusted.** A dedicated benchmark measures turns saved, wall time, tokens, and, above
+all, an oracle comparison: injected faults must never be missed by the selection, and a recycled pass must
+never hide a red test.
+
+## Design
+
+### Components (all inside the package, engine read-only)
+
+1. **Test inventory and classifier.** Enumerate test entities (file + runner test id + symbol node when the
+   runner id equals the function/method name). Our classifier extends the engine's path heuristics with:
+   runner-config discovery (so test dirs/globs come from the project's own config), same-file test scopes
+   (Rust `#[cfg(test)]`, Python doctests, in-file `describe` blocks), and coverage-derived records (see 4).
+2. **Impact resolver.** For a changed symbol: reverse edges through the engine's public API
+   (`getImpactRadius`, `getFileDependents`, `getNodesInFile`, content hashes from `sync`) plus our own
+   extractors for the verified gaps: literal dynamic imports, anonymous default exports/HOC-wrapped defaults,
+   Python doctests, unresolved re-export chains. Depth and count are bounded (configurable; default depth 4,
+   count 200); when the bound is hit or a construct is unresolved, **widen**: file level, then package/workspace
+   level.
+3. **Runner adapters.** One adapter per runner family: detection (config/lock files), test enumeration, selection
+   (file / test-name filter), invocation, machine-readable report parsing (JSON/JUnit), startup-cost probe.
+   Each adapter declares whether symbol-level selection is safe; otherwise file-level.
+4. **Result store.** SQLite (WAL) per workspace, content-addressed and env-scoped; schema below. Records every
+   run: source (hook or bash), command, filter (partial or complete), per-test outcome, dependency set,
+   env fingerprint. Recycling reads only from complete, unfiltered runs; missing records mean "affected".
+5. **Hook and rendering.** `edit` (and `write` if owned) runs the selection synchronously with a small time
+   budget; appends the S3 summary; stores detail behind a retrieval tool (`test_evidence`/existing recall
+   pattern) that returns a slice or the full text by ref. A test edited in TDD mode follows S4.
+6. **Bash full-suite interception (S6).** When a bash command looks like a project test run, our bash
+   replacement can (a) observe the runner command and record the complete-run results, and (b) optionally
+   narrow the executed set to changed+failed+unknown tests and report recycled counts. Narrowing is behind a
+   flag because it changes what runs; recording is always on for recognised test commands.
+
+### Soundness rules (never violate)
+
+- Recycle a **pass** only if: the row was written by a **complete, unfiltered** run; env fingerprint, dependency
+  hash set and test identity match the current state exactly; the test is hermetic (not marked external/flaky).
+- Always re-run: failures, errors, skips, flaky, new or changed tests, tests with no record, tests whose
+  dependency set is unknown/missing.
+- Widen to the whole suite on: test-runner config/global setup changes, lockfile/manifest changes, env-var
+  differences, dynamic/reflective boundaries, generated files, or any parse gap. Tracked-file globs are
+  configurable.
+- A partial-suite pass never becomes a full-suite pass. Coverage records grow per-test dependency sets; a
+  static graph is additive, never a downgrade of measured dependencies.
+- Store the dependency set per test with a content hash of every file (and env fingerprint); a change to any
+  dependency marks the test affected.
+
+### Minimal store schema (SQLite, WAL)
+
+```sql
+CREATE TABLE schema_meta(version INTEGER NOT NULL);
+CREATE TABLE env(env_id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL); -- toolchain, runner+args, config, lockfile, env-var hashes
+CREATE TABLE file(path TEXT PRIMARY KEY, content_hash TEXT NOT NULL); -- SHA-256 of bytes
+CREATE TABLE depset(depset_id INTEGER PRIMARY KEY, env_id INTEGER NOT NULL, digest TEXT NOT NULL, deps BLOB NOT NULL); -- sorted path:hash list
+CREATE TABLE test(test_id INTEGER PRIMARY KEY, file_path TEXT NOT NULL, runner_id TEXT NOT NULL, symbol TEXT, UNIQUE(file_path, runner_id));
+CREATE TABLE result(test_id INTEGER NOT NULL, env_id INTEGER NOT NULL, depset_id INTEGER NOT NULL, status TEXT NOT NULL, duration_ms INTEGER, run_id INTEGER NOT NULL, PRIMARY KEY(test_id, env_id, depset_id));
+CREATE TABLE run(run_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, command TEXT NOT NULL, complete BOOLEAN NOT NULL, filter TEXT, started_at INTEGER, finished_at INTEGER, fingerprint TEXT NOT NULL);
+```
+Size: 10k tests x ~20 deps with depset dedup lives in single-digit MB; SQLite with LRU by last use; JSON only
+for export. WAL, `schema_version` bumps drop and rebuild.
+
+### Per-language runner capability (selection granularity)
+
+| Language | Runner | Selection | Structured output | MVP |
+|---|---|---|---|---|
+| TS/JS | Vitest, Jest | file, test-name regex, related (static) | JSON, JUnit | 1 |
+| Python | pytest | file/node id, `-k`, junit-xml | XML | 2 |
+| Go | go test | package/file, `-run` regex | `-json` | 3 |
+| Rust | cargo test / nextest | substring, `--exact`, filtersets | JUnit (nextest), listing JSON | 4 |
+| Java/Kotlin | Gradle/Maven | class/method filters | JUnit XML | later |
+| C# | dotnet test | `--filter` | TRX | later |
+| PHP / Ruby | PHPUnit / RSpec | name filter / file:line | JUnit / JSON | later |
+| C/C++ | CTest/GTest | name regex / gtest_filter | JUnit/XML | last |
+
+Test names not matching symbols select by file (safe) rather than by name.
+
+### Known gaps of the structural engine and how we close them (S8)
+
+| Gap (verified in the engine's source) | Our closure |
+|---|---|
+| `affected` is file-level only; same-file tests excluded | Own symbol-level traversal + same-file test classifier |
+| Test detection by path regex only, configs ignored | Own classifier driven by runner config |
+| Anonymous default export/HOC, dynamic `import(expr)`/`require(expr)` | Own extractor + conservative widening when unresolved |
+| Python doctests not extracted | Own doctest scanner |
+| No per-symbol test mapping, no combined API | Own resolver composing the engine's public API |
+| No type/LSP precision | Optional LSP sidecar for languages where static precision proves insufficient |
+
+### Verification and benchmark plan (S10)
+
+Prototype oracle on this repository first, then a dedicated suite for the module:
+1. Build the static graph; run the full suite once as oracle (per-test outcomes + timings).
+2. Apply a fixed mutation set: edit an exported symbol; edit an indirect dependency; edit a file read only via
+   `fs` by a test (e.g. a contracts document); edit a test file; edit config/lockfile; add a dynamic-import
+   fixture. Compare selected tests with the oracle's affected set; inject one fault per mutation and require
+   **zero escaped failures**.
+3. Run the full suite with pass-recycling: confirm only unaffected passes recycle; force one failure and one
+   flaky pass and confirm both re-run; change env/lockfile/config and confirm full invalidation.
+4. Report: recall of affected tests, escaped faults (must be 0), over-selection ratio, wall-clock saved,
+   turns saved (edit+test in one turn), tokens.
+
+A benchmark suite `autotest` (fixtures with real runners per MVP language, tasks that edit code and expect the
+hook to report the right tests) follows the same pattern as the existing agent suites, with the oracle
+mutation test as its correctness gate.
+
+## Tasks (after the current refinement closes)
+
+| ID | Task | Specs |
+|---|---|---|
+| A1 | Store schema + env fingerprint + invalidation rules (pure, tested) | S6, S7 |
+| A2 | Test inventory/classifier over engine API + own gap extractors | S2, S8, S9 |
+| A3 | Impact resolver with bounded depth and widening fallbacks | S2, S7 |
+| A4 | Runner adapters MVP: Vitest/Jest, pytest, go test, cargo/nextest | S5, S9 |
+| A5 | Hook in `edit`/`write`: run selection, append summary, store detail | S1, S3, S4 |
+| A6 | Retrieval tool for stored detail | S3 |
+| A7 | Bash test-run observation + conservative recycling behind a flag | S6, S7 |
+| A8 | Oracle mutation test + `autotest` benchmark suite | S10 |
+
+## Log
+
+**L1** (verbatim, 2026-12-15): "Otra idea que tenia era un hook de auto test, que con una tool se obtengan los test
+transitivos por simbolo, o sea los test directo que usan esa funcion, y los test de las funciones que usan esas
+funcion, ahi habria que ver hasta cuantos niveles estos, porque podria extenderse mucho. ... Bueno pero el
+proposito de esa tool es para el testing automatico con o sin TDD, que al escribir/editar un archivo tras el
+edit se obtengan los test transitivos y se ejectuen ahi mismo, y se sumen al output de la tool algo como "test
+transitivos asociados 13/14 PASSED. detalle en xxx" ... Asi lo que hacemos es ahorrar un turno o paso, que
+normalmente es edita -> ejecuta test) ahora seria solo 1 ... En TDD se crean los test primero, por lo que
+habria que distinguir igual los simbolos de test ... Test changed 5/8 PASSED, detalle en xxx ... Otro detalle
+para esto es que debe reconocer el motor de testing del proyecto para ejecutarlo y guardarlo ... Otra idea de
+esto mismo seria como un grafo o registro de testing ... los failed diria que si se reejecutaran siempre, los
+pass se reciclan resultados ... no puede faltar ningun test nunca ... Nose que piensas de la idea, creo que
+es potente pero requiere un muy buen disenado ... lo dejaria todo investigado, documentado y disenado pero lo
+implementaria o comenzaria a implementar tras terminar todo el refinamiento actual que llevamos".
+
+**L2** (verbatim): "Con parchear codegraph porciacsso no me refería a modiviarlo, no modifiques reposo
+ajenos. Sino que nueyra tool si lo usa que sume por cuenta propia lo que le falta."
+
+**L3** (verbatim): "pero como dioje ahora analiosas, invesitga y disenas y documentas, se emepzara a construir
+luego, primero prioridad terminar lo actual, sus benchmarts y dejarlo de verdad fino, que sea efectivo
+realmente se obtenga esa ganancia que buscamos".
