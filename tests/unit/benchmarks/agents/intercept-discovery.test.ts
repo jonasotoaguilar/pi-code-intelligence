@@ -10,6 +10,7 @@ import {
   MAX_INTERCEPT_BLOCK_BYTES,
   MAX_INTERCEPT_SYMBOLS,
   interceptDiscoveryExtension,
+  simpleDiscoveryCommand,
   type InterceptDiscoveryDeps,
 } from "../../../../benchmarks/agents/extensions/intercept-discovery.ts";
 
@@ -250,7 +251,7 @@ test("registers no tool, no prompt and no message, and only handles tool_result"
   assert.equal(fake.handlers.has("before_agent_start"), false);
 });
 
-test("non-discovery tools and compound or build/test/git bash calls are untouched", async () => {
+test("non-discovery tools and build/test/git bash calls are untouched", async () => {
   let retrievals = 0;
   const fake = host({
     resolveWorkspace: async () => resolved(),
@@ -264,13 +265,13 @@ test("non-discovery tools and compound or build/test/git bash calls are untouche
     event("read", { path: "src/session.ts" }, "export function refreshSession() {}", { details: { lines: 1 } }),
     event("write", { path: "src/session.ts", content: "x" }, "ok"),
     event("edit", { path: "src/session.ts" }, "ok"),
-    event("bash", { command: "npm test" }, "tests failed"),
-    event("bash", { command: "git status" }, "nothing to commit"),
-    event("bash", { command: "node scripts/build.ts" }, "built"),
-    event("bash", { command: "grep refreshSession src && npm test" }, "compound"),
-    event("bash", { command: "cd src && grep -rn refreshSession ." }, "compound cd"),
-    event("bash", { command: "grep -rn refreshSession src | head" }, "pipeline"),
+    event("bash", { command: "npm test" }, "tests failed refreshSession"),
+    event("bash", { command: "git status" }, "nothing to commit refreshSession"),
+    event("bash", { command: "git diff" }, "diff refreshSession"),
+    event("bash", { command: "git status --short && npm test" }, "compound non-discovery"),
+    event("bash", { command: "node scripts/build.ts" }, "built refreshSession"),
     event("bash", { command: "echo grep refreshSession" }, "echo grep"),
+    event("bash", { command: "cat build.log" }, "export function refreshSession() {}"),
   ];
 
   for (const payload of cases) {
@@ -282,6 +283,120 @@ test("non-discovery tools and compound or build/test/git bash calls are untouche
     assert.deepEqual(outcome.applied, payload);
   }
   assert.equal(retrievals, 0);
+});
+
+test("compound shell commands are split and discovery segments are augmented and bounded", async () => {
+  const queries: string[] = [];
+  const fake = host({
+    resolveWorkspace: async () => resolved(),
+    retrieve: async (request) => {
+      queries.push(request.query);
+      return foundFor(request.query);
+    },
+  });
+
+  const cases: ReadonlyArray<readonly [ToolResultLike, RegExp]> = [
+    [event("bash", { command: 'cd /x && rg -n "searchSymbol" src' }, "src/a.ts:4:match"), /searchSymbol/],
+    [event("bash", { command: "rg foo src | head -20" }, "src/a.ts:1:foo()"), /foo/],
+    [event("bash", { command: "git status --short && ls" }, "M src/session.ts\nrefreshSession.ts"), /refreshSession/],
+    [
+      event("bash", { command: "grep -rn refreshSession src && npm test" }, "src/session.ts:4:refreshSession()"),
+      /refreshSession/,
+    ],
+    [
+      event("bash", { command: "FOO=bar rg -n refreshSession src" }, "src/session.ts:4:refreshSession()"),
+      /refreshSession/,
+    ],
+    [
+      event("bash", { command: "cd src; grep -rn refreshSession ." }, "src/session.ts:4:refreshSession()"),
+      /refreshSession/,
+    ],
+    [
+      event("bash", { command: "find src -name 'refreshSession.ts' | head -5" }, "src/refreshSession.ts"),
+      /refreshSession/,
+    ],
+  ];
+
+  for (const [payload, expected] of cases) {
+    const outcome = await fake.emit(payload);
+    assert.equal(outcome.modified, true, `${payload.toolName} ${JSON.stringify(payload.input)}`);
+    const block = appendedText(outcome.applied, payload.content.length);
+    assert.match(block, /\[structural context for /);
+    assert.match(block, expected, `${payload.toolName} ${JSON.stringify(payload.input)}`);
+    assert.match(block, /\[end structural context\]$/);
+    assert.ok(
+      Buffer.byteLength(block, "utf8") <= MAX_INTERCEPT_BLOCK_BYTES,
+      `appended bytes bounded for ${JSON.stringify(payload.input)}`,
+    );
+  }
+  assert.ok(queries.some((query) => query === "searchSymbol"), "the cd && rg segment contributes its pattern");
+});
+
+test("quoted regex patterns in discovery commands are not treated as identifiers", async () => {
+  let retrievals = 0;
+  const fake = host({
+    resolveWorkspace: async () => resolved(),
+    retrieve: async () => {
+      retrievals += 1;
+      return foundFor("refreshSession");
+    },
+  });
+  const cases: ToolResultLike[] = [
+    event("bash", { command: 'rg -n "foo|bar" src' }, "src/a.ts:1:x"),
+    event("bash", { command: "rg -n 'foo.*bar' src" }, "src/a.ts:2:x"),
+    event("bash", { command: "sed -n 's/foo/bar/g' src/a.ts" }, "src/a.ts:3:x"),
+  ];
+  for (const payload of cases) {
+    const outcome = await fake.emit(payload);
+    assert.equal(outcome.modified, false, `${JSON.stringify(payload.input)}`);
+  }
+  assert.equal(retrievals, 0);
+});
+
+test("heredoc and complex or unbalanced shell quoting fall back without detection", async () => {
+  let retrievals = 0;
+  const fake = host({
+    resolveWorkspace: async () => resolved(),
+    retrieve: async () => {
+      retrievals += 1;
+      return foundFor("refreshSession");
+    },
+  });
+  const cases: ToolResultLike[] = [
+    event("bash", { command: "cat <<'EOF'\nrefreshSession\nEOF" }, "export function refreshSession() {}"),
+    event("bash", { command: "cat <<EOF\nrg refreshSession src\nEOF" }, "refreshSession"),
+    event("bash", { command: 'rg "unterminated refreshSession src' }, "refreshSession"),
+    event("bash", { command: "rg refreshSession src | `echo head`" }, "refreshSession"),
+    event("bash", { command: 'rg refreshSession "$(printf src"' }, "refreshSession"),
+  ];
+  for (const payload of cases) {
+    const outcome = await fake.emit(payload);
+    assert.equal(outcome.modified, false, `${JSON.stringify(payload.input)}`);
+  }
+  assert.equal(retrievals, 0);
+});
+
+test("pure detection extracts the discovery segment from real-census compound commands", () => {
+  assert.deepEqual(simpleDiscoveryCommand('cd /x && rg -n "searchSymbol" src'), {
+    name: "rg",
+    args: ["-n", "searchSymbol", "src"],
+  });
+  assert.deepEqual(simpleDiscoveryCommand("git status --short && ls"), { name: "ls", args: [] });
+  assert.deepEqual(simpleDiscoveryCommand("NODE_ENV=test command grep -n refreshSession src | head -20"), {
+    name: "grep",
+    args: ["-n", "refreshSession", "src"],
+  });
+  assert.deepEqual(simpleDiscoveryCommand("cd /x; /usr/bin/rg foo src"), { name: "rg", args: ["foo", "src"] });
+  for (const command of [
+    "npm test",
+    "git diff",
+    "node scripts/build.ts",
+    "echo rg foo",
+    "cat build.log",
+    "cat <<'EOF'\nrg foo src\nEOF",
+  ]) {
+    assert.equal(simpleDiscoveryCommand(command), undefined, command);
+  }
 });
 
 test("a grep discovery result keeps every original byte and appends structural context", async () => {

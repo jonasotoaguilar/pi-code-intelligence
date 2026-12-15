@@ -1,13 +1,14 @@
 /**
  * Arm I's transparent discovery interception: no new tool, no prompt and no replacement payload.
  *
- * One `tool_result` handler observes the bare native surface. Only a simple discovery call — the
- * native `grep`, `find` or `ls` tools, or one simple shell command whose word is grep/rg/find/cat/
- * sed/ls — is considered; every other call is returned untouched. For a discovery call the handler
- * extracts at most two identifier candidates from the arguments and matched lines, asks the
- * package's structural retrieval (the same providers and `retrieveExploration` pipeline `explore`
- * uses) for definition, callers and test evidence, and appends one compact delimited block after
- * the host's bytes. It never replaces, rewrites or reorders the host's content, never changes
+ * One `tool_result` handler observes the bare native surface. Only a discovery call — the native
+ * `grep`, `find` or `ls` tools, or the discovery segments of a shell command (grep/rg/find/cat/
+ * sed/ls, split on unquoted shell operators; complex quoting falls back to no detection) — is
+ * considered; every other call is returned untouched. For a discovery call the handler extracts
+ * at most two identifier candidates from the arguments and matched lines, asks the package's
+ * structural retrieval (the same providers and `retrieveExploration` pipeline `explore` uses) for
+ * definition, callers and test evidence, and appends one compact delimited block after the host's
+ * bytes. It never replaces, rewrites or reorders the host's content, never changes
  * details/isError, and falls back to leaving the result unchanged when no identifier is found or
  * the lookup is unavailable, fails or exceeds its hard timeout.
  */
@@ -42,6 +43,9 @@ const SHELL_DISCOVERY_COMMANDS: ReadonlySet<string> = new Set([
   "sed",
   "ls",
 ]);
+const SOURCE_PATH_EXTENSIONS =
+  /\.(?:[cm]?[jt]sx?|pyi?|rs|go|java|kts?|rb|php|c|cc|cpp|cxx|h|hpp|cs|swift|scala|sql|vue|svelte|proto|graphql|gql|sh|bash|zsh)$/i;
+const SOURCE_DIRECTORY = /(?:^|\/)(?:src|lib|app|packages|tests?|include)\//;
 const MAX_SCAN_LINES = 80;
 const MAX_SCAN_CHARS = 16_000;
 const MAX_ITEMS_PER_GROUP = 4;
@@ -182,94 +186,314 @@ interface SimpleCommand {
   readonly args: readonly string[];
 }
 
-/** Split one shell command while rejecting anything compound or substituted. */
-function tokenizeSimpleCommand(command: string): { readonly tokens: readonly string[]; readonly compound: boolean } {
-  const tokens: string[] = [];
-  let current = "";
+function basenameOf(word: string): string {
+  const slash = word.lastIndexOf("/");
+  return slash === -1 ? word : word.slice(slash + 1);
+}
+
+/**
+ * Skip one `$(...)` command substitution safely, respecting nested quotes and parentheses.
+ * `undefined` means the substitution is unbalanced or uses backticks, so the caller falls back.
+ */
+function skipCommandSubstitution(command: string, start: number): number | undefined {
+  let index = start + 2;
+  let depth = 1;
   let quote: "'" | '"' | undefined;
   let escaped = false;
-  let compound = false;
-
-  const push = (): void => {
-    if (current.length > 0) {
-      tokens.push(current);
-      current = "";
+  while (index < command.length) {
+    const char = command[index] ?? "";
+    if (escaped) {
+      escaped = false;
+      index += 1;
+      continue;
     }
+    if (quote === "'") {
+      if (char === "'") {
+        quote = undefined;
+      }
+      index += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === "\\") {
+        escaped = true;
+      } else if (char === '"') {
+        quote = undefined;
+      }
+      index += 1;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      index += 1;
+      continue;
+    }
+    if (char === "`") {
+      return undefined;
+    }
+    if (char === "$" && command[index + 1] === "(") {
+      depth += 1;
+      index += 2;
+      continue;
+    }
+    if (char === "(") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ")") {
+      depth -= 1;
+      index += 1;
+      if (depth === 0) {
+        return index;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return undefined;
+}
+
+/**
+ * Split a shell command on unquoted `&&`, `||`, `;`, `|`, `&`, newlines and grouping parentheses,
+ * removing quotes and redirects. Returns `undefined` for heredocs, backticks, process substitution
+ * or unbalanced quoting so callers can fall back to no detection instead of misreading a command.
+ */
+function parseShellSegments(command: string): readonly (readonly string[])[] | undefined {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let hasCurrent = false;
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  let dropNextToken = false;
+
+  const pushToken = (): void => {
+    if (!hasCurrent) {
+      return;
+    }
+    if (dropNextToken) {
+      dropNextToken = false;
+    } else {
+      tokens.push(current);
+    }
+    current = "";
+    hasCurrent = false;
+  };
+
+  const pushSegment = (): void => {
+    pushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+    dropNextToken = false;
   };
 
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index] ?? "";
     if (escaped) {
-      current += char;
       escaped = false;
+      if (char === "\n" || char === "\r") {
+        continue;
+      }
+      current += char;
+      hasCurrent = true;
       continue;
     }
-    if (char === "\\" && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote !== undefined) {
-      if (char === quote) {
+    if (quote === "'") {
+      if (char === "'") {
         quote = undefined;
       } else {
         current += char;
+        hasCurrent = true;
       }
+      continue;
+    }
+    if (quote === '"') {
+      if (char === "\\") {
+        const next = command[index + 1] ?? "";
+        if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n" || next === "\r") {
+          escaped = true;
+        } else {
+          current += char;
+          hasCurrent = true;
+        }
+        continue;
+      }
+      if (char === '"') {
+        quote = undefined;
+        continue;
+      }
+      if (char === "`") {
+        return undefined;
+      }
+      if (char === "$" && command[index + 1] === "(") {
+        const next = skipCommandSubstitution(command, index);
+        if (next === undefined) {
+          return undefined;
+        }
+        current += "$()";
+        hasCurrent = true;
+        index = next - 1;
+        continue;
+      }
+      current += char;
+      hasCurrent = true;
+      continue;
+    }
+
+    if (char === "\\") {
+      escaped = true;
       continue;
     }
     if (char === "'" || char === '"') {
       quote = char;
+      hasCurrent = true;
       continue;
     }
-    if (
-      char === "\n" ||
-      char === "\r" ||
-      char === ";" ||
-      char === "|" ||
-      char === "&" ||
-      char === "`" ||
-      char === "(" ||
-      char === ")"
-    ) {
-      compound = true;
-      break;
+    if (char === "`") {
+      return undefined;
     }
     if (char === "$" && command[index + 1] === "(") {
-      compound = true;
-      break;
+      const next = skipCommandSubstitution(command, index);
+      if (next === undefined) {
+        return undefined;
+      }
+      current += "$()";
+      hasCurrent = true;
+      index = next - 1;
+      continue;
+    }
+    if (char === "\n" || char === "\r" || char === ";") {
+      pushSegment();
+      continue;
+    }
+    if (char === "|") {
+      if (command[index + 1] === "|") {
+        index += 1;
+      }
+      pushSegment();
+      continue;
+    }
+    if (char === "&") {
+      if (command[index + 1] === "&") {
+        index += 1;
+        pushSegment();
+        continue;
+      }
+      if (command[index + 1] === ">") {
+        pushToken();
+        index += 1;
+        if (command[index + 1] === ">") {
+          index += 1;
+        }
+        dropNextToken = true;
+        continue;
+      }
+      pushSegment();
+      continue;
+    }
+    if (char === "(" || char === ")") {
+      pushSegment();
+      continue;
+    }
+    if (char === "<" || char === ">") {
+      if (command[index + 1] === "<" || command[index + 1] === "(") {
+        return undefined;
+      }
+      if (hasCurrent && /^\d+$/.test(current)) {
+        current = "";
+        hasCurrent = false;
+      } else {
+        pushToken();
+      }
+      let next = index + 1;
+      while (next < command.length && (command[next] === ">" || command[next] === "<")) {
+        next += 1;
+      }
+      if (command[next] === "&") {
+        next += 1;
+      }
+      index = next - 1;
+      dropNextToken = true;
+      continue;
     }
     if (/\s/.test(char)) {
-      push();
+      pushToken();
       continue;
     }
     current += char;
+    hasCurrent = true;
   }
-  push();
-  return { tokens, compound };
+  if (escaped || quote !== undefined) {
+    return undefined;
+  }
+  pushSegment();
+  return segments;
+}
+
+function isSourcePath(arg: string): boolean {
+  if (arg.length === 0 || arg.startsWith("-") || arg === "$()") {
+    return false;
+  }
+  const cleaned = arg.replace(/[),:]+$/, "");
+  return SOURCE_PATH_EXTENSIONS.test(cleaned) || SOURCE_DIRECTORY.test(cleaned);
+}
+
+function discoveryCommands(command: string): readonly SimpleCommand[] {
+  const segments = parseShellSegments(command);
+  if (segments === undefined) {
+    return [];
+  }
+  const commands: SimpleCommand[] = [];
+  for (const tokens of segments) {
+    let index = 0;
+    while (index < tokens.length) {
+      const raw = tokens[index] ?? "";
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
+        index += 1;
+        continue;
+      }
+      if (basenameOf(raw) === "command") {
+        const next = tokens[index + 1];
+        if (next === undefined || next.startsWith("-")) {
+          index = tokens.length;
+          break;
+        }
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    const raw = tokens[index];
+    if (raw === undefined) {
+      continue;
+    }
+    const name = basenameOf(raw);
+    if (!SHELL_DISCOVERY_COMMANDS.has(name)) {
+      continue;
+    }
+    const args = tokens.slice(index + 1);
+    if (name === "cat" && !args.some(isSourcePath)) {
+      continue;
+    }
+    commands.push({ name, args });
+  }
+  return commands;
 }
 
 /**
- * The simple discovery command a bash call runs, or `undefined` for compounds, pipelines,
- * redirects that mix commands, wrapper words, builds, tests and git.
+ * The first discovery command a shell command runs, including inside compound commands, or
+ * `undefined` for builds, tests, git and commands whose quoting falls back to no detection.
  */
 export function simpleDiscoveryCommand(command: string): SimpleCommand | undefined {
-  const { tokens, compound } = tokenizeSimpleCommand(command);
-  if (compound || tokens.length === 0) {
-    return undefined;
-  }
-  let index = 0;
-  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? "")) {
-    index += 1;
-  }
-  const raw = tokens[index];
-  if (raw === undefined) {
-    return undefined;
-  }
-  const slash = raw.lastIndexOf("/");
-  const name = slash === -1 ? raw : raw.slice(slash + 1);
-  if (!SHELL_DISCOVERY_COMMANDS.has(name)) {
-    return undefined;
-  }
-  return { name, args: tokens.slice(index + 1) };
+  return discoveryCommands(command)[0];
 }
 
 function isCandidate(term: string): boolean {
@@ -349,6 +573,12 @@ const GREP_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
   "--type-not",
 ]);
 
+function addPattern(map: Map<string, WeightedTerm>, order: OrderRef, pattern: string, weight: number): void {
+  if (IDENTIFIER.test(pattern)) {
+    addTerm(map, order, pattern, weight);
+  }
+}
+
 function addGrepArgs(map: Map<string, WeightedTerm>, order: OrderRef, args: readonly string[]): void {
   let pattern: string | undefined;
   const positional: string[] = [];
@@ -384,7 +614,7 @@ function addGrepArgs(map: Map<string, WeightedTerm>, order: OrderRef, args: read
     pattern = positional.shift();
   }
   if (pattern !== undefined) {
-    addText(map, order, pattern, 100);
+    addPattern(map, order, pattern, 100);
   }
   for (const value of positional) {
     addText(map, order, value, 5);
@@ -426,7 +656,7 @@ function addSedArgs(map: Map<string, WeightedTerm>, order: OrderRef, args: reado
     script = positional.shift();
   }
   if (script !== undefined) {
-    addText(map, order, script, 100);
+    addPattern(map, order, script, 100);
   }
   for (const value of positional) {
     addText(map, order, value, 5);
@@ -465,6 +695,13 @@ function addShellArgs(map: Map<string, WeightedTerm>, order: OrderRef, command: 
     case "find":
       addFindArgs(map, order, command.args);
       return;
+    case "cat":
+      for (const arg of command.args) {
+        if (isSourcePath(arg)) {
+          addText(map, order, arg, 10);
+        }
+      }
+      return;
     default:
       for (const arg of command.args) {
         if (!arg.startsWith("-")) {
@@ -474,15 +711,15 @@ function addShellArgs(map: Map<string, WeightedTerm>, order: OrderRef, command: 
   }
 }
 
-function discoveryEvent(toolName: string, input: Record<string, unknown> | undefined): SimpleCommand | undefined {
+function discoveryEvents(toolName: string, input: Record<string, unknown> | undefined): readonly SimpleCommand[] {
   if (NATIVE_DISCOVERY_TOOLS.has(toolName)) {
-    return { name: toolName, args: [] };
+    return [{ name: toolName, args: [] }];
   }
   if (toolName !== "bash") {
-    return undefined;
+    return [];
   }
   const command = input?.["command"];
-  return typeof command === "string" ? simpleDiscoveryCommand(command) : undefined;
+  return typeof command === "string" ? discoveryCommands(command) : [];
 }
 
 function contentText(content: readonly unknown[] | undefined): string {
@@ -513,8 +750,8 @@ export function extractDiscoveryIdentifiers(
   content: readonly unknown[] | undefined,
   maxSymbols: number = MAX_INTERCEPT_SYMBOLS,
 ): readonly string[] {
-  const discovery = discoveryEvent(toolName, input);
-  if (discovery === undefined) {
+  const discoveries = discoveryEvents(toolName, input);
+  if (discoveries.length === 0) {
     return [];
   }
   const map = new Map<string, WeightedTerm>();
@@ -546,7 +783,9 @@ export function extractDiscoveryIdentifiers(
       addText(map, order, path, 5);
     }
   } else {
-    addShellArgs(map, order, discovery);
+    for (const discovery of discoveries) {
+      addShellArgs(map, order, discovery);
+    }
   }
 
   const lines = contentText(content).split(/\r?\n/).slice(0, MAX_SCAN_LINES);
