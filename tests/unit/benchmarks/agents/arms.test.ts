@@ -11,6 +11,8 @@ import {
   ARMS,
   CODEGRAPH_EXTENSION_ENV,
   CONVENTIONAL_CODEGRAPH_TOOLS,
+  K_ARMS,
+  PROMPT_ARMS,
   REPLACEMENT_ARMS,
   armById,
   armExtensionPaths,
@@ -25,6 +27,7 @@ import {
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 const NATIVE = ["read", "write", "edit", "bash", "find", "grep", "ls"];
+const STANDARD_TOOLS = [...NATIVE, "codemode"];
 
 test("there are exactly four arms in gate order", () => {
   assert.deepEqual(
@@ -40,7 +43,7 @@ test("arm A is native Pi: no extension, no gate feature, native tools only", () 
   const arm = armById("A");
   assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
   assert.deepEqual(arm.extensions, []);
-  assert.deepEqual([...arm.tools].sort(), [...NATIVE].sort());
+  assert.deepEqual([...arm.tools].sort(), [...STANDARD_TOOLS].sort());
   assert.equal(arm.externalProvider, undefined);
   assert.deepEqual(arm.backendTools, []);
 });
@@ -57,7 +60,7 @@ test("arm B adds only the conventional CodeGraph tools, provided by an external 
   }
   assert.equal(arm.tools.includes("explore"), false);
   assert.equal(arm.tools.includes("recall"), false);
-  for (const name of NATIVE) {
+  for (const name of STANDARD_TOOLS) {
     assert.ok(arm.tools.includes(name), name);
   }
   assert.ok((arm.externalProvider?.requirement ?? "").length > 0);
@@ -70,7 +73,7 @@ test("arm C turns on explore only, through this package's extension", () => {
   assert.ok(arm.tools.includes("explore"));
   assert.equal(arm.tools.includes("recall"), false);
   assert.deepEqual(arm.backendTools, ["explore"]);
-  for (const name of NATIVE) {
+  for (const name of STANDARD_TOOLS) {
     assert.ok(arm.tools.includes(name), name);
   }
 });
@@ -82,6 +85,13 @@ test("arm D is arm C plus recall and output shaping", () => {
   assert.ok(arm.tools.includes("explore"));
   assert.ok(arm.tools.includes("recall"));
   assert.deepEqual([...arm.backendTools].sort(), ["explore", "recall"]);
+});
+
+test("every arm declares codemode as part of the standard harness tool surface", () => {
+  const arms = [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS];
+  for (const arm of arms) {
+    assert.ok(arm.tools.includes("codemode"), `${arm.id} declares codemode`);
+  }
 });
 
 test("the replacement arm measures this package's same-name surface, not arm A's native tools", () => {

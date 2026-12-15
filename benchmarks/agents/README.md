@@ -62,6 +62,12 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore` | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
+Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
+`read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard
+harness tool (built in, with `defaultActive: false`), so declaring it in every arm keeps the
+comparison on the same tool surface and gives the baseline the same capabilities as the treatment.
+`--tools` replaces Pi's default selection, and naming `codemode` enables it explicitly.
+
 Arm B needs a Pi extension that wraps the installed `codegraph` CLI and registers those three
 tool names. The benchmark's own one lives in this repository as
 `benchmarks/agents/extensions/codegraph-tools.ts`; nothing is installed, downloaded or vendored.

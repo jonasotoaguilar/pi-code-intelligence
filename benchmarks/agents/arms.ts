@@ -30,7 +30,7 @@ export const CONVENTIONAL_CODEGRAPH_TOOLS = [
   "codegraph_impact",
 ] as const;
 
-const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls"] as const;
+const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls", "codemode"] as const;
 const PACKAGE_EXTENSION = "extensions/index.ts";
 
 const NATIVE: ArmDefinition = {

@@ -201,6 +201,7 @@ test("writes one result per cell and wires each arm's extension flags and tool s
     assert.ok((args[args.indexOf("--agent-dir") + 1] ?? "").endsWith("/agent"), arm.id);
 
     const tools = args[args.indexOf("--tools") + 1] ?? "";
+    assert.equal(tools.split(",").includes("codemode"), true, `${arm.id} passes codemode`);
     assert.equal(tools.split(",").includes("explore"), arm.features.explore, `${arm.id} explore tool`);
     assert.equal(tools.split(",").includes("recall"), arm.features.recall, `${arm.id} recall tool`);
 
