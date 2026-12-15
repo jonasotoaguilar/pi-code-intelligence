@@ -53,8 +53,8 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 12 | workdir + fresh-shell guideline | bash `workdir` parameter | cd first token 68 -> 12 (repos), 59 -> 12 (scale); bash 125 vs 149; repos cost -0.3%, tokens +8.4%; scale tokens +19.9% | keep (behaviour), flag tokens |
 | 13 | never-cd guideline + new report | prompt hardening + paired stats | scale 46 vs 52, McNemar p=0.146, turns +0.57 CI [0.27,0.90], tokens +4,240 CI [2,206,6,793]; repos 28 vs 27, p=1.0, tokens +6,660 CI [1,960,11,497]; cd 21/18 | keep guidance; report reveals token regression |
 | 14 | payload 767 B + bounded enrichment + bench validity | schemas/prompts trimmed, grep 20/2/1, caps x2, floor, partial | scale 59 vs 60 p=1, turns +0.53 CI [0.32,0.85], tokens +4,163 CI [2,416,6,019], cost/pass 0.00162 vs 0.00142; repos 36 vs 35 p=1, turns -0.03 CI [-0.36,0.36], tokens -4,685 CI [-22,320,7,052], cost/pass 0.00256 vs 0.00270 | keep (repos at parity, R cheaper per success) |
-| 15 | parallel-call hint in the loadout line | "(parallel when independent)" | scale partial: 48 vs 50, turns +36 on 100 cells, tokens +30% | revert if final confirms |
-| 16 | codemode in every arm + explore text rewrite | standard tool surface + explore triggers/example | pending |
+| 15 | parallel-call hint in the loadout line | "(parallel when independent)" | scale A 60 vs R 58, turns +0.57 CI [0.17,0.92], tokens +5,067 CI [2,352,7,612]; repos (codemode active) A 35 vs R 39, p=0.125 | reverted |
+| 16 | codemode in every arm, explore text (not in A/R), hint reverted | standard surface | scale A 60 vs R 59, turns +0.62, tokens +4,926; repos A 39 vs R 37, p=0.5; A used codemode 31x vs 15x (mostly tool discovery scripts) | keep codemode; R gap is payload + turns |
 
 ## What the ledger already says
 
