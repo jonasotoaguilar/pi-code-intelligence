@@ -60,6 +60,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 19 | mechanisms: unified search `U`, playbook `W`, combined `UW`, alias find `F` | arch, 108 cells | A/R/U/F/W 18/18, UW 16/18; playbook moved selection (W explore 20, UW search 59); W turns +0.61, tokens +18.7k vs A; U 18/18 cost/pass $0.00355 best; F 0 calls, tokens +12.2k vs R | playbook is the first selection lever but needs adjustment; U promising at parity; F dropped |
 | 20 | hard suite (vuln audit, fix, nest/vitest renames) with A,R,U,W,UW,F | 72 cells | all arms 12/12 full score; U 48 turns/325k ~ A 48/319k, cost/pass $0.00185 vs R $0.00291; R +1.92 turns and +24.6k tokens vs A; W +19.4k tokens | U holds on hard while R regresses; test U on repos next |
 | 21 | unified search `U` on real repos | repos A vs R vs U, 117 cells | all 35/39 pass; U cost/pass $0.00223 best (R $0.00241, A $0.00247); U tokens -5.5k vs R significant; search 29 calls (text 21, path 5, symbol 2, auto 1) | keep U as candidate; adjust playbook/search/nudge next |
+| 22 | lean playbook W/UW, adjusted search U, drift nudge N | arch, 90 cells | A/U/W/N 18/18, UW 15/18; W 21 explore calls, UW 97 search calls but +17.6k tokens and 3 fails; N turns 95, tokens 1.22M (lowest), cost/pass $0.00374 vs A $0.00358; U parity | playbook still costs and now breaks answers; nudge mild positive; U stable; next transparent interception arm I |
 
 ## What the ledger already says
 
