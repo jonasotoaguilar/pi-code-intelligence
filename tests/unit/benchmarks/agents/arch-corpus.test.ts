@@ -12,6 +12,8 @@ import {
   NEST_EXECUTION_CONTEXT_HOST_CALLERS,
   NEST_HELPERS_AFFECTED,
   NEST_HELPERS_UNAFFECTED,
+  VITEST_FLOW,
+  VITEST_STRINGIFY_CALLERS,
 } from "../../../../benchmarks/agents/corpus/arch/tasks.ts";
 import {
   cachedRepo,
@@ -19,8 +21,11 @@ import {
   deriveHonoReexportedMiddleware,
   deriveNestExecutionContextHostCallers,
   deriveNestHelpersImpact,
+  deriveVitestFlow,
+  deriveVitestStringifyCallers,
   fastifyFlowCallEdges,
   importModulesFor,
+  vitestFlowCallEdges,
 } from "./support/arch.ts";
 
 /**
@@ -51,11 +56,15 @@ function keysTheProbeReads(probe: string): readonly string[] {
   return [...keys];
 }
 
-test("the arch corpus is four tasks, one per shape, on pinned repositories", () => {
+test("the arch corpus is six tasks covering the four shapes on pinned repositories", () => {
   const ids = ARCH_TASKS.map((task) => task.id);
-  assert.equal(ARCH_TASKS.length, 4);
+  assert.equal(ARCH_TASKS.length, 6);
   assert.equal(new Set(ids).size, ids.length, "task ids are unique");
-  assert.deepEqual(Object.values(ARCH_GROUPS).sort(), ["callers", "complete", "flow", "impact"]);
+  assert.deepEqual(
+    [...new Set(Object.values(ARCH_GROUPS))].sort(),
+    ["callers", "complete", "flow", "impact"],
+    "every shape is represented",
+  );
   for (const task of ARCH_TASKS) {
     assert.ok(task.repo, `${task.id} names a repository`);
     assert.equal(task.fixture, undefined, `${task.id} names exactly one source`);
@@ -69,7 +78,7 @@ test("the arch corpus is four tasks, one per shape, on pinned repositories", () 
   }
 });
 
-test("arch task ids map to distinct shapes", () => {
+test("arch task ids all declare a shape", () => {
   const ids = Object.keys(ARCH_GROUPS).sort();
   assert.deepEqual(ids, ARCH_TASKS.map((task) => task.id).sort());
   assert.equal(new Set(Object.values(ARCH_GROUPS)).size, 4);
@@ -107,6 +116,10 @@ test("the reference answers are the corpus' own and are complete", () => {
   });
   assert.deepEqual(referenceAnswer("arch-hono-middleware-reexports"), {
     middleware: [...HONO_SPLIT_MIDDLEWARE],
+  });
+  assert.deepEqual(referenceAnswer("arch-vitest-start-flow"), { flow: [...VITEST_FLOW] });
+  assert.deepEqual(referenceAnswer("arch-vitest-stringify-callers"), {
+    callers: [...VITEST_STRINGIFY_CALLERS],
   });
 });
 
@@ -191,6 +204,59 @@ test("the hono complete set is the pinned clone's re-exported middleware factori
       (derived as readonly string[]).includes(negative),
       false,
       `${negative} does not re-export its factory from a sibling`,
+    );
+  }
+});
+
+
+test("the vitest start flow gold matches the pinned clone's declarations and calls", (t) => {
+  const repo = ARCH_TASKS.find((task) => task.id === "arch-vitest-start-flow")?.repo;
+  assert.ok(repo);
+  const clone = cachedRepo(repo);
+  if (clone === undefined) {
+    t.skip("vitest clone is not cached at the pinned commit; the reference answer still pins the flow");
+    return;
+  }
+  const derived = deriveVitestFlow(clone);
+  assert.deepEqual(derived, [...VITEST_FLOW]);
+  assert.equal(derived.length, 5, "the public API to shared-helper chain has five declarations");
+  const edges = vitestFlowCallEdges(clone);
+  assert.equal(edges.length, 4);
+  for (const edge of edges) {
+    assert.equal(edge.calls, true, `${edge.from} calls ${edge.to}`);
+  }
+});
+
+test("the vitest stringify caller gold resolves re-exports and excludes decoys", (t) => {
+  const repo = ARCH_TASKS.find((task) => task.id === "arch-vitest-stringify-callers")?.repo;
+  assert.ok(repo);
+  const clone = cachedRepo(repo);
+  if (clone === undefined) {
+    t.skip("vitest clone is not cached at the pinned commit; the reference answer still pins the callers");
+    return;
+  }
+  const derived = deriveVitestStringifyCallers(clone);
+  assert.deepEqual(derived, [...VITEST_STRINGIFY_CALLERS]);
+  assert.equal(derived.length, 7);
+  assert.ok(
+    importModulesFor(clone, "packages/browser/src/client/tester/context.ts", "stringify").includes(
+      "vitest/internal/browser",
+    ),
+    "one caller reaches stringify through the vitest/internal/browser re-export",
+  );
+  assert.ok(
+    importModulesFor(clone, "packages/expect/src/jest-expect.ts", "stringify").includes("./jest-matcher-utils"),
+    "one caller reaches stringify through the local expect re-export",
+  );
+  for (const decoy of [
+    "packages/expect/src/types.ts",
+    "packages/vitest/src/public/browser.ts",
+    "packages/vitest/src/node/pools/browser.ts",
+  ]) {
+    assert.equal(
+      (derived as readonly string[]).includes(decoy),
+      false,
+      `${decoy} is not a direct caller of the @vitest/utils stringify binding`,
     );
   }
 });

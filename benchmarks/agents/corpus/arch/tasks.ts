@@ -1,5 +1,5 @@
 import type { AgentTask, TaskLimits } from "../../types.ts";
-import { FASTIFY, HONO, NEST } from "../repos/tasks.ts";
+import { FASTIFY, HONO, NEST, VITEST } from "../repos/tasks.ts";
 
 /**
  * Architecture discovery tasks on the already pinned repository clones (S6, S7).
@@ -12,7 +12,10 @@ import { FASTIFY, HONO, NEST } from "../repos/tasks.ts";
  * Each answer is a literal in a committed `node --test` probe under `corpus/probes`; the reference
  * answers under `gold/answers` repeat the same literals for the non-vacuity tests. The gold was
  * derived from the cached clones at the pinned commits, and `tests/unit/benchmarks/agents/arch-corpus.test.ts`
- * re-derives it from those clones when the cache is warm.
+ * re-derives it from those clones when the cache is warm. The Vitest clone is required at
+ * `~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest` and its commit; when the
+ * cache entry is absent the re-derivation test skips with that explicit reason while the committed
+ * probes still pin the literal gold.
  */
 
 const FLOW_LIMITS: TaskLimits = { maxTurns: 20, wallTimeMs: 600_000 };
@@ -98,6 +101,46 @@ export const HONO_SPLIT_MIDDLEWARE = [
   "src/middleware/request-id",
   "src/middleware/secure-headers",
   "src/middleware/timing",
+] as const;
+
+
+/**
+ * Public-API to shared-helper chain on the pinned `vitest-dev/vitest` clone.
+ *
+ * The public `startVitest` API (exported by `vitest/node`) lives in `cli-api.ts`, delegates to
+ * `prepareVitest` in the same file, which calls `createVitest`; that factory calls `resolveConfig`,
+ * which imports and calls `deepMerge` from the `@vitest/utils/helpers` workspace export. The package
+ * export map (`__vitest_source__` in `packages/utils/package.json`) resolves that specifier to
+ * `packages/utils/src/helpers.ts`. Overloaded functions use their final implementation declaration;
+ * the four call edges are `startVitest` -> `prepareVitest` -> `createVitest` -> `resolveConfig` ->
+ * `deepMerge`.
+ */
+export const VITEST_FLOW = [
+  "packages/vitest/src/node/cli/cli-api.ts:104:startVitest",
+  "packages/vitest/src/node/cli/cli-api.ts:230:prepareVitest",
+  "packages/vitest/src/node/create.ts:25:createVitest",
+  "packages/vitest/src/node/config/resolveConfig.ts:1212:resolveConfig",
+  "packages/utils/src/helpers.ts:364:deepMerge",
+] as const;
+
+/**
+ * Non-test files under `packages/` on the pinned `vitest-dev/vitest` clone that import the
+ * `stringify` binding declared in `packages/utils/src/display.ts` — directly, through a relative
+ * import, or through a re-export chain (`vitest/internal/browser` maps to
+ * `packages/vitest/src/public/browser.ts`, which re-exports `@vitest/utils/display`; the expect
+ * matcher utils re-export it locally) — and call that binding in the same file.
+ *
+ * Excluded: files that only re-export it (`packages/vitest/src/public/browser.ts`), import it as a
+ * type (`packages/expect/src/types.ts`), or import a different `stringify` from `flatted`.
+ */
+export const VITEST_STRINGIFY_CALLERS = [
+  "packages/browser/src/client/tester/context.ts",
+  "packages/expect/src/jest-asymmetric-matchers.ts",
+  "packages/expect/src/jest-expect.ts",
+  "packages/expect/src/jest-extend.ts",
+  "packages/expect/src/jest-matcher-utils.ts",
+  "packages/utils/src/diff/index.ts",
+  "packages/vitest/src/integrations/mock/when.ts",
 ] as const;
 
 export const ARCH_TASKS: readonly AgentTask[] = [
@@ -239,12 +282,90 @@ export const ARCH_TASKS: readonly AgentTask[] = [
       "to be resolved to its specifier and checked against the value declarations in the target file, " +
       "so one search or one read of an index file cannot produce the complete set.",
   },
+  {
+    id: "arch-vitest-start-flow",
+    taskClass: "caller-impact",
+    title: "Trace the Vitest start API into the shared config helper",
+    prompt: [
+      "You are working inside a copy of the Vitest repository. Work only inside it.",
+      "",
+      "Trace the call chain from the public `startVitest` API (exported by `vitest/node` from",
+      "`packages/vitest/src/node/cli/cli-api.ts`) to the shared deep-merge helper it reaches in the",
+      "`@vitest/utils` workspace package. Follow the direct calls through the preparation function",
+      "(`prepareVitest`), the Vitest factory (`createVitest`), and the config resolver (`resolveConfig`);",
+      "stop at the helper declared in the `./helpers` export of `@vitest/utils`.",
+      "",
+      "Overloaded functions have several declaration headers: report the final implementation",
+      "declaration (the one with the body), not an overload signature.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"flow": ["<file>:<1-based line>:<function>", "... in call order ..."]}',
+      "",
+      "Each entry is a repository-relative file, the 1-based line where that function is declared,",
+      "and the function name. Include every step in the chain and nothing else.",
+      "Do not change any other file. Turn limit: 20 turns. Time limit: 10 minutes.",
+    ].join("\n"),
+    limits: FLOW_LIMITS,
+    verifier: { probe: "arch-vitest-start-flow.test.ts", protectedPaths: PROTECT_ALL },
+    repo: VITEST,
+    tier: "large",
+    front: "exploration",
+    search: {
+      directory: "packages",
+      term: "startVitest|prepareVitest|createVitest|resolveConfig|deepMerge",
+      hops: 2,
+      ambiguous: false,
+    },
+    headroom:
+      "the five declarations span four files in two workspace packages, and a grep for the five " +
+      "symbols returns 26 non-test file matches across 16 unique files: `resolveConfig` appears in 8 " +
+      "files, `deepMerge` in 7, `createVitest` in 5, and each overloaded function has three " +
+      "declaration headers in its own file. The last step also has to resolve `@vitest/utils/helpers` through " +
+      "`packages/utils/package.json` to `packages/utils/src/helpers.ts`; a search alone gives neither " +
+      "the call order nor the implementation line numbers.",
+  },
+  {
+    id: "arch-vitest-stringify-callers",
+    taskClass: "caller-impact",
+    title: "List the callers of display stringify across workspace packages",
+    prompt: [
+      "You are working inside a copy of the Vitest repository. Work only inside it.",
+      "",
+      "The `stringify` function is declared in `packages/utils/src/display.ts` and exported through the",
+      "`@vitest/utils/display` package export. List every non-test TypeScript file under `packages/`",
+      "(exclude `*.test.ts`, `*.spec.ts`, and paths under `__tests__/` or `test/`) that imports the",
+      "`stringify` binding originating from that declaration — directly, through a relative import, or",
+      "through any chain of re-exports such as `vitest/internal/browser` or `./jest-matcher-utils` —",
+      "and calls that binding in the same file. Exclude files that only re-export the binding, import",
+      "it as a type, or import a different `stringify` (for example from `flatted`).",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"callers": ["<repository-relative paths, sorted>"]}',
+      "",
+      "`callers` lists the matching files and nothing else.",
+      "Do not change any other file. Turn limit: 24 turns. Time limit: 12 minutes.",
+    ].join("\n"),
+    limits: CALLERS_LIMITS,
+    verifier: { probe: "arch-vitest-stringify-callers.test.ts", protectedPaths: PROTECT_ALL },
+    repo: VITEST,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "packages", term: "stringify", hops: 2, ambiguous: true },
+    headroom:
+      "a plain grep for `stringify` returns 186 lines across 72 non-test TypeScript files under " +
+      "`packages/`, including `JSON.stringify`, the `flatted` dependency, re-export-only modules and " +
+      "a type-only import. The answer is the seven files with an import binding whose origin resolves " +
+      "through `__vitest_source__` package exports and local re-exports to `packages/utils/src/display.ts` " +
+      "and which call that binding; one search cannot separate them from the decoys.",
+  },
 ];
 
-/** The shape each arch task measures, recorded so the corpus test can assert one task per shape. */
+/** The shape each arch task measures, recorded so the corpus test can assert every shape is represented. */
 export const ARCH_GROUPS: Readonly<Record<string, "flow" | "impact" | "callers" | "complete">> = {
   "arch-fastify-request-flow": "flow",
   "arch-nest-helpers-impact": "impact",
   "arch-nest-execution-context-callers": "callers",
   "arch-hono-middleware-reexports": "complete",
+  "arch-vitest-start-flow": "flow",
+  "arch-vitest-stringify-callers": "callers",
 };

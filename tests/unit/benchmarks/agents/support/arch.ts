@@ -326,3 +326,333 @@ export function deriveHonoReexportedMiddleware(root: string): string[] {
   }
   return result.sort();
 }
+
+/* -------------------------------------------------------------------------- */
+/* Vitest start flow across workspace packages                                */
+/* -------------------------------------------------------------------------- */
+
+const VITEST_FLOW_STEPS = [
+  {
+    file: "packages/vitest/src/node/cli/cli-api.ts",
+    symbol: "startVitest",
+    declaration: /^export async function startVitest\s*\(/,
+  },
+  {
+    file: "packages/vitest/src/node/cli/cli-api.ts",
+    symbol: "prepareVitest",
+    declaration: /^export async function prepareVitest\s*\(/,
+  },
+  {
+    file: "packages/vitest/src/node/create.ts",
+    symbol: "createVitest",
+    declaration: /^export async function createVitest\s*\(/,
+  },
+  {
+    file: "packages/vitest/src/node/config/resolveConfig.ts",
+    symbol: "resolveConfig",
+    declaration: /^export async function resolveConfig\s*\(/,
+  },
+  {
+    file: "packages/utils/src/helpers.ts",
+    symbol: "deepMerge",
+    declaration: /^export function deepMerge\b/,
+  },
+] as const;
+
+export function deriveVitestFlow(root: string): string[] {
+  return VITEST_FLOW_STEPS.map((step) => {
+    const lines = readRepo(root, step.file).split("\n");
+    // Overloaded functions repeat the declaration header; the last one is the implementation.
+    const index = lines.findLastIndex((line) => step.declaration.test(line.trim()));
+    if (index < 0) {
+      throw new Error(`${step.symbol} is not declared in ${step.file}`);
+    }
+    return `${step.file}:${String(index + 1)}:${step.symbol}`;
+  });
+}
+
+export function vitestFlowCallEdges(root: string): Array<{ from: string; to: string; calls: boolean }> {
+  const edges: Array<{ from: string; to: string; calls: boolean }> = [];
+  for (let index = 0; index < VITEST_FLOW_STEPS.length - 1; index += 1) {
+    const from = VITEST_FLOW_STEPS[index];
+    const to = VITEST_FLOW_STEPS[index + 1];
+    if (from === undefined || to === undefined) {
+      continue;
+    }
+    const source = readRepo(root, from.file);
+    const calls = new RegExp(`\\b${escapes(to.symbol)}\\b`).test(source);
+    edges.push({ from: `${from.file}:${from.symbol}`, to: `${to.file}:${to.symbol}`, calls });
+  }
+  return edges;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Vitest stringify callers through workspace re-exports                      */
+/* -------------------------------------------------------------------------- */
+
+interface VitestWorkspace {
+  readonly packages: Map<string, string>;
+}
+
+function vitestWorkspace(root: string): VitestWorkspace {
+  const packages = new Map<string, string>();
+  const packagesDir = join(root, "packages");
+  if (!existsSync(packagesDir)) {
+    return { packages };
+  }
+  for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const dir = `packages/${entry.name}`;
+    if (!posixExists(root, `${dir}/package.json`)) {
+      continue;
+    }
+    const manifest = JSON.parse(readRepo(root, `${dir}/package.json`)) as { name?: string };
+    if (typeof manifest.name === "string") {
+      packages.set(manifest.name, dir);
+    }
+  }
+  return { packages };
+}
+
+function vitestExportSource(value: unknown): string | undefined {
+  if (value === null || typeof value !== "object") {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record["__vitest_source__"] === "string") {
+    return record["__vitest_source__"];
+  }
+  for (const key of ["import", "default", "node", "require"]) {
+    const nested = vitestExportSource(record[key]);
+    if (nested !== undefined) {
+      return nested;
+    }
+  }
+  return undefined;
+}
+
+function resolveVitestPackage(
+  root: string,
+  workspace: VitestWorkspace,
+  specifier: string,
+): string | undefined {
+  let packageName: string;
+  let subpath: string;
+  if (specifier.startsWith("@vitest/")) {
+    const parts = specifier.split("/");
+    packageName = parts.slice(0, 2).join("/");
+    subpath = parts.slice(2).join("/");
+  } else if (specifier === "vitest" || specifier.startsWith("vitest/")) {
+    packageName = "vitest";
+    subpath = specifier.slice("vitest".length).replace(/^\//, "");
+  } else {
+    return undefined;
+  }
+  const dir = workspace.packages.get(packageName);
+  if (dir === undefined) {
+    return undefined;
+  }
+  const manifest = JSON.parse(readRepo(root, `${dir}/package.json`)) as {
+    exports?: Record<string, unknown>;
+  };
+  const key = subpath.length === 0 ? "." : `./${subpath}`;
+  const entry = manifest.exports?.[key];
+  const source = vitestExportSource(entry);
+  if (source === undefined) {
+    return undefined;
+  }
+  const target = posix.normalize(posix.join(dir, source));
+  return posixExists(root, target) ? target : undefined;
+}
+
+function resolveVitestImport(
+  root: string,
+  workspace: VitestWorkspace,
+  fromFile: string,
+  specifier: string,
+): string | undefined {
+  if (specifier.startsWith(".")) {
+    return resolveRelative(root, fromFile, specifier);
+  }
+  return resolveVitestPackage(root, workspace, specifier);
+}
+
+interface VitestNamedImport {
+  readonly imported: string;
+  readonly module: string;
+  readonly typeOnly: boolean;
+}
+
+function vitestNamedImports(source: string): VitestNamedImport[] {
+  const out: VitestNamedImport[] = [];
+  const pattern = /\bimport\s+(?:(type)\s+)?\{([^{}]*)\}\s+from\s+["']([^"']+)["']/g;
+  for (const match of source.matchAll(pattern)) {
+    const wholeType = match[1] === "type";
+    const module = match[3] ?? "";
+    for (const part of (match[2] ?? "").split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      const partType = /^type\s+/.test(trimmed);
+      const cleaned = trimmed.replace(/^type\s+/, "");
+      const imported = cleaned.split(/\s+as\s+/)[0]?.trim() ?? "";
+      if (imported.length > 0) {
+        out.push({ imported, module, typeOnly: wholeType || partType });
+      }
+    }
+  }
+  return out;
+}
+
+function vitestExportedLocally(source: string, symbol: string): boolean {
+  const pattern = /\bexport\s+(?:(type)\s+)?\{([^{}]*)\}(?!\s+from\b)/g;
+  for (const match of source.matchAll(pattern)) {
+    if (match[1] === "type") {
+      continue;
+    }
+    for (const part of (match[2] ?? "").split(",")) {
+      const cleaned = part.trim().replace(/^type\s+/, "");
+      const exported = cleaned.split(/\s+as\s+/)[1]?.trim() ?? cleaned.split(/\s+as\s+/)[0]?.trim() ?? "";
+      if (exported === symbol) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveVitestExportOrigin(
+  root: string,
+  workspace: VitestWorkspace,
+  file: string,
+  symbol: string,
+  seen = new Set<string>(),
+): string | undefined {
+  if (seen.has(file)) {
+    return undefined;
+  }
+  seen.add(file);
+  const source = readRepo(root, file);
+  if (
+    new RegExp(
+      `\\bexport\\s+(?:declare\\s+)?(?:class|const|let|var|function|interface|type|enum)\\s+${escapes(symbol)}\\b`,
+    ).test(source)
+  ) {
+    return file;
+  }
+  for (const match of source.matchAll(/\bexport\s+\*\s+from\s+["']([^"']+)["']/g)) {
+    const target = resolveVitestImport(root, workspace, file, match[1] ?? "");
+    if (target === undefined) {
+      continue;
+    }
+    const origin = resolveVitestExportOrigin(root, workspace, target, symbol, new Set(seen));
+    if (origin !== undefined) {
+      return origin;
+    }
+  }
+  const reexportPattern = /\bexport\s+(?:(type)\s+)?\{([^{}]*)\}\s+from\s+["']([^"']+)["']/g;
+  for (const match of source.matchAll(reexportPattern)) {
+    if (match[1] === "type") {
+      continue;
+    }
+    const names = (match[2] ?? "")
+      .split(",")
+      .map((part) => part.trim().replace(/^type\s+/, ""))
+      .filter((part) => part.length > 0);
+    const exported = names.map((part) => part.split(/\s+as\s+/)[1]?.trim() ?? part.split(/\s+as\s+/)[0]?.trim() ?? "");
+    if (!exported.includes(symbol)) {
+      continue;
+    }
+    const target = resolveVitestImport(root, workspace, file, match[3] ?? "");
+    if (target === undefined) {
+      continue;
+    }
+    const origin = resolveVitestExportOrigin(root, workspace, target, symbol, new Set(seen));
+    if (origin !== undefined) {
+      return origin;
+    }
+  }
+  if (vitestExportedLocally(source, symbol)) {
+    if (
+      new RegExp(
+        `\\b(?:class|const|let|var|function|interface|type|enum)\\s+${escapes(symbol)}\\b`,
+      ).test(source)
+    ) {
+      return file;
+    }
+    for (const binding of vitestNamedImports(source)) {
+      if (binding.typeOnly || binding.imported !== symbol) {
+        continue;
+      }
+      const target = resolveVitestImport(root, workspace, file, binding.module);
+      if (target === undefined) {
+        continue;
+      }
+      const origin = resolveVitestExportOrigin(root, workspace, target, symbol, new Set(seen));
+      if (origin !== undefined) {
+        return origin;
+      }
+    }
+  }
+  return undefined;
+}
+
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+function vitestCallsBinding(source: string, name: string): boolean {
+  const code = withoutComments(source);
+  const pattern = new RegExp(`(?<![\\w$])${escapes(name)}\\s*\\(`, "g");
+  for (const match of code.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    const lineStart = code.lastIndexOf("\n", index - 1) + 1;
+    const lineEnd = code.indexOf("\n", index);
+    const line = code.slice(lineStart, lineEnd === -1 ? code.length : lineEnd);
+    const trimmed = line.trim();
+    if (/^(?:import|export)\b/.test(trimmed) || /\bfunction\s+$/.test(code.slice(Math.max(0, index - 20), index))) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function vitestNonTestFiles(root: string): string[] {
+  return repoFiles(root, "packages", [".ts", ".tsx"]).filter(
+    (file) =>
+      !/\.(?:test|spec)\.tsx?$/.test(file) &&
+      !file.includes("/__tests__/") &&
+      !file.includes("/test/"),
+  );
+}
+
+export function deriveVitestStringifyCallers(root: string): string[] {
+  const workspace = vitestWorkspace(root);
+  const declaration = "packages/utils/src/display.ts";
+  const callers: string[] = [];
+  for (const file of vitestNonTestFiles(root)) {
+    const source = readRepo(root, file);
+    if (!vitestCallsBinding(source, "stringify")) {
+      continue;
+    }
+    for (const binding of vitestNamedImports(source)) {
+      if (binding.typeOnly || binding.imported !== "stringify") {
+        continue;
+      }
+      const target = resolveVitestImport(root, workspace, file, binding.module);
+      if (target === undefined) {
+        continue;
+      }
+      const origin = resolveVitestExportOrigin(root, workspace, target, "stringify");
+      if (origin === declaration) {
+        callers.push(file);
+        break;
+      }
+    }
+  }
+  return [...new Set(callers)].sort();
+}

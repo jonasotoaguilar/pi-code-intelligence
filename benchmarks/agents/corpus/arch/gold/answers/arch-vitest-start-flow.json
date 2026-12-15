@@ -1,0 +1,9 @@
+{
+  "flow": [
+    "packages/vitest/src/node/cli/cli-api.ts:104:startVitest",
+    "packages/vitest/src/node/cli/cli-api.ts:230:prepareVitest",
+    "packages/vitest/src/node/create.ts:25:createVitest",
+    "packages/vitest/src/node/config/resolveConfig.ts:1212:resolveConfig",
+    "packages/utils/src/helpers.ts:364:deepMerge"
+  ]
+}

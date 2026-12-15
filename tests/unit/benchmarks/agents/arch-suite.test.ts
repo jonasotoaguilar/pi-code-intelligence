@@ -30,7 +30,7 @@ test("the registry plans the arch suite and every other suite keeps its cells", 
   );
   const plan = buildPlan({ tasks: SUITES.arch.tasks, arms: SUITES.arch.arms, model: "example/model", suite: "arch" });
   assert.equal(plan.cells.length, ARCH_TASKS.length * SUITES.arch.arms.length);
-  assert.equal(plan.cells.length, 12, "four tasks x three arms");
+  assert.equal(plan.cells.length, 18, "six tasks x three arms");
   for (const task of ARCH_TASKS) {
     assert.deepEqual(
       plan.cells.filter((cell) => cell.taskId === task.id).map((cell) => cell.armId).sort(),
@@ -59,18 +59,18 @@ test("the arch dry run with A,C,R and five repetitions prints the plan and start
   const printed = lines.join("\n");
   assert.equal(exitCode, 0, printed);
   assert.ok(
-    printed.includes("Architecture pilot plan: 4 tasks x 3 arms x 5 repetitions = 60 cells, one run per cell"),
+    printed.includes("Architecture pilot plan: 6 tasks x 3 arms x 5 repetitions = 90 cells, one run per cell"),
     printed,
   );
   assert.ok(printed.includes("repetitions: 5 (indices 0..4, grouped per task)"), printed);
-  assert.ok(printed.includes("estimated attempts: 60"), printed);
+  assert.ok(printed.includes("estimated attempts: 90"), printed);
   assert.ok(printed.includes("arm A (native-pi)"), printed);
   assert.ok(printed.includes("arm C (explore)"), printed);
   assert.ok(printed.includes("arm R (replacement-surface)"), printed);
   assert.ok(printed.includes("dry run: no process was started"), printed);
 });
 
-test("the plain arch dry run prints the twelve-cell plan", async () => {
+test("the plain arch dry run prints the eighteen-cell plan", async () => {
   const lines: string[] = [];
   const exitCode = await main(["--dry-run", "--suite", "arch", "--model", "example/model"], {
     env: {},
@@ -80,6 +80,6 @@ test("the plain arch dry run prints the twelve-cell plan", async () => {
   });
   const printed = lines.join("\n");
   assert.equal(exitCode, 0, printed);
-  assert.ok(printed.includes("Architecture pilot plan: 4 tasks x 3 arms = 12 cells, one run per cell"), printed);
+  assert.ok(printed.includes("Architecture pilot plan: 6 tasks x 3 arms = 18 cells, one run per cell"), printed);
   assert.ok(printed.includes("dry run: no process was started"), printed);
 });

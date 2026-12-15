@@ -40,7 +40,7 @@ launched) with the names that exist.
 | `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
 | `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
 | `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
-| `arch` | `corpus/arch/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | the task's pinned clone |
+| `arch` | `corpus/arch/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured.
@@ -52,9 +52,10 @@ tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
 
 ### The architecture suite (`arch`)
 
-Four deterministic architecture-discovery tasks on the already pinned clones — fastify, nest and
-hono — one per shape, all `front: exploration` and `tier: large`. A suite of its own because the
-previous corpora measured whether one pattern finds a file set; these measure whether the
+Six deterministic architecture-discovery tasks on pinned clones — fastify, nest, hono and the much
+larger Vitest workspace (589 TypeScript files under `packages/` across 14 packages) — covering the
+four shapes, all `front: exploration` and `tier: large`. A suite of its own because the previous
+corpora measured whether one pattern finds a file set; these measure whether the
 separately-declared `explore` gets chosen and pays off where the baseline's shell needs many calls:
 
 | Task | Shape | Answer (`answer.json`) | Gold source |
@@ -63,6 +64,8 @@ separately-declared `explore` gets chosen and pays off where the baseline's shel
 | `arch-nest-helpers-impact` | impact partition | `affected` vs `unaffected` importing files | import resolution through `@nestjs/core` -> `helpers/index.ts` vs declaration modules in the pinned nest clone |
 | `arch-nest-execution-context-callers` | callers including re-export | exact non-test construction-site files | `new ExecutionContextHost(...)` sites in the pinned nest clone, direct and `@nestjs/core/internal` |
 | `arch-hono-middleware-reexports` | complete set | middleware directories whose `index.ts` re-exports a sibling factory | re-export resolution against sibling value declarations in the pinned hono clone |
+| `arch-vitest-start-flow` | cross-package flow | ordered `file:line:function` chain from public `startVitest` to `@vitest/utils` `deepMerge` | declaration lines and call edges in the pinned vitest clone, resolving `__vitest_source__` package exports |
+| `arch-vitest-stringify-callers` | callers across re-exports | exact non-test callers of `stringify` declared in `packages/utils/src/display.ts` | import-binding origin through package exports and local re-exports, excluding `flatted` and type-only decoys in the pinned vitest clone |
 
 Each task carries a `headroom` note naming why one grep/read cannot answer it, protects the whole
 tree (`protectedPaths: ["."]`), and is graded by a committed `node --test` probe comparing
@@ -75,8 +78,11 @@ the literal reference answer still pins the probe). Plan it with:
 node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model
 ```
 
-That prints `4 tasks x 3 arms x 5 repetitions = 60 cells`; the default one-repetition plan is 12
-cells, and the five previously recorded suites keep 64, 48, 52, 12 and 18.
+That prints `6 tasks x 3 arms x 5 repetitions = 90 cells`; the default one-repetition plan is 18
+cells, and the five previously recorded suites keep 64, 48, 52, 12 and 18. The Vitest gold
+re-derivation needs the pinned clone cached under
+`~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest`; when it is absent that
+re-derivation skips with that explicit reason while the committed probes still pin the literals.
 
 ## Arms
 

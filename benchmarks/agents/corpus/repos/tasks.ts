@@ -69,6 +69,16 @@ export const NEST = {
 } as const;
 
 /**
+ * Much larger JS/TS monorepo for the architecture suite: 589 TypeScript files under `packages/`
+ * across 14 workspace packages, with explicit `__vitest_source__` package-export maps so workspace
+ * imports resolve statically to their source files.
+ */
+export const VITEST = {
+  url: "https://github.com/vitest-dev/vitest",
+  commit: "25fee541c9b98a55f5ec622862b87641b4e40d30",
+} as const;
+
+/**
  * Second repository for the exploration front: narrowed to `packages/core/injector` (29 non-test
  * files) after the whole-`packages/core` 26-path question failed in both arms at 15 and 25 turns.
  * Computed from the pinned clone by resolving every relative import: the 7 files below import a

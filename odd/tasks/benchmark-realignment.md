@@ -1044,3 +1044,47 @@ import binding, so it covers re-export and type-only decoys rather than an alias
 from the cache requires the clone's detached HEAD to equal the pinned commit; on a cold cache the
 four clone-derivation tests skip with that reason while the literal gold in the committed probes
 and gold JSON still pins the answer.
+
+## Architecture corpus on a much larger repository (`vitest`)
+
+**Why a second large repository.** Run 17 still showed the four `arch` tasks solvable by shell in
+about five calls (all arms 20/20, `explore` called zero times). The first four tasks pinned
+fastify/hono/nest, where grep narrows quickly; the missing condition is a repository large enough
+that discovery itself costs many calls.
+
+**Repository and pin.** `vitest-dev/vitest` at
+`25fee541c9b98a55f5ec622862b87641b4e40d30` (589 TypeScript files under `packages/` across 14
+workspace packages, cleanest static import graph because every workspace export carries an explicit
+`__vitest_source__` source path). Clone materialized at the bench cache path
+`~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest` (78 MB, no
+`node_modules`); tasks and gold README record that the cache is needed and that the derivation test
+skips with the explicit reason "vitest clone is not cached at the pinned commit" when absent, like
+the other arch tasks.
+
+**The two tasks (both `front: exploration`, `tier: large`, `search.hops: 2`).**
+
+| Task | Prompt asks | Exact gold (`answer.json`) | Static derivation |
+|---|---|---|---|
+| `arch-vitest-start-flow` | from public `startVitest` (`vitest/node`) follow `prepareVitest` -> `createVitest` -> `resolveConfig` to the `@vitest/utils` deep-merge helper, ordered `file:line:function`, final overload declaration | 5 entries: `cli-api.ts:104:startVitest`, `cli-api.ts:230:prepareVitest`, `create.ts:25:createVitest`, `resolveConfig.ts:1212:resolveConfig`, `packages/utils/src/helpers.ts:364:deepMerge` | declaration lines + 4 call edges in pinned clone; `@vitest/utils/helpers` resolved through `packages/utils/package.json` `__vitest_source__` |
+| `arch-vitest-stringify-callers` | every non-test file under `packages/` importing `stringify` from `packages/utils/src/display.ts` (direct, relative or re-export chain) and calling it; exclude re-export-only, type-only and `flatted` decoys | 7 files: browser context, expect asymmetric/expect/extend/matcher-utils, utils diff, vitest mock/when | import-binding origin resolution through workspace `__vitest_source__` exports and local re-exports in pinned clone; exact literal also pinned in the probe |
+
+**Shell-cost evidence (checked on the cached clone).**
+`grep -Rl "\bstringify\b" packages --include='*.ts' | grep -v '\.test\.' | wc -l` returns **72
+files** (`grep -R ... | wc -l` = **186 lines**), including `JSON.stringify`, `flatted`, a
+re-export-only module and a type-only import; only 7 are callers of the display declaration.
+The five flow symbols return 26 non-test file matches across 16 unique files (`resolveConfig` 8,
+`deepMerge` 7, `createVitest` 5, `startVitest` 3, `prepareVitest` 3), plus overload headers and
+package-export resolution. The probes compare literal gold by exact `deepEqual`; the derivation
+tests re-derive both answers from the cached clone, and non-vacuity rejects a dropped flow step and
+the type-only decoy.
+
+**Plan and gates.** `SUITES.arch` now has 6 tasks x 3 arms (A, C, R) = 18 cells default; the five
+existing suites keep 64, 48, 52, 12 and 18 cells. Dry run
+`node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model`
+exits 0 and prints `Architecture pilot plan: 6 tasks x 3 arms x 5 repetitions = 90 cells, one run
+per cell`, `repetitions: 5 (indices 0..4, grouped per task)`, `estimated attempts: 90`, and 90
+listed cells. RED before implementation: `arch-corpus` failed with `SyntaxError` (missing export
+`VITEST_FLOW`), and `arch-suite` failed its two plan-count assertions (4 vs 6 tasks, 60 vs 90 cells).
+GREEN: focused arch tests 50/50 pass; full `npm test` 2399 / 2399 pass (0 fail, 0 skipped),
+`npx tsc --noEmit` exit 0, `npm run check:boundaries` 387 files / 0 violations. No commit, push or
+paid run; scratch dry-run output remained at `/tmp/arch-dry-run.txt` for parent removal.

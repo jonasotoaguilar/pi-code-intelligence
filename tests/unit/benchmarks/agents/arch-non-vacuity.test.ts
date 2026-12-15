@@ -58,6 +58,17 @@ function plausibleWrongAnswer(task: AgentTask): Record<string, unknown> {
         middleware: [...(answer["middleware"] as string[]), "src/middleware/compress"].sort(),
       };
     }
+    case "arch-vitest-start-flow": {
+      const flow = [...(answer["flow"] as string[])];
+      flow.splice(2, 1);
+      return { ...answer, flow };
+    }
+    case "arch-vitest-stringify-callers": {
+      return {
+        ...answer,
+        callers: [...(answer["callers"] as string[]), "packages/expect/src/types.ts"].sort(),
+      };
+    }
     default: {
       throw new Error(`${task.id} has no plausible wrong answer`);
     }
