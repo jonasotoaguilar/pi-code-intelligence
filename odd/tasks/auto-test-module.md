@@ -60,6 +60,15 @@ not a function) and runs only under an explicit widening rule (public API/route/
 Every test carries its kind in the store; the hook never guesses a missing kind - it widens to the file/suite.
 Verificación: docs/research/AUTO_TEST_MODULE_EVIDENCE.md sections 1, 2 and 5.
 
+**S12 — Speed is a requirement.** "la velocidad es importante ... si demoramos mucho en obtener los test transitivos
+cada write/edit mas que ejecutarlos aparte o el file, estaríamos algo mal." Measured on this repo with the
+engine CLI: index build 23 s for 380 files (42 MB index); every CLI query (`impact`, `affected`) costs ~0.4 s of
+process startup. The hook may therefore never spawn the CLI per edit: it keeps the engine opened in-process (or
+a warm daemon) and a precomputed test-to-symbol map in our store, so an edit resolves to a test list by lookup
+(budget: warm selection <= 100 ms, hard timeout 500 ms) and falls back to running the edited file's tests if the
+budget is exceeded. The design records and benchmarks selection latency separately from runner latency, against
+the baseline (whole file / whole suite) and against the alternatives that skip selection.
+
 **S10 — Measured before trusted.** A dedicated benchmark measures turns saved, wall time, tokens, and, above
 all, an oracle comparison: injected faults must never be missed by the selection, and a recycled pass must
 never hide a red test.
@@ -146,6 +155,18 @@ Test names not matching symbols select by file (safe) rather than by name.
 | No per-symbol test mapping, no combined API | Own resolver composing the engine's public API |
 | No type/LSP precision | Optional LSP sidecar for languages where static precision proves insufficient |
 
+### Speed budgets and how the map stays warm (S12)
+
+Measured in this repository: index build 23 s (380 files, 42 MB database); `impact` and `affected` CLI calls
+~0.38-0.46 s each (process spawn + query), output 0.5-47 KB. That is too slow per edit if spawned, so the module:
+- uses the engine's in-process library (or one warm worker) instead of spawning a CLI per call;
+- keeps its own store precomputed: `test -> dependency set` rows updated incrementally when files change (content
+  hashes), so selecting tests for one edited file is an index lookup, not a graph traversal;
+- static traversal is only a repair path when no coverage/dependency record exists yet, bounded and cached;
+- enforces a selection budget (warm <= 100 ms, hard timeout 500 ms) and falls back to the edited file's test
+  file if exceeded;
+- benchmarks selection latency separately from runner latency, against baseline (whole file / whole suite).
+
 ### Verification and benchmark plan (S10)
 
 Prototype oracle on this repository first, then a dedicated suite for the module:
@@ -200,3 +221,5 @@ luego, primero prioridad terminar lo actual, sus benchmarts y dejarlo de verdad 
 realmente se obtenga esa ganancia que buscamos".
 
 **L4** (verbatim): "Igual la duda si los test transitivo seria solo los unit test o todos. Hay unit test, intregration, componentes e2e. Ver cuales se deben buscar o ejecutar, como lo hacen los ejemplos que revisaste. Si son todos lo test o solo una parte. Porque e2e involucra varios por ejemplos y es un camino no la función en si creo, o podría ser el camino de esa, nose bien que diseño"
+
+**L5** (verbatim): "Igual esto es importante la velocidad si ddmofs mucho en obtener los test transitivo cada wriye/edit mas que ejecutarlos aparte o el file, estaríamos algo mal. La velocidad es importante por eso el diseño es importante, obtenerlos trsntiivos rápido, por eso ver como se lamcenan obtienen, arman y guardan y analizar sus tiempos frente a lo tradicional u otros mecanismo"
