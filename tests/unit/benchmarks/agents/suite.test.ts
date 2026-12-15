@@ -237,6 +237,72 @@ test("the replacement arm is selected by its own id and planned as itself, never
   assert.equal(fake.launches.length, 0, "a dry run launches nothing");
 });
 
+test("the new mechanism arms are selectable on arch and repos while default plans keep their counts", async () => {
+  const lines: string[] = [];
+  const fake = harness();
+  const exitCode = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,R,U,W,UW,F", "--repetitions", "2", "--model", MODEL],
+    {
+      env: {},
+      deps: fake.deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(printed.includes("6 tasks x 6 arms x 2 repetitions = 72 cells, one run per cell"), printed);
+  for (const label of ["arm U", "arm W", "arm UW", "arm F"]) {
+    assert.ok(printed.includes(label), `${label} is planned: ${printed}`);
+  }
+  assert.equal(fake.launches.length, 0, "a dry run launches nothing");
+
+  const defaultArch: string[] = [];
+  const archExit = await main(["--dry-run", "--suite", "arch", "--model", MODEL], {
+    env: {},
+    deps: harness().deps,
+    write: (line) => defaultArch.push(line),
+    writeError: (line) => defaultArch.push(line),
+  });
+  assert.equal(archExit, 0, defaultArch.join("\n"));
+  assert.ok(
+    defaultArch.join("\n").includes("6 tasks x 3 arms = 18 cells"),
+    "the default arch plan keeps its eighteen cells",
+  );
+
+  const defaultRepos: string[] = [];
+  const reposExit = await main(["--dry-run", "--suite", "repos", "--model", MODEL], {
+    env: {},
+    deps: harness().deps,
+    write: (line) => defaultRepos.push(line),
+    writeError: (line) => defaultRepos.push(line),
+  });
+  assert.equal(reposExit, 0, defaultRepos.join("\n"));
+  assert.ok(
+    defaultRepos.join("\n").includes(`${REPO_TASKS.length} tasks x 4 arms = ${REPO_TASKS.length * 4} cells`),
+    "the default repos plan keeps its fifty-two cells",
+  );
+
+  const repoArmLines: string[] = [];
+  const repoArmExit = await main(
+    ["--dry-run", "--suite", "repos", "--arms", "U,F", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => repoArmLines.push(line),
+      writeError: (line) => repoArmLines.push(line),
+    },
+  );
+  const repoPrinted = repoArmLines.join("\n");
+  assert.equal(repoArmExit, 0, repoPrinted);
+  assert.ok(
+    repoPrinted.includes(`${REPO_TASKS.length} tasks x 2 arms = ${REPO_TASKS.length * 2} cells`),
+    repoPrinted,
+  );
+  assert.ok(repoPrinted.includes("arm U (unified-search)"), repoPrinted);
+  assert.ok(repoPrinted.includes("arm F (replacement-find-alias)"), repoPrinted);
+});
+
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {
   const fake = harness();
   const lines: string[] = [];

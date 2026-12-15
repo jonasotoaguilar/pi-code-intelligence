@@ -14,6 +14,8 @@ import {
   K_ARMS,
   PROMPT_ARMS,
   REPLACEMENT_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  WORKFLOW_ENV,
   armById,
   armExtensionPaths,
   featureLayerForArm,
@@ -220,5 +222,95 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
       ...(arm.externalProvider?.toolNames ?? []),
     ].sort();
     assert.deepEqual(extra, expected, arm.id);
+  }
+});
+
+test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
+  assert.deepEqual(
+    SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
+    ["U", "F", "W", "UW"],
+  );
+  const recorded = new Set(
+    [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
+  );
+  for (const arm of SEARCH_WORKFLOW_ARMS) {
+    assert.equal(recorded.has(arm.id), false, `${arm.id} stays out of the recorded arm lists`);
+    assert.equal(armById(arm.id), arm, `${arm.id} resolves by its own id`);
+    assert.ok(arm.tools.includes("codemode"), `${arm.id} keeps codemode`);
+  }
+});
+
+test("arm U registers only the unified search tool surface", () => {
+  const arm = armById("U");
+  assert.deepEqual(arm.tools, ["read", "write", "edit", "bash", "codemode", "search"]);
+  for (const old of ["find", "grep", "ls", "explore"]) {
+    assert.equal(arm.tools.includes(old), false, `U does not declare ${old}`);
+  }
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+  ]);
+  assert.deepEqual(arm.backendTools, ["search"]);
+  assert.equal(arm.integration, undefined);
+  assert.equal(arm.cellEnv, undefined);
+});
+
+test("arm F keeps arm R's replacement surface and backs find with the structural pipeline", () => {
+  const arm = armById("F");
+  const replacement = armById("R");
+  assert.deepEqual(arm.tools, replacement.tools, "the native names stay unchanged");
+  assert.deepEqual(arm.features, replacement.features);
+  assert.deepEqual(arm.integration, replacement.integration);
+  assert.deepEqual(arm.cellEnv, replacement.cellEnv);
+  assert.deepEqual(arm.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/alias-find.ts",
+  ]);
+  assert.deepEqual(arm.backendTools, ["find"]);
+  const root = PACKAGE_ROOT;
+  assert.deepEqual(armExtensionPaths(arm, root, {}), [
+    `${root}/extensions/index.ts`,
+    `${root}/benchmarks/agents/extensions/alias-find.ts`,
+    `${root}/benchmarks/agents/extensions/tool-owner.ts`,
+  ]);
+});
+
+test("arms W and UW declare the playbook extension and select a prompt by env", () => {
+  const c = armById("C");
+  const u = armById("U");
+  const w = armById("W");
+  const uw = armById("UW");
+  assert.deepEqual(w.tools, c.tools);
+  assert.deepEqual(w.features, c.features);
+  assert.deepEqual(w.backendTools, c.backendTools);
+  assert.deepEqual(w.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/workflow-playbook.ts",
+  ]);
+  assert.deepEqual(w.cellEnv, { [WORKFLOW_ENV]: "explore" });
+
+  assert.deepEqual(uw.tools, u.tools);
+  assert.deepEqual(uw.features, u.features);
+  assert.deepEqual(uw.backendTools, u.backendTools);
+  assert.deepEqual(uw.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/workflow-playbook.ts",
+  ]);
+  assert.deepEqual(uw.cellEnv, { [WORKFLOW_ENV]: "unified" });
+});
+
+test("the new arms write only their own layer differences and resolve cleanly", () => {
+  const replacement = featureLayerForArm(armById("F"));
+  assert.deepEqual(replacement.integration, armById("R").integration);
+  for (const arm of SEARCH_WORKFLOW_ARMS) {
+    if (arm.id !== "F") {
+      assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+    }
+    const resolved = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+    assert.equal(resolved.diagnostics.length, 0, `${arm.id}: ${JSON.stringify(resolved.diagnostics)}`);
+    assert.equal(resolved.config.features.explore, arm.features.explore, `${arm.id} explore`);
+    assert.equal(resolved.config.prompts.enabled, false, `${arm.id} leaves the shipped prompt layer off`);
   }
 });

@@ -1,4 +1,12 @@
-import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, PROMPT_ARMS, REPLACEMENT_ARMS, armById } from "./arms.ts";
+import {
+  ARMS,
+  K_ARM_REFUSALS,
+  MEASURABLE_K_ARMS,
+  PROMPT_ARMS,
+  REPLACEMENT_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  armById,
+} from "./arms.ts";
 import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
@@ -24,6 +32,12 @@ export interface PilotSuite {
   readonly name: SuiteName;
   readonly tasks: readonly AgentTask[];
   readonly arms: readonly ArmDefinition[];
+  /**
+   * Extra arms `--arms` may select without changing this suite's default plan. Kept separate so
+   * the new mechanism arms are runnable on `arch`/`repos` while every default cell count stays
+   * exactly what was recorded.
+   */
+  readonly selectableArms?: readonly ArmDefinition[];
   /** First line of the printed plan; the `agents` value is the one recorded B03 runs used. */
   readonly planLabel: string;
 }
@@ -47,6 +61,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, bare Pi plus this package, the shipped-guidance arm, and the same-name replacement
     // arm: the comparison the owner asked for, plus whether replacing beats adding.
     arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
   },
   headroom: {
     name: "headroom",
@@ -71,6 +86,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
     // replacement surface: the three cells an architecture discovery task compares.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
   },
 };
 

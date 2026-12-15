@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { ARMS, PROMPT_ARMS, armById, featureLayerForArm } from "../../../../benchmarks/agents/arms.ts";
+import {
+  ARMS,
+  PROMPT_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  WORKFLOW_ENV,
+  armById,
+  featureLayerForArm,
+} from "../../../../benchmarks/agents/arms.ts";
 
 describe("the prompt-layer arm", () => {
   it("stays out of the gate plan so the four-arm contract holds", () => {
@@ -29,5 +36,38 @@ describe("the prompt-layer arm", () => {
     // the order it was recorded with, so the shared claim is the tool set, not its order.
     assert.deepEqual([...p.tools].sort(), [...c.tools].sort());
     assert.deepEqual(p.backendTools, c.backendTools);
+  });
+});
+
+describe("the workflow playbook arms", () => {
+  it("keeps W and UW out of the gate list and selects a prompt only through their env", () => {
+    assert.deepEqual(
+      ARMS.map((arm) => arm.id),
+      ["A", "B", "C", "D"],
+    );
+    assert.deepEqual(
+      SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
+      ["U", "F", "W", "UW"],
+    );
+    assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
+    assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
+    assert.equal(armById("U").cellEnv, undefined, "U runs without the playbook env");
+    assert.equal(armById("F").cellEnv?.[WORKFLOW_ENV], undefined, "F selects no playbook");
+  });
+
+  it("injects the playbook through the extension list without touching the shipped prompt layer", () => {
+    for (const id of ["W", "UW"] as const) {
+      const arm = armById(id);
+      assert.ok(
+        arm.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+        `${id} loads the playbook extension`,
+      );
+      assert.equal(featureLayerForArm(arm).prompts, undefined, `${id} keeps prompts.enabled off`);
+    }
+    assert.ok(armById("W").extensions.includes("extensions/index.ts"), "W keeps arm C's package extension");
+    assert.ok(
+      armById("UW").extensions.includes("benchmarks/agents/extensions/unified-search.ts"),
+      "UW keeps arm U's search extension",
+    );
   });
 });

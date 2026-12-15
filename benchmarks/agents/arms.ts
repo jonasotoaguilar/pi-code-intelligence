@@ -1,7 +1,10 @@
 import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
+import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
 import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmId } from "./types.ts";
+
+export { WORKFLOW_ENV };
 
 /**
  * The four gate arms from IMPLEMENTATION_PLAN §12. The only differences between arms are the
@@ -32,6 +35,9 @@ export const CONVENTIONAL_CODEGRAPH_TOOLS = [
 
 const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls", "codemode"] as const;
 const PACKAGE_EXTENSION = "extensions/index.ts";
+const UNIFIED_SEARCH_EXTENSION = "benchmarks/agents/extensions/unified-search.ts";
+const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
+const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playbook.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -211,6 +217,82 @@ const REPLACEMENT: ArmDefinition = {
 
 export const REPLACEMENT_ARMS: readonly ArmDefinition[] = [REPLACEMENT];
 
+/* -------------------------------------------------------------------------- */
+/* New mechanisms: unified search, find alias and workflow playbook           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Arm U: one unified `search` tool (S1). It replaces `grep`, `find`, `ls` and `explore` in its own
+ * arm with a single declared tool whose `mode` selects text, path, symbol, callers, impact, flow,
+ * related or auto; the bench extension reuses this package's retrieval pipeline.
+ */
+const UNIFIED_SEARCH: ArmDefinition = {
+  id: "U",
+  label: "unified-search",
+  summary:
+    "One unified `search` tool replaces grep/find/ls/explore; structural modes route through the " +
+    "package's CodeGraph retrieval with textual/path fallback.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm F: the same-name replacement surface (S3) with `find` backed by the structural/explore
+ * pipeline. Every other name stays as in arm R.
+ */
+const FIND_ALIAS: ArmDefinition = {
+  id: "F",
+  label: "replacement-find-alias",
+  summary:
+    "Arm R's same-name replacement surface with `find` backed by the structural/explore pipeline " +
+    "and path matching as fallback.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, ALIAS_FIND_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: ["find"],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/** Arm W: arm C plus the explore workflow playbook in the system prompt (S2). */
+const EXPLORE_PLAYBOOK: ArmDefinition = {
+  id: "W",
+  label: "explore-workflow-playbook",
+  summary: "Arm C plus one workflow playbook section in the system prompt, selected by env.",
+  features: { explore: true, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, WORKFLOW_PLAYBOOK_EXTENSION],
+  tools: ["explore", ...NATIVE_TOOLS],
+  backendTools: ["explore"],
+  cellEnv: { [WORKFLOW_ENV]: "explore" },
+};
+
+/** Arm UW: arm U plus the workflow playbook tuned for the unified `search` tool (S1+S2). */
+const UNIFIED_SEARCH_PLAYBOOK: ArmDefinition = {
+  id: "UW",
+  label: "unified-search-workflow-playbook",
+  summary:
+    "Arm U plus one workflow playbook section in the system prompt, tuned for unified `search`.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, WORKFLOW_PLAYBOOK_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+  cellEnv: { [WORKFLOW_ENV]: "unified" },
+};
+
+/**
+ * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
+ * counts keep their meaning. `arch` and `repos` allow them through `--arms`, and the `hard` suite
+ * will plan them when its own corpus is registered.
+ */
+export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
+  UNIFIED_SEARCH,
+  FIND_ALIAS,
+  EXPLORE_PLAYBOOK,
+  UNIFIED_SEARCH_PLAYBOOK,
+];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -231,9 +313,13 @@ export const K_ARM_REFUSALS: readonly string[] = K_ARMS.filter(
 );
 
 export function armById(id: ArmId): ArmDefinition {
-  const arm = [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].find(
-    (candidate) => candidate.id === id,
-  );
+  const arm = [
+    ...ARMS,
+    ...PROMPT_ARMS,
+    ...REPLACEMENT_ARMS,
+    ...SEARCH_WORKFLOW_ARMS,
+    ...K_ARMS,
+  ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
     throw new Error(`unknown arm ${id}`);
   }

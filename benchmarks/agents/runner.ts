@@ -770,7 +770,7 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
@@ -901,11 +901,13 @@ export async function main(argv: readonly string[], context: MainContext): Promi
 
   // An arm filter narrows the plan; it never widens it. An unknown id is refused instead of being
   // skipped, so a typo cannot silently measure a different set of policies than the one asked for.
-  const unknownArms = (parsed.arms ?? []).filter((id) => !suite.arms.some((arm) => arm.id === id));
+  // A suite's `selectableArms` are runnable by `--arms` without changing its default plan.
+  const selectable = [...suite.arms, ...(suite.selectableArms ?? [])];
+  const unknownArms = (parsed.arms ?? []).filter((id) => !selectable.some((arm) => arm.id === id));
   if (unknownArms.length > 0) {
     context.writeError(
       `unknown arm${unknownArms.length === 1 ? "" : "s"} ${unknownArms.join(", ")} for suite "${suite.name}"; ` +
-        `known: ${suite.arms.map((arm) => arm.id).join(", ")}`,
+        `known: ${selectable.map((arm) => arm.id).join(", ")}`,
     );
     context.writeError(USAGE);
     return EXIT_REFUSED;
@@ -913,7 +915,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   const plannedArms =
     parsed.arms === undefined
       ? suite.arms
-      : parsed.arms.flatMap((id) => suite.arms.filter((arm) => arm.id === id));
+      : parsed.arms.flatMap((id) => selectable.filter((arm) => arm.id === id));
 
   // The repetition count is refused before a plan exists: it multiplies the paid cells, so a count
   // outside the guard must never reach `buildPlan` and never print a plan that looks runnable.
