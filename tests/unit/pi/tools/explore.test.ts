@@ -112,17 +112,75 @@ describe("explore tool", () => {
     // The <tools> section is built from the snippet alone, and a tool without one is dropped.
     const snippet = tool?.promptSnippet ?? "";
     assert.notEqual(snippet.trim(), "", "a missing promptSnippet removes the tool from the system prompt");
-    assert.match(snippet, /explore/);
+    assert.match(snippet, /\bexplore\b/);
     assert.equal(snippet.includes("\n"), false, "one line");
-    assert.equal(snippet.length <= 70, true, `snippet is ${String(snippet.length)} characters`);
+    assert.equal(Buffer.byteLength(snippet, "utf8") <= 160, true, `snippet is ${String(Buffer.byteLength(snippet, "utf8"))} bytes`);
 
     const guidelines = tool?.promptGuidelines ?? [];
     assert.equal(guidelines.length >= 1, true, "at least one guideline names the tool");
     assert.equal(guidelines.length <= 3, true, "S7: at most three bullets per tool");
     for (const guideline of guidelines) {
-      assert.match(guideline, /explore/, `every guideline names explore: ${guideline}`);
+      assert.match(guideline, /\bexplore\b/, `every guideline names explore: ${guideline}`);
       assert.doesNotMatch(guideline, /use this tool/i);
     }
+  });
+
+  test("the shipped text names the jobs, guides selection and stays inside its byte budget", () => {
+    const pi = host();
+    registerExploreTool(pi as never, deps());
+    const tool = pi.tools[0];
+    const description = tool?.description ?? "";
+    const snippet = tool?.promptSnippet ?? "";
+    const guidelines = tool?.promptGuidelines ?? [];
+
+    // Snippet: one imperative line naming explore, the jobs it owns and "before grepping or reading".
+    assert.match(snippet, /^Use explore/i);
+    for (const job of [/callers/i, /impact/i, /request flows?/i, /complete sets?/i, /one call/i, /grepp?ing/i, /reading/i]) {
+      assert.match(snippet, job, `the snippet names: ${String(job)}`);
+    }
+
+    // Guidelines: concrete triggers in the user's language, and the grepping chain replacement.
+    const triggers = guidelines.join("\n");
+    assert.match(triggers, /who calls X/);
+    assert.match(triggers, /what breaks if I change X/);
+    assert.match(triggers, /how does a request reach Y/i);
+    assert.match(triggers, /list every X/i);
+    assert.match(triggers, /grepping several files to rebuild the chain/i);
+
+    // Description: returns, preference over grep/read, and one real worked example.
+    assert.match(description, /verified source ranges/i);
+    assert.match(description, /call paths/i);
+    assert.match(description, /blast radius/i);
+    assert.match(description, /complete sets/i);
+    assert.match(description, /prefer explore over grep or read/i);
+    const exampleCall = 'explore({query:"who calls refreshSession"})';
+    const exampleResult = "Caller: src/middleware.ts:3-5 — requireSession → refreshSession";
+    assert.ok(description.includes(exampleCall), "the description carries the worked call");
+    assert.ok(description.includes(exampleResult), "the description carries the one-line sample result");
+
+    // Parameter descriptions: every published property explains itself and how to write a good value.
+    const properties = (JSON.parse(JSON.stringify(ExploreInputSchema)) as {
+      properties: Record<string, { description?: string }>;
+    }).properties;
+    for (const [name, property] of Object.entries(properties)) {
+      assert.equal(typeof property.description, "string", `${name} carries a description`);
+      assert.ok((property.description ?? "").trim().length > 0, `${name} description is non-empty`);
+    }
+    assert.match(properties["query"]?.description ?? "", /who calls refreshSession/i, "query shows a good value");
+    assert.match(properties["scope"]?.description ?? "", /workspace/i, "scope explains what it restricts");
+
+    // Budget stated in contracts/TOOL_CONTRACTS.md §2; bytes are UTF-8, not characters.
+    const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+    const parameterDescriptions = Object.values(properties).map((property) => property.description ?? "");
+    assert.ok(bytes(description) <= 1600, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(snippet) <= 160, `snippet is ${String(bytes(snippet))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 512, `guidelines are ${String(bytes(guidelines.join("\n")))} bytes`);
+    assert.ok(
+      bytes(parameterDescriptions.join("\n")) <= 512,
+      `parameter descriptions are ${String(bytes(parameterDescriptions.join("\n")))} bytes`,
+    );
+    const total = bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterDescriptions.join("\n"));
+    assert.ok(total <= 2400, `total model-facing text is ${String(total)} bytes`);
   });
 
   test("an execute returns labeled text plus a schema-valid structured result", async () => {

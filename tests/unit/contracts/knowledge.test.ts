@@ -46,13 +46,13 @@ import {
  * the whole subject.
  */
 
-/** Byte-for-byte copy of the shipped input schema (main 8da94a9): off must not change a byte. */
+/** Byte-for-byte copy of the shipped input schema: off must not change a byte. */
 const SHIPPED_EXPLORE_INPUT_JSON =
-  '{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":500},"scope":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":false}';
+  '{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":500,"description":"Question, symbol, path or literal to find; name the relation or job, e.g. \\"who calls refreshSession\\" or \\"what breaks if I change parseConfig\\"."},"scope":{"type":"string","minLength":1,"maxLength":500,"description":"Workspace-relative file or directory that limits the search, e.g. \\"src\\" or \\"lib/auth\\"; omit for the whole workspace."}},"additionalProperties":false}';
 
 /** Byte-for-byte copy of the shipped description. */
 const SHIPPED_EXPLORE_DESCRIPTION =
-  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.";
+  'Find code implementations, callers, dependencies, execution flows, and affected files. Returns verified source ranges (path:start-end), call paths, the blast radius of a change, and complete sets of callers, implementations and tests; source snippets appear only when needed. Prefer explore over grep or read when one pattern cannot express the question — who calls X, what breaks if I change X, how a request reaches Y, list every X — or before grepping and reading several files to rebuild the chain. It takes no pattern: pass the question, symbol name or literal in query. Results state coverage and limits; an empty result is not proof of absence.\n\nExample: explore({query:"who calls refreshSession"}) returns\nCaller: src/middleware.ts:3-5 — requireSession → refreshSession';
 
 /** TOOL_CONTRACTS.md §2: the one short sentence added while the selector is enabled. */
 const CONTENT_DESCRIPTION_SENTENCE =
@@ -82,7 +82,7 @@ describe("explore content selector is feature gated", () => {
     }
     assert.match(
       description,
-      /one structural query replaces several text searches/,
+      /Prefer explore over grep or read/,
       "the description states the trade, not just the capability",
     );
     assert.equal(

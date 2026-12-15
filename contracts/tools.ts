@@ -21,7 +21,15 @@ export const EXPLORE_TOOL_NAME = "explore";
 
 /** TOOL_CONTRACTS.md §2 wording: discovery in one call, not an index admin tool. */
 export const EXPLORE_TOOL_DESCRIPTION =
-  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.";
+  "Find code implementations, callers, dependencies, execution flows, and affected files. " +
+  "Returns verified source ranges (path:start-end), call paths, the blast radius of a change, and " +
+  "complete sets of callers, implementations and tests; source snippets appear only when needed. " +
+  "Prefer explore over grep or read when one pattern cannot express the question — who calls X, " +
+  "what breaks if I change X, how a request reaches Y, list every X — or before grepping and " +
+  "reading several files to rebuild the chain. It takes no pattern: pass the question, symbol name " +
+  "or literal in query. Results state coverage and limits; an empty result is not proof of absence.\n\n" +
+  'Example: explore({query:"who calls refreshSession"}) returns\n' +
+  "Caller: src/middleware.ts:3-5 — requireSession → refreshSession";
 
 /**
  * The properties of the published `explore` input: one query and an optional scope. The gated
@@ -29,9 +37,21 @@ export const EXPLORE_TOOL_DESCRIPTION =
  * budgets stay internal, and no index-admin knob is exposed.
  */
 const exploreInputProperties = {
-  query: Type.String({ minLength: 1, maxLength: 500 }),
+  query: Type.String({
+    minLength: 1,
+    maxLength: 500,
+    description:
+      'Question, symbol, path or literal to find; name the relation or job, e.g. "who calls refreshSession" or "what breaks if I change parseConfig".',
+  }),
   /** Workspace-relative path or directory; retrieval is restricted to it, never widened. */
-  scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+  scope: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 500,
+      description:
+        'Workspace-relative file or directory that limits the search, e.g. "src" or "lib/auth"; omit for the whole workspace.',
+    }),
+  ),
 } as const;
 
 export const ExploreInputSchema = Type.Object(exploreInputProperties, strict);
@@ -170,7 +190,10 @@ export const EXPLORE_EMPTY_STATEMENT =
  * `code` until the `auto` routing is measured.
  */
 export const EXPLORE_CONTENT_VALUES = ["auto", "code", "docs", "config", "all"] as const;
-export const ExploreContentSchema = Type.Enum(EXPLORE_CONTENT_VALUES);
+export const ExploreContentSchema = Type.Enum(EXPLORE_CONTENT_VALUES, {
+  description:
+    "Restrict evidence: auto, code, docs, config or all; use docs for docs and config for manifests/settings, omit for code.",
+});
 export type ExploreContent = Static<typeof ExploreContentSchema>;
 
 /** The shipped input plus the selector; never registered while the feature flag is off. */
@@ -324,7 +347,7 @@ export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
  * arm is known and re-read, so the sentence appears exactly while the arm is on and the tool is
  * declared.
  */
-export const BASH_DESCRIPTION_LINE = "Use read, grep or edit (parallel when independent), not cat, sed, rg.";
+export const BASH_DESCRIPTION_LINE = "Use read, grep or edit for files, not cat, sed, rg.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =

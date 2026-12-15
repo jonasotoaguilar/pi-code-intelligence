@@ -244,13 +244,13 @@ function resolvePlan(deps: ExploreToolDeps): ExplorePlan {
  * from it, so the one line that keeps `explore` in the prompt states what it answers (S4, S11).
  */
 export const EXPLORE_PROMPT_SNIPPET =
-  "explore: callers, blast radius, flows and complete sets in one call";
+  "Use explore for callers, impact of a change, how a request flows and complete sets — one call before grepping or reading";
 
 /** At most three bullets, each naming the tool and the job it does better than a pattern (S7). */
 export const EXPLORE_PROMPT_GUIDELINES: readonly string[] = [
-  "Use explore for who calls a symbol: grep returns the matching lines, not the complete caller set.",
-  "Use explore before a change to see its blast radius across files; grep shows text, not what breaks.",
-  "Use explore to trace how a request flows across files; grep matches one pattern at a time.",
+  'Use explore for "who calls X?" and "what breaks if I change X?" — callers, blast radius and affected tests.',
+  'Use explore for "how does a request reach Y?" and "list every X" — complete sets in one call.',
+  "Use explore instead of grepping several files to rebuild the chain.",
 ];
 
 export function createExploreTool(

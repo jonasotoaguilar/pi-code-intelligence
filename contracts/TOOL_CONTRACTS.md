@@ -70,25 +70,36 @@ Tool metadata is part of the model-visible prompt prefix, so declaring a paramet
 
 ### explore
 
-Description (shipped, selector disabled): Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.
+Description (shipped, selector disabled):
+
+```text
+Find code implementations, callers, dependencies, execution flows, and affected files. Returns verified source ranges (path:start-end), call paths, the blast radius of a change, and complete sets of callers, implementations and tests; source snippets appear only when needed. Prefer explore over grep or read when one pattern cannot express the question — who calls X, what breaks if I change X, how a request reaches Y, list every X — or before grepping and reading several files to rebuild the chain. It takes no pattern: pass the question, symbol name or literal in query. Results state coverage and limits; an empty result is not proof of absence.
+
+Example: explore({query:"who calls refreshSession"}) returns
+Caller: src/middleware.ts:3-5 — requireSession → refreshSession
+```
 
 Description (only when the content selector is enabled, one short sentence added): the same text plus "Documentation and configuration are searched when specified or when they carry relevant constraints; use `content` to restrict the search." Do not publish the second wording while the selector is disabled.
 
-Prompt snippet (shipped, unchanged by the content selector): `explore: callers, blast radius, flows and complete sets in one call`. The `<tools>` section of the system prompt is built from this field alone and a tool without it is dropped from that section, so it is required, not optional.
+Prompt snippet (shipped, unchanged by the content selector): `Use explore for callers, impact of a change, how a request flows and complete sets — one call before grepping or reading`. The `<tools>` section of the system prompt is built from this field alone and a tool without it is dropped from that section, so it is required, not optional.
 
-Prompt guidelines (shipped, at most three, each naming the tool and the job it does better than a pattern):
+Prompt guidelines (shipped, at most three, each naming the tool; the triggers are the user's own wording and the last bullet replaces grepping several files to rebuild the chain):
 
-- Use explore for who calls a symbol: grep returns the matching lines, not the complete caller set.
-- Use explore before a change to see its blast radius across files; grep shows text, not what breaks.
-- Use explore to trace how a request flows across files; grep matches one pattern at a time.
+- Use explore for "who calls X?" and "what breaks if I change X?" — callers, blast radius and affected tests.
+- Use explore for "how does a request reach Y?" and "list every X" — complete sets in one call.
+- Use explore instead of grepping several files to rebuild the chain.
+
+Worked example: the description carries exactly one call/result pair, taken from a real output of this tool. `explore({query:"who calls refreshSession"})` returns the line `Caller: src/middleware.ts:3-5 — requireSession → refreshSession`. A test asserts the description contains the call, the result line and the parameter descriptions below.
 
 A test asserts the registration carries a non-empty snippet naming `explore` and guidelines that name it, because the metadata is not inherited and its absence removes the tool from the prompt without any runtime error.
 
+**Text budget:** a test enforces these UTF-8 byte caps on the shipped text — description at most 1600 bytes, prompt snippet at most 160, prompt guidelines at most 512 when joined by a newline, parameter descriptions at most 512 when joined by a newline, and the four fields together at most 2400. As shipped with the selector disabled the description is 785 bytes, the snippet 122, the guidelines 273 and the parameter descriptions 259 (total 1439); with the selector enabled the description is 924 bytes and the parameter descriptions 379 (total 1698). The content-selector sentence and the gated `content` description stay under the same per-field caps.
+
 ```ts
 interface ExploreInput {
-  query: string; // required; nonempty natural language, name or literal
-  scope?: string; // workspace-relative path or directory; restricts retrieval
-  content?: "auto" | "code" | "docs" | "config" | "all"; // P1, declared only when enabled
+  query: string; // required; description: Question, symbol, path or literal to find; name the relation or job, e.g. "who calls refreshSession" or "what breaks if I change parseConfig".
+  scope?: string; // description: Workspace-relative file or directory that limits the search, e.g. "src" or "lib/auth"; omit for the whole workspace.
+  content?: "auto" | "code" | "docs" | "config" | "all"; // P1, declared only when enabled; description: Restrict evidence: auto, code, docs, config or all; use docs for docs and config for manifests/settings, omit for code.
 }
 ```
 
@@ -245,7 +256,7 @@ Prompt guidelines (shipped, three short bullets, each naming `bash`):
 
 A test asserts the snippet exists, names `bash`, stays under 80 bytes, that every guideline names `bash`, and — mechanically — that the guidelines and the description sentence name exactly `read`, `grep` and `edit` as whole words in any letter case while the snippet names only `bash`. The names that may not appear anywhere are `find`, `ls`, `write`, `explore`, `recall`, and the phrase "search tool"; plain English verbs and the shell commands the guidance replaces are allowed. The real-host suite covers four sessions: the full native surface, an allowlist narrowed at `session_start` by another extension, one narrowed inside another extension's own `before_agent_start`, and one whose loadout hides a declaration. In all four, the `<tools>` row is this package's snippet while the guidelines and the description sentence name `read`, `grep` and `edit`.
 
-Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Use read, grep or edit (parallel when independent), not cat, sed, rg." The owned definition declares no sentence of its own: it is the seam's line, so its two conditions are the arm and the declared set — with the arm off, or with any of `read`, `grep` and `edit` not declared, the owned `bash` description is the host's own words byte for byte; with both conditions met the line is added exactly once. The line is an imperative and was shortened for the S17 token budget (run 13): the longer anti-pattern list and the batch pointer live in the owned tool's guidelines instead. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
+Description (arm on only): the host's description plus the loadout seam's line, from the single constant (`BASH_DESCRIPTION_LINE`) — "Use read, grep or edit for files, not cat, sed, rg." The owned definition declares no sentence of its own: it is the seam's line, so its two conditions are the arm and the declared set — with the arm off, or with any of `read`, `grep` and `edit` not declared, the owned `bash` description is the host's own words byte for byte; with both conditions met the line is added exactly once. The line is an imperative and was shortened for the S17 token budget (run 13): the longer anti-pattern list and the batch pointer live in the owned tool's guidelines instead. The seam is the simplest correct place for it because the arm is resolved per session — at `session_start` and on reload — while the definition is built once at load; a sentence baked into the definition would freeze a decision the arm is allowed to change.
 
 **A native `bash` — the default — keeps the host's own description, plus one line while the arm is on and a carrier is admitted** (in `augmented` mode with the arm on but no admitted carrier the seam does not run and the declaration stays the host's), added through the loadout seam: see [the loadout seam's three lines](#the-loadout-seams-three-lines-t4-s2s10s12). Its schema, execution and result are the host's, as they always were.
 
@@ -317,7 +328,7 @@ Shipped text, verbatim:
 
 | Tool | The added line |
 |---|---|
-| `bash` | Use read, grep or edit (parallel when independent), not cat, sed, rg. |
+| `bash` | Use read, grep or edit for files, not cat, sed, rg. |
 | `find` | Use it for files by name; use `grep` for content with file paths and line numbers. |
 | `ls` | Use it for directory entries; use `grep` for content with file paths and line numbers. |
 

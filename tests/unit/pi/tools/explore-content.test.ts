@@ -31,7 +31,7 @@ import {
 
 /** Byte-for-byte copy of the shipped input schema: the flag off must not change a byte. */
 const SHIPPED_EXPLORE_INPUT_JSON =
-  '{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":500},"scope":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":false}';
+  '{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":500,"description":"Question, symbol, path or literal to find; name the relation or job, e.g. \\"who calls refreshSession\\" or \\"what breaks if I change parseConfig\\"."},"scope":{"type":"string","minLength":1,"maxLength":500,"description":"Workspace-relative file or directory that limits the search, e.g. \\"src\\" or \\"lib/auth\\"; omit for the whole workspace."}},"additionalProperties":false}';
 
 const OPERATIONS_DOC = ["# Operations", "", "## Retry limits", "", "Three attempts per request.", ""].join("\n");
 
