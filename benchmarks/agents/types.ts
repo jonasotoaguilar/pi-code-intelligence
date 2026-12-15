@@ -10,7 +10,7 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale";
+export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch";
 
 export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3";
 

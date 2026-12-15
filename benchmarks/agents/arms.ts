@@ -66,9 +66,12 @@ const EXPLORE: ArmDefinition = {
   id: "C",
   label: "explore",
   summary: "Arm A plus this package's unified explore tool; native read and grep stay untouched.",
+  // Deliberate position experiment: `explore` is listed first, before the native tools, to measure
+  // whether the first-listed position helps the rewritten declaration get chosen. Every other arm
+  // keeps its recorded order.
   features: { explore: true, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "explore"],
+  tools: ["explore", ...NATIVE_TOOLS],
   backendTools: ["explore"],
 };
 

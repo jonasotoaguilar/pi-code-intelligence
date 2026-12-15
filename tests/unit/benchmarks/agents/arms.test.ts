@@ -66,15 +66,26 @@ test("arm B adds only the conventional CodeGraph tools, provided by an external 
   assert.ok((arm.externalProvider?.requirement ?? "").length > 0);
 });
 
-test("arm C turns on explore only, through this package's extension", () => {
+test("arm C turns on explore only, through this package's extension, and lists it first", () => {
   const arm = armById("C");
   assert.deepEqual(arm.features, { explore: true, recall: false, outputShaping: false });
   assert.deepEqual(arm.extensions, ["extensions/index.ts"]);
-  assert.ok(arm.tools.includes("explore"));
+  assert.equal(arm.tools[0], "explore", "explore is first to measure the first-listed position effect");
+  assert.deepEqual(arm.tools.slice(1), [...STANDARD_TOOLS], "the native tools keep their order after explore");
   assert.equal(arm.tools.includes("recall"), false);
   assert.deepEqual(arm.backendTools, ["explore"]);
   for (const name of STANDARD_TOOLS) {
     assert.ok(arm.tools.includes(name), name);
+  }
+});
+
+test("only arm C moves explore to the front; D, P, R and K keep their recorded tool order", () => {
+  const nativeFirst = [...STANDARD_TOOLS, "explore"];
+  assert.deepEqual(armById("D").tools, [...STANDARD_TOOLS, "explore", "recall"]);
+  assert.deepEqual(armById("P").tools, nativeFirst);
+  assert.deepEqual(armById("R").tools, [...STANDARD_TOOLS]);
+  for (const id of ["K0", "K1", "K2", "K3"] as const) {
+    assert.deepEqual(armById(id).tools, nativeFirst, `${id} keeps explore last`);
   }
 });
 

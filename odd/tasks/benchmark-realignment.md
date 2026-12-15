@@ -980,3 +980,67 @@ and the recorded review rather than a re-derived per-task table; `repo-express-i
 both arms in that record but is repaired here and is not floor. `docs/BENCHMARKS.md` was not edited
 because it is outside the allowed edit surfaces; report shape documentation lives in
 `benchmarks/agents/README.md`.
+
+## Architecture discovery suite (`arch`) and arm C's first-listed `explore`
+
+**The gap this measures.** `explore`'s rewritten declaration (trigger phrases plus one worked
+example, commit `8733b79`) has never been measured on architecture discovery tasks where the
+baseline's shell needs many calls. The existing corpora are single-pattern file-set questions; this
+slice adds a sixth suite, `arch`, with four `front: exploration` / `tier: large` tasks on the already
+pinned fastify, hono and nest clones (express was not used because its six-file `lib/` has no
+comparable many-call shape).
+
+**Tasks, gold source and derivation.** Every answer is a literal in its committed `node --test`
+probe under `corpus/probes/arch-*.test.ts`; reference answers live in
+`corpus/arch/gold/answers/<task-id>.json` and `corpus/arch/gold/README.md` records the source. Gold
+was derived from the cached clones at the pinned commits by static parsing, and
+`tests/unit/benchmarks/agents/arch-corpus.test.ts` re-derives it with
+`tests/unit/benchmarks/agents/support/arch.ts` when the cache is warm (a cold cache skips that
+derivation with its reason; the literal reference answer still pins the probe).
+
+| Task | Shape | Probe | Gold derivation from pinned clone |
+|---|---|---|---|
+| `arch-fastify-request-flow` | request flow | `arch-fastify-request-flow.test.ts` | function declaration lines and call edges in `lib/route.js`, `lib/handle-request.js`, `lib/reply.js` -> nine `file:line:function` entries |
+| `arch-nest-helpers-impact` | impact partition | `arch-nest-helpers-impact.test.ts` | import-specifier resolution over non-test `packages/**/*.ts`: 3 files through `@nestjs/core` -> `packages/core/index.ts` -> `helpers/index.ts` (`affected`), 6 direct relative imports of the declaration modules (`unaffected`) |
+| `arch-nest-execution-context-callers` | callers including re-export | `arch-nest-execution-context-callers.test.ts` | exact non-test `new ExecutionContextHost(` sites under `packages/`: 11 files, including 4 through `@nestjs/core/internal` and excluding type-only importers |
+| `arch-hono-middleware-reexports` | complete set | `arch-hono-middleware-reexports.test.ts` | `src/middleware/*/index.ts` re-exports resolved to sibling value declarations: 6 directories (`jwk`, `jwt`, `language`, `request-id`, `secure-headers`, `timing`); `compress`, `etag`, `serve-static` are explicit negatives |
+
+Each task has a `headroom` note explaining why one grep/read cannot answer, protects `["."]`, and
+has a deterministic probe comparing `answer.json` by exact `deepEqual`. `arch-non-vacuity.test.ts`
+proves each probe rejects an untouched tree, accepts its committed reference, agrees with itself
+twice, rejects a plausible wrong answer (missing step, wrong partition side, type-only decoy,
+`compress` false positive), and fails a protected-file rewrite even with the right answer.
+
+**Plan and cells.** `ARCH_TASKS` is registered as `SUITES.arch` and `SUITE_NAMES` with arms A, C and
+R (`REPLACEMENT_ARMS`), 4 tasks x 3 arms = 12 cells; the five existing suites keep 64, 48, 52, 12
+and 18. The requested dry run
+`node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model`
+exits 0 and prints `Architecture pilot plan: 4 tasks x 3 arms x 5 repetitions = 60 cells, one run per
+cell`, `repetitions: 5 (indices 0..4, grouped per task)` and `estimated attempts: 60`.
+`arch-suite.test.ts` pins the registry, the 12-cell default, the 60-cell dry run and the unchanged
+cells of every existing suite.
+
+**Arm C position.** `arms.ts` now lists `explore` first in arm C's `tools` array
+(`["explore", ...NATIVE_TOOLS]`) to test the first-listed position effect separately from the
+rewritten declaration text. Arms A, B, D, P, R and K0-K3 keep their recorded tool order; D and K
+arms stay native-first with `explore` last, and P keeps its recorded order. `arms.test.ts` pins the
+new C order and the unchanged order of D, P, R and K0-K3; `arms-prompts.test.ts` compares P and C by
+tool set with a note explaining why the one deliberate order difference is excluded; the README
+documents the deliberate change.
+
+**RED/GREEN and gates.** RED observed before implementation: `arch-corpus`, `arch-non-vacuity` and
+`arch-suite` failed with `ERR_MODULE_NOT_FOUND` for the absent corpus module, `arms.test.ts` failed
+on `explore` not being first, and `suite.test.ts` failed because the registry lacked `arch`
+(5 failures, 35 passes in the focused run). GREEN: focused 73/73 after implementation; full
+`npm test` 2385 / 2385 pass (0 fail, 0 skipped), `npx tsc --noEmit` exit 0,
+`npm run check:boundaries` 387 files / 0 violations, arch dry run exit 0 with 60 cells as above.
+No paid run, no commit and no push were made.
+
+**Where the brief differed from the tree.** (1) Only fastify, hono and nest were used for the four
+shapes; express is pinned but was left out because its six-file `lib/` did not offer a comparable
+multi-call architecture shape for all four shapes. (2) The caller task's real symbol
+(`ExecutionContextHost`) has callers through a re-export (`@nestjs/core/internal`) but no aliased
+import binding, so it covers re-export and type-only decoys rather than an alias. (3) Gold re-derivation
+from the cache requires the clone's detached HEAD to equal the pinned commit; on a cold cache the
+four clone-derivation tests skip with that reason while the literal gold in the committed probes
+and gold JSON still pins the answer.

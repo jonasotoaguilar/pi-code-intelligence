@@ -1,0 +1,15 @@
+{
+  "affected": [
+    "packages/microservices/listeners-controller.ts",
+    "packages/platform-fastify/multipart/multipart/multipart-interceptor.factory.ts",
+    "packages/websockets/web-sockets-controller.ts"
+  ],
+  "unaffected": [
+    "packages/core/exceptions/base-exception-filter.ts",
+    "packages/core/injector/internal-core-module/internal-core-module-factory.ts",
+    "packages/core/injector/internal-providers-storage.ts",
+    "packages/core/inspector/serialized-graph.ts",
+    "packages/core/middleware/middleware-module.ts",
+    "packages/core/router/router-explorer.ts"
+  ]
+}

@@ -1,4 +1,5 @@
 import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, PROMPT_ARMS, REPLACEMENT_ARMS, armById } from "./arms.ts";
+import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
@@ -63,11 +64,19 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Same three arms as headroom: bare Pi, adding explore, and the same-name replacement surface.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
   },
+  arch: {
+    name: "arch",
+    planLabel: "Architecture pilot plan",
+    tasks: ARCH_TASKS,
+    // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
+    // replacement surface: the three cells an architecture discovery task compares.
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {

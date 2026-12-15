@@ -29,7 +29,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves five suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves six suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -40,6 +40,7 @@ launched) with the names that exist.
 | `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
 | `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
 | `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
+| `arch` | `corpus/arch/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured.
@@ -48,6 +49,34 @@ The `scale` turn caps are decoupled from the verdict: caps are doubled so one-fi
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
 unchanged), and the batch form is evaluated on fewer turns rather than on a cliff. A future
 tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
+
+### The architecture suite (`arch`)
+
+Four deterministic architecture-discovery tasks on the already pinned clones — fastify, nest and
+hono — one per shape, all `front: exploration` and `tier: large`. A suite of its own because the
+previous corpora measured whether one pattern finds a file set; these measure whether the
+separately-declared `explore` gets chosen and pays off where the baseline's shell needs many calls:
+
+| Task | Shape | Answer (`answer.json`) | Gold source |
+|---|---|---|---|
+| `arch-fastify-request-flow` | request flow | ordered `file:line:function` chain from `routeHandler` to `Reply.prototype.send` | function declarations and call edges in the pinned fastify clone |
+| `arch-nest-helpers-impact` | impact partition | `affected` vs `unaffected` importing files | import resolution through `@nestjs/core` -> `helpers/index.ts` vs declaration modules in the pinned nest clone |
+| `arch-nest-execution-context-callers` | callers including re-export | exact non-test construction-site files | `new ExecutionContextHost(...)` sites in the pinned nest clone, direct and `@nestjs/core/internal` |
+| `arch-hono-middleware-reexports` | complete set | middleware directories whose `index.ts` re-exports a sibling factory | re-export resolution against sibling value declarations in the pinned hono clone |
+
+Each task carries a `headroom` note naming why one grep/read cannot answer it, protects the whole
+tree (`protectedPaths: ["."]`), and is graded by a committed `node --test` probe comparing
+`answer.json` to a literal array — no judge model. Gold lives in `corpus/arch/gold/answers/` and is
+re-derived from the pinned clones by `arch-corpus.test.ts` when the cache is warm (the clone is
+absent only when the cache is cold, in which case that re-derivation skips with its reason while
+the literal reference answer still pins the probe). Plan it with:
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model
+```
+
+That prints `4 tasks x 3 arms x 5 repetitions = 60 cells`; the default one-repetition plan is 12
+cells, and the five previously recorded suites keep 64, 48, 52, 12 and 18.
 
 ## Arms
 
@@ -59,7 +88,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 |---|---|---|---|
 | A | native Pi | none | none |
 | B | A plus conventional CodeGraph tools | `benchmarks/agents/extensions/codegraph-tools.ts` (benchmark only, not packaged) | `codegraph_query`, `codegraph_callers`, `codegraph_impact` |
-| C | A plus unified `explore` | `extensions/index.ts`, `features.explore` | `explore` |
+| C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
@@ -67,6 +96,13 @@ Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codem
 harness tool (built in, with `defaultActive: false`), so declaring it in every arm keeps the
 comparison on the same tool surface and gives the baseline the same capabilities as the treatment.
 `--tools` replaces Pi's default selection, and naming `codemode` enables it explicitly.
+
+**Arm C lists `explore` first on purpose.** Its `tools` array is `explore,read,write,...,codemode`
+while every other arm keeps the recorded native-first order (D and the K arms still list `explore`
+after `codemode`; P keeps the order it was recorded with). The rewritten `explore` declaration now
+names its triggers and a worked example; listing it first tests whether the first-listed position
+also moves adoption, separately from the text change, and it is the only tool-order difference in
+the suite. Arms A, B, D, P, R and K0-K3 are unchanged.
 
 Arm B needs a Pi extension that wraps the installed `codegraph` CLI and registers those three
 tool names. The benchmark's own one lives in this repository as

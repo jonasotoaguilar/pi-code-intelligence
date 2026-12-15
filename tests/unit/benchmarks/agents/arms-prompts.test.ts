@@ -25,7 +25,9 @@ describe("the prompt-layer arm", () => {
     const c = armById("C");
     const p = armById("P");
     assert.deepEqual(p.features, c.features);
-    assert.deepEqual(p.tools, c.tools);
+    // Arm C alone moved `explore` to the front for the first-listed position experiment; P keeps
+    // the order it was recorded with, so the shared claim is the tool set, not its order.
+    assert.deepEqual([...p.tools].sort(), [...c.tools].sort());
     assert.deepEqual(p.backendTools, c.backendTools);
   });
 });
