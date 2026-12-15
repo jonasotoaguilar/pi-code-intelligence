@@ -52,6 +52,14 @@ in our layer (or an optional LSP sidecar), never by patching a foreign repositor
 coverage and our own extractors; test runners and their selection granularity documented per language; a
 language with no runner adapter keeps the conservative fallback (whole suite) rather than a guess.
 
+**S11 — Which tests: kind by kind.** "la duda si los test transitivo seria solo los unit test o todos. Hay unit test,
+integracion, componentes e2e ... los e2e involucra varios por ejemplo y es un camino no la funcion en si". Unit and
+component tests are selected transitively by symbol/module; integration tests when they import the changed module
+or a full-run coverage record shows they exercised it; **e2e is never selected by symbol** (it exercises a route,
+not a function) and runs only under an explicit widening rule (public API/route/config change) or in CI/on demand.
+Every test carries its kind in the store; the hook never guesses a missing kind - it widens to the file/suite.
+Verificación: docs/research/AUTO_TEST_MODULE_EVIDENCE.md sections 1, 2 and 5.
+
 **S10 — Measured before trusted.** A dedicated benchmark measures turns saved, wall time, tokens, and, above
 all, an oracle comparison: injected faults must never be missed by the selection, and a recycled pass must
 never hide a red test.
@@ -190,3 +198,5 @@ ajenos. Sino que nueyra tool si lo usa que sume por cuenta propia lo que le falt
 **L3** (verbatim): "pero como dioje ahora analiosas, invesitga y disenas y documentas, se emepzara a construir
 luego, primero prioridad terminar lo actual, sus benchmarts y dejarlo de verdad fino, que sea efectivo
 realmente se obtenga esa ganancia que buscamos".
+
+**L4** (verbatim): "Igual la duda si los test transitivo seria solo los unit test o todos. Hay unit test, intregration, componentes e2e. Ver cuales se deben buscar o ejecutar, como lo hacen los ejemplos que revisaste. Si son todos lo test o solo una parte. Porque e2e involucra varios por ejemplos y es un camino no la función en si creo, o podría ser el camino de esa, nose bien que diseño"
