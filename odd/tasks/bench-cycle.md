@@ -1,0 +1,67 @@
+# Benchmark and correction cycle
+
+How the package is evaluated and how a change is accepted, reverted or combined. Companion documents:
+`odd/tasks/tool-surface.md` (the feature and its measurements, L61-L69), `odd/tasks/benchmark-realignment.md`
+(the benchmark harness and corpora), `docs/BENCHMARKS.md` (targets).
+
+## The cycle
+
+1. **One variant per run.** A change is stated in one line (what it changes and the expected direction of
+   effect). One run tests it; two changes ride together only when their surfaces cannot interact (a prompt
+   text and a benchmark metric, for example).
+2. **The run.** `--suite scale --repetitions 10` and `--suite repos --repetitions 3`, arms A (bare Pi) and R
+   (this package's same-name surface), model `opencode-go/deepseek-v4.1-flash`, pinned host 1.10.0, caps
+   `--max-attempts` / `--budget-usd 10`, fresh `--out` directory. `codemode` is part of the standard tool
+   surface declared in every arm. One run costs about US$0.15-0.20.
+3. **Read `report.json`, never the raw sums alone.**
+   - pass: paired McNemar p value and the task-clustered bootstrap CI of passRate (decision denominator:
+     floor tasks excluded);
+   - turns / tokens / costUsd: paired differences with 95% CI (task-clustered bootstrap);
+   - cost per verified success per arm; partialScore medians; outcome buckets kept separate;
+   - behavioural counters: `commandCd` (cd anywhere / first), `reads`/`files` batch counts, ownership,
+     result bytes by tool, in-session duplicate result bytes.
+4. **Verdict rules.**
+   - **keep** when the decision metric improves without a regression in pass (CI of passRate not negative) and
+     the behavioural counters move in the intended direction;
+   - **revert** when a metric regresses significantly (CI excludes 0 against us) or pass drops;
+   - **inconclusive** when the CI crosses 0: keep only if the change is a prerequisite for another test, and
+     re-run it with more repetitions before relying on it;
+   - **combine** only after each part was measured alone; a combination is itself one more variant and gets
+     its own run. If a combination regresses, revert the last part added.
+5. **Record.** Every run appends one row to the ledger below (variant, what changed, key numbers, verdict) and
+   the full `aggregate.json` / `report.json` of a kept or reverted run is summarised in
+   `benchmarks/reports/cycle-ledger.md` so the evidence survives `/tmp`.
+
+## Ledger
+
+Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals and medians from
+`aggregate.json` (logged in `odd/tasks/tool-surface.md` L61-L68).
+
+| # | Variant | Change | Key numbers (R vs A) | Verdict |
+|---|---|---|---|---|
+| 1 | baseline | headroom suite, 24 cells | 12/12 both; tokens +35.6%; 0 batch options; bash 56 vs 46; turns 66 vs 60 | — (diagnostic) |
+| 2 | trim 1 | schema descriptions shortened (6,758 -> 5,437 B declared) | 15/18 vs 18/18; batch starts (reads 2, files 4); bash 38 vs 45; +23% tokens | keep |
+| 3 | trim 2 | nested schema copies stripped, snippets/guidelines to two bullets, grep guideline stops naming explore | 28=28; bash 54 vs 75; calls 112 vs 127; +15.2% tokens; reads 10/53, files 7/40 | keep |
+| 4 | grep bound 5 -> 100 | enrichment fired on real repos | 27 vs 29; +33.5% tokens; 0 batch on repos | keep (prerequisite) |
+| 5 | run 4 re-run | same suite, same tree | 30 vs 28; +11.7% tokens; middleware task R 3/3 vs A 1/3 | keep |
+| 6 | arm R owns bash | bash prompt metadata ours | 25 vs 23; turns 124=124; calls 124 vs 135; bash 59 vs 74 | keep |
+| 7 | trim 4 | descriptions back to host's own, compact reads/files items, loadout 256 B | scale 25=25, calls 134 vs 138, bash 64 vs 77, +15.1% (median/turn +12.5%); repos 27 vs 30, +32.0% | keep (prerequisite) |
+| 8 | bash guideline names read/grep/edit | reverses L53 for measurement | scale 25=25, calls 127 vs 149, bash 56 vs 64, +14.4% (median/turn +3.1%); repos 29 vs 28, +7.8%, cost +1.5% | keep |
+| 9 | larger sample | scale x10 (120 cells), repos x6 (156) | scale 47 vs 54, turns +28; repos 56 vs 57, turns +18; median tokens/turn R lower (-3.7%/-2.3%) | diagnostic |
+| 10 | edit guideline direct | "call edit directly, without reading first" | scale 51 vs 55, turns +14, bash 115 vs 155, +9.6% | keep |
+| 11 | imperative bash description | Hermes-style line, gated on read+grep+edit | scale 49 vs 55, turns +25; bash 143 vs 152 (no effect); repos 27 vs 29, tokens -5.1%, cost -8.3% | keep (repos), flag scale |
+| 12 | workdir + fresh-shell guideline | bash `workdir` parameter | cd first token 68 -> 12 (repos), 59 -> 12 (scale); bash 125 vs 149; repos cost -0.3%, tokens +8.4%; scale tokens +19.9% | keep (behaviour), flag tokens |
+| 13 | never-cd guideline + new report | prompt hardening + paired stats | scale 46 vs 52, McNemar p=0.146, turns +0.57 CI [0.27,0.90], tokens +4,240 CI [2,206,6,793]; repos 28 vs 27, p=1.0, tokens +6,660 CI [1,960,11,497]; cd 21/18 | keep guidance; report reveals token regression |
+| 14 | payload 767 B + bounded enrichment + bench validity | schemas/prompts trimmed, grep 20/2/1, caps x2, floor, partial | scale 59 vs 60 p=1, turns +0.53 CI [0.32,0.85], tokens +4,163 CI [2,416,6,019], cost/pass 0.00162 vs 0.00142; repos 36 vs 35 p=1, turns -0.03 CI [-0.36,0.36], tokens -4,685 CI [-22,320,7,052], cost/pass 0.00256 vs 0.00270 | keep (repos at parity, R cheaper per success) |
+| 15 | parallel-call hint in the loadout line | "(parallel when independent)" | scale partial: 48 vs 50, turns +36 on 100 cells, tokens +30% | revert if final confirms |
+| 16 | codemode in every arm + explore text rewrite | standard tool surface + explore triggers/example | pending |
+
+## What the ledger already says
+
+- The payload and the turns are the two costs; the payload went from +4,268 B to +767 B and the per-turn
+  median gap closed, but turns still differ on the synthetic suite because the model explores with several
+  one-purpose calls where the baseline compounds shell.
+- Exact-duplicate dedupe has no volume (0% in scale, 4-7% in repos in-session); do not build it.
+- `workdir` is the one option that changed behaviour at scale (cd 68 -> 12) and it is kept.
+- On real repositories the paired report shows parity on pass, turns and tokens with R cheaper per verified
+  success; on `scale` the suite is at ceiling and R pays the payload plus extra turns.
