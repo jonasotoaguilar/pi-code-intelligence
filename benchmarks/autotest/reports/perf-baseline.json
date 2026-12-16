@@ -1,0 +1,1295 @@
+{
+  "schemaVersion": 1,
+  "mode": "full",
+  "iterations": {
+    "incremental": 5,
+    "warmQuery": 7,
+    "hookSteady": 3
+  },
+  "environment": {
+    "node": "22.23.3",
+    "platform": "linux",
+    "arch": "x64",
+    "codegraphAvailable": true
+  },
+  "repos": [
+    {
+      "id": "express",
+      "description": "Express.js cached real repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 216,
+      "map": {
+        "coldFull": {
+          "durationMs": 107.16724599999998,
+          "filesWalked": 216,
+          "filesHashed": 142,
+          "filesExtracted": 142,
+          "testsEnumerated": 0,
+          "rowsWritten": {
+            "files": 142,
+            "edges": 116,
+            "gaps": 41,
+            "tests": 0
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 47.76680799999997,
+          "p50": 50.30907000000002,
+          "p95": 60.38303099999996,
+          "max": 60.38303099999996,
+          "mean": 52.8739274
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 0.5571580000000722,
+          "p50": 0.740807000000018,
+          "p95": 0.9397149999999783,
+          "max": 0.9397149999999783,
+          "mean": 0.7293087142857075
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 3.0930080000000544,
+          "p50": 3.1664429999999584,
+          "p95": 4.042921999999976,
+          "max": 4.042921999999976,
+          "mean": 3.337986142857127
+        },
+        "recycle": {
+          "status": "skipped",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 0.6796849999999495,
+            "p50": 0.7539709999999786,
+            "p95": 0.980380000000082,
+            "max": 0.980380000000082,
+            "mean": 0.772067857142864
+          },
+          "snapshotRows": {
+            "files": 142,
+            "edges": 116,
+            "gaps": 41,
+            "tests": 0
+          },
+          "queryPlanMs": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "note": "no snapshot/tests available"
+        }
+      },
+      "hook": {
+        "status": "skipped",
+        "skipReason": "no adapter detected for this repository",
+        "adapterIds": [],
+        "coldFirstEdit": {
+          "totalMs": 0,
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 2275.798511,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 364.6278450000009,
+          "p50": 369.5622709999998,
+          "p95": 376.746721,
+          "max": 376.746721,
+          "mean": 370.3122790000002
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 583.769843,
+          "p50": 585.5077090000004,
+          "p95": 604.0939629999993,
+          "max": 604.0939629999993,
+          "mean": 589.706966
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 587.8918200000007,
+          "p50": 590.5652829999999,
+          "p95": 632.6356189999997,
+          "max": 632.6356189999997,
+          "mean": 603.6975740000001
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 527.6704050000008,
+          "p50": 534.9079929999998,
+          "p95": 536.6742639999993,
+          "max": 536.6742639999993,
+          "mean": 533.0842206666666
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 1763.3797,
+          "p50": 1775.7556260000001,
+          "p95": 1810.199192,
+          "max": 1810.199192,
+          "mean": 1783.111506
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 7977.527947999998,
+          "statusSpawns": 15,
+          "statusMs": 5664.634645999999,
+          "querySpawns": 12,
+          "queryMs": 2312.8933019999995,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 5297.022833999999
+        },
+        "timeoutHits": 0
+      }
+    },
+    {
+      "id": "fastify",
+      "description": "Fastify cached real repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 396,
+      "map": {
+        "coldFull": {
+          "durationMs": 279.89916099999937,
+          "filesWalked": 396,
+          "filesHashed": 303,
+          "filesExtracted": 303,
+          "testsEnumerated": 199,
+          "rowsWritten": {
+            "files": 303,
+            "edges": 361,
+            "gaps": 250,
+            "tests": 199
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 172.83481399999982,
+          "p50": 189.46365400000104,
+          "p95": 202.3433839999998,
+          "max": 202.3433839999998,
+          "mean": 186.49481059999962
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 1.8459170000005543,
+          "p50": 1.9781409999995958,
+          "p95": 2.1115479999989475,
+          "max": 2.1115479999989475,
+          "mean": 1.9712068571427932
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 7.063675999999759,
+          "p50": 7.213293000000704,
+          "p95": 9.031608999999662,
+          "max": 9.031608999999662,
+          "mean": 7.500550142857329
+        },
+        "recycle": {
+          "status": "measured",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 6.03340500000013,
+            "p50": 6.176828999999998,
+            "p95": 7.924634999999398,
+            "max": 7.924634999999398,
+            "mean": 6.3961187142857465
+          },
+          "snapshotRows": {
+            "files": 303,
+            "edges": 361,
+            "gaps": 250,
+            "tests": 199
+          },
+          "queryPlanMs": {
+            "count": 7,
+            "min": 0.15319199999976263,
+            "p50": 0.17724700000144367,
+            "p95": 0.24504200000046694,
+            "max": 0.24504200000046694,
+            "mean": 0.1873355714285156
+          },
+          "note": "readTestMapSnapshot reloads the full 303 files/361 edges/250 gaps/199 tests each time; hook reads it only when recycle is eligible"
+        }
+      },
+      "hook": {
+        "status": "measured",
+        "skipReason": null,
+        "adapterIds": [
+          "node-test"
+        ],
+        "coldFirstEdit": {
+          "totalMs": 289.17036200000075,
+          "phases": {
+            "detectMs": 7.685284000004685,
+            "enumerateMs": 4.787034000000858,
+            "configFingerprintMs": 0.21040799999900628,
+            "mapEnsureMs": 144.218198999999,
+            "selectionQueryMs": 0.08407500000066648,
+            "runnerMs": 116.16898100000071,
+            "parseMs": 3.366964000000735,
+            "storeWriteMs": 8.319553999999698,
+            "storeOtherMs": 0.4309240000002319
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 3,
+            "min": 265.8919700000006,
+            "p50": 273.3331829999988,
+            "p95": 301.5049770000005,
+            "max": 301.5049770000005,
+            "mean": 280.2433766666666
+          },
+          "phases": {
+            "detectMs": 9.13910799999879,
+            "enumerateMs": 3.5882823333334577,
+            "configFingerprintMs": 0.3207753333335859,
+            "mapEnsureMs": 141.91739233333283,
+            "selectionQueryMs": 0.04790833333330132,
+            "runnerMs": 117.33522033333368,
+            "parseMs": 0.3907376666666096,
+            "storeWriteMs": 7.308956333332996,
+            "storeOtherMs": 0.46694199999971414
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 3,
+            "min": 125.9929119999997,
+            "p50": 127.0454750000008,
+            "p95": 140.74375599999985,
+            "max": 140.74375599999985,
+            "mean": 131.26071433333345
+          },
+          "phases": {
+            "detectMs": 4.424889999998413,
+            "enumerateMs": 1.2419256666677636,
+            "configFingerprintMs": 0.13641866666694114,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 116.45380700000048,
+            "parseMs": 0.22341533333322636,
+            "storeWriteMs": 6.9745550000006915,
+            "storeOtherMs": 0
+          },
+          "outcome": "completed: Test changed 0/1 FAILED (1 failed), detail in AT-5; completed: Test changed 0/1 FAILED (1 failed), detail in AT-6; completed: Test changed 0/1 FAILED (1 failed), detail in AT-7"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 4906.250366999999,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 396.37605299999996,
+          "p50": 406.9581739999994,
+          "p95": 440.3016319999988,
+          "max": 440.3016319999988,
+          "mean": 414.54528633333274
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 607.8910060000017,
+          "p50": 610.1736180000007,
+          "p95": 664.4096460000001,
+          "max": 664.4096460000001,
+          "mean": 624.7298991666667
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 614.3823680000023,
+          "p50": 629.6392750000014,
+          "p95": 657.417225000001,
+          "max": 657.417225000001,
+          "mean": 633.8129560000016
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 570.070635,
+          "p50": 579.7700179999993,
+          "p95": 583.8766260000011,
+          "max": 583.8766260000011,
+          "mean": 577.9057596666668
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 1831.4232540000012,
+          "p50": 1904.2225390000021,
+          "p95": 1914.1724700000013,
+          "max": 1914.1724700000013,
+          "mean": 1883.272754333335
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 8598.212376999993,
+          "statusSpawns": 15,
+          "statusMs": 6344.0326099999875,
+          "querySpawns": 12,
+          "queryMs": 2254.179767000005,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 5904.314825999987
+        },
+        "timeoutHits": 0
+      }
+    },
+    {
+      "id": "hono",
+      "description": "Hono cached real repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 544,
+      "map": {
+        "coldFull": {
+          "durationMs": 244.37185399999726,
+          "filesWalked": 544,
+          "filesHashed": 419,
+          "filesExtracted": 418,
+          "testsEnumerated": 149,
+          "rowsWritten": {
+            "files": 419,
+            "edges": 980,
+            "gaps": 86,
+            "tests": 149
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 221.80294100000174,
+          "p50": 246.57796600000074,
+          "p95": 252.4210009999988,
+          "max": 252.4210009999988,
+          "mean": 242.83821240000034
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 1.0779700000020966,
+          "p50": 1.1621650000015507,
+          "p95": 1.9221069999985048,
+          "max": 1.9221069999985048,
+          "mean": 1.280572142857896
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 11.299614999999903,
+          "p50": 12.06745199999932,
+          "p95": 13.66504999999961,
+          "max": 13.66504999999961,
+          "mean": 12.016543857142617
+        },
+        "recycle": {
+          "status": "measured",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 7.2817790000008245,
+            "p50": 8.600022999999055,
+            "p95": 12.069806999999855,
+            "max": 12.069806999999855,
+            "mean": 8.981950142856865
+          },
+          "snapshotRows": {
+            "files": 419,
+            "edges": 980,
+            "gaps": 86,
+            "tests": 149
+          },
+          "queryPlanMs": {
+            "count": 7,
+            "min": 0.17953200000192737,
+            "p50": 0.18707600000198,
+            "p95": 0.20492799999919953,
+            "max": 0.20492799999919953,
+            "mean": 0.18979485714329972
+          },
+          "note": "readTestMapSnapshot reloads the full 419 files/980 edges/86 gaps/149 tests each time; hook reads it only when recycle is eligible"
+        }
+      },
+      "hook": {
+        "status": "measured",
+        "skipReason": null,
+        "adapterIds": [
+          "node-test"
+        ],
+        "coldFirstEdit": {
+          "totalMs": 384.2084190000023,
+          "phases": {
+            "detectMs": 16.43099599999914,
+            "enumerateMs": 8.615310000001045,
+            "configFingerprintMs": 0.20038999999815132,
+            "mapEnsureMs": 185.53769000000102,
+            "selectionQueryMs": 0.09826199999952223,
+            "runnerMs": 168.46568099999786,
+            "parseMs": 0.44888799999898765,
+            "storeWriteMs": 6.835125999998127,
+            "storeOtherMs": 0.39665200000308687
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 3,
+            "min": 362.0501940000031,
+            "p50": 371.5450869999986,
+            "p95": 380.7139489999972,
+            "max": 380.7139489999972,
+            "mean": 371.4364099999996
+          },
+          "phases": {
+            "detectMs": 15.197387666665842,
+            "enumerateMs": 7.83675666666871,
+            "configFingerprintMs": 0.23047866666820482,
+            "mapEnsureMs": 173.74658833333282,
+            "selectionQueryMs": 0.05967999999969228,
+            "runnerMs": 169.8422856666657,
+            "parseMs": 0.2123856666670084,
+            "storeWriteMs": 6.79596999999679,
+            "storeOtherMs": 0.436489000000923
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 3,
+            "min": 191.49159900000086,
+            "p50": 210.74828900000284,
+            "p95": 220.89060799999788,
+            "max": 220.89060799999788,
+            "mean": 207.71016533333386
+          },
+          "phases": {
+            "detectMs": 11.539286333330287,
+            "enumerateMs": 3.494225333331997,
+            "configFingerprintMs": 0.18288100000063423,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 182.75763600000087,
+            "parseMs": 0.1795819999994516,
+            "storeWriteMs": 7.3664160000019665,
+            "storeOtherMs": 0
+          },
+          "outcome": "completed: Test changed 0/1 FAILED (1 failed), detail in AT-5; completed: Test changed 0/1 FAILED (1 failed), detail in AT-6; completed: Test changed 0/1 FAILED (1 failed), detail in AT-7"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 6530.619084000002,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 449.576095000004,
+          "p50": 460.3425749999951,
+          "p95": 503.07483499999944,
+          "max": 503.07483499999944,
+          "mean": 470.9978349999995
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 671.2338439999949,
+          "p50": 680.6310030000022,
+          "p95": 744.1863339999982,
+          "max": 744.1863339999982,
+          "mean": 695.2618580000004
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 664.496487999997,
+          "p50": 667.4645030000029,
+          "p95": 713.6755520000006,
+          "max": 713.6755520000006,
+          "mean": 681.8788476666668
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 601.0766299999959,
+          "p50": 626.7251949999991,
+          "p95": 640.9949130000023,
+          "max": 640.9949130000023,
+          "mean": 622.932245999999
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 2031.4148309999946,
+          "p50": 2055.2102890000097,
+          "p95": 2130.582570999999,
+          "max": 2130.582570999999,
+          "mean": 2072.402563666668
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 9456.524953999986,
+          "statusSpawns": 15,
+          "statusMs": 7076.922794999991,
+          "querySpawns": 12,
+          "queryMs": 2379.6021589999946,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 6617.268149999989
+        },
+        "timeoutHits": 0
+      }
+    },
+    {
+      "id": "nest",
+      "description": "NestJS cached real repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 2830,
+      "map": {
+        "coldFull": {
+          "durationMs": 798.8440839999967,
+          "filesWalked": 2830,
+          "filesHashed": 2390,
+          "filesExtracted": 2390,
+          "testsEnumerated": 0,
+          "rowsWritten": {
+            "files": 2390,
+            "edges": 6875,
+            "gaps": 6,
+            "tests": 0
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 759.3502949999965,
+          "p50": 773.9507929999963,
+          "p95": 832.9418460000015,
+          "max": 832.9418460000015,
+          "mean": 789.4130911999979
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 0.5785380000015721,
+          "p50": 0.6405219999942346,
+          "p95": 0.9207690000039292,
+          "max": 0.9207690000039292,
+          "mean": 0.702134285714627
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 35.37473800000589,
+          "p50": 37.26506700000027,
+          "p95": 41.352750999998534,
+          "max": 41.352750999998534,
+          "mean": 37.51278285714319
+        },
+        "recycle": {
+          "status": "skipped",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 11.24959300000046,
+            "p50": 11.919710000001942,
+            "p95": 14.842172999997274,
+            "max": 14.842172999997274,
+            "mean": 12.60493542857044
+          },
+          "snapshotRows": {
+            "files": 2390,
+            "edges": 6875,
+            "gaps": 6,
+            "tests": 0
+          },
+          "queryPlanMs": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "note": "no snapshot/tests available"
+        }
+      },
+      "hook": {
+        "status": "skipped",
+        "skipReason": "no adapter detected for this repository",
+        "adapterIds": [],
+        "coldFirstEdit": {
+          "totalMs": 0,
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0
+          },
+          "phases": {
+            "detectMs": 0,
+            "enumerateMs": 0,
+            "configFingerprintMs": 0,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 0,
+            "parseMs": 0,
+            "storeWriteMs": 0,
+            "storeOtherMs": 0
+          },
+          "outcome": "skipped"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 17731.422483000002,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 932.0789579999982,
+          "p50": 938.113240000006,
+          "p95": 957.2909280000022,
+          "max": 957.2909280000022,
+          "mean": 942.4943753333355
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 1162.1136390000029,
+          "p50": 1191.2606450000021,
+          "p95": 1396.8821470000112,
+          "max": 1396.8821470000112,
+          "mean": 1223.4719185000042
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 1136.553264000002,
+          "p50": 1197.8510640000022,
+          "p95": 1260.4017469999962,
+          "max": 1260.4017469999962,
+          "mean": 1198.2686916666669
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 1024.2113519999984,
+          "p50": 1154.1495330000034,
+          "p95": 1186.8186120000028,
+          "max": 1186.8186120000028,
+          "mean": 1121.7264990000015
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 3565.0526290000125,
+          "p50": 3675.0359069999977,
+          "p95": 3695.549050000016,
+          "max": 3695.549050000016,
+          "mean": 3645.2125286666756
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 17094.027484000006,
+          "statusSpawns": 15,
+          "statusMs": 14467.43191,
+          "querySpawns": 12,
+          "queryMs": 2626.5955740000063,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 13536.214472000007
+        },
+        "timeoutHits": 0
+      }
+    },
+    {
+      "id": "vitest",
+      "description": "Vitest cached real repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 3426,
+      "map": {
+        "coldFull": {
+          "durationMs": 955.8401239999948,
+          "filesWalked": 3426,
+          "filesHashed": 2618,
+          "filesExtracted": 2564,
+          "testsEnumerated": 1132,
+          "rowsWritten": {
+            "files": 2618,
+            "edges": 2687,
+            "gaps": 339,
+            "tests": 1132
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 931.1408910000027,
+          "p50": 955.7026409999962,
+          "p95": 987.5886529999989,
+          "max": 987.5886529999989,
+          "mean": 958.3492827999987
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 2.384962000011001,
+          "p50": 2.529657999999472,
+          "p95": 3.7716510000027483,
+          "max": 3.7716510000027483,
+          "mean": 2.712914000001287
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 56.04204500000924,
+          "p50": 56.79725699999835,
+          "p95": 60.00386700000672,
+          "max": 60.00386700000672,
+          "mean": 57.67263671428788
+        },
+        "recycle": {
+          "status": "measured",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 24.219389999998384,
+            "p50": 28.637154000010923,
+            "p95": 34.846764999994775,
+            "max": 34.846764999994775,
+            "mean": 29.05647528571717
+          },
+          "snapshotRows": {
+            "files": 2618,
+            "edges": 2687,
+            "gaps": 339,
+            "tests": 1132
+          },
+          "queryPlanMs": {
+            "count": 7,
+            "min": 0.18481099999917205,
+            "p50": 0.23001499999372754,
+            "p95": 0.2641580000054091,
+            "max": 0.2641580000054091,
+            "mean": 0.22413085714548028
+          },
+          "note": "readTestMapSnapshot reloads the full 2618 files/2687 edges/339 gaps/1132 tests each time; hook reads it only when recycle is eligible"
+        }
+      },
+      "hook": {
+        "status": "measured",
+        "skipReason": null,
+        "adapterIds": [
+          "node-test"
+        ],
+        "coldFirstEdit": {
+          "totalMs": 1109.1067040000053,
+          "phases": {
+            "detectMs": 67.90008099999977,
+            "enumerateMs": 51.142550999997184,
+            "configFingerprintMs": 0.287860999989789,
+            "mapEnsureMs": 846.17749799999,
+            "selectionQueryMs": 0.09435400000074878,
+            "runnerMs": 166.75655499999993,
+            "parseMs": 0.19527999999991152,
+            "storeWriteMs": 5.04959000000963,
+            "storeOtherMs": 0.3821950000128709
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 3,
+            "min": 1010.3217319999967,
+            "p50": 1073.9172370000015,
+            "p95": 1103.3880419999914,
+            "max": 1103.3880419999914,
+            "mean": 1062.5423369999965
+          },
+          "phases": {
+            "detectMs": 89.63575933332322,
+            "enumerateMs": 46.00252466666765,
+            "configFingerprintMs": 0.2830893333302811,
+            "mapEnsureMs": 770.974841333334,
+            "selectionQueryMs": 0.09847466666542459,
+            "runnerMs": 172.66965133333483,
+            "parseMs": 0.1934003333299188,
+            "storeWriteMs": 8.536484999994476,
+            "storeOtherMs": 0.39224033333690994
+          },
+          "outcome": "completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3; completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 3,
+            "min": 240.32951499999035,
+            "p50": 254.85914200000116,
+            "p95": 272.25533899999573,
+            "max": 272.25533899999573,
+            "mean": 255.8146653333291
+          },
+          "phases": {
+            "detectMs": 60.41954033332877,
+            "enumerateMs": 15.775271666667928,
+            "configFingerprintMs": 0.1544883333311494,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 167.9163083333357,
+            "parseMs": 0.21327033333363943,
+            "storeWriteMs": 8.361702333335415,
+            "storeOtherMs": 0
+          },
+          "outcome": "completed: Test changed 0/1 FAILED (1 failed), detail in AT-5; completed: Test changed 0/1 FAILED (1 failed), detail in AT-6; completed: Test changed 0/1 FAILED (1 failed), detail in AT-7"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 16868.165565999996,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 891.7078080000065,
+          "p50": 895.276668999999,
+          "p95": 907.7807909999974,
+          "max": 907.7807909999974,
+          "mean": 898.2550893333342
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 1091.9247530000139,
+          "p50": 1136.3462639999925,
+          "p95": 1260.319868000006,
+          "max": 1260.319868000006,
+          "mean": 1147.349893166669
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 1068.9415489999956,
+          "p50": 1085.2702389999904,
+          "p95": 1118.2119919999968,
+          "max": 1118.2119919999968,
+          "mean": 1090.807926666661
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 1047.9916930000036,
+          "p50": 1054.8558850000118,
+          "p95": 1078.7978770000045,
+          "max": 1078.7978770000045,
+          "mean": 1060.5484850000066
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 3342.8160979999957,
+          "p50": 3348.0993600000074,
+          "p95": 3465.607680999994,
+          "max": 3465.607680999994,
+          "mean": 3385.507712999999
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 15978.451356000005,
+          "statusSpawns": 15,
+          "statusMs": 13560.816835000005,
+          "querySpawns": 12,
+          "queryMs": 2417.634521,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 12666.050837999996
+        },
+        "timeoutHits": 0
+      }
+    },
+    {
+      "id": "self",
+      "description": "This repository (temp copy)",
+      "status": "measured",
+      "skipReason": null,
+      "sourceFileCount": 1145,
+      "map": {
+        "coldFull": {
+          "durationMs": 732.7941580000042,
+          "filesWalked": 1145,
+          "filesHashed": 867,
+          "filesExtracted": 867,
+          "testsEnumerated": 355,
+          "rowsWritten": {
+            "files": 867,
+            "edges": 2000,
+            "gaps": 219,
+            "tests": 355
+          }
+        },
+        "incremental": {
+          "count": 5,
+          "min": 657.2291610000248,
+          "p50": 663.2586479999882,
+          "p95": 670.1027609999874,
+          "max": 670.1027609999874,
+          "mean": 663.5654611999984
+        },
+        "queryAffected": {
+          "count": 7,
+          "min": 1.76288399999612,
+          "p50": 2.0655430000042543,
+          "p95": 3.089632999995956,
+          "max": 3.089632999995956,
+          "mean": 2.14366514286043
+        },
+        "selectTests": {
+          "count": 7,
+          "min": 21.595728999993298,
+          "p50": 22.289950000005774,
+          "p95": 27.638280999992276,
+          "max": 27.638280999992276,
+          "mean": 23.540133285714546
+        },
+        "recycle": {
+          "status": "measured",
+          "snapshotReloadMs": {
+            "count": 7,
+            "min": 21.657632999995258,
+            "p50": 29.52384200002416,
+            "p95": 42.55371000000741,
+            "max": 42.55371000000741,
+            "mean": 30.63224142858027
+          },
+          "snapshotRows": {
+            "files": 867,
+            "edges": 2000,
+            "gaps": 219,
+            "tests": 355
+          },
+          "queryPlanMs": {
+            "count": 7,
+            "min": 0.22126799999387003,
+            "p50": 0.22817099999519996,
+            "p95": 0.3089599999948405,
+            "max": 0.3089599999948405,
+            "mean": 0.24570771428989246
+          },
+          "note": "readTestMapSnapshot reloads the full 867 files/2000 edges/219 gaps/355 tests each time; hook reads it only when recycle is eligible"
+        }
+      },
+      "hook": {
+        "status": "measured",
+        "skipReason": null,
+        "adapterIds": [
+          "node-test"
+        ],
+        "coldFirstEdit": {
+          "totalMs": 816.9062229999981,
+          "phases": {
+            "detectMs": 34.58381999999983,
+            "enumerateMs": 20.553193999949144,
+            "configFingerprintMs": 0.3530310000060126,
+            "mapEnsureMs": 608.1556479999854,
+            "selectionQueryMs": 0.1337970000167843,
+            "runnerMs": 150.4485589999822,
+            "parseMs": 0.21307399999932386,
+            "storeWriteMs": 11.008207000006223,
+            "storeOtherMs": 0.45830599998589605
+          },
+          "outcome": "completed: Transitive tests 2/2 PASSED, detail in AT-1"
+        },
+        "steadyEdit": {
+          "total": {
+            "count": 3,
+            "min": 723.1036050000112,
+            "p50": 728.8559820000082,
+            "p95": 765.7822959999903,
+            "max": 765.7822959999903,
+            "mean": 739.2472943333365
+          },
+          "phases": {
+            "detectMs": 40.416542666663496,
+            "enumerateMs": 23.16944000000755,
+            "configFingerprintMs": 0.3059310000195789,
+            "mapEnsureMs": 526.7111050000045,
+            "selectionQueryMs": 0.0954693333284619,
+            "runnerMs": 151.0609126666774,
+            "parseMs": 0.164533666674591,
+            "storeWriteMs": 6.054776333330665,
+            "storeOtherMs": 0.4143120000177684
+          },
+          "outcome": "completed: Transitive tests 2/2 PASSED, detail in AT-2; completed: Transitive tests 2/2 PASSED, detail in AT-3; completed: Transitive tests 2/2 PASSED, detail in AT-4"
+        },
+        "testFileEdit": {
+          "total": {
+            "count": 3,
+            "min": 184.59179700000095,
+            "p50": 184.6931039999763,
+            "p95": 230.62309600002482,
+            "max": 230.62309600002482,
+            "mean": 199.96933233333402
+          },
+          "phases": {
+            "detectMs": 21.69822466666422,
+            "enumerateMs": 9.379764999990584,
+            "configFingerprintMs": 0.18224266667190628,
+            "mapEnsureMs": 0,
+            "selectionQueryMs": 0,
+            "runnerMs": 158.79514466666538,
+            "parseMs": 0.19164033334042566,
+            "storeWriteMs": 7.389150666655041,
+            "storeOtherMs": 0
+          },
+          "outcome": "completed: Test changed 2/2 PASSED, detail in AT-5; completed: Test changed 2/2 PASSED, detail in AT-6; completed: Test changed 2/2 PASSED, detail in AT-7"
+        },
+        "timeouts": []
+      },
+      "structural": {
+        "status": "measured",
+        "skipReason": null,
+        "indexInit": {
+          "status": "built",
+          "durationMs": 9611.487146,
+          "detail": "\u250c  Initializing CodeGraph"
+        },
+        "statusSpawnMs": {
+          "count": 3,
+          "min": 528.4136160000053,
+          "p50": 605.537479999999,
+          "p95": 653.9568480000016,
+          "max": 653.9568480000016,
+          "mean": 595.9693146666687
+        },
+        "searchMs": {
+          "count": 6,
+          "min": 761.9891929999867,
+          "p50": 801.415439000004,
+          "p95": 881.1687800000072,
+          "max": 881.1687800000072,
+          "mean": 814.7184953333344
+        },
+        "relationshipsMs": {
+          "count": 3,
+          "min": 778.7343809999875,
+          "p50": 794.3955629999982,
+          "p95": 835.8532620000187,
+          "max": 835.8532620000187,
+          "mean": 802.9944020000015
+        },
+        "impactMs": {
+          "count": 3,
+          "min": 712.7330399999919,
+          "p50": 713.0917740000004,
+          "p95": 801.5775300000096,
+          "max": 801.5775300000096,
+          "mean": 742.4674480000007
+        },
+        "exploreLikeMs": {
+          "count": 3,
+          "min": 2325.6471269999747,
+          "p50": 2404.2329029999964,
+          "p95": 2567.41414800004,
+          "max": 2567.41414800004,
+          "mean": 2432.4313926666705
+        },
+        "spawns": {
+          "totalSpawns": 27,
+          "totalMs": 11283.192310999963,
+          "statusSpawns": 15,
+          "statusMs": 8817.494075999944,
+          "querySpawns": 12,
+          "queryMs": 2465.698235000018,
+          "statusCacheSavedSpawns": 14,
+          "statusCacheSavedMs": 8212.585466999939
+        },
+        "timeoutHits": 0
+      }
+    }
+  ],
+  "skippedRepos": [],
+  "oracle": {
+    "status": "loaded",
+    "source": "benchmarks/autotest/reports/oracle-matrix.json",
+    "totalCases": 54,
+    "passedCases": 54,
+    "failedCases": 0,
+    "zeroEscapedFailures": true,
+    "testsSaved": 72,
+    "selectionLatencyMaxMs": 10,
+    "selectionLatencyAvgMs": 2.462962962962963
+  },
+  "notes": [
+    "All measurements ran on temp copies (excluded caches: .cache, .codegraph, .git, .mypy_cache, .next, .nuxt, .pytest_cache, .turbo, .venv, __pycache__, build, coverage, dist, node_modules, out, target, vendor, venv) and never touched cached repos or the working tree.",
+    "Phase timings are instrumented wrapper totals and may nest (for example map-ensure includes its own detect/enumerate/fingerprint/store calls); steady/test hook phases are means across samples.",
+    "Starting repository express...",
+    "express: measured fixtures source=examples/auth/index.js test=none",
+    "express: cold ensureTestMap mode=full reason=initial; walked=216, hashed/map-files=142, extracted=142, tests=0, gaps=41",
+    "express: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=examples/auth/index.js, samples=5)",
+    "express: map metadata complete=false (41 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "express: codegraph init built in 2275.80ms (\u250c  Initializing CodeGraph)",
+    "express: structural search terms=[\"express\",\"hash\"]",
+    "express: structural outcomes open=ready search1=ok search2=ok relationships=no-matches impact=backend-failure",
+    "express: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 766.03ms per sequence",
+    "express: structural measured spawns total=27 (status=15, query=12)",
+    "Starting repository fastify...",
+    "fastify: measured fixtures source=lib/symbols.js test=test/500s.test.js",
+    "fastify: cold ensureTestMap mode=full reason=initial; walked=396, hashed/map-files=303, extracted=303, tests=199, gaps=250",
+    "fastify: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=lib/symbols.js, samples=5)",
+    "fastify: map metadata complete=false (250 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "fastify: hook adapters=node-test runnerMode=real-one-file (bounded single affected file test/500s.test.js; parse attributed to that file)",
+    "fastify: test-file edit hook runnerCalls=1,1,1 mapEnsureCalls=0,0,0 snapshotReads=0,0,0",
+    "fastify: cold first edit mapEnsureCalls=1 runnerCalls=1 outcome=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1; steady edit detectCalls=8,8,8 enumerateCalls=3,3,3 fingerprintCalls=2,2,2 mapEnsureCalls=1,1,1 snapshotReads=0,0,0 outcomes=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4",
+    "fastify: codegraph init built in 4906.25ms (\u250c  Initializing CodeGraph)",
+    "fastify: structural search terms=[\"keys\",\"test\"]",
+    "fastify: structural outcomes open=ready search1=ok search2=ok relationships=no-matches impact=backend-failure",
+    "fastify: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 832.89ms per sequence",
+    "fastify: structural measured spawns total=27 (status=15, query=12)",
+    "Starting repository hono...",
+    "hono: measured fixtures source=adapters/ant/src/serve-static.ts test=adapters/ant/test/serve-static.test.ts",
+    "hono: cold ensureTestMap mode=full reason=initial; walked=544, hashed/map-files=419, extracted=418, tests=149, gaps=86",
+    "hono: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=adapters/ant/src/serve-static.ts, samples=5)",
+    "hono: map metadata complete=false (86 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "hono: hook adapters=node-test runnerMode=real-one-file (bounded single affected file adapters/ant/test/serve-static.test.ts; parse attributed to that file)",
+    "hono: test-file edit hook runnerCalls=1,1,1 mapEnsureCalls=0,0,0 snapshotReads=0,0,0",
+    "hono: cold first edit mapEnsureCalls=1 runnerCalls=1 outcome=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1; steady edit detectCalls=8,8,8 enumerateCalls=3,3,3 fingerprintCalls=2,2,2 mapEnsureCalls=1,1,1 snapshotReads=0,0,0 outcomes=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4",
+    "hono: codegraph init built in 6530.62ms (\u250c  Initializing CodeGraph)",
+    "hono: structural search terms=[\"serveStatic\",\"getContent\"]",
+    "hono: structural outcomes open=ready search1=ok search2=ok relationships=partial impact=backend-failure",
+    "hono: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 930.51ms per sequence",
+    "hono: structural measured spawns total=27 (status=15, query=12)",
+    "Starting repository nest...",
+    "nest: measured fixtures source=gulpfile.mjs test=none",
+    "nest: cold ensureTestMap mode=full reason=initial; walked=2830, hashed/map-files=2390, extracted=2390, tests=0, gaps=6",
+    "nest: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=gulpfile.mjs, samples=5)",
+    "nest: map metadata complete=false (6 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "nest: codegraph init built in 17731.42ms (\u250c  Initializing CodeGraph)",
+    "nest: structural search terms=[\"gulpfile\",\"test\"]",
+    "nest: structural outcomes open=ready search1=ok search2=ok relationships=no-matches impact=backend-failure",
+    "nest: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 1976.85ms per sequence",
+    "nest: structural measured spawns total=27 (status=15, query=12)",
+    "Starting repository vitest...",
+    "vitest: measured fixtures source=examples/basic/src/basic.ts test=examples/basic/test/basic.test.ts",
+    "vitest: cold ensureTestMap mode=full reason=initial; walked=3426, hashed/map-files=2618, extracted=2564, tests=1132, gaps=339",
+    "vitest: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=examples/basic/src/basic.ts, samples=5)",
+    "vitest: map metadata complete=false (339 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "vitest: hook adapters=node-test runnerMode=real-one-file (bounded single affected file examples/basic/test/basic.test.ts; parse attributed to that file)",
+    "vitest: test-file edit hook runnerCalls=1,1,1 mapEnsureCalls=0,0,0 snapshotReads=0,0,0",
+    "vitest: cold first edit mapEnsureCalls=1 runnerCalls=1 outcome=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-1; steady edit detectCalls=8,8,8 enumerateCalls=3,3,3 fingerprintCalls=2,2,2 mapEnsureCalls=1,1,1 snapshotReads=0,0,0 outcomes=completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-2 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-3 | completed: Transitive tests 0/1 FAILED (1 failed), detail in AT-4",
+    "vitest: codegraph init built in 16868.17ms (\u250c  Initializing CodeGraph)",
+    "vitest: structural search terms=[\"squared\",\"test\"]",
+    "vitest: structural outcomes open=ready search1=ok search2=ok relationships=partial impact=backend-failure",
+    "vitest: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 1770.36ms per sequence",
+    "vitest: structural measured spawns total=27 (status=15, query=12)",
+    "Starting repository self...",
+    "self: measured fixtures source=benchmarks/agents/corpus/autotest/fixture/src/money.mjs test=benchmarks/agents/corpus/autotest/fixture/tests/money.test.mjs",
+    "self: cold ensureTestMap mode=full reason=initial; walked=1145, hashed/map-files=867, extracted=867, tests=355, gaps=219",
+    "self: 1-file incremental ensureTestMap observed mode=full:incomplete-map (source=benchmarks/agents/corpus/autotest/fixture/src/money.mjs, samples=5)",
+    "self: map metadata complete=false (219 gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full",
+    "self: hook adapters=node-test runnerMode=real-one-file (bounded single affected file benchmarks/agents/corpus/autotest/fixture/tests/money.test.mjs; parse attributed to that file)",
+    "self: test-file edit hook runnerCalls=1,1,1 mapEnsureCalls=0,0,0 snapshotReads=0,0,0",
+    "self: cold first edit mapEnsureCalls=1 runnerCalls=1 outcome=completed: Transitive tests 2/2 PASSED, detail in AT-1; steady edit detectCalls=8,8,8 enumerateCalls=3,3,3 fingerprintCalls=2,2,2 mapEnsureCalls=1,1,1 snapshotReads=0,0,0 outcomes=completed: Transitive tests 2/2 PASSED, detail in AT-2 | completed: Transitive tests 2/2 PASSED, detail in AT-3 | completed: Transitive tests 2/2 PASSED, detail in AT-4",
+    "self: codegraph init built in 9611.49ms (\u250c  Initializing CodeGraph)",
+    "self: structural search terms=[\"roundCents\",\"formatCents\"]",
+    "self: structural outcomes open=ready search1=ok search2=ok relationships=ok impact=backend-failure",
+    "self: explore-like sequence (2 searches + relationship expansion) spawned 6 processes (3 status, 3 query); status-cache estimate saves 2 spawn(s) / 1171.58ms per sequence",
+    "self: structural measured spawns total=27 (status=15, query=12)"
+  ]
+}

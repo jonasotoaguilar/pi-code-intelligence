@@ -89,3 +89,67 @@ recorded failure, skip, flaky).
 - Latency numbers are observed wall-clock durations and vary per run; report structure, case
   outcomes and counts are deterministic. Temp fixture copies and report directories live in the
   system temp directory and are removed by teardown.
+
+# Real-repository timing baseline (T8)
+
+`benchmarks/autotest/perf.ts` is a read-only timing benchmark over temp copies of cached real
+repositories (`$HOME/.cache/pi-code-intelligence/bench-repos/github.com-{expressjs-express,fastify-fastify,honojs-hono,nestjs-nest,vitest-dev-vitest}`)
+plus a temp copy of this repository. Cached repos and the working tree are never modified; an
+absent cache entry is reported as an explicit skip reason instead of failing the run. Every phase
+is bounded by timeouts, the Node process runs under `--max-old-space-size=2048`, and temp copies
+are removed in teardown.
+
+Run the full baseline (writes `benchmarks/autotest/reports/perf-baseline.{json,md}`):
+
+```sh
+npm run autotest:perf
+```
+
+Run the faster CI-friendly profile (fewer iterations, smaller map/init budgets; the report records
+`mode: "quick"`):
+
+```sh
+npm run autotest:perf -- --quick
+```
+
+Optional filters: `--repos=self,express` limits repositories; `--report-dir=<path>` redirects the
+report. The baseline embeds the summary of the existing mutation oracle report
+(`benchmarks/autotest/reports/oracle-matrix.json`), so run `npm run autotest:oracle` first when
+refreshing both artifacts.
+
+What is measured per repository temp copy:
+
+- **Map/selection:** cold full `ensureTestMap` (files walked/hashed/extracted, tests enumerated,
+  map rows written), 1-file incremental `ensureTestMap` after modifying a source file,
+  `queryAffectedTests` and `selectTests` warm p50/p95/max, and the recycle path
+  (`readTestMapSnapshot` full reload rows/time plus `queryRecyclablePlan`). Rows written are captured
+  by instrumenting the store's `writeTestMap` input; no store schema or production code changes.
+- **Hook phases:** `runAffectedAutoTests` via `runAffectedAutoTests` with instrumented adapters,
+  store, map-ensure wrapper and runner. Reports cold first edit (fresh store/map absent), steady
+  source edits (map exists), and test-file edits (TDD path), broken down into adapter detect,
+  enumerate, config fingerprint, map ensure, selection query, runner spawn, parse, store writes and
+  other store work. Node-detected repositories use a bounded single-file real `node --test` runner
+  with parse attribution narrowed to that file; repositories without a detected adapter skip the
+  hook with the reason. Phase totals are wrapper sums and may nest (for example map-ensure includes
+  its internal detect/enumerate/fingerprint/store calls); steady/test phases are means across
+  samples.
+- **Structural CLI:** `codegraph init -y` on the temp copy under a timeout, then `open`/status,
+  two `search` terms, `relationships`, `impact`, and an explore-like sequence (2 searches + relation
+  expansion) through `createCodegraphProvider` with a counting runner. Reports spawn counts,
+  timings, and the status-cache opportunity estimate (saving every status probe after the first);
+  init timeouts skip the query phases honestly and are counted as timeout hits.
+
+Interpretation notes:
+
+- `npm run autotest:perf` is the baseline measurement only; it does not change or optimize the
+  provider or selection code. Compare later optimization runs against the committed
+  `perf-baseline.{json,md}` by reading p50/p95, spawn counts and map row counts per repository.
+- On real repos with any static extraction gap the current map metadata is `complete=false`, so
+  incremental map updates can fall back to full rebuilds and selection widens/recycle becomes
+  ineligible; the notes in the report record the observed incremental mode per repo.
+- Structural provider queries currently spawn one `codegraph status --json` probe before every
+  operation in addition to the actual query process; the report's `Spawns` / status-cache columns
+  quantify that opportunity without modifying the provider.
+- Timing numbers are observed wall-clock values and vary per run; report structure, counts,
+  skip reasons and the shape validation (`tests/unit/autotest/perf-helpers.test.ts`) are
+  deterministic.
