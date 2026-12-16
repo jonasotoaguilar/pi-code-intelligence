@@ -1,0 +1,150 @@
+{
+  "fixture": "node",
+  "framework": "node-test",
+  "language": "javascript",
+  "runnerKind": "real",
+  "cases": [
+    {
+      "id": "node-direct",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": ["src/math.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/math.test.mjs"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/math.mjs", "from": "return a + b;", "to": "return a - b;" }
+      ]
+    },
+    {
+      "id": "node-indirect",
+      "category": "indirect",
+      "description": "Changing C selects chain.test.mjs whose module chain-a imports chain-b imports chain-c.",
+      "changedFiles": ["src/chain-c.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/chain.test.mjs"],
+        "oracleFailing": ["chain computes indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain-c.mjs", "from": "export const c = 3;", "to": "export const c = 4;" }
+      ]
+    },
+    {
+      "id": "node-test-edit",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": ["tests/unit/math.test.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/math.test.mjs"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "tests/unit/math.test.mjs",
+          "from": "assert.equal(add(1, 2), 3);",
+          "to": "assert.equal(add(1, 2), 4);"
+        }
+      ]
+    },
+    {
+      "id": "node-config",
+      "category": "config",
+      "description": "Manifest and lockfile changes widen selection to the whole suite.",
+      "changedFiles": ["package-lock.json", "package.json"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["lockfile-change", "manifest-change"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "replace", "file": "package.json", "from": "\"version\": \"1.0.0\"", "to": "\"version\": \"1.0.1\"" },
+        { "op": "replace", "file": "package-lock.json", "from": "\"version\": \"1.0.0\"", "to": "\"version\": \"1.0.1\"" }
+      ]
+    },
+    {
+      "id": "node-dynamic",
+      "category": "dynamic",
+      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": ["src/dynamic-gap.mjs", "src/math.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["map-incomplete"],
+        "gapCodes": ["dynamic-import"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "src/dynamic-gap.mjs",
+          "content": "const target = \"./math.mjs\";\n\nexport async function loadDynamic() {\n  return import(target);\n}\n"
+        },
+        { "op": "replace", "file": "src/math.mjs", "from": "return a + b;", "to": "return a - b;" }
+      ]
+    },
+    {
+      "id": "node-e2e",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": ["tests/e2e/checkout.e2e.test.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["e2e-widening"],
+        "oracleFailing": ["e2e checkout flow"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "tests/e2e/checkout.e2e.test.mjs",
+          "content": "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\n\ntest(\"e2e checkout flow\", () => {\n  assert.equal(1, 2);\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "node-no-match",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["src/unused.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "src/unused.mjs", "content": "export const unused = 1;\n" }
+      ]
+    },
+    {
+      "id": "node-unsupported",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": ["scripts/tool.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "scripts/tool.rb", "content": "puts \"unsupported fixture asset\"\n" }
+      ]
+    },
+    {
+      "id": "node-recycle-safety",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["src/chain-c.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/chain.test.mjs"],
+        "oracleFailing": ["chain computes indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain-c.mjs", "from": "export const c = 3;", "to": "export const c = 4;" }
+      ]
+    }
+  ]
+}

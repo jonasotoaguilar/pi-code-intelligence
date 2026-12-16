@@ -1,0 +1,3 @@
+{
+  "src/discount.mjs": "import { formatCents, roundCents } from \"./money.mjs\";\n\n/** Applies a whole-number percentage discount to a cent amount. */\nexport function applyDiscount(cents, percent) {\n  if (!Number.isFinite(cents) || !Number.isFinite(percent) || percent < 0 || percent > 100) {\n    throw new Error(\"invalid discount input\");\n  }\n  return roundCents(cents - (cents * percent) / 100);\n}\n\n/** Describes the discounted amount for a label. */\nexport function describeDiscount(cents, percent) {\n  return `${formatCents(applyDiscount(cents, percent))} after ${percent}% off`;\n}\n"
+}

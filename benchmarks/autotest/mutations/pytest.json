@@ -1,0 +1,162 @@
+{
+  "fixture": "pytest",
+  "framework": "pytest",
+  "language": "python",
+  "runnerKind": "shim",
+  "cases": [
+    {
+      "id": "pytest-direct",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": ["src/math.py"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/test_math.py"],
+        "oracleFailing": ["test_math_direct"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/math.py", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "pytest-indirect",
+      "category": "indirect",
+      "description": "Changing chain_c selects test_chain.py through chain_a -> chain_b -> chain_c.",
+      "changedFiles": ["src/chain_c.py"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/test_chain.py"],
+        "oracleFailing": ["test_chain_indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain_c.py", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "pytest-test-edit",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": ["tests/unit/test_math.py"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/test_math.py"],
+        "oracleFailing": ["test_math_direct"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "tests/unit/test_math.py",
+          "from": "assert direct_value() == 3",
+          "to": "assert direct_value() == 4"
+        }
+      ]
+    },
+    {
+      "id": "pytest-config",
+      "category": "config",
+      "description": "Manifest, lockfile and pytest config changes widen selection to the whole suite.",
+      "changedFiles": ["poetry.lock", "pyproject.toml", "pytest.ini", "requirements.txt"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["config-change", "lockfile-change", "manifest-change"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "replace", "file": "poetry.lock", "from": "# lockfile", "to": "# lockfile\n# oracle lockfile mutation" },
+        {
+          "op": "replace",
+          "file": "pyproject.toml",
+          "from": "python_files = [\"test_*.py\"]",
+          "to": "python_files = [\"test_*.py\"]\n# oracle manifest mutation"
+        },
+        { "op": "replace", "file": "pytest.ini", "from": "[pytest]", "to": "[pytest]\n# oracle config mutation" },
+        {
+          "op": "replace",
+          "file": "requirements.txt",
+          "from": "# no external test dependencies",
+          "to": "# no external test dependencies\n# oracle manifest mutation"
+        }
+      ]
+    },
+    {
+      "id": "pytest-dynamic",
+      "category": "dynamic",
+      "description": "A dynamic __import__ makes the map incomplete and widens to the whole suite.",
+      "changedFiles": ["src/dynamic_gap.py", "src/math.py"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["map-incomplete"],
+        "gapCodes": ["dynamic-python-import"],
+        "oracleFailing": ["test_math_direct"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "src/dynamic_gap.py",
+          "content": "def load_dynamic(name):\n    return __import__(name)\n"
+        },
+        { "op": "replace", "file": "src/math.py", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "pytest-e2e",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": ["tests/e2e/test_e2e_flow.py"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["e2e-widening"],
+        "oracleFailing": ["test_e2e_flow"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "tests/e2e/test_e2e_flow.py",
+          "content": "def test_e2e_flow():\n    assert 1 == 2\n"
+        }
+      ]
+    },
+    {
+      "id": "pytest-no-match",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["src/unused.py"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "src/unused.py", "content": "unused_value = 1\n" }
+      ]
+    },
+    {
+      "id": "pytest-unsupported",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": ["scripts/tool.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "scripts/tool.rb", "content": "puts \"unsupported fixture asset\"\n" }
+      ]
+    },
+    {
+      "id": "pytest-recycle-safety",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["src/chain_c.py"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/test_chain.py"],
+        "oracleFailing": ["test_chain_indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain_c.py", "from": "return 3", "to": "return 4" }
+      ]
+    }
+  ]
+}

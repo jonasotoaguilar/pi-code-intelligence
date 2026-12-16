@@ -1,0 +1,15 @@
+running 4 tests
+test tests::adds ... ok
+test tests::fails ... FAILED
+test tests::skips ... ignored
+test tests::slow ... ok
+
+failures:
+
+---- tests::fails stdout ----
+thread 'tests::fails' panicked at 'boom'
+
+failures:
+    tests::fails
+
+test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s

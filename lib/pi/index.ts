@@ -9,6 +9,7 @@ import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
 import { createCommandRunner } from "../providers/exec.ts";
+import { openAutotestStore, type AutotestStore } from "../autotest/store.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
 import {
   gatherPrefetch,
@@ -38,6 +39,7 @@ import { readCompatibilityReport, type CompatibilityReport } from "./compat/sess
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
+import { createAutoTestController, registerWriteAutoTestHook } from "./hooks/auto-test.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
@@ -52,6 +54,7 @@ import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/g
 import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
+import { registerTestEvidenceTool } from "./tools/test-evidence.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
 import {
   createMemoryTelemetrySink,
@@ -101,6 +104,8 @@ interface SessionState {
   compat?: CompatibilityReport;
   /** The opened session store; it carries recall results and telemetry events alike. */
   store?: RecallRuntime;
+  /** The durable auto-test store; present only while features.autoTest is on and open. */
+  autotest?: AutotestStore;
   /** Local-only measurement of this session; absent when telemetry is off or the store failed. */
   telemetry?: TelemetryRecorder;
   /** The measurements `doctor` summarizes: this session's events, bounded. */
@@ -348,6 +353,14 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
     loaded: { sources: loaded.sources, projectTrusted: trusted },
     cwd: ctx.cwd,
   };
+  if (loaded.config.features.autoTest === true) {
+    try {
+      const opened = openAutotestStore({ agentDir });
+      if (opened.status === "opened") state.autotest = opened.store;
+    } catch {
+      // An auto-test store that cannot open leaves the feature fail-open for this session.
+    }
+  }
   const telemetryRequested = loaded.config.telemetry.enabled && emitsEvents(loaded.config);
   if (!loaded.config.features.recall && !telemetryRequested) {
     return state;
@@ -495,6 +508,11 @@ function releaseSession(box: SessionBox): void {
   } catch {
     // The session is ending; a store that already failed to close needs no second attempt.
   }
+  try {
+    box.state.autotest?.close();
+  } catch {
+    // Same release rule for the durable auto-test store.
+  }
   box.state = idleState();
 }
 
@@ -568,6 +586,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
   // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
   const mutations = createMutationTracker();
+  const autoTestController = createAutoTestController({
+    enabled: () => box.state.config.features.autoTest === true,
+    trusted: () => box.state.loaded?.projectTrusted === true,
+    store: () => box.state.autotest,
+    cwd: () => box.state.cwd,
+  });
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
     invalidated: () => mutations.take(),
@@ -673,7 +697,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // host's own edit execution, so matching, splicing, the diff, the per-file mutation queue and
     // every error string stay the host's. The replacement adds `files` and says it is not atomic.
     loadoutCarriers.push(EDIT_REPLACEMENT_TOOL_NAME);
-    pi.registerTool(withDescriptionLoadout(createEditReplacementTool(), descriptionLoadout));
+    pi.registerTool(
+      withDescriptionLoadout(
+        createEditReplacementTool({
+          autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
+        }),
+        descriptionLoadout,
+      ),
+    );
   }
   if (replacement.registered.includes(BASH_REPLACEMENT_TOOL_NAME)) {
     // T18: the host's `<tools>` line for `bash` is built from its `promptSnippet`, and a loadout
@@ -699,6 +730,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   }
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
+  let testEvidenceToolRegistered = false;
+  let autoTestHookRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
   /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
@@ -810,6 +843,20 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           recallService: () => recallServiceOf(box.state),
           telemetry: () => box.state.telemetry,
         }).registered;
+      }
+      if (
+        box.state.config.features.autoTest === true &&
+        box.state.autotest !== undefined &&
+        !testEvidenceToolRegistered
+      ) {
+        testEvidenceToolRegistered = registerTestEvidenceTool(pi, {
+          enabled: () => box.state.config.features.autoTest === true,
+          store: () => box.state.autotest,
+          workspaceId: () => autoTestController.workspaceId(),
+        }).registered;
+      }
+      if (box.state.config.features.autoTest === true && !autoTestHookRegistered) {
+        autoTestHookRegistered = registerWriteAutoTestHook(pi, autoTestController).registered;
       }
       if (box.state.features.explore === true && !exploreToolRegistered) {
         exploreToolRegistered = registerExploreTool(pi, {

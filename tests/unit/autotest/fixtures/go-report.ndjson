@@ -1,0 +1,10 @@
+{"Time":"2026-01-01T00:00:00Z","Action":"start","Package":"example.com/mod/math"}
+{"Time":"2026-01-01T00:00:00Z","Action":"run","Package":"example.com/mod/math","Test":"TestAdd"}
+{"Time":"2026-01-01T00:00:00Z","Action":"output","Package":"example.com/mod/math","Test":"TestAdd","Output":"=== RUN   TestAdd\n"}
+{"Time":"2026-01-01T00:00:00Z","Action":"pass","Package":"example.com/mod/math","Test":"TestAdd","Elapsed":0.01}
+{"Time":"2026-01-01T00:00:00Z","Action":"run","Package":"example.com/mod/math","Test":"TestMul"}
+{"Time":"2026-01-01T00:00:00Z","Action":"run","Package":"example.com/mod/math","Test":"TestMul/sub"}
+{"Time":"2026-01-01T00:00:00Z","Action":"fail","Package":"example.com/mod/math","Test":"TestMul/sub","Elapsed":0.005}
+{"Time":"2026-01-01T00:00:00Z","Action":"fail","Package":"example.com/mod/math","Test":"TestMul","Elapsed":0.02}
+{"Time":"2026-01-01T00:00:00Z","Action":"skip","Package":"example.com/mod/math","Test":"TestSkip","Elapsed":0}
+{"Time":"2026-01-01T00:00:00Z","Action":"fail","Package":"example.com/mod/math","Elapsed":0.03}

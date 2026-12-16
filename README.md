@@ -41,6 +41,7 @@ The documents describe the full proposed product; not every requirement is shipp
 | Capability | Status |
 |---|---|
 | `explore` with `{query, scope?, content?}`: deterministic intent, rank fusion, routing steps, verified current source, scope denial | implemented, off by default (`features.explore`); the `content` selector additionally needs `features.knowledgeRetrieval`. Measured offline only |
+| `autoTest` edit/write hooks: transitive test selection, deterministic summary (`Transitive tests X/Y PASSED (R recycled), detail in AT-<id>`), SQLite content-addressed store, conservative recycling, gated `test_evidence` retrieval tool | implemented behind disabled `features.autoTest` (default off). Mutation oracle: 54/54 cases, zero escaped failures, 72/222 tests saved (32%), selection avg 2.5 ms. Agent bench on ceiling tasks: no turn gain, +1,621 tokens per cell |
 | `recall`, SQLite session store with raw/normalized/rendered levels, config, `doctor`, local telemetry | implemented; `recall` needs `features.recall`, output shaping needs `features.outputShaping`, telemetry is local and on by default, and config and `doctor` are always available |
 | Bash observation, Git log/status, search, TypeScript-diagnostic and Vitest/`node:test` adapters, mixed-batch attribution, operation fingerprints and stored deltas | implemented; a repeated capture renders as a delta only behind `features.incrementalResults`, and [`output.maxDeltaChain`](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) is enforced by delivery: at the bound the full form is redelivered |
 | Workspace identity and leases, mutation invalidation, compatibility adapter, visibility registry | implemented; the registry carries unit-only evidence and never authorizes omission |
@@ -75,6 +76,7 @@ Each item traces to a command-evidence row in [plan §11](docs/IMPLEMENTATION_PL
 - `features.failureRetrieval` (E04) — the Bash arm that appends the verified current source of the failures this
   session's comparison calls new or modified; delivered, off, and unmeasured.
 - `features.prefetch` (E03) — the prompt hook's bounded evidence arm; declared, validated and off.
+- `features.autoTest` — post-edit/write test selection, conservative recycling and the gated `test_evidence` tool; off by default, audited in `odd/tasks/auto-test-module.md`.
 - `prompts.enabled` — the prompt hook exists (`lib/pi/prompts/`) and registers only when the flag is on; it has no plan §11 evidence row and no measured effect.
 - `output.mode` `adaptive` — selectable, unmeasured, and not the default; `aggressive` is deliberately not selectable (EXP04).
 
@@ -149,7 +151,7 @@ Place these files at the root of a new project, retaining the `docs/`, `contract
 | Area | Decision |
 |---|---|
 | Shape | One native Pi extension written initially in TypeScript, with a host-independent intelligence core. CodeGraph is the initial structural provider, not a public tool contract. |
-| Tool surface | Two new tools: `explore` and `recall`. Targeted upgrades to familiar native tools; non-invasive hooks as the compatibility baseline. Explicit replacement only as an opt-in with a preflight; on Gentle Shell it first requires disabling quiet-tools, because a load-time same-name registration aborts the host ([ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md)). |
+| Tool surface | Three gated tools: `explore`, `recall` and `test_evidence` (auto-test detail). Targeted upgrades to familiar native tools; non-invasive hooks as the compatibility baseline. Explicit replacement only as an opt-in with a preflight; on Gentle Shell it first requires disabling quiet-tools, because a load-time same-name registration aborts the host ([ADR-0009](docs/adrs/0009-gentle-shell-compatibility.md)). |
 | Engines | Three main engines: Agent Interface, Adaptive Evidence, Output & Context. Shared workspace, persistence and evaluation services. |
 | Runtime cost | Local, deterministic routing, ranking, output transformation and result comparison. No extra LLM call required for runtime optimization. |
 | Non-code content | Code, documentation and configuration are retrieved through one tool and one evidence pipeline: an internal knowledge provider behind the existing provider ports, on-demand extraction from Markdown/JSON/YAML/TOML, and routing that never assumes semantic understanding of natural language. Disabled by default; see [ADR-0008](docs/adrs/0008-document-and-configuration-retrieval.md). |

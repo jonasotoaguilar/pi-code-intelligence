@@ -79,3 +79,4 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 - `workdir` is the one option that changed behaviour at scale (cd 68 -> 12) and it is kept.
 - On real repositories the paired report shows parity on pass, turns and tokens with R cheaper per verified
   success; on `scale` the suite is at ceiling and R pays the payload plus extra turns.
+| 31 | autotest agent suite: A vs R vs AT (autoTest off/on) | autotest, 27 cells | all 9/9 pass; AT hook fired 9/9 cells; R vs AT turns equal (40), AT tokens +1,621/cell CI [969,2,734] worse, cost/pass R $0.00138 vs AT $0.00153; R vs A +0.778 turns/+5.3k tokens | autoTest sound at selection/recycling (oracle 0 escaped, 72/222 saved) but no agent gain on ceiling tasks; keep default-off, document overhead |

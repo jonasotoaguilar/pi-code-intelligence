@@ -1,0 +1,188 @@
+{
+  "fixture": "rust",
+  "framework": "rust",
+  "language": "rust",
+  "runnerKind": "real",
+  "cases": [
+    {
+      "id": "rust-direct",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test in the same source module.",
+      "changedFiles": ["src/math.rs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["src/math.rs"],
+        "oracleFailing": ["math::tests::math_direct"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/math.rs",
+          "from": "pub fn direct_value() -> i32 {\n    3\n}",
+          "to": "pub fn direct_value() -> i32 {\n    4\n}"
+        }
+      ]
+    },
+    {
+      "id": "rust-indirect",
+      "category": "indirect",
+      "description": "Changing chain_c selects the chain test in chain_a through crate::chain_b -> crate::chain_c.",
+      "changedFiles": ["src/chain_c.rs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["src/chain_a.rs"],
+        "oracleFailing": ["chain_a::tests::chain_indirect"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/chain_c.rs",
+          "from": "pub fn c_value() -> i32 {\n    3\n}",
+          "to": "pub fn c_value() -> i32 {\n    4\n}"
+        }
+      ]
+    },
+    {
+      "id": "rust-test-edit",
+      "category": "test-edit",
+      "description": "Editing the test assertion in a source test file selects that file and reports its failure.",
+      "changedFiles": ["src/math.rs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["src/math.rs"],
+        "oracleFailing": ["math::tests::math_direct"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/math.rs",
+          "from": "assert_eq!(super::direct_value(), 3);",
+          "to": "assert_eq!(super::direct_value(), 4);"
+        }
+      ]
+    },
+    {
+      "id": "rust-config",
+      "category": "config",
+      "description": "Cargo manifest, lockfile and nextest config changes widen selection to the whole suite.",
+      "changedFiles": [".config/nextest.toml", "Cargo.lock", "Cargo.toml"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["config-change", "lockfile-change", "manifest-change"],
+        "oracleFailing": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": ".config/nextest.toml",
+          "from": "[profile.default]",
+          "to": "[profile.default]\n# oracle config mutation"
+        },
+        { "op": "replace", "file": "Cargo.lock", "from": "version = \"0.1.0\"", "to": "version = \"0.1.1\"" },
+        { "op": "replace", "file": "Cargo.toml", "from": "version = \"0.1.0\"", "to": "version = \"0.1.1\"" }
+      ]
+    },
+    {
+      "id": "rust-dynamic",
+      "category": "dynamic",
+      "description": "An unresolved module declaration makes the map incomplete and widens to the whole suite.",
+      "changedFiles": ["src/dynamic_gap.rs", "src/math.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["map-incomplete"],
+        "gapCodes": ["rust-module-unresolved"],
+        "oracleFailing": ["math::tests::math_direct"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "src/dynamic_gap.rs",
+          "content": "mod missing;\n\npub fn dynamic_placeholder() -> i32 {\n    0\n}\n"
+        },
+        {
+          "op": "replace",
+          "file": "src/math.rs",
+          "from": "pub fn direct_value() -> i32 {\n    3\n}",
+          "to": "pub fn direct_value() -> i32 {\n    4\n}"
+        }
+      ]
+    },
+    {
+      "id": "rust-e2e",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": ["src/e2e/flow.rs", "src/e2e/mod.rs", "src/lib.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["e2e-widening"],
+        "oracleFailing": ["e2e::flow::tests::e2e"]
+      },
+      "patch": [
+        { "op": "write", "file": "src/e2e/mod.rs", "content": "pub mod flow;\n" },
+        {
+          "op": "write",
+          "file": "src/e2e/flow.rs",
+          "content": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn e2e() {\n        panic!(\"e2e failure\");\n    }\n}\n"
+        },
+        {
+          "op": "replace",
+          "file": "src/lib.rs",
+          "from": "pub mod unused;\n",
+          "to": "pub mod unused;\npub mod e2e;\n"
+        }
+      ]
+    },
+    {
+      "id": "rust-no-match",
+      "category": "no-match",
+      "description": "Changing a production module with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["src/unused.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"],
+        "oracleFailing": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/unused.rs",
+          "from": "pub fn unused_value() -> i32 {\n    0\n}",
+          "to": "pub fn unused_value() -> i32 {\n    1\n}"
+        }
+      ]
+    },
+    {
+      "id": "rust-unsupported",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": ["scripts/tool.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "scripts/tool.rb", "content": "puts \"unsupported fixture asset\"\n" }
+      ]
+    },
+    {
+      "id": "rust-recycle-safety",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["src/chain_c.rs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["src/chain_a.rs"],
+        "oracleFailing": ["chain_a::tests::chain_indirect"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/chain_c.rs",
+          "from": "pub fn c_value() -> i32 {\n    3\n}",
+          "to": "pub fn c_value() -> i32 {\n    4\n}"
+        }
+      ]
+    }
+  ]
+}

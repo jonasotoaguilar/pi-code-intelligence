@@ -10,9 +10,9 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard";
+export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard" | "autotest";
 
-export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N" | "I" | "DS" | "EX" | "G" | "AR" | "V";
+export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N" | "I" | "DS" | "EX" | "G" | "AR" | "V" | "AT";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -36,6 +36,11 @@ export interface ArmFeatures {
    * its configuration layer keeps exactly the three gate flags it always wrote.
    */
   readonly knowledgeRetrieval?: boolean;
+  /**
+   * The auto-test hook flag. Only arm AT turns it on; every existing arm leaves it undefined so its
+   * configuration layer stays byte-identical to the recorded runs and resolves the shipped `false`.
+   */
+  readonly autoTest?: boolean;
 }
 
 /**
@@ -102,6 +107,12 @@ export interface ArmDefinition {
    * running arm A's surface, which is the measurement error the arm exists to rule out.
    */
   readonly cellEnv?: Readonly<Record<string, string>>;
+  /**
+   * Ask the runner for the host's documented project-trust grant (`--approve`) in this arm's cells.
+   * Only arm AT sets it: the auto-test hook executes only in a trusted workspace, and the fixture
+   * carries no project-local trust resource that would grant trust implicitly.
+   */
+  readonly trustedWorkspace?: boolean;
 }
 
 /** The configuration-layer fragment that asks this package to own the host's tool names. */
@@ -175,7 +186,7 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom" | "hard";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest";
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.

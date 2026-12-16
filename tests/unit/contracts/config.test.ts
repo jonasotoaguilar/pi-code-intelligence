@@ -26,6 +26,7 @@ describe("DEFAULT_CONFIG", () => {
         recall: false,
         outputShaping: false,
         knowledgeRetrieval: false,
+        autoTest: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -42,6 +43,13 @@ describe("DEFAULT_CONFIG", () => {
     const resolved = resolve();
     assert.equal(resolved.config.features.knowledgeRetrieval, false);
     assert.equal(resolved.sources["features.knowledgeRetrieval"], "default");
+  });
+
+  it("keeps the auto-test flag off until it is turned on explicitly", () => {
+    assert.equal(DEFAULT_CONFIG.features.autoTest, false);
+    const resolved = resolve();
+    assert.equal(resolved.config.features.autoTest, false);
+    assert.equal(resolved.sources["features.autoTest"], "default");
   });
 
   it("is not shared with resolved configurations", () => {
@@ -140,6 +148,16 @@ describe("validateConfigLayer", () => {
       assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.knowledgeRetrieval"));
     }
     assert.equal(validateConfigLayer({ features: { knowledgeIndexing: true } }).ok, false);
+  });
+
+  it("accepts the auto-test flag as a boolean only", () => {
+    assert.equal(validateConfigLayer({ features: { autoTest: true } }).ok, true);
+    for (const value of ["yes", 1, null]) {
+      const result = validateConfigLayer({ features: { autoTest: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.autoTest"));
+    }
   });
 
   it("rejects schema versions it cannot read", () => {
@@ -314,6 +332,39 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.features.knowledgeRetrieval, false);
     assert.equal(tighten.sources["features.knowledgeRetrieval"], "project");
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project tighten the auto-test flag but never widen it", () => {
+    const widen = resolve({
+      projectTrusted: true,
+      project: { features: { autoTest: true } },
+    });
+    assert.equal(widen.config.features.autoTest, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.autoTest"],
+    );
+
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { features: { autoTest: true } },
+      project: { features: { autoTest: false } },
+    });
+    assert.equal(tighten.config.features.autoTest, false);
+    assert.equal(tighten.sources["features.autoTest"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a session layer enable the auto-test flag without a restart", () => {
+    const before = resolve().config;
+    const result = resolve({
+      projectTrusted: true,
+      session: { features: { autoTest: true } },
+    });
+    assert.equal(result.config.features.autoTest, true);
+    assert.equal(result.sources["features.autoTest"], "session");
+    assert.deepEqual(result.diagnostics, []);
+    assert.deepEqual(restartRequired(before, result.config), []);
   });
 
   it("lets a session layer enable the knowledge retrieval flag without a restart", () => {

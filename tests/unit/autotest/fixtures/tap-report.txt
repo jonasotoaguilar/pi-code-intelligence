@@ -1,0 +1,53 @@
+TAP version 13
+# Subtest: passes
+ok 1 - passes
+  ---
+  duration_ms: 1.0
+  type: 'test'
+  ...
+# Subtest: skips
+ok 2 - skips # SKIP
+  ---
+  duration_ms: 0
+  type: 'test'
+  ...
+# Subtest: fails
+not ok 3 - fails
+  ---
+  duration_ms: 2.0
+  type: 'test'
+  location: '/workspace/tests/a.test.mjs:4:1'
+  ...
+# Subtest: nested
+    # Subtest: inner
+    ok 1 - inner
+      ---
+      duration_ms: 0.1
+      type: 'test'
+      ...
+    1..1
+ok 4 - nested
+  ---
+  duration_ms: 1.0
+  type: 'test'
+  ...
+# Subtest: duplicate
+ok 5 - duplicate
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+# Subtest: duplicate
+ok 6 - duplicate
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+1..6
+# tests 7
+# suites 0
+# pass 5
+# fail 1
+# cancelled 0
+# skipped 1
+# todo 0

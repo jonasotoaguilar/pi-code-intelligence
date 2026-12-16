@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="workspace" tests="3" failures="1" skipped="1">
+    <testcase classname="math::tests" name="adds" time="0.001"/>
+    <testcase classname="math::tests" name="retries" time="0.002">
+      <failure message="first attempt">first attempt failed</failure>
+    </testcase>
+    <testcase classname="math::tests" name="retries" time="0.002"/>
+    <testcase classname="math::tests" name="skips" time="0.000">
+      <skipped message="ignored"/>
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -1,0 +1,2526 @@
+{
+  "schemaVersion": 1,
+  "fixtures": [
+    {
+      "id": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "runnerKind": "real",
+      "runner": "node --test",
+      "command": "node --test --test-reporter=tap",
+      "description": "Real Node built-in test runner executing committed .test.mjs fixtures."
+    },
+    {
+      "id": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "runnerKind": "shim",
+      "runner": "vitest",
+      "command": "vitest --run --reporter=json",
+      "description": "Vitest CLI/JSON-report shim executes real fixture assertions through node --test; vitest binary is not installed here."
+    },
+    {
+      "id": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "runnerKind": "shim",
+      "runner": "jest",
+      "command": "jest --runTestsByPath --json",
+      "description": "Jest CLI/JSON-report shim executes real fixture assertions through node --test; jest binary is not installed here."
+    },
+    {
+      "id": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "runnerKind": "shim",
+      "runner": "pytest",
+      "command": "pytest --junitxml=.pi-autotest/pytest-junit.xml -q",
+      "description": "pytest CLI/JUnit-XML shim executes real fixture assertions through python3 unittest; pytest is not installed here."
+    },
+    {
+      "id": "go",
+      "framework": "go",
+      "language": "go",
+      "runnerKind": "real",
+      "runner": "go test",
+      "command": "go test -json -count=1",
+      "description": "Real go test -json against an offline stdlib-only module."
+    },
+    {
+      "id": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "runnerKind": "real",
+      "runner": "cargo test",
+      "command": "cargo test --lib",
+      "description": "Real cargo test against an offline std-only crate."
+    }
+  ],
+  "cases": [
+    {
+      "id": "node-direct",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": [
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-indirect",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "indirect",
+      "description": "Changing C selects chain.test.mjs whose module chain-a imports chain-b imports chain-c.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.test.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-test-edit",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": [
+        "tests/unit/math.test.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 4,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-config",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "config",
+      "description": "Manifest and lockfile changes widen selection to the whole suite.",
+      "changedFiles": [
+        "package-lock.json",
+        "package.json"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.test.mjs",
+        "tests/integration/api.integration.test.mjs",
+        "tests/unit/chain.test.mjs",
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 6,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-dynamic",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "dynamic",
+      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "src/dynamic-gap.mjs",
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.test.mjs",
+        "tests/integration/api.integration.test.mjs",
+        "tests/unit/chain.test.mjs",
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [
+        "dynamic-import",
+        "map-incomplete"
+      ],
+      "gapCodes": [
+        "dynamic-import"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 5,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-e2e",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "tests/e2e/checkout.e2e.test.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.test.mjs",
+        "tests/e2e/checkout.e2e.test.mjs",
+        "tests/integration/api.integration.test.mjs",
+        "tests/unit/chain.test.mjs",
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "e2e checkout flow",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "e2e checkout flow"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 6,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-no-match",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "src/unused.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.test.mjs",
+        "tests/integration/api.integration.test.mjs",
+        "tests/unit/chain.test.mjs",
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-unsupported",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.test.mjs",
+        "tests/integration/api.integration.test.mjs",
+        "tests/unit/chain.test.mjs",
+        "tests/unit/math.test.mjs"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 5,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "node-recycle-safety",
+      "fixture": "node",
+      "framework": "node-test",
+      "language": "javascript",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.test.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-direct",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": [
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-indirect",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "indirect",
+      "description": "Changing C selects chain.spec.mjs through chain-a -> chain-b -> chain-c.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.spec.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-test-edit",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "test-edit",
+      "description": "Editing a spec file selects the changed test file and reports its failure.",
+      "changedFiles": [
+        "tests/unit/math.spec.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 5,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-config",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "config",
+      "description": "Manifest, lockfile and vitest config changes widen selection to the whole suite.",
+      "changedFiles": [
+        "package-lock.json",
+        "package.json",
+        "vitest.config.ts"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.spec.mjs",
+        "tests/integration/api.integration.spec.mjs",
+        "tests/unit/chain.spec.mjs",
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 6,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-dynamic",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "dynamic",
+      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "src/dynamic-gap.mjs",
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.spec.mjs",
+        "tests/integration/api.integration.spec.mjs",
+        "tests/unit/chain.spec.mjs",
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [
+        "dynamic-import",
+        "map-incomplete"
+      ],
+      "gapCodes": [
+        "dynamic-import"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-e2e",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "e2e",
+      "description": "An e2e spec kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "tests/e2e/checkout.e2e.spec.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.spec.mjs",
+        "tests/e2e/checkout.e2e.spec.mjs",
+        "tests/integration/api.integration.spec.mjs",
+        "tests/unit/chain.spec.mjs",
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "e2e checkout flow",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "e2e checkout flow"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-no-match",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "src/unused.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.spec.mjs",
+        "tests/integration/api.integration.spec.mjs",
+        "tests/unit/chain.spec.mjs",
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-unsupported",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.spec.mjs",
+        "tests/integration/api.integration.spec.mjs",
+        "tests/unit/chain.spec.mjs",
+        "tests/unit/math.spec.mjs"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "vitest-recycle-safety",
+      "fixture": "vitest",
+      "framework": "vitest",
+      "language": "javascript",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.spec.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-direct",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": [
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-indirect",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "indirect",
+      "description": "Changing C selects chain.check.mjs through chain-a -> chain-b -> chain-c.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.check.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-test-edit",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "test-edit",
+      "description": "Editing a jest check file selects the changed test file and reports its failure.",
+      "changedFiles": [
+        "tests/unit/math.check.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-config",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "config",
+      "description": "Manifest, lockfile and jest config changes widen selection to the whole suite.",
+      "changedFiles": [
+        "jest.config.cjs",
+        "package-lock.json",
+        "package.json"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.check.mjs",
+        "tests/integration/api.integration.check.mjs",
+        "tests/unit/chain.check.mjs",
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-dynamic",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "dynamic",
+      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "src/dynamic-gap.mjs",
+        "src/math.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.check.mjs",
+        "tests/integration/api.integration.check.mjs",
+        "tests/unit/chain.check.mjs",
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [
+        "dynamic-import",
+        "map-incomplete"
+      ],
+      "gapCodes": [
+        "dynamic-import"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "math adds direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-e2e",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "e2e",
+      "description": "An e2e check file widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "tests/e2e/checkout.e2e.check.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.check.mjs",
+        "tests/e2e/checkout.e2e.check.mjs",
+        "tests/integration/api.integration.check.mjs",
+        "tests/unit/chain.check.mjs",
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "e2e checkout flow",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "e2e checkout flow"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 4,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-no-match",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "src/unused.mjs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.check.mjs",
+        "tests/integration/api.integration.check.mjs",
+        "tests/unit/chain.check.mjs",
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-unsupported",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/widget.component.check.mjs",
+        "tests/integration/api.integration.check.mjs",
+        "tests/unit/chain.check.mjs",
+        "tests/unit/math.check.mjs"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "jest-recycle-safety",
+      "fixture": "jest",
+      "framework": "jest",
+      "language": "javascript",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "src/chain-c.mjs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/chain.check.mjs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "api integration returns value",
+        "chain computes indirect",
+        "math adds direct",
+        "widget component renders value"
+      ],
+      "oracleFailingTests": [
+        "chain computes indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-direct",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": [
+        "src/math.py"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 4,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-indirect",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "indirect",
+      "description": "Changing chain_c selects test_chain.py through chain_a -> chain_b -> chain_c.",
+      "changedFiles": [
+        "src/chain_c.py"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/test_chain.py"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_chain_indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-test-edit",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": [
+        "tests/unit/test_math.py"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-config",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "config",
+      "description": "Manifest, lockfile and pytest config changes widen selection to the whole suite.",
+      "changedFiles": [
+        "poetry.lock",
+        "pyproject.toml",
+        "pytest.ini",
+        "requirements.txt"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/test_widget_component.py",
+        "tests/integration/test_api_integration.py",
+        "tests/unit/test_chain.py",
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 5,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-dynamic",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "dynamic",
+      "description": "A dynamic __import__ makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "src/dynamic_gap.py",
+        "src/math.py"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/test_widget_component.py",
+        "tests/integration/test_api_integration.py",
+        "tests/unit/test_chain.py",
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [
+        "dynamic-python-import",
+        "map-incomplete"
+      ],
+      "gapCodes": [
+        "dynamic-python-import"
+      ],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-e2e",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "tests/e2e/test_e2e_flow.py"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/test_widget_component.py",
+        "tests/e2e/test_e2e_flow.py",
+        "tests/integration/test_api_integration.py",
+        "tests/unit/test_chain.py",
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_e2e_flow",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_e2e_flow"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-no-match",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "src/unused.py"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/test_widget_component.py",
+        "tests/integration/test_api_integration.py",
+        "tests/unit/test_chain.py",
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-unsupported",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "tests/component/test_widget_component.py",
+        "tests/integration/test_api_integration.py",
+        "tests/unit/test_chain.py",
+        "tests/unit/test_math.py"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "pytest-recycle-safety",
+      "fixture": "pytest",
+      "framework": "pytest",
+      "language": "python",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "src/chain_c.py"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "tests/unit/test_chain.py"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "test_api_integration",
+        "test_chain_indirect",
+        "test_math_direct",
+        "test_widget_component"
+      ],
+      "oracleFailingTests": [
+        "test_chain_indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 4,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-direct",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the package.",
+      "changedFiles": [
+        "pkg/math/math.go"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestMathDirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-indirect",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "indirect",
+      "description": "Changing chainc selects chain_test.go through chaina -> chainb -> chainc imports.",
+      "changedFiles": [
+        "pkg/chainc/c.go"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "pkg/chaina/chain_test.go"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestChainIndirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-test-edit",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": [
+        "pkg/math/math_test.go"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestMathDirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-config",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "config",
+      "description": "go.mod and go.sum changes widen selection to the whole suite.",
+      "changedFiles": [
+        "go.mod",
+        "go.sum"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "integration/api_test.go",
+        "pkg/chaina/chain_test.go",
+        "pkg/component/widget_test.go",
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-dynamic",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "dynamic",
+      "description": "An unresolved local import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "pkg/dynamicgap/dynamic.go",
+        "pkg/math/math.go"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "integration/api_test.go",
+        "pkg/chaina/chain_test.go",
+        "pkg/component/widget_test.go",
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [
+        "map-incomplete",
+        "unresolved-local-package"
+      ],
+      "gapCodes": [
+        "unresolved-local-package"
+      ],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestMathDirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-e2e",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "e2e/flow_test.go"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "e2e/flow_test.go",
+        "integration/api_test.go",
+        "pkg/chaina/chain_test.go",
+        "pkg/component/widget_test.go",
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestE2EFlow",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestE2EFlow"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-no-match",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "no-match",
+      "description": "Changing a production package with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "pkg/unused/unused.go"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "integration/api_test.go",
+        "pkg/chaina/chain_test.go",
+        "pkg/component/widget_test.go",
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-unsupported",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "integration/api_test.go",
+        "pkg/chaina/chain_test.go",
+        "pkg/component/widget_test.go",
+        "pkg/math/math_test.go"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "go-recycle-safety",
+      "fixture": "go",
+      "framework": "go",
+      "language": "go",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "pkg/chainc/c.go"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "pkg/chaina/chain_test.go"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "TestApiIntegration",
+        "TestChainIndirect",
+        "TestMathDirect",
+        "TestWidgetComponent"
+      ],
+      "oracleFailingTests": [
+        "TestChainIndirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-direct",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test in the same source module.",
+      "changedFiles": [
+        "src/math.rs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "src/math.rs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "math::tests::math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-indirect",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "indirect",
+      "description": "Changing chain_c selects the chain test in chain_a through crate::chain_b -> crate::chain_c.",
+      "changedFiles": [
+        "src/chain_c.rs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "src/chain_a.rs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "chain_a::tests::chain_indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-test-edit",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "test-edit",
+      "description": "Editing the test assertion in a source test file selects that file and reports its failure.",
+      "changedFiles": [
+        "src/math.rs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "src/math.rs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "math::tests::math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 1,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-config",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "config",
+      "description": "Cargo manifest, lockfile and nextest config changes widen selection to the whole suite.",
+      "changedFiles": [
+        ".config/nextest.toml",
+        "Cargo.lock",
+        "Cargo.toml"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "src/chain_a.rs",
+        "src/component/widget.rs",
+        "src/integration/api.rs",
+        "src/math.rs"
+      ],
+      "reasonCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "gapCodes": [
+        "config-change",
+        "lockfile-change",
+        "manifest-change"
+      ],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-dynamic",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "dynamic",
+      "description": "An unresolved module declaration makes the map incomplete and widens to the whole suite.",
+      "changedFiles": [
+        "src/dynamic_gap.rs",
+        "src/math.rs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "src/chain_a.rs",
+        "src/component/widget.rs",
+        "src/integration/api.rs",
+        "src/math.rs"
+      ],
+      "reasonCodes": [
+        "map-incomplete",
+        "rust-module-unresolved"
+      ],
+      "gapCodes": [
+        "rust-module-unresolved"
+      ],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "math::tests::math_direct"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 3,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-e2e",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": [
+        "src/e2e/flow.rs",
+        "src/e2e/mod.rs",
+        "src/lib.rs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "src/chain_a.rs",
+        "src/component/widget.rs",
+        "src/e2e/flow.rs",
+        "src/integration/api.rs",
+        "src/math.rs"
+      ],
+      "reasonCodes": [
+        "e2e-widening"
+      ],
+      "gapCodes": [],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "e2e::flow::tests::e2e",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "e2e::flow::tests::e2e"
+      ],
+      "oracleTestCount": 5,
+      "selectedTests": 5,
+      "executedTests": 5,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-no-match",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "no-match",
+      "description": "Changing a production module with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": [
+        "src/unused.rs"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "src/chain_a.rs",
+        "src/component/widget.rs",
+        "src/integration/api.rs",
+        "src/math.rs"
+      ],
+      "reasonCodes": [
+        "no-matched-tests"
+      ],
+      "gapCodes": [
+        "no-matched-tests"
+      ],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-unsupported",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": [
+        "scripts/tool.rb"
+      ],
+      "expectedSelectionMode": "wholeSuite",
+      "selectionMode": "wholeSuite",
+      "wholeSuite": true,
+      "filtered": false,
+      "selectedFiles": [
+        "src/chain_a.rs",
+        "src/component/widget.rs",
+        "src/integration/api.rs",
+        "src/math.rs"
+      ],
+      "reasonCodes": [
+        "unsupported-language"
+      ],
+      "gapCodes": [
+        "unsupported-language"
+      ],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [],
+      "oracleTestCount": 4,
+      "selectedTests": 4,
+      "executedTests": 4,
+      "testsSaved": 0,
+      "overSelection": 4,
+      "selectionLatencyMs": 2,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 0,
+      "recycleMisses": 0,
+      "status": "pass",
+      "violations": []
+    },
+    {
+      "id": "rust-recycle-safety",
+      "fixture": "rust",
+      "framework": "rust",
+      "language": "rust",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": [
+        "src/chain_c.rs"
+      ],
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
+      "selectedFiles": [
+        "src/chain_a.rs"
+      ],
+      "reasonCodes": [],
+      "gapCodes": [],
+      "oracleTests": [
+        "chain_a::tests::chain_indirect",
+        "component::widget::tests::widget_component",
+        "integration::api::tests::api_integration",
+        "math::tests::math_direct"
+      ],
+      "oracleFailingTests": [
+        "chain_a::tests::chain_indirect"
+      ],
+      "oracleTestCount": 4,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
+      "escapedFailures": 0,
+      "escapedTestNames": [],
+      "recycleHits": 1,
+      "recycleMisses": 4,
+      "status": "pass",
+      "violations": []
+    }
+  ],
+  "metrics": {
+    "totalCases": 54,
+    "passedCases": 54,
+    "failedCases": 0,
+    "totalOracleTests": 222,
+    "totalOracleFailingTests": 36,
+    "totalSelectedTests": 150,
+    "totalExecutedTests": 150,
+    "totalTestsSaved": 72,
+    "totalOverSelection": 114,
+    "totalEscapedFailures": 0,
+    "maxSelectionLatencyMs": 6,
+    "avgSelectionLatencyMs": 2.6296296296296298,
+    "recycleHits": 6,
+    "recycleMisses": 24,
+    "frameworks": [
+      "go",
+      "jest",
+      "node-test",
+      "pytest",
+      "rust",
+      "vitest"
+    ],
+    "languages": [
+      "go",
+      "javascript",
+      "python",
+      "rust"
+    ]
+  },
+  "zeroEscapedFailures": true,
+  "violations": []
+}

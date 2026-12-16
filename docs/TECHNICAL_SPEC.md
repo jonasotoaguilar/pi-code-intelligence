@@ -74,7 +74,7 @@ The adapter may supply tool overlays and role/task/worktree events when explicit
 
 A visible tool is not authority for every internal filesystem or shell operation. Construct an authorized request scope for each call (workspace root, permitted read surfaces, relevant tool permissions, actor/session, origin, deadline). Resolve and verify real paths, reject escapes/symlink traversal across denied roots; do not treat edit allowlists as read grants. Unknown private provider access is denied or falls back to host-authorized operations.
 
-No automatic writes except owned cache/index state; no internal test executions or command side effects. Direct and Codemode calls must honor the same policy. Hidden/deferred exposure is not security. `ctx.executeTool` must not bypass the outer caller's authorization. Do not expose backend admin operations. Fail closed authorization; fail safe optimizer.
+No automatic writes except owned cache/index state; no internal test executions or command side effects, except the explicit authorized exception in §4.3. That exception is gated behind `features.autoTest` (default off, trusted-workspace only): the owned `edit` replacement and the `write` result observer may execute the affected tests through runner adapters with argv arrays and sanitized environments. Selection is fail-open, execution is fail-closed, and no untrusted repository code or configuration is imported or executed while indexing. Direct and Codemode calls must honor the same policy. Hidden/deferred exposure is not security. `ctx.executeTool` must not bypass the outer caller's authorization. Do not expose backend admin operations. Fail closed authorization; fail safe optimizer.
 
 ### 1.3 System composition and context
 
@@ -255,6 +255,25 @@ These are content presentation states, not execution outcomes. `FULL` may itself
 Keep evidence cache separate from context visibility. Key source by workspace, path, revision/hash, ranges, provider and authorization; compare source with current bytes before reuse. Handoff transfers exact source references and validated evidence, not conclusions/hidden reasoning.
 
 Cross-agent visibility starts false until injected and observed. Verify role must independently validate relevant current code and actual checks. Across worktrees share only immutable content under same permission boundary, never assume relations identical. No aggressive context pruning or rewriting history; preserve cache prefix as much as possible. Metrics track actual provider usage separately from estimates.
+
+### 4.3 Auto-test hook and stored evidence (`features.autoTest`)
+
+Behind `features.autoTest` (default off; project layers may only turn it off) and only in a trusted workspace, a successful owned `edit` call (single or `files` batch) and a successful native `write` observed through `tool_result` run the affected tests in the same tool turn. Selection uses the precomputed test map and measured adapter inventory, never a CLI: an edited test file runs its changed/created tests themselves; a code file runs its transitive tests. A missing/incomplete map triggers a bounded `ensureTestMap` update and falls back to conservative T3 widening; map failure never blocks the edit. When `features.autoTest` is off, no hook or retrieval tool is registered for the feature and every edit/write result is byte-identical to the host's.
+
+A completed run appends exactly one deterministic line after the host's content bytes, preserving content structure, `details`, `structuredContent` and `isError`:
+
+- code edits: `Transitive tests <passed>/<total> PASSED, detail in AT-<runId>` or `Transitive tests <passed>/<total> FAILED (<failed> failed), detail in AT-<runId>`;
+- test-file edits/writes: `Test changed <passed>/<total> PASSED, detail in AT-<runId>` or `Test changed <passed>/<total> FAILED (<failed> failed), detail in AT-<runId>`.
+
+When recycled stored passes contribute to a summary, `<passed>/<total>` includes them and the counts are extended deterministically before `, detail in`:
+- passed: `Transitive tests 13/13 PASSED (12 recycled), detail in AT-<runId>` or `Test changed 5/8 PASSED (3 recycled), detail in AT-<runId>`;
+- failed: `Transitive tests 12/14 FAILED (2 failed, 12 recycled), detail in AT-<runId>` or `Test changed 5/8 FAILED (3 failed, 3 recycled), detail in AT-<runId>`.
+
+A complete native bash test command observed through `tool_result` never rewrites the bash result: a single hermetic unfiltered command records recyclable PASS state only when its report parses completely and matches the complete test map, while filtered, partial, unparseable or unknown commands record at most non-recyclable observations so an older PASS cannot be recycled over a newer failure.
+
+The ref is deterministic per durable run id (`AT-<positive integer>`). `test_evidence` (registered only while auto-test is on and its store is open) reads that run's stored output by ref with bounded line paging and workspace ownership checks; it never re-executes a test. Full output is stored once in the auto-test SQLite WAL store's `run_details` table (bounded to 1 MiB with an explicit truncation marker) and does not depend on `features.recall` or `output.retainRaw`. Every hook run is recorded with `complete = false` and `filtered = true` whenever a selection/filter was applied, so a hook pass can never seed recyclable PASS state.
+
+Fail-open matrix: runner timeout/cancellation, spawn/exit failure, output cap, unrecognized or incomplete report, build-only failure, no-tests report, unmatched filters, no adapter, untrusted workspace, missing workspace or unavailable store leave the host result unchanged (no PASS line) and, when a command ran, store the partial run/detail with its reason. Tests that fail with a complete parseable report do append the `FAILED` summary and store the failure. Execution has an injectable clock/runner and an internal overall deadline (default 30 s; selection budget 500 ms; map build bound 5 s) that kills the child through the shared command runner; concurrent hooks are serialized per session. The Node built-in TAP adapter attributes location-less results to a file only when the statically inventoried test name maps to exactly one selected/enumerated file (unique names); duplicate names, dynamic or unsupported name construction, out-of-selection locations and location-vs-name conflicts remain unmatched-filter parse gaps and fail open unchanged.
 
 ## 5. Workspace and persistence
 
