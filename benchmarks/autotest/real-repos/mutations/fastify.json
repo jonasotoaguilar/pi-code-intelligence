@@ -1,0 +1,117 @@
+{
+  "repo": "fastify",
+  "framework": "node-test",
+  "language": "javascript",
+  "runner": "node --test --test-reporter=tap",
+  "runnerKind": "real",
+  "scope": "Full fastify test suite (test/**/*.test.{js,mjs})",
+  "cases": [
+    {
+      "id": "fastify-direct",
+      "category": "direct",
+      "description": "Direct error-message change in lib/errors.js fails test/internals/errors.test.js only.",
+      "changedFiles": ["lib/errors.js"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "lib/errors.js",
+          "from": "Fastify has already been closed and cannot be reopened",
+          "to": "Fastify is closed and cannot be reopened"
+        }
+      ]
+    },
+    {
+      "id": "fastify-indirect",
+      "category": "indirect",
+      "description": "Error-message change reaches transitive caller test/custom-parser.0.test.js through lib/errors.js at depth >= 2; all literal-asserting tests are in the selected dependency closure.",
+      "changedFiles": ["lib/errors.js"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "lib/errors.js",
+          "from": "The content type cannot be an empty string",
+          "to": "The content type must not be an empty string"
+        }
+      ]
+    },
+    {
+      "id": "fastify-test-edit",
+      "category": "test-edit",
+      "description": "Editing an assertion in test/internals/errors.test.js selects and fails that changed test file.",
+      "changedFiles": ["test/internals/errors.test.js"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "test/internals/errors.test.js",
+          "from": "t.assert.strictEqual(error.message, 'Not Found')",
+          "to": "t.assert.strictEqual(error.message, 'Not Foundx')"
+        }
+      ]
+    },
+    {
+      "id": "fastify-config",
+      "category": "config",
+      "description": "package.json manifest version change widens selection to the whole suite.",
+      "changedFiles": ["package.json"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["manifest-change"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "package.json",
+          "from": "\"version\": \"6.0.0-alpha.7\"",
+          "to": "\"version\": \"6.0.0-alpha.8\""
+        }
+      ]
+    },
+    {
+      "id": "fastify-unsupported",
+      "category": "unsupported",
+      "description": "Adding an unsupported Ruby file records unsupported-language; fastify uncertain closures keep the selection filtered instead of widening to the whole suite.",
+      "changedFiles": ["scripts/oracle-unsupported.rb"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": ["unsupported-language"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "scripts/oracle-unsupported.rb",
+          "content": "puts \"unsupported fixture asset\"\n"
+        }
+      ]
+    },
+    {
+      "id": "fastify-recycle-safety",
+      "category": "recycle",
+      "description": "Complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["lib/errors.js"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "lib/errors.js",
+          "from": "Fastify has already been closed and cannot be reopened",
+          "to": "Fastify is closed and cannot be reopened"
+        }
+      ]
+    }
+  ]
+}

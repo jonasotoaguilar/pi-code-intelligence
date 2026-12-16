@@ -1,0 +1,104 @@
+{
+  "repo": "cargo-litmus",
+  "framework": "cargo test",
+  "language": "rust",
+  "runner": "cargo test",
+  "runnerKind": "real",
+  "scope": "Full cargo-litmus crate test suite (lib unit + integration + doctest)",
+  "cases": [
+    {
+      "id": "litmus-direct",
+      "category": "direct",
+      "description": "Direct behavior change in nextest list parsing fails the nextest unit test; integration stays green.",
+      "changedFiles": ["src/nextest.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["enumerate-incomplete"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/nextest.rs",
+          "from": "== Some(\"matches\");",
+          "to": "== Some(\"match\");"
+        }
+      ]
+    },
+    {
+      "id": "litmus-indirect",
+      "category": "indirect",
+      "description": "Transitive parser behavior change (include_bytes classification) fails caller unit tests in compilation.rs while integration stays green.",
+      "changedFiles": ["src/parser.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["enumerate-incomplete"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/parser.rs",
+          "from": "\"include_bytes\" => Some(SourceDependencyKind::IncludeBytes),",
+          "to": "\"include_bytes\" => None,"
+        }
+      ]
+    },
+    {
+      "id": "litmus-test-edit",
+      "category": "test-edit",
+      "description": "Editing a unit-test assertion fails that changed test.",
+      "changedFiles": ["src/parser.rs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["enumerate-incomplete"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "src/parser.rs",
+          "from": "vec![IncludeOrigin::Opaque; 4]",
+          "to": "vec![IncludeOrigin::Opaque; 5]"
+        }
+      ]
+    },
+    {
+      "id": "litmus-config",
+      "category": "config",
+      "description": "Cargo manifest and lockfile version changes widen selection to the whole suite.",
+      "changedFiles": ["Cargo.lock", "Cargo.toml"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["lockfile-change", "manifest-change"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "Cargo.toml",
+          "from": "name          = \"cargo-litmus\"",
+          "to": "name           = \"cargo-litmus\"\n# oracle manifest mutation"
+        },
+        {
+          "op": "replace",
+          "file": "Cargo.lock",
+          "from": "version = 4\n",
+          "to": "version = 4\n# oracle lockfile mutation\n"
+        }
+      ]
+    },
+    {
+      "id": "litmus-unsupported",
+      "category": "unsupported",
+      "description": "Adding an unsupported Ruby file widens selection to the whole suite.",
+      "changedFiles": ["scripts/oracle-unsupported.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite"
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "scripts/oracle-unsupported.rb",
+          "content": "puts \"unsupported fixture asset\"\n"
+        }
+      ]
+    }
+  ]
+}
