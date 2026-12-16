@@ -1,0 +1,54 @@
+{
+  "numTotalTestSuites": 2,
+  "numPassedTestSuites": 1,
+  "numFailedTestSuites": 1,
+  "numTotalTests": 4,
+  "numPassedTests": 2,
+  "numFailedTests": 1,
+  "numPendingTests": 1,
+  "numTodoTests": 0,
+  "success": false,
+  "testResults": [
+    {
+      "name": "/workspace/tests/math.test.ts",
+      "status": "failed",
+      "assertionResults": [
+        {
+          "ancestorTitles": ["math"],
+          "fullName": "math adds numbers",
+          "title": "adds numbers",
+          "status": "passed",
+          "duration": 2.4
+        },
+        {
+          "ancestorTitles": ["math"],
+          "fullName": "math rejects bad input",
+          "title": "rejects bad input",
+          "status": "failed",
+          "duration": 1.2,
+          "failureMessages": ["Error: expected 1"]
+        },
+        {
+          "ancestorTitles": [],
+          "fullName": "skips optional",
+          "title": "skips optional",
+          "status": "pending",
+          "duration": 0
+        }
+      ]
+    },
+    {
+      "name": "/workspace/tests/slow.test.ts",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "ancestorTitles": [],
+          "fullName": "slow passes",
+          "title": "slow passes",
+          "status": "passed",
+          "duration": 5
+        }
+      ]
+    }
+  ]
+}

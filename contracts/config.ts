@@ -44,6 +44,8 @@ const features = Type.Object(
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
     knowledgeRetrieval: Type.Boolean(),
+    /** Auto-test hook and test-result store; trusted workspaces only, default off. */
+    autoTest: Type.Boolean(),
   },
   strict,
 );
@@ -128,6 +130,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,
+    autoTest: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -167,6 +170,7 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.recall",
   "features.outputShaping",
   "features.knowledgeRetrieval",
+  "features.autoTest",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

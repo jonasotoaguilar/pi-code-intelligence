@@ -132,6 +132,14 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "37afcef, tighten-only. The offline half of B-07 (benchmarks/reports/non-code-retrieval.md) measured " +
       "the pipeline but cannot justify a default; promotion needs the live B03a pilot, which has no budget",
   },
+  "features.autoTest": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "D1 implementation cycle (feat/auto-test-module): authorized exception to the no-internal-test-executions " +
+      "policy, tighten-only for project layers, trusted workspaces only; ships off until T4/T6 measure selection " +
+      "recall and loop savings",
+  },
   "explore.defaultContent": {
     value: "code",
     status: "documented",
@@ -269,6 +277,7 @@ describe("shipped defaults (B04 audit)", () => {
       .map(([path]) => path);
     assert.deepEqual(offUntilGate.sort(), [
       "features.augmentation",
+      "features.autoTest",
       "features.explore",
       "features.failureRetrieval",
       "features.knowledgeRetrieval",

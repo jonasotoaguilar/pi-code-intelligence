@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" errors="1" failures="1" skipped="1" tests="5" time="0.12">
+    <testcase classname="tests.test_math" file="tests/test_math.py" name="test_add" time="0.002"/>
+    <testcase classname="tests.test_math" file="tests/test_math.py" name="test_mul" time="0.003">
+      <failure message="assert 0">assert 0 == 1</failure>
+    </testcase>
+    <testcase classname="tests.test_math" file="tests/test_math.py" name="test_broken" time="0.001">
+      <error message="fixture error">ValueError: boom</error>
+    </testcase>
+    <testcase classname="tests.test_math" file="tests/test_math.py" name="test_skip" time="0.000">
+      <skipped message="not now" type="pytest.skip"/>
+    </testcase>
+    <testcase classname="tests.test_retry" file="tests/test_retry.py" name="test_flaky" time="0.001">
+      <failure message="first try">first attempt failed</failure>
+    </testcase>
+    <testcase classname="tests.test_retry" file="tests/test_retry.py" name="test_flaky" time="0.001"/>
+  </testsuite>
+</testsuites>
