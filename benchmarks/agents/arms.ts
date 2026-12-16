@@ -43,6 +43,8 @@ const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-di
 const DEEPSEEK_CONTROLS_EXTENSION = "benchmarks/agents/extensions/deepseek-controls.ts";
 const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
 const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
+const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-search-routing.ts";
+const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -370,6 +372,40 @@ const UNIFIED_SEARCH_CONTEXT_GUARD: ArmDefinition = {
 };
 
 /**
+ * Arm AR: arm U's unified `search` surface with the `mode` field dropped; routing is decided from
+ * the argument shape and query intent, and only this tool raises the primary snippet line cap
+ * locally to 80 lines while the shared 40-line default stays untouched.
+ */
+const UNIFIED_SEARCH_ROUTING: ArmDefinition = {
+  id: "AR",
+  label: "unified-search-routing",
+  summary:
+    "Arm U's tools without a mode selector: search routes by argument shape and intent, returns " +
+    "edit-ready current-byte snippets with an AR-local 80-line primary snippet cap, and falls back " +
+    "to text/path when structural retrieval is unavailable.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_ROUTING_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm V: arm U's exact tools, features and extensions plus tool-local workflow-contract guidance
+ * written through `systemPromptOptions.toolGuidelines` only.
+ */
+const UNIFIED_SEARCH_WORKFLOW_CONTRACT: ArmDefinition = {
+  id: "V",
+  label: "workflow-contract",
+  summary:
+    "Arm U plus tool-local guidelines for minimal exact edits with focused verification, focused " +
+    "tests while iterating and the full suite once at the end, and no re-read of covered content.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, WORKFLOW_CONTRACT_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
  * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
@@ -383,6 +419,8 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   DEEPSEEK_CONTROLS,
   SEARCH_MODE_EXAMPLES,
   UNIFIED_SEARCH_CONTEXT_GUARD,
+  UNIFIED_SEARCH_ROUTING,
+  UNIFIED_SEARCH_WORKFLOW_CONTRACT,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];

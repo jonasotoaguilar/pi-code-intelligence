@@ -47,7 +47,7 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G"],
+      ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
@@ -58,6 +58,8 @@ describe("the workflow playbook arms", () => {
     assert.equal(armById("DS").cellEnv, undefined, "DS mutates prompt metadata without a prompt file");
     assert.equal(armById("EX").cellEnv, undefined, "EX emits a conditional section without a prompt file");
     assert.equal(armById("G").cellEnv, undefined, "G guards context without a prompt file or env");
+    assert.equal(armById("AR").cellEnv, undefined, "AR routes by argument shape without a prompt file or env");
+    assert.equal(armById("V").cellEnv, undefined, "V writes tool-local guidelines without a prompt file or env");
     assert.equal(
       armById("EX").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
       false,
@@ -83,6 +85,16 @@ describe("the workflow playbook arms", () => {
       false,
       "G uses the cross-tool context guard, not a prompt section",
     );
+    assert.equal(
+      armById("AR").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "AR routes search without a playbook prompt file",
+    );
+    assert.equal(
+      armById("V").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "V writes toolGuidelines only, not the playbook prompt section",
+    );
   });
 
   it("injects the playbook through the extension list without touching the shipped prompt layer", () => {
@@ -99,5 +111,37 @@ describe("the workflow playbook arms", () => {
       armById("UW").extensions.includes("benchmarks/agents/extensions/unified-search.ts"),
       "UW keeps arm U's search extension",
     );
+  });
+});
+
+describe("the routing and workflow-contract arms", () => {
+  it("stay out of the recorded lists and write no configuration layer difference", () => {
+    assert.deepEqual(
+      ARMS.map((arm) => arm.id),
+      ["A", "B", "C", "D"],
+    );
+    const recorded = new Set([...ARMS, ...PROMPT_ARMS].map((arm) => arm.id));
+    for (const id of ["AR", "V"] as const) {
+      const arm = armById(id);
+      assert.equal(recorded.has(arm.id), false, `${id} stays out of the recorded arm lists`);
+      assert.equal(featureLayerForArm(arm).prompts, undefined, `${id} keeps the shipped prompt layer off`);
+    }
+  });
+
+  it("loads only the routing extension on AR and U plus the contract extension on V", () => {
+    assert.deepEqual(armById("AR").extensions, [
+      "extensions/index.ts",
+      "benchmarks/agents/extensions/unified-search-routing.ts",
+    ]);
+    assert.equal(
+      armById("AR").extensions.includes("benchmarks/agents/extensions/unified-search.ts"),
+      false,
+      "AR registers its own search tool without the U extension",
+    );
+    assert.deepEqual(armById("V").extensions, [
+      "extensions/index.ts",
+      "benchmarks/agents/extensions/unified-search.ts",
+      "benchmarks/agents/extensions/workflow-contract.ts",
+    ]);
   });
 });

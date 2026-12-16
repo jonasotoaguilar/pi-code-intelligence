@@ -399,6 +399,27 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   assert.ok(guardPrinted.includes("arm G (context-guard)"), guardPrinted);
   assert.ok(guardPrinted.includes("arm U (unified-search)"), guardPrinted);
   assert.ok(guardPrinted.includes("arm A (native-pi)"), guardPrinted);
+
+  const routingLines: string[] = [];
+  const routingExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,AR,V", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => routingLines.push(line),
+      writeError: (line) => routingLines.push(line),
+    },
+  );
+  const routingPrinted = routingLines.join("\n");
+  assert.equal(routingExit, 0, routingPrinted);
+  assert.ok(
+    routingPrinted.includes("8 tasks x 4 arms x 3 repetitions = 96 cells, one run per cell"),
+    routingPrinted,
+  );
+  assert.ok(routingPrinted.includes("arm AR (unified-search-routing)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm V (workflow-contract)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm U (unified-search)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm A (native-pi)"), routingPrinted);
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {

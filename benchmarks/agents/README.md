@@ -47,7 +47,7 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`) are selectable with `--arms` on
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) are selectable with `--arms` on
 `arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
 52 cells) and the recorded arm lists stay unchanged.
 
@@ -109,7 +109,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`)
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
 `REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
@@ -125,6 +125,8 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | `DS` | Arm U plus search listed first and tool-local bash/search metadata | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/deepseek-controls.ts` | arm U's tools and features; no prompt file, no custom section, no env |
 | `EX` | Arm U plus one conditional worked-example section for `search` modes | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/mode-examples.ts` | arm U's tools and features; no prompt file, no env |
 | `G` | Arm U plus a session-level cross-tool context guard | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/context-guard.ts` | arm U's tools and features; no prompt file, no env |
+| `AR` | Arm U's surface with no mode selector: routing by argument shape/intent plus edit-ready snippets | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search-routing.ts` | arm U's tools and features; no `unified-search.ts` (both register `search`), no env |
+| `V` | Arm U plus tool-local workflow-contract guidelines | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/workflow-contract.ts` | arm U's tools and features; no prompt file, no env |
 
 **Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
 omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
@@ -197,6 +199,26 @@ host-compatible `content` and `structuredContent`; partial, uncovered, truncated
 mutated or changed-on-disk ranges return fresh host bytes. There is no schema change: requesting a
 different range shows fresh content. The observer returns `undefined` (never edits a result) and
 neither the system prompt nor any message is touched.
+
+**No-mode routing (`AR`)** loads `extensions/index.ts` plus
+`benchmarks/agents/extensions/unified-search-routing.ts` only. It registers one `search` tool whose
+schema drops `mode` entirely (`query`, `pattern`, `path`, `scope`, `glob`, `ignoreCase`, `literal`,
+`limit`): a literal/regex `pattern` routes to text, a path/glob-like `pattern` or `query` routes to
+path, and a `query` routes to symbol/callers/impact/flow/related from its intent and explicit
+relational phrases, falling back to text or path when structural retrieval is unavailable. Its
+description states that verified source snippets are current bytes usable directly to edit without a
+separate `read` when they cover the change, and that line-budget truncation is marked. Only AR
+passes an AR-local `snippetMaxLines: 80` retrieval budget override; the shared global default stays
+40 lines and arms U/F/I are unchanged.
+
+**Workflow contract (`V`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/workflow-contract.ts`. In `before_agent_start` it mutates only
+`systemPromptOptions.toolGuidelines`: when `edit` is active it appends a minimal-exact-change plus
+focused-verification rule; when `bash` is active it appends focused-tests-while-iterating with one
+full suite at the end; and when `read` (or `search` when `read` is absent) is active it appends the
+no-re-read rule for content already covered by a verified snippet or read. It preserves existing
+host guidelines, never duplicates them, writes byte-identical text every turn, adds no section,
+`systemPrompt`, message or schema change, and stays under 500 UTF-8 bytes total.
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
 `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard

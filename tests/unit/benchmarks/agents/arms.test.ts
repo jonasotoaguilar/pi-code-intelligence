@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G"],
+    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -389,6 +389,44 @@ test("arm G is arm U plus the session-level context guard extension", () => {
   assert.equal(g.integration, undefined);
   assert.equal(g.cellEnv, undefined, "G selects no prompt file and no env");
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/context-guard.ts")));
+});
+
+test("arm AR is arm U's surface plus the no-mode routing extension without the U search extension", () => {
+  const u = armById("U");
+  const ar = armById("AR");
+  assert.equal(ar.label, "unified-search-routing");
+  assert.deepEqual(ar.tools, u.tools, "the unified search tool surface keeps arm U's shape");
+  assert.deepEqual(ar.features, u.features);
+  assert.deepEqual(ar.backendTools, ["search"]);
+  assert.deepEqual(ar.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search-routing.ts",
+  ]);
+  assert.equal(
+    ar.extensions.includes("benchmarks/agents/extensions/unified-search.ts"),
+    false,
+    "the two extensions would both register search",
+  );
+  assert.equal(ar.integration, undefined);
+  assert.equal(ar.cellEnv, undefined, "AR selects no env, prompt file or replacement mode");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/unified-search-routing.ts")));
+});
+
+test("arm V is arm U plus the tool-local workflow contract extension", () => {
+  const u = armById("U");
+  const v = armById("V");
+  assert.equal(v.label, "workflow-contract");
+  assert.deepEqual(v.tools, u.tools, "arm V keeps arm U's exact tool surface and order");
+  assert.deepEqual(v.features, u.features);
+  assert.deepEqual(v.backendTools, u.backendTools);
+  assert.deepEqual(v.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/workflow-contract.ts",
+  ]);
+  assert.equal(v.integration, undefined);
+  assert.equal(v.cellEnv, undefined, "V selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/workflow-contract.ts")));
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {
