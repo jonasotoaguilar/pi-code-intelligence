@@ -38,6 +38,95 @@ export const total = add(1, 2) + c.c + lazy.lazy + aliased.add(0, 0);
     assert.deepEqual(result.gaps, []);
   });
 
+  it("ignores import/from/require text inside strings, template strings and comments", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-js-");
+    writeWorkspaceFile(temp.root, "src/real.ts", "export const real = 1;\n");
+    writeWorkspaceFile(temp.root, "src/lazy.ts", "export const lazy = 1;\n");
+    writeWorkspaceFile(temp.root, "src/decoy.ts", "export const decoy = 1;\n");
+    writeWorkspaceFile(
+      temp.root,
+      "src/text.ts",
+      `import { real } from "./real";
+// import { hidden } from "./decoy";
+/* const hidden = require("./decoy"); import("./decoy"); */
+const template = \`
+  import { Hono } from './decoy'
+  const lazy = import('./decoy')
+  const req = require('./decoy')
+\`;
+const interpolated = \`prefix \${real} from './decoy'\`;
+const message = "from './decoy'";
+const call = 'import("./decoy")';
+const realLazy = import("./lazy");
+export const value = [real, template, interpolated, message, call, realLazy];
+`,
+    );
+
+    const result = extractFileDependencies(temp.root, "src/text.ts");
+    assert.deepEqual(result.dependencies, ["src/lazy.ts", "src/real.ts"]);
+    assert.deepEqual(result.gaps, []);
+  });
+
+  it("keeps real imports inside template expressions", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-js-");
+    writeWorkspaceFile(temp.root, "src/lazy.ts", "export const lazy = 1;\n");
+    writeWorkspaceFile(
+      temp.root,
+      "src/interpolated.ts",
+      `export async function load() {
+  const view = \`result: \${await import("./lazy")}\`;
+  return view;
+}
+`,
+    );
+
+    const result = extractFileDependencies(temp.root, "src/interpolated.ts");
+    assert.deepEqual(result.dependencies, ["src/lazy.ts"]);
+    assert.deepEqual(result.gaps, []);
+  });
+
+  it("ignores type-position import() expressions in TS while keeping runtime dynamic imports", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-js-");
+    writeWorkspaceFile(temp.root, "src/lazy.ts", "export const lazy = 1;\n");
+    writeWorkspaceFile(temp.root, "src/type-only.ts", "export interface Loaded { value: string }\n");
+    writeWorkspaceFile(
+      temp.root,
+      "src/types.ts",
+      `type Loaded = import("./type-only").Loaded;
+type ModuleShape = typeof import("./type-only");
+interface Shape {
+  value: import("./type-only").Loaded;
+  nested: Map<string, import("./type-only").Loaded>;
+}
+declare function importOriginal<T>(): Promise<T>;
+export function accepts(value: import("./type-only").Loaded): import("./type-only").Loaded {
+  return value;
+}
+export async function load(): Promise<Loaded> {
+  const real = await import("./lazy");
+  void (await importOriginal<typeof import("./type-only")>());
+  return real as unknown as Loaded;
+}
+`,
+    );
+
+    const result = extractFileDependencies(temp.root, "src/types.ts");
+    assert.deepEqual(result.dependencies, ["src/lazy.ts"]);
+    assert.deepEqual(result.gaps, []);
+
+    writeWorkspaceFile(
+      temp.root,
+      "src/runtime.ts",
+      `export const runtimeObject = { lazy: import("./lazy") };
+export const runtimeTernary = true ? null : import("./lazy");
+export const runtimeChain = import("./lazy").then(() => undefined);
+`,
+    );
+    const runtime = extractFileDependencies(temp.root, "src/runtime.ts");
+    assert.deepEqual(runtime.dependencies, ["src/lazy.ts"]);
+    assert.deepEqual(runtime.gaps, []);
+  });
+
   it("records parse gaps for dynamic/computed calls and unresolved relative/alias imports", (t) => {
     const temp = createTestWorkspace(t, "autotest-graph-js-");
     writeWorkspaceFile(

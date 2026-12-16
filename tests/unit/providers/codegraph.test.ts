@@ -603,6 +603,149 @@ test("impact is coarse, symbol-level and labeled as such", async () => {
   }
 });
 
+test("impact accepts codegraph 1.6.5 top-level affected entries without id", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    // Shape observed from codegraph 1.6.5: top-level `affected` entries omit `id`; the
+    // nested definitions carry it. The provider must accept and validate both shapes.
+    const cliPayload = JSON.stringify({
+      symbol: "Format.Price",
+      depth: 2,
+      ambiguous: false,
+      definitions: [
+        {
+          definition: PRICE_DEFINITION,
+          roots: ["method:Format.Price"],
+          nodeCount: 1,
+          edgeCount: 0,
+          affected: [
+            { id: "function:report", name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 },
+          ],
+          edges: [],
+        },
+      ],
+      nodeCount: 1,
+      edgeCount: 0,
+      affected: [{ name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 }],
+      truncated: false,
+    });
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      impact: () => commandResult({ stdout: cliPayload }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.impact(contextFor(tree.root), { symbol: "Format.Price", depth: 2 });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.equal(record(outcome.value.items[0])["name"], "report");
+    assert.equal(outcome.value.items[0]?.id, "codegraph:impact:function:report");
+    assert.deepEqual(runner.calls[1]?.request.args, ["impact", "Format.Price", "-j", "-d", "2", "-p", tree.root]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("impact accepts a payload with no affected entries as an empty partial result", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const payload = JSON.stringify({
+      symbol: "Format.Price",
+      depth: 1,
+      affected: [],
+      definitions: [{ definition: PRICE_DEFINITION, affected: [] }],
+      truncated: false,
+    });
+    const provider = createCodegraphProvider({
+      runner: cliRunner({
+        status: () => commandResult({ stdout: statusPayload() }),
+        impact: () => commandResult({ stdout: payload }),
+      }),
+    });
+    const outcome = await provider.impact(contextFor(tree.root), { symbol: "Format.Price", depth: 1 });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.deepEqual(outcome.value.items, []);
+    assert.ok(outcome.value.limits.includes("impact-symbol-level"));
+    assert.ok(outcome.value.limits.includes("impact-depth:1"));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("impact applies the limit locally instead of passing unsupported -l to the CLI", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const payload = JSON.stringify({
+      symbol: "Format.Price",
+      depth: 2,
+      definitions: [],
+      affected: [
+        { name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 },
+        { name: "Format", kind: "class", filePath: "src/format.ts", startLine: 1 },
+      ],
+      truncated: false,
+    });
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      impact: () => commandResult({ stdout: payload }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.impact(contextFor(tree.root), { symbol: "Format.Price", depth: 2, limit: 1 });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.equal(record(outcome.value.items[0])["name"], "report");
+    assert.ok(outcome.value.limits.includes("impact-truncated"));
+    assert.deepEqual(runner.calls[1]?.request.args, ["impact", "Format.Price", "-j", "-d", "2", "-p", tree.root]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("impact still rejects malformed payload shapes", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const malformedPayloads = [
+      // Missing required name/kind/filePath fields even when id is synthesized.
+      JSON.stringify({ symbol: "Format.Price", depth: 2, affected: [{ id: "x" }] }),
+      // Present but wrong-typed id is never normalized away.
+      JSON.stringify({
+        symbol: "Format.Price",
+        depth: 2,
+        affected: [{ id: 5, name: "report", kind: "function", filePath: "src/format.ts", startLine: 7 }],
+      }),
+      // Invalid line number.
+      JSON.stringify({
+        symbol: "Format.Price",
+        depth: 2,
+        affected: [{ name: "report", kind: "function", filePath: "src/format.ts", startLine: 0 }],
+      }),
+    ];
+    for (const stdout of malformedPayloads) {
+      const provider = createCodegraphProvider({
+        runner: cliRunner({
+          status: () => commandResult({ stdout: statusPayload() }),
+          impact: () => commandResult({ stdout }),
+        }),
+      });
+      const outcome = await provider.impact(contextFor(tree.root), { symbol: "Format.Price", depth: 2 });
+      assert.equal(outcome.status, "backend-failure");
+      assert.ok(outcome.status === "backend-failure");
+      assert.equal(outcome.reason, "invalid-response");
+    }
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("invalid payload shapes are backend failures", async () => {
   const tree = makeTempTree();
   try {

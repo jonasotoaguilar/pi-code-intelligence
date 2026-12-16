@@ -44,6 +44,54 @@ function parseImportedNames(body: string): string[] {
   return names;
 }
 
+function parseBindingNames(body: string): string[] {
+  const cleaned = body.replace(/[()]/g, " ").replace(/\\/g, " ");
+  const names: string[] = [];
+  for (const piece of cleaned.split(",")) {
+    const trimmed = piece.trim();
+    if (trimmed.length === 0 || trimmed === "*") continue;
+    const match = /^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(trimmed);
+    if (match !== null) names.push((match[2] ?? match[1]) as string);
+  }
+  return names;
+}
+
+function hasDynamicPythonImport(stripped: string): boolean {
+  const localShadowed = new Set<string>();
+  for (const match of stripped.matchAll(/\b(?:async\s+)?def\s+(import_module|__import__)\s*\(/g)) {
+    localShadowed.add(match[1] as string);
+  }
+  // A local assignment without a reference to importlib/__import__ is a local helper, not a
+  // dynamic import. Any ambiguous RHS keeps the dynamic gap.
+  for (const match of stripped.matchAll(/^[ \t]*(import_module|__import__)\s*(?::[^=\n]+)?=[ \t]*([^\n]*)$/gm)) {
+    const name = match[1] as string;
+    const rhs = match[2] ?? "";
+    if (!/\b(?:importlib|__import__|import_module)\b/.test(rhs)) localShadowed.add(name);
+  }
+  const fromImportlibBindings = new Set<string>();
+  for (const match of stripped.matchAll(/\bfrom\s+importlib\s+import\s+(?:\(([^)]*)\)|([^\n]+))/g)) {
+    for (const name of parseBindingNames(match[1] ?? match[2] ?? "")) {
+      fromImportlibBindings.add(name);
+    }
+  }
+  const callNames = new Set<string>(["import_module", "__import__", ...fromImportlibBindings]);
+  for (const name of callNames) {
+    const pattern = new RegExp(`\\b${name}\\s*\\(`, "g");
+    for (const match of stripped.matchAll(pattern)) {
+      const index = match.index ?? 0;
+      const before = stripped.slice(0, index);
+      if (/(?:async\s+)?def\s+$/.test(before)) continue;
+      const previousChar = before.trimEnd().slice(-1);
+      // Attribute calls (importlib.import_module, builtins.__import__) are always dynamic.
+      if (previousChar === ".") return true;
+      if (fromImportlibBindings.has(name)) return true;
+      if (localShadowed.has(name)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractPythonFromView(view: WorkspaceView, file: string): FileDependencyResult {
   const loaded = view.readText(file);
   if (loaded.text === undefined) {
@@ -60,7 +108,7 @@ export function extractPythonFromView(view: WorkspaceView, file: string): FileDe
   const dependencies: string[] = [];
   const externalImports: string[] = [];
 
-  if (/\b__import__\s*\(/.test(stripped) || /\bimport_module\s*\(/.test(stripped)) {
+  if (hasDynamicPythonImport(stripped)) {
     gaps.push({
       code: "dynamic-python-import",
       file,

@@ -136,121 +136,303 @@ function resolveAlias(view: WorkspaceView, specifier: string, aliases: TsAliasCo
   return { matched: false };
 }
 
-interface JsCallScan {
+interface JsToken {
+  readonly kind: "ident" | "string" | "punct" | "dynamic-template";
+  readonly value: string;
+}
+
+interface JsSourceScan {
   readonly specifiers: string[];
   readonly gaps: GraphGap[];
 }
 
-function scanJsCalls(source: string, file: string): JsCallScan {
-  const specifiers: string[] = [];
-  const gaps: GraphGap[] = [];
-  const isIdentifierChar = (character: string | undefined): boolean =>
+function tokenizeJs(source: string): JsToken[] {
+  const tokens: JsToken[] = [];
+  let index = 0;
+  const isIdentStart = (character: string | undefined): boolean =>
+    character !== undefined && /[A-Za-z_$]/.test(character);
+  const isIdentPart = (character: string | undefined): boolean =>
     character !== undefined && /[A-Za-z0-9_$]/.test(character);
 
-  let index = 0;
-  let state: "normal" | "single" | "double" | "backtick" = "normal";
-  const readStaticLiteral = (start: number): { end: number; value: string; dynamic?: boolean } | undefined => {
-    const quote = source[start];
-    if (quote !== '"' && quote !== "'" && quote !== "`") return undefined;
-    let cursor = start + 1;
+  function skipString(quote: "'" | '"'): string {
     let value = "";
-    while (cursor < source.length) {
-      const character = source[cursor] as string;
+    index += 1;
+    while (index < source.length) {
+      const character = source[index] as string;
       if (character === "\\") {
-        const next = source[cursor + 1];
+        const next = source[index + 1];
         if (next !== undefined) value += next;
-        cursor += 2;
-        continue;
-      }
-      if (quote === "`" && character === "$" && source[cursor + 1] === "{") {
-        return { end: cursor, value, dynamic: true };
-      }
-      if (character === quote) return { end: cursor + 1, value };
-      value += character;
-      cursor += 1;
-    }
-    return { end: cursor, value, dynamic: true };
-  };
-
-  const skipWhitespace = (start: number): number => {
-    let cursor = start;
-    while (cursor < source.length && /\s/.test(source[cursor] as string)) cursor += 1;
-    return cursor;
-  };
-
-  while (index < source.length) {
-    const character = source[index] as string;
-    if (state === "normal") {
-      if (character === '"') state = "double";
-      else if (character === "'") state = "single";
-      else if (character === "`") state = "backtick";
-      if (character === '"' || character === "'" || character === "`") {
-        const literal = readStaticLiteral(index);
-        if (literal !== undefined) {
-          index = literal.end;
-          state = "normal";
-          continue;
-        }
-      }
-    } else {
-      if (character === "\\") {
         index += 2;
         continue;
       }
-      if (
-        (state === "double" && character === '"') ||
-        (state === "single" && character === "'") ||
-        (state === "backtick" && character === "`")
-      ) {
-        state = "normal";
+      if (character === quote) {
+        index += 1;
+        break;
       }
+      value += character;
       index += 1;
-      continue;
     }
+    return value;
+  }
 
-    const keyword =
-      source.startsWith("import", index) && !isIdentifierChar(source[index - 1]) && !isIdentifierChar(source[index + 6])
-        ? { name: "import", length: 6 }
-        : source.startsWith("require", index) && !isIdentifierChar(source[index - 1]) && !isIdentifierChar(source[index + 7])
-          ? { name: "require", length: 7 }
-          : undefined;
-    if (keyword === undefined) {
+  function skipTemplate(): void {
+    let value = "";
+    let dynamic = false;
+    index += 1;
+    while (index < source.length) {
+      const character = source[index] as string;
+      if (character === "\\") {
+        const next = source[index + 1];
+        if (next !== undefined) value += next;
+        index += 2;
+        continue;
+      }
+      if (character === "`") {
+        index += 1;
+        if (!dynamic) tokens.push({ kind: "string", value });
+        return;
+      }
+      if (character === "$" && source[index + 1] === "{") {
+        dynamic = true;
+        tokens.push({ kind: "dynamic-template", value: "" });
+        index += 2;
+        scanCode(true);
+        continue;
+      }
+      value += character;
       index += 1;
+    }
+  }
+
+  function scanCode(stopAtBrace: boolean): void {
+    let braceDepth = 0;
+    while (index < source.length) {
+      const character = source[index] as string;
+      const next = source[index + 1];
+      if (/\s/.test(character)) {
+        index += 1;
+        continue;
+      }
+      if (character === "/" && next === "/") {
+        index += 2;
+        while (index < source.length && source[index] !== "\n") index += 1;
+        continue;
+      }
+      if (character === "/" && next === "*") {
+        index += 2;
+        while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) index += 1;
+        if (index < source.length) index += 2;
+        continue;
+      }
+      if (character === "'" || character === '"') {
+        tokens.push({ kind: "string", value: skipString(character) });
+        continue;
+      }
+      if (character === "`") {
+        skipTemplate();
+        continue;
+      }
+      if (character === "{") {
+        braceDepth += 1;
+        tokens.push({ kind: "punct", value: "{" });
+        index += 1;
+        continue;
+      }
+      if (character === "}") {
+        if (stopAtBrace && braceDepth === 0) {
+          index += 1;
+          return;
+        }
+        if (braceDepth > 0) braceDepth -= 1;
+        tokens.push({ kind: "punct", value: "}" });
+        index += 1;
+        continue;
+      }
+      if (isIdentStart(character)) {
+        const start = index;
+        index += 1;
+        while (isIdentPart(source[index])) index += 1;
+        tokens.push({ kind: "ident", value: source.slice(start, index) });
+        continue;
+      }
+      tokens.push({ kind: "punct", value: character });
+      index += 1;
+    }
+  }
+
+  scanCode(false);
+  return tokens;
+}
+
+function isTypeScriptFile(file: string): boolean {
+  return /\.(?:ts|tsx|mts|cts)$/i.test(file);
+}
+
+function isTypeAliasRhs(tokens: readonly JsToken[], index: number): boolean {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const token = tokens[cursor] as JsToken;
+    if (token.kind === "punct" && (token.value === ";" || token.value === "{" || token.value === "}")) break;
+    if (token.kind !== "ident" || token.value !== "type") continue;
+    const prev = tokens[cursor - 1];
+    if (prev !== undefined && prev.kind === "punct" && prev.value === ".") continue;
+    const boundary =
+      prev === undefined ||
+      (prev.kind === "punct" && (prev.value === ";" || prev.value === "{" || prev.value === "}" || prev.value === "(")) ||
+      (prev.kind === "ident" && (prev.value === "export" || prev.value === "declare" || prev.value === "default"));
+    const name = tokens[cursor + 1];
+    const after = tokens[cursor + 2];
+    if (
+      boundary &&
+      name?.kind === "ident" &&
+      after !== undefined &&
+      after.kind === "punct" &&
+      (after.value === "=" || after.value === "<")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function angleBracketTypePosition(tokens: readonly JsToken[], openAngleIndex: number): boolean {
+  const name = tokens[openAngleIndex - 1];
+  if (name === undefined) return false;
+  if (name.kind !== "ident" && !(name.kind === "punct" && name.value === ">")) return false;
+  const before = tokens[openAngleIndex - 2];
+  if (before === undefined) return false;
+  if (
+    before.kind === "ident" &&
+    (before.value === "extends" ||
+      before.value === "implements" ||
+      before.value === "as" ||
+      before.value === "satisfies" ||
+      before.value === "typeof" ||
+      before.value === "keyof" ||
+      before.value === "type")
+  ) {
+    return true;
+  }
+  if (before.kind === "punct" && [":", "<", "|", "&", "("].includes(before.value)) return true;
+  if (before.kind === "punct" && before.value === "=") return isTypeAliasRhs(tokens, openAngleIndex);
+  return false;
+}
+
+function insideTypeAngle(tokens: readonly JsToken[], index: number): boolean {
+  let depth = 0;
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const token = tokens[cursor] as JsToken;
+    if (token.kind !== "punct") continue;
+    if (token.value === ">") {
+      depth += 1;
       continue;
     }
-    let cursor = skipWhitespace(index + keyword.length);
-    if (source[cursor] !== "(" && source[cursor] !== ".") {
-      index += keyword.length;
-      continue;
+    if (token.value === "<") {
+      if (depth > 0) {
+        depth -= 1;
+        continue;
+      }
+      return angleBracketTypePosition(tokens, cursor);
     }
-    if (source[cursor] === ".") {
-      // import.meta / require.resolve are not module-loading calls here.
-      index = cursor + 1;
-      continue;
-    }
-    cursor = skipWhitespace(cursor + 1);
-    const literal = readStaticLiteral(cursor);
-    if (literal === undefined || literal.dynamic === true) {
+    if (token.value === ";" || token.value === "{" || token.value === "}") return false;
+  }
+  return false;
+}
+
+function hasTypeImportSuffix(tokens: readonly JsToken[], importIndex: number): boolean {
+  const close = tokens[importIndex + 3];
+  if (close?.kind !== "punct" || close.value !== ")") return false;
+  const dot = tokens[importIndex + 4];
+  const name = tokens[importIndex + 5];
+  if (dot?.kind !== "punct" || dot.value !== "." || name?.kind !== "ident") return false;
+  // Runtime dynamic imports are commonly followed by .then/.catch/.finally/.default.
+  return name.value !== "then" && name.value !== "catch" && name.value !== "finally" && name.value !== "default";
+}
+
+function isTypePositionImport(tokens: readonly JsToken[], index: number, file: string): boolean {
+  if (!isTypeScriptFile(file)) return false;
+  const prev = tokens[index - 1];
+  if (prev === undefined) return false;
+  if (
+    prev.kind === "ident" &&
+    (prev.value === "typeof" ||
+      prev.value === "keyof" ||
+      prev.value === "infer" ||
+      prev.value === "readonly" ||
+      prev.value === "extends" ||
+      prev.value === "implements" ||
+      prev.value === "as" ||
+      prev.value === "satisfies")
+  ) {
+    return true;
+  }
+  if (prev.kind !== "punct") return false;
+  if (prev.value === ":" || prev.value === "|" || prev.value === "&") {
+    return hasTypeImportSuffix(tokens, index);
+  }
+  if (prev.value === "=") return isTypeAliasRhs(tokens, index);
+  if (prev.value === "<" || prev.value === ",") return insideTypeAngle(tokens, index);
+  return false;
+}
+
+function scanJsModuleReferences(source: string, file: string): JsSourceScan {
+  const tokens = tokenizeJs(source);
+  const specifiers: string[] = [];
+  const gaps: GraphGap[] = [];
+  const isPropertyAccess = (index: number): boolean => {
+    const prev = tokens[index - 1];
+    return prev !== undefined && prev.kind === "punct" && prev.value === ".";
+  };
+  const recordCall = (keyword: "import" | "require", openParenIndex: number): void => {
+    const argument = tokens[openParenIndex + 1];
+    const after = tokens[openParenIndex + 2];
+    if (argument?.kind === "string") {
+      if (after !== undefined && after.kind === "punct" && after.value === ")") {
+        specifiers.push(argument.value);
+        return;
+      }
       gaps.push({
-        code: keyword.name === "import" ? "dynamic-import" : "dynamic-require",
+        code: keyword === "import" ? "dynamic-import" : "dynamic-require",
         file,
-        detail: `computed ${keyword.name}() specifier`,
+        detail: `non-literal ${keyword}() expression`,
       });
-      index = cursor + 1;
-      continue;
-    }
-    const afterLiteral = skipWhitespace(literal.end);
-    if (source[afterLiteral] === ")") {
-      specifiers.push(literal.value);
-      index = afterLiteral + 1;
-      continue;
+      return;
     }
     gaps.push({
-      code: keyword.name === "import" ? "dynamic-import" : "dynamic-require",
+      code: keyword === "import" ? "dynamic-import" : "dynamic-require",
       file,
-      detail: `non-literal ${keyword.name}() expression`,
+      detail: `computed ${keyword}() specifier`,
     });
-    index = afterLiteral;
+  };
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] as JsToken;
+    if (token.kind !== "ident") continue;
+    if (token.value === "from") {
+      if (isPropertyAccess(index)) continue;
+      const next = tokens[index + 1];
+      if (next?.kind === "string") specifiers.push(next.value);
+      continue;
+    }
+    if (token.value === "import") {
+      if (isPropertyAccess(index)) continue;
+      const next = tokens[index + 1];
+      if (next === undefined) continue;
+      if (next.kind === "string") {
+        specifiers.push(next.value);
+        index += 1;
+        continue;
+      }
+      if (next.kind === "punct" && next.value === ".") continue;
+      if (next.kind === "punct" && next.value === "(" && !isTypePositionImport(tokens, index, file)) {
+        recordCall("import", index + 1);
+      }
+      continue;
+    }
+    if (token.value === "require") {
+      const next = tokens[index + 1];
+      if (next?.kind === "punct" && next.value === ".") continue;
+      if (next?.kind === "punct" && next.value === "(") recordCall("require", index + 1);
+    }
   }
   return { specifiers, gaps };
 }
@@ -266,25 +448,11 @@ export function extractJsFromView(view: WorkspaceView, file: string): FileDepend
       gaps: loaded.gap === undefined ? [] : [loaded.gap],
     };
   }
-  const stripped = stripSlashComments(loaded.text);
-  const gaps: GraphGap[] = [];
+  const scan = scanJsModuleReferences(loaded.text, file);
+  const gaps: GraphGap[] = [...scan.gaps];
   const dependencies: string[] = [];
   const externalImports: string[] = [];
-  const specifiers = new Set<string>();
-
-  const fromPattern = /\bfrom\s*(?:"([^"\n]+)"|'([^'\n]+)')/g;
-  for (const match of stripped.matchAll(fromPattern)) {
-    const value = match[1] ?? match[2];
-    if (value !== undefined) specifiers.add(value);
-  }
-  const sideEffectPattern = /\bimport\s+(?:"([^"\n]+)"|'([^'\n]+)')/g;
-  for (const match of stripped.matchAll(sideEffectPattern)) {
-    const value = match[1] ?? match[2];
-    if (value !== undefined) specifiers.add(value);
-  }
-  const callScan = scanJsCalls(stripped, file);
-  for (const specifier of callScan.specifiers) specifiers.add(specifier);
-  gaps.push(...callScan.gaps);
+  const specifiers = new Set<string>(scan.specifiers);
 
   const aliases = loadTsAliases(view);
   const unresolved = new Set<string>();
