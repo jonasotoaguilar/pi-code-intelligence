@@ -67,6 +67,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 26 | DS vs U vs A on real repos | repos, 117 cells | U 38/39, A 38/39, DS 36/39; cost/pass U $0.00216 best, A $0.00231, DS $0.00257; U tokens 1.446M lowest; DS search 56 calls but 3 verified fails | DS dropped; U stays candidate; next composite harder arch tasks for headroom |
 | 27 | composite headroom arch (8 tasks incl. relations), A vs U vs C | arch, 72 cells | A 24/24, U 23/24 (partial 23.8), C 23/24 (partial 23.5); U turns -0.58 CI [-1,-0.17] significant, tokens -9.9k CI crosses 0; C turns -0.42, explore 0 calls; cost/pass C $0.00488, U $0.00504, A $0.00510 | U edge is turns/cost; port U into product surface and re-measure |
 | 28 | conditional per-mode examples EX | arch, 72 cells | A 24/24, EX 24/24, U 23/24; EX modes text 6/symbol 5/callers 1/path 1 (U text 12/symbol 1); EX turns +0.333 CI [0.042,0.583] worse, cost/pass $0.00496 vs A $0.00458 | examples improve mode diversity but cost turns; not adopted; run G next |
+| 29 | context/read guard G on real repos | repos, 117 cells | A 38/39, G 38/39, U 36/39; G stubs 0 (reads 9, all non-trivial, 0 tiny results); G turns 187/tokens 1.170M/cost-$0.00173 vs A 207/1.517M/$0.00227, U 190/1.367M/$0.00216 | discard guard: mechanism never engaged; differences are variance |
 
 ## What the ledger already says
 
