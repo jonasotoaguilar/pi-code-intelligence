@@ -229,6 +229,80 @@ test("new test", () => { assert.equal(1, 1); });
     assert.match(outcome.summary, /^Test changed 1\/1 PASSED, detail in AT-/);
   });
 
+  it("attributes a selected multi-file node run and records per-file pass/fail/skip results", async (t) => {
+    const temp = createTestWorkspace(t, "autotest-exec-multifile-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "multi-demo", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(temp.root, "src/shared.mjs", "export const shared = 1;\n");
+    writeWorkspaceFile(
+      temp.root,
+      "tests/a.test.mjs",
+      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { shared } from "../src/shared.mjs";\ntest("a passes", () => { assert.equal(shared, 1); });\n`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "tests/b.test.mjs",
+      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { shared } from "../src/shared.mjs";\ntest("b fails", () => { assert.equal(shared, 2); });\n`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "tests/c.test.mjs",
+      `import test from "node:test";\nimport { shared } from "../src/shared.mjs";\ntest("c skips", { skip: true }, () => { void shared; });\n`,
+    );
+    const workspace = { id: "ws-exec-multifile", root: temp.root };
+    const outcome = await runAffectedAutoTests({
+      store: temp.store,
+      workspace,
+      changedFiles: ["src/shared.mjs"],
+      trigger: "edit",
+      toolCallId: "call-multifile",
+      adapters: [nodeAdapter()],
+      runner: createCommandRunner(),
+      timeoutMs: 15_000,
+    });
+    assert.equal(outcome.status, "completed", outcome.status === "unchanged" ? outcome.reason : "");
+    if (outcome.status !== "completed") return;
+    assert.equal(outcome.passed, 1);
+    assert.equal(outcome.failed, 1);
+    assert.equal(outcome.total, 3);
+    assert.equal(outcome.summary, `Transitive tests 1/3 FAILED (1 failed), detail in ${outcome.detailRef}`);
+    const recent = temp.store.listRecentResults({ workspaceId: workspace.id, limit: 20 });
+    assert.equal(recent.status, "found");
+    if (recent.status !== "found") return;
+    const rows = recent.value.filter((row) => row.runId === outcome.runId);
+    const byFile = new Map(rows.map((row) => [row.file, row.outcome]));
+    assert.equal(byFile.get("tests/a.test.mjs"), "pass");
+    assert.equal(byFile.get("tests/b.test.mjs"), "fail");
+    assert.equal(byFile.get("tests/c.test.mjs"), "skip");
+  });
+
+  it("fails open when selected multi-file tests share duplicate names", async (t) => {
+    const temp = createTestWorkspace(t, "autotest-exec-duplicate-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "dup-demo", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(temp.root, "src/shared.mjs", "export const shared = 1;\n");
+    for (const file of ["a", "b"]) {
+      writeWorkspaceFile(
+        temp.root,
+        `tests/${file}.test.mjs`,
+        `import test from "node:test";\nimport { shared } from "../src/shared.mjs";\ntest("same name", () => { void shared; });\n`,
+      );
+    }
+    const workspace = { id: "ws-exec-duplicate", root: temp.root };
+    const outcome = await runAffectedAutoTests({
+      store: temp.store,
+      workspace,
+      changedFiles: ["src/shared.mjs"],
+      trigger: "edit",
+      toolCallId: "call-duplicate",
+      adapters: [nodeAdapter()],
+      runner: createCommandRunner(),
+      timeoutMs: 15_000,
+    });
+    assert.equal(outcome.status, "unchanged");
+    if (outcome.status !== "unchanged") return;
+    assert.equal(outcome.reason, "parse-incomplete");
+    assert.ok(outcome.runId !== undefined);
+  });
+
   it("leaves the result unchanged on timeout and records the timeout reason", async (t) => {
     const temp = createTestWorkspace(t, "autotest-exec-timeout-");
     writeNodeFixture(temp.root);

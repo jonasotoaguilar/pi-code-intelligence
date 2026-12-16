@@ -80,9 +80,10 @@ recorded failure, skip, flaky).
 - Vitest/Jest/pytest reports are produced by deterministic shims because those binaries are absent;
   they still execute real fixture assertions with real runtimes, and the shims are intentionally
   narrow (flat `test()`/`def test_*` cases, no suites/watch/coverage).
-- Node built-in multi-file TAP omits locations for passing tests, a documented adapter limitation;
-  the complete-suite oracle runs one unfiltered plan per file for attribution, while selected runs
-  parse test outcomes by unique test name.
+- Node built-in multi-file TAP omits locations for passing tests; location-less results are
+  attributed by unique selected test name from the static file inventory, while duplicate names or
+  location/name conflicts remain a parse gap. The complete-suite oracle still runs one unfiltered
+  plan per file for exact file attribution.
 - Rust same-file tests live under `src/` modules in one lib target so `cargo test` produces one
   binary summary per invocation (the parser handles multiple summaries, including doc-tests).
 - Latency numbers are observed wall-clock durations and vary per run; report structure, case

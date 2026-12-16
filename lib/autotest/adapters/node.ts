@@ -13,6 +13,7 @@ import {
   normalizeSelectionFiles,
   relativeToWorkspace,
 } from "./shared.ts";
+import { inspectNodeTestInventory, normalizeNodeTestName } from "./node-inventory.ts";
 import type {
   Adapter,
   AdapterCapabilities,
@@ -304,9 +305,37 @@ function parseTapReport(input: ReportInput): ParsedReport {
     errors.push(`unrecognized TAP line: ${JSON.stringify(line.slice(0, 80))}`);
   }
 
+  const selectionRoot = input.workspaceRoot ?? input.selection?.root;
+  const selectedFiles =
+    input.selection?.files === undefined
+      ? undefined
+      : [
+          ...new Set(
+            input.selection.files.map((file) => relativeToWorkspace(selectionRoot, file)),
+          ),
+        ].sort((left, right) => left.localeCompare(right));
+  const selectedSet = selectedFiles === undefined ? undefined : new Set(selectedFiles);
+  const singleSelectedFile = selectedFiles !== undefined && selectedFiles.length === 1 ? selectedFiles[0] : undefined;
+  const inventory =
+    selectedFiles !== undefined && selectedFiles.length > 1 && input.workspaceRoot !== undefined
+      ? inspectNodeTestInventory(input.workspaceRoot, selectedFiles)
+      : undefined;
+  const uniqueNameFile = (
+    name: string,
+  ):
+    | { readonly status: "unique"; readonly file: string }
+    | { readonly status: "ambiguous"; readonly count: number }
+    | { readonly status: "none" }
+    | { readonly status: "unavailable" } => {
+    if (inventory === undefined || !inventory.reliable) return { status: "unavailable" };
+    const candidates = inventory.byName.get(normalizeNodeTestName(name));
+    if (candidates === undefined || candidates.size === 0) return { status: "none" };
+    if (candidates.size === 1) return { status: "unique", file: [...candidates][0] as string };
+    return { status: "ambiguous", count: candidates.size };
+  };
   const fallbackFile =
-    input.selection?.files !== undefined && input.selection.files.length === 1
-      ? relativeToWorkspace(input.workspaceRoot ?? input.selection.root, input.selection.files[0] as string)
+    selectedFiles !== undefined && selectedFiles.length === 1
+      ? singleSelectedFile ?? "unknown"
       : "unknown";
 
   const tests: ParsedTestRecord[] = [];
@@ -314,10 +343,41 @@ function parseTapReport(input: ReportInput): ParsedReport {
   for (const entry of entries) {
     if (entry.type === undefined) errors.push(`TAP result "${entry.name}" does not state its type`);
     if (entry.type === "suite") continue;
-    const file =
-      entry.location === undefined
-        ? fallbackFile
-        : relativeToWorkspace(input.workspaceRoot, stripLocationSuffix(entry.location));
+    let file: string;
+    if (entry.location !== undefined) {
+      file = relativeToWorkspace(input.workspaceRoot, stripLocationSuffix(entry.location));
+      if (selectedSet !== undefined && !selectedSet.has(file)) {
+        errors.push(`TAP result "${entry.name}" location ${file} is outside the selected files`);
+      }
+      if (inventory !== undefined) {
+        const mapped = uniqueNameFile(entry.name);
+        if (mapped.status === "unique" && mapped.file !== file) {
+          errors.push(
+            `TAP result "${entry.name}" location ${file} conflicts with unique test name mapping to ${mapped.file}`,
+          );
+        }
+      }
+    } else if (singleSelectedFile !== undefined) {
+      file = singleSelectedFile;
+    } else if (selectedFiles !== undefined && selectedFiles.length > 1) {
+      const mapped = uniqueNameFile(entry.name);
+      if (mapped.status === "unique") {
+        file = mapped.file;
+      } else {
+        file = "unknown";
+        if (mapped.status === "ambiguous") {
+          errors.push(`TAP result "${entry.name}" has no location and matches ${mapped.count} selected test names`);
+        } else if (mapped.status === "none") {
+          errors.push(`TAP result "${entry.name}" has no location and matches no selected test name`);
+        } else {
+          errors.push(
+            `TAP result "${entry.name}" has no location and selected test names could not be normalized reliably`,
+          );
+        }
+      }
+    } else {
+      file = fallbackFile;
+    }
     let outcome: TestOutcome;
     if (entry.directive === "SKIP" || entry.directive === "TODO") outcome = "skip";
     else outcome = entry.ok ? "pass" : "fail";

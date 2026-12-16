@@ -29,6 +29,22 @@ export interface ResultTarget {
   readonly dependencies?: readonly FileDigestEntry[];
 }
 
+export interface ResultTestNameHint {
+  readonly file: string;
+  readonly name: string;
+}
+
+export interface ResultMappingOptions {
+  readonly root?: string;
+  /** Expected test names for this run; only used when the inventory is complete/reliable. */
+  readonly expectedTestNames?: readonly ResultTestNameHint[];
+  readonly expectedTestNamesComplete?: boolean;
+}
+
+function normalizeHintName(name: string): string {
+  return name.trim().replace(/\s+/g, " ");
+}
+
 export interface MappedTargetTests {
   readonly target: ResultTarget;
   readonly tests: readonly ParsedTestRecord[];
@@ -63,7 +79,7 @@ function goPackageImportPath(file: string, module: string): string {
 export function mapParsedTestsToTargets(
   parsedTests: readonly ParsedTestRecord[],
   targets: readonly ResultTarget[],
-  options: { readonly root?: string } = {},
+  options: ResultMappingOptions = {},
 ): MappedParseResult {
   const exactById = new Map<string, ResultTarget>();
   const fileLevelByFile = new Map<string, ResultTarget[]>();
@@ -97,6 +113,26 @@ export function mapParsedTestsToTargets(
       continue;
     }
     if (test.file === "unknown") {
+      // Location-less synthetic TAP results can be attributed by unique expected test name when
+      // the caller supplies a complete inventory for the run; ambiguity stays unmapped.
+      if (options.expectedTestNames !== undefined && options.expectedTestNamesComplete !== false) {
+        const normalized = normalizeHintName(test.name);
+        const candidateFiles = new Set(
+          options.expectedTestNames
+            .filter((hint) => normalizeHintName(hint.name) === normalized)
+            .map((hint) => hint.file),
+        );
+        if (candidateFiles.size === 1) {
+          const candidateFile = [...candidateFiles][0] as string;
+          const namedFileTargets = (fileLevelByFile.get(candidateFile) ?? []).filter(
+            (target) => adapter === undefined || target.adapterId === undefined || target.adapterId === adapter,
+          );
+          if (namedFileTargets.length === 1) {
+            add(namedFileTargets[0] as ResultTarget, test);
+            continue;
+          }
+        }
+      }
       // A file-level runner (Node TAP) omits locations for plain runs. Only an unambiguous
       // single file-level target for that adapter can receive the result; several targets stay
       // unmapped so a parse gap cannot be attributed to the wrong file.
@@ -194,7 +230,7 @@ export function buildResultInputsForTargets(
   root: string,
   parsedTests: readonly ParsedTestRecord[],
   targets: readonly ResultTarget[],
-  options: { readonly root?: string } = {},
+  options: ResultMappingOptions = {},
 ): {
   readonly inputs: readonly TestResultInput[];
   readonly mappedTargetIds: readonly string[];

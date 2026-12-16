@@ -6,8 +6,10 @@ import { createGoAdapter } from "../../../lib/autotest/adapters/go.ts";
 import { createNodeTestAdapter } from "../../../lib/autotest/adapters/node.ts";
 import { createPytestAdapter } from "../../../lib/autotest/adapters/pytest.ts";
 import { observeBashTestRun } from "../../../lib/autotest/bash-observe.ts";
+import { runAffectedAutoTests } from "../../../lib/autotest/execution.ts";
 import { captureEnvFingerprint } from "../../../lib/autotest/fingerprints.ts";
 import { ensureTestMap } from "../../../lib/autotest/graph/map.ts";
+import type { CommandRunner } from "../../../contracts/ports.ts";
 import { createTestWorkspace, unwrapStore, writeWorkspaceFile } from "./graph-support.ts";
 import { makeTempDir, writeFakeRunner } from "./support.ts";
 
@@ -255,6 +257,109 @@ describe("bash test-run observation", () => {
     assert.equal(recent[0]?.outcome, "fail");
     assert.equal(recent[0]?.complete, false);
     assert.equal(recent[0]?.filtered, true);
+  });
+
+  it("seeds per-file recyclable PASSes for a complete unfiltered multi-file node run with unique names", async (t) => {
+    const temp = createTestWorkspace(t, "autotest-bash-multifile-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "bash-multi", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(temp.root, "src/shared.mjs", "export const shared = 1;\n");
+    for (const name of ["a", "b"]) {
+      writeWorkspaceFile(
+        temp.root,
+        `tests/${name}.test.mjs`,
+        `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { shared } from "../src/shared.mjs";\ntest("${name} uses shared", () => { assert.equal(shared, 1); });\n`,
+      );
+    }
+    const adapter = createNodeTestAdapter();
+    const workspace = { id: "ws-bash-multifile", root: temp.root };
+    unwrapStore(ensureTestMap(workspace, [adapter], { store: temp.store, envFingerprint: ENV_FP }), "map");
+    const childEnv = { ...process.env };
+    delete childEnv["NODE_TEST_CONTEXT"];
+    const run = spawnSync(process.execPath, ["--test"], { cwd: temp.root, encoding: "utf8", env: childEnv });
+    assert.equal(run.status, 0, run.stderr);
+    const outcome = observeBashTestRun({
+      store: temp.store,
+      workspace,
+      command: "node --test",
+      output: run.stdout,
+      outputComplete: true,
+      exitCode: run.status,
+      adapters: [adapter],
+    });
+    assert.equal(outcome.status, "recorded");
+    if (outcome.status !== "recorded") return;
+    assert.equal(outcome.complete, true);
+    assert.equal(outcome.filtered, false);
+    assert.equal(outcome.recordedTests, 2);
+    const recent = unwrapStore(temp.store.listRecentResults({ workspaceId: workspace.id, limit: 10 }), "recent");
+    const byFile = new Map(recent.map((row) => [row.file, row]));
+    assert.equal(byFile.get("tests/a.test.mjs")?.outcome, "pass");
+    assert.equal(byFile.get("tests/a.test.mjs")?.complete, true);
+    assert.equal(byFile.get("tests/b.test.mjs")?.outcome, "pass");
+    assert.equal(byFile.get("tests/b.test.mjs")?.complete, true);
+
+    let runnerCalls = 0;
+    const runner: CommandRunner = {
+      async run() {
+        runnerCalls += 1;
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: "",
+          stderr: "runner should not have been spawned",
+          durationMs: 1,
+          timedOut: false,
+          cancelled: false,
+          truncated: false,
+        };
+      },
+    };
+    const hooked = await runAffectedAutoTests({
+      store: temp.store,
+      workspace,
+      changedFiles: ["src/shared.mjs"],
+      trigger: "edit",
+      toolCallId: "recycle-multifile",
+      adapters: [adapter],
+      runner,
+      timeoutMs: 5_000,
+    });
+    assert.equal(hooked.status, "completed", hooked.status === "unchanged" ? hooked.reason : "");
+    if (hooked.status !== "completed") return;
+    assert.equal(runnerCalls, 0);
+    assert.equal(hooked.summary, `Transitive tests 2/2 PASSED (2 recycled), detail in ${hooked.detailRef}`);
+  });
+
+  it("does not seed recyclable PASSes for a complete multi-file node run with duplicate names", (t) => {
+    const temp = createTestWorkspace(t, "autotest-bash-duplicate-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "bash-dup", scripts: { test: "node --test" } }));
+    for (const file of ["a", "b"]) {
+      writeWorkspaceFile(
+        temp.root,
+        `tests/${file}.test.mjs`,
+        'import test from "node:test";\ntest("same name", () => {});\n',
+      );
+    }
+    const adapter = createNodeTestAdapter();
+    const workspace = { id: "ws-bash-duplicate", root: temp.root };
+    unwrapStore(ensureTestMap(workspace, [adapter], { store: temp.store, envFingerprint: ENV_FP }), "map");
+    const childEnv = { ...process.env };
+    delete childEnv["NODE_TEST_CONTEXT"];
+    const run = spawnSync(process.execPath, ["--test"], { cwd: temp.root, encoding: "utf8", env: childEnv });
+    assert.equal(run.status, 0, run.stderr);
+    const outcome = observeBashTestRun({
+      store: temp.store,
+      workspace,
+      command: "node --test",
+      output: run.stdout,
+      outputComplete: true,
+      exitCode: run.status,
+      adapters: [adapter],
+    });
+    assert.equal(outcome.status, "recorded");
+    if (outcome.status === "recorded") assert.equal(outcome.complete, false);
+    const recent = unwrapStore(temp.store.listRecentResults({ workspaceId: workspace.id, limit: 20 }), "recent");
+    assert.ok(recent.every((row) => !(row.complete === true && row.filtered === false && row.outcome === "pass")));
   });
 
   it("records nothing recyclable for incomplete, unparseable, no-tests, timeout or unknown commands", (t) => {

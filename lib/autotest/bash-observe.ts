@@ -98,6 +98,21 @@ export function observeBashTestRun(input: BashTestObservationInput): BashTestObs
         snapshot.metadata.envFingerprint === envFingerprint);
     const mapTargets = snapshot?.tests ?? [];
 
+    const nodeCompleteFiles =
+      adapter.id === "node-test" &&
+      mapUsable &&
+      assessment.complete === true &&
+      assessment.filtered !== true &&
+      mapTargets.length > 0
+        ? [
+            ...new Set(
+              mapTargets
+                .filter((target) => target.adapterId === adapter.id)
+                .map((target) => target.file),
+            ),
+          ].sort((left, right) => left.localeCompare(right))
+        : [];
+
     let parsed: ParsedReport | undefined;
     let reportText: string | undefined;
     if (input.outputComplete === true && typeof input.output === "string") {
@@ -114,6 +129,9 @@ export function observeBashTestRun(input: BashTestObservationInput): BashTestObs
           stderr: "",
           ...(reportText === undefined ? {} : { reportText }),
           workspaceRoot: canonicalRoot,
+          ...(nodeCompleteFiles.length > 0
+            ? { selection: { root: canonicalRoot, files: nodeCompleteFiles } }
+            : {}),
           ...(input.exitCode === undefined || input.exitCode === null ? {} : { exitCode: input.exitCode }),
           timedOut: false,
           durationMs: Math.max(0, finishedAt - startedAt),

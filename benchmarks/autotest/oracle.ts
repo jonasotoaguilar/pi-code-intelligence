@@ -134,7 +134,15 @@ function escapedFailureNames(
 }
 
 function validateSelectedReports(
-  executions: readonly { readonly parsed: { readonly recognized: boolean; readonly complete: boolean; readonly errors: readonly string[] } }[],
+  executions: readonly {
+    readonly adapterId: string;
+    readonly parsed: {
+      readonly recognized: boolean;
+      readonly complete: boolean;
+      readonly errors: readonly string[];
+      readonly unmatchedFilters: readonly string[];
+    };
+  }[],
   violations: string[],
 ): void {
   for (const execution of executions) {
@@ -142,6 +150,8 @@ function validateSelectedReports(
       violations.push(`selected report was not recognized: ${execution.parsed.errors[0] ?? "unknown error"}`);
     } else if (!execution.parsed.complete || execution.parsed.errors.length > 0) {
       violations.push(`selected report was incomplete: ${execution.parsed.errors[0] ?? "parse gap"}`);
+    } else if (execution.adapterId === "node-test" && execution.parsed.unmatchedFilters.length > 0) {
+      violations.push(`selected report has unmatched filters: ${execution.parsed.unmatchedFilters.join(", ")}`);
     }
   }
 }

@@ -108,6 +108,51 @@ describe("auto-test controller and owned edit replacement", () => {
     assert.match(textOf(result), /Transitive tests 1\/1 PASSED, detail in AT-/);
   });
 
+  test("a multi-file test selection appends one deterministic summary and stores per-file results", async (t) => {
+    const temp = createTestWorkspace(t, "pi-autotest-multifile-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "hook-multi", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(temp.root, "src/shared.mjs", "export const shared = 1;\n");
+    writeWorkspaceFile(
+      temp.root,
+      "tests/a.test.mjs",
+      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { shared } from "../src/shared.mjs";\ntest("a uses shared", () => { assert.equal(shared, 1); });\n`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "tests/b.test.mjs",
+      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { shared } from "../src/shared.mjs";\ntest("b uses shared", () => { assert.equal(shared, 1); });\n`,
+    );
+    const controller = createAutoTestController({
+      enabled: () => true,
+      trusted: () => true,
+      store: () => temp.store,
+      cwd: () => temp.root,
+      adapters: [createNodeTestAdapter()],
+      runner: createCommandRunner(),
+      timeoutMs: 15_000,
+    });
+    const tool = createEditReplacementTool({
+      autoTest: async (request) => (await controller.runMutation(request)).summary,
+    }) as unknown as RegisteredEdit;
+    const result = await tool.execute(
+      "edit-multi-1",
+      { path: "src/shared.mjs", edits: [{ oldText: "export const shared = 1;", newText: "export const shared = 1;\n" }] },
+      undefined,
+      undefined,
+      { cwd: temp.root },
+    );
+    const lines = textOf(result).split("\n");
+    assert.equal(lines[0], "Successfully replaced 1 block(s) in src/shared.mjs.");
+    assert.match(lines[1] ?? "", /^Transitive tests 2\/2 PASSED, detail in AT-[1-9][0-9]*$/);
+    const workspaceId = controller.workspaceId() ?? "";
+    const recent = temp.store.listRecentResults({ workspaceId, limit: 20 });
+    assert.equal(recent.status, "found");
+    if (recent.status !== "found") return;
+    const files = new Set(recent.value.map((row) => row.file));
+    assert.deepEqual([...files].sort(), ["tests/a.test.mjs", "tests/b.test.mjs"]);
+    assert.ok(recent.value.every((row) => row.outcome === "pass" && row.filtered === true && row.complete === false));
+  });
+
   test("feature off and a no-op edit keep the replacement result byte-identical", async (t) => {
     const offRoot = createTestWorkspace(t, "pi-autotest-off-");
     writeNodeFixture(offRoot.root);

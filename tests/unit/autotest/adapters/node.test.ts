@@ -118,6 +118,166 @@ describe("node --test adapter", () => {
     assert.equal(timedOut.timedOut, true);
   });
 
+  it("attributes location-less multi-file TAP results by unique selected test names", (t) => {
+    const dir = makeTempDir(t);
+    writeWorkspaceFile(
+      dir,
+      "tests/a.test.mjs",
+      `import test from "node:test";
+test("adds", () => {});
+test("skips a", { skip: true }, () => {});
+test("fails a", () => {});
+`,
+    );
+    writeWorkspaceFile(
+      dir,
+      "tests/b.test.mjs",
+      `import test, { describe } from "node:test";
+test("other", () => {});
+describe("suite", () => {
+  test("child", () => {});
+});
+`,
+    );
+    const stdout = [
+      "TAP version 13",
+      "# Subtest: adds",
+      "ok 1 - adds",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      "  ...",
+      "# Subtest: skips a",
+      "ok 2 - skips a # SKIP",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      "  ...",
+      "# Subtest: fails a",
+      "not ok 3 - fails a",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      `  location: '${dir}/tests/a.test.mjs:4:1'`,
+      "  ...",
+      "# Subtest: other",
+      "ok 4 - other",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      "  ...",
+      "# Subtest: suite",
+      "    # Subtest: child",
+      "    ok 1 - child",
+      "      ---",
+      "      duration_ms: 1",
+      "      type: 'test'",
+      "      ...",
+      "    1..1",
+      "ok 5 - suite",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'suite'",
+      "  ...",
+      "1..5",
+      "# tests 5",
+      "# suites 1",
+      "# pass 3",
+      "# fail 1",
+      "# cancelled 0",
+      "# skipped 1",
+      "# todo 0",
+      "",
+    ].join("\n");
+    const parsed = adapter.parseReport({
+      stdout,
+      workspaceRoot: dir,
+      selection: { root: dir, files: ["tests/a.test.mjs", "tests/b.test.mjs"] },
+    });
+    assert.equal(parsed.recognized, true);
+    assert.equal(parsed.complete, true, parsed.errors.join("; "));
+    assert.deepEqual(parsed.errors, []);
+    assert.deepEqual(parsed.unmatchedFilters, []);
+    const byName = new Map(parsed.tests.map((test) => [test.name, test]));
+    assert.equal(byName.get("adds")?.file, "tests/a.test.mjs");
+    assert.equal(byName.get("adds")?.outcome, "pass");
+    assert.equal(byName.get("skips a")?.file, "tests/a.test.mjs");
+    assert.equal(byName.get("skips a")?.outcome, "skip");
+    assert.equal(byName.get("fails a")?.file, "tests/a.test.mjs");
+    assert.equal(byName.get("fails a")?.outcome, "fail");
+    assert.equal(byName.get("other")?.file, "tests/b.test.mjs");
+    assert.equal(byName.get("suite > child")?.file, "tests/b.test.mjs");
+  });
+
+  it("keeps duplicate test names across files and location/name conflicts as a parse gap", (t) => {
+    const dir = makeTempDir(t);
+    writeWorkspaceFile(dir, "tests/a.test.mjs", 'import test from "node:test";\ntest("shared", () => {});\n');
+    writeWorkspaceFile(dir, "tests/b.test.mjs", 'import test from "node:test";\ntest("shared", () => {});\n');
+    const duplicateTap = [
+      "TAP version 13",
+      "# Subtest: shared",
+      "ok 1 - shared",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      "  ...",
+      "# Subtest: shared",
+      "ok 2 - shared",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      "  ...",
+      "1..2",
+      "# tests 2",
+      "# suites 0",
+      "# pass 2",
+      "# fail 0",
+      "# cancelled 0",
+      "# skipped 0",
+      "# todo 0",
+      "",
+    ].join("\n");
+    const duplicate = adapter.parseReport({
+      stdout: duplicateTap,
+      workspaceRoot: dir,
+      selection: { root: dir, files: ["tests/a.test.mjs", "tests/b.test.mjs"] },
+    });
+    assert.equal(duplicate.recognized, true);
+    assert.equal(duplicate.complete, false);
+    assert.ok(duplicate.errors.length > 0);
+    assert.ok(duplicate.tests.every((test) => test.file === "unknown"));
+
+    writeWorkspaceFile(dir, "tests/a.test.mjs", 'import test from "node:test";\ntest("adds", () => {});\n');
+    writeWorkspaceFile(dir, "tests/b.test.mjs", 'import test from "node:test";\ntest("other", () => {});\n');
+    const conflictTap = [
+      "TAP version 13",
+      "# Subtest: other",
+      "not ok 1 - other",
+      "  ---",
+      "  duration_ms: 1",
+      "  type: 'test'",
+      `  location: '${dir}/tests/a.test.mjs:1:1'`,
+      "  ...",
+      "1..1",
+      "# tests 1",
+      "# suites 0",
+      "# pass 0",
+      "# fail 1",
+      "# cancelled 0",
+      "# skipped 0",
+      "# todo 0",
+      "",
+    ].join("\n");
+    const conflict = adapter.parseReport({
+      stdout: conflictTap,
+      workspaceRoot: dir,
+      selection: { root: dir, files: ["tests/a.test.mjs", "tests/b.test.mjs"] },
+    });
+    assert.equal(conflict.recognized, true);
+    assert.equal(conflict.complete, false);
+    assert.ok(conflict.errors.length > 0);
+  });
+
   it("runs real node --test against a temp fixture and parses its TAP report", (t) => {
     const dir = makeTempDir(t, "autotest-node-real-");
     writeWorkspaceFile(
