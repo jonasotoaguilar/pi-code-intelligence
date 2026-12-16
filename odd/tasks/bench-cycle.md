@@ -68,6 +68,7 @@ Runs 1-12: the `report.json` paired report did not exist yet; numbers are totals
 | 27 | composite headroom arch (8 tasks incl. relations), A vs U vs C | arch, 72 cells | A 24/24, U 23/24 (partial 23.8), C 23/24 (partial 23.5); U turns -0.58 CI [-1,-0.17] significant, tokens -9.9k CI crosses 0; C turns -0.42, explore 0 calls; cost/pass C $0.00488, U $0.00504, A $0.00510 | U edge is turns/cost; port U into product surface and re-measure |
 | 28 | conditional per-mode examples EX | arch, 72 cells | A 24/24, EX 24/24, U 23/24; EX modes text 6/symbol 5/callers 1/path 1 (U text 12/symbol 1); EX turns +0.333 CI [0.042,0.583] worse, cost/pass $0.00496 vs A $0.00458 | examples improve mode diversity but cost turns; not adopted; run G next |
 | 29 | context/read guard G on real repos | repos, 117 cells | A 38/39, G 38/39, U 36/39; G stubs 0 (reads 9, all non-trivial, 0 tiny results); G turns 187/tokens 1.170M/cost-$0.00173 vs A 207/1.517M/$0.00227, U 190/1.367M/$0.00216 | discard guard: mechanism never engaged; differences are variance |
+| 30 | no-mode routing AR + edit-ready snippets, verification contract V | arch, 96 cells | A 24/24, AR/U/V 23/24 each (one partial); AR used search 1 call in 24 cells (routing unexercised), turns -0.667 CI [-1.333,-0.042] vs A, cost/pass $0.00457 best; V cost/pass $0.00519 worst, turns 143 vs 146 | AR inconclusive/not adopted (counter unmoved); V discarded; close cycle, PR+merge, start auto-test module |
 
 ## What the ledger already says
 
