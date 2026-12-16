@@ -164,22 +164,31 @@ export function replacementGateDiagnostic(
 /* -------------------------------------------------------------------------- */
 
 /**
- * `grep` is requested by configuration and deliberately left native in this slice. The host's grep
- * streams ripgrep and builds its grouped context, its match-limit notice and its truncation details
- * itself; a replacement that adds a grouped mode would have to reproduce those bytes, messages and
- * details exactly, which is not done yet. ADR-0012's "adopt with limits" allows the partial
- * adoption, so the host's own grep keeps answering.
+ * Native names this package can replace. A name is admitted when its replacement preserves the
+ * host's own result object — matching, hit order, exhaustiveness, notices, `details` and errors —
+ * and adds only to the model-facing text, or (for `read`) adds selectors beside the native read.
+ *
+ * `grep` is admitted on that rule: the host streams ripgrep and builds its own grouped context,
+ * match-limit notice and truncation details, and the replacement does not reproduce those bytes —
+ * it returns them untouched, keeps `details` as the host's own value, and appends its structural
+ * block to `content` only.
+ *
+ * `edit` is admitted on the same rule: every file of a batch is applied by the host's own edit
+ * execution, so matching, BOM/CRLF splicing, the diff, `details` and every error string are the
+ * host's, and the batch adds only the model-facing per-file lines. That is also what keeps it
+ * inside the host's per-file mutation queue.
+ *
+ * `bash` is admitted on the same rule, by delegation rather than by reimplementation: the host's
+ * own definition is spread, so `parameters`, `outputSchema`, the renderers and `execute` are the
+ * host's, and what the replacement changes is prompt metadata only (`promptSnippet`,
+ * `promptGuidelines`, one description sentence). Every field of every result — text, `details`,
+ * `structuredContent`, `isError`, exit codes, timeout and truncation notices — is produced by the
+ * host's own execution, so there is no result object this package could diverge on.
  */
-export const GREP_NOT_REPLACED_REASON =
-  "grep is not replaced in this slice: the host's grep streams ripgrep and builds its own grouped " +
-  "context, match-limit notice and truncation details, and a replacement cannot keep those bytes, " +
-  "error messages and details identical yet (ADR-0012 adopt-with-limits keeps it native)";
-
-/** Native names this package can replace with a strict superset of the host's own contract. */
-export const IMPLEMENTED_REPLACEMENTS = ["read"] as const;
+export const IMPLEMENTED_REPLACEMENTS = ["read", "grep", "edit", "bash"] as const;
 
 function notReplacedReason(name: string): string {
-  return `${name} is not replaced by this package; only read is implemented, so it stays the host's own tool`;
+  return `${name} is not replaced by this package; only read, grep, edit and bash are implemented, so it stays the host's own tool`;
 }
 
 export interface ReplacementRegistrationPlan {
@@ -213,9 +222,7 @@ export function planReplacementRegistration(
   const skipped: Array<{ readonly name: string; readonly reason: string }> = [];
 
   for (const name of requested) {
-    if (name === "grep") {
-      skipped.push({ name, reason: GREP_NOT_REPLACED_REASON });
-    } else if (!(IMPLEMENTED_REPLACEMENTS as readonly string[]).includes(name)) {
+    if (!(IMPLEMENTED_REPLACEMENTS as readonly string[]).includes(name)) {
       skipped.push({ name, reason: notReplacedReason(name) });
     } else if (gate.status === "declined") {
       skipped.push({ name, reason: gate.reason });

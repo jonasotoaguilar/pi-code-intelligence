@@ -56,3 +56,13 @@ All four candidate APIs named in [TECHNICAL_SPEC §1](../TECHNICAL_SPEC.md) (`pr
 
 - Pin to the latest upstream main instead of the installed 1.8.0: rejected, the user's runtime is the compatibility target.
 - Bundle our own TypeBox: rejected, the host supplies it and a second copy risks schema identity mismatches.
+
+## Amendment — the pin moved to 1.10.0
+
+The matrix above was recorded against 1.8.0. The package that actually loads this extension is 1.10.0, so a pin of 1.8.0 claimed support the repository did not test. On 1.10.0:
+
+- `npm run typecheck` passes and the full unit suite passes — 2021 tests, 0 failures, 0 skipped — against 1.10.0's types, which is the evidence that the four candidate APIs still exist and behave as recorded.
+- **The real-host compatibility cases now cover 1.10.0.** `findPi()` resolves `PI_SPIKE_PI_BIN ?? "pi"`, and `pi` on PATH is 1.8.0, so earlier compat runs exercised 1.8.0 — an earlier revision of this amendment wrongly took that for a cross-version result, and the claim is withdrawn. With `PI_SPIKE_PI_BIN=<repo>/node_modules/.bin/pi` (which prints `1.10.0`) the compat suites pass 13 of 13 with 0 skipped. Pin the host explicitly and print its version in the run.
+
+Still unverified on 1.10.0: the three items under "Not yet verified" above. The file keeps its 1.8.0 name so existing links resolve; this section is the record.
+

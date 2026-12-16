@@ -37,20 +37,13 @@ const features = Type.Object(
     augmentation: Type.Boolean(),
     prefetch: Type.Boolean(),
     failureRetrieval: Type.Boolean(),
-    changeRetrieval: Type.Boolean(),
     incrementalResults: Type.Boolean(),
-    deduplication: Type.Boolean(),
-    handoff: Type.Boolean(),
-    indexSeeding: Type.Boolean(),
-    executionReuse: Type.Boolean(),
     // Gate arms: each one is turned on explicitly, never inherited from another feature.
     explore: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
     knowledgeRetrieval: Type.Boolean(),
-    /** Per-checkout documentation index; requires `knowledgeRetrieval` and stays unadvertised. */
-    knowledgeIndex: Type.Boolean(),
   },
   strict,
 );
@@ -130,17 +123,11 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     augmentation: false,
     prefetch: false,
     failureRetrieval: false,
-    changeRetrieval: false,
     incrementalResults: false,
-    deduplication: false,
-    handoff: false,
-    indexSeeding: false,
-    executionReuse: false,
     explore: false,
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,
-    knowledgeIndex: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -176,12 +163,10 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "output.retainRaw",
   "telemetry.includeSource",
   "telemetry.includePrompts",
-  "features.executionReuse",
   "features.explore",
   "features.recall",
   "features.outputShaping",
   "features.knowledgeRetrieval",
-  "features.knowledgeIndex",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

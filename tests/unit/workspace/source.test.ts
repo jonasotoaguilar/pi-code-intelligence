@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { contextFor, makeTempTree, scopeFor, sha256Hex, workspaceFor } from "./support.ts";
-import { readSourceRange, verifySourceRange } from "../../../lib/workspace/source.ts";
+import { readSourceRange, verifySourceRange, isDecodableText } from "../../../lib/workspace/source.ts";
 
 const FORMAT = `export class Format {\n  static Price(cents: number): string {\n    return (cents / 100).toFixed(2);\n  }\n}\n`;
 
@@ -208,4 +208,17 @@ test("the guard is consulted before any bytes are read", async () => {
   } finally {
     tree.cleanup();
   }
+});
+
+/**
+ * The decision a caller needs when it may not print what it read: `readSourceRange` decodes
+ * leniently on purpose, so a range that is not text is refused instead of being quoted.
+ */
+test("a range that decodes to text is text, and binary or undecodable bytes are not", () => {
+  assert.equal(isDecodableText("export const ONE = 1;\n"), true);
+  assert.equal(isDecodableText(""), true);
+  // A NUL byte survives a lenient decode, and the replacement character is what an invalid
+  // sequence becomes: both mean the range is not source text.
+  assert.equal(isDecodableText(`a${String.fromCharCode(0)}b`), false);
+  assert.equal(isDecodableText(`a${String.fromCharCode(0xfffd)}b`), false);
 });

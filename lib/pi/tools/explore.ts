@@ -239,6 +239,20 @@ function resolvePlan(deps: ExploreToolDeps): ExplorePlan {
   }
 }
 
+/**
+ * The `<tools>` prompt section is built from this snippet alone and a tool without one is dropped
+ * from it, so the one line that keeps `explore` in the prompt states what it answers (S4, S11).
+ */
+export const EXPLORE_PROMPT_SNIPPET =
+  "explore: callers, blast radius, flows and complete sets in one call";
+
+/** At most three bullets, each naming the tool and the job it does better than a pattern (S7). */
+export const EXPLORE_PROMPT_GUIDELINES: readonly string[] = [
+  "Use explore for who calls a symbol: grep returns the matching lines, not the complete caller set.",
+  "Use explore before a change to see its blast radius across files; grep shows text, not what breaks.",
+  "Use explore to trace how a request flows across files; grep matches one pattern at a time.",
+];
+
 export function createExploreTool(
   deps: ExploreToolDeps,
 ): ToolDefinition<typeof ExploreInputSchema, ExploreToolDetails> {
@@ -250,6 +264,8 @@ export function createExploreTool(
     name: EXPLORE_TOOL_NAME,
     label: EXPLORE_TOOL_LABEL,
     description: surface.description,
+    promptSnippet: EXPLORE_PROMPT_SNIPPET,
+    promptGuidelines: [...EXPLORE_PROMPT_GUIDELINES],
     // The local type stays the shipped one; the selector is read through the gated schema below.
     parameters: surface.parameters as typeof ExploreInputSchema,
     outputSchema: ExploreResultSchema,

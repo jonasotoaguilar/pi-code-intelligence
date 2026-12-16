@@ -1,23 +1,29 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+import Value from "typebox/value";
 
-import type { EvidenceOutcome, ExtractRequest } from "../../../../contracts/evidence.ts";
+import type { EvidenceOutcome, ExtractRequest, SymbolQuery } from "../../../../contracts/evidence.ts";
 import type { KnowledgeProvider } from "../../../../contracts/ports.ts";
 import type { RequestContext } from "../../../../contracts/workspace.ts";
 import { createKnowledgeProvider } from "../../../../lib/providers/knowledge/index.ts";
+import type { ExplorePlan } from "../../../../lib/pi/tools/explore.ts";
 import {
   createReadReplacementTool,
+  READ_BATCH_AND_PATH_MESSAGE,
+  READ_BATCH_REQUIRED_MESSAGE,
   READ_REPLACEMENT_TOOL_NAME,
   READ_SELECTOR_DESCRIPTION_SUFFIX,
   registerReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
+import { fakeStructural, type StructuralScript } from "../../intelligence/support.ts";
 
 /**
  * The `read` replacement (A02): a strict superset of the host's own contract.
@@ -93,9 +99,9 @@ function toolContext(cwd = root): unknown {
 interface Registered {
   name: string;
   description: string;
-  parameters: { properties?: Record<string, unknown> };
+  parameters: { properties?: Record<string, unknown>; required?: readonly string[] };
   promptSnippet?: string;
-  promptGuidelines?: string[];
+  promptGuidelines?: readonly string[];
   outputSchema?: unknown;
   execute: (
     id: string,
@@ -109,12 +115,14 @@ interface Registered {
 interface HarnessOptions {
   readonly knowledge?: () => KnowledgeProvider;
   readonly resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
+  readonly authorization?: () => ExplorePlan;
 }
 
 function harness(options: HarnessOptions = {}): Registered {
   return createReadReplacementTool({
     resolveWorkspace: options.resolveWorkspace ?? (async () => resolved()),
     ...(options.knowledge === undefined ? {} : { knowledge: options.knowledge }),
+    ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
   }) as unknown as Registered;
 }
 
@@ -200,7 +208,7 @@ describe("the plain read is the host's own contract", () => {
     write("sample.txt", SAMPLE_TEXT);
   });
 
-  test("the declared surface is the native schema plus section and key", () => {
+  test("the declared surface is the native schema plus the additive selectors and the batch form", () => {
     const tool = harness();
     const native = createReadToolDefinition(root) as unknown as Registered;
     assert.equal(tool.name, READ_REPLACEMENT_TOOL_NAME);
@@ -209,16 +217,82 @@ describe("the plain read is the host's own contract", () => {
       "limit",
       "offset",
       "path",
+      "reads",
       "section",
+      "symbol",
     ]);
-    // The native properties are the host's own objects, not re-typed copies.
-    for (const name of ["path", "offset", "limit"]) {
+    // The native properties are the host's own objects: `offset` and `limit` byte for byte, and
+    // `path` the host's object plus the form sentence the flattened root can no longer state.
+    for (const name of ["offset", "limit"]) {
+      // The host's own objects, compared against a definition built for this test's cwd: the host
+      // builds fresh (equal) objects per factory call, so equality is the drift guard that identity
+      // cannot be here. The tool takes them from its own host definition, never from a copy.
       assert.deepEqual(tool.parameters.properties?.[name], native.parameters.properties?.[name]);
     }
-    assert.equal(tool.promptSnippet, native.promptSnippet);
-    assert.deepEqual(tool.promptGuidelines, native.promptGuidelines);
+    const hostPath = native.parameters.properties?.["path"] as { type?: unknown; description?: string };
+    const ourPath = tool.parameters.properties?.["path"] as { type?: unknown; description?: string };
+    assert.equal(ourPath.type, hostPath.type, "path keeps the host's type");
+    assert.equal(
+      ourPath.description?.startsWith(String(hostPath.description)),
+      true,
+      "path keeps the host's own description and adds the form sentence after it",
+    );
+    assert.match(String(ourPath.description), /single-file read/);
+    assert.match(String(ourPath.description), /reads/);
     assert.deepEqual(tool.outputSchema, native.outputSchema);
     assert.equal(tool.description, `${native.description} ${READ_SELECTOR_DESCRIPTION_SUFFIX}`);
+  });
+
+  /**
+   * T34/L46: the form rule is the handler's, because the root of the input schema carries nothing
+   * the providers refuse to parse. The observable outcome is unchanged — the call fails, no file is
+   * read, and the single-file form is refused in the host's own words.
+   */
+  test("a single-file call without a path is refused in the host's own words", async () => {
+    const tool = harness();
+    for (const params of [{ offset: 2 }, { limit: 1 }, { section: "Intro" }, { symbol: "validateSession" }]) {
+      // The declared schema admits it, so nothing is rejected before a turn is spent.
+      assert.equal(Value.Check(tool.parameters as never, params), true, JSON.stringify(params));
+      // The handler refuses it with the text the host's own validator prints for a missing `path`.
+      assert.equal(
+        await rejection(tool, params),
+        `Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n${JSON.stringify(params, null, 2)}`,
+        JSON.stringify(params),
+      );
+    }
+    // An argument-less call is ambiguous between the two forms, and says which one it may take.
+    assert.equal(await rejection(tool, {}), READ_BATCH_REQUIRED_MESSAGE);
+  });
+
+  test("the batch form is the only form that admits reads", async () => {
+    const tool = harness();
+    const ours = tool.parameters as never;
+    assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt" }] }), true);
+    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails validation");
+    // Both forms in one call is admitted by the schema and refused by the handler, by name.
+    const both = { path: "sample.txt", reads: [{ path: "sample.txt" }] };
+    assert.equal(Value.Check(ours, both), true);
+    assert.equal(await rejection(tool, both), READ_BATCH_AND_PATH_MESSAGE);
+  });
+
+  /**
+   * S11: the host builds the `<tools>` section from `promptSnippet` alone and inherits neither field
+   * from the built-in it replaced, so a replacement that drops them disappears from the prompt with
+   * no runtime error. Both are declared here and the snippet names the tool.
+   */
+  test("the registration declares a snippet and guidelines that name read", () => {
+    const tool = harness();
+    const snippet = tool.promptSnippet ?? "";
+    assert.notEqual(snippet.trim(), "", "a missing promptSnippet removes the tool from the system prompt");
+    assert.match(snippet.toLowerCase(), /\bread\b/);
+    const guidelines = tool.promptGuidelines ?? [];
+    assert.ok(guidelines.length > 0, "the declaration carries guidelines");
+    assert.ok(guidelines.length <= 3, "S7: at most three bullets per tool");
+    for (const guideline of guidelines) {
+      assert.match(guideline.toLowerCase(), /\bread\b/, `the bullet names the tool: ${guideline}`);
+    }
+    // The host's own guideline is restated, not dropped: it is the rule the model already follows.
+    assert.ok(guidelines.includes("Use read to examine files instead of cat or sed."));
   });
 
   test("a whole-file read returns the native bytes and shape", async () => {
@@ -413,6 +487,13 @@ describe("selectors return exact current bytes through the knowledge provider", 
     );
   });
 
+  test("a heading that matches nothing is refused with the label the provider could not resolve", async () => {
+    assert.equal(
+      await rejection(harness(), { path: "docs/handbook.md", section: "Absent heading" }),
+      'read: section "Absent heading" was not found in docs/handbook.md (section-not-found:Absent heading)',
+    );
+  });
+
   test("a JSON pointer returns the value's own bytes", async () => {
     const result = await call(harness(), { path: "settings.json", key: "/service/name" });
     assert.equal(textOf(result), '"widget-service"');
@@ -600,6 +681,139 @@ describe("a span that does not verify is a reported state, never current bytes",
     });
     assert.deepEqual(seen, [{ relativePath: "doc.md", selector: { section: "Heading" } }]);
     assert.equal(textOf(result), "# Heading\n\nbody\n");
+  });
+});
+
+describe("a symbol resolves to its verified definition range", () => {
+  const SYMBOL_SOURCE = [
+    "export interface SessionState {",
+    "  id: string;",
+    "}",
+    "",
+    "export function validateSession(state: SessionState): boolean {",
+    '  return state.id !== "";',
+    "}",
+    "",
+  ].join("\n");
+
+  before(() => {
+    write("src/session.ts", SYMBOL_SOURCE);
+  });
+
+  /** The graph's own answer for one definition: the range is verified against those bytes. */
+  function symbolOutcome(name: string, startLine: number, endLine: number): EvidenceOutcome {
+    const contentHash = createHash("sha256").update(SYMBOL_SOURCE).digest("hex");
+    return {
+      status: "ok",
+      value: {
+        items: [
+          {
+            id: `codegraph:src/session.ts:${name}`,
+            kind: "symbol",
+            provenance: { provider: "codegraph", operation: "query --json", revision: "codegraph/1" },
+            confidence: "verified",
+            freshness: "current",
+            refs: [
+              {
+                workspaceId: "workspace-1",
+                relativePath: "src/session.ts",
+                contentHash,
+                startLine,
+                endLine,
+                symbol: name,
+              },
+            ],
+            name,
+            symbolKind: "function",
+          },
+        ],
+        completeness: "complete-within-scope",
+        unresolved: [],
+        limits: [],
+      },
+    };
+  }
+
+  function graph(script: StructuralScript): {
+    readonly tool: Registered;
+    readonly searches: SymbolQuery[];
+    readonly opens: RequestContext[];
+  } {
+    const structural = fakeStructural(script);
+    return {
+      tool: harness({
+        authorization: () => ({
+          status: "authorized",
+          tools: ["read"],
+          providers: { structural, lazyIndex: false },
+          defaults: { role: "default", modelProfile: "universal" },
+        }),
+      }),
+      searches: structural.searches,
+      opens: structural.opens,
+    };
+  }
+
+  test("the definition range is the graph's verified answer, returned as exact bytes", async () => {
+    const { tool, searches } = graph({ search: () => symbolOutcome("validateSession", 5, 7) });
+    const result = await call(tool, { path: "src/session.ts", symbol: "validateSession" });
+    const text = textOf(result);
+    assert.match(text, /^\[read: src\/session\.ts:5-7 \(symbol "validateSession"\)\]\n/);
+    assert.match(text, /export function validateSession\(state: SessionState\): boolean \{/);
+    assert.match(text, /\n  return state\.id !== "";\n/);
+    // The bytes are the host's own read of the range, so its paging notice is the native one.
+    assert.match(text, /\n\}\n\n\[1 more lines in file\. Use offset=8 to continue\.\]$/);
+    // The bytes come from the host's own read of the range: the interface above it is not returned.
+    assert.doesNotMatch(text, /export interface SessionState/);
+    const details = result["details"] as Record<string, unknown>;
+    assert.equal(details["selector"], "symbol");
+    assert.equal(details["symbol"], "validateSession");
+    assert.equal(details["relativePath"], "src/session.ts");
+    assert.equal(details["startLine"], 5);
+    assert.equal(details["endLine"], 7);
+    // One graph query, through the pipeline `explore` uses, and no second retrieval path.
+    assert.deepEqual(searches.map((query) => query.term), ["validateSession"]);
+  });
+
+  test("a symbol the graph cannot find is a named message, never a guessed range", async () => {
+    const { tool } = graph({});
+    assert.equal(
+      await rejection(tool, { path: "src/session.ts", symbol: "absentSession" }),
+      'read: symbol "absentSession" was not found in src/session.ts',
+    );
+  });
+
+  test("an index that is not built says so in one line", async () => {
+    const { tool } = graph({
+      open: { status: "missing", detail: "CodeGraph index is not initialized for /fixture" },
+    });
+    assert.equal(
+      await rejection(tool, { path: "src/session.ts", symbol: "validateSession" }),
+      'read: symbol "validateSession" cannot be resolved from src/session.ts: the structural provider ' +
+        "not-initialized: CodeGraph index is not initialized for /fixture",
+    );
+  });
+
+  test("a session with no graph composed says so instead of reading a range", async () => {
+    assert.equal(
+      await rejection(harness(), { path: "src/session.ts", symbol: "validateSession" }),
+      'read: symbol "validateSession" cannot be resolved from src/session.ts: no structural provider is composed',
+    );
+  });
+
+  test("a symbol cannot be combined with paging", async () => {
+    assert.equal(
+      await rejection(harness(), { path: "src/session.ts", symbol: "validateSession", offset: 2 }),
+      'read: "symbol" cannot be combined with "offset"; a symbol returns its verified definition ' +
+        "range, and offset/limit page a plain read only.",
+    );
+  });
+
+  test("a symbol and a documentation selector are mutually exclusive", async () => {
+    assert.equal(
+      await rejection(harness(), { path: "src/session.ts", symbol: "validateSession", section: "Usage" }),
+      'read: "symbol" and "section" are mutually exclusive; pass exactly one of them.',
+    );
   });
 });
 

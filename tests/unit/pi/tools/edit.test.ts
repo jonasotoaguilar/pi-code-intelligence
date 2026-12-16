@@ -1,0 +1,672 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import {
+  access as fsAccess,
+  readFile as fsReadFile,
+  writeFile as fsWriteFile,
+} from "node:fs/promises";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import { createEditToolDefinition, type EditOperations } from "@earendil-works/pi-coding-agent";
+import Value from "typebox/value";
+
+import {
+  createEditReplacementTool,
+  EDIT_BATCH_AND_EDITS_MESSAGE,
+  EDIT_BATCH_AND_PATH_MESSAGE,
+  EDIT_BATCH_EMPTY_MESSAGE,
+  EDIT_BATCH_MAX_BYTES,
+  EDIT_BATCH_MAX_FILES,
+  EDIT_BATCH_REQUIRED_MESSAGE,
+  EDIT_MULTIFILE_DESCRIPTION_SUFFIX,
+  EDIT_PROMPT_GUIDELINES,
+  EDIT_PROMPT_SNIPPET,
+  EDIT_REPLACEMENT_TOOL_NAME,
+  editBatchBudgetMessage,
+  editBatchPartialNotice,
+  editBatchTooManyMessage,
+  registerEditReplacementTool,
+  type EditReplacementDeps,
+  type EditReplacementInput,
+} from "../../../../lib/pi/tools/edit.ts";
+
+/**
+ * The `edit` replacement (T9, S2, S10): the host's own contract, plus several files in one call.
+ *
+ * The single-file half is compared against the host's own definition for the same call, so a
+ * divergence cannot pass: the host compares neither a replacement's output nor its error strings
+ * with the tool it replaced (ADR-0012, decision 4). The concurrency cases run two calls at once
+ * through the host's own operations seam, so what they observe is the host's per-file mutation
+ * queue doing its work: both edits land on one file and each file's operations never overlap.
+ */
+
+const SAMPLE = "ALPHA\nBETA\nGAMMA\n";
+
+const scratch: string[] = [];
+
+function scratchRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "pi-edit-replacement-"));
+  scratch.push(root);
+  return root;
+}
+
+after(() => {
+  for (const root of scratch) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function write(root: string, relativePath: string, content: string): void {
+  const target = join(root, relativePath);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content, "utf8");
+}
+
+function read(root: string, relativePath: string): string {
+  return readFileSync(join(root, relativePath), "utf8");
+}
+
+/** The file's bytes, and a digest of them: mtime is never compared, only what a caller can re-read. */
+function bytesOf(root: string, relativePath: string): Buffer {
+  return readFileSync(join(root, relativePath));
+}
+
+function digest(root: string, relativePath: string): string {
+  return createHash("sha256").update(bytesOf(root, relativePath)).digest("hex");
+}
+
+interface Registered {
+  readonly name?: string;
+  readonly description?: string;
+  readonly promptSnippet?: string;
+  readonly promptGuidelines?: readonly string[];
+  readonly outputSchema?: unknown;
+  readonly parameters?: { properties?: Record<string, unknown> };
+  execute: (
+    id: string,
+    params: EditReplacementInput,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<Record<string, unknown>>;
+}
+
+function harness(deps: EditReplacementDeps = {}): Registered {
+  return createEditReplacementTool(deps) as unknown as Registered;
+}
+
+function native(cwd: string): Registered {
+  return createEditToolDefinition(cwd) as unknown as Registered;
+}
+
+function toolContext(cwd: string): unknown {
+  return { cwd };
+}
+
+async function call(
+  tool: Registered,
+  params: EditReplacementInput,
+  cwd: string,
+): Promise<Record<string, unknown>> {
+  return await tool.execute("call-1", params, undefined, undefined, toolContext(cwd));
+}
+
+async function rejection(tool: Registered, params: EditReplacementInput, cwd: string): Promise<string> {
+  try {
+    const result = await call(tool, params, cwd);
+    assert.fail(`the call was expected to be rejected, it returned ${JSON.stringify(result)}`);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function textOf(result: Record<string, unknown>): string {
+  const content = result["content"];
+  assert.ok(Array.isArray(content), "the result carries content blocks");
+  return (content as Array<{ text?: string }>).map((block) => block.text ?? "").join("\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* the native half: one call, the host's own definition                        */
+/* -------------------------------------------------------------------------- */
+
+describe("a call that names a path is the host's own edit", () => {
+  test("the definition carries the host's fields and adds only the batch form", () => {
+    const ours = harness();
+    const theirs = native(process.cwd());
+    assert.equal(ours.name, EDIT_REPLACEMENT_TOOL_NAME);
+    assert.equal(ours.description, `${theirs.description} ${EDIT_MULTIFILE_DESCRIPTION_SUFFIX}`);
+    assert.deepEqual(ours.outputSchema, theirs.outputSchema);
+    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "path"]);
+    // The native properties are the host's own objects: each keeps the host's type and its own
+    // description, with the form sentence the flattened root can no longer state after it.
+    for (const field of ["path", "edits"]) {
+      const hostProperty = theirs.parameters?.properties?.[field] as { type?: unknown; description?: string };
+      const ourProperty = ours.parameters?.properties?.[field] as { type?: unknown; description?: string };
+      assert.deepEqual(ourProperty.type, hostProperty.type, `${field} keeps the host's type`);
+      assert.equal(
+        ourProperty.description?.startsWith(String(hostProperty.description)),
+        true,
+        `${field} keeps the host's own description and adds the form sentence after it`,
+      );
+    }
+  });
+
+  /**
+   * T34/L46: the form rule is the handler's, because the root of the input schema carries nothing the
+   * providers refuse to parse. The observable outcome is unchanged — a call naming both forms, or
+   * neither, fails by name and no file is touched.
+   */
+  test("the schema admits every shape and the handler enforces exactly one form", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const tool = harness();
+    const ours = tool.parameters as never;
+    const edit = [{ oldText: "ALPHA", newText: "alpha" }];
+    for (const params of [{ path: "sample.txt", edits: edit }, { path: "sample.txt" }, { edits: edit }, {}]) {
+      assert.equal(Value.Check(ours, params), true, `the declared schema admits ${JSON.stringify(params)}`);
+    }
+    // The batch form is the only form that admits `files`, and an empty batch is still refused.
+    assert.equal(Value.Check(ours, { files: [{ path: "a.txt", edits: edit }] }), true);
+    assert.equal(Value.Check(ours, { files: [] }), false);
+    // A call without a path and without files is refused by the handler, not by the schema.
+    assert.equal(await rejection(tool, {}, root), EDIT_BATCH_REQUIRED_MESSAGE);
+    assert.equal(await rejection(tool, { edits: edit }, root), EDIT_BATCH_REQUIRED_MESSAGE);
+    // A call naming both forms is refused by the handler; the host's own schema tolerates the
+    // second key as an unknown property, which is the one case this rule is deliberately stricter.
+    const both = { path: "sample.txt", edits: edit, files: [{ path: "sample.txt", edits: edit }] };
+    assert.equal(Value.Check(ours, both), true);
+    assert.equal(await rejection(tool, both, root), EDIT_BATCH_AND_PATH_MESSAGE);
+    assert.equal(read(root, "sample.txt"), SAMPLE, "no rejected call touched the file");
+  });
+
+  test("the result object is the host's, byte for byte", async () => {
+    const theirsRoot = scratchRoot();
+    const oursRoot = scratchRoot();
+    write(theirsRoot, "sample.txt", SAMPLE);
+    write(oursRoot, "sample.txt", SAMPLE);
+    const params = { path: "sample.txt", edits: [{ oldText: "BETA", newText: "beta" }] };
+
+    const theirs = await call(native(theirsRoot), params, theirsRoot);
+    const ours = await call(harness(), params, oursRoot);
+
+    assert.deepEqual(ours, theirs);
+    assert.equal(read(oursRoot, "sample.txt"), read(theirsRoot, "sample.txt"));
+  });
+
+  test("every error string is the host's, including a missing file and an empty edit list", async () => {
+    for (const params of [
+      { path: "missing.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+      { path: "sample.txt", edits: [] },
+      { path: "sample.txt", edits: [{ oldText: "NOT_THERE", newText: "x" }] },
+    ]) {
+      const theirsRoot = scratchRoot();
+      const oursRoot = scratchRoot();
+      write(theirsRoot, "sample.txt", SAMPLE);
+      write(oursRoot, "sample.txt", SAMPLE);
+      const theirs = await rejection(native(theirsRoot), params, theirsRoot);
+      const ours = await rejection(harness(), params, oursRoot);
+      assert.equal(ours, theirs, JSON.stringify(params));
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* the batch form: several files, each applied independently                   */
+/* -------------------------------------------------------------------------- */
+
+describe("one call edits several files", () => {
+  test("every file is edited and reported by name, in the requested order", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    write(root, "beta.txt", "BETA\n");
+
+    const result = await call(
+      harness(),
+      {
+        files: [
+          { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+          { path: "beta.txt", edits: [{ oldText: "BETA", newText: "beta" }] },
+        ],
+      },
+      root,
+    );
+
+    assert.equal(read(root, "alpha.txt"), "alpha\n");
+    assert.equal(read(root, "beta.txt"), "beta\n");
+    const text = textOf(result);
+    assert.match(text, /^\[edit 1\/2: alpha\.txt — edited 1 block\(s\)\]/m);
+    assert.match(text, /^\[edit 2\/2: beta\.txt — edited 1 block\(s\)\]/m);
+    assert.ok(text.indexOf("alpha.txt") < text.indexOf("beta.txt"), "the requested order is the reading order");
+    assert.equal(result["isError"], undefined, "a clean batch is not an error");
+    const details = result["details"] as {
+      readonly files: readonly { readonly path: string; readonly status: string }[];
+      readonly edited: number;
+      readonly failed: number;
+    };
+    assert.deepEqual(
+      details.files.map((file) => [file.path, file.status]),
+      [
+        ["alpha.txt", "edited"],
+        ["beta.txt", "edited"],
+      ],
+    );
+    assert.equal(details.edited, 2);
+    assert.equal(details.failed, 0);
+  });
+
+  test("a failing file reports its own named error and the others stay written", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+
+    const result = await call(
+      harness(),
+      {
+        files: [
+          { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+          { path: "missing.txt", edits: [{ oldText: "BETA", newText: "beta" }] },
+        ],
+      },
+      root,
+    );
+
+    // The successful file really was written: the call is not atomic and does not pretend to be.
+    assert.equal(read(root, "alpha.txt"), "alpha\n");
+    const text = textOf(result);
+    assert.match(text, /\[edit 1\/2: alpha\.txt — edited 1 block\(s\)\]/);
+    // T38: the code cannot tell a refusal from a write that failed part-way, so every error entry
+    // is worded by what is known — the file was not reported edited — and never says it was untouched.
+    assert.ok(
+      text.includes(
+        "[edit 2/2: missing.txt — refused or failed: Could not edit file: missing.txt. Error code: ENOENT.]",
+      ),
+      text,
+    );
+    assert.ok(text.includes(editBatchPartialNotice(1, 1)), text);
+    assert.match(text, /1 of 2 files reported edited and 1 refused or failed/, text);
+    assert.equal(/did not/.test(text), false, "the footer may not claim a file did not change");
+    assert.equal(text.includes("not edited"), false, "an error entry is not worded as an untouched file");
+    assert.equal(result["isError"], true, "a partial batch is reported as a failed call");
+    const details = result["details"] as {
+      readonly files: readonly { readonly path: string; readonly status: string; readonly error?: string }[];
+      readonly edited: number;
+      readonly failed: number;
+    };
+    assert.equal(details.edited, 1);
+    assert.equal(details.failed, 1);
+    assert.equal(details.files[1]?.status, "error");
+    assert.match(details.files[1]?.error ?? "", /^Could not edit file: missing\.txt\./);
+  });
+
+  test("the bounds are named, and a call past one is rejected before any file is touched", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    const edit = (index: number) => ({
+      path: `f${String(index)}.txt`,
+      edits: [{ oldText: "ALPHA", newText: "alpha" }],
+    });
+
+    // Every file the rejected calls name exists on disk first, so "touched nothing" is read from the
+    // disk instead of inferred from a call that only named files which could never have been written.
+    const tooMany = Array.from({ length: EDIT_BATCH_MAX_FILES + 1 }, (_unused, index) => edit(index));
+    for (const file of tooMany) {
+      write(root, file.path, "ALPHA\n");
+    }
+    const boundMessage = await rejection(harness(), { files: tooMany }, root);
+    assert.equal(boundMessage, editBatchTooManyMessage());
+    assert.match(boundMessage, new RegExp(`at most ${String(EDIT_BATCH_MAX_FILES)} files`));
+
+    write(root, "f0.txt", "ALPHA\n");
+    const padding = "x".repeat(EDIT_BATCH_MAX_BYTES);
+    const overBudget = [{ path: "f0.txt", edits: [{ oldText: "ALPHA", newText: padding }] }];
+    const message = await rejection(harness(), { files: overBudget }, root);
+    assert.match(message, new RegExp(`over the ${String(EDIT_BATCH_MAX_BYTES)}-byte budget`));
+    assert.equal(message, editBatchBudgetMessage(EDIT_BATCH_MAX_BYTES + "ALPHA".length));
+
+    for (const file of tooMany) {
+      assert.equal(read(root, file.path), "ALPHA\n", `${file.path} was left untouched`);
+    }
+    assert.equal(read(root, "f0.txt"), "ALPHA\n", "the over-budget call changed nothing");
+  });
+
+  test("a call that names both forms, or neither, is rejected by name", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    const edit = [{ oldText: "ALPHA", newText: "alpha" }];
+    assert.equal(await rejection(harness(), {}, root), EDIT_BATCH_REQUIRED_MESSAGE);
+    assert.equal(
+      await rejection(harness(), { path: "alpha.txt", edits: edit, files: [{ path: "alpha.txt", edits: edit }] }, root),
+      EDIT_BATCH_AND_PATH_MESSAGE,
+    );
+    assert.equal(await rejection(harness(), { files: [] }, root), EDIT_BATCH_EMPTY_MESSAGE);
+    // Nothing was touched by any rejected call.
+    assert.equal(read(root, "alpha.txt"), "ALPHA\n");
+  });
+
+  test("a batch cannot silently ignore top-level edits", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "OLD\n");
+    const edits = [{ oldText: "OLD", newText: "NEW" }];
+    const params = { files: [{ path: "a.txt", edits }], edits };
+    // The schema no longer composes the form at its root (T34), so the refusal is the handler's.
+    assert.equal(Value.Check(harness().parameters as never, params), true);
+    assert.equal(await rejection(harness(), params, root), EDIT_BATCH_AND_EDITS_MESSAGE);
+    await assert.rejects(call(harness(), params, root));
+    assert.equal(read(root, "a.txt"), "OLD\n");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* a refusal is not a write                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * T38: the contract promised that a failed edit wrote nothing. Every refusal — a stale or missing
+ * `oldText`, an ambiguous match, empty `edits`, a bound, a form error — happens before the host's
+ * own `writeFile`, so the bytes can be compared before and after. A failure *during* the write is a
+ * different event that this package cannot make atomic, and the second test shows what it leaves
+ * instead of claiming it away.
+ */
+describe("a refusal changes no byte and a failed write is not a refusal", () => {
+  test("a unique fuzzy oldText still edits the text it normalizes to", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    // T38: the guideline asks for an exact match, and the host's matcher also accepts a unique
+    // fuzzy one, so the contract may not present exactness as a condition the tool enforces.
+    const result = await call(
+      harness(),
+      { path: "alpha.txt", edits: [{ oldText: "ALPHA ", newText: "alpha" }] },
+      root,
+    );
+    assert.equal(result["isError"], undefined, textOf(result));
+    assert.equal(read(root, "alpha.txt"), "alpha\n");
+  });
+
+  test("every refusal before the write leaves the file byte-for-byte unchanged", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\nBETA\n");
+    const before = bytesOf(root, "alpha.txt");
+    const beforeHash = digest(root, "alpha.txt");
+    const edit = [{ oldText: "ALPHA", newText: "alpha" }];
+    const refusals: Array<[string, EditReplacementInput]> = [
+      ["stale oldText", { path: "alpha.txt", edits: [{ oldText: "NOT_THERE", newText: "x" }] }],
+      ["ambiguous oldText", { path: "alpha.txt", edits: [{ oldText: "A", newText: "a" }] }],
+      ["empty oldText", { path: "alpha.txt", edits: [{ oldText: "", newText: "x" }] }],
+      ["no edits", { path: "alpha.txt", edits: [] }],
+      ["both forms", { path: "alpha.txt", edits: edit, files: [{ path: "alpha.txt", edits: edit }] }],
+      ["neither form", {}],
+      ["top-level edits beside files", { files: [{ path: "alpha.txt", edits: edit }], edits: edit }],
+      ["empty batch", { files: [] }],
+      [
+        "past the file bound",
+        { files: Array.from({ length: EDIT_BATCH_MAX_FILES + 1 }, () => ({ path: "alpha.txt", edits: edit })) },
+      ],
+      [
+        "past the byte bound",
+        { files: [{ path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "x".repeat(EDIT_BATCH_MAX_BYTES) }] }] },
+      ],
+    ];
+    for (const [label, params] of refusals) {
+      assert.notEqual(await rejection(harness(), params, root), "", label);
+      assert.equal(bytesOf(root, "alpha.txt").equals(before), true, `${label} left the bytes as they were`);
+      assert.equal(digest(root, "alpha.txt"), beforeHash, `${label} left the content hash as it was`);
+    }
+  });
+
+  test("a file refused inside a batch changes no byte while the other file is written", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    write(root, "beta.txt", "BETA\nBETA\n");
+    const betaBefore = bytesOf(root, "beta.txt");
+    const betaHash = digest(root, "beta.txt");
+    const result = await call(
+      harness(),
+      {
+        files: [
+          { path: "beta.txt", edits: [{ oldText: "BETA", newText: "beta" }] },
+          { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+        ],
+      },
+      root,
+    );
+    // beta's match is ambiguous, so that file is refused; the per-file contract is that alpha lands.
+    assert.equal(bytesOf(root, "beta.txt").equals(betaBefore), true, "the refused file kept its bytes");
+    assert.equal(digest(root, "beta.txt"), betaHash, "the refused file kept its content hash");
+    assert.equal(read(root, "alpha.txt"), "alpha\n", "the file that succeeded stays written");
+    assert.equal(result["isError"], true, "a partial batch is reported as a failed call");
+    const details = result["details"] as { readonly files: readonly { readonly status: string }[] };
+    assert.deepEqual(
+      details.files.map((file) => file.status),
+      ["error", "edited"],
+    );
+  });
+
+  test("a write that fails part-way leaves changed bytes behind an error status", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    const beforeHash = digest(root, "alpha.txt");
+    const failing = harness({
+      editDefinition: (cwd) =>
+        createEditToolDefinition(cwd, {
+          operations: {
+            access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
+            readFile: async (path) => await fsReadFile(path),
+            // The host writes in place with no temporary file and no rename, so a failure here is
+            // visible on disk instead of being rolled back.
+            writeFile: async (path, content) => {
+              await fsWriteFile(path, String(content).slice(0, 3), "utf-8");
+              throw new Error("injected write failure");
+            },
+          },
+        }),
+    });
+    const result = await call(
+      failing,
+      { files: [{ path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "ALPHABET" }] }] },
+      root,
+    );
+    assert.equal(result["isError"], true, "the call reports the failure");
+    const details = result["details"] as { readonly files: readonly { readonly status: string }[] };
+    assert.equal(details.files[0]?.status, "error");
+    assert.notEqual(digest(root, "alpha.txt"), beforeHash, "the bytes changed while the result said error");
+    assert.equal(read(root, "alpha.txt"), "ALP");
+    // T38: the result text must not contradict the disk. The entry is "refused or failed" and the
+    // footer says such an entry may still have changed bytes, instead of "0 of 1 ... 1 did not".
+    const text = textOf(result);
+    assert.match(text, /\[edit 1\/1: alpha\.txt — refused or failed: injected write failure\]/);
+    assert.ok(
+      text.includes(
+        "[edit: 0 of 1 files reported edited and 1 refused or failed; a file reported as refused or " +
+          "failed may still have changed bytes if its failure happened during the host's write.]",
+      ),
+      text,
+    );
+    assert.equal(text.includes("did not"), false, "a file whose write failed is not claimed unchanged");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* the per-file mutation queue                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** What the host's own edit execution was observed doing, per absolute path. */
+interface Probe {
+  readonly active: Map<string, number>;
+  readonly peak: Map<string, number>;
+  readonly writes: Map<string, number>;
+  readonly reads: Map<string, number>;
+}
+
+function probeOf(): Probe {
+  return { active: new Map(), peak: new Map(), writes: new Map(), reads: new Map() };
+}
+
+const OP_DELAY_MS = 20;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function count(probe: Map<string, number>, key: string): number {
+  return probe.get(key) ?? 0;
+}
+
+function enter(probe: Probe, path: string): void {
+  const active = count(probe.active, path) + 1;
+  probe.active.set(path, active);
+  probe.peak.set(path, Math.max(count(probe.peak, path), active));
+}
+
+function leave(probe: Probe, path: string): void {
+  probe.active.set(path, count(probe.active, path) - 1);
+}
+
+/**
+ * The host's own operations, instrumented: each read and write records how many operations for the
+ * same path were in flight at once. Without the per-file mutation queue that peak is 2 as soon as
+ * two calls overlap; with it, it never leaves 1.
+ */
+function recordingOperations(probe: Probe): EditOperations {
+  return {
+    access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
+    readFile: async (path) => {
+      enter(probe, path);
+      probe.reads.set(path, count(probe.reads, path) + 1);
+      try {
+        await delay(OP_DELAY_MS);
+        return await fsReadFile(path);
+      } finally {
+        leave(probe, path);
+      }
+    },
+    writeFile: async (path, content) => {
+      enter(probe, path);
+      probe.writes.set(path, count(probe.writes, path) + 1);
+      try {
+        await delay(OP_DELAY_MS);
+        await fsWriteFile(path, content, "utf-8");
+      } finally {
+        leave(probe, path);
+      }
+    },
+  };
+}
+
+function recordingHarness(probe: Probe): Registered {
+  return harness({
+    editDefinition: (cwd) => createEditToolDefinition(cwd, { operations: recordingOperations(probe) }),
+  });
+}
+
+describe("every file mutation goes through the host's per-file queue", () => {
+  test("each file of one batch is written once, inside that queue", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    write(root, "beta.txt", "BETA\n");
+    const probe = probeOf();
+
+    await call(
+      recordingHarness(probe),
+      {
+        files: [
+          { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+          { path: "beta.txt", edits: [{ oldText: "BETA", newText: "beta" }] },
+        ],
+      },
+      root,
+    );
+
+    for (const name of ["alpha.txt", "beta.txt"]) {
+      const absolute = join(root, name);
+      assert.equal(count(probe.writes, absolute), 1, `${name} was written exactly once`);
+      assert.equal(count(probe.peak, absolute), 1, `${name} was never mutated beside another operation`);
+    }
+  });
+
+  test("two concurrent batch edits on one file serialise instead of clobbering", async () => {
+    const root = scratchRoot();
+    write(root, "race.txt", "ONE\nTWO\n");
+    const probe = probeOf();
+    const tool = recordingHarness(probe);
+
+    // Both calls are in flight at the same time and both read the same original bytes.
+    const [first, second] = await Promise.all([
+      call(tool, { files: [{ path: "race.txt", edits: [{ oldText: "ONE", newText: "one" }] }] }, root),
+      call(tool, { files: [{ path: "race.txt", edits: [{ oldText: "TWO", newText: "two" }] }] }, root),
+    ]);
+
+    const absolute = join(root, "race.txt");
+    // The observable proof: both edits are in the file, so neither call overwrote the other's read.
+    assert.equal(read(root, "race.txt"), "one\ntwo\n");
+    assert.equal(first["isError"], undefined);
+    assert.equal(second["isError"], undefined);
+    // The mechanism: the host's per-file queue held them apart rather than merging them.
+    assert.equal(count(probe.peak, absolute), 1, "no two operations on this file overlapped");
+    assert.equal(count(probe.reads, absolute), 2, "both calls read the file, in sequence");
+    assert.equal(count(probe.writes, absolute), 2, "both calls wrote it, in sequence");
+  });
+
+  test("two concurrent batch edits on disjoint files both land", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", "ALPHA\n");
+    write(root, "beta.txt", "BETA\n");
+    const probe = probeOf();
+    const tool = recordingHarness(probe);
+
+    await Promise.all([
+      call(tool, { files: [{ path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }] }, root),
+      call(tool, { files: [{ path: "beta.txt", edits: [{ oldText: "BETA", newText: "beta" }] }] }, root),
+    ]);
+
+    assert.equal(read(root, "alpha.txt"), "alpha\n");
+    assert.equal(read(root, "beta.txt"), "beta\n");
+    assert.equal(count(probe.peak, join(root, "alpha.txt")), 1);
+    assert.equal(count(probe.peak, join(root, "beta.txt")), 1);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* the prompt metadata the host does not inherit                              */
+/* -------------------------------------------------------------------------- */
+
+describe("edit prompt metadata", () => {
+  test("the snippet names edit and the multifile, non-atomic contract", () => {
+    assert.match(EDIT_PROMPT_SNIPPET.toLowerCase(), /\bedit\b/);
+    assert.match(EDIT_PROMPT_SNIPPET, /files/);
+    assert.match(EDIT_PROMPT_SNIPPET, /non-atomic/);
+    assert.equal(harness().promptSnippet, EDIT_PROMPT_SNIPPET, "the definition declares it, it is not inherited");
+  });
+
+  test("every guideline names edit and the host's own two rules are restated", () => {
+    assert.ok(EDIT_PROMPT_GUIDELINES.length > 0 && EDIT_PROMPT_GUIDELINES.length <= 3, "S7: one to three bullets");
+    for (const guideline of EDIT_PROMPT_GUIDELINES) {
+      assert.match(guideline.toLowerCase(), /\bedit\b/, guideline);
+    }
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /batch changes to one file/);
+    assert.match(EDIT_PROMPT_GUIDELINES[1] ?? "", /oldText must exactly and uniquely match/);
+    assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
+  });
+
+  test("the description states that the files are not applied atomically", () => {
+    assert.match(EDIT_MULTIFILE_DESCRIPTION_SUFFIX, /not\s+applied atomically/);
+    assert.match(EDIT_MULTIFILE_DESCRIPTION_SUFFIX, /`files`/);
+  });
+});
+
+describe("edit registration", () => {
+  test("one same-name registration returns the tool the host will use", () => {
+    const registered: Registered[] = [];
+    const result = registerEditReplacementTool({
+      registerTool: (tool: unknown) => registered.push(tool as Registered),
+    } as never);
+    assert.deepEqual(result, { registered: true });
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0]?.name, EDIT_REPLACEMENT_TOOL_NAME);
+  });
+});

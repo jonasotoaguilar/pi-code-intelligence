@@ -13,6 +13,7 @@ import {
   readPackageVersion,
   registerDoctorCommand,
   type DoctorConfigState,
+  type DoctorDescriptionLoadoutState,
   type DoctorExploreState,
   type DoctorPrefetchState,
   type DoctorVisibilityState,
@@ -1011,4 +1012,116 @@ test("the prefetch line is bounded, whatever a provider reported", () => {
   const line = report.split("\n").find((entry) => entry.startsWith("prefetch: ")) ?? "";
   assert.ok(line.length <= 200, line);
   assert.match(line, /…$/);
+});
+
+/* -------------------------------------------------------------------------- */
+/* the loadout description seam (T4) and its carrier                          */
+/* -------------------------------------------------------------------------- */
+
+function descriptionLoadoutReport(state: DoctorDescriptionLoadoutState): string {
+  return formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, descriptionLoadout: state });
+}
+
+function descriptionLoadoutLine(report: string): string {
+  return report.split("\n").find((line) => line.startsWith("loadout descriptions: ")) ?? "";
+}
+
+test("the loadout line says the arm is off when features.augmentation is off", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: false, carriers: ["surface_descriptions"], admitted: [], active: [] }),
+  );
+  assert.equal(line, "loadout descriptions: off (features.augmentation is off; no line is added)");
+});
+
+test("the loadout line names the owned tool that carries the seam, not an extra tool", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({
+      enabled: true,
+      carriers: ["read", "grep"],
+      admitted: ["read", "grep"],
+      active: ["read", "grep"],
+    }),
+  );
+  assert.equal(line, "loadout descriptions: on (carried by read, grep)");
+});
+
+test("a carrier the host's tool selection does not admit is reported inert, with both measured invocations", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: true, carriers: ["surface_descriptions"], admitted: [], active: [] }),
+  );
+  assert.equal(
+    line,
+    "loadout descriptions: inert (the host's tool selection does not admit surface_descriptions; " +
+      'add it with --tools "…,surface_descriptions" or -t "+surface_descriptions")',
+  );
+  // The two invocations the request-level cases measured, quoted as a user would type them.
+  assert.match(line, /--tools "…,surface_descriptions"/);
+  assert.match(line, /-t "\+surface_descriptions"/);
+});
+
+test("the loadout line names the owned carriers when none of them is admitted either", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: true, carriers: ["read", "grep"], admitted: [], active: [] }),
+  );
+  assert.match(line, /^loadout descriptions: inert \(the host's tool selection does not admit read or grep; /);
+  assert.match(line, /--tools "…,read" or -t "\+read"/);
+});
+
+test("a host that cannot report its tool inventory is unknown, never inert and never on", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: true, carriers: ["surface_descriptions"], admitted: "unknown", active: [] }),
+  );
+  assert.equal(
+    line,
+    "loadout descriptions: unknown (the host did not report its tool inventory, so admission cannot be checked)",
+  );
+});
+
+test("a carrier the session deactivated is inactive, never on: the registry is not what the session declares", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: true, carriers: ["read"], admitted: ["read"], active: [] }),
+  );
+  assert.equal(
+    line,
+    "loadout descriptions: inactive (read is registered and admitted, and this session does not declare it; " +
+      "re-activate it in this session's tool selection to carry the line)",
+  );
+  assert.doesNotMatch(line, /^loadout descriptions: on/);
+});
+
+test("one carrier of several staying active is still on, and names only what the session declares", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({
+      enabled: true,
+      carriers: ["read", "grep"],
+      admitted: ["read", "grep"],
+      active: ["grep"],
+    }),
+  );
+  assert.equal(line, "loadout descriptions: on (carried by grep)");
+});
+
+test("a host that cannot report its active tool set is unknown, never on", () => {
+  const line = descriptionLoadoutLine(
+    descriptionLoadoutReport({ enabled: true, carriers: ["read"], admitted: ["read"], active: "unknown" }),
+  );
+  assert.equal(
+    line,
+    "loadout descriptions: unknown (the host did not report its active tool set, so the session's declarations cannot be read)",
+  );
+});
+
+test("the doctor command reports the seam's carrier state from the live runtime", async () => {
+  const { registered, host } = captureHost();
+  const { messages, ctx } = captureUi();
+  registerDoctorCommand(host as never, {
+    features: () => ({}),
+    storage: () => ({ status: "not-opened" }),
+    descriptionLoadout: () => ({ enabled: true, carriers: ["surface_descriptions"], admitted: [], active: [] }),
+  });
+  const handler = registered[0]?.handler;
+  assert.ok(handler);
+
+  await handler(DOCTOR_ARGUMENT, ctx);
+  assert.match(messages[0] ?? "", /^loadout descriptions: inert \(the host's tool selection does not admit surface_descriptions; /m);
 });

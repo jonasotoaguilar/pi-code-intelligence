@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+
+import { AUGMENTATION_ANNOTATION_OPEN } from "../../../lib/intelligence/augmentation/index.ts";
+import { resultOf, runHost, type HostRun } from "./host-driver.ts";
+import type { CompatProbePlan } from "./probe-extension.ts";
+import { findPi, makeScratch, type Scratch } from "./support.ts";
+
+/**
+ * T12 on the real host: this package's replacements behave the same inside a codemode script.
+ *
+ * A script calls `tools.<name>(args)` and resolves through the same registry a same-name
+ * registration overrides, so a replacement that only worked as a declared tool would be a tool the
+ * model loses the moment it batches. One script exercises the shapes the batch surface exists for —
+ * the batched read, the structural search, the multi-file edit, and a failure — and the script's own
+ * output is the only thing that reaches the model, so everything asserted here is read from the
+ * codemode result and not from the tools' own results.
+ *
+ * The second case records where the two routes part: the annotation arm does not reach a call made
+ * from a script, because the block's provider lookup needs the call's working directory and the
+ * scripting context does not carry one. The same document read directly in a separate run does
+ * carry the block, so the difference is the route and not the fixture. That limitation is stated
+ * here and taken up as its own task rather than papered over with a fallback nobody measured.
+ */
+
+const ALPHA = "src/alpha.ts";
+const BETA = "src/beta.ts";
+const MISSING = "src/missing.ts";
+/** A documentation file: a plain read of a code file has no unit claim to state. */
+const DOCS = "cap/short.md";
+
+const ALPHA_SOURCE = [
+  "export function alphaSymbol(value: number): number {",
+  "  return value + 1;",
+  "}",
+  "",
+  "export const ALPHA_LIMIT = 10;",
+  "",
+].join("\n");
+
+const BETA_SOURCE = [
+  'import { alphaSymbol } from "./alpha.ts";',
+  "",
+  "export function betaEntry(input: number): number {",
+  "  return alphaSymbol(input) * 2;",
+  "}",
+  "",
+].join("\n");
+
+const DOCS_SOURCE = (() => {
+  const lines = ["# Short"];
+  for (let index = 1; index <= 30; index += 1) lines.push(`line-${String(index)}`);
+  return `${lines.join("\n")}\n`;
+})();
+
+/** One script, four calls: the shapes a batched tool surface has to survive inside the sandbox. */
+const SCRIPT = `
+const batched = await tools.read({ reads: [
+  { path: "${ALPHA}", offset: 1, limit: 2 },
+  { path: "${BETA}" },
+] });
+text("BATCHED>>>" + JSON.stringify(batched));
+
+const search = await tools.grep({ pattern: "alphaSymbol" });
+text("SEARCH>>>" + JSON.stringify(search));
+
+const edited = await tools.edit({ files: [
+  { path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] },
+  { path: "${BETA}", edits: [{ oldText: "alphaSymbol(input) * 2", newText: "alphaSymbol(input) * 3" }] },
+] });
+text("EDITED>>>" + JSON.stringify(edited));
+
+const doc = await tools.read({ path: "${DOCS}" });
+text("DOC>>>" + JSON.stringify(doc));
+
+const settled = await Promise.allSettled([tools.read({ path: "${MISSING}" })]);
+text("FAILED>>>" + settled.map((entry) => entry.status).join(","));
+`;
+
+const VIA_SCRIPT: CompatProbePlan = {
+  steps: [{ calls: [{ tool: "codemode", args: { code: SCRIPT }, callId: "script" }] }],
+  finalText: "codemode script complete",
+};
+
+const DIRECT: CompatProbePlan = {
+  steps: [{ calls: [{ tool: "read", args: { path: DOCS }, callId: "direct" }] }],
+  finalText: "codemode parity complete",
+};
+
+/** A host with no Gentle Shell marker: the gate's settled environment. */
+const SETTLED_ENV: Record<string, string | undefined> = {
+  PI_PROGRAM_STATUS_APP: undefined,
+  GENTLE_PI_QUIET_TOOLS: "0",
+};
+
+const REPLACEMENTS = {
+  integration: { mode: "replacement", replaceTools: ["read", "grep", "edit"] },
+} as const;
+const AUGMENTED = { ...REPLACEMENTS, features: { augmentation: true } } as const;
+
+let binary: string | undefined;
+let binarySkip: string | undefined;
+const cases: Scratch[] = [];
+
+before(async () => {
+  binary = await findPi();
+  if (binary === undefined) {
+    binarySkip = "the installed `pi` binary cannot run (pi --version failed); real-host codemode cases skipped";
+  }
+});
+
+after(() => {
+  for (const entry of cases) entry.dispose();
+});
+
+function requireHost(t: { skip: (message: string) => void }): string | undefined {
+  if (binary === undefined) {
+    t.skip(binarySkip ?? "pi is unavailable");
+    return undefined;
+  }
+  return binary;
+}
+
+function text(record: { text?: string } | undefined): string {
+  return record?.text ?? "";
+}
+
+async function runCase(options: {
+  readonly label: string;
+  readonly config: unknown;
+  readonly plan: CompatProbePlan;
+}): Promise<HostRun> {
+  const binaryPath = binary;
+  if (binaryPath === undefined) throw new Error("host run requested without a binary");
+  const root = makeScratch(`pi-codemode-${options.label}-`);
+  cases.push(root);
+  const agentDir = root.path("agent");
+  const workDir = root.path("work");
+  const scratchDir = root.path("run");
+  for (const dir of [agentDir, workDir, scratchDir]) mkdirSync(dir, { recursive: true });
+  mkdirSync(join(workDir, "src"), { recursive: true });
+  mkdirSync(join(workDir, "cap"), { recursive: true });
+  writeFileSync(join(workDir, ALPHA), ALPHA_SOURCE, "utf8");
+  writeFileSync(join(workDir, BETA), BETA_SOURCE, "utf8");
+  writeFileSync(join(workDir, DOCS), DOCS_SOURCE, "utf8");
+
+  return await runHost({
+    binary: binaryPath,
+    agentDir,
+    workDir,
+    scratchDir,
+    plan: options.plan,
+    wiring: true,
+    config: options.config,
+    tools: "read,grep,edit,codemode",
+    env: SETTLED_ENV,
+  });
+}
+
+function assertStarted(run: HostRun): void {
+  assert.equal(run.outcome.exitCode, 0, `${run.outcome.stderr}\n${run.outcome.stdout}`);
+}
+
+/** The text one marker introduced, up to the marker that follows it. */
+function sectionOf(result: string, marker: string): string {
+  const start = result.indexOf(`${marker}>>>`);
+  if (start === -1) return "";
+  const body = result.slice(start + marker.length + 3);
+  const next = /\n[A-Z]+>>>/u.exec(body);
+  return next === null ? body : body.slice(0, next.index);
+}
+
+describe("in replacement mode a codemode script reaches the same replacements", () => {
+  test("a batched read, a structural search, a multi-file edit and a failure all behave inside the script", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({ label: "parity", config: REPLACEMENTS, plan: VIA_SCRIPT });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+
+    const batched = sectionOf(result, "BATCHED");
+    assert.ok(batched.includes("alphaSymbol"), `the batched read did not reach the first file: ${batched}`);
+    assert.ok(batched.includes("betaEntry"), `the batched read did not reach the second file: ${batched}`);
+    assert.equal(batched.includes("ALPHA_LIMIT"), false, "the first item's limit was not honoured inside the script");
+
+    const search = sectionOf(result, "SEARCH");
+    assert.ok(search.includes(ALPHA), `the structural search lost the match: ${search}`);
+
+    const edited = sectionOf(result, "EDITED");
+    assert.ok(edited.includes(ALPHA), `the multi-file edit did not report the first file: ${edited}`);
+    assert.ok(edited.includes(BETA), `the multi-file edit did not report the second file: ${edited}`);
+
+    // The arm is off in this run, so the document read carries no block, script or not.
+    assert.equal(sectionOf(result, "DOC").includes(AUGMENTATION_ANNOTATION_OPEN), false);
+
+    const failed = sectionOf(result, "FAILED");
+    assert.match(failed, /rejected/u, `a failing call did not settle as a rejection: ${failed}`);
+  });
+
+  test("the annotation reaches a direct call and not a call made from a script", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    // Same config, same fixture, one route each: whatever differs is the route.
+    const direct = await runCase({ label: "direct", config: AUGMENTED, plan: DIRECT });
+    assertStarted(direct);
+    assert.ok(
+      text(resultOf(direct, "probe-direct")).includes(AUGMENTATION_ANNOTATION_OPEN),
+      "the arm is silent for a direct read of this fixture, so the comparison says nothing",
+    );
+
+    const scripted = await runCase({ label: "script", config: AUGMENTED, plan: VIA_SCRIPT });
+    assertStarted(scripted);
+    const result = text(resultOf(scripted, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    const doc = sectionOf(result, "DOC");
+    assert.ok(doc.includes("line-30"), `the scripted read did not return the whole document: ${doc}`);
+    // The block's lookup needs the call's working directory and the scripting context carries none,
+    // so the arm contributes nothing there. Pinned as the observed behaviour: a fallback nobody
+    // measured would be worse than a stated gap (own task), and a silent change shows up here.
+    assert.equal(doc.includes(AUGMENTATION_ANNOTATION_OPEN), false, "the block reached a scripted call");
+  });
+});

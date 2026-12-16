@@ -1,16 +1,24 @@
 /**
- * The `read` same-name replacement (A02): the host's own read contract, plus `section` and `key`.
+ * The `read` same-name replacement (A02, T8): the host's own read contract, plus `section`, `key`,
+ * `symbol` and a bounded batch form.
  *
  * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently
  * and keeps `structuredContent` and `details`, while the host compares neither against the native
  * tool. This tool therefore *is* the contract: `path`, `offset` and `limit` are delegated to the
  * host's own definition — schema objects, description, prompt text, renderers, output schema and
- * error messages included — so the native half cannot drift.
+ * error messages included — so the native half cannot drift. A call that names only `path` returns
+ * exactly what the native tool returns, byte for byte, except that `features.augmentation` may append
+ * one delimited annotation block to the model-facing text and leaves `details` and
+ * `structuredContent` the host's own.
  *
- * `section` and `key` are additions. They resolve through the knowledge provider's public surface,
- * never a second parser, and return either the exact current bytes of one verified span or a
- * reported state: a contradictory combination is rejected by name, and a span that does not verify
- * against the current bytes is reported as stale instead of being returned as current.
+ * The additions are selectors and a batch form: `section` and `key` resolve through the knowledge
+ * provider's public surface, `symbol` resolves through the same structural pipeline `explore` uses
+ * (never a second retrieval path), and `reads` reads several items under one hard byte budget with
+ * per-item results. Nothing is guessed: a selector that cannot be resolved is a reported state.
+ *
+ * The host inherits neither `promptSnippet` nor `promptGuidelines` from a replaced built-in, and it
+ * builds the `<tools>` prompt section from `promptSnippet` alone — a tool without one is dropped
+ * from that list. Both are declared here explicitly, including the host's own guideline.
  *
  * Registered only by the composition, only in `integration.mode: "replacement"`, and only after the
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
@@ -27,7 +35,8 @@ import {
 import Type, { type Static } from "typebox";
 
 import type { Evidence, EvidenceOutcome, ExtractedUnit, ExtractionState } from "../../../contracts/evidence.ts";
-import type { KnowledgeProvider } from "../../../contracts/ports.ts";
+import type { KnowledgeProvider, StructuralProvider } from "../../../contracts/ports.ts";
+import type { ExploreItem, ExploreResult } from "../../../contracts/tools.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import {
   annotationBlock,
@@ -38,8 +47,11 @@ import {
   spanUnitLine,
   type ReadCandidate,
 } from "../../intelligence/augmentation/index.ts";
+import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
+import { validatedToolList } from "../host/capabilities.ts";
+import type { ExplorePlan } from "./explore.ts";
 import { cwdOf, sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
 
 export const READ_REPLACEMENT_TOOL_NAME = "read";
@@ -58,20 +70,180 @@ export const READ_KEY_PARAMETER_DESCRIPTION =
   'Configuration value to return: an RFC 6901 JSON Pointer for JSON (`""` is the whole document) or ' +
   "the documented key path for YAML and TOML. Returns that value's exact current bytes.";
 
+export const READ_SYMBOL_PARAMETER_DESCRIPTION =
+  "Symbol whose definition to return, resolved through the structural graph. Returns the verified " +
+  "definition range and its exact current bytes; a symbol the graph cannot resolve is reported, " +
+  "never guessed.";
+
+export const READ_READS_PARAMETER_DESCRIPTION =
+  "Several reads in one call: each item takes `path` plus at most one selector, and an item that " +
+  "cannot be read is reported by name instead of failing the call.";
+
 /** The one sentence added to the host's own description; the native text stays byte-identical. */
 export const READ_SELECTOR_DESCRIPTION_SUFFIX =
-  "In replacement mode it also returns one Markdown `section` or one configuration `key` sliced from " +
-  "the file's current bytes; a selector cannot be combined with offset or limit.";
+  "In replacement mode it also returns one Markdown `section`, one configuration `key`, or one " +
+  "`symbol`'s verified definition range, and it reads several files or ranges in one call through " +
+  "`reads`; offsets, keys and sections cannot be combined within one item.";
 
-const readParameters = {
-  ...nativeRead.parameters.properties,
+/**
+ * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
+ * from the built-in it superseded, so both fields are declared here, not inherited.
+ */
+export const READ_PROMPT_SNIPPET =
+  "Read file contents with read: a range, several files in one call, one Markdown section, one " +
+  "configuration key or one symbol's definition range";
+
+/** At most three bullets, each naming the tool (S7); the host's own rule is restated, not dropped. */
+export const READ_PROMPT_GUIDELINES: readonly string[] = [
+  "Use read to examine files instead of cat or sed.",
+  "Use read with `reads` to return several files or ranges in one call instead of calling read once per file.",
+  "Use read `symbol` for a definition range and read `section`/`key` for one Markdown section or configuration value.",
+];
+
+/** Items one batch may name; more is a split call, stated instead of silently cut. */
+export const READ_BATCH_MAX_ITEMS = 10;
+
+/**
+ * Bytes one batch may return: the host's own per-read bound (`DEFAULT_MAX_BYTES`, 50 KiB), applied
+ * to the whole call. A single item is always returned, because that case is the plain read.
+ */
+export const READ_BATCH_MAX_BYTES = 51_200;
+
+export const READ_BATCH_REQUIRED_MESSAGE =
+  'read: pass "path" or a non-empty "reads" list; one of them names what to read.';
+
+export const READ_BATCH_AND_PATH_MESSAGE =
+  'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.';
+
+export const READ_BATCH_EMPTY_MESSAGE = 'read: "reads" is empty; name at least one file to read.';
+
+/** The fields only the single-file form takes, so a call carrying one is that form. */
+const SINGLE_FILE_FIELDS = ["offset", "limit", "section", "key", "symbol"] as const;
+
+/**
+ * The host's own rejection for a `read` without `path`, byte for byte. Its validator prints
+ * `Validation failed for tool "<name>":`, one `  - <path>: <message>` per error and the received
+ * arguments; the single-file form is the host's, so its refusal stays the host's too (T34).
+ */
+export function readMissingPathMessage(params: ReadReplacementInput): string {
+  return (
+    'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n' +
+    JSON.stringify(params, null, 2)
+  );
+}
+
+export function readBatchTooManyMessage(): string {
+  return `read: "reads" accepts at most ${String(READ_BATCH_MAX_ITEMS)} items; split the call.`;
+}
+
+/**
+ * A top-level field only the single-file form takes, refused instead of ignored when `reads` is
+ * present. A silently dropped argument is a caller believing something was applied — the defect the
+ * top-level `edits` loss was, and the reason `path` was refused here from the start (T38).
+ */
+export function readBatchFieldMessage(field: (typeof SINGLE_FILE_FIELDS)[number]): string {
+  return (
+    `read: "${field}" and "reads" are mutually exclusive; name it inside each "reads" item, ` +
+    "where it applies to that one read."
+  );
+}
+
+/**
+ * The marked notice a truncated batch ends with. It says what is true of every omitted item — it was
+ * not returned — and never that it was not read: the item that crossed the budget was read and then
+ * discarded, and only the items after it were never opened (T38).
+ */
+export function readBatchBudgetNotice(readCount: number, total: number): string {
+  return (
+    `[read: the batch budget of ${String(READ_BATCH_MAX_BYTES)} bytes was reached after ` +
+    `${String(readCount)} of ${String(total)} items; the rest was not returned. ` +
+    "Call read with a single path to read one of them.]"
+  );
+}
+
+/** One item's header, so a batch result cannot be read as one file's bytes. */
+export function readBatchItemHeader(index: number, total: number, label: string): string {
+  return `[read ${String(index)}/${String(total)}: ${label}]`;
+}
+
+/** One item that could not be read: a named line, never a failed call and never partial bytes. */
+export function readBatchItemError(index: number, total: number, path: string, message: string): string {
+  return `[read ${String(index)}/${String(total)}: ${path} — not read: ${message}]`;
+}
+
+/**
+ * The host's own `path` property, plus the one sentence the flattened root no longer states: the
+ * schema has no form guard at the root, so the property says which form requires it. Derived from
+ * the host's object, so its type and every other keyword stay the host's.
+ *
+ * `Type.Unsafe` is what keeps the copy a *schema object* for TypeBox 1.x: its optional marker is
+ * then defined non-enumerable, as it is on the host's own properties, instead of being written into
+ * the serialised schema as `"~optional": true` (T34/L57).
+ */
+const hostPath = nativeRead.parameters.properties.path as { readonly description?: unknown };
+const readPathProperty = Type.Unsafe({
+  ...nativeRead.parameters.properties.path,
+  description:
+    `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a ` +
+    "single-file read; name the paths inside `reads` items for a batch.",
+});
+
+/** One item of a batch: a path and at most one selector for it. */
+const readItemParameters = {
+  path: nativeRead.parameters.properties.path,
+  offset: nativeRead.parameters.properties.offset,
+  limit: nativeRead.parameters.properties.limit,
   section: Type.Optional(Type.String({ minLength: 1, description: READ_SECTION_PARAMETER_DESCRIPTION })),
   // Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
   key: Type.Optional(Type.String({ description: READ_KEY_PARAMETER_DESCRIPTION })),
+  symbol: Type.Optional(Type.String({ minLength: 1, description: READ_SYMBOL_PARAMETER_DESCRIPTION })),
 } as const;
 
-export const ReadReplacementInputSchema = Type.Object(readParameters);
-export type ReadReplacementInput = Static<typeof ReadReplacementInputSchema>;
+export const ReadBatchItemSchema = Type.Object(readItemParameters);
+export type ReadBatchItem = Static<typeof ReadBatchItemSchema>;
+
+const readParameters = {
+  /** Optional in the schema, required by the single-file form and enforced by the handler below. */
+  path: Type.Optional(readPathProperty),
+  offset: nativeRead.parameters.properties.offset,
+  limit: nativeRead.parameters.properties.limit,
+  section: readItemParameters.section,
+  key: readItemParameters.key,
+  symbol: readItemParameters.symbol,
+  reads: Type.Optional(
+    Type.Array(ReadBatchItemSchema, { minItems: 1, description: READ_READS_PARAMETER_DESCRIPTION }),
+  ),
+} as const;
+
+/**
+ * The two forms of one call, as one plain object schema.
+ *
+ * Nothing is composed at the root (T34, L46): Anthropic rejects a top-level `oneOf`/`allOf`/`anyOf`,
+ * the OpenAI Responses API also rejects a top-level `enum`/`not`, and Gemini rejects `oneOf`, so a
+ * form guard expressed there fails every request that carries the tool — the whole session, on
+ * providers our fixture does not simulate. Every property is therefore optional in the schema and
+ * the form rule is enforced by the handler, which states exactly one form per call and answers a
+ * broken one in the host's own words: the missing-`path` rejection below is the host's validation
+ * text for its single-file `read` (`@earendil-works/pi-ai` `utils/validation`), and the property
+ * descriptions carry what the root no longer says.
+ */
+const readObject = Type.Object(readParameters);
+
+export const ReadReplacementInputSchema = Type.Unsafe<ReadReplacementInput>({
+  ...readObject,
+  required: [],
+});
+
+/** The input as the handler sees it: every field optional in the schema, and the form rule decides. */
+export interface ReadReplacementInput {
+  readonly path?: string;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly section?: string;
+  readonly key?: string;
+  readonly symbol?: string;
+  readonly reads?: readonly ReadBatchItem[];
+}
 
 /**
  * The verified span a selector returned. It is the provider's own reference, so a reader can check
@@ -92,7 +264,42 @@ export interface ReadSelectorDetails {
   readonly propertyPath?: string;
 }
 
-export type ReadReplacementDetails = ReadToolDetails | ReadSelectorDetails | undefined;
+export type ReadReplacementDetails =
+  | ReadToolDetails
+  | ReadSelectorDetails
+  | ReadSymbolDetails
+  | ReadBatchDetails
+  | undefined;
+
+/**
+ * The verified definition one `symbol` read returned: the graph's range, the same bytes the host's
+ * own read produced for it, and no claim beyond that.
+ */
+export interface ReadSymbolDetails {
+  readonly selector: "symbol";
+  readonly symbol: string;
+  readonly relativePath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/** One item of a batch: what it asked for and what happened to it. */
+export interface ReadBatchItemDetails {
+  readonly path: string;
+  readonly status: "read" | "not-read" | "error";
+  readonly selector?: "symbol" | "section" | "key";
+  readonly value?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly bytes?: number;
+  readonly error?: string;
+}
+
+/** The batch result: one entry per requested item, and how many the budget left unread. */
+export interface ReadBatchDetails {
+  readonly items: readonly ReadBatchItemDetails[];
+  readonly omitted: number;
+}
 
 /**
  * The deadline a selector read declares. The knowledge provider enforces cancellation through the
@@ -110,6 +317,13 @@ export interface ReadReplacementDeps {
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { readonly role: string; readonly modelProfile: string };
   /**
+   * The composed plan for one call, exactly as `explore` and `grep` take it: the active tool set, the
+   * provider ports and the role/profile, captured together. Only a `symbol` read reaches it, and a
+   * denial or a plan without a structural provider is a reported state, never a guessed range. The
+   * read never creates an index: `lazyIndex` is false for this path.
+   */
+  authorization?(): ExplorePlan;
+  /**
    * Whether `features.augmentation` is on for this session (E02). Absent means off, so a composition
    * that does not wire the arm keeps the native contract byte for byte.
    */
@@ -125,33 +339,54 @@ function reject(message: string): Rejected {
 type SelectorRequest =
   | { readonly status: "none" }
   | Rejected
-  | { readonly status: "selector"; readonly kind: "section" | "key"; readonly value: string };
+  | { readonly status: "selector"; readonly kind: "section" | "key" | "symbol"; readonly value: string };
 
 const PAGING_FIELDS = ["offset", "limit"] as const;
+
+/** The selectors in the order their names appear in a conflict message. */
+const SELECTOR_FIELDS = ["symbol", "section", "key"] as const;
 
 /**
  * Which read a call asks for. A selector is a different request, not a filter on a paged read, so
  * every combination that would leave the answer ambiguous is rejected here, before any read.
  */
-function selectorOf(input: ReadReplacementInput): SelectorRequest {
-  const hasSection = input.section !== undefined;
-  const hasKey = input.key !== undefined;
-  if (hasSection && hasKey) {
-    return reject('read: "section" and "key" are mutually exclusive; pass exactly one of them.');
+/** The fields a selector decision reads; a batch item and a top-level call both carry them. */
+type SelectorFields = {
+  readonly section?: string | undefined;
+  readonly key?: string | undefined;
+  readonly symbol?: string | undefined;
+  readonly offset?: number | undefined;
+  readonly limit?: number | undefined;
+};
+
+function selectorOf(input: SelectorFields): SelectorRequest {
+  const present = SELECTOR_FIELDS.filter((field) => input[field] !== undefined);
+  if (present.length > 1) {
+    return reject(
+      `read: "${present[0] ?? ""}" and "${present[1] ?? ""}" are mutually exclusive; ` +
+        "pass exactly one of them.",
+    );
   }
-  if (!hasSection && !hasKey) {
+  const kind = present[0];
+  if (kind === undefined) {
     return { status: "none" };
   }
-  const kind = hasSection ? "section" : "key";
+  const value = input[kind] ?? "";
   const paging = PAGING_FIELDS.filter((field) => input[field] !== undefined);
   if (paging.length > 0) {
     const names = paging.map((field) => `"${field}"`).join(" and ");
+    if (kind === "symbol") {
+      return reject(
+        `read: "symbol" cannot be combined with ${names}; a symbol returns its verified definition ` +
+          "range, and offset/limit page a plain read only.",
+      );
+    }
     return reject(
       `read: "${kind}" cannot be combined with ${names}; a selector returns one whole current span, ` +
         "and offset/limit page a plain read only.",
     );
   }
-  return { status: "selector", kind, value: (hasSection ? input.section : input.key) ?? "" };
+  return { status: "selector", kind, value };
 }
 
 interface SelectorTarget {
@@ -310,7 +545,8 @@ function translate(outcome: EvidenceOutcome, target: SelectorTarget): SelectorOu
 
 interface SelectorCall {
   readonly toolCallId: string;
-  readonly input: ReadReplacementInput;
+  /** The path as the caller wrote it, resolved against the call cwd, exactly as the native read does. */
+  readonly path: string;
   readonly kind: "section" | "key";
   readonly value: string;
   readonly signal: AbortSignal | undefined;
@@ -404,7 +640,7 @@ async function resolveSelector(deps: ReadReplacementDeps, call: SelectorCall): P
     toolCallId: call.toolCallId,
     signal: call.signal,
     ctx: call.ctx,
-    path: call.input.path,
+    path: call.path,
     label: labelOf(kind, value),
     policyVersion: "read:selector",
   });
@@ -572,6 +808,200 @@ async function lookupConstraint(
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* symbol: one verified definition range, through the `explore` pipeline        */
+/* -------------------------------------------------------------------------- */
+
+type SymbolPlanRead =
+  | {
+      readonly status: "authorized";
+      readonly tools: readonly string[];
+      readonly structural: StructuralProvider;
+      readonly defaults: { readonly role: string; readonly modelProfile: string };
+    }
+  | { readonly status: "refused"; readonly reason: string };
+
+/**
+ * The call's plan, read once. Only a `symbol` read reaches the graph, and a plan that is denied, that
+ * names no structural provider, or that cannot be read has resolved nothing: each is a stated reason
+ * instead of a fabricated range.
+ */
+function symbolPlanOf(deps: ReadReplacementDeps): SymbolPlanRead {
+  const decide = deps.authorization;
+  if (decide === undefined) {
+    return { status: "refused", reason: "no structural provider is composed" };
+  }
+  try {
+    const plan = decide();
+    if (plan.status === "denied") {
+      return { status: "refused", reason: plan.denial.reason };
+    }
+    const tools = validatedToolList(plan.tools);
+    if (tools === undefined) {
+      return { status: "refused", reason: "the host did not report a usable active tool set" };
+    }
+    const structural = plan.providers.structural;
+    if (structural === undefined) {
+      return { status: "refused", reason: "no structural provider is composed" };
+    }
+    return { status: "authorized", tools, structural, defaults: plan.defaults };
+  } catch {
+    return { status: "refused", reason: "the authorization could not be resolved" };
+  }
+}
+
+/** The structural provider's own report for one call, as `explore` and `grep` read it. */
+function structuralReport(result: ExploreResult): { readonly status: string; readonly detail?: string } {
+  return result.coverage.providers.find((entry) => entry.role === "structural") ?? { status: "skipped" };
+}
+
+/**
+ * The definition the graph reported for this path: the first `symbol` item of the primary group.
+ * A text match is never a definition, so a call the graph could not answer for resolves to nothing.
+ */
+function definitionIn(result: ExploreResult, relativePath: string): ExploreItem | undefined {
+  const primary = result.groups.find((group) => group.group === "primary");
+  return primary?.items.find((item) => item.kind === "symbol" && item.relativePath === relativePath);
+}
+
+/** Read through a call, so an earlier check cannot narrow the signal for the later one. */
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** How a resolved symbol names its target in a result header. */
+export function symbolLabel(details: ReadSymbolDetails): string {
+  return `${details.relativePath}:${String(details.startLine)}-${String(details.endLine)} (symbol "${details.symbol}")`;
+}
+
+type SymbolOutcome =
+  | { readonly status: "resolved"; readonly text: string; readonly details: ReadSymbolDetails }
+  | Rejected
+  | { readonly status: "cancelled" };
+
+interface SymbolCall {
+  readonly toolCallId: string;
+  readonly path: string;
+  readonly symbol: string;
+  readonly signal: AbortSignal | undefined;
+  readonly ctx: unknown;
+}
+
+/**
+ * One symbol read: the same structural port and retrieval pipeline `explore` uses, scoped to this
+ * file, and then the host's own read of the range the graph verified. No index is created here — a
+ * familiar tool must not pay a hidden index build — and no range is invented when the graph cannot
+ * answer: the provider's own state is the one line the caller gets.
+ */
+async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promise<SymbolOutcome> {
+  if (aborted(call.signal)) {
+    return { status: "cancelled" };
+  }
+  const cwd = cwdOf(call.ctx);
+  if (cwd === undefined) {
+    return reject(
+      `read: the host did not provide a working directory, so symbol "${call.symbol}" cannot be resolved`,
+    );
+  }
+  const resolution = await deps.resolveWorkspace(cwd);
+  if (resolution.status !== "resolved") {
+    return reject(
+      `read: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+    );
+  }
+  const workspace = resolution.workspace;
+  const absolute = isAbsolute(call.path) ? resolvePath(call.path) : resolvePath(cwd, call.path);
+  const relativePath = relative(workspace.root, absolute) || ".";
+  const plan = symbolPlanOf(deps);
+  if (plan.status === "refused") {
+    return reject(`read: symbol "${call.symbol}" cannot be resolved from ${relativePath}: ${plan.reason}`);
+  }
+  const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  call.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const result = await retrieveExploration(
+      {
+        query: call.symbol,
+        ...(relativePath === "." ? {} : { scope: relativePath }),
+        ctx: {
+          workspace,
+          sessionId,
+          branchId,
+          callId: call.toolCallId,
+          role: plan.defaults.role,
+          modelProfile: plan.defaults.modelProfile,
+          authorizedScope: {
+            readRoots: [workspace.root],
+            allowedTools: [...plan.tools],
+            policyVersion: "read:symbol",
+          },
+          deadlineMs: READ_SELECTOR_DEADLINE_MS,
+          signal: controller.signal,
+        },
+      },
+      // The same structural port `explore` takes, with the index write off: this path reads an
+      // index that already exists or reports it missing.
+      { structural: plan.structural, lazyIndex: false },
+    );
+    if (result.outcome === "cancelled") {
+      return { status: "cancelled" };
+    }
+    const report = structuralReport(result);
+    if (report.status === "no-matches") {
+      return reject(`read: symbol "${call.symbol}" was not found in ${relativePath}`);
+    }
+    if (report.status !== "answered") {
+      const detail = report.detail === undefined ? "" : `: ${report.detail}`;
+      return reject(
+        `read: symbol "${call.symbol}" cannot be resolved from ${relativePath}: the structural ` +
+          `provider ${report.status}${detail}`,
+      );
+    }
+    const definition = definitionIn(result, relativePath);
+    if (definition === undefined) {
+      return reject(`read: symbol "${call.symbol}" was not found in ${relativePath}`);
+    }
+    // The graph's range, then the host's own read of it: exact current bytes, native notices.
+    const native = await createReadToolDefinition(cwd).execute(
+      call.toolCallId,
+      { path: call.path, offset: definition.startLine, limit: definition.endLine - definition.startLine + 1 },
+      call.signal,
+      undefined,
+      call.ctx as never,
+    );
+    const text = nativeText(native);
+    if (text === undefined) {
+      return reject(
+        `read: symbol "${call.symbol}" resolved to ${relativePath}:${String(definition.startLine)}-` +
+          `${String(definition.endLine)}, but the host returned no text for that range`,
+      );
+    }
+    return {
+      status: "resolved",
+      text,
+      details: {
+        selector: "symbol",
+        symbol: call.symbol,
+        relativePath,
+        startLine: definition.startLine,
+        endLine: definition.endLine,
+      },
+    };
+  } catch (error) {
+    if (aborted(call.signal)) {
+      return { status: "cancelled" };
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    return reject(
+      `read: symbol "${call.symbol}" could not be resolved from ${relativePath}: ${detail}`,
+    );
+  } finally {
+    call.signal?.removeEventListener("abort", abort);
+  }
+}
+
 /** The text of a native result, or `undefined` when it is not exactly one text block. */
 function nativeText(result: { readonly content?: unknown }): string | undefined {
   const content = result.content;
@@ -594,20 +1024,22 @@ async function plainReadAnnotation(
   deps: ReadReplacementDeps,
   call: {
     readonly toolCallId: string;
-    readonly input: ReadReplacementInput;
+    readonly path: string;
+    /** The 1-based line the returned bytes begin at; a unit claim only holds when it starts there. */
+    readonly offset: number | undefined;
     readonly signal: AbortSignal | undefined;
     readonly ctx: unknown;
     readonly text: string;
   },
 ): Promise<string | undefined> {
-  const startLine = Math.max(1, Math.floor(call.input.offset ?? 1));
+  const startLine = Math.max(1, Math.floor(call.offset ?? 1));
   const candidate: ReadCandidate | undefined = readCandidate(call.text);
   const opened = await openLookup(deps, {
     toolCallId: call.toolCallId,
     signal: call.signal,
     ctx: call.ctx,
-    path: call.input.path,
-    label: `the range of ${call.input.path}`,
+    path: call.path,
+    label: `the range of ${call.path}`,
     policyVersion: "read:augmentation",
   });
   if (opened.status !== "open") {
@@ -661,59 +1093,109 @@ async function plainReadAnnotation(
   }
 }
 
+/** The verified range a selector's details carries, when it carries one. */
+function rangeOf(details: ReadReplacementDetails): { readonly startLine?: number; readonly endLine?: number } {
+  const value = details as { readonly startLine?: unknown; readonly endLine?: unknown } | undefined;
+  return {
+    ...(typeof value?.startLine === "number" ? { startLine: value.startLine } : {}),
+    ...(typeof value?.endLine === "number" ? { endLine: value.endLine } : {}),
+  };
+}
+
+/** The host's own execute signature, so nothing here re-states its callback or result types. */
+type ReadExecute = NonNullable<
+  ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"]
+>;
+type ReadExecuteResult = Awaited<ReturnType<ReadExecute>>;
+
+/** One finished read: model-visible text, its target label and its structured details. */
+interface ReadOutcome {
+  /** What the model sees for this item, without a batch header. */
+  readonly text: string;
+  /** How this item's target reads in a header, for example `src/a.ts:5-7 (symbol "x")`. */
+  readonly label: string;
+  readonly details: ReadReplacementDetails;
+  /** The host's own result object, for a plain read that nothing was added to. */
+  readonly native?: ReadExecuteResult;
+  readonly structuredContent: ReadExecuteResult["structuredContent"];
+}
+
 /**
  * The replacement. Everything the host defines is inherited from its own definition; only the
- * parameter set (two added selectors) and the execution differ, and the native execution is what
- * answers a call that names neither selector.
+ * parameter set (three selectors and the batch form) and the execution differ, and the native
+ * execution is what answers a call that names a path and nothing else.
  */
 export function createReadReplacementTool(
   deps: ReadReplacementDeps,
 ): ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails> {
-  const execute: ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"] =
-    async (toolCallId, params, signal, onUpdate, ctx) => {
-      const selector = selectorOf(params);
-      if (selector.status === "rejected") {
-        throw new Error(selector.message);
-      }
-      if (selector.status === "none") {
-        const definition = createReadToolDefinition(cwdOf(ctx) ?? process.cwd());
-        const native = await definition.execute(
-          toolCallId,
-          {
-            path: params.path,
-            ...(params.offset === undefined ? {} : { offset: params.offset }),
-            ...(params.limit === undefined ? {} : { limit: params.limit }),
-          },
-          signal,
-          onUpdate,
-          ctx,
-        );
-        if (deps.augmentation?.() !== true) {
-          return native;
-        }
-        const text = nativeText(native);
-        if (text === undefined) {
-          return native;
-        }
-        const annotation = await plainReadAnnotation(deps, {
-          toolCallId,
-          input: params,
-          signal,
-          ctx,
-          text,
-        });
-        if (annotation === undefined) {
-          return native;
-        }
-        // The model-facing text gains one block; `structuredContent` and `details` stay native, so a
-        // programmatic caller sees exactly the bytes it saw before this arm existed.
-        return { ...native, content: [{ type: "text", text: appendAnnotation(text, annotation) }] };
-      }
-      const outcome = await resolveSelector(deps, {
+  /** One item, whichever form it asks for; the caller decides how it is framed. */
+  async function readOne(
+    toolCallId: string,
+    params: ReadBatchItem,
+    signal: AbortSignal | undefined,
+    onUpdate: Parameters<ReadExecute>[3],
+    ctx: Parameters<ReadExecute>[4],
+    /** Batch items carry no annotation: one block per call is the bound (S9, S17). */
+    annotate: boolean,
+  ): Promise<ReadOutcome> {
+    const selector = selectorOf(params);
+    if (selector.status === "rejected") {
+      throw new Error(selector.message);
+    }
+    if (selector.status === "none") {
+      const definition = createReadToolDefinition(cwdOf(ctx) ?? process.cwd());
+      const native = await definition.execute(
         toolCallId,
-        input: params,
-        kind: selector.kind,
-        value: selector.value,
+        {
+          path: params.path,
+          ...(params.offset === undefined ? {} : { offset: params.offset }),
+          ...(params.limit === undefined ? {} : { limit: params.limit }),
+        },
+        signal,
+        onUpdate,
+        ctx,
+      );
+      const text = nativeText(native);
+      const label = params.path;
+      const details = (native as { details?: ReadReplacementDetails }).details;
+      const untouched = {
+        text: text ?? "",
+        label,
+        details,
+        native,
+        structuredContent: native.structuredContent,
+      };
+      // Not exactly one text block — an image, or a result this arm has nothing to say about.
+      if (text === undefined || !annotate || deps.augmentation?.() !== true) {
+        return untouched;
+      }
+      const annotation = await plainReadAnnotation(deps, {
+        toolCallId,
+        path: params.path,
+        offset: params.offset,
+        signal,
+        ctx,
+        text,
+      });
+      if (annotation === undefined) {
+        return untouched;
+      }
+      // The model-facing text gains one block; `structuredContent` and `details` stay native, so a
+      // programmatic caller sees exactly the bytes it saw before this arm existed.
+      const annotated = appendAnnotation(text, annotation);
+      return {
+        text: annotated,
+        label,
+        details,
+        native: { ...native, content: [{ type: "text" as const, text: annotated }] },
+        structuredContent: native.structuredContent,
+      };
+    }
+    if (selector.kind === "symbol") {
+      const outcome = await resolveSymbol(deps, {
+        toolCallId,
+        path: params.path,
+        symbol: selector.value,
         signal,
         ctx,
       });
@@ -724,22 +1206,176 @@ export function createReadReplacementTool(
       if (outcome.status === "rejected") {
         throw new Error(outcome.message);
       }
-      const annotation =
-        deps.augmentation?.() === true
-          ? await selectorAnnotation(deps, { toolCallId, signal, ctx, path: params.path }, outcome.details)
-          : undefined;
       return {
-        content: [{ type: "text", text: appendAnnotation(outcome.text, annotation) }],
+        text: outcome.text,
+        label: symbolLabel(outcome.details),
         details: outcome.details,
-        // The native read's structured content is its text; a selector keeps that shape, and the
-        // annotation is model-facing addition only, so the verified bytes stay exactly as verified.
+        // The range's bytes are the verified answer; the header is model-facing only.
         structuredContent: outcome.text,
+      };
+    }
+    const outcome = await resolveSelector(deps, {
+      toolCallId,
+      path: params.path,
+      kind: selector.kind,
+      value: selector.value,
+      signal,
+      ctx,
+    });
+    if (outcome.status === "cancelled") {
+      throw new Error("Operation aborted");
+    }
+    if (outcome.status === "rejected") {
+      throw new Error(outcome.message);
+    }
+    const annotation =
+      annotate && deps.augmentation?.() === true
+        ? await selectorAnnotation(deps, { toolCallId, signal, ctx, path: params.path }, outcome.details)
+        : undefined;
+    return {
+      text: appendAnnotation(outcome.text, annotation),
+      label: `${params.path} (${outcome.details.selector} "${selector.value}")`,
+      details: outcome.details,
+      // The native read's structured content is its text; a selector keeps that shape, and the
+      // annotation is model-facing addition only, so the verified bytes stay exactly as verified.
+      structuredContent: outcome.text,
+    };
+  }
+
+  /** One item of a batch: a framed block, its size, and its own entry in `details`. */
+  async function readItem(
+    toolCallId: string,
+    item: ReadBatchItem,
+    index: number,
+    total: number,
+    signal: AbortSignal | undefined,
+    onUpdate: Parameters<ReadExecute>[3],
+    ctx: Parameters<ReadExecute>[4],
+  ): Promise<{ readonly block: string; readonly bytes: number; readonly details: ReadBatchItemDetails }> {
+    try {
+      const outcome = await readOne(toolCallId, item, signal, onUpdate, ctx, false);
+      const block = `${readBatchItemHeader(index, total, outcome.label)}\n${outcome.text}`;
+      const selector = selectorOf(item);
+      return {
+        block,
+        bytes: Buffer.byteLength(block, "utf8"),
+        details: {
+          path: item.path,
+          status: "read",
+          ...(selector.status === "selector"
+            ? { selector: selector.kind, value: selector.value, ...rangeOf(outcome.details) }
+            : {}),
+        },
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const block = readBatchItemError(index, total, item.path, message);
+      return {
+        block,
+        bytes: Buffer.byteLength(block, "utf8"),
+        details: { path: item.path, status: "error", error: message },
+      };
+    }
+  }
+
+  const execute: ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"] =
+    async (toolCallId, params, signal, onUpdate, ctx) => {
+      const batch = params.reads;
+      if (batch === undefined) {
+        if (params.path === undefined) {
+          // A call that carries a paging or selector field is the single-file form without its
+          // path, and the host's own text is what says so. A call carrying nothing is ambiguous
+          // between the two forms, and says which of them it may take.
+          const singleFile = SINGLE_FILE_FIELDS.some((field) => params[field] !== undefined);
+          throw new Error(singleFile ? readMissingPathMessage(params) : READ_BATCH_REQUIRED_MESSAGE);
+        }
+        const outcome = await readOne(
+          toolCallId,
+          {
+            path: params.path,
+            ...(params.offset === undefined ? {} : { offset: params.offset }),
+            ...(params.limit === undefined ? {} : { limit: params.limit }),
+            ...(params.section === undefined ? {} : { section: params.section }),
+            ...(params.key === undefined ? {} : { key: params.key }),
+            ...(params.symbol === undefined ? {} : { symbol: params.symbol }),
+          },
+          signal,
+          onUpdate,
+          ctx,
+          true,
+        );
+        if (outcome.native !== undefined) {
+          return outcome.native;
+        }
+        // A symbol result states the range it came from; a documentation or configuration span is
+        // the bytes the caller asked for, so it adds no line of its own.
+        const isSymbol =
+          outcome.details !== undefined && "selector" in outcome.details && outcome.details.selector === "symbol";
+        return {
+          content: [
+            { type: "text" as const, text: isSymbol ? `[read: ${outcome.label}]\n${outcome.text}` : outcome.text },
+          ],
+          details: outcome.details,
+          structuredContent: outcome.structuredContent,
+        };
+      }
+      if (params.path !== undefined) {
+        throw new Error(READ_BATCH_AND_PATH_MESSAGE);
+      }
+      // The single-file form's other fields cannot apply to a list, so a call carrying one is
+      // refused by name instead of returning the batch with the field silently dropped.
+      for (const field of SINGLE_FILE_FIELDS) {
+        if (params[field] !== undefined) {
+          throw new Error(readBatchFieldMessage(field));
+        }
+      }
+      if (batch.length === 0) {
+        throw new Error(READ_BATCH_EMPTY_MESSAGE);
+      }
+      if (batch.length > READ_BATCH_MAX_ITEMS) {
+        throw new Error(readBatchTooManyMessage());
+      }
+      const blocks: string[] = [];
+      const items: ReadBatchItemDetails[] = [];
+      let used = 0;
+      let omitted = 0;
+      for (const [position, item] of batch.entries()) {
+        if (signal?.aborted === true) {
+          throw new Error("Operation aborted");
+        }
+        const read = await readItem(toolCallId, item, position + 1, batch.length, signal, onUpdate, ctx);
+        // The budget bounds the whole call, and nothing is cut mid-item. An item that crosses it is
+        // omitted whole — but only after it was read: how many bytes come back is decided by the
+        // host's own truncation and by the selectors, so it cannot be known before the read, and
+        // the contract says so instead of promising a read that never happened. The first item is
+        // always returned, because that case is the plain read.
+        if (position > 0 && used + read.bytes > READ_BATCH_MAX_BYTES) {
+          omitted = batch.length - position;
+          for (const rest of batch.slice(position)) {
+            items.push({ path: rest.path, status: "not-read" });
+          }
+          break;
+        }
+        blocks.push(read.block);
+        items.push(read.details);
+        used += read.bytes + 2;
+      }
+      if (omitted > 0) {
+        blocks.push(readBatchBudgetNotice(batch.length - omitted, batch.length));
+      }
+      const text = blocks.join("\n\n");
+      return {
+        content: [{ type: "text", text }],
+        details: { items, omitted },
+        structuredContent: text,
       };
     };
 
   const definition = {
     ...nativeRead,
     description: `${nativeRead.description} ${READ_SELECTOR_DESCRIPTION_SUFFIX}`,
+    promptSnippet: READ_PROMPT_SNIPPET,
+    promptGuidelines: [...READ_PROMPT_GUIDELINES],
     parameters: ReadReplacementInputSchema,
     execute,
   };

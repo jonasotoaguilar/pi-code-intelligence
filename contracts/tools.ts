@@ -5,8 +5,9 @@ import { CaptureLevelSchema, CompletenessSchema, ExecutionOutcomeSchema } from "
 
 /**
  * Agent-facing tool schemas this package owns, derived from contracts/TOOL_CONTRACTS.md §2.
- * `explore` and `recall` are defined here; the native-compatible replacements belong to later
- * slices, and the native `bash` schema is never redefined.
+ * `explore`, `recall` and the `grep` replacement's published bounds are defined here; the host's
+ * `read` contract is inherited from its own definition, and the native `bash` schema is never
+ * redefined.
  */
 
 const strict = { additionalProperties: false } as const;
@@ -200,6 +201,209 @@ export function exploreToolSurface(knowledgeRetrieval: boolean): ExploreToolSurf
   return knowledgeRetrieval
     ? { description: EXPLORE_TOOL_DESCRIPTION_WITH_CONTENT, parameters: ExploreInputWithContentSchema }
     : { description: EXPLORE_TOOL_DESCRIPTION, parameters: ExploreInputSchema };
+}
+
+/* -------------------------------------------------------------------------- */
+/* grep: same-name replacement, additive structural context                   */
+/* -------------------------------------------------------------------------- */
+
+/** The host's own name: the model's habitual `grep` call is answered by this engine (S3). */
+export const GREP_TOOL_NAME = "grep";
+
+/** Matched lines above this bound reach no graph: the bound is what keeps the block bounded. */
+export const GREP_ENRICHMENT_MAX_HITS = 5;
+
+/** Matched symbols enriched per call; matches beyond it keep the plain answer only. */
+export const GREP_ENRICHMENT_MAX_SYMBOLS = 3;
+
+/** Callers shown per symbol; a graph answer is never printed unbounded. */
+export const GREP_ENRICHMENT_MAX_CALLERS = 3;
+
+/** Test references shown per symbol. */
+export const GREP_ENRICHMENT_MAX_TESTS = 2;
+
+/**
+ * The one sentence added to the host's own description: it states the rule the tool applies, so the
+ * bound is visible before a call is made and never discovered by trial.
+ */
+export const GREP_ENRICHMENT_DESCRIPTION_SUFFIX =
+  ` When \`pattern\` is one identifier and there are at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches, ` +
+  "each matched symbol also reports its definition, callers and referencing tests with line ranges; " +
+  "otherwise use `explore` for those.";
+
+/** Printed when a bound or a provider state keeps the answer at plain matches. */
+export const GREP_ENRICHMENT_SKIPPED_NOTE = "use `explore` for the definition, callers and tests of one symbol";
+
+/** The delimiters of the structural block, so it can never be read as part of the match list. */
+export const GREP_ENRICHMENT_BLOCK_START =
+  "[Structural context — delimited: definition, callers and tests per matched symbol]";
+export const GREP_ENRICHMENT_BLOCK_END = "[End structural context]";
+
+/** One identifier, and nothing else: only then is the pattern a symbol name a graph can resolve. */
+const GREP_IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** Whether a pattern names one identifier, the shape the structural block is bounded by. */
+export function isIdentifierShapedGrepPattern(pattern: string): boolean {
+  return GREP_IDENTIFIER_PATTERN.test(pattern);
+}
+
+/* -------------------------------------------------------------------------- */
+/* bash: the annotation of a literal search or read (T10)                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The literal commands a `bash` capture may be annotated for, as the classifier's own command word:
+ * a text search, a path search and a plain read. Every other command gets no block at all, and the
+ * classifier's verdict is the only thing consulted — no second parse of the command exists.
+ */
+export const BASH_SEARCH_COMMANDS = ["grep", "rg"] as const;
+export const BASH_PATH_SEARCH_COMMANDS = ["find", "fd"] as const;
+export const BASH_READ_COMMAND = "cat";
+/** Only in its `-n <range> <path>` form, which is a plain read of a range. */
+export const BASH_RANGED_READ_COMMAND = "sed";
+
+/** The whole annotation: this many lines and bytes, appended after the capture's own bytes. */
+export const BASH_ANNOTATION_MAX_LINES = 3;
+export const BASH_ANNOTATION_MAX_BYTES = 768;
+
+/** The deadline of the one graph query a `bash` call may make; cheap or not made at all. */
+export const BASH_ANNOTATION_DEADLINE_MS = 2_000;
+
+/**
+ * The tool that does each recognized job with structure (S10). Every line names the tool explicitly
+ * and says what it returns, so the addition is the instruction and never a second result.
+ */
+export const BASH_SEARCH_ALTERNATIVE =
+  "the `grep` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
+  "definition, callers and tests; `explore` answers who calls it and what a change breaks.";
+export const BASH_PATH_SEARCH_ALTERNATIVE =
+  "the native `find` and `ls` answer a path listing unchanged, and `explore` answers which file " +
+  "defines or references a symbol.";
+export const BASH_READ_ALTERNATIVE =
+  "the `read` tool returns the same bytes with `symbol`, `section` and `key` selectors and several " +
+  "files in one call; the graph lists no per-file symbols, so no range is guessed here.";
+export const BASH_RANGED_READ_ALTERNATIVE =
+  "the `read` tool returns exactly that range with `offset`/`limit` and the host's own notices, and " +
+  "resolves a whole definition with `symbol` when the name is known.";
+
+/**
+ * The one line a graph that cannot answer leaves behind: the alternative, named, and the explicit
+ * statement that no range was invented for it. A missing, unready or denied provider all land here.
+ */
+export function bashGraphSkippedLine(detail: string): string {
+  return `the structural provider ${detail}; use \`explore\` for the definition - no range was guessed.`;
+}
+
+/** The verified range line, printed only for an item the graph marked current. */
+export function bashDefinitionLine(input: {
+  readonly relativePath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly symbol?: string;
+}): string {
+  const name = input.symbol === undefined ? "" : ` (${input.symbol})`;
+  return `Definition (structural graph): ${input.relativePath}:${String(input.startLine)}-${String(input.endLine)}${name}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* the loadout seam: one line per tool that stays native (T4, S10, S12)        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What this seam may add, in bytes, over the three descriptions it rewrites. Arm P measured a
+ * global prompt block as zero calls plus the only lost cell, so the addition is counted: the three
+ * lines plus the space that joins each to the host's own words are {@link
+ * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most, and a test enforces the number.
+ */
+export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 420;
+
+/**
+ * `bash` is the host's snippet subject, not its description: "Execute bash commands (ls, grep,
+ * find, etc.)" teaches the anti-pattern. This line is the counterweight, one line, declarative.
+ *
+ * **It names no tool on purpose.** Any sentence that named one would be a claim about a set other
+ * extensions change after this package has spoken (`odd/tasks/tool-surface.md` L53): the *active*
+ * set can be narrowed at `session_start` or in another extension's `before_agent_start`, and a
+ * loadout can hide a declaration. So the sentence points at a capability class — "the dedicated file
+ * tools this session declares" — and at the shell commands those tools replace, which are commands,
+ * not tools. A sentence about no particular tool cannot name one that is absent.
+ *
+ * It belongs to the loadout seam, not to the owned definition, because the arm is resolved per
+ * session (`session_start`, reload) while the definition is built once at load: the seam is where the
+ * arm is known and re-read, so the sentence appears exactly while the arm is on and the tool is
+ * declared.
+ */
+export const BASH_DESCRIPTION_LINE =
+  "Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg.";
+
+/** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
+export const FIND_DESCRIPTION_LINE =
+  "Use it to locate files by name pattern; to search their contents use `grep`, which returns matching lines with file paths and line numbers.";
+
+/** The same for `ls`: a directory listing is not a content answer. */
+export const LS_DESCRIPTION_LINE =
+  "Use it to see a directory's entries; to search file contents use `grep`, which returns matching lines with file paths and line numbers.";
+
+/** The three tools, and the one line each gains. No other tool is rewritten by this seam. */
+export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({
+  bash: BASH_DESCRIPTION_LINE,
+  find: FIND_DESCRIPTION_LINE,
+  ls: LS_DESCRIPTION_LINE,
+});
+
+/**
+ * The tools each line names. A line is added only when all of them are declared: guidance that names
+ * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
+ * is absent is withheld rather than half-true.
+ *
+ * `bash` is deliberately absent: its line names no tool (`BASH_DESCRIPTION_LINE`), so it has no
+ * neighbour condition and no set can make it false. Only `find` and `ls` still name `grep`, and only
+ * those two carry a condition.
+ */
+export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  find: Object.freeze(["grep"]),
+  ls: Object.freeze(["grep"]),
+});
+
+/** One declaration as a `prepareLoadout` hook sees it: the name, and the host's own words. */
+export interface LoadoutDeclaration {
+  readonly name: string;
+  readonly description: string;
+}
+
+/**
+ * The `descriptions` change for one loadout: the host's own description with exactly one line
+ * appended, for each declared tool whose line names only declared tools and whose description does
+ * not already carry that line. Everything else is absent from the map, so the host keeps its own
+ * words byte for byte; an empty map means no change.
+ *
+ * The second condition is the replacement-mode case for `bash` (T18): the owned tool appends
+ * {@link LOADOUT_DESCRIPTION_LINES}' own constant to the host's description, so the seam must not
+ * append it again — one line, one constant, and the model reads it once.
+ */
+export function loadoutDescriptionChanges(
+  declared: readonly LoadoutDeclaration[],
+): Record<string, string> {
+  const names = new Set(declared.map((tool) => tool.name));
+  const changes: Record<string, string> = {};
+  for (const [name, line] of Object.entries(LOADOUT_DESCRIPTION_LINES)) {
+    if (!names.has(name)) {
+      continue;
+    }
+    const neighbors = LOADOUT_DESCRIPTION_NEIGHBORS[name] ?? [];
+    if (!neighbors.every((neighbor) => names.has(neighbor))) {
+      continue;
+    }
+    const tool = declared.find((candidate) => candidate.name === name);
+    if (tool === undefined) {
+      continue;
+    }
+    if (tool.description.includes(line)) {
+      continue;
+    }
+    changes[name] = `${tool.description} ${line}`;
+  }
+  return changes;
 }
 
 /* -------------------------------------------------------------------------- */

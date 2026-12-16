@@ -36,3 +36,52 @@ describe("enumeration questions widen the caps that cut a set answer", () => {
     assert.equal(widenForEnumeration("which files import the Context type", wider), wider);
   });
 });
+
+// `explore` owns what a pattern cannot express: callers, impact, flow and complete sets (S4). The
+// canonical structural question is "who calls X", and it asks for a set of callers even though it
+// contains no word from the enumeration list, so it was answered with the lookup caps and truncated.
+describe("relation questions ask for a set and widen the same caps", () => {
+  it("widens the caps for a who-calls question", () => {
+    const budgets = widenForEnumeration("who calls refreshSession", DEFAULT_EXPLORE_BUDGETS);
+    assert.ok(budgets.initialCandidates > DEFAULT_EXPLORE_BUDGETS.initialCandidates, "candidates");
+    assert.ok(budgets.perGroupLimit > DEFAULT_EXPLORE_BUDGETS.perGroupLimit, "perGroup");
+    assert.ok(budgets.maxItems > DEFAULT_EXPLORE_BUDGETS.maxItems, "maxItems");
+  });
+
+  it("widens for each relation shape a caller can ask for", () => {
+    for (const query of [
+      "who calls refreshSession",
+      "who uses the Context type",
+      "callers of createServer",
+      "what breaks if I change resolveIntent",
+      "what depends on the session store",
+      "what references DEFAULT_EXPLORE_BUDGETS",
+    ]) {
+      const budgets = widenForEnumeration(query, DEFAULT_EXPLORE_BUDGETS);
+      assert.ok(budgets.initialCandidates > DEFAULT_EXPLORE_BUDGETS.initialCandidates, `candidates: ${query}`);
+      assert.ok(budgets.perGroupLimit > DEFAULT_EXPLORE_BUDGETS.perGroupLimit, `perGroup: ${query}`);
+      assert.ok(budgets.maxItems > DEFAULT_EXPLORE_BUDGETS.maxItems, `maxItems: ${query}`);
+    }
+  });
+
+  it("leaves a single-symbol lookup narrow", () => {
+    for (const query of ["parseConfig", "refreshSession", "createServer", "lib/config.ts:42"]) {
+      assert.equal(widenForEnumeration(query, DEFAULT_EXPLORE_BUDGETS), DEFAULT_EXPLORE_BUDGETS, query);
+    }
+  });
+
+  it("widens every enumeration case exactly as before", () => {
+    for (const query of [
+      "which middleware files import the Context type",
+      "list every module that requires ./helpers",
+      "all callers of refreshSession",
+      "each module that re-exports Context",
+      "how many places call parseConfig",
+    ]) {
+      const budgets = widenForEnumeration(query, DEFAULT_EXPLORE_BUDGETS);
+      assert.equal(budgets.initialCandidates, 400, query);
+      assert.equal(budgets.perGroupLimit, 60, query);
+      assert.equal(budgets.maxItems, 120, query);
+    }
+  });
+});

@@ -11,6 +11,7 @@ import {
   createLiveDependencies,
   EXIT_ATTEMPT_CAP,
   EXIT_BUDGET_CAP,
+  EXIT_NO_CELLS,
   EXIT_REFUSED,
   main,
   runInterfaceBench,
@@ -382,7 +383,7 @@ test("the variant the host really declared is recorded as applied", async (t) =>
   assert.match(cell.variantEvidence, /read, grep/);
 });
 
-test("the launch carries the variant's extension and its probe tool, and nothing for I0", async (t) => {
+test("the launch carries the variant's extension and its carrier, and nothing for I0", async (t) => {
   const { deps, launches } = harness(happyRecords(callRecord("call-1", "read", { path: "src/pipeline/retry.ts" }), "x"));
   const plan = planFor(["unchanged-failing-test"], ["I0", "I1"]);
   await runInterfaceBench(optionsFor(t, plan), deps);
@@ -401,12 +402,35 @@ test("the launch carries the variant's extension and its probe tool, and nothing
     extensionsOf(described.launch.args).map((path) => path.split("/").pop()),
     ["interface-descriptions.ts"],
   );
-  // The first recorded run proved why the probe must stay out of the allowlist: an explicit
-  // `--tools` entry declares the tool to the model and overrides the variant's own
-  // `hiddenDeclarations`, so every I1 cell refused itself. The extension is loaded with `-e` either
-  // way, which is what makes its `prepareLoadout` hook run.
-  assert.equal(toolsOf(described.launch.args).includes(DESCRIPTION_PROBE_TOOL), false, "the probe tool must not be allowlisted: that would declare it to the model");
+  // The carrier must be allowlisted or the host never collects its `prepareLoadout` hook, and the
+  // declarations keep the host's own words. Keeping it out of the allowlist was the second
+  // recorded attempt's failure, not a fix: the twenty cells refused themselves for the opposite
+  // reason. Its own `hiddenDeclarations` keeps it out of the request.
+  assert.equal(toolsOf(described.launch.args).includes(DESCRIPTION_PROBE_TOOL), true, "the carrier is active, so the hook runs");
   assert.equal(toolsOf(described.launch.args).includes("read"), true, "the native surface stays the same");
+});
+
+test("a run that measured no cell exits with its own code instead of reporting success", async (t) => {
+  // The recorded failure: twenty I1 cells refused themselves and the process still exited 0, so a
+  // run that answered nothing was readable as a completed one.
+  const { deps } = harness(() => [systemMessage(NATIVE_DECLARATIONS), { type: "turn_start" }, SETTLED]);
+  const outDir = outDirFor(t);
+  const lines: string[] = [];
+  const errors: string[] = [];
+  const exitCode = await main(
+    ["--model", MODEL, "--variants", "I1", "--max-attempts", "20", "--budget-usd", "100", "--out", outDir],
+    {
+      env: APPROVED_ENV,
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => errors.push(line),
+    },
+  );
+
+  assert.equal(exitCode, EXIT_NO_CELLS);
+  const text = errors.join("\n");
+  assert.match(text, /measured no cell/);
+  assert.match(text, /`read` kept its own description/);
 });
 
 test("the live dependencies still own the fixture copy and the isolated agent directory", () => {

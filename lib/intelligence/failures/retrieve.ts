@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+
 import type { StaleLocation } from "../../../contracts/evidence.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { OutputRecord } from "../../output/adapters/records.ts";
@@ -11,7 +13,8 @@ import {
   type FailureCounts,
 } from "./derive.ts";
 import { workspaceRelative } from "./paths.ts";
-import { readSourceRange } from "../../workspace/source.ts";
+import { isDecodableText, readSourceRange } from "../../workspace/source.ts";
+import { isSensitiveFile } from "../../workspace/sensitive.ts";
 
 /**
  * E04 requirements 2-4: the bounded, authorized read of the exact current source of the failures the
@@ -30,7 +33,31 @@ import { readSourceRange } from "../../workspace/source.ts";
  * caught, and a file that was edited in place on the same line is not — the runner's code frame is
  * not used as expected text, because a frame may re-indent or truncate the line it prints. That is
  * the honest limit of deriving source from a capture, and it is stated rather than papered over.
+ *
+ * Two things are refused instead of being read out loud, and both use the existing `unresolved`
+ * channel — the same one a denied or outside-scope span already uses — so the block says what it
+ * did not retrieve and never hints at what the bytes hold: a path the sensitive-name policy names
+ * (`sensitive-path`, refused before the file is opened), and a range whose bytes are binary or not
+ * valid UTF-8 (`undecodable-source`, refused after the read).
  */
+
+/**
+ * How one unretrieved failure reads in the block: the reason first, the identity after it.
+ *
+ * The block bounds a line at `MAX_ANNOTATION_LINE_CHARS`, and a parameterized test title can be a
+ * paragraph, so an entry written identity-first loses its reason to the cut: the block then says a
+ * failure was not retrieved and not why, which is the part a reader cannot reconstruct. The title
+ * is what gives instead — the counters above already say which failures the comparison found.
+ */
+const UNRESOLVED_IDENTITY_CHARS = 100;
+
+function unresolvedEntry(identity: string, reason: string): string {
+  const title =
+    identity.length <= UNRESOLVED_IDENTITY_CHARS
+      ? identity
+      : `${identity.slice(0, UNRESOLVED_IDENTITY_CHARS - 1)}…`;
+  return `${reason} (${title})`;
+}
 
 /**
  * Spans one call may read, and the number the annotation block can carry: the block is the only
@@ -170,12 +197,18 @@ export async function retrieveFailures(
       break;
     }
     if (anchor.capturedPath === undefined || anchor.line === undefined) {
-      unresolved.push(`${anchor.identity}: the capture printed no source location for this failure`);
+      unresolved.push(unresolvedEntry(anchor.identity, "the capture printed no source location for this failure"));
       continue;
     }
     const placed = workspaceRelative(anchor.capturedPath, ctx.workspace.root);
     if (placed.status === "outside") {
-      unresolved.push(`${anchor.identity}: ${placed.detail}`);
+      unresolved.push(unresolvedEntry(anchor.identity, placed.detail));
+      continue;
+    }
+    // Refused before the read, in the shape a denied span already uses: a credential is never a
+    // failure's current source, and saying so needs no knowledge of what the file holds.
+    if (isSensitiveFile(basename(placed.relativePath))) {
+      unresolved.push(unresolvedEntry(anchor.identity, `sensitive-path: ${placed.relativePath}`));
       continue;
     }
 
@@ -188,6 +221,17 @@ export async function retrieveFailures(
     switch (read.status) {
       case "verified":
       case "partial":
+        // The bytes were decoded leniently to reach this point, so a range that carries a NUL byte
+        // or the replacement character is binary or undecodable and is refused instead of quoted.
+        if (!isDecodableText(read.text)) {
+          unresolved.push(
+            unresolvedEntry(
+              anchor.identity,
+              `undecodable-source: ${read.ref.relativePath}:${String(read.ref.startLine)}`,
+            ),
+          );
+          break;
+        }
         spans.push({
           identity: anchor.identity,
           change: anchor.change,
@@ -216,7 +260,7 @@ export async function retrieveFailures(
         });
         break;
       case "denied":
-        unresolved.push(`${anchor.identity}: ${read.reason}: ${read.detail}`);
+        unresolved.push(unresolvedEntry(anchor.identity, `${read.reason}: ${read.detail}`));
         break;
     }
   }

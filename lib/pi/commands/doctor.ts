@@ -116,6 +116,31 @@ export interface DoctorVisibilityState {
 /** Why the prefetch arm did or did not inject, for the operator reading one line. */
 export type DoctorPrefetchState = PrefetchOutcome;
 
+/**
+ * Whether the description seam can reach a request in this session (T4), and what carries it.
+ *
+ * The seam is a `prepareLoadout` hook, and the host collects hooks only from the tools its own tool
+ * selection (`--tools`/`--exclude-tools`) admits — a registered tool the selection does not name is
+ * filtered out of the definition registry before any loadout is computed. So "registered" is not
+ * "reachable", and a session whose selection admits no carrier runs the arm silently for nothing.
+ * `admitted` is that distinction, measured against the host's own inventory; `unknown` is a host
+ * that cannot report one, never a guess.
+ *
+ * Admission is still not the whole answer: a carrier the session deactivated (`setActiveTools`, the
+ * `/tools` switch) is in the registry and in no request. `active` is the second half, so the report
+ * states what the session will do rather than what is merely registered.
+ */
+export interface DoctorDescriptionLoadoutState {
+  /** `features.augmentation`, the arm that adds the line to `bash`, `find` and `ls`. */
+  enabled: boolean;
+  /** The tool names that can carry the hook, in registration order: owned tools first. */
+  carriers: readonly string[];
+  /** Which of them the host's tool selection admits; `unknown` when it cannot be read. */
+  admitted: readonly string[] | "unknown";
+  /** Which of them this session declares (the active tool set); `unknown` when it cannot be read. */
+  active: readonly string[] | "unknown";
+}
+
 export interface DoctorReport {
   version: string;
   capabilities: HostCapabilities;
@@ -131,6 +156,8 @@ export interface DoctorReport {
   visibility?: DoctorVisibilityState;
   /** The newest prefetch decision of this session (E03). */
   prefetch?: DoctorPrefetchState;
+  /** Whether the loadout description seam can reach a request, and what carries it (T4). */
+  descriptionLoadout?: DoctorDescriptionLoadoutState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -149,6 +176,8 @@ export interface DoctorDeps {
   visibility?(): DoctorVisibilityState | undefined;
   /** Optional: the newest prefetch decision of this session, when the prompt hook observed one. */
   prefetch?(): DoctorPrefetchState | undefined;
+  /** Optional: whether the description seam is reachable in this session, and what carries it. */
+  descriptionLoadout?(): DoctorDescriptionLoadoutState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
 }
@@ -325,6 +354,48 @@ function visibilityLine(visibility: DoctorVisibilityState): string {
 /** A report line is one line: a provider's own message is clipped rather than wrapped. */
 const MAX_PREFETCH_LINE_CHARS = 200;
 
+/**
+ * One line for the description seam (T4), in one of five states: `off`, `unknown`, `on`, `inactive`
+ * and `inert`.
+ *
+ * `inert` is the state the recorded defect kept rediscovering: the arm is on, everything is
+ * configured, and no request carries a line because the host filtered the carrier out of its tool
+ * registry. It names the two invocations that were measured on the real host rather than saying
+ * "configure the carrier".
+ *
+ * `inactive` is the same silence with a different cause: the host admitted the carrier, and the
+ * session then deactivated it, so it is registered, in the inventory, and in no request. Reporting
+ * `on` there — which is what reading the registry alone does — tells the operator a line the model
+ * never receives.
+ */
+function descriptionLoadoutLine(state: DoctorDescriptionLoadoutState): string {
+  if (!state.enabled) {
+    return "loadout descriptions: off (features.augmentation is off; no line is added)";
+  }
+  if (state.admitted === "unknown") {
+    return "loadout descriptions: unknown (the host did not report its tool inventory, so admission cannot be checked)";
+  }
+  if (state.active === "unknown") {
+    return "loadout descriptions: unknown (the host did not report its active tool set, so the session's declarations cannot be read)";
+  }
+  const carried = state.active.filter((name) => state.admitted.includes(name));
+  if (carried.length > 0) {
+    return `loadout descriptions: on (carried by ${carried.join(", ")})`;
+  }
+  if (state.admitted.length > 0) {
+    return (
+      `loadout descriptions: inactive (${state.admitted.join(" and ")} ${state.admitted.length === 1 ? "is" : "are"} ` +
+      `registered and admitted, and this session does not declare ${state.admitted.length === 1 ? "it" : "them"}; ` +
+      `re-activate ${state.admitted.length === 1 ? "it" : "them"} in this session's tool selection to carry the line)`
+    );
+  }
+  const first = state.carriers[0] ?? "surface_descriptions";
+  return (
+    `loadout descriptions: inert (the host's tool selection does not admit ${state.carriers.join(" or ")}; ` +
+    `add it with --tools "…,${first}" or -t "+${first}")`
+  );
+}
+
 function prefetchLine(config: Config, prefetch: DoctorPrefetchState | undefined): string {
   if (!config.prompts.enabled) {
     return "prefetch: off (prompts.enabled is off; no prompt hook is registered)";
@@ -365,6 +436,7 @@ export function formatDoctorReport({
   compat,
   visibility,
   prefetch,
+  descriptionLoadout,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -392,6 +464,11 @@ export function formatDoctorReport({
   }
   if (compat !== undefined) {
     lines.push(...compatLines(compat));
+  }
+  // Beside the ownership lines: this is about the same question — what the model is really told —
+  // and it is the one place an operator can see that the arm is on but unreachable.
+  if (descriptionLoadout !== undefined) {
+    lines.push(descriptionLoadoutLine(descriptionLoadout));
   }
   // No configuration gate: the observer records whether or not an arm is on, so its line is the
   // only place an operator can see that the claim machinery is live.
@@ -443,6 +520,7 @@ interface SafeReport {
   compat?: CompatibilityReport;
   visibility?: DoctorVisibilityState;
   prefetch?: DoctorPrefetchState;
+  descriptionLoadout?: DoctorDescriptionLoadoutState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -500,6 +578,12 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     prefetch = undefined;
   }
+  let descriptionLoadout: DoctorDescriptionLoadoutState | undefined;
+  try {
+    descriptionLoadout = deps.descriptionLoadout?.();
+  } catch {
+    descriptionLoadout = undefined;
+  }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
@@ -510,6 +594,7 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(compat === undefined ? {} : { compat }),
     ...(visibility === undefined ? {} : { visibility }),
     ...(prefetch === undefined ? {} : { prefetch }),
+    ...(descriptionLoadout === undefined ? {} : { descriptionLoadout }),
   };
 }
 

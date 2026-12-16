@@ -8,7 +8,15 @@
  *
  * A nested `.gitignore` is not parsed: doing so needs a matcher dependency this item may not add,
  * and every rule that does apply is listed here instead of being inferred from the shell tooling.
+ *
+ * The sensitive-name rule is not this module's own: it lives in `lib/workspace/sensitive.ts`,
+ * because discovery is not the only caller that has to refuse a secret by name. It is re-exported
+ * from here unchanged, so this module's published surface is what it always was.
  */
+
+import { isSensitiveFile } from "../../workspace/sensitive.ts";
+
+export { isSensitiveFile };
 
 const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
   ".git",
@@ -59,20 +67,6 @@ const IGNORED_FILE_NAMES: ReadonlySet<string> = new Set([
 
 const IGNORED_FILE_SUFFIXES: readonly string[] = [".min.js", ".min.css", ".map", ".snap"];
 
-const SENSITIVE_FILE_NAMES: ReadonlySet<string> = new Set([
-  ".npmrc",
-  ".netrc",
-  ".pgpass",
-  ".git-credentials",
-  ".dockercfg",
-  "id_rsa",
-  "id_dsa",
-  "id_ecdsa",
-  "id_ed25519",
-]);
-
-const SENSITIVE_EXTENSIONS: readonly string[] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
-
 export function isIgnoredDirectory(name: string): boolean {
   return IGNORED_DIRECTORIES.has(name);
 }
@@ -88,18 +82,6 @@ export function isIgnoredFile(name: string): boolean {
     return true;
   }
   return IGNORED_FILE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
-}
-
-/** Secrets never enter discovery, whatever their extension. */
-export function isSensitiveFile(name: string): boolean {
-  const lower = name.toLowerCase();
-  if (lower.startsWith(".env") || lower.startsWith("credentials") || lower.startsWith("secrets.")) {
-    return true;
-  }
-  if (SENSITIVE_FILE_NAMES.has(lower) || lower.endsWith(".pub")) {
-    return SENSITIVE_FILE_NAMES.has(lower.replace(/\.pub$/, ""));
-  }
-  return SENSITIVE_EXTENSIONS.some((extension) => lower.endsWith(extension));
 }
 
 /** A directory walk skips this entry before it ever reads it. */

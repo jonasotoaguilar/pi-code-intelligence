@@ -8,6 +8,7 @@ import {
 } from "../../../../benchmarks/interface/plan.ts";
 import { PROMPTS, promptById } from "../../../../benchmarks/interface/prompts.ts";
 import {
+  DESCRIPTION_PROBE_TOOL,
   DESCRIPTION_REWRITES,
   RUNNABLE_VARIANTS,
   VARIANTS,
@@ -51,7 +52,7 @@ test("I1 rewrites descriptions only, through the observed prepareLoadout seam", 
   }
 });
 
-test("a variant's launch additions are its extension alone, and nothing for I0", () => {
+test("a variant's launch additions are its extension and its carrier, and nothing for I0", () => {
   const native = variantLaunch(variantById("I0"), "/repo");
   assert.deepEqual(native, { extensions: [], tools: [] });
 
@@ -59,10 +60,12 @@ test("a variant's launch additions are its extension alone, and nothing for I0",
   assert.deepEqual(described.extensions, [
     "/repo/benchmarks/interface/extensions/interface-descriptions.ts",
   ]);
-  // Allowlisting the probe tool is what made the first recorded run unusable: the allowlist entry
-  // declared it to the model over the variant's own `hiddenDeclarations`, so all twenty I1 cells
-  // refused themselves. Loading the extension alone still runs its `prepareLoadout` hook.
-  assert.deepEqual(described.tools, [], "the probe tool is never allowlisted");
+  // The hook only runs for an *active* tool: with the carrier out of the allowlist the host never
+  // calls `prepareLoadout` and the declarations keep the host's own words (observed on Pi 1.8.0,
+  // both in the second recorded attempt and in `tests/unit/benchmarks/interface/surface.test.ts`).
+  // Allowlisting it is safe because the variant's own `hiddenDeclarations` keeps it out of the
+  // request — which is where the model reads the tool set, not the transcript.
+  assert.deepEqual(described.tools, [DESCRIPTION_PROBE_TOOL], "the carrier is active, so its hook runs");
 
   assert.throws(() => variantLaunch(variantById("I2"), "/repo"), /is refused and cannot be launched/);
 });
@@ -90,11 +93,29 @@ test("a description variant is confirmed from the declarations, never assumed", 
   assert.equal(undeclared.applied, false);
   assert.match(undeclared.evidence, /was not declared/);
 
-  const leaked = verifyVariantApplication(described, [
+  // The transcript records the active set, hidden declarations included (`types.d.ts`), so a
+  // carrier listed there is expected; the request omits it, which the surface capture proves.
+  const carrierRecorded = verifyVariantApplication(described, [
     ...declarations,
-    { name: "interface_descriptions", description: "must stay hidden" },
+    { name: DESCRIPTION_PROBE_TOOL, description: "the transcript still declares the active set" },
   ]);
-  assert.equal(leaked.applied, false, "a declared probe tool means the extension did not hide it");
+  assert.equal(carrierRecorded.applied, true, carrierRecorded.evidence);
+
+  const unhidden = verifyVariantApplication(
+    {
+      ...described,
+      application: {
+        kind: "description-rewrite",
+        extension: "benchmarks/interface/extensions/interface-descriptions.ts",
+        probeTool: DESCRIPTION_PROBE_TOOL,
+        rewrites: DESCRIPTION_REWRITES,
+        hiddenDeclarations: [],
+      },
+    },
+    declarations,
+  );
+  assert.equal(unhidden.applied, false, "a carrier the variant does not hide would reach the model");
+  assert.match(unhidden.evidence, /does not hide its carrier/);
 
   const silent = verifyVariantApplication(described, []);
   assert.equal(silent.applied, false, "no declaration means no confirmation");
