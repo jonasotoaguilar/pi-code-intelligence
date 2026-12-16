@@ -46,13 +46,16 @@ describe("the loadout description text", () => {
     }
   });
 
-  test("the bash line names the shell commands it discourages and no tool", () => {
+  test("the bash line is imperative, names read, grep and edit, and the shell commands it discourages", () => {
     for (const command of ["cat", "sed", "rg"]) {
       assert.ok(new RegExp(`\\b${command}\\b`).test(BASH_DESCRIPTION_LINE), `the shell command ${command} is named`);
     }
-    // A sentence that names no tool cannot go stale when another extension changes the active set.
-    for (const tool of ["read", "grep", "edit", "find", "ls", "write", "explore"]) {
-      assert.ok(!new RegExp(`\\b${tool}\\b`, "i").test(BASH_DESCRIPTION_LINE), `no tool is named: ${tool}`);
+    assert.match(BASH_DESCRIPTION_LINE, /^Use /, "the line stays an imperative, not a preference");
+    for (const tool of ["read", "grep", "edit"]) {
+      assert.ok(new RegExp(`\\b${tool}\\b`, "i").test(BASH_DESCRIPTION_LINE), `the replacement tool ${tool} is named`);
+    }
+    for (const tool of ["find", "ls", "write", "explore", "recall"]) {
+      assert.ok(!new RegExp(`\\b${tool}\\b`, "i").test(BASH_DESCRIPTION_LINE), `no other tool is named: ${tool}`);
     }
   });
 
@@ -117,20 +120,22 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     assert.deepEqual(Object.keys(changes).sort(), ["bash", "find", "ls"]);
   });
 
-  test("find and ls wait for grep; bash needs no neighbor because its line names no tool", () => {
+  test("every line waits for the tools it names: find and ls for grep, bash for read, grep and edit", () => {
     const bashLine = `HOST WORDS for bash. Output is truncated. ${BASH_DESCRIPTION_LINE}`;
-    // `grep` is not declared: no find/ls line may name it. bash names nothing, so it keeps its line.
-    assert.deepEqual(loadoutDescriptionChanges(["bash", "read", "edit"].map(hostDeclaration)), { bash: bashLine });
-    // `read` missing changes nothing for bash: the line depends on no declared tool.
-    const noRead = loadoutDescriptionChanges(["bash", "grep", "edit", "find", "ls"].map(hostDeclaration));
-    assert.equal(noRead["bash"], bashLine);
-    assert.ok(noRead["find"] !== undefined, "find still names grep, which is declared");
+    const all = ["bash", "read", "grep", "edit", "find", "ls"].map(hostDeclaration);
+    assert.equal(loadoutDescriptionChanges(all)["bash"], bashLine, "all three declared: the line appears");
+    // Missing any one of the three: the guidance would name a tool the session does not have.
+    for (const missing of ["read", "grep", "edit"]) {
+      const declared = all.filter((entry) => entry.name !== missing);
+      const changes = loadoutDescriptionChanges(declared);
+      assert.equal(changes["bash"], undefined, `no bash line without ${missing}`);
+    }
     // An empty declaration set is the arm-off case: nothing is produced at all.
     assert.deepEqual(loadoutDescriptionChanges([]), {});
   });
 
   test("the dependency map is the reason a line is withheld, and a line already present is the other", () => {
-    assert.equal(LOADOUT_DESCRIPTION_NEIGHBORS["bash"], undefined, "bash names no tool, so it depends on none");
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["bash"] ?? [])], ["read", "grep", "edit"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["find"] ?? [])], ["grep"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["ls"] ?? [])], ["grep"]);
   });

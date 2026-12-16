@@ -1,0 +1,26 @@
+{
+  "old": "ContextIdFactory",
+  "new": "ScopeIdRegistry",
+  "targets": {
+    "packages/core/helpers/context-id-factory.ts": 3,
+    "packages/core/middleware/middleware-module.ts": 2,
+    "packages/core/router/router-explorer.ts": 2,
+    "packages/core/test/nest-application-context.spec.ts": 8,
+    "packages/microservices/listeners-controller.ts": 2,
+    "packages/websockets/web-sockets-controller.ts": 2
+  },
+  "decoys": [
+    "integration/injector/e2e/optional-failing-dependency.spec.ts",
+    "integration/injector/e2e/request-scope-bubbling.spec.ts",
+    "integration/injector/e2e/request-scoped-forward-ref.spec.ts",
+    "integration/scopes/e2e/class-provider-hosts.spec.ts",
+    "integration/scopes/e2e/durable-circular-dependency.spec.ts",
+    "integration/scopes/e2e/durable-cross-module-forward-ref.spec.ts",
+    "integration/scopes/e2e/durable-forward-ref.spec.ts",
+    "integration/scopes/e2e/durable-providers.spec.ts",
+    "integration/scopes/e2e/durable-request-payload.spec.ts",
+    "integration/scopes/e2e/durable-transient.spec.ts",
+    "integration/scopes/e2e/existing-transient-provider.spec.ts",
+    "integration/websockets/e2e/scoped-disconnect-context.spec.ts"
+  ]
+}

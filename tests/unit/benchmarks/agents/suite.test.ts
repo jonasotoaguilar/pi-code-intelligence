@@ -13,6 +13,7 @@ import {
 	featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
 import { NON_CODE_TASKS } from "../../../../benchmarks/agents/corpus/non-code/tasks.ts";
+import { REPO_TASKS } from "../../../../benchmarks/agents/corpus/repos/tasks.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
 import { SUITES, buildPlan, formatPlan } from "../../../../benchmarks/agents/plan.ts";
 import { main, runPilot, type PilotDependencies, type PilotOptions } from "../../../../benchmarks/agents/runner.ts";
@@ -102,7 +103,7 @@ function firstTask(tasks: readonly AgentTask[]): AgentTask {
 /* -------------------------------------------------------------------------- */
 
 test("the registry is data: each suite keeps its own tasks and arms", () => {
-  assert.deepEqual(Object.keys(SUITES).sort(), ["agents", "non-code", "repos"]);
+  assert.deepEqual(Object.keys(SUITES).sort(), ["agents", "arch", "hard", "headroom", "non-code", "repos", "scale"]);
   assert.equal(SUITES.agents.tasks, TASKS);
   assert.equal(SUITES.agents.arms, ARMS);
   assert.equal(SUITES["non-code"].tasks, NON_CODE_TASKS);
@@ -214,6 +215,211 @@ test("--arms narrows the plan to the arms asked for, and never widens it", async
   });
   assert.equal(unknown, 2, "an unknown arm is refused instead of skipped");
   assert.match(refused.join("\n"), /unknown arm K9 for suite "non-code"; known: K0, K1, K2, K3/);
+});
+
+test("the replacement arm is selected by its own id and planned as itself, never as arm A", async () => {
+  const lines: string[] = [];
+  const fake = harness();
+  const exitCode = await main(["--dry-run", "--suite", "repos", "--arms", "R", "--model", MODEL], {
+    env: {},
+    deps: fake.deps,
+    write: (line) => lines.push(line),
+    writeError: (line) => lines.push(line),
+  });
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(
+    printed.includes(`Repository pilot plan: ${REPO_TASKS.length} tasks x 1 arms = ${REPO_TASKS.length} cells`),
+    printed,
+  );
+  assert.ok(printed.includes("arm R (replacement-surface)"), printed);
+  assert.equal(printed.includes("arm A"), false, "the narrowed plan plans no other arm");
+  assert.equal(fake.launches.length, 0, "a dry run launches nothing");
+});
+
+test("the new mechanism arms are selectable on arch and repos while default plans keep their counts", async () => {
+  const lines: string[] = [];
+  const fake = harness();
+  const exitCode = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,R,U,W,UW,F", "--repetitions", "2", "--model", MODEL],
+    {
+      env: {},
+      deps: fake.deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(printed.includes("8 tasks x 6 arms x 2 repetitions = 96 cells, one run per cell"), printed);
+  for (const label of ["arm U", "arm W", "arm UW", "arm F"]) {
+    assert.ok(printed.includes(label), `${label} is planned: ${printed}`);
+  }
+  assert.equal(fake.launches.length, 0, "a dry run launches nothing");
+
+  const defaultArch: string[] = [];
+  const archExit = await main(["--dry-run", "--suite", "arch", "--model", MODEL], {
+    env: {},
+    deps: harness().deps,
+    write: (line) => defaultArch.push(line),
+    writeError: (line) => defaultArch.push(line),
+  });
+  assert.equal(archExit, 0, defaultArch.join("\n"));
+  assert.ok(
+    defaultArch.join("\n").includes("8 tasks x 3 arms = 24 cells"),
+    "the default arch plan keeps its twenty-four cells",
+  );
+
+  const defaultRepos: string[] = [];
+  const reposExit = await main(["--dry-run", "--suite", "repos", "--model", MODEL], {
+    env: {},
+    deps: harness().deps,
+    write: (line) => defaultRepos.push(line),
+    writeError: (line) => defaultRepos.push(line),
+  });
+  assert.equal(reposExit, 0, defaultRepos.join("\n"));
+  assert.ok(
+    defaultRepos.join("\n").includes(`${REPO_TASKS.length} tasks x 4 arms = ${REPO_TASKS.length * 4} cells`),
+    "the default repos plan keeps its fifty-two cells",
+  );
+
+  const repoArmLines: string[] = [];
+  const repoArmExit = await main(
+    ["--dry-run", "--suite", "repos", "--arms", "U,F", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => repoArmLines.push(line),
+      writeError: (line) => repoArmLines.push(line),
+    },
+  );
+  const repoPrinted = repoArmLines.join("\n");
+  assert.equal(repoArmExit, 0, repoPrinted);
+  assert.ok(
+    repoPrinted.includes(`${REPO_TASKS.length} tasks x 2 arms = ${REPO_TASKS.length * 2} cells`),
+    repoPrinted,
+  );
+  assert.ok(repoPrinted.includes("arm U (unified-search)"), repoPrinted);
+  assert.ok(repoPrinted.includes("arm F (replacement-find-alias)"), repoPrinted);
+
+  const nudgeLines: string[] = [];
+  const nudgeExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,W,UW,N", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => nudgeLines.push(line),
+      writeError: (line) => nudgeLines.push(line),
+    },
+  );
+  const nudgePrinted = nudgeLines.join("\n");
+  assert.equal(nudgeExit, 0, nudgePrinted);
+  assert.ok(
+    nudgePrinted.includes("8 tasks x 5 arms x 3 repetitions = 120 cells, one run per cell"),
+    nudgePrinted,
+  );
+  assert.ok(nudgePrinted.includes("arm N (unified-search-drift-nudge)"), nudgePrinted);
+
+  const interceptLines: string[] = [];
+  const interceptExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,I", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => interceptLines.push(line),
+      writeError: (line) => interceptLines.push(line),
+    },
+  );
+  const interceptPrinted = interceptLines.join("\n");
+  assert.equal(interceptExit, 0, interceptPrinted);
+  assert.ok(
+    interceptPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
+    interceptPrinted,
+  );
+  assert.ok(interceptPrinted.includes("arm I (native-interception)"), interceptPrinted);
+  assert.ok(interceptPrinted.includes("arm A (native-pi)"), interceptPrinted);
+  assert.ok(interceptPrinted.includes("arm U (unified-search)"), interceptPrinted);
+
+  const dsLines: string[] = [];
+  const dsExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,DS", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => dsLines.push(line),
+      writeError: (line) => dsLines.push(line),
+    },
+  );
+  const dsPrinted = dsLines.join("\n");
+  assert.equal(dsExit, 0, dsPrinted);
+  assert.ok(
+    dsPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
+    dsPrinted,
+  );
+  assert.ok(dsPrinted.includes("arm DS (deepseek-controls)"), dsPrinted);
+  assert.ok(dsPrinted.includes("arm U (unified-search)"), dsPrinted);
+  assert.ok(dsPrinted.includes("arm A (native-pi)"), dsPrinted);
+
+  const exLines: string[] = [];
+  const exExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,EX", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => exLines.push(line),
+      writeError: (line) => exLines.push(line),
+    },
+  );
+  const exPrinted = exLines.join("\n");
+  assert.equal(exExit, 0, exPrinted);
+  assert.ok(
+    exPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
+    exPrinted,
+  );
+  assert.ok(exPrinted.includes("arm EX (mode-examples)"), exPrinted);
+  assert.ok(exPrinted.includes("arm U (unified-search)"), exPrinted);
+  assert.ok(exPrinted.includes("arm A (native-pi)"), exPrinted);
+
+  const guardLines: string[] = [];
+  const guardExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,G", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => guardLines.push(line),
+      writeError: (line) => guardLines.push(line),
+    },
+  );
+  const guardPrinted = guardLines.join("\n");
+  assert.equal(guardExit, 0, guardPrinted);
+  assert.ok(
+    guardPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
+    guardPrinted,
+  );
+  assert.ok(guardPrinted.includes("arm G (context-guard)"), guardPrinted);
+  assert.ok(guardPrinted.includes("arm U (unified-search)"), guardPrinted);
+  assert.ok(guardPrinted.includes("arm A (native-pi)"), guardPrinted);
+
+  const routingLines: string[] = [];
+  const routingExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,AR,V", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => routingLines.push(line),
+      writeError: (line) => routingLines.push(line),
+    },
+  );
+  const routingPrinted = routingLines.join("\n");
+  assert.equal(routingExit, 0, routingPrinted);
+  assert.ok(
+    routingPrinted.includes("8 tasks x 4 arms x 3 repetitions = 96 cells, one run per cell"),
+    routingPrinted,
+  );
+  assert.ok(routingPrinted.includes("arm AR (unified-search-routing)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm V (workflow-contract)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm U (unified-search)"), routingPrinted);
+  assert.ok(routingPrinted.includes("arm A (native-pi)"), routingPrinted);
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {

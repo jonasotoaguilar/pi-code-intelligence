@@ -1,7 +1,20 @@
-import { ARMS, K_ARM_REFUSALS, MEASURABLE_K_ARMS, PROMPT_ARMS, armById } from "./arms.ts";
+import {
+  ARMS,
+  K_ARM_REFUSALS,
+  MEASURABLE_K_ARMS,
+  PROMPT_ARMS,
+  REPLACEMENT_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  armById,
+} from "./arms.ts";
+import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
+import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
+import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
+import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
 
 /**
@@ -20,6 +33,12 @@ export interface PilotSuite {
   readonly name: SuiteName;
   readonly tasks: readonly AgentTask[];
   readonly arms: readonly ArmDefinition[];
+  /**
+   * Extra arms `--arms` may select without changing this suite's default plan. Kept separate so
+   * the new mechanism arms are runnable on `arch`/`repos` while every default cell count stays
+   * exactly what was recorded.
+   */
+  readonly selectableArms?: readonly ArmDefinition[];
   /** First line of the printed plan; the `agents` value is the one recorded B03 runs used. */
   readonly planLabel: string;
 }
@@ -40,14 +59,48 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     name: "repos",
     planLabel: "Repository pilot plan",
     tasks: REPO_TASKS,
-    // Bare Pi against bare Pi plus this package: the comparison the owner asked for.
-    arms: [armById("A"), armById("C"), ...PROMPT_ARMS],
+    // Bare Pi, bare Pi plus this package, the shipped-guidance arm, and the same-name replacement
+    // arm: the comparison the owner asked for, plus whether replacing beats adding.
+    arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
+  },
+  headroom: {
+    name: "headroom",
+    planLabel: "Headroom pilot plan",
+    tasks: HEADROOM_TASKS,
+    // The three arms this corpus needs and no more: bare Pi as the baseline, this package adding its
+    // own tools, and the same-name surface (`R`) answering the host's own names. Without `R` a cell
+    // cannot say whether replacing beats adding, which is the hypothesis the corpus is for.
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+  },
+  scale: {
+    name: "scale",
+    planLabel: "Scale pilot plan",
+    tasks: SCALE_TASKS,
+    // Same three arms as headroom: bare Pi, adding explore, and the same-name replacement surface.
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+  },
+  arch: {
+    name: "arch",
+    planLabel: "Architecture pilot plan",
+    tasks: ARCH_TASKS,
+    // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
+    // replacement surface: the three cells an architecture discovery task compares.
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
+  },
+  hard: {
+    name: "hard",
+    planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
+    tasks: HARD_TASKS,
+    arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
+    selectableArms: SEARCH_WORKFLOW_ARMS,
   },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch", "hard"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {
@@ -62,23 +115,62 @@ export interface BuildPlanInput {
   readonly thinking?: string;
   /** Defaults to the `agents` suite, so a plan built without one keeps its old heading. */
   readonly suite?: SuiteName;
+  /** Cells per task x arm pair, `0` through `n - 1`; defaults to {@link DEFAULT_REPETITIONS}. */
+  readonly repetitions?: number;
+  /** Seed recorded with the plan and used by the paired report bootstrap. */
+  readonly seed?: number;
+}
+
+/** The pre-registered arm-order rule: task `i`, repetition `r` starts at `(i + r) mod arms.length`. */
+export const COUNTERBALANCE_RULE = "(taskIndex + repetition) % arms.length";
+
+/** Cells per task x arm pair when no `--repetitions` is given: every recorded plan so far. */
+export const DEFAULT_REPETITIONS = 1;
+
+/**
+ * The repetition cap. One repetition is a full paid suite, so the flag multiplies the bill: at ten,
+ * the largest suite is 640 cells. A larger value cannot be a plan — a paired read needs a handful of
+ * repetitions and every extra one is paid again — so it is refused instead of being rounded or
+ * trimmed.
+ */
+export const MAX_REPETITIONS = 10;
+
+/** Why a repetition count is not a plan, or `undefined` when it is one. */
+export function repetitionsRefusal(value: number): string | undefined {
+  if (!Number.isInteger(value) || value < DEFAULT_REPETITIONS) {
+    return `--repetitions must be a positive integer (got ${String(value)}); a plan has at least one repetition`;
+  }
+  if (value > MAX_REPETITIONS) {
+    return `--repetitions is capped at ${MAX_REPETITIONS} (got ${value}): each repetition is a full paid suite, and more than ${MAX_REPETITIONS} is an accident, not a plan`;
+  }
+  return undefined;
 }
 
 /**
- * One cell per task and arm pair, with the arm order rotated per task: task `i` starts at arm
- * `i mod arms.length`. Every task still sees every arm exactly once; the rotation only
- * counterbalances which arm runs first.
+ * One cell per task, arm and repetition, with the arm order rotated per `(taskId, repetition)`:
+ * task `i` repetition `r` starts at arm `(i + r) mod arms.length`. Every task still sees every arm
+ * exactly once per repetition; the rotation only counterbalances which arm runs first, and at one
+ * repetition (`r = 0`) it is the original per-task schedule. Repetitions are grouped inside each
+ * task, in index order, so repetition `k` of every arm sits in one block and the pairs are readable
+ * down the plan.
  */
 export function buildPlan(input: BuildPlanInput): RunPlan {
+  const repetitions = input.repetitions ?? DEFAULT_REPETITIONS;
+  const refusal = repetitionsRefusal(repetitions);
+  if (refusal !== undefined) {
+    throw new Error(refusal);
+  }
   const cells: PlannedCell[] = [];
   for (const [index, task] of input.tasks.entries()) {
-    const rotation = input.arms.length === 0 ? 0 : index % input.arms.length;
-    for (let order = 0; order < input.arms.length; order += 1) {
-      const arm = input.arms[(rotation + order) % input.arms.length];
-      if (arm === undefined) {
-        continue;
+    for (let repetition = 0; repetition < repetitions; repetition += 1) {
+      const rotation = input.arms.length === 0 ? 0 : (index + repetition) % input.arms.length;
+      for (let order = 0; order < input.arms.length; order += 1) {
+        const arm = input.arms[(rotation + order) % input.arms.length];
+        if (arm === undefined) {
+          continue;
+        }
+        cells.push({ taskId: task.id, armId: arm.id, order, repetition });
       }
-      cells.push({ taskId: task.id, armId: arm.id, order });
     }
   }
   return {
@@ -86,6 +178,8 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     ...(input.provider === undefined ? {} : { provider: input.provider }),
     ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
     suite: input.suite ?? DEFAULT_SUITE,
+    repetitions,
+    seed: input.seed ?? DEFAULT_RUN_SEED,
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -216,18 +310,26 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
   };
 }
 
-/** The dry-run output: cells, their rotated order, the caps and the estimated attempts. */
+/** The dry-run output: cells, their rotated order, the repetitions, the caps and the attempts. */
 export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   const cells = plan.cells.length;
+  const repetitions = plan.repetitions;
   const suite = plan.suite === undefined ? SUITES[DEFAULT_SUITE] : SUITES[plan.suite];
+  const heading =
+    repetitions === DEFAULT_REPETITIONS
+      ? `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`
+      : `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms x ${repetitions} repetitions = ${cells} cells, one run per cell`;
   const lines = [
-    `${suite.planLabel}: ${plan.tasks.length} tasks x ${plan.arms.length} arms = ${cells} cells, one run per cell`,
+    heading,
     `model: ${plan.model.trim().length === 0 ? "(unset: --model is required)" : plan.model}`,
     `provider: ${plan.provider ?? "(host default; identical in every arm)"}`,
     `thinking: ${plan.thinking ?? "(host default; identical in every arm)"}`,
+    `repetitions: ${repetitions} (indices 0..${repetitions - 1}, grouped per task)`,
     `estimated attempts: ${cells}`,
-    `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)}`,
-    "order: rotated per task (every task starts one arm later than the previous one)",
+    `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)} (per run: one cap across every cell and every repetition, never per repetition)`,
+    repetitions === DEFAULT_REPETITIONS
+      ? "order: rotated per task (every task starts one arm later than the previous one)"
+      : `order: rotated per task and repetition (${COUNTERBALANCE_RULE}; every repetition starts one arm later)`,
   ];
   // A plan must say what it did not measure, not only what it did (BENCHMARKS §10.2).
   if (plan.suite === "non-code") {
@@ -238,7 +340,7 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   for (const [index, cell] of plan.cells.entries()) {
     const arm = plan.arms.find((candidate) => candidate.id === cell.armId);
     lines.push(
-      `  ${String(index + 1).padStart(2, " ")}. ${cell.taskId} / arm ${cell.armId} (${arm?.label ?? "unknown"}) order ${cell.order}`,
+      `  ${String(index + 1).padStart(2, " ")}. ${cell.taskId} / arm ${cell.armId} (${arm?.label ?? "unknown"}) order ${cell.order} repetition ${cell.repetition}`,
     );
   }
   return lines;

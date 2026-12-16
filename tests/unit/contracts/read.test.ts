@@ -5,9 +5,9 @@ import { describe, test } from "node:test";
 import {
   READ_BATCH_MAX_BYTES,
   READ_BATCH_MAX_ITEMS,
+  READ_BATCH_REQUIRED_MESSAGE,
   READ_PROMPT_GUIDELINES,
   READ_PROMPT_SNIPPET,
-  READ_SELECTOR_DESCRIPTION_SUFFIX,
   readBatchBudgetNotice,
   readBatchFieldMessage,
   readBatchTooManyMessage,
@@ -48,17 +48,45 @@ const WITHDRAWN = [
 describe("read contract", () => {
   test("the prompt metadata names read and keeps the host's own guideline", () => {
     assert.match(READ_PROMPT_SNIPPET.toLowerCase(), /\bread\b/);
-    assert.ok(READ_PROMPT_GUIDELINES.length > 0 && READ_PROMPT_GUIDELINES.length <= 3, "S7: one to three bullets");
+    assert.ok(READ_PROMPT_GUIDELINES.length > 0 && READ_PROMPT_GUIDELINES.length <= 2, "at most two short bullets");
     for (const guideline of READ_PROMPT_GUIDELINES) {
       assert.match(guideline.toLowerCase(), /\bread\b/, guideline);
     }
-    assert.ok(READ_PROMPT_GUIDELINES.includes("Use read to examine files instead of cat or sed."));
+    assert.ok(READ_PROMPT_GUIDELINES.includes("Use read instead of cat or sed."));
   });
 
-  test("the description sentence names the additive capabilities", () => {
-    for (const name of ["`section`", "`key`", "`symbol`", "`reads`"]) {
-      assert.ok(READ_SELECTOR_DESCRIPTION_SUFFIX.includes(name), READ_SELECTOR_DESCRIPTION_SUFFIX);
+  test("the description is the host's own and the additive capabilities ride in prompt metadata", () => {
+    const section = readSection();
+    assert.match(section, /the host's own description, byte for byte/);
+    for (const name of ["section", "key", "symbol", "reads"]) {
+      assert.ok(READ_PROMPT_SNIPPET.includes(name), `the snippet names ${name}: ${READ_PROMPT_SNIPPET}`);
     }
+    assert.equal(section.includes("Also reads a Markdown"), false, "the appended description sentence is gone");
+  });
+
+  test("the compact item schema moves validation into the handler and names its refusals", () => {
+    const section = readSection();
+    assert.match(section, /`reads` is a compact array of `{}` items with `minItems: 1`/);
+    for (const message of [
+      'read: "reads" item 2 must be an object with a string "path".',
+      'read: "reads" item 2: "section" must be a non-empty string.',
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the refusal: ${message}`);
+    }
+  });
+
+  test("the contract quotes the shipped path suffix and both missing-path refusals", () => {
+    const section = readSection();
+    assert.ok(
+      section.includes(
+        "Path to the file to read (relative or absolute) Required for a single-file read; use `reads` for a batch.",
+      ),
+      "the contract quotes the shipped path description suffix",
+    );
+    assert.ok(section.includes(READ_BATCH_REQUIRED_MESSAGE), "the contract quotes the empty-call refusal");
+    assert.ok(section.includes('Validation failed for tool "read":'), "the contract quotes the host refusal");
+    assert.ok(section.includes("{offset:1}"), "the contract names the single-file call without path");
+    assert.ok(section.includes("read.ts:1322-1328"), "the contract cites the missing-path branch");
   });
 
   test("the bound is one budget and one item count, stated the same way everywhere", () => {

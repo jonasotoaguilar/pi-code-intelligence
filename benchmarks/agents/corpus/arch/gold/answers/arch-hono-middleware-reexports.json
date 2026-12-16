@@ -1,0 +1,10 @@
+{
+  "middleware": [
+    "src/middleware/jwk",
+    "src/middleware/jwt",
+    "src/middleware/language",
+    "src/middleware/request-id",
+    "src/middleware/secure-headers",
+    "src/middleware/timing"
+  ]
+}

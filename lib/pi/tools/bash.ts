@@ -1,6 +1,6 @@
 /**
  * The `bash` same-name replacement (T18, S12): the host's own command execution, plus prompt
- * metadata that says what `bash` is for without naming any other tool.
+ * metadata that says what `bash` is for and names the file tools that replace shell commands.
  *
  * Pi builds the `<tools>` section of the system prompt from `definition.promptSnippet` alone
  * (`core/system-prompt.js`), and `prepareLoadout` reaches a tool's `description` only, so while
@@ -8,15 +8,15 @@
  * telling the model to run `ls`, `grep` and `find` in a shell, and no loadout could rewrite it
  * ([ADR-0012](../../../docs/adrs/0012-same-name-replacement.md), T4's recorded correction).
  *
- * **The shipped text names no tool, on purpose.** Rounds 1-3 kept the replacement honest about the
- * session's tool set, and each round closed one way the text could name an absent tool while opening
- * another: another extension can narrow the active set at `session_start` or in its own
+ * **The guidelines name the file tools, reversing L53 for measurement.** Rounds 1-3 kept the text
+ * tool-free because another extension can narrow the active set at `session_start` or in its own
  * `before_agent_start`, and a loadout can hide a declaration, after this package has already said
- * what it says. The text therefore points at a capability class — "the dedicated file tools this
- * session declares" — and at the shell commands those tools replace. A sentence about no particular
- * tool cannot name one that is absent, so this package does not check the set at all and does not
- * defend against another extension changing it. The cost is sharpness; whether a named list steers
- * better is a measurable arm, not a reason to carry a mechanism that cannot be kept.
+ * what it says; a sentence about no particular tool cannot name one that is absent. Measured on
+ * real repositories, the class-only wording did not move model behaviour: most tool calls stayed on
+ * `bash`. This iteration therefore names `read`, `grep` and `edit` in the guidelines and keeps the
+ * snippet tool-free. The cost is that the text can name a tool a narrowed session no longer
+ * declares; this package still does not check the set or defend against another extension changing
+ * it, and the named list is the measurement arm this reversal opens.
  *
  * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently,
  * and the host compares nothing against the tool it replaced. The host's own definition is spread, so
@@ -27,9 +27,15 @@
  * wrapper* rather than the host's `execute`: it builds the host definition per call with the
  * session's live shell settings — `shellCommandPrefix` verbatim and `shellPath` normalized the way
  * the host normalizes it — and forwards all five arguments (`toolCallId`, `params`, `signal`,
- * `onUpdate`, `ctx`) unchanged. What it adds is exactly the shell settings the host's own factory is
- * never handed by an extension; identity with the host's function object is not claimed, and a probe
- * that compares function identity reports `false`, correctly.
+ * `onUpdate`, `ctx`) unchanged. When `workdir` is present, the wrapper resolves it against the call's
+ * cwd, replaces `ctx.cwd` with it and strips `workdir` from the params handed to the host; the host
+ * still validates the directory and spawns the command. What it adds is exactly the shell settings
+ * the host's own factory is never handed by an extension; identity with the host's function object is
+ * not claimed, and a probe that compares function identity reports `false`, correctly.
+ *
+ * The parameter schema is a plain-object root that keeps the host's `command` and `timeout`
+ * properties by reference and adds optional `workdir` (a non-empty string). No composition keyword is
+ * used at the root (T34/L46/L56), and `Type.Unsafe` keeps the optional marker out of the wire schema.
  *
  * The description is not ours either: the anti-pattern sentence is the loadout seam's
  * (`BASH_DESCRIPTION_LINE`), delivered behind `features.augmentation`. Keeping it there is the
@@ -43,10 +49,18 @@
  */
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createBashToolDefinition,
+  type BashToolDetails,
+  type ExtensionAPI,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import Type from "typebox";
+
+import { cwdOf } from "./session-context.ts";
 
 export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 
@@ -56,22 +70,43 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
  * `bash` is for. It names no other tool, so it is the same line in every session and cannot advertise
  * a tool the model does not have.
  */
-export const BASH_PROMPT_SNIPPET = "Run programs and shell commands with bash";
+export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * At most three bullets (S7), each naming `bash`, and none naming another tool: the replacement for a
- * shell command is "the dedicated file tools this session declares", a class the text does not have
- * to enumerate and cannot get wrong. The anti-patterns are named as the shell commands they are, and
- * the host's own `PI_*` rule is restated rather than dropped.
+ * Three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
+ * explicitly as the tools to use instead of `cat`, `sed`, `rg` and python one-liners (reversing L53
+ * for measurement); the second restates the host's own `PI_*` rule rather than dropping it; the
+ * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git and scripts. For viewing, searching and changing files, prefer the dedicated file tools this session declares over shell commands such as cat, sed, head, tail, rg or sed -i.",
-  "Reach for those bash shell commands only when no declared tool can answer, for example to compose a pipeline or to chain several steps in one call.",
-  "You can use bash to inspect PI_* environment variables for current model and session details.",
+  "Use bash for builds, tests, Git; use read, grep, edit for files, not cat, sed, rg, python.",
+  "Use bash to inspect PI_* variables.",
+  "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */
 const nativeBash = createBashToolDefinition(process.cwd());
+
+export const BASH_WORKDIR_PARAMETER_DESCRIPTION =
+  "Working directory for this command. Defaults to the session working directory; a relative path is resolved against it.";
+
+/**
+ * `Type.Unsafe` keeps the new property a plain schema object, as the host's own properties are, so
+ * TypeBox's optional marker stays non-enumerable and never reaches the serialised wire schema.
+ */
+const bashWorkdirProperty = Type.Unsafe<string>({
+  ...Type.String({ minLength: 1 }),
+  description: BASH_WORKDIR_PARAMETER_DESCRIPTION,
+});
+
+const bashParameters = {
+  command: nativeBash.parameters.properties.command,
+  timeout: nativeBash.parameters.properties.timeout,
+  workdir: Type.Optional(bashWorkdirProperty),
+} as const;
+
+/** Plain-object root: the host's two properties by reference plus one optional non-empty string. */
+export const BashReplacementInputSchema = Type.Object(bashParameters);
 
 /**
  * A Windows drive path spelled the way the shell under it spells it. Copied from the host's own
@@ -125,6 +160,12 @@ export interface BashShellSettings {
 export interface BashReplacementDeps {
   /** The host's own shell settings, read per call so a reloaded setting is obeyed. */
   shellSettings(): BashShellSettings;
+  /**
+   * The host's own definition for one call. Absent means the host's factory with the live shell
+   * settings, which is what ships; the seam exists so a test can observe the params and ctx the
+   * wrapper hands to the host's own execute without reproducing the command.
+   */
+  bashDefinition?(): ReturnType<typeof createBashToolDefinition>;
 }
 
 /**
@@ -136,6 +177,7 @@ export interface BashReplacementDeps {
  * `shellPath` by an extension, so the definition has to be built here to carry it.
  */
 function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashToolDefinition> {
+  if (deps.bashDefinition !== undefined) return deps.bashDefinition();
   const settings = deps.shellSettings();
   const shellPath = normalizeShellPath(settings.shellPath);
   return createBashToolDefinition(process.cwd(), {
@@ -145,21 +187,42 @@ function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashTool
 }
 
 /**
- * The same-name tool: the host's definition, its prompt metadata replaced by text that names no other
- * tool, and its `execute` replaced by a delegating wrapper that carries the session's shell settings.
+ * The same-name tool: the host's definition, its prompt metadata replaced by this package's text
+ * (the snippet names only `bash`; the guidelines name `read`, `grep` and `edit`), and its `execute`
+ * replaced by a delegating wrapper that carries the session's shell settings.
  *
- * The metadata is a value, not a getter, because it no longer depends on anything the host learns
- * later: a text about no particular tool is the same text in every session.
+ * The metadata is a value, not a getter, because it does not depend on anything the host learns
+ * later: the text is the same in every session, including a session that narrows its tool set.
  */
 export function createBashReplacementTool(
   deps: BashReplacementDeps,
-): ReturnType<typeof createBashToolDefinition> {
-  const execute: typeof nativeBash.execute = async (toolCallId, params, signal, onUpdate, ctx) =>
-    await hostBashOf(deps).execute(toolCallId, params, signal, onUpdate, ctx);
+): ToolDefinition<typeof BashReplacementInputSchema, BashToolDetails | undefined> {
+  const execute: ToolDefinition<
+    typeof BashReplacementInputSchema,
+    BashToolDetails | undefined
+  >["execute"] = async (toolCallId, params, signal, onUpdate, ctx) => {
+    const host = hostBashOf(deps);
+    if (params.workdir === undefined) {
+      return await host.execute(toolCallId, params, signal, onUpdate, ctx);
+    }
+    const callCwd = cwdOf(ctx) ?? process.cwd();
+    const resolvedWorkdir = isAbsolute(params.workdir)
+      ? params.workdir
+      : resolvePath(callCwd, params.workdir);
+    const nativeParams =
+      params.timeout === undefined
+        ? { command: params.command }
+        : { command: params.command, timeout: params.timeout };
+    return await host.execute(toolCallId, nativeParams, signal, onUpdate, {
+      ...ctx,
+      cwd: resolvedWorkdir,
+    });
+  };
   return {
     ...nativeBash,
     // The description stays the host's: the sentence is the loadout seam's line, and the seam is the
     // only place the arm is known and re-read.
+    parameters: BashReplacementInputSchema,
     promptSnippet: BASH_PROMPT_SNIPPET,
     promptGuidelines: [...BASH_PROMPT_GUIDELINES],
     execute,

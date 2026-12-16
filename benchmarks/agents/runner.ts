@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -5,19 +6,36 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
-import { declaredTools, extractMetrics, withSessionStats } from "./metrics.ts";
+import { HARD_FIXTURE_DIR } from "./corpus/hard/workspace.ts";
+import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
 import {
+  declaredTools,
+  extractMetrics,
+  summarizeToolResults,
+  withSessionStats,
+  zeroArgumentCounts,
+} from "./metrics.ts";
+import {
+  TOOL_OWNER_FILE,
+  TOOL_OWNER_OUT_ENV,
+  assessOwnership,
+  unknownOwnership,
+} from "./ownership.ts";
+import {
+  COUNTERBALANCE_RULE,
   DEFAULT_SUITE,
   SUITE_NAMES,
   buildPlan,
   evaluateLaunch,
   formatPlan,
+  repetitionsRefusal,
   suiteByName,
   type LaunchDecision,
   type LaunchOptions,
 } from "./plan.ts";
 import { DEFAULT_PI_BIN, PI_BIN_ENV, spawnRpcChild, type RpcChild, type RpcLaunch } from "./rpc.ts";
-import { rollupByTierAndFront } from "./rollup.ts";
+import { buildReport, formatReportSummary, type BenchmarkReport } from "./report.ts";
+import { rollupByRepetition, rollupByTierAndFront } from "./rollup.ts";
 import { assertTempPath, materializeWorkspace, plantDefect, prepareCodegraphIndex } from "./workspace.ts";
 import { ensureRepository } from "../repos/cache.ts";
 import { verifyTask } from "./verify.ts";
@@ -33,6 +51,7 @@ import type {
   PilotAggregate,
   PilotStop,
   RunPlan,
+  ToolOwnership,
   VerifierResult,
 } from "./types.ts";
 
@@ -55,6 +74,11 @@ import type {
  * budget is spent. The unit tests drive this file through a fake RPC child; the real `pi` path is
  * only used by an approved live run.
  *
+ * `--repetitions N` plans N cells per task x arm, each with its own 0-based index in the plan and in
+ * the record and its own cell file, so the repetitions a paired read compares come from one command
+ * instead of three suite runs. The attempt and budget caps stay per run: they cover every cell and
+ * every repetition, never a single repetition.
+ *
  * An arm whose tools are supplied by the external CodeGraph provider (arm B) needs an index in its
  * cell worktree, so the runner builds one there before it starts the host, records how long that
  * took and adds it to the cell's wall time. Every other arm needs none: native tools read the
@@ -64,9 +88,18 @@ import type {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(HERE, "..", "..");
+/** The entry point that registers the same-name replacements, as the host reports it. */
+const PACKAGE_EXTENSION_PATH = resolve(PACKAGE_ROOT, "extensions", "index.ts");
 
 const ATTEMPTS_FILE = "attempts.json";
 const AGGREGATE_FILE = "aggregate.json";
+const REPORT_FILE = "report.json";
+
+/** The pricing/usage source recorded with every run; no local price table is fabricated. */
+const PRICE_TABLE_NOTE =
+  "usage from get_session_stats when reported, else assistant message usage; " +
+  "cost is provider-billed when costSource is provider-billed, catalog-estimate when catalog-estimate, " +
+  "unreported otherwise; no runner-side price table";
 
 /** A plain copy of a tree, so a baseline can be patched without touching the shared clone. */
 function copyTreeInto(source: string, target: string): void {
@@ -106,6 +139,8 @@ export interface PilotDependencies {
   readonly indexPrep: (worktree: string) => Promise<IndexPreparation>;
   readonly launch: (launch: RpcLaunch) => RpcChild;
   readonly verify: (task: AgentTask, worktree: string) => Promise<VerifierResult>;
+  /** Package commit override for tests; the default runs `git rev-parse HEAD` or returns `unknown`. */
+  readonly packageCommit?: () => string;
 }
 
 export interface PilotOptions {
@@ -115,6 +150,8 @@ export interface PilotOptions {
   readonly budgetTokens?: number;
   readonly outDir: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** Persist per-cell raw RPC records JSONL beside the cell; default off. */
+  readonly keepRaw?: boolean;
 }
 
 export interface PilotSummary {
@@ -122,6 +159,8 @@ export interface PilotSummary {
   readonly exitCode: number;
   readonly stopped: PilotStop;
   readonly aggregatePath: string;
+  readonly reportPath: string;
+  readonly report: BenchmarkReport;
 }
 
 interface AttemptState {
@@ -136,6 +175,20 @@ function installedHostVersion(): string {
       readFileSync(join(PACKAGE_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf8"),
     ) as { version?: string };
     return manifest.version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** `git rev-parse HEAD` of this package, or `"unknown"` when the directory is not a git tree. */
+export function installedPackageCommit(cwd: string = PACKAGE_ROOT): string {
+  try {
+    const output = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(output) ? output : "unknown";
   } catch {
     return "unknown";
   }
@@ -187,10 +240,13 @@ function emptyMetrics(): CellMetrics {
     backendCalls: 0,
     commandExecutions: 0,
     timeToFirstEditMs: undefined,
+    timeToFirstToolMs: undefined,
     filesRead: [],
+    argumentCounts: zeroArgumentCounts(),
     wallTimeMs: 0,
     indexPrepMs: 0,
     toolCallsByName: {},
+    toolSequence: [],
     usage: {
       input: 0,
       output: 0,
@@ -202,6 +258,7 @@ function emptyMetrics(): CellMetrics {
     },
     usageSource: "unreported",
     costSource: "unreported",
+    cacheHitRatio: undefined,
   };
 }
 
@@ -238,6 +295,16 @@ interface CellRun {
   readonly task: AgentTask;
   readonly arm: ArmDefinition;
   readonly runId: string;
+  /** 0-based repetition index, copied into the recorded cell so the record can pair repetitions. */
+  readonly repetition: number;
+  /** True once a previous cell in this run has run; the provider cache is shared across cells. */
+  readonly warmCache: boolean;
+}
+
+interface CellExecution {
+  readonly cell: CellResult;
+  /** Every RPC record this cell observed, in arrival order, for optional raw persistence. */
+  readonly records: readonly ObservedRecord[];
 }
 
 /**
@@ -296,21 +363,38 @@ function readAnswerEvidence(worktree: string): AnswerEvidence | undefined {
   }
 }
 
+/**
+ * The tool inventory the benchmark's recorder wrote during the run, or `undefined` when it wrote
+ * nothing. A missing or unreadable record proves no ownership, so it is reported as `unknown`
+ * rather than repaired into the expected answer.
+ */
+function readToolOwnerRecord(agentDir: string): unknown | undefined {
+  try {
+    return JSON.parse(readFileSync(join(agentDir, TOOL_OWNER_FILE), "utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
   deps: PilotDependencies,
-): Promise<CellResult> {
-  const { task, arm, runId } = cell;
+): Promise<CellExecution> {
+  const { task, arm, runId, repetition, warmCache } = cell;
   const startedAtMs = deps.now();
   let finishedAtMs = startedAtMs;
   let outcome: CellOutcome = "error";
   let metrics = emptyMetrics();
   let verifier = unverified(task, "not verified");
   const errors: string[] = [];
+  const records: ObservedRecord[] = [];
   let prepared: PreparedRun | undefined;
   let evidence: AnswerEvidence | undefined;
   let indexPrepMs = 0;
+  let ownership: ToolOwnership = unknownOwnership();
+  let ownershipChecked = false;
+  let ownershipFailures: readonly string[] | undefined;
 
   try {
     const refusedPolicy = unappliedPolicy(arm);
@@ -327,21 +411,36 @@ async function runCell(
         throw new Error(`CodeGraph index preparation failed: ${preparation.failure}`);
       }
     }
-    writeAgentConfig(prepared.agentDir, arm);
+    const agentDir = prepared.agentDir;
+    writeAgentConfig(agentDir, arm);
+    // The ownership recorder is loaded only for an arm that claims a replacement, so it is also
+    // told where to write only for that arm.
+    const ownershipRecord: Record<string, string> =
+      arm.integration === undefined ? {} : { [TOOL_OWNER_OUT_ENV]: join(agentDir, TOOL_OWNER_FILE) };
     // The prompt window opens after preparation; its duration is added back into the wall time.
     const promptAtMs = deps.now();
     const child = deps.launch({
       command: options.env[PI_BIN_ENV] ?? DEFAULT_PI_BIN,
-      args: rpcArguments(options, arm, prepared.agentDir),
+      args: rpcArguments(options, arm, agentDir),
       cwd: prepared.worktree,
-      env: childEnvironment(options.env),
+      // An arm that states an environment gets it, merged over the runner's own. Only the
+      // replacement arm states one, because registration is decided from the host's environment.
+      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
     });
 
-    const records: ObservedRecord[] = [];
     let turns = 0;
     let limit: "turn-limit" | "wall-clock-limit" | undefined;
     let missingTools: readonly string[] | undefined;
     let toolsChecked = false;
+    const assessCellOwnership = (inventory: unknown): void => {
+      const assessment = assessOwnership(arm, inventory, PACKAGE_EXTENSION_PATH);
+      ownership = assessment.ownership;
+      ownershipChecked = true;
+      if (assessment.failures.length > 0) {
+        ownershipFailures = assessment.failures;
+        errors.push(...assessment.failures);
+      }
+    };
     let settled = false;
     let settleResolve: (() => void) | undefined;
     const settlePromise = new Promise<void>((resolveSettle) => {
@@ -362,6 +461,15 @@ async function runCell(
       // Pi drops a `--tools` name no extension registers and says nothing about it. The system
       // message is where the host declares what the model can really call, so a cell whose arm
       // declares a missing tool is aborted at once rather than measured as if the arm had run.
+      // The recorder writes at `before_agent_start`, which runs before this first message, so one
+      // read here decides who answered. A claimed replacement the record does not show is the
+      // defect the arm exists to catch: the cell would otherwise be recorded as a result.
+      if (record.type === "message_end" && !ownershipChecked) {
+        assessCellOwnership(readToolOwnerRecord(agentDir));
+        if (ownershipFailures !== undefined && !settled) {
+          child.send({ id: "abort-ownership", type: "abort" });
+        }
+      }
       if (record.type === "message_end" && !toolsChecked) {
         const declared = declaredTools(records);
         if (declared !== undefined) {
@@ -453,8 +561,13 @@ async function runCell(
       stats,
     );
     verifier = await deps.verify(task, prepared.worktree);
+    if (!ownershipChecked) {
+      // No message ever arrived, so nothing was read: a claiming arm is still judged on the record
+      // it should have written, instead of passing because the run failed for another reason.
+      assessCellOwnership(undefined);
+    }
     outcome =
-      missingTools !== undefined
+      missingTools !== undefined || ownershipFailures !== undefined
         ? "error"
         : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
@@ -468,13 +581,15 @@ async function runCell(
     prepared?.cleanup();
   }
 
-  return {
+  const result: CellResult = {
     runId,
     taskId: task.id,
     taskClass: task.taskClass,
     ...(task.tier === undefined ? {} : { tier: task.tier }),
     ...(task.front === undefined ? {} : { front: task.front }),
+    floor: task.floor === true,
     armId: arm.id,
+    repetition,
     armFeatures: arm.features,
     model: options.plan.model,
     provider: options.plan.provider,
@@ -488,9 +603,14 @@ async function runCell(
     outcome,
     metrics,
     verifier,
+    ...(verifier.partialScore === undefined ? {} : { partialScore: verifier.partialScore }),
+    ownership,
+    resultTools: summarizeToolResults(records),
+    warmCache,
     errors,
     ...(evidence === undefined ? {} : { evidence }),
   };
+  return { cell: result, records };
 }
 
 function readAttempts(path: string, maxAttempts: number): AttemptState {
@@ -516,6 +636,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   mkdirSync(cellsDirectory, { recursive: true });
   const attemptsPath = join(options.outDir, ATTEMPTS_FILE);
   const aggregatePath = join(options.outDir, AGGREGATE_FILE);
+  const reportPath = join(options.outDir, REPORT_FILE);
   const attempts = readAttempts(attemptsPath, options.maxAttempts);
   const results: CellResult[] = [];
   let stopped: PilotStop = "completed";
@@ -529,8 +650,12 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       generatedAt: new Date(deps.now()).toISOString(),
       hostVersion: deps.hostVersion(),
       model: options.plan.model,
-      provider: options.plan.provider,
-      thinking: options.plan.thinking,
+      provider: options.plan.provider ?? "unknown",
+      thinking: options.plan.thinking ?? "default",
+      packageCommit: deps.packageCommit?.() ?? installedPackageCommit(),
+      repetitionSeed: options.plan.seed,
+      counterbalanceRule: COUNTERBALANCE_RULE,
+      priceTable: PRICE_TABLE_NOTE,
       caps: {
         maxAttempts: options.maxAttempts,
         budgetUsd: options.budgetUsd,
@@ -539,6 +664,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       stopped: stop,
       cells: results,
       rollup: rollupByTierAndFront(results),
+      repetitionRollup: rollupByRepetition(results),
     };
     writeJson(aggregatePath, aggregate);
   };
@@ -568,15 +694,27 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       break;
     }
 
-    const runId = `${task.id}-arm-${arm.id}`;
+    const runId =
+      options.plan.repetitions === 1
+        ? `${task.id}-arm-${arm.id}`
+        : `${task.id}-arm-${arm.id}-rep-${planned.repetition}`;
     const startedAt = new Date(deps.now()).toISOString();
     attempts.used += 1;
     attempts.cells.push({ runId, startedAt });
     writeJson(attemptsPath, attempts);
 
-    const result = await runCell({ task, arm, runId }, options, deps);
+    const execution = await runCell(
+      { task, arm, runId, repetition: planned.repetition, warmCache: results.length > 0 },
+      options,
+      deps,
+    );
+    const result = execution.cell;
     results.push(result);
     writeJson(join(cellsDirectory, `${runId}.json`), result);
+    if (options.keepRaw === true) {
+      const raw = execution.records.map((observed) => `${JSON.stringify(observed.record)}\n`).join("");
+      writeFileSync(join(cellsDirectory, `${runId}.raw.jsonl`), raw);
+    }
     writeAggregate("completed");
 
     const cellUsd = result.metrics.usage.costUsd ?? 0;
@@ -602,11 +740,15 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   }
 
   writeAggregate(stopped);
+  const report = buildReport(results, { seed: options.plan.seed });
+  writeJson(reportPath, report);
   return {
     cells: results,
     exitCode: stopped === "completed" ? 0 : EXIT_STOPPED,
     stopped,
     aggregatePath,
+    reportPath,
+    report,
   };
 }
 
@@ -620,13 +762,17 @@ export interface MainContext {
 interface ParsedArguments extends LaunchOptions {
   readonly outDir?: string;
   readonly suite?: string;
+  /** Cells per task x arm pair; validated by `repetitionsRefusal` before a plan is built. */
+  readonly repetitions?: number;
   /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
   readonly arms?: readonly string[];
+  /** Persist raw RPC records JSONL next to each cell; default off. */
+  readonly keepRaw?: boolean;
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code] --model <provider/model> [--provider <p>] [--thinking <level>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
@@ -639,8 +785,10 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let maxAttempts: number | undefined;
   let budgetUsd: number | undefined;
   let budgetTokens: number | undefined;
+  let repetitions: number | undefined;
   let arms: string[] | undefined;
   let dryRun = false;
+  let keepRaw = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -648,6 +796,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     switch (flag) {
       case "--dry-run":
         dryRun = true;
+        break;
+      case "--keep-raw":
+        keepRaw = true;
         break;
       case "--model":
       case "--provider":
@@ -688,7 +839,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       }
       case "--max-attempts":
       case "--budget-usd":
-      case "--budget-tokens": {
+      case "--budget-tokens":
+      case "--repetitions": {
         if (value === undefined) {
           return `${flag} needs a value`;
         }
@@ -697,6 +849,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
           maxAttempts = parsed;
         } else if (flag === "--budget-usd") {
           budgetUsd = parsed;
+        } else if (flag === "--repetitions") {
+          repetitions = parsed;
         } else {
           budgetTokens = parsed;
         }
@@ -717,8 +871,10 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(maxAttempts === undefined ? {} : { maxAttempts }),
     ...(budgetUsd === undefined ? {} : { budgetUsd }),
     ...(budgetTokens === undefined ? {} : { budgetTokens }),
+    ...(repetitions === undefined ? {} : { repetitions }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
+    ...(keepRaw ? { keepRaw: true } : {}),
   };
 }
 
@@ -746,11 +902,13 @@ export async function main(argv: readonly string[], context: MainContext): Promi
 
   // An arm filter narrows the plan; it never widens it. An unknown id is refused instead of being
   // skipped, so a typo cannot silently measure a different set of policies than the one asked for.
-  const unknownArms = (parsed.arms ?? []).filter((id) => !suite.arms.some((arm) => arm.id === id));
+  // A suite's `selectableArms` are runnable by `--arms` without changing its default plan.
+  const selectable = [...suite.arms, ...(suite.selectableArms ?? [])];
+  const unknownArms = (parsed.arms ?? []).filter((id) => !selectable.some((arm) => arm.id === id));
   if (unknownArms.length > 0) {
     context.writeError(
       `unknown arm${unknownArms.length === 1 ? "" : "s"} ${unknownArms.join(", ")} for suite "${suite.name}"; ` +
-        `known: ${suite.arms.map((arm) => arm.id).join(", ")}`,
+        `known: ${selectable.map((arm) => arm.id).join(", ")}`,
     );
     context.writeError(USAGE);
     return EXIT_REFUSED;
@@ -758,13 +916,23 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   const plannedArms =
     parsed.arms === undefined
       ? suite.arms
-      : parsed.arms.flatMap((id) => suite.arms.filter((arm) => arm.id === id));
+      : parsed.arms.flatMap((id) => selectable.filter((arm) => arm.id === id));
+
+  // The repetition count is refused before a plan exists: it multiplies the paid cells, so a count
+  // outside the guard must never reach `buildPlan` and never print a plan that looks runnable.
+  const repetitionProblem = repetitionsRefusal(parsed.repetitions ?? 1);
+  if (repetitionProblem !== undefined) {
+    context.writeError(repetitionProblem);
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
 
   const plan = buildPlan({
     tasks: suite.tasks,
     arms: plannedArms,
     suite: suite.name,
     model: parsed.model ?? "",
+    ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
   });
@@ -800,6 +968,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       maxAttempts: decision.maxAttempts ?? plan.cells.length,
       ...(decision.budgetUsd === undefined ? {} : { budgetUsd: decision.budgetUsd }),
       ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
+      ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
       outDir,
       env: context.env,
     },
@@ -810,6 +979,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   context.write(
     `pilot: ${summary.cells.length} cells, ${passed} verified, stopped: ${summary.stopped}, results: ${summary.aggregatePath}`,
   );
+  context.write(`${formatReportSummary(summary.report)}; results: ${summary.reportPath}`);
   if (summary.stopped !== "completed") {
     context.writeError(`hard stop: ${summary.stopped} (exit ${EXIT_STOPPED}); no retry is attempted`);
   }
@@ -842,6 +1012,15 @@ export function createLiveDependencies(): PilotDependencies {
     verify: async (task, worktree) => {
       if (task.fixture === "non-code") {
         return await verifyNonCodeTask({ task, worktree });
+      }
+      // A headroom task is authored on its own committed fixture, so the protected comparison has to
+      // run against those bytes: against any other fixture every protected path reads as a missing
+      // file, and the probe's verdict is never the one recorded.
+      if (task.fixture === "hard") {
+        return await verifyTask({ task, worktree, fixtureDir: HARD_FIXTURE_DIR });
+      }
+      if (task.fixture === "headroom") {
+        return await verifyTask({ task, worktree, fixtureDir: HEADROOM_FIXTURE_DIR });
       }
       // A repository task is compared against the clone at its pinned commit, never against a shipped
       // fixture: the fixture would report every file as changed. A task with a planted defect is

@@ -1,0 +1,15 @@
+{
+  "callers": [
+    "packages/core/guards/guards-consumer.ts",
+    "packages/core/helpers/context-utils.ts",
+    "packages/core/helpers/external-proxy.ts",
+    "packages/core/interceptors/interceptors-consumer.ts",
+    "packages/core/middleware/middleware-module.ts",
+    "packages/core/router/router-explorer.ts",
+    "packages/core/router/router-proxy.ts",
+    "packages/microservices/context/rpc-proxy.ts",
+    "packages/microservices/listeners-controller.ts",
+    "packages/websockets/context/ws-proxy.ts",
+    "packages/websockets/web-sockets-controller.ts"
+  ]
+}

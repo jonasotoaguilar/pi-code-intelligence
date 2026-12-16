@@ -1,0 +1,8 @@
+{
+  "callers": [
+    "src/cli/import.ts",
+    "src/http/handlers/export.ts",
+    "src/http/handlers/post-entry.ts"
+  ],
+  "tests": ["tests/ledger/append.test.ts"]
+}

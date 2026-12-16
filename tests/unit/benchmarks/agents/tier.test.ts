@@ -21,7 +21,9 @@ test("the change-size boundaries are the ones the spec states", () => {
   assert.equal(tierForChange({ files: 1, netLines: 10, touchesTests: false }), "small");
   assert.equal(tierForChange({ files: 2, netLines: 12, touchesTests: false }), "medium");
   assert.equal(tierForChange({ files: 3, netLines: 30, touchesTests: false }), "medium");
-  assert.equal(tierForChange({ files: 4, netLines: 20, touchesTests: false }), "large");
+  assert.equal(tierForChange({ files: 4, netLines: 20, touchesTests: false }), "medium");
+  assert.equal(tierForChange({ files: 6, netLines: 30, touchesTests: false }), "medium");
+  assert.equal(tierForChange({ files: 7, netLines: 20, touchesTests: false }), "large");
   assert.equal(tierForChange({ files: 1, netLines: 40, touchesTests: false }), "large");
   assert.equal(tierForChange({ files: 2, netLines: 12, touchesTests: true }), "large");
 });

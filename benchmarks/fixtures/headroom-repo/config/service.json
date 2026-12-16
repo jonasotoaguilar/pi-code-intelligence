@@ -1,0 +1,11 @@
+{
+  "service": "ledger-gateway",
+  "port": 8080,
+  "assetRoot": "assets",
+  "reportCommand": "ledger-report",
+  "policy": {
+    "allowImport": true,
+    "allowExport": true,
+    "maxEntries": 500
+  }
+}

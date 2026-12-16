@@ -1,10 +1,21 @@
 import type { ConfigLayer } from "../../contracts/config.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
+import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
+import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmId } from "./types.ts";
+
+export { WORKFLOW_ENV };
 
 /**
  * The four gate arms from IMPLEMENTATION_PLAN §12. The only differences between arms are the
- * extension flags (`features.explore`, `features.recall`, `features.outputShaping`) and the tool
- * list; model, provider, reasoning, prompts and limits stay identical.
+ * extension flags (`features.explore`, `features.recall`, `features.outputShaping`), the tool list
+ * and, for the replacement arm below, the integration layer; model, provider, reasoning, prompts
+ * and limits stay identical.
+ *
+ * Three further lists live here and none of them is appended to {@link ARMS}, so the gate screen
+ * keeps its four arms and every recorded number keeps its meaning: the prompt arm
+ * ({@link PROMPT_ARMS}), the non-code K policies ({@link K_ARMS}) and the same-name replacement arm
+ * ({@link REPLACEMENT_ARMS}).
  *
  * Arm B's conventional CodeGraph tools are **not** part of this package. For the benchmark they are
  * supplied by `benchmarks/agents/extensions/codegraph-tools.ts`, a thin pass-through to the
@@ -22,8 +33,18 @@ export const CONVENTIONAL_CODEGRAPH_TOOLS = [
   "codegraph_impact",
 ] as const;
 
-const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls"] as const;
+const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls", "codemode"] as const;
 const PACKAGE_EXTENSION = "extensions/index.ts";
+const UNIFIED_SEARCH_EXTENSION = "benchmarks/agents/extensions/unified-search.ts";
+const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
+const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playbook.ts";
+const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
+const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-discovery.ts";
+const DEEPSEEK_CONTROLS_EXTENSION = "benchmarks/agents/extensions/deepseek-controls.ts";
+const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
+const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
+const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-search-routing.ts";
+const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -58,9 +79,12 @@ const EXPLORE: ArmDefinition = {
   id: "C",
   label: "explore",
   summary: "Arm A plus this package's unified explore tool; native read and grep stay untouched.",
+  // Deliberate position experiment: `explore` is listed first, before the native tools, to measure
+  // whether the first-listed position helps the rewritten declaration get chosen. Every other arm
+  // keeps its recorded order.
   features: { explore: true, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "explore"],
+  tools: ["explore", ...NATIVE_TOOLS],
   backendTools: ["explore"],
 };
 
@@ -169,6 +193,236 @@ const EXPLORE_PROMPTS: ArmDefinition = {
 
 export const PROMPT_ARMS: readonly ArmDefinition[] = [EXPLORE_PROMPTS];
 
+/**
+ * The arm that runs this package's **same-name surface**: the tool names are the host's own and the
+ * package answers them, so a cell can compare replacing against adding.
+ *
+ * It is named `R` and labelled separately because its tool list is identical to arm A's: a report
+ * that grouped arms by their `--tools` value would merge the baseline with the treatment. The
+ * features stay off, so the only difference from arm A is `integration.mode: "replacement"` with the
+ * three names the package implements as replacements, written into the same configuration layer as
+ * every other arm flag.
+ *
+ * It is deliberately outside {@link ARMS}: the gate screen is pinned to four arms, and appending a
+ * fifth would change every recorded B03 number. The `repos` suite plans it, and `--arms R` selects it.
+ */
+const REPLACEMENT: ArmDefinition = {
+  id: "R",
+  label: "replacement-surface",
+  summary:
+    "Arm A's native tool names, answered by this package's same-name grep, read, edit and bash instead " +
+    "of the host's own, so replacing is measured against adding. bash is included because the host's " +
+    "own prompt snippet tells the model to use it for ls, grep and find; leaving it native keeps that " +
+    "instruction in the prompt and measures the replacements against a habit they were built to lift.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+export const REPLACEMENT_ARMS: readonly ArmDefinition[] = [REPLACEMENT];
+
+/* -------------------------------------------------------------------------- */
+/* New mechanisms: unified search, find alias and workflow playbook           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Arm U: one unified `search` tool (S1). It replaces `grep`, `find`, `ls` and `explore` in its own
+ * arm with a single declared tool whose `mode` selects text, path, symbol, callers, impact, flow,
+ * related or auto; the bench extension reuses this package's retrieval pipeline.
+ */
+const UNIFIED_SEARCH: ArmDefinition = {
+  id: "U",
+  label: "unified-search",
+  summary:
+    "One unified `search` tool replaces grep/find/ls/explore; structural modes route through the " +
+    "package's CodeGraph retrieval with textual/path fallback.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm F: the same-name replacement surface (S3) with `find` backed by the structural/explore
+ * pipeline. Every other name stays as in arm R.
+ */
+const FIND_ALIAS: ArmDefinition = {
+  id: "F",
+  label: "replacement-find-alias",
+  summary:
+    "Arm R's same-name replacement surface with `find` backed by the structural/explore pipeline " +
+    "and path matching as fallback.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, ALIAS_FIND_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: ["find"],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/** Arm W: arm C plus the explore workflow playbook in the system prompt (S2). */
+const EXPLORE_PLAYBOOK: ArmDefinition = {
+  id: "W",
+  label: "explore-workflow-playbook",
+  summary: "Arm C plus one workflow playbook section in the system prompt, selected by env.",
+  features: { explore: true, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, WORKFLOW_PLAYBOOK_EXTENSION],
+  tools: ["explore", ...NATIVE_TOOLS],
+  backendTools: ["explore"],
+  cellEnv: { [WORKFLOW_ENV]: "explore" },
+};
+
+/** Arm UW: arm U plus the workflow playbook tuned for the unified `search` tool (S1+S2). */
+const UNIFIED_SEARCH_PLAYBOOK: ArmDefinition = {
+  id: "UW",
+  label: "unified-search-workflow-playbook",
+  summary:
+    "Arm U plus one workflow playbook section in the system prompt, tuned for unified `search`.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, WORKFLOW_PLAYBOOK_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+  cellEnv: { [WORKFLOW_ENV]: "unified" },
+};
+
+/**
+ * Arm N: arm U plus the drift nudge extension, with no prompt file. The reminder is a conversation
+ * message injected only after repeated discovery calls without a `search` call.
+ */
+const UNIFIED_SEARCH_DRIFT_NUDGE: ArmDefinition = {
+  id: "N",
+  label: "unified-search-drift-nudge",
+  summary:
+    "Arm U plus a conversation-only drift nudge after repeated discovery calls without `search`; " +
+    "no prompt file and no system-prompt change.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, DRIFT_NUDGE_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm I: bare native Pi plus one transparent discovery-interception extension. No new tool, no
+ * prompt section and no replacement payload; only simple discovery calls get an appended bounded
+ * structural-context block.
+ */
+const NATIVE_INTERCEPTION: ArmDefinition = {
+  id: "I",
+  label: "native-interception",
+  summary:
+    "Bare native Pi plus one extension that appends bounded structural context to simple discovery " +
+    "tool results; no new tool, no prompt file and no replacement registration.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [INTERCEPT_DISCOVERY_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+};
+
+/**
+ * Arm DS: arm U plus `before_agent_start` mutations to `systemPromptOptions`: `search` listed
+ * first and tool-local bash/search snippet and guideline metadata. No prompt file and no custom
+ * section.
+ */
+const DEEPSEEK_CONTROLS: ArmDefinition = {
+  id: "DS",
+  label: "deepseek-controls",
+  summary:
+    "Arm U plus search listed first and tool-local bash redirect and search guidance via " +
+    "systemPromptOptions; no prompt file and no custom system-prompt section.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, DEEPSEEK_CONTROLS_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm EX: arm U plus one conditional worked-example section emitted in `before_agent_start` only
+ * while `search` is active. No new tool, schema change, prompt file or mid-session message.
+ */
+const SEARCH_MODE_EXAMPLES: ArmDefinition = {
+  id: "EX",
+  label: "mode-examples",
+  summary:
+    "Arm U plus one conditional worked-example section for search modes in the system prompt, " +
+    "emitted only while search is active with fixed bytes per session.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, MODE_EXAMPLES_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm G: arm U's exact tools, features and extensions plus one session-level cross-tool context
+ * guard extension. A same-name `read` wrapper returns fresh host content unless the unchanged
+ * requested range is fully covered by earlier read/search/cat/sed deliveries; no prompt change.
+ */
+const UNIFIED_SEARCH_CONTEXT_GUARD: ArmDefinition = {
+  id: "G",
+  label: "context-guard",
+  summary:
+    "Arm U plus a session-level cross-tool context guard: repeated unchanged fully covered reads " +
+    "return a compact stub, while partial, uncovered, truncated or mutated ranges stay fresh.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, CONTEXT_GUARD_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm AR: arm U's unified `search` surface with the `mode` field dropped; routing is decided from
+ * the argument shape and query intent, and only this tool raises the primary snippet line cap
+ * locally to 80 lines while the shared 40-line default stays untouched.
+ */
+const UNIFIED_SEARCH_ROUTING: ArmDefinition = {
+  id: "AR",
+  label: "unified-search-routing",
+  summary:
+    "Arm U's tools without a mode selector: search routes by argument shape and intent, returns " +
+    "edit-ready current-byte snippets with an AR-local 80-line primary snippet cap, and falls back " +
+    "to text/path when structural retrieval is unavailable.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_ROUTING_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * Arm V: arm U's exact tools, features and extensions plus tool-local workflow-contract guidance
+ * written through `systemPromptOptions.toolGuidelines` only.
+ */
+const UNIFIED_SEARCH_WORKFLOW_CONTRACT: ArmDefinition = {
+  id: "V",
+  label: "workflow-contract",
+  summary:
+    "Arm U plus tool-local guidelines for minimal exact edits with focused verification, focused " +
+    "tests while iterating and the full suite once at the end, and no re-read of covered content.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, WORKFLOW_CONTRACT_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
+ * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
+ * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
+ */
+export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
+  UNIFIED_SEARCH,
+  FIND_ALIAS,
+  EXPLORE_PLAYBOOK,
+  UNIFIED_SEARCH_PLAYBOOK,
+  UNIFIED_SEARCH_DRIFT_NUDGE,
+  NATIVE_INTERCEPTION,
+  DEEPSEEK_CONTROLS,
+  SEARCH_MODE_EXAMPLES,
+  UNIFIED_SEARCH_CONTEXT_GUARD,
+  UNIFIED_SEARCH_ROUTING,
+  UNIFIED_SEARCH_WORKFLOW_CONTRACT,
+];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -189,7 +443,13 @@ export const K_ARM_REFUSALS: readonly string[] = K_ARMS.filter(
 );
 
 export function armById(id: ArmId): ArmDefinition {
-  const arm = [...ARMS, ...PROMPT_ARMS, ...K_ARMS].find((candidate) => candidate.id === id);
+  const arm = [
+    ...ARMS,
+    ...PROMPT_ARMS,
+    ...REPLACEMENT_ARMS,
+    ...SEARCH_WORKFLOW_ARMS,
+    ...K_ARMS,
+  ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
     throw new Error(`unknown arm ${id}`);
   }
@@ -214,16 +474,31 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     ...(arm.contentPolicy?.appliedBy === "config-key"
       ? { explore: { defaultContent: arm.contentPolicy.selector } }
       : {}),
+    // Only the replacement arm writes a mode: every other arm keeps the shipped `augmented`.
+    ...(arm.integration === undefined
+      ? {}
+      : { integration: { mode: arm.integration.mode, replaceTools: [...arm.integration.replaceTools] } }),
   };
 }
 
-/** Absolute `-e` entries: this package's extension plus any arm-specific external one. */
+/**
+ * Absolute `-e` entries: this package's extension, any arm-specific external one, and — for an arm
+ * that claims a same-name replacement — the benchmark's tool-ownership recorder.
+ *
+ * The recorder is appended from the claim rather than listed on the arm, so the two can never
+ * disagree: an arm that asks this package to own `read`/`grep`/`edit` is exactly the arm whose cells
+ * have to prove it did. It registers no tool and changes no result, and every other arm stays
+ * exactly the extension list it was recorded with.
+ */
 export function armExtensionPaths(
   arm: ArmDefinition,
   packageRoot: string,
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
   const paths = arm.extensions.map((extension) => `${packageRoot}/${extension}`);
+  if (arm.integration !== undefined) {
+    paths.push(`${packageRoot}/${TOOL_OWNER_RECORDER}`);
+  }
   const external = arm.externalProvider === undefined ? undefined : env[arm.externalProvider.envVar];
   if (external !== undefined && external.length > 0) {
     paths.push(external);

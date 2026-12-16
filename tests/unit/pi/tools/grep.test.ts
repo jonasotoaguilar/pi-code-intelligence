@@ -227,11 +227,10 @@ describe("grep replacement: registration and surface", () => {
     assert.equal(typeof tool?.promptSnippet, "string");
     assert.ok((tool?.promptSnippet ?? "").toLowerCase().includes("grep"), "the snippet names the tool");
     const guidelines = tool?.promptGuidelines ?? [];
-    assert.ok(guidelines.length >= 1, "at least one guideline bullet is declared");
-    assert.ok(
-      guidelines.some((line) => line.includes("grep")),
-      "a guideline bullet names the tool explicitly",
-    );
+    assert.ok(guidelines.length >= 1 && guidelines.length <= 2, "at most two short bullets are declared");
+    for (const line of guidelines) {
+      assert.match(line.toLowerCase(), /\bgrep\b/, `a guideline bullet names the tool explicitly: ${line}`);
+    }
     assert.notEqual(tool?.promptSnippet, native.promptSnippet, "the snippet is ours, not an inherited one");
     assert.deepEqual(tool?.parameters.required, ["pattern"]);
     // The familiar input stays: every field the host publishes is accepted, none is invented.
@@ -241,8 +240,7 @@ describe("grep replacement: registration and surface", () => {
         `the host's ${field} parameter stays available`,
       );
     }
-    assert.match(tool?.description ?? "", /at most 5 matches/);
-    assert.match(tool?.description ?? "", /explore/);
+    assert.equal(tool?.description, native.description, "the description is the host's own, byte for byte");
   });
 });
 
@@ -271,7 +269,7 @@ describe("grep replacement: structural enrichment", () => {
     assert.match(text, /test: tests\/session\.test\.ts:4-4/);
   });
 
-  test("each category is capped: at most 3 callers and 2 tests per symbol", async () => {
+  test("each category is capped: at most 2 callers and 1 test per symbol", async () => {
     const hits = [
       ...(await matchedHits()),
       await hit("tests/session.test.ts", 3, "export function testRefresh(): void {"),
@@ -283,6 +281,8 @@ describe("grep replacement: structural enrichment", () => {
 
     const callers = text.split("\n").filter((line) => line.trimStart().startsWith("caller:")).length;
     const tests = text.split("\n").filter((line) => line.trimStart().startsWith("test:")).length;
+    assert.equal(callers, 2);
+    assert.equal(tests, 1);
     assert.equal(callers, GREP_ENRICHMENT_MAX_CALLERS);
     assert.equal(tests, GREP_ENRICHMENT_MAX_TESTS);
   });
@@ -300,9 +300,9 @@ describe("grep replacement: structural enrichment", () => {
     assert.match(text, /explore/);
   });
 
-  test("more matches than the bound never reaches the graph and states the alternative", async () => {
+  test("more than 20 matches never reaches the graph and states the alternative", async () => {
     const many: Evidence[] = [];
-    for (let index = 0; index < GREP_ENRICHMENT_MAX_HITS + 1; index += 1) {
+    for (let index = 0; index < 21; index += 1) {
       many.push(await hit("src/session.ts", 10, `refreshSession ${String(index)}`));
     }
     const doubles: Doubles = { structural: await structuralWith(1), textual: fakeTextual(() => evidenceResult(many)) };

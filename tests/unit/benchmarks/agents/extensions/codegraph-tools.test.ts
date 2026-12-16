@@ -87,6 +87,11 @@ async function withPathOnly<T>(directory: string, run: () => Promise<T>): Promis
 }
 
 const tools = createCodegraphTools({ timeoutMs: 300 });
+/**
+ * The oversized-output case spawns a Node child and asserts truncation, not the 300 ms timeout; under
+ * load Node's startup alone can exceed 300 ms, turning that case into a timeout failure.
+ */
+const longOutputTools = createCodegraphTools({ timeoutMs: 5_000 });
 
 function tool(name: string): (typeof tools)[number] {
   const found = tools.find((candidate) => candidate.name === name);
@@ -99,9 +104,16 @@ interface ToolResult {
   readonly isError?: boolean;
 }
 
-async function call(name: string, params: Record<string, unknown>, cwd: string): Promise<ToolResult> {
+async function call(
+  name: string,
+  params: Record<string, unknown>,
+  cwd: string,
+  registry: readonly (typeof tools)[number][] = tools,
+): Promise<ToolResult> {
+  const found = registry.find((candidate) => candidate.name === name);
+  assert.ok(found !== undefined, `${name} is registered`);
   const context = { cwd } as unknown as ExtensionToolContext;
-  return (await tool(name).execute("call-1", params, undefined, undefined, context)) as ToolResult;
+  return (await found.execute("call-1", params, undefined, undefined, context)) as ToolResult;
 }
 
 function textOf(result: ToolResult): string {
@@ -164,7 +176,9 @@ test("an unindexed project answers with an explanation and never initializes it"
 
 test("oversized CLI output is cut at the bound with an explicit marker", async () => {
   const stub = makeStub(`node -e 'process.stdout.write("y".repeat(${String(MAX_OUTPUT_CHARS * 3)}))'`);
-  const result = await withPath(stub, () => call("codegraph_callers", { symbol: "hub", limit: 1000 }, stub.cwd));
+  const result = await withPath(stub, () =>
+    call("codegraph_callers", { symbol: "hub", limit: 1000 }, stub.cwd, longOutputTools),
+  );
   const text = textOf(result);
   assert.ok(text.includes(TRUNCATION_MARKER), "the truncation marker is present");
   assert.ok(

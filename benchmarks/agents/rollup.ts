@@ -1,4 +1,5 @@
-import type { CellResult, TaskFront, TaskTier } from "./types.ts";
+import { ARGUMENT_SELECTORS, zeroArgumentCounts } from "./metrics.ts";
+import type { ArgumentCounts, ArgumentSelector, CellResult, TaskFront, TaskTier } from "./types.ts";
 
 /**
  * The three fronts the realignment measures, per tier.
@@ -33,6 +34,12 @@ export interface RollupEntry {
   readonly tokens: TokenTotals;
   readonly toolCalls: Readonly<Record<string, number>>;
   /**
+   * The argument shapes summed across the entry's cells: how often the batched and selected forms
+   * were used, and which program each `bash` call started with. Present even when every counter is
+   * zero, so a reader never has to treat a missing object as "not measured".
+   */
+  readonly argumentCounts: ArgumentCounts;
+  /**
    * Mean partial credit across the cells whose answer is a file set, so a run of near misses is
    * distinguishable from a run of empty answers. Absent when no cell carries a gold set.
    */
@@ -56,68 +63,128 @@ function numeric(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+/** One entry while the run is being summed: the same fields a {@link RollupEntry} reports. */
+interface RollupAccumulator {
+  totals: CellTotals;
+  tier: TaskTier | typeof UNCLASSIFIED;
+  front: TaskFront | typeof UNCLASSIFIED;
+  tokens: { -readonly [K in keyof TokenTotals]: number };
+  scoredRecall: number;
+  scoredPrecision: number;
+  scored: number;
+  toolCalls: Record<string, number>;
+  argumentCounts: {
+    reads: { calls: number; ranges: number };
+    files: { calls: number; files: number };
+    selectors: Record<ArgumentSelector, number>;
+    commandTokens: Record<string, number>;
+    commandCd: { calls: number; first: number };
+  };
+}
+
+/**
+ * The sums every grouping shares: cells, their verdicts, and the totals whose mean is taken on the
+ * cells that passed. Shared so a repetition grouping cannot grow a second, divergent copy of the
+ * "a cheap failure is not a saving" rule.
+ */
+interface CellTotals {
+  cells: number;
+  verified: number;
+  failed: number;
+  turns: number;
+  wallTimeMs: number;
+  costUsd: number;
+  successTurns: number;
+  successWallTimeMs: number;
+  successCostUsd: number;
+}
+
+function zeroTotals(): CellTotals {
+  return {
+    cells: 0,
+    verified: 0,
+    failed: 0,
+    turns: 0,
+    wallTimeMs: 0,
+    costUsd: 0,
+    successTurns: 0,
+    successWallTimeMs: 0,
+    successCostUsd: 0,
+  };
+}
+
+function addCellTotals(totals: CellTotals, cell: CellResult): void {
+  const metrics = cell.metrics;
+  const usage = (metrics.usage ?? {}) as unknown as Record<string, unknown>;
+  const costUsd = numeric(usage["costUsd"]);
+  totals.cells += 1;
+  if (cell.outcome === "verified-pass") {
+    totals.verified += 1;
+    totals.successTurns += numeric(metrics.turns);
+    totals.successWallTimeMs += numeric(metrics.wallTimeMs);
+    totals.successCostUsd += costUsd;
+  } else {
+    totals.failed += 1;
+  }
+  totals.turns += numeric(metrics.turns);
+  totals.wallTimeMs += numeric(metrics.wallTimeMs);
+  totals.costUsd += costUsd;
+}
+
+function onSuccessOf(totals: CellTotals): NonNullable<RollupEntry["onSuccess"]> {
+  return {
+    cells: totals.verified,
+    turns: totals.successTurns / totals.verified,
+    wallTimeMs: totals.successWallTimeMs / totals.verified,
+    costUsd: totals.successCostUsd / totals.verified,
+  };
+}
+
+/** One repetition's totals: the same sums, grouped by `CellResult.repetition`. */
+export interface RepetitionRollup {
+  readonly repetition: number;
+  readonly cells: number;
+  readonly verified: number;
+  readonly failed: number;
+  readonly turns: number;
+  readonly wallTimeMs: number;
+  readonly costUsd: number;
+  /** The averages over the repetition's passing cells, with the same rule as the tier rollup. */
+  readonly onSuccess?: {
+    readonly cells: number;
+    readonly turns: number;
+    readonly wallTimeMs: number;
+    readonly costUsd: number;
+  };
+}
+
 /**
  * Group a finished run by tier and front. Every cell lands in exactly one entry, so the entries add
  * up to the run: a cell whose task declares no tier or front is counted as `unclassified` rather
  * than dropped, which keeps the totals honest.
  */
 export function rollupByTierAndFront(cells: readonly CellResult[]): readonly RollupEntry[] {
-  const entries = new Map<string, {
-    tier: TaskTier | typeof UNCLASSIFIED;
-    front: TaskFront | typeof UNCLASSIFIED;
-    cells: number;
-    verified: number;
-    successTurns: number;
-    successWallTimeMs: number;
-    successCostUsd: number;
-    scoredRecall: number;
-    scoredPrecision: number;
-    scored: number;
-    failed: number;
-    turns: number;
-    wallTimeMs: number;
-    costUsd: number;
-    tokens: { -readonly [K in keyof TokenTotals]: number };
-    toolCalls: Record<string, number>;
-  }>();
+  const entries = new Map<string, RollupAccumulator>();
 
   for (const cell of cells) {
     const tier = cell.tier ?? UNCLASSIFIED;
     const front = cell.front ?? UNCLASSIFIED;
     const key = `${tier}/${front}`;
-    const entry = entries.get(key) ?? {
+    const entry: RollupAccumulator = entries.get(key) ?? {
+      totals: zeroTotals(),
       tier,
       front,
-      cells: 0,
-      verified: 0,
-      successTurns: 0,
-      successWallTimeMs: 0,
-      successCostUsd: 0,
       scoredRecall: 0,
       scoredPrecision: 0,
       scored: 0,
-      failed: 0,
-      turns: 0,
-      wallTimeMs: 0,
-      costUsd: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
       toolCalls: {},
+      argumentCounts: zeroArgumentCounts(),
     };
 
     const metrics = cell.metrics;
     const usage = (metrics.usage ?? {}) as unknown as Record<string, unknown>;
-    entry.cells += 1;
-    if (cell.outcome === "verified-pass") {
-      entry.verified += 1;
-      entry.successTurns += numeric(metrics.turns);
-      entry.successWallTimeMs += numeric(metrics.wallTimeMs);
-      entry.successCostUsd += numeric(usage["costUsd"]);
-    } else {
-      entry.failed += 1;
-    }
-    entry.turns += numeric(metrics.turns);
-    entry.wallTimeMs += numeric(metrics.wallTimeMs);
-    entry.costUsd += numeric(usage["costUsd"]);
+    addCellTotals(entry.totals, cell);
     entry.tokens = {
       input: entry.tokens.input + numeric(usage["input"]),
       output: entry.tokens.output + numeric(usage["output"]),
@@ -135,6 +202,19 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     for (const [tool, count] of Object.entries(metrics.toolCallsByName ?? {})) {
       entry.toolCalls[tool] = (entry.toolCalls[tool] ?? 0) + numeric(count);
     }
+    const cellArguments = metrics.argumentCounts;
+    entry.argumentCounts.reads.calls += numeric(cellArguments?.reads?.calls);
+    entry.argumentCounts.reads.ranges += numeric(cellArguments?.reads?.ranges);
+    entry.argumentCounts.files.calls += numeric(cellArguments?.files?.calls);
+    entry.argumentCounts.files.files += numeric(cellArguments?.files?.files);
+    for (const selector of ARGUMENT_SELECTORS) {
+      entry.argumentCounts.selectors[selector] += numeric(cellArguments?.selectors?.[selector]);
+    }
+    for (const [token, count] of Object.entries(cellArguments?.commandTokens ?? {})) {
+      entry.argumentCounts.commandTokens[token] = (entry.argumentCounts.commandTokens[token] ?? 0) + numeric(count);
+    }
+    entry.argumentCounts.commandCd.calls += numeric(cellArguments?.commandCd?.calls);
+    entry.argumentCounts.commandCd.first += numeric(cellArguments?.commandCd?.first);
     entries.set(key, entry);
   }
 
@@ -143,18 +223,9 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       key: `${entry.tier}/${entry.front}`,
       tier: entry.tier,
       front: entry.front,
-      cells: entry.cells,
-      verified: entry.verified,
-      ...(entry.verified === 0
-        ? {}
-        : {
-            onSuccess: {
-              cells: entry.verified,
-              turns: entry.successTurns / entry.verified,
-              wallTimeMs: entry.successWallTimeMs / entry.verified,
-              costUsd: entry.successCostUsd / entry.verified,
-            },
-          }),
+      cells: entry.totals.cells,
+      verified: entry.totals.verified,
+      ...(entry.totals.verified === 0 ? {} : { onSuccess: onSuccessOf(entry.totals) }),
       ...(entry.scored === 0
         ? {}
         : {
@@ -164,13 +235,42 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
               scored: entry.scored,
             },
           }),
-      failed: entry.failed,
-      turns: entry.turns,
-      wallTimeMs: entry.wallTimeMs,
+      failed: entry.totals.failed,
+      turns: entry.totals.turns,
+      wallTimeMs: entry.totals.wallTimeMs,
       // Rounded to the micro-dollar the usage records already carry, so the file stays readable.
-      costUsd: Math.round(entry.costUsd * 1e6) / 1e6,
+      costUsd: Math.round(entry.totals.costUsd * 1e6) / 1e6,
       tokens: entry.tokens,
       toolCalls: entry.toolCalls,
+      argumentCounts: entry.argumentCounts,
     }))
     .sort((left, right) => left.key.localeCompare(right.key));
+}
+
+/**
+ * Group a finished run by repetition index. At one repetition this is a single `0` entry, so a
+ * reader always learns how many repetitions the record holds; at three it separates the repetitions
+ * instead of summing them, which is what a paired read compares before it pairs the cells.
+ */
+export function rollupByRepetition(cells: readonly CellResult[]): readonly RepetitionRollup[] {
+  const entries = new Map<number, CellTotals>();
+
+  for (const cell of cells) {
+    const totals = entries.get(cell.repetition) ?? zeroTotals();
+    addCellTotals(totals, cell);
+    entries.set(cell.repetition, totals);
+  }
+
+  return [...entries.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([repetition, totals]) => ({
+      repetition,
+      cells: totals.cells,
+      verified: totals.verified,
+      failed: totals.failed,
+      turns: totals.turns,
+      wallTimeMs: totals.wallTimeMs,
+      costUsd: Math.round(totals.costUsd * 1e6) / 1e6,
+      ...(totals.verified === 0 ? {} : { onSuccess: onSuccessOf(totals) }),
+    }));
 }

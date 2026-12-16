@@ -12,7 +12,7 @@ status: draft
 
 This document defines how the project decides whether an optimization works. It is written for the owner who approves budgets and the implementer who must choose a default: each experiment names a hypothesis, a baseline, a versioned fixture and an independent verifier, and a variant that fails a hard gate stays disabled however large its savings are. Quality and safety gates precede performance comparisons, so a number counts only when a report records the run that produced it.
 
-Status: protocol only for agent benchmarks. No local or paid agent benchmark has been run. Externally reported benchmark numbers are not results achieved by this project. The only retrieval measurements that exist are offline measurements on synthetic fixtures, reported in §10 and in the Stage A reports.
+Status: protocol plus recorded runs. Agent, repository and non-code pilots have recorded reports under [`benchmarks/reports/`](../benchmarks/reports/), and the benchmark cycle through run 14 is recorded in the ledger at `odd/tasks/bench-cycle.md`; externally reported benchmark numbers remain the authors' own and are not results of this project. The offline retrieval measurements on synthetic fixtures are in the Stage A and non-code reports, and §10 records the non-code pilot status.
 
 ## 1. Decision rule
 
@@ -79,6 +79,32 @@ Run targeted ablations with all else fixed: graph vs no graph; metadata vs repla
 
 Interface variants: I0 native schema/description/output; I1 description only; I2 schema simplification; I3 compact output; I4 semantic delta; I5 adaptive output; I6 model-specific profile. For prompts P0 no extra guidance, P1 global, P2 role, P3 model adjustment; keep execution policies fixed. Measure tool selection and valid arguments separately from quality. Compare output formats on equivalent data (text/Markdown/JSON/TOON when applicable) using actual tokenizers or labeled estimates. Include ambiguous symbols, errors, unchanged failing tests, removed-window commits, result recall and exact edit anchors.
 
+### 3.1 Current live suites and arms
+
+The runner exposes five suites from one registry; each suite keeps its own counts, fixture and arm list so adding one does not change a recorded run.
+
+| Suite | Tasks | Arms | Cells | Fixture |
+|---|---:|---|---:|---|
+| `agents` (default) | 16 | A, B, C, D | 64 | committed `agents-repo` fixture |
+| `non-code` | 12 | K0, K1, K2, K3 | 48 | committed `non-code-repo` fixture |
+| `repos` | 13 | A, C, P, R | 52 | pinned public repository clones |
+| `headroom` | 4 | A, C, R | 12 | committed `headroom-repo` fixture |
+| `scale` | 6 | A, C, R | 18 | committed `headroom-repo` fixture |
+
+Arms in the live harness:
+
+| Arm | Configuration |
+|---|---|
+| A | Native Pi, no package extension |
+| B | A plus conventional CodeGraph tools (benchmark-only pass-through extension; index prepared before launch and counted in wall time) |
+| C | A plus this package with `explore` enabled |
+| D | C plus output adapters and `recall` |
+| P | C with prompt guidance enabled |
+| R | Same-name replacement surface (`grep`, `read`, `edit`, `bash`) with ownership recorded from the host registry; rejects a cell as `error` if a claimed name is not owned |
+| K0–K3 | Non-code content policies: current code-only baseline, explicit selection defaulting to `code`, adaptive default `auto`, always search all eligible kinds |
+
+**`codemode` is declared in every arm** on the same base tool list (`read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`). The host ships `codemode` inactive by default, so naming it explicitly enables it and keeps baseline and treatment on the same tool surface; `--tools` replaces the host's default selection. Arm R's `--tools` value is byte-identical to arm A's, so reports distinguish them by arm id and ownership, not tool list. The non-code K arms carry a data policy rather than prose.
+
 ## 4. Reproducibility
 
 Each run records Git commit and fixture snapshot including dirty data, task ID/prompt hash, allowed tools, exact host/provider/model/version, reasoning setting, config/asset/schema hashes, graph/provider version, tool list and effective metadata, environment/OS/hardware, seed if supported, cache condition, index state, timestamps and pricing assumptions.
@@ -134,9 +160,40 @@ flowchart LR
 
 ## 8. Run manifest and report
 
-Future runner writes JSONL events and Markdown report (all runner code `.ts`; the Stage B infrastructure is in [`benchmarks/agents/`](../benchmarks/agents/README.md)). Proposed manifest fields: runId, taskId, variant, repeat, hostVersion, providerVersion, modelId, reasoning, configHash, toolSchemaHash, fixtureCommit, snapshotHash, indexState, cacheState, start/end, outcome, verifier, actualUsage/estimatedUsage, costType, priceSource, eventsPath, patchHash, exclusions, errors. Store report artifacts outside runtime package; no raw private prompts/code by default.
+The runner writes JSONL events and JSON/Markdown reports (all runner code `.ts`; the Stage B infrastructure is in [`benchmarks/agents/`](../benchmarks/agents/README.md)). Manifest fields: runId, taskId, variant, repeat (0-based repetition), hostVersion, providerVersion, modelId, reasoning/thinking, configHash, toolSchemaHash, fixtureCommit, snapshotHash, indexState, cacheState, start/end, outcome, verifier, actualUsage/estimatedUsage, costType, priceSource, eventsPath, patchHash, exclusions, errors. Store report artifacts outside the runtime package; raw transcripts are opt-in only.
 
-A report includes hypothesis, exact command, versions, baseline/variant, task counts, failure classes, quality gate, per-metric effects and intervals, negative findings, limitations and a recommendation (enable/opt-in/reject). Keep original data for reproducibility subject to retention and privacy. No report generated by this documentation handoff represents executed benchmarks.
+A report includes hypothesis, exact command, versions, baseline/variant, task counts, failure classes, quality gate, per-metric effects and intervals, negative findings, limitations and a recommendation (enable/opt-in/reject). Keep original data for reproducibility subject to retention and privacy. Recorded reports live under `benchmarks/reports/`.
+
+### 8.1 Paired report (`report.json`)
+
+The runner writes `report.json` beside `aggregate.json` and prints one summary line naming each arm's verified count, cost per success and complete/incomplete pair counts.
+
+- **Outcome buckets** stay separate per arm × task and arm × tier/front: `verified-pass`, `verified-fail`, `turn-limit`, `wall-clock-limit`, `aborted`, `error`. Pass statistics use only `verified-pass` cells (median, nearest-rank p95).
+- **Pairs** share `(taskId, repetition)`; incomplete pairs are counted and discarded. Pair differences are `armB − armA` over complete pairs.
+- **McNemar** is the exact two-sided binomial test on discordant pairs, with no continuity correction.
+- **Task-clustered bootstrap 95% intervals** resample whole `taskId` clusters with replacement for 2,000 draws with a deterministic PRNG (`mulberry32`, seed `20261212` by default) and linear interpolation for percentiles.
+- **`allTasks` versus `decision`.** Each arm pair carries both paired verdicts: `allTasks` over every complete pair, and `decision` over non-floor tasks only. Tasks with `floor: true` are reported in their own `floor` bucket and excluded from the decision denominator; top-level pair fields mirror `allTasks`.
+- **`partialScore`** is the fraction of editable files whose per-file byte probe passed when a task names editable files, the gold recall for file-set tasks, otherwise the fraction of probe subtests passed, and is absent when no test ran. Reports give median over all scored cells and median over failing scored cells, with counts.
+- **Cost per verified success** is all attempts' cost, failures included, divided by verified successes, and `null` with zero successes.
+- **Counterbalanced order** rotates the starting arm per `(taskIndex + repetition) % arms.length`, so repetitions do not all start with the same arm.
+- **Metadata** in `aggregate.json` records thinking level (or `default`), provider (or `unknown`), model, host version, package commit, repetition seed, counterbalance rule and price-table source; every cell records `warmCache` (false for the first cell of the run, true afterwards), `resultTools` (model-visible bytes and hash per finalized result), `cacheHitRatio`, `timeToFirstToolMs`, argument counters and `ownership`. `--keep-raw` (default off) writes one raw RPC JSONL transcript per cell.
+
+### 8.2 Cycle procedure and ledger
+
+1. State one variant per run in one line: what changes and the expected direction of effect. Two changes ride together only when their surfaces cannot interact.
+2. Run the declared suite with pinned host, model, repetitions and caps (for example `--suite scale --repetitions 10` and `--suite repos --repetitions 3`, arms A and R, fresh `--out` directory).
+3. Read `report.json`, never raw sums alone: pass McNemar p value and task-clustered bootstrap CI of pass rate (decision denominator), paired turn/token/cost differences with 95% CI, cost per verified success per arm, `partialScore` medians, outcome buckets and behavioral counters (`commandCd`, batch counts, ownership, result bytes by tool, in-session duplicate result bytes).
+4. Decide: **keep** when the decision metric improves without a pass regression and behavioral counters move as intended; **revert** when a metric regresses significantly or pass drops; **inconclusive** when the CI crosses zero (keep only as a prerequisite and re-run with more repetitions); **combine** only after each part was measured alone, and revert the last part if the combination regresses.
+5. Record one ledger row per run at `odd/tasks/bench-cycle.md`; keep the full `aggregate.json`/`report.json` of a kept or reverted run so the evidence survives temporary output directories.
+
+### 8.3 Recorded benchmark-cycle result (run 14)
+
+Run 14 was the final recorded run of the cycle: arms A and R, `opencode-go/deepseek-v4.1-flash`, pinned host 1.10.0, `--max-attempts` and `--budget-usd 10` caps, with the payload reduced to +767 B over native, bounded `grep` enrichment (20 verified matches, at most 3 symbols, 2 callers and 1 test reference per symbol), raised `scale` caps, floor tasks excluded from the decision denominator and `partialScore` recorded. `codemode` was not yet declared in every arm for run 14; it is now standard in the harness for later runs.
+
+- **`scale`** (6 tasks, 60 pairs): A 60/60 versus R 59/60, McNemar p = 1. R was worse in turns (+0.53, CI [0.32, 0.85]), tokens (+4,163, CI [2,416, 6,019]) and cost (+$0.00018, CI [7.2e-5, 2.9e-4]); cost per verified success A $0.00142 versus R $0.00162. The suite was at ceiling after the raised caps. With only six tasks, the task-clustered bootstrap resamples six clusters; these intervals are coarse and nominal.
+- **`repos`** (13 tasks, 39 pairs; 33 in the decision denominator after two floor tasks are excluded): over all tasks A 35 versus R 36, McNemar p = 1; turns −0.03 CI [−0.36, 0.36]; tokens −4,685 CI [−22,320, 7,052]; cost −$0.00006 CI [−$0.00062, $0.00034]; cost per verified success over all tasks A $0.00270 versus R $0.00256 (R about 5% better); over the decision denominator A 29 versus R 30, cost per verified success A $0.00283 versus R $0.00256, turns +0.03. `partialScore` medians 1.0 both; `partialScore` medians 1.0 in both arms. With the never-`cd` guideline, `scale` `cd` counts were A 79 versus R 11.
+
+These are single-host, single-model results from one cycle run: the broad intervals and the nominal six-task bootstrap on `scale` do not establish equivalence, floor tasks are excluded by rule, and no default is promoted on this record alone.
 
 ## 9. Compound shell evaluation
 
@@ -144,7 +201,7 @@ Run the [SH-01..13 fixture suite](SHELL_EXECUTION.md#6-acceptance-fixtures-and-m
 
 ## 10. Non-code retrieval evaluation
 
-Status: protocol only. Nothing here has been run, and the current measured evidence covers code retrieval on a synthetic fixture ([Stage A](../benchmarks/reports/stage-a.md), [rerun](../benchmarks/reports/stage-a-rerun.md)); there is no document or configuration measurement yet. Every expected benefit in this section is a hypothesis. Studies that report documentation effects in other settings are author-reported, are not reproduced here and are not project results.
+Status: protocol and two executed pilots. The non-code suites have recorded runs in [non-code-pilot.md](../benchmarks/reports/non-code-pilot.md) and [non-code-pilot-2.md](../benchmarks/reports/non-code-pilot-2.md), but neither exercised the content policy: recomputing both gave `backendCalls: 0` and zero `explore` calls in all 48 cells, so agents answered with `bash`, `read` and `grep` and the four arms are four samples of one behavior. Required-document recall is not separately scored because every probe asserts exact equality against gold. The offline code-retrieval evidence is in the Stage A reports and the offline non-code fixture report ([non-code-retrieval.md](../benchmarks/reports/non-code-retrieval.md)); every expected benefit in this section remains a hypothesis, no `auto` default is promoted, `features.knowledgeRetrieval` stays off and the knowledge index stays unbuilt. Studies that report documentation effects in other settings are author-reported, are not reproduced here and are not project results.
 
 This experiment answers [B-07](../PRD.md#b-adaptive-evidence): does retrieving documentation and configuration alongside code improve verified task outcomes without crowding out code, and which selection strategy should be the default? It is a paired comparison of four policies on the same tasks, not a test of a retrieval library. Its live layer is plan item `B03a`; §10.1 and §10.2 are the two layers that item runs.
 
@@ -195,3 +252,19 @@ Recorded per run: verified success; required-document and required-setting recal
 - A small pilot is directional: an interval that crosses the unacceptable-loss margin keeps the feature opt-in and schedules more evidence, never a default.
 
 Report structure follows §8, with per-class paired differences and the arm the recommendation concerns. Cite external studies only as author-reported context, with the requirement to verify the source before quoting any number.
+
+### 8.4 Run 15 and the standard tool surface
+
+Run 15 measured a parallel-call hint on the bash loadout line (scale, 6 tasks, 60 pairs, codemode not yet declared in every arm): A 60/60 versus R 58/60, turns +0.57 CI [0.17, 0.92], tokens +5,067 CI [2,352, 7,612] — the hint did not reduce turns and was reverted (payload back to +767 B). Its `repos` leg ran after `codemode` became part of the standard surface declared in every arm: A 35/39 versus R 39/39 (McNemar p = 0.125, four discordant pairs all for R), turns +0.54 CI [0.05, 0.92], tokens +4,687 CI [−3,979, 10,616], cost per verified success equal at $0.00251; both arms used codemode about 23-24 times and the batch options zero times on that leg. From run 16 on, every arm declares `codemode`, `explore`'s text is the rewritten trigger-based description with one worked example, and the parallel hint is gone.
+
+### 8.5 Runs 17-18: the architecture suite and the separate `explore` tool
+
+A new `arch` suite asks deterministic discovery questions (request flow, impact partition, callers through re-exports, complete sets) with literal-gold probes, on pinned fastify/hono/nest plus two large-repository tasks on vitest (589 TypeScript files). Run 17 (4 tasks, 60 cells, arms A bare, C with `explore` declared first, R replacement): all arms 20/20, `explore` called 0 times in arm C although the request prompt showed it first with trigger text and a worked example. Run 18 added the two vitest tasks (90 cells): all arms 29/30, McNemar p = 1 for every pair, `explore` called once in 30 arm-C cells; turns A 162 / C 167 / R 167; tokens A 2.00M / C 2.20M / R 2.13M; cost per verified success $0.00373 / $0.00380 / $0.00400; C tokens significantly higher than A (+6,725 CI [1,784, 12,620]). Recorded verdict: the separate structural tool is not selected even in the condition its engine benchmark describes, so the shipped approach is the replacement surface (structure embedded in the familiar tools) with `explore` kept as an optional explicitly-invoked tool.
+
+### 8.6 Runs 19-27: genuinely different mechanisms, hard suites and the unified search tool
+
+After the separate-tool wording line closed, a new cycle tested mechanisms that differ structurally from the replaced schemas, on three suites including a hard suite (vulnerability audit with decoys, exploit fix, and cross-package renames on pinned Nest and Vitest) and two composite architecture tasks requiring four relations at once (197 matching lines across 72 files for vitest `stringify`; 141 lines across 37 files for Nest `ExecutionContextHost`). Results by mechanism: a system-prompt workflow playbook moved tool selection strongly (`explore` 0 → 20-21 calls; unified `search` 5-7 → 59-97 calls) but raised cost and caused verified failures when it told the model to trust results without re-verifying; a drift nudge after repeated discovery calls was neutral/slightly cheaper; a same-name `find` alias backed by the structural pipeline was never called (0) and cost more tokens; transparent interception of native discovery results never fired on simple-only detection (99.6% of real bash calls are compound) and, after compound parsing, showed no benefit and more turns; DSH-style tool-order plus tool-local bash redirect metadata moved `search` use to 26-56 calls without system-prompt bloat, at baseline-level tokens on arch but lost three verified tasks on repos; the replacement surface `R` regressed on the hard suite (71 turns and 614k tokens vs 48 and 325k for A and U) while buying nothing in verified pass. The unified `search` tool on the native surface (`U`: one tool with `auto/text/path/symbol/callers/impact/flow/related` over the same providers) had the only consistent edge: best cost per verified success on repos (runs 21 and 26: $0.00223 and $0.00216), parity on hard (48 turns/325k, equal to A), and significantly fewer turns than A on the composite high-headroom architecture tasks (-0.58 CI [-1.0, -0.17] with 23/24 vs 24/24 pass and partial 23.8/24). The honest reading: against bare Pi with codemode, structure embedded behind one familiar search entry point saves turns and cost in discovery-heavy work; it does not yet lift verified-pass above shell. Next step: port the unified search tool from the benchmark extension into the package surface and measure it as the shipped arm.
+
+### 8.7 Runs 28-30: conditional examples, context guard and no-mode routing
+
+Run 28 tested conditional per-mode worked examples (`EX`) on the eight-task architecture suite: all arms passed 24/24 except `U` 23/24, `EX` moved mode diversity (13 `search` calls: text 6, symbol 5, callers 1, path 1 vs `U` text 12/symbol 1) but cost +0.333 turns CI [0.042, 0.583] and was not adopted. Run 29 tested the context/read guard `G` on the 13-task repository suite: all arms 38/39 except `U` 36/39, and the guard never engaged (0 stubs across 39 cells; 9 read calls, all non-trivial), discarding session elision as a mechanism consistent with the literature review (exact duplicates 0.3% of result bytes; visibility and cache caveats). Run 30 tested no-mode search routing with edit-ready snippets (`AR`) and a 242-byte tool-local verification/minimal-diff contract (`V`) on architecture: `A` 24/24 and `AR`/`U`/`V` 23/24 each (one partial); `AR` called `search` once in 24 cells so the routing was not exercised, with turns -0.667 CI [-1.333, -0.042] and best cost per success $0.00457 read as trajectory variance; `V` had worst cost per success $0.00519. Cycle verdict: the unified search tool remains the candidate surface, no prompt/guard/verification/example mechanism was adopted, and the next cycle is the auto-test module.

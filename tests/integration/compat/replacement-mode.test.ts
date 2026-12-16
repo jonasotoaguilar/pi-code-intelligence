@@ -46,7 +46,7 @@ const HANDBOOK = [
 const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', "  }", "}", ""].join("\n");
 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
-const NATIVE_BASH_PARAMETERS = ["command", "timeout"];
+const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
 const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "reads", "section", "symbol"];
 const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "path"];
 
@@ -377,7 +377,7 @@ describe("in replacement mode this package answers with its own read payload", (
     // One same-name registration, no conflict, and the host's own schema on the name.
     assert.doesNotMatch(run.outcome.stderr, /conflicts with/);
     assert.equal(owner(run, "bash")?.path, PROBE_EXTENSION, "this package owns bash");
-    assert.deepEqual(owner(run, "bash")?.parameterKeys, NATIVE_BASH_PARAMETERS, "the host's own parameters");
+    assert.deepEqual(owner(run, "bash")?.parameterKeys, REPLACEMENT_BASH_PARAMETERS, "the owned schema: the host's two plus `workdir`");
     assert.equal(activeTools(run).includes("bash"), true);
 
     // A command runs and the host's result object comes back: text, error state, structured keys.

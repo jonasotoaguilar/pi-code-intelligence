@@ -21,7 +21,15 @@ export const EXPLORE_TOOL_NAME = "explore";
 
 /** TOOL_CONTRACTS.md §2 wording: discovery in one call, not an index admin tool. */
 export const EXPLORE_TOOL_DESCRIPTION =
-  "Find code implementations, callers, dependencies, execution flows, and affected files. Returns relevant source code and precise locations. Use to understand how code works or where to implement a change. Prefer it over grep and read for who calls something, what a change breaks, or how a request flows across files: one structural query replaces several text searches.";
+  "Find code implementations, callers, dependencies, execution flows, and affected files. " +
+  "Returns verified source ranges (path:start-end), call paths, the blast radius of a change, and " +
+  "complete sets of callers, implementations and tests; source snippets appear only when needed. " +
+  "Prefer explore over grep or read when one pattern cannot express the question — who calls X, " +
+  "what breaks if I change X, how a request reaches Y, list every X — or before grepping and " +
+  "reading several files to rebuild the chain. It takes no pattern: pass the question, symbol name " +
+  "or literal in query. Results state coverage and limits; an empty result is not proof of absence.\n\n" +
+  'Example: explore({query:"who calls refreshSession"}) returns\n' +
+  "Caller: src/middleware.ts:3-5 — requireSession → refreshSession";
 
 /**
  * The properties of the published `explore` input: one query and an optional scope. The gated
@@ -29,9 +37,21 @@ export const EXPLORE_TOOL_DESCRIPTION =
  * budgets stay internal, and no index-admin knob is exposed.
  */
 const exploreInputProperties = {
-  query: Type.String({ minLength: 1, maxLength: 500 }),
+  query: Type.String({
+    minLength: 1,
+    maxLength: 500,
+    description:
+      'Question, symbol, path or literal to find; name the relation or job, e.g. "who calls refreshSession" or "what breaks if I change parseConfig".',
+  }),
   /** Workspace-relative path or directory; retrieval is restricted to it, never widened. */
-  scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+  scope: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 500,
+      description:
+        'Workspace-relative file or directory that limits the search, e.g. "src" or "lib/auth"; omit for the whole workspace.',
+    }),
+  ),
 } as const;
 
 export const ExploreInputSchema = Type.Object(exploreInputProperties, strict);
@@ -170,7 +190,10 @@ export const EXPLORE_EMPTY_STATEMENT =
  * `code` until the `auto` routing is measured.
  */
 export const EXPLORE_CONTENT_VALUES = ["auto", "code", "docs", "config", "all"] as const;
-export const ExploreContentSchema = Type.Enum(EXPLORE_CONTENT_VALUES);
+export const ExploreContentSchema = Type.Enum(EXPLORE_CONTENT_VALUES, {
+  description:
+    "Restrict evidence: auto, code, docs, config or all; use docs for docs and config for manifests/settings, omit for code.",
+});
 export type ExploreContent = Static<typeof ExploreContentSchema>;
 
 /** The shipped input plus the selector; never registered while the feature flag is off. */
@@ -210,26 +233,22 @@ export function exploreToolSurface(knowledgeRetrieval: boolean): ExploreToolSurf
 /** The host's own name: the model's habitual `grep` call is answered by this engine (S3). */
 export const GREP_TOOL_NAME = "grep";
 
-/** Matched lines above this bound reach no graph: the bound is what keeps the block bounded. */
-export const GREP_ENRICHMENT_MAX_HITS = 5;
+/** Matched lines above this bound reach no graph: the bound is what keeps the block rare. */
+export const GREP_ENRICHMENT_MAX_HITS = 20;
 
 /** Matched symbols enriched per call; matches beyond it keep the plain answer only. */
 export const GREP_ENRICHMENT_MAX_SYMBOLS = 3;
 
 /** Callers shown per symbol; a graph answer is never printed unbounded. */
-export const GREP_ENRICHMENT_MAX_CALLERS = 3;
+export const GREP_ENRICHMENT_MAX_CALLERS = 2;
 
 /** Test references shown per symbol. */
-export const GREP_ENRICHMENT_MAX_TESTS = 2;
+export const GREP_ENRICHMENT_MAX_TESTS = 1;
 
 /**
  * The one sentence added to the host's own description: it states the rule the tool applies, so the
  * bound is visible before a call is made and never discovered by trial.
  */
-export const GREP_ENRICHMENT_DESCRIPTION_SUFFIX =
-  ` When \`pattern\` is one identifier and there are at most ${String(GREP_ENRICHMENT_MAX_HITS)} matches, ` +
-  "each matched symbol also reports its definition, callers and referencing tests with line ranges; " +
-  "otherwise use `explore` for those.";
 
 /** Printed when a bound or a provider state keeps the answer at plain matches. */
 export const GREP_ENRICHMENT_SKIPPED_NOTE = "use `explore` for the definition, callers and tests of one symbol";
@@ -315,34 +334,28 @@ export function bashDefinitionLine(input: {
  * lines plus the space that joins each to the host's own words are {@link
  * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most, and a test enforces the number.
  */
-export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 420;
+export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
 
 /**
  * `bash` is the host's snippet subject, not its description: "Execute bash commands (ls, grep,
  * find, etc.)" teaches the anti-pattern. This line is the counterweight, one line, declarative.
- *
- * **It names no tool on purpose.** Any sentence that named one would be a claim about a set other
- * extensions change after this package has spoken (`odd/tasks/tool-surface.md` L53): the *active*
- * set can be narrowed at `session_start` or in another extension's `before_agent_start`, and a
- * loadout can hide a declaration. So the sentence points at a capability class — "the dedicated file
- * tools this session declares" — and at the shell commands those tools replace, which are commands,
- * not tools. A sentence about no particular tool cannot name one that is absent.
+ * It stays short (S17, token economy): it names the three file tools and the common shell commands
+ * they replace, while the owned tool's guidelines carry the longer batch and `workdir` rules.
  *
  * It belongs to the loadout seam, not to the owned definition, because the arm is resolved per
  * session (`session_start`, reload) while the definition is built once at load: the seam is where the
  * arm is known and re-read, so the sentence appears exactly while the arm is on and the tool is
  * declared.
  */
-export const BASH_DESCRIPTION_LINE =
-  "Prefer the dedicated file tools this session declares for viewing, searching or changing files over shell commands such as cat, sed or rg.";
+export const BASH_DESCRIPTION_LINE = "Use read, grep or edit for files, not cat, sed, rg.";
 
 /** `find` keeps its semantics; the line says what it is for and what `grep` returns instead. */
 export const FIND_DESCRIPTION_LINE =
-  "Use it to locate files by name pattern; to search their contents use `grep`, which returns matching lines with file paths and line numbers.";
+  "Use it for files by name; use `grep` for content with file paths and line numbers.";
 
 /** The same for `ls`: a directory listing is not a content answer. */
 export const LS_DESCRIPTION_LINE =
-  "Use it to see a directory's entries; to search file contents use `grep`, which returns matching lines with file paths and line numbers.";
+  "Use it for directory entries; use `grep` for content with file paths and line numbers.";
 
 /** The three tools, and the one line each gains. No other tool is rewritten by this seam. */
 export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({
@@ -354,13 +367,11 @@ export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Objec
 /**
  * The tools each line names. A line is added only when all of them are declared: guidance that names
  * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
- * is absent is withheld rather than half-true.
- *
- * `bash` is deliberately absent: its line names no tool (`BASH_DESCRIPTION_LINE`), so it has no
- * neighbour condition and no set can make it false. Only `find` and `ls` still name `grep`, and only
- * those two carry a condition.
+ * is absent is withheld rather than half-true. `bash` names `read`, `grep` and `edit`; `find` and
+ * `ls` name `grep`.
  */
 export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  bash: Object.freeze(["read", "grep", "edit"]),
   find: Object.freeze(["grep"]),
   ls: Object.freeze(["grep"]),
 });

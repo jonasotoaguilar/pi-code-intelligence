@@ -15,8 +15,8 @@ test("the repositories suite plans one task per front target against bare Pi", (
   assert.equal(suite.name, "repos");
   assert.deepEqual(
     suite.arms.map((arm) => arm.id),
-    ["A", "C", "P"],
-    "bare Pi, bare Pi plus this package, and the arm that measures its prompt layer",
+    ["A", "C", "P", "R"],
+    "bare Pi, bare Pi plus this package, the prompt arm, and the same-name replacement arm",
   );
   // The comparison arm is C; P exists only to answer whether the shipped guidance, which defaults
   // off, would change tool selection if it reached the model.
@@ -88,4 +88,13 @@ test("the required-file gold matches the cloned repository at the pinned commit"
   walk("lib");
   assert.deepEqual(found.sort(), [...EXPRESS_LIB_REQUIRERS], "the gold equals what the repository contains");
   assert.equal(EXPRESS.commit.length, 40, "the pin is a full commit, not a branch");
+});
+
+test("the two nest tasks are floor while the repaired timeout task is not", () => {
+  const floorIds = REPO_TASKS.filter((task) => task.floor === true).map((task) => task.id).sort();
+  assert.deepEqual(floorIds, [
+    "repo-nest-helpers-importers",
+    "repo-nest-helpers-importers-guided",
+  ]);
+  assert.notEqual(REPO_TASKS.find((task) => task.id === "repo-express-impl-timeout")?.floor, true);
 });

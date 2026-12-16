@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, before, describe, test } from "node:test";
 
@@ -37,9 +37,11 @@ interface Result {
   isError?: boolean;
 }
 
+type BashParams = { command: string; timeout?: number; workdir?: string };
+
 type Executor = (
   id: string,
-  params: { command: string; timeout?: number },
+  params: BashParams,
   signal: AbortSignal | undefined,
   onUpdate: unknown,
   ctx: unknown,
@@ -69,12 +71,40 @@ function harness(settings: BashShellSettings = {}): ReturnType<typeof createBash
   return createBashReplacementTool({ shellSettings: () => settings });
 }
 
+interface CapturedHostCall {
+  readonly toolCallId: string;
+  readonly params: Record<string, unknown>;
+  readonly signal: AbortSignal | undefined;
+  readonly onUpdate: unknown;
+  readonly ctx: unknown;
+}
+
+/** A fake host definition that records exactly what the wrapper hands to the host's own execute. */
+function spyHarness(captured: CapturedHostCall[]): ReturnType<typeof createBashReplacementTool> {
+  const definition = {
+    execute: async (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate: unknown,
+      ctx: unknown,
+    ): Promise<Result> => {
+      captured.push({ toolCallId, params, signal, onUpdate, ctx });
+      return { content: [{ type: "text", text: "FROM-HOST" }] };
+    },
+  };
+  return createBashReplacementTool({
+    shellSettings: () => ({}),
+    bashDefinition: () => definition as unknown as ReturnType<typeof createBashToolDefinition>,
+  });
+}
+
 /** One definition's own `execute`, which is the only thing a differential case calls. */
 function executorOf(definition: { execute: unknown }): Executor {
   return definition.execute as Executor;
 }
 
-async function outcome(execute: Executor, params: { command: string; timeout?: number }): Promise<Outcome> {
+async function outcome(execute: Executor, params: BashParams): Promise<Outcome> {
   try {
     return { status: "returned", result: await execute("call-1", params, undefined, undefined, toolContext()) };
   } catch (error) {
@@ -113,7 +143,7 @@ function normalizedText(result: Result): string {
  * Everything the model receives is compared; the only normalization is each run's own temp file
  * path, whose content is compared file-to-file.
  */
-async function compare(params: { command: string; timeout?: number }): Promise<{
+async function compare(params: BashParams): Promise<{
   readonly ours: Result;
   readonly theirs: Result;
 }> {
@@ -166,12 +196,25 @@ async function compare(params: { command: string; timeout?: number }): Promise<{
 }
 
 describe("the declared surface is the host's own definition", () => {
-  test("parameters, outputSchema, constrained sampling and renderers are the host's objects", () => {
+  test("parameters keeps the host's properties and adds one optional workdir; the rest are the host's objects", () => {
     const tool = harness() as unknown as Record<string, unknown>;
     const native = createBashToolDefinition(root) as unknown as Record<string, unknown>;
     assert.equal(tool["name"], BASH_REPLACEMENT_TOOL_NAME);
-    // Identity, not equality: the host's own schema object is what the model is declared.
-    assert.equal(tool["parameters"], native["parameters"], "the host's parameter schema, by reference");
+    const parameters = tool["parameters"] as Record<string, unknown>;
+    const nativeParameters = native["parameters"] as Record<string, unknown>;
+    assert.equal(parameters["type"], "object", "the root is a plain object");
+    assert.deepEqual(parameters["required"], ["command"], "only the host's command stays required");
+    const properties = parameters["properties"] as Record<string, unknown>;
+    const nativeProperties = nativeParameters["properties"] as Record<string, unknown>;
+    assert.deepEqual(Object.keys(properties).sort(), ["command", "timeout", "workdir"], "one property added");
+    assert.equal(properties["command"], nativeProperties["command"], "the host's command property by reference");
+    assert.equal(properties["timeout"], nativeProperties["timeout"], "the host's timeout property by reference");
+    assert.deepEqual(properties["workdir"], {
+      type: "string",
+      minLength: 1,
+      description:
+        "Working directory for this command. Defaults to the session working directory; a relative path is resolved against it.",
+    });
     assert.equal(tool["outputSchema"], native["outputSchema"], "the host's output schema, by reference");
     assert.deepEqual(tool["constrainedSampling"], native["constrainedSampling"]);
     assert.equal(tool["label"], native["label"]);
@@ -185,6 +228,19 @@ describe("the declared surface is the host's own definition", () => {
     // the host definition per call to carry the session's shell settings, and forwards all five
     // arguments unchanged. The docs say exactly this; a probe comparing identity reports `false`.
     assert.notEqual(tool["execute"], native["execute"], "a delegating wrapper, not the host's function object");
+  });
+
+  test("the parameter schema root has no composition keywords and no serialized ~ keys", () => {
+    const parameters = (harness() as unknown as { parameters: Record<string, unknown> }).parameters;
+    for (const keyword of ["oneOf", "anyOf", "allOf", "not", "enum"]) {
+      assert.equal(
+        Object.hasOwn(parameters, keyword),
+        false,
+        `root ${keyword} is refused by the providers and fails the whole session`,
+      );
+    }
+    const serialized = JSON.stringify(parameters);
+    assert.equal(serialized.includes('"~'), false, `no serialized ~ key reaches the provider: ${serialized}`);
   });
 
   test("the description is the host's own and the prompt metadata is ours, and nothing else changes", () => {
@@ -294,6 +350,86 @@ describe("the host's own shell settings reach the command", () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* workdir chooses the directory without a leading cd in the command           */
+/* -------------------------------------------------------------------------- */
+
+describe("workdir runs the command in the chosen directory", () => {
+  test("the real host executes with that cwd", async () => {
+    const child = join(root, "workdir-child");
+    mkdirSync(child, { recursive: true });
+    const ours = await outcome(executorOf(harness()), { command: "pwd -P", workdir: child });
+    assert.equal(ours.status, "returned", ours.status === "threw" ? ours.message : "");
+    assert.equal(ours.status === "returned" ? textOf(ours.result).trim() : "", realpathSync(child));
+  });
+
+  test("a relative workdir resolves against ctx.cwd", async () => {
+    const captured: CapturedHostCall[] = [];
+    const ours = await outcome(executorOf(spyHarness(captured)), {
+      command: "printf 'OK\\n'",
+      workdir: "nested/child",
+    });
+    assert.equal(ours.status, "returned", ours.status === "threw" ? ours.message : "");
+    assert.equal(captured.length, 1, "the host's own execute was called once");
+    const ctx = captured[0]?.ctx as { cwd?: string };
+    assert.equal(ctx.cwd, join(root, "nested/child"));
+  });
+
+  test("a relative workdir resolves against process.cwd() when ctx has no cwd", async () => {
+    const captured: CapturedHostCall[] = [];
+    const execute = executorOf(spyHarness(captured));
+    const ctxWithoutCwd = toolContext() as Record<string, unknown>;
+    delete ctxWithoutCwd["cwd"];
+    const result = await execute(
+      "call-1",
+      { command: "printf 'OK\\n'", workdir: "nested" },
+      undefined,
+      undefined,
+      ctxWithoutCwd,
+    );
+    assert.deepEqual(result, { content: [{ type: "text", text: "FROM-HOST" }] });
+    assert.equal(captured.length, 1);
+    const ctx = captured[0]?.ctx as { cwd?: string };
+    assert.equal(ctx.cwd, resolve(process.cwd(), "nested"));
+  });
+
+  test("an absolute workdir passes through as given", async () => {
+    const captured: CapturedHostCall[] = [];
+    const absolute = `${root}/one/../two`;
+    await outcome(executorOf(spyHarness(captured)), {
+      command: "printf 'OK\\n'",
+      workdir: absolute,
+    });
+    assert.equal(captured.length, 1);
+    const ctx = captured[0]?.ctx as { cwd?: string };
+    assert.equal(ctx.cwd, absolute);
+  });
+
+  test("workdir is stripped from the params the host receives", async () => {
+    const captured: CapturedHostCall[] = [];
+    await outcome(executorOf(spyHarness(captured)), {
+      command: "printf 'OK\\n'",
+      timeout: 5,
+      workdir: "nested",
+    });
+    assert.equal(captured.length, 1);
+    assert.deepEqual(captured[0]?.params, { command: "printf 'OK\\n'", timeout: 5 });
+    assert.equal(Object.hasOwn(captured[0]?.params ?? {}, "workdir"), false);
+  });
+
+  test("missing workdir passes today's exact params and ctx through", async () => {
+    const captured: CapturedHostCall[] = [];
+    const execute = executorOf(spyHarness(captured));
+    const params: BashParams = { command: "printf 'OK\\n'" };
+    const ctx = toolContext();
+    const result = await execute("call-1", params, undefined, undefined, ctx);
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]?.params, params, "the same params object, by reference");
+    assert.equal(captured[0]?.ctx, ctx, "the same ctx object, by reference");
+    assert.deepEqual(result, { content: [{ type: "text", text: "FROM-HOST" }] });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* the shell path is normalized the way the host normalizes it (defect 1)       */
 /* -------------------------------------------------------------------------- */
 
@@ -361,27 +497,24 @@ describe("the shell path reaches the command the way the host's own normalizatio
 });
 
 /* -------------------------------------------------------------------------- */
-/* the shipped guidance names no tool, so it cannot be stale                   */
+/* the shipped guidance names the file tools to use instead of shell commands */
 /* -------------------------------------------------------------------------- */
 
 /**
- * L53's decision: the guidance stops naming tools. Three rounds each closed one way the text could
- * name an absent tool and each opened another, because the text depended on a set other extensions
- * change after this package has spoken. Text that names no tool cannot be stale, so the rule is
- * mechanical: none of these words may appear as a whole word, in any letter case, in anything the
- * model reads from this package about `bash`. Plain English verbs ("viewing", "searching",
- * "changing") are allowed, and so are the shell commands the guidance replaces.
+ * Reverses L53 (`odd/tasks/tool-surface.md`) for measurement: the guidance names `read`, `grep`
+ * and `edit` explicitly so the model is told which tools replace `cat`, `sed`, `rg` and python
+ * one-liners. The rule is mechanical: those three names may appear in the guidelines, and no other
+ * tool name may appear as a whole word, in any letter case, in anything the model reads from this
+ * package about `bash`. Plain English verbs are allowed, and so are the shell commands the guidance
+ * replaces.
  */
-const FORBIDDEN_GUIDANCE_WORDS = [
-  "read",
-  "grep",
-  "edit",
-  "find",
-  "ls",
-  "write",
-  "explore",
-  "recall",
-] as const;
+const FORBIDDEN_GUIDANCE_WORDS = ["find", "ls", "write", "explore", "recall"] as const;
+
+const NAMED_FILE_TOOLS = ["read", "grep", "edit"] as const;
+
+function namedFileToolsIn(text: string): string[] {
+  return NAMED_FILE_TOOLS.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
+}
 
 /** The words that may not appear, plus the two-word phrase that means the same thing. */
 function forbiddenIn(text: string): string[] {
@@ -393,7 +526,7 @@ function forbiddenIn(text: string): string[] {
   return found;
 }
 
-describe("the shipped bash guidance names no tool", () => {
+describe("the shipped bash guidance names read, grep and edit and no other tool", () => {
   const shippedTexts = (): Array<[string, string]> => [
     ["the snippet", BASH_PROMPT_SNIPPET],
     ...[...BASH_PROMPT_GUIDELINES].map(
@@ -402,31 +535,41 @@ describe("the shipped bash guidance names no tool", () => {
     ["the description sentence", BASH_DESCRIPTION_LINE],
   ];
 
-  test("no shipped text contains a tool name as a whole word", () => {
+  test("no shipped text names a tool outside read, grep and edit", () => {
     for (const [label, text] of shippedTexts()) {
-      assert.deepEqual(forbiddenIn(text), [], `${label} names no tool: ${text}`);
+      assert.deepEqual(forbiddenIn(text), [], `${label} names no other tool: ${text}`);
     }
   });
 
-  test("the snippet still says what bash is for, and no text names a tool to use instead", () => {
+  test("the guidelines name read, grep and edit exactly, and the snippet names only bash", () => {
+    const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
+    assert.deepEqual(
+      namedFileToolsIn(guidelines).sort(),
+      [...NAMED_FILE_TOOLS].sort(),
+      "the guidance names the three file tools and no fourth tool",
+    );
+    assert.deepEqual(namedFileToolsIn(BASH_PROMPT_SNIPPET), [], "the snippet names only bash");
+    assert.deepEqual(namedFileToolsIn(BASH_DESCRIPTION_LINE).sort(), [...NAMED_FILE_TOOLS].sort(), "the seam's description line names the same three tools");
+  });
+
+  test("the snippet still says what bash is for", () => {
     assert.match(BASH_PROMPT_SNIPPET, /\bbash\b/, "the snippet names the tool it belongs to");
     assert.ok(Buffer.byteLength(BASH_PROMPT_SNIPPET, "utf8") < 80, "one short line");
-    // The replacement is a capability class, not a name: "the dedicated file tools this session
-    // declares" is true whatever the session declares.
-    assert.match(
-      [BASH_PROMPT_SNIPPET, ...BASH_PROMPT_GUIDELINES, BASH_DESCRIPTION_LINE].join("\n"),
-      /dedicated file tools this session declares/,
-      "the guidance points at a class of tool, and says which session owns the set",
-    );
   });
 
   test("every bullet names bash and the shell commands it replaces are named as commands", () => {
     for (const guideline of BASH_PROMPT_GUIDELINES) {
       assert.match(guideline, /\bbash\b/, `the bullet names the tool it belongs to: ${guideline}`);
     }
-    assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "S7: at most three bullets");
+    assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "at most three short bullets");
+    assert.ok(
+      BASH_PROMPT_GUIDELINES.includes(
+        "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+      ),
+      "the workdir guideline is declared",
+    );
     const all = BASH_PROMPT_GUIDELINES.join("\n");
-    for (const command of ["cat", "sed", "rg"]) {
+    for (const command of ["cat", "sed", "rg", "python"]) {
       assert.match(all, new RegExp(`\\b${command}\\b`), `the anti-pattern command ${command} is named`);
     }
     // The host's own rule is restated, not dropped.

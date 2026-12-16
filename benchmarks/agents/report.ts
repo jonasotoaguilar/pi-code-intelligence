@@ -1,0 +1,654 @@
+import { DEFAULT_RUN_SEED } from "./types.ts";
+import type { ArmId, CellOutcome, CellResult, TaskFront, TaskTier } from "./types.ts";
+
+/**
+ * Arm-aware paired report for one run (BENCHMARKS §5–§6.2).
+ *
+ * The tier rollup sums; this report compares. Outcomes stay in their own buckets instead of one
+ * `failed` count, distributions are restricted to verified-pass cells, and arm differences use only
+ * pairs sharing `(taskId, repetition)`. Incomplete pairs are discarded and counted. The paired
+ * pass/not-pass table carries an exact two-sided McNemar p-value, and every metric difference gets a
+ * 95% percentile interval from a task-clustered bootstrap whose PRNG (`mulberry32`) and seed are
+ * recorded so the same cells always produce the same report.
+ */
+
+/** The deterministic bootstrap seed; `RunPlan.seed` defaults to it. */
+export const REPORT_BOOTSTRAP_SEED = DEFAULT_RUN_SEED;
+export const REPORT_BOOTSTRAP_RESAMPLES = 2_000;
+export const REPORT_PRNG = "mulberry32";
+export const REPORT_SCHEMA_VERSION = 1;
+
+export const CELL_OUTCOMES: readonly CellOutcome[] = [
+  "verified-pass",
+  "verified-fail",
+  "turn-limit",
+  "wall-clock-limit",
+  "aborted",
+  "error",
+];
+
+export type OutcomeCounts = Readonly<Record<CellOutcome, number>>;
+
+export interface Distribution {
+  readonly median: number;
+  readonly p95: number;
+}
+
+export interface PassStats {
+  /** Number of verified-pass cells these distributions describe. */
+  readonly count: number;
+  readonly turns: Distribution;
+  readonly tokens: Distribution;
+  readonly costUsd: Distribution;
+  readonly wallTimeMs: Distribution;
+}
+
+export interface ArmTaskSummary {
+  readonly armId: ArmId;
+  readonly taskId: string;
+  /** True for a known-hard floor task; those cells also appear in the separate `floor` bucket. */
+  readonly floor: boolean;
+  readonly cells: number;
+  readonly outcomes: OutcomeCounts;
+  readonly passStats: PassStats;
+}
+
+export interface ArmTierFrontSummary {
+  readonly armId: ArmId;
+  readonly key: string;
+  readonly tier: TaskTier | "unclassified";
+  readonly front: TaskFront | "unclassified";
+  readonly cells: number;
+  readonly outcomes: OutcomeCounts;
+  readonly passStats: PassStats;
+}
+
+export interface PartialScoreSummary {
+  /** Cells in this arm that carried a numeric partialScore. */
+  readonly cells: number;
+  /** Median partialScore over those cells; null when none carried one. */
+  readonly medianAll: number | null;
+  /** Non-passing cells in this arm that carried a partialScore. */
+  readonly failures: number;
+  /** Median partialScore over those failures; null when none carried one. */
+  readonly medianFailures: number | null;
+}
+
+export interface ArmSummary {
+  readonly armId: ArmId;
+  readonly cells: number;
+  readonly outcomes: OutcomeCounts;
+  readonly verifiedSuccesses: number;
+  /** Sum of every attempt's cost, failures included (BENCHMARKS §5). */
+  readonly totalCostUsd: number;
+  /** Total cost over verified successes; null when there are zero successes. */
+  readonly costPerVerifiedSuccessUsd: number | null;
+  /** Partial-credit distribution, so a near miss is distinguishable from an empty answer. */
+  readonly partialScore: PartialScoreSummary;
+}
+
+export interface PairedDifference {
+  /** Mean of `armB - armA` over complete pairs; null when there are no complete pairs. */
+  readonly mean: number | null;
+  readonly median: number | null;
+  readonly ci95: {
+    readonly lower: number | null;
+    readonly upper: number | null;
+  };
+}
+
+export interface PairedDifferences {
+  readonly passRate: PairedDifference;
+  readonly turns: PairedDifference;
+  readonly tokens: PairedDifference;
+  readonly costUsd: PairedDifference;
+  readonly wallTimeMs: PairedDifference;
+}
+
+export interface PairedVerdict {
+  readonly completePairs: number;
+  /** `(taskId, repetition)` slots where one arm has a cell and the other does not. */
+  readonly incompletePairs: number;
+  readonly outcomes: {
+    readonly bothPass: number;
+    readonly onlyA: number;
+    readonly onlyB: number;
+    readonly bothNotPass: number;
+  };
+  /** Exact two-sided McNemar test on the discordant paired pass/not-pass results. */
+  readonly mcnemar: {
+    readonly onlyA: number;
+    readonly onlyB: number;
+    readonly discordant: number;
+    readonly pValue: number;
+  };
+  /** `armB - armA`; positive means armB is larger. */
+  readonly pairedDifferences: PairedDifferences;
+}
+
+export interface ArmPairReport extends PairedVerdict {
+  readonly armA: ArmId;
+  readonly armB: ArmId;
+  /** The same verdict over every task, including floor tasks. Top-level fields mirror this one. */
+  readonly allTasks: PairedVerdict;
+  /** The verdict over non-floor tasks: the decision denominator. */
+  readonly decision: PairedVerdict;
+}
+
+export interface BenchmarkReport {
+  readonly schemaVersion: number;
+  readonly bootstrap: {
+    readonly prng: string;
+    readonly seed: number;
+    readonly resamples: number;
+    readonly confidence: number;
+    readonly cluster: "taskId";
+  };
+  readonly arms: readonly ArmSummary[];
+  readonly byArmAndTask: readonly ArmTaskSummary[];
+  readonly byArmAndTierFront: readonly ArmTierFrontSummary[];
+  /** Floor-task cells, kept out of the decision denominators and reported in their own bucket. */
+  readonly floor: readonly ArmTaskSummary[];
+  readonly pairs: readonly ArmPairReport[];
+}
+
+export interface BuildReportOptions {
+  /** Bootstrap seed; defaults to {@link REPORT_BOOTSTRAP_SEED}. */
+  readonly seed?: number;
+  readonly resamples?: number;
+}
+
+const UNCLASSIFIED = "unclassified" as const;
+
+function numeric(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** The documented deterministic PRNG for the clustered bootstrap. */
+export function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function sortedNumbers(values: readonly number[]): number[] {
+  return [...values].sort((left, right) => left - right);
+}
+
+function medianOf(values: readonly number[]): number | null {
+  if (values.length === 0) {
+    return null;
+  }
+  const sorted = sortedNumbers(values);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[middle] ?? null;
+  }
+  const left = sorted[middle - 1] ?? 0;
+  const right = sorted[middle] ?? 0;
+  return (left + right) / 2;
+}
+
+/** Nearest-rank p95: the value at index `ceil(0.95 * n) - 1` of the sorted sample. */
+function p95Of(sorted: readonly number[]): number {
+  if (sorted.length === 0) {
+    return 0;
+  }
+  const rank = Math.max(1, Math.ceil(0.95 * sorted.length));
+  return sorted[Math.min(rank - 1, sorted.length - 1)] ?? 0;
+}
+
+function distributionOf(values: readonly number[]): Distribution {
+  const sorted = sortedNumbers(values);
+  return {
+    median: medianOf(sorted) ?? 0,
+    p95: p95Of(sorted),
+  };
+}
+
+/** Linear-interpolated percentile of an ascending sample (used for bootstrap intervals). */
+function percentileOf(sorted: readonly number[], probability: number): number | null {
+  if (sorted.length === 0) {
+    return null;
+  }
+  if (sorted.length === 1) {
+    return sorted[0] ?? null;
+  }
+  const position = (sorted.length - 1) * probability;
+  const lowerIndex = Math.floor(position);
+  const upperIndex = Math.ceil(position);
+  const lower = sorted[lowerIndex] ?? 0;
+  const upper = sorted[upperIndex] ?? lower;
+  return lower + (upper - lower) * (position - lowerIndex);
+}
+
+function zeroOutcomes(): Record<CellOutcome, number> {
+  return {
+    "verified-pass": 0,
+    "verified-fail": 0,
+    "turn-limit": 0,
+    "wall-clock-limit": 0,
+    aborted: 0,
+    error: 0,
+  };
+}
+
+function countOutcomes(cells: readonly CellResult[]): OutcomeCounts {
+  const outcomes = zeroOutcomes();
+  for (const cell of cells) {
+    if (CELL_OUTCOMES.includes(cell.outcome)) {
+      outcomes[cell.outcome] += 1;
+    }
+  }
+  return outcomes;
+}
+
+function passStatsOf(cells: readonly CellResult[]): PassStats {
+  const passes = cells.filter((cell) => cell.outcome === "verified-pass");
+  return {
+    count: passes.length,
+    turns: distributionOf(passes.map((cell) => numeric(cell.metrics.turns))),
+    tokens: distributionOf(passes.map((cell) => numeric(cell.metrics.usage.total))),
+    costUsd: distributionOf(passes.map((cell) => numeric(cell.metrics.usage.costUsd))),
+    wallTimeMs: distributionOf(passes.map((cell) => numeric(cell.metrics.wallTimeMs))),
+  };
+}
+
+function totalCostOf(cells: readonly CellResult[]): number {
+  return cells.reduce((sum, cell) => sum + numeric(cell.metrics.usage.costUsd), 0);
+}
+
+function partialScoreOf(cells: readonly CellResult[]): PartialScoreSummary {
+  const scored = cells
+    .map((cell) => cell.partialScore)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const failureScores = cells
+    .filter((cell) => cell.outcome !== "verified-pass")
+    .map((cell) => cell.partialScore)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return {
+    cells: scored.length,
+    medianAll: medianOf(scored),
+    failures: failureScores.length,
+    medianFailures: medianOf(failureScores),
+  };
+}
+
+/** Exact two-sided McNemar p-value for discordant counts (binomial, no continuity correction). */
+export function exactMcNemarPValue(onlyA: number, onlyB: number): number {
+  const total = onlyA + onlyB;
+  if (total === 0) {
+    return 1;
+  }
+  const lower = Math.min(onlyA, onlyB);
+  // 0.5 ** total is a normal double up to 1022; above that the direct recurrence slips into
+  // subnormals and then underflows to zero. Keep the exact recurrence where it is precise and use
+  // a log-space, max-term-scaled recurrence for larger counts.
+  if (total <= 1022) {
+    let term = 0.5 ** total;
+    let tail = term;
+    for (let k = 0; k < lower; k += 1) {
+      term *= (total - k) / (k + 1);
+      tail += term;
+    }
+    return Math.min(1, 2 * tail);
+  }
+  let logTerm = -total * Math.LN2;
+  for (let k = 0; k < lower; k += 1) {
+    logTerm += Math.log((total - k) / (k + 1));
+  }
+  // The binomial terms increase up to `lower` (<= total/2), so the largest term is at `lower`.
+  let term = 1;
+  let relativeTail = 1;
+  for (let k = lower - 1; k >= 0; k -= 1) {
+    term *= (k + 1) / (total - k);
+    relativeTail += term;
+  }
+  return Math.min(1, 2 * Math.exp(logTerm) * relativeTail);
+}
+
+interface PairObservation {
+  readonly taskId: string;
+  readonly repetition: number;
+  readonly a: CellResult;
+  readonly b: CellResult;
+}
+
+interface MetricDiff {
+  readonly passRate: number[];
+  readonly turns: number[];
+  readonly tokens: number[];
+  readonly costUsd: number[];
+  readonly wallTimeMs: number[];
+}
+
+function diffOf(a: CellResult, b: CellResult): {
+  readonly passRate: number;
+  readonly turns: number;
+  readonly tokens: number;
+  readonly costUsd: number;
+  readonly wallTimeMs: number;
+} {
+  const pass = (cell: CellResult): number => (cell.outcome === "verified-pass" ? 1 : 0);
+  return {
+    passRate: pass(b) - pass(a),
+    turns: numeric(b.metrics.turns) - numeric(a.metrics.turns),
+    tokens: numeric(b.metrics.usage.total) - numeric(a.metrics.usage.total),
+    costUsd: numeric(b.metrics.usage.costUsd) - numeric(a.metrics.usage.costUsd),
+    wallTimeMs: numeric(b.metrics.wallTimeMs) - numeric(a.metrics.wallTimeMs),
+  };
+}
+
+function pairedDifference(
+  point: readonly number[],
+  samples: readonly number[],
+): PairedDifference {
+  const sortedSamples = sortedNumbers(samples);
+  return {
+    mean: point.length === 0 ? null : point.reduce((sum, value) => sum + value, 0) / point.length,
+    median: medianOf(point),
+    ci95: {
+      lower: percentileOf(sortedSamples, 0.025),
+      upper: percentileOf(sortedSamples, 0.975),
+    },
+  };
+}
+
+function computePairedVerdict(
+  complete: readonly PairObservation[],
+  incompletePairs: number,
+  seed: number,
+  resamples: number,
+): PairedVerdict {
+  let bothPass = 0;
+  let onlyA = 0;
+  let onlyB = 0;
+  let bothNotPass = 0;
+  const diffs: MetricDiff = { passRate: [], turns: [], tokens: [], costUsd: [], wallTimeMs: [] };
+
+  for (const pair of complete) {
+    const aPass = pair.a.outcome === "verified-pass";
+    const bPass = pair.b.outcome === "verified-pass";
+    if (aPass && bPass) {
+      bothPass += 1;
+    } else if (aPass) {
+      onlyA += 1;
+    } else if (bPass) {
+      onlyB += 1;
+    } else {
+      bothNotPass += 1;
+    }
+    const diff = diffOf(pair.a, pair.b);
+    diffs.passRate.push(diff.passRate);
+    diffs.turns.push(diff.turns);
+    diffs.tokens.push(diff.tokens);
+    diffs.costUsd.push(diff.costUsd);
+    diffs.wallTimeMs.push(diff.wallTimeMs);
+  }
+
+  const clusters = new Map<string, PairObservation[]>();
+  for (const pair of complete) {
+    const list = clusters.get(pair.taskId) ?? [];
+    list.push(pair);
+    clusters.set(pair.taskId, list);
+  }
+  const clusterLists = [...clusters.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, list]) => list);
+
+  const samples: MetricDiff = { passRate: [], turns: [], tokens: [], costUsd: [], wallTimeMs: [] };
+  if (clusterLists.length > 0 && resamples > 0) {
+    const random = mulberry32(seed);
+    for (let draw = 0; draw < resamples; draw += 1) {
+      let count = 0;
+      let passRate = 0;
+      let turns = 0;
+      let tokens = 0;
+      let costUsd = 0;
+      let wallTimeMs = 0;
+      for (let slot = 0; slot < clusterLists.length; slot += 1) {
+        const index = Math.floor(random() * clusterLists.length);
+        const cluster = clusterLists[Math.min(index, clusterLists.length - 1)] ?? [];
+        for (const pair of cluster) {
+          const diff = diffOf(pair.a, pair.b);
+          count += 1;
+          passRate += diff.passRate;
+          turns += diff.turns;
+          tokens += diff.tokens;
+          costUsd += diff.costUsd;
+          wallTimeMs += diff.wallTimeMs;
+        }
+      }
+      if (count > 0) {
+        samples.passRate.push(passRate / count);
+        samples.turns.push(turns / count);
+        samples.tokens.push(tokens / count);
+        samples.costUsd.push(costUsd / count);
+        samples.wallTimeMs.push(wallTimeMs / count);
+      }
+    }
+  }
+
+  return {
+    completePairs: complete.length,
+    incompletePairs,
+    outcomes: { bothPass, onlyA, onlyB, bothNotPass },
+    mcnemar: {
+      onlyA,
+      onlyB,
+      discordant: onlyA + onlyB,
+      pValue: exactMcNemarPValue(onlyA, onlyB),
+    },
+    pairedDifferences: {
+      passRate: pairedDifference(diffs.passRate, samples.passRate),
+      turns: pairedDifference(diffs.turns, samples.turns),
+      tokens: pairedDifference(diffs.tokens, samples.tokens),
+      costUsd: pairedDifference(diffs.costUsd, samples.costUsd),
+      wallTimeMs: pairedDifference(diffs.wallTimeMs, samples.wallTimeMs),
+    },
+  };
+}
+
+function buildPairReport(
+  armA: ArmId,
+  armB: ArmId,
+  completeAll: readonly PairObservation[],
+  incompleteAll: number,
+  completeDecision: readonly PairObservation[],
+  incompleteDecision: number,
+  seed: number,
+  resamples: number,
+): ArmPairReport {
+  const allTasks = computePairedVerdict(completeAll, incompleteAll, seed, resamples);
+  const decision = computePairedVerdict(completeDecision, incompleteDecision, seed, resamples);
+  return {
+    armA,
+    armB,
+    ...allTasks,
+    allTasks,
+    decision,
+  };
+}
+
+export function buildReport(
+  cells: readonly CellResult[],
+  options: BuildReportOptions = {},
+): BenchmarkReport {
+  const seed = options.seed ?? REPORT_BOOTSTRAP_SEED;
+  const resamples = options.resamples ?? REPORT_BOOTSTRAP_RESAMPLES;
+
+  const arms: ArmSummary[] = [...new Set(cells.map((cell) => cell.armId))]
+    .sort((left, right) => left.localeCompare(right))
+    .map((armId) => {
+      const armCells = cells.filter((cell) => cell.armId === armId);
+      const armOutcomes = countOutcomes(armCells);
+      const armCost = totalCostOf(armCells);
+      return {
+        armId,
+        cells: armCells.length,
+        outcomes: armOutcomes,
+        verifiedSuccesses: armOutcomes["verified-pass"],
+        totalCostUsd: armCost,
+        costPerVerifiedSuccessUsd:
+          armOutcomes["verified-pass"] === 0 ? null : armCost / armOutcomes["verified-pass"],
+        partialScore: partialScoreOf(armCells),
+      };
+    });
+
+  const taskGroups = new Map<string, CellResult[]>();
+  const tierFrontGroups = new Map<string, CellResult[]>();
+  for (const cell of cells) {
+    const taskKey = `${cell.armId}\u0000${cell.taskId}`;
+    const taskList = taskGroups.get(taskKey) ?? [];
+    taskList.push(cell);
+    taskGroups.set(taskKey, taskList);
+    const tier = cell.tier ?? UNCLASSIFIED;
+    const front = cell.front ?? UNCLASSIFIED;
+    const groupKey = `${cell.armId}\u0000${tier}/${front}`;
+    const groupList = tierFrontGroups.get(groupKey) ?? [];
+    groupList.push(cell);
+    tierFrontGroups.set(groupKey, groupList);
+  }
+
+  const byArmAndTask: ArmTaskSummary[] = [...taskGroups.entries()]
+    .map(([key, groupCells]) => {
+      const [armId, taskId] = key.split("\u0000") as [ArmId, string];
+      return {
+        armId,
+        taskId,
+        floor: groupCells.some((cell) => cell.floor === true),
+        cells: groupCells.length,
+        outcomes: countOutcomes(groupCells),
+        passStats: passStatsOf(groupCells),
+      };
+    })
+    .sort((left, right) => left.armId.localeCompare(right.armId) || left.taskId.localeCompare(right.taskId));
+  const floor = byArmAndTask.filter((entry) => entry.floor);
+
+  const byArmAndTierFront: ArmTierFrontSummary[] = [...tierFrontGroups.entries()]
+    .map(([key, groupCells]) => {
+      const [armId, groupKey] = key.split("\u0000") as [ArmId, string];
+      const [tier, front] = groupKey.split("/") as [TaskTier | typeof UNCLASSIFIED, TaskFront | typeof UNCLASSIFIED];
+      return {
+        armId,
+        key: `${tier}/${front}`,
+        tier,
+        front,
+        cells: groupCells.length,
+        outcomes: countOutcomes(groupCells),
+        passStats: passStatsOf(groupCells),
+      };
+    })
+    .sort((left, right) => left.armId.localeCompare(right.armId) || left.key.localeCompare(right.key));
+
+  const armIds = arms.map((arm) => arm.armId);
+  const byArmTaskRep = new Map<ArmId, Map<string, CellResult>>();
+  for (const armId of armIds) {
+    byArmTaskRep.set(armId, new Map());
+  }
+  for (const cell of cells) {
+    const map = byArmTaskRep.get(cell.armId);
+    if (map !== undefined) {
+      map.set(`${cell.taskId}\u0000${cell.repetition}`, cell);
+    }
+  }
+
+  const pairs: ArmPairReport[] = [];
+  for (let left = 0; left < armIds.length; left += 1) {
+    for (let right = left + 1; right < armIds.length; right += 1) {
+      const armA = armIds[left];
+      const armB = armIds[right];
+      if (armA === undefined || armB === undefined) {
+        continue;
+      }
+      const mapA = byArmTaskRep.get(armA) ?? new Map<string, CellResult>();
+      const mapB = byArmTaskRep.get(armB) ?? new Map<string, CellResult>();
+      const keys = [...new Set([...mapA.keys(), ...mapB.keys()])].sort((a, b) => a.localeCompare(b));
+      const complete: PairObservation[] = [];
+      const completeDecision: PairObservation[] = [];
+      let incompletePairs = 0;
+      let incompleteDecision = 0;
+      for (const key of keys) {
+        const cellA = mapA.get(key);
+        const cellB = mapB.get(key);
+        if (cellA === undefined || cellB === undefined) {
+          incompletePairs += 1;
+          if ((cellA ?? cellB)?.floor !== true) {
+            incompleteDecision += 1;
+          }
+          continue;
+        }
+        const [taskId, repetitionText] = key.split("\u0000");
+        const observation: PairObservation = {
+          taskId: taskId ?? cellA.taskId,
+          repetition: Number(repetitionText ?? cellA.repetition),
+          a: cellA,
+          b: cellB,
+        };
+        complete.push(observation);
+        if (cellA.floor !== true && cellB.floor !== true) {
+          completeDecision.push(observation);
+        }
+      }
+      pairs.push(
+        buildPairReport(
+          armA,
+          armB,
+          complete,
+          incompletePairs,
+          completeDecision,
+          incompleteDecision,
+          seed,
+          resamples,
+        ),
+      );
+    }
+  }
+
+  return {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    bootstrap: {
+      prng: REPORT_PRNG,
+      seed,
+      resamples,
+      confidence: 0.95,
+      cluster: "taskId",
+    },
+    arms,
+    byArmAndTask,
+    byArmAndTierFront,
+    floor,
+    pairs,
+  };
+}
+
+export function formatReportSummary(report: BenchmarkReport): string {
+  if (report.arms.length === 0) {
+    return "report: no cells";
+  }
+  const arms = report.arms
+    .map((arm) => {
+      const cost =
+        arm.costPerVerifiedSuccessUsd === null
+          ? "$null"
+          : `$${arm.costPerVerifiedSuccessUsd.toFixed(6)}`;
+      return `${arm.armId} ${arm.verifiedSuccesses}/${arm.cells} verified ${cost}/success`;
+    })
+    .join(", ");
+  if (report.pairs.length === 0) {
+    return `report: ${arms}`;
+  }
+  const pairs = report.pairs
+    .map((pair) => {
+      const all = `${pair.allTasks.completePairs} complete, ${pair.allTasks.incompletePairs} incomplete`;
+      const decision = `${pair.decision.completePairs} complete, ${pair.decision.incompletePairs} incomplete`;
+      return `${pair.armA}-${pair.armB} ${all} (allTasks); ${pair.armA}-${pair.armB} ${decision} (decision)`;
+    })
+    .join(", ");
+  return `report: ${arms}; pairs: ${pairs}`;
+}

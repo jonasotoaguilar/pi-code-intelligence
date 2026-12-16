@@ -1,0 +1,10 @@
+{
+  "name": "ledger-gateway",
+  "private": true,
+  "type": "module",
+  "version": "0.4.0",
+  "description": "Ledger Gateway: synthetic reference application for the benchmark corpus. Test data, not package code.",
+  "scripts": {
+    "test": "node --test 'tests/**/*.test.ts'"
+  }
+}

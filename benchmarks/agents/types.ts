@@ -1,5 +1,6 @@
 import type { SetScore } from "./score.ts";
-import type { RollupEntry } from "./rollup.ts";
+import type { RepetitionRollup, RollupEntry } from "./rollup.ts";
+import type { Config } from "../../contracts/config.ts";
 import type { ExploreContent } from "../../contracts/tools.ts";
 import type { RpcRecord } from "./rpc.ts";
 
@@ -9,9 +10,9 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos";
+export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard";
 
-export type ArmId = "A" | "B" | "C" | "D" | "P" | "K0" | "K1" | "K2" | "K3";
+export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N" | "I" | "DS" | "EX" | "G" | "AR" | "V";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -86,6 +87,27 @@ export interface ArmDefinition {
   readonly contentPolicy?: ContentPolicy;
   /** Set only by the arm that measures the shipped prompt layer, which ships off. */
   readonly promptsEnabled?: boolean;
+  /**
+   * Same-name replacement the arm asks for, written through the same configuration layer as every
+   * other arm flag. Absent means the arm replaces nothing and keeps the shipped `augmented` mode.
+   */
+  readonly integration?: ArmIntegration;
+  /**
+   * Environment the arm's cells must run with, merged over the runner's environment.
+   *
+   * Only the replacement arm sets one. The pre-registration gate that decides same-name
+   * registration reads the host's environment, and a benchmark cell loads this package alone in a
+   * fresh agent directory, so no other same-name registrar can be present for those names. Without
+   * the gate's own switch a cell in such an environment would be recorded under this arm's id while
+   * running arm A's surface, which is the measurement error the arm exists to rule out.
+   */
+  readonly cellEnv?: Readonly<Record<string, string>>;
+}
+
+/** The configuration-layer fragment that asks this package to own the host's tool names. */
+export interface ArmIntegration {
+  readonly mode: "replacement";
+  readonly replaceTools: readonly Config["integration"]["replaceTools"][number][];
 }
 
 export type TaskClass =
@@ -153,7 +175,19 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard";
+  /**
+   * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
+   * reported in their own bucket and excluded from the `decision` paired denominator. Default false.
+   */
+  readonly floor?: boolean;
+  /**
+   * Why a plain text search cannot answer this task, when that is the reason the task exists.
+   *
+   * A corpus with headroom is a corpus whose tasks defeat `grep` plus one `read`; a task that states
+   * no reason is how one without headroom gets in, so the headroom corpus asserts this is present.
+   */
+  readonly headroom?: string;
   /**
    * A cloned repository instead of a committed fixture. Exactly one source may be named: a task is
    * either authored on a fixture this package ships or on a pinned remote, never both.
@@ -195,6 +229,11 @@ export interface PlannedCell {
   readonly armId: ArmId;
   /** Position inside the task's rotated arm order, 0 through 3. */
   readonly order: number;
+  /**
+   * 0-based repetition index. Repetition `k` of one arm answers the same task as repetition `k` of
+   * every other arm, so the record can pair them; a plan of one repetition records one `0`.
+   */
+  readonly repetition: number;
 }
 
 export interface RunPlan {
@@ -203,6 +242,10 @@ export interface RunPlan {
   readonly thinking?: string;
   /** Which suite the plan belongs to; absent reads as the Stage B `agents` suite. */
   readonly suite?: SuiteName;
+  /** Cells planned per task x arm pair; every cell carries its 0-based index. Defaults to 1. */
+  readonly repetitions: number;
+  /** Seed recorded with the run and used by the paired report's bootstrap PRNG. */
+  readonly seed: number;
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
@@ -222,6 +265,31 @@ export interface TokenUsage {
 export type UsageSource = "message-usage" | "session-stats" | "unreported";
 export type CostSource = "provider-billed" | "catalog-estimate" | "session-total" | "unreported";
 
+/** The selector arguments a same-name replacement accepts instead of, or beside, a path. */
+export type ArgumentSelector = "section" | "key" | "symbol" | "pattern" | "glob";
+
+/**
+ * What the calls asked for, not only which tool was called.
+ *
+ * A name count cannot tell a native call from the same-name replacement that answers it, and it
+ * cannot tell `cat` from `grep` inside `bash`. These counters read the arguments the stream already
+ * carries (`rpc.ts` keeps the whole record), so a run can say whether the batch or selector options
+ * were used and which shell commands the model kept typing. Every field is always present: a cell
+ * that passed none records zeros, so an absent key never has to be read as "not measured".
+ */
+export interface ArgumentCounts {
+  /** Calls whose arguments carried a non-empty `reads` array, and the ranges across those calls. */
+  readonly reads: { readonly calls: number; readonly ranges: number };
+  /** Calls whose arguments carried a non-empty `files` array, and the files across those calls. */
+  readonly files: { readonly calls: number; readonly files: number };
+  /** Per selector, the calls that passed it. All five keys are always present. */
+  readonly selectors: Readonly<Record<ArgumentSelector, number>>;
+  /** First token of every `bash` command, counted. Empty when the cell ran no bash call. */
+  readonly commandTokens: Readonly<Record<string, number>>;
+  /** Bash calls whose command contains a `cd` command word anywhere, and how many start with it. */
+  readonly commandCd: { readonly calls: number; readonly first: number };
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -229,6 +297,8 @@ export interface CellMetrics {
   readonly backendCalls: number;
   readonly commandExecutions: number;
   readonly timeToFirstEditMs: number | undefined;
+  /** Prompt accepted to the first `tool_execution_start`; undefined when no tool was called. */
+  readonly timeToFirstToolMs: number | undefined;
   /** Prompt accepted through the final settle, plus index preparation. */
   readonly wallTimeMs: number;
   /**
@@ -237,15 +307,48 @@ export interface CellMetrics {
    */
   readonly indexPrepMs: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
+  /** Every direct tool call in the order it started, so a flow can be read and not guessed. */
+  readonly toolSequence: readonly string[];
   /**
    * Distinct repository-relative paths the cell named in a tool call, sorted. Exploration quality is
    * the difference between reading two files and reading twenty, which no per-tool count shows.
    */
   readonly filesRead: readonly string[];
+  /** What the calls asked for, so the replacements' own options are measurable. */
+  readonly argumentCounts: ArgumentCounts;
   readonly usage: TokenUsage;
   readonly usageSource: UsageSource;
   readonly costSource: CostSource;
+  /** `cacheRead / (input + cacheRead + cacheWrite)` as reported; undefined with no prompt tokens. */
+  readonly cacheHitRatio: number | undefined;
 }
+
+/** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
+export interface ToolResultSummary {
+  readonly tool: string;
+  readonly bytes: number;
+  readonly hash: string;
+}
+
+/** Default seed for the paired report's deterministic task-clustered bootstrap resampling. */
+export const DEFAULT_RUN_SEED = 20_261_212;
+
+/** The native names this package implements as same-name replacements (ADR-0012). */
+export const REPLACED_TOOL_NAMES = ["read", "grep", "edit", "bash"] as const;
+
+export type ReplacedToolName = (typeof REPLACED_TOOL_NAMES)[number];
+
+/**
+ * Which implementation answered a native name in one cell.
+ *
+ * `replacement` — this package's implementation answered; `native` — the host's own tool did, so an
+ * arm that claimed the replacement measured the baseline; `unknown` — nothing in the cell decided
+ * it, which is never read as a success.
+ */
+export type ToolOwner = "replacement" | "native" | "unknown";
+
+/** One state per name this package can replace; always present, never a partial record. */
+export type ToolOwnership = Readonly<Record<ReplacedToolName, ToolOwner>>;
 
 /** One record as the runner observed it: the protocol record plus its arrival time. */
 export interface ObservedRecord {
@@ -261,6 +364,11 @@ export interface VerifierResult {
   readonly output: string;
   /** Set for tasks whose answer is a file set: how near the answer came, independent of pass/fail. */
   readonly score?: SetScore;
+  /**
+   * Partial score in [0, 1]: fraction of target files byte-correct when the task names editable
+   * files, else fraction of probe subtests passed. Absent when the probe reported no test.
+   */
+  readonly partialScore?: number;
 }
 
 export type CellOutcome =
@@ -289,7 +397,11 @@ export interface CellResult {
   readonly tier?: TaskTier;
   /** The front the task scores, when it declares one. */
   readonly front?: TaskFront;
+  /** Mirrors the task's `floor` flag so a report can split the decision denominator. */
+  readonly floor?: boolean;
   readonly armId: ArmId;
+  /** 0-based repetition index of the plan cell this result was produced from. */
+  readonly repetition: number;
   readonly armFeatures: ArmFeatures;
   readonly model: string;
   readonly provider: string | undefined;
@@ -303,6 +415,17 @@ export interface CellResult {
   readonly outcome: CellOutcome;
   readonly metrics: CellMetrics;
   readonly verifier: VerifierResult;
+  /** Mirrors `verifier.partialScore` on the cell so a report rolls it up without reaching inside. */
+  readonly partialScore?: number;
+  /**
+   * Which implementation answered each name this package can replace, observed in this cell. An arm
+   * that claims a replacement and cannot show it answered is not a measurement of that arm.
+   */
+  readonly ownership: ToolOwnership;
+  /** One entry per finalized tool result, in arrival order; totals per tool are their sums. */
+  readonly resultTools: readonly ToolResultSummary[];
+  /** True once a previous cell in the same run has run (the provider cache is shared). */
+  readonly warmCache: boolean;
   readonly errors: readonly string[];
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;
@@ -314,8 +437,16 @@ export interface PilotAggregate {
   readonly generatedAt: string;
   readonly hostVersion: string;
   readonly model: string;
-  readonly provider: string | undefined;
-  readonly thinking: string | undefined;
+  readonly provider: string;
+  readonly thinking: string;
+  /** `git rev-parse HEAD` of this package, or `"unknown"` outside a git tree. */
+  readonly packageCommit: string;
+  /** Seed recorded for the repetition/report resampling schedule. */
+  readonly repetitionSeed: number;
+  /** The fixed arm-order schedule: `(taskIndex + repetition) % arms.length`. */
+  readonly counterbalanceRule: string;
+  /** Where usage and cost numbers came from; no local price table is invented. */
+  readonly priceTable: string;
   readonly caps: {
     readonly maxAttempts: number;
     readonly budgetUsd: number | undefined;
@@ -325,4 +456,9 @@ export interface PilotAggregate {
   readonly cells: readonly CellResult[];
   /** Per tier and per front totals, derived from `cells` so the two can never disagree. */
   readonly rollup?: readonly RollupEntry[];
+  /**
+   * The same totals per repetition index, derived from `cells`. A one-repetition run records one
+   * `0` here, so the record always says how many repetitions it holds.
+   */
+  readonly repetitionRollup?: readonly RepetitionRollup[];
 }

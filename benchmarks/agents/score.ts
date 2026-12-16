@@ -64,3 +64,71 @@ export function namedFiles(answer: unknown): readonly string[] | undefined {
   }
   return undefined;
 }
+
+interface ProbeTestResult {
+  readonly name: string;
+  readonly passed: boolean;
+}
+
+function probeTests(output: string): ProbeTestResult[] {
+  const results: ProbeTestResult[] = [];
+  for (const line of output.split("\n")) {
+    const match = /^(ok|not ok) \d+ - (.+)$/.exec(line);
+    if (match?.[1] !== undefined && match[2] !== undefined) {
+      results.push({ passed: match[1] === "ok", name: match[2] });
+    }
+  }
+  return results;
+}
+
+function tapSummary(output: string): { readonly tests: number; readonly pass: number } | undefined {
+  let tests: number | undefined;
+  let pass: number | undefined;
+  for (const line of output.split("\n")) {
+    const testsMatch = /^# tests (\d+)$/.exec(line);
+    if (testsMatch?.[1] !== undefined) {
+      tests = Number(testsMatch[1]);
+    }
+    const passMatch = /^# pass (\d+)$/.exec(line);
+    if (passMatch?.[1] !== undefined) {
+      pass = Number(passMatch[1]);
+    }
+  }
+  return tests === undefined || pass === undefined || tests <= 0 ? undefined : { tests, pass };
+}
+
+/**
+ * Partial score in [0, 1] for a probe run. For a task that names the files it may edit and whose
+ * probe has a per-file byte test, this is the fraction of those files whose test passed. Otherwise
+ * it is the fraction of probe subtests passed, or undefined when the probe reported no test at all.
+ */
+export function probePartialScore(output: string, editable: readonly string[] = []): number | undefined {
+  const tests = probeTests(output);
+  const files = [...new Set(editable)];
+  if (files.length > 0) {
+    let matched = 0;
+    let allMatched = true;
+    for (const file of files) {
+      const relevant = tests.filter((result) => result.name.includes(file));
+      if (relevant.length === 0) {
+        allMatched = false;
+        break;
+      }
+      if (relevant.every((result) => result.passed)) {
+        matched += 1;
+      }
+    }
+    if (allMatched) {
+      return matched / files.length;
+    }
+  }
+  const summary = tapSummary(output);
+  if (summary !== undefined) {
+    return Math.max(0, Math.min(1, summary.pass / summary.tests));
+  }
+  if (tests.length > 0) {
+    const passed = tests.filter((result) => result.passed).length;
+    return passed / tests.length;
+  }
+  return undefined;
+}

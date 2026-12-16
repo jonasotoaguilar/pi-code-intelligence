@@ -14,6 +14,18 @@ npm run bench:agents:plan
 # The second suite: the B03a non-code pilot (12 tasks x K0-K3 = 48 cells).
 node benchmarks/agents/runner.ts --dry-run --suite non-code --model example/model
 
+# Three paired repetitions of two arms from one command (4 tasks x 2 arms x 3 = 24 cells).
+node benchmarks/agents/runner.ts --dry-run --suite headroom --arms A,R --repetitions 3 \
+  --model example/model
+
+# The scale suite: small control plus medium/large multi-read and multi-edit tasks.
+node benchmarks/agents/runner.ts --dry-run --suite scale --arms A,R --repetitions 3 \
+  --model example/model
+
+# New mechanism arms on the architecture suite: 8 tasks x 6 arms x 2 = 96 cells.
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,R,U,W,UW,F --repetitions 2 \
+  --model example/model
+
 # A live run (refused until the owner approves it — see below).
 PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
   --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
@@ -21,7 +33,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves two suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves six suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -29,13 +41,64 @@ launched) with the names that exist.
 |---|---|---|---|---|
 | `agents` (default) | `corpus/tasks.ts`, 16 | `ARMS`, A-D | 64 | `fixtures/agents-repo` |
 | `non-code` | `corpus/non-code/tasks.ts`, 12 | `K_ARMS`, K0-K3 | 48 | `fixtures/non-code-repo` |
+| `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
+| `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
+| `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
+| `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured.
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) are selectable with `--arms` on
+`arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
+52 cells) and the recorded arm lists stay unchanged.
+
+The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
+still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
+unchanged), and the batch form is evaluated on fewer turns rather than on a cliff. A future
+tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
+
+### The architecture suite (`arch`)
+
+Eight deterministic architecture-discovery tasks on pinned clones — fastify, nest, hono and the much
+larger Vitest workspace (589 TypeScript files under `packages/` across 14 packages) — covering the
+four base shapes plus two composite tasks that require several relations at once, all
+`front: exploration` and `tier: large`. A suite of its own because the previous
+corpora measured whether one pattern finds a file set; these measure whether the
+separately-declared `explore` gets chosen and pays off where the baseline's shell needs many calls:
+
+| Task | Shape | Answer (`answer.json`) | Gold source |
+|---|---|---|---|
+| `arch-fastify-request-flow` | request flow | ordered `file:line:function` chain from `routeHandler` to `Reply.prototype.send` | function declarations and call edges in the pinned fastify clone |
+| `arch-nest-helpers-impact` | impact partition | `affected` vs `unaffected` importing files | import resolution through `@nestjs/core` -> `helpers/index.ts` vs declaration modules in the pinned nest clone |
+| `arch-nest-execution-context-callers` | callers including re-export | exact non-test construction-site files | `new ExecutionContextHost(...)` sites in the pinned nest clone, direct and `@nestjs/core/internal` |
+| `arch-hono-middleware-reexports` | complete set | middleware directories whose `index.ts` re-exports a sibling factory | re-export resolution against sibling value declarations in the pinned hono clone |
+| `arch-vitest-start-flow` | cross-package flow | ordered `file:line:function` chain from public `startVitest` to `@vitest/utils` `deepMerge` | declaration lines and call edges in the pinned vitest clone, resolving `__vitest_source__` package exports |
+| `arch-vitest-stringify-callers` | callers across re-exports | exact non-test callers of `stringify` declared in `packages/utils/src/display.ts` | import-binding origin through package exports and local re-exports, excluding `flatted` and type-only decoys in the pinned vitest clone |
+| `arch-vitest-stringify-relations` | composite | object with `definition`, re-export-resolved `callers`, ordered `flow` from public `processError` to `stringify`, and display-module `tests` | declaration line, caller origin, call edges (`processError` -> `printDiffOrStringify` -> `printReceived` -> `stringify`) and `test/unit/test/` imports in the pinned vitest clone |
+| `arch-nest-execution-context-relations` | composite | object with `definition`, constructor `callers`, `impact` partition (`via_reexport` vs `direct`) and `test_consumers` | declaration line, `new ExecutionContextHost(...)` sites, specifier resolution through `@nestjs/core/internal` versus the declaring module, and `*.spec.ts` imports in the pinned nest clone |
+
+Each task carries a `headroom` note naming why one grep/read cannot answer it, protects the whole
+tree (`protectedPaths: ["."]`), and is graded by a committed `node --test` probe comparing
+`answer.json` to literal gold (arrays or objects) — no judge model. The composite probes test each
+answer part separately, so the existing verifier partial score reports which parts were answered
+while pass still requires every part and the schema. Gold lives in `corpus/arch/gold/answers/` and is
+re-derived from the pinned clones by `arch-corpus.test.ts` when the cache is warm (the clone is
+absent only when the cache is cold, in which case that re-derivation skips with its reason while
+the literal reference answer still pins the probe). Plan it with:
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model
+```
+
+That prints `8 tasks x 3 arms x 5 repetitions = 120 cells`; the default one-repetition plan is 24
+cells, and the other five suites keep 64, 48, 52, 12 and 18. The requested A/U/C check
+(`--arms A,U,C --repetitions 3`) prints `8 tasks x 3 arms x 3 repetitions = 72 cells`. The Vitest gold
+re-derivation needs the pinned clone cached under
+`~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest`; when it is absent that
+re-derivation skips with that explicit reason while the committed probes still pin the literals.
 
 ## Arms
 
-`arms.ts` declares the four arms. They differ only in extension flags
+`arms.ts` declares the four gate arms. They differ only in extension flags
 (`features.explore`, `features.recall`, `features.outputShaping`) and in the tool allowlist;
 model, provider, reasoning, prompts and limits are identical in every arm.
 
@@ -43,14 +106,198 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 |---|---|---|---|
 | A | native Pi | none | none |
 | B | A plus conventional CodeGraph tools | `benchmarks/agents/extensions/codegraph-tools.ts` (benchmark only, not packaged) | `codegraph_query`, `codegraph_callers`, `codegraph_impact` |
-| C | A plus unified `explore` | `extensions/index.ts`, `features.explore` | `explore` |
+| C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
+
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
+
+`SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
+`REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
+
+| Arm | Mechanism | Extensions | Tools / env |
+|---|---|---|---|
+| `U` | Unified `search` tool | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts` | `read, write, edit, bash, codemode, search` (no `grep`/`find`/`ls`/`explore`); `backendTools: ["search"]` |
+| `F` | Same-name `find` alias backed by the structural/explore pipeline | `extensions/index.ts`, `benchmarks/agents/extensions/alias-find.ts` (+ ownership recorder) | arm A's native names; arm R's replacement mode for `read`/`grep`/`edit`/`bash` and the same quiet-tools `cellEnv`; `backendTools: ["find"]` |
+| `W` | Arm C plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm C's tools and features; `PI_BENCH_WORKFLOW=explore` |
+| `UW` | Arm U plus workflow playbook | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/workflow-playbook.ts` | arm U's tools and features; `PI_BENCH_WORKFLOW=unified` |
+| `N` | Arm U plus drift nudge (no prompt file) | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/drift-nudge.ts` | arm U's tools and features; no env |
+| `I` | Bare native Pi plus transparent discovery interception | `benchmarks/agents/extensions/intercept-discovery.ts` | arm A's native tools and features; `backendTools: []`; no env |
+| `DS` | Arm U plus search listed first and tool-local bash/search metadata | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/deepseek-controls.ts` | arm U's tools and features; no prompt file, no custom section, no env |
+| `EX` | Arm U plus one conditional worked-example section for `search` modes | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/mode-examples.ts` | arm U's tools and features; no prompt file, no env |
+| `G` | Arm U plus a session-level cross-tool context guard | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/context-guard.ts` | arm U's tools and features; no prompt file, no env |
+| `AR` | Arm U's surface with no mode selector: routing by argument shape/intent plus edit-ready snippets | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search-routing.ts` | arm U's tools and features; no `unified-search.ts` (both register `search`), no env |
+| `V` | Arm U plus tool-local workflow-contract guidelines | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/workflow-contract.ts` | arm U's tools and features; no prompt file, no env |
+
+**Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
+omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
+`impact`, `flow` and `related`. The declaration leads with the relational triggers; `auto` routes
+callers/impact/flow/related questions and identifiers to structural modes and literal/regex/glob
+shapes to text/path. `text` and `path` delegate to the host's grep/find/ls definitions; structural
+modes reuse this package's CodeGraph/ripgrep providers and `retrieveExploration` (the same provider
+composition `explore` uses), with `related` merging definition, references, callers, tests and
+imports into one answer. When the structural provider is unavailable or cannot answer, the tool
+falls back to text or path matching and says so.
+
+**Alias `find` (`F`)** keeps the native tool name. Glob/path patterns use native path matching;
+symbols, identifiers and questions go through the same structural/explore pipeline; an empty or
+unavailable structural answer falls back to a path glob derived from the pattern's term.
+
+**Workflow playbook (`W`, `UW`)** injects exactly one stable section (`bench_workflow`) in
+`before_agent_start` from the compact `benchmarks/agents/prompts/explore.md` or `unified.md`
+(tool-vs-tool negative rule, relational routing and a final-answer verification rule), selected by
+`PI_BENCH_WORKFLOW`. With the env unset (or unknown) the host event is untouched; the injected text
+is identical every turn and no forced prompt is returned. Prompt files are English bench artifacts.
+
+**Drift nudge (`N`)** leaves the system prompt untouched and never registers a prompt section. When
+`tool_result` shows two discovery-class calls (shell `grep`/`rg`/`cat`/`find`/`sed`/`awk`, or
+`grep`/`find`/`ls`/`read`) without any `search` call, it injects one short reminder into the
+conversation with `pi.sendMessage` (`deliverAs: "steer"`). It fires at most once per drift episode
+and a `search` call resets the episode.
+
+**Transparent interception (`I`)** loads only `benchmarks/agents/extensions/intercept-discovery.ts`
+on arm A's bare native surface: no new tool, no prompt section, no replacement registration. Its
+single `tool_result` handler fires only for simple discovery calls — the native `grep`, `find` and
+`ls` tools, or one simple shell command whose first word is `grep`/`rg`/`find`/`cat`/`sed`/`ls`
+(compound pipelines, builds, tests and git stay untouched). It extracts at most two identifier
+candidates from the arguments and matched lines, runs this package's structural retrieval for
+definition/callers/tests under a 2 s hard timeout, and appends one compact delimited
+`[structural context for <symbol>] ... [end structural context]` block (at most 1200 bytes) after
+the host's bytes. The original content blocks, details, error flag and structured content are
+preserved; no identifier, unavailable retrieval, failure or timeout leaves the host result
+byte-identical and never turns into a tool error.
+
+**DeepSeek controls (`DS`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/deepseek-controls.ts`, with no prompt file and no custom section. In
+`before_agent_start` it mutates the host's mutable `systemPromptOptions`: it moves `search` first in
+`selectedTools`, sets the bash tool-local snippet and guideline to the redirect text (builds, tests,
+git and running programs; never shell `grep`/`find`/`ls`/`cat`/`sed`/`awk` for discovery — use
+`search`), preserving the host's existing bash guideline, and writes the unified `search` snippet and
+guidelines naming `search`, its modes and related context. It never returns `systemPrompt` or adds a
+section, and repeated turns write byte-identical metadata.
+
+**Mode examples (`EX`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/mode-examples.ts`, with no prompt file and no env. In
+`before_agent_start` it writes one section (`search_mode_examples`) through the host's mutable
+`systemPromptOptions.sections` only while `selectedTools` includes `search`; otherwise it removes
+only its own key so unrelated events stay untouched. The section carries six short worked call/result
+examples (one each for `callers`, `impact`, `flow`, `related`, `symbol` and `text`) plus two rules
+(one call instead of splitting a relational question into shell greps; `text` only for literal or
+regex patterns, and verify the answer matches the requested output such as complete set and sorted
+paths). It fits in 900 UTF-8 bytes, registers no tool and changes no schema, returns no forced
+prompt, and writes byte-identical text on every turn.
+
+**Context guard (`G`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/context-guard.ts`, with no prompt file and no env. It registers a
+same-name `read` wrapper that delegates every non-elided call to the host's own read definition
+(content, details, structured content and errors unchanged) and one `tool_result` observer for
+`search`, `edit`, `write` and simple `bash` (`cat`, `sed`, redirections and common file writes). Per
+session it records absolute path -> content version (sha256 of current bytes) and the 1-indexed line
+ranges delivered by each tool. A read whose file version is unchanged and whose requested range is
+fully covered returns a compact `read: <path>:<start>-<end> is already in this session's context
+(unchanged since <tool>; version <hash8>); request a different range to see bytes again.` stub with
+host-compatible `content` and `structuredContent`; partial, uncovered, truncated, edit/write/bash
+mutated or changed-on-disk ranges return fresh host bytes. There is no schema change: requesting a
+different range shows fresh content. The observer returns `undefined` (never edits a result) and
+neither the system prompt nor any message is touched.
+
+**No-mode routing (`AR`)** loads `extensions/index.ts` plus
+`benchmarks/agents/extensions/unified-search-routing.ts` only. It registers one `search` tool whose
+schema drops `mode` entirely (`query`, `pattern`, `path`, `scope`, `glob`, `ignoreCase`, `literal`,
+`limit`): a literal/regex `pattern` routes to text, a path/glob-like `pattern` or `query` routes to
+path, and a `query` routes to symbol/callers/impact/flow/related from its intent and explicit
+relational phrases, falling back to text or path when structural retrieval is unavailable. Its
+description states that verified source snippets are current bytes usable directly to edit without a
+separate `read` when they cover the change, and that line-budget truncation is marked. Only AR
+passes an AR-local `snippetMaxLines: 80` retrieval budget override; the shared global default stays
+40 lines and arms U/F/I are unchanged.
+
+**Workflow contract (`V`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/workflow-contract.ts`. In `before_agent_start` it mutates only
+`systemPromptOptions.toolGuidelines`: when `edit` is active it appends a minimal-exact-change plus
+focused-verification rule; when `bash` is active it appends focused-tests-while-iterating with one
+full suite at the end; and when `read` (or `search` when `read` is absent) is active it appends the
+no-re-read rule for content already covered by a verified snippet or read. It preserves existing
+host guidelines, never duplicates them, writes byte-identical text every turn, adds no section,
+`systemPrompt`, message or schema change, and stays under 500 UTF-8 bytes total.
+
+Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
+`read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard
+harness tool (built in, with `defaultActive: false`), so declaring it in every arm keeps the
+comparison on the same tool surface and gives the baseline the same capabilities as the treatment.
+`--tools` replaces Pi's default selection, and naming `codemode` enables it explicitly.
+
+**Arm C lists `explore` first on purpose.** Its `tools` array is `explore,read,write,...,codemode`
+while every other arm keeps the recorded native-first order (D and the K arms still list `explore`
+after `codemode`; P keeps the order it was recorded with). The rewritten `explore` declaration now
+names its triggers and a worked example; listing it first tests whether the first-listed position
+also moves adoption, separately from the text change, and it is the only tool-order difference in
+the suite. Arms A, B, D, P, R and K0-K3 are unchanged.
 
 Arm B needs a Pi extension that wraps the installed `codegraph` CLI and registers those three
 tool names. The benchmark's own one lives in this repository as
 `benchmarks/agents/extensions/codegraph-tools.ts`; nothing is installed, downloaded or vendored.
 The runner refuses to start arm B until `PI_PILOT_CODEGRAPH_EXTENSION=<path to that extension>` is
-set. Native `read` and `grep` stay untouched in every arm; no arm uses replacement mode.
+set.
+
+### The replacement arm (R)
+
+`REPLACEMENT_ARMS` is a second list, never appended to `ARMS`: the gate screen keeps its four arms
+and its recorded numbers. Its one arm runs this package's **same-name surface**.
+
+| Arm | Configuration | Extensions | Extra tools |
+|---|---|---|---|
+| R | A plus `integration.mode: "replacement"` with `replaceTools: ["grep", "read", "edit"]` | `extensions/index.ts` plus the benchmark's `benchmarks/agents/extensions/tool-owner.ts` recorder | none: the names are the host's own |
+
+Its `--tools` value is byte-identical to arm A's, so **only the arm id and label tell the two
+cells apart** in a report; grouping arms by their tool list would merge the baseline with the
+treatment. It is planned by the `repos` suite and selected with `--arms R`:
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite repos --arms R --model example/model
+```
+
+Two facts decide whether its cells measure anything:
+
+- **Registration is decided at load from the host's environment.** The pre-registration gate
+  (`lib/pi/compat/replacement-gate.ts`) registers nothing when a launcher marker is set and its own
+  switch is not `0`, which is exactly the environment a session that already loaded another
+  same-name registrar runs in. The arm therefore states a `cellEnv` and the runner merges it over
+  its own environment for that arm's cells only; every other arm inherits the runner environment
+  unchanged. Without it the arm would silently run as its native baseline while being recorded
+  under its own id, which is the defect it exists to remove.
+- **Which implementation answered is recorded, not assumed.** The replacement keeps the host's names,
+  so `--tools` and the declared-tool guard cannot tell it from the host's own tool, and the session
+  event stream cannot either: `toolsAdded` carries a tool's name, description and parameters
+  (`toToolDeclaration`) and no RPC command lists the registry. The one record that does carry an
+  owner is `getAllTools()`, where each entry names the resource path that registered it
+  (`builtin:<name>` for the host's own tools, the extension's entry point for a replacement). The
+  recorder writes exactly that list, once, at `before_agent_start` — after every extension has
+  registered and before the model can answer. It registers no tool and returns `undefined` from its
+  only handler, so the cell's behaviour is the host's, and it is loaded **only** for an arm that
+  claims a replacement, so the native baseline stays bare Pi.
+
+Every cell record therefore carries `ownership` with one state per replaced name:
+
+| State | Meaning |
+|---|---|
+| `replacement` | this package's entry point owns the name in that cell |
+| `native` | the host's own `builtin:<name>` answered: the arm measured its own baseline |
+| `unknown` | nothing decided it: no record, no entry, a malformed record, or a different owner |
+
+The zero state is all `unknown`, so a cell with no recorder says so instead of claiming a result.
+`assessOwnership` (`benchmarks/agents/ownership.ts`) turns that into a verdict: an arm that claims a
+name and did not get it pushes one failure line per unmet claim and the cell's outcome becomes
+`error`, never `verified-pass`. Observed on the pinned host (offline faux provider, three runs):
+`replacement` mode with the gate switch reports `read`/`grep`/`edit` at
+`extensions/index.ts`; the same configuration with a launcher marker and no switch reports
+`builtin:read`, `builtin:edit`, `builtin:grep`; default `augmented` mode reports the same three
+builtins.
+
+What this deliberately does **not** do: the recorder is loaded only by a claiming arm, so arms A,
+B, C, D and P record `unknown` for these names. That is the honest value — nothing in their stream
+decides it and they claim nothing — and their cells never fail on it. Comparing `sourceInfo.path`
+with the package entry point also means a package installed through a path that the host reports
+differently (a symlinked root, for example) reads `unknown` and fails loudly rather than passing.
 
 `--tools` is an allowlist over tools that are already registered. On Pi 1.8.0 a name that no loaded
 extension registers is dropped silently: the host exits 0, prints no warning, and simply never
@@ -217,15 +464,51 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
 - `turns`, `directToolCalls`, `nestedToolCalls` (a tool call made by another tool carries
   `parentToolCallId`), `backendCalls` (calls to the arm's retrieval tools), `commandExecutions`
   (`bash` calls), `toolCallsByName`;
-- `timeToFirstEditMs` (prompt to the first `edit`/`write`), `wallTimeMs` (prompt accepted through
+- `argumentCounts`: what the calls asked for, not only which tool was called. `reads` counts the
+  calls that passed the batched read form and the ranges across them; `files` counts the calls that
+  passed the multi-file edit form and the files across them; `selectors` counts, per name, the calls
+  that passed `section`, `key`, `symbol`, `pattern` or `glob`; `commandTokens` counts the first token
+  of every `bash` command, so `cat`, `sed`, `grep` and `python` habits are counted rather than
+  guessed. All five selector keys and all four groups are present even when zero, so a missing
+  object never has to be read as "not measured". `filesRead` keeps its own meaning: the single `path`
+  argument, deduplicated and sorted, and nothing else;
+- `timeToFirstEditMs` (prompt to the first `edit`/`write`), `timeToFirstToolMs` (prompt to the
+  first `tool_execution_start`, `undefined` when no tool ran), `wallTimeMs` (prompt accepted through
   `agent_settled`, plus `indexPrepMs`), and `indexPrepMs` itself (the arm B index preparation, 0 for
   every other arm);
 - token usage from assistant messages, replaced by `get_session_stats` totals when the host
   reports them (those include nested tool usage): uncached input, output, cache read/write,
-  reasoning (a subset of output) and total, plus `usageSource` and `costSource`;
+  reasoning (a subset of output) and total, plus `usageSource`, `costSource` and `cacheHitRatio`
+  (`cacheRead / (input + cacheRead + cacheWrite)` as reported; `undefined` when the denominator is
+  zero);
+- `resultTools`: one entry `{ tool, bytes, hash }` per finalized `tool_execution_end` record, in
+  arrival order. `bytes` is the UTF-8 length of the result's model-visible text (its text content
+  blocks joined in order) and `hash` is the first 16 lowercase hex characters of that text's
+  SHA-256; a tool's total result bytes are the sum of `bytes` over its entries, and repeating
+  results are visible as repeated hashes;
+- `warmCache`: `false` for the first cell of the run and `true` for every later cell, because the
+  provider prompt cache is shared across cells of one run;
+- `ownership`: who answered `read`, `grep` and `edit` in this cell (`replacement`, `native` or
+  `unknown`), with the recorder described under [The replacement arm](#the-replacement-arm-r). An
+  arm that claims a replacement and did not get it records `outcome: "error"` with one failure line
+  per unmet claim, so a silent fallback to the baseline can never be read as a result;
 - verified outcome, the verifier's exit code, failures and clipped output;
+- `partialScore` in `[0, 1]` when the verifier has one: for a task naming editable files, the
+  fraction of those files whose per-file byte test passed (so a 3-of-4 edit scores `0.75`); for a
+  `gold` file-set task, the gold recall; otherwise the fraction of probe subtests passed. It is
+  absent only when the probe reported no test at all, and it never changes the pass/fail verdict;
+- `floor`: mirrors the task's `floor` flag (default false) so a known-hard task's cells are reported
+  in their own bucket and kept out of the decision denominator;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
-  prompt, limits, timestamps.
+  prompt, limits, timestamps, and the cell's 0-based `repetition` index.
+
+### Raw transcripts (`--keep-raw`)
+
+By default the runner keeps only the derived record. With `--keep-raw`, each cell also writes
+`cells/<runId>.raw.jsonl` next to its cell JSON: the raw RPC record objects the cell observed, one
+JSON object per line in arrival order (the same records `tool_execution_end`/`message_end` metrics
+and `resultTools` are derived from). Without the flag no `.raw.jsonl` file is created, so runs stay
+small.
 
 ### Labeled usage proxy
 
@@ -243,23 +526,146 @@ provider-reported token counts as the usage proxy, labeled as such; they are nev
 billed currency. A dollar cap the provider cannot confirm (`costSource: unreported`) hard-stops
 the run after that cell, because the cap could not be enforced.
 
+### Run metadata and the paired report (`report.json`)
+
+`aggregate.json` keeps its existing fields and adds the run metadata (BENCHMARKS §4): `thinking`
+(the plan's effort level or `"default"`), `provider` (or `"unknown"` when none was passed), `model`,
+`hostVersion`, `packageCommit` (`git rev-parse HEAD`, or `"unknown"` outside a git tree),
+`repetitionSeed` (the plan seed, default `20261212`), `counterbalanceRule`
+(`"(taskIndex + repetition) % arms.length"`) and `priceTable` (the usage/cost source note: session
+stats when reported else assistant message usage; provider-billed or catalog-estimated; no runner
+price table is invented). Every cell also carries `warmCache`, `resultTools` and the two new metric
+fields above.
+
+The runner also writes `report.json` beside `aggregate.json`, from the pure `buildReport(cells)` in
+`report.ts`, and prints one summary line naming each arm's verified count and cost per success plus
+the complete/incomplete pair counts. The report shape is:
+
+```json
+{
+  "schemaVersion": 1,
+  "bootstrap": { "prng": "mulberry32", "seed": 20261212, "resamples": 2000, "confidence": 0.95, "cluster": "taskId" },
+  "arms": [
+    { "armId": "A", "cells": 8, "outcomes": { "verified-pass": 6, "verified-fail": 1, "turn-limit": 1, "wall-clock-limit": 0, "aborted": 0, "error": 0 },
+      "verifiedSuccesses": 6, "totalCostUsd": 0.012, "costPerVerifiedSuccessUsd": 0.002,
+      "partialScore": { "cells": 8, "medianAll": 1, "failures": 2, "medianFailures": 0.75 } }
+  ],
+  "byArmAndTask": [
+    { "armId": "A", "taskId": "...", "floor": false, "cells": 3, "outcomes": { "...": "..." },
+      "passStats": { "count": 2,
+        "turns": { "median": 5, "p95": 7 }, "tokens": { "median": 1200, "p95": 1800 },
+        "costUsd": { "median": 0.001, "p95": 0.002 }, "wallTimeMs": { "median": 9000, "p95": 15000 } } }
+  ],
+  "byArmAndTierFront": [
+    { "armId": "A", "key": "large/exploration", "tier": "large", "front": "exploration", "cells": 4,
+      "outcomes": { "...": "..." }, "passStats": { "...": "..." } }
+  ],
+  "floor": [
+    { "armId": "A", "taskId": "repo-nest-helpers-importers", "floor": true, "cells": 3,
+      "outcomes": { "...": "..." }, "passStats": { "...": "..." } }
+  ],
+  "pairs": [
+    { "armA": "A", "armB": "C", "completePairs": 8, "incompletePairs": 0,
+      "outcomes": { "bothPass": 5, "onlyA": 1, "onlyB": 1, "bothNotPass": 1 },
+      "mcnemar": { "onlyA": 1, "onlyB": 1, "discordant": 2, "pValue": 1 },
+      "pairedDifferences": {
+        "passRate": { "mean": -0.0, "median": 0, "ci95": { "lower": -0.25, "upper": 0.25 } },
+        "turns": { "mean": -0.5, "median": -1, "ci95": { "lower": -1.5, "upper": 0.5 } },
+        "tokens": { "...": "..." }, "costUsd": { "...": "..." }, "wallTimeMs": { "...": "..." }
+      },
+      "allTasks": { "completePairs": 8, "incompletePairs": 0, "outcomes": { "...": "..." },
+        "mcnemar": { "...": "..." }, "pairedDifferences": { "...": "..." } },
+      "decision": { "completePairs": 6, "incompletePairs": 0, "outcomes": { "...": "..." },
+        "mcnemar": { "...": "..." }, "pairedDifferences": { "...": "..." } } }
+  ]
+}
+```
+
+- **Outcome buckets stay separate** per arm × task and arm × tier/front (`verified-pass`,
+  `verified-fail`, `turn-limit`, `wall-clock-limit`, `aborted`, `error`); an unclassified task uses
+  `unclassified/unclassified`.
+- **Pass statistics** use only `verified-pass` cells: median is the middle value (mean of the two
+  middle values for an even count) and p95 is nearest-rank (`ceil(0.95 * n)`-th sorted value).
+- **Pairs** share `(taskId, repetition)`; a slot present for one arm and not the other is discarded
+  and counted in `incompletePairs` for that arm pair. Pair differences are `armB - armA`; positive
+  means `armB` is larger. `passRate` differences are over complete pairs (`1` for pass, `0` for
+  not-pass).
+- **McNemar** is the exact two-sided binomial test on the discordant pairs (`onlyA`, `onlyB`), no
+  continuity correction.
+- **Bootstrap 95% intervals** resample whole `taskId` clusters with replacement for 2000 draws,
+  using `mulberry32` seeded with `seed` (`20261212` by default); 2.5/97.5 percentiles use linear
+  interpolation. The same cells therefore always produce the same report.
+- **Cost per verified success** is all attempts' cost (failures included) divided by verified
+  successes, and `null` when there are zero successes (BENCHMARKS §5).
+- **Floor tasks** (`task.floor === true`, carried onto every cell) are reported in the separate
+  `floor` bucket. Each arm pair carries its paired verdict twice: `allTasks` over every complete
+  pair, and `decision` over non-floor tasks only. The top-level pair fields mirror `allTasks`, and
+  the printed summary names both denominators.
+- **Partial score** per arm is the median `partialScore` over all cells carrying one (`medianAll`)
+  and over failing cells carrying one (`medianFailures`), with their counts; `null` when a group has
+  no scored cell. A failing 3-of-4 multi-file edit therefore reads `0.75`, never `0`.
+
 ## Guard: no accidental paid run
 
 A live invocation is refused (exit 2, nothing launched) unless **all** of these hold:
 
 1. `PI_CI_PILOT_APPROVED=1` — the owner's approval for this pilot;
-2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist;
+2. `--max-attempts <n>` is given, the plan has one run per cell and no retries exist (so the cap
+   covers every cell of every repetition: see [Repetitions](#repetitions-a-paired-run-from-one-command));
 3. `--budget-usd <x>` or `--budget-tokens <n>` is given;
 4. `--model <provider/model>` is passed explicitly — it is never defaulted;
 5. arm B's external extension is supplied through `PI_PILOT_CODEGRAPH_EXTENSION`;
-6. `--suite`, when given, names a suite in the registry.
+6. `--suite`, when given, names a suite in the registry;
+7. `--repetitions`, when given, is an integer from `1` to `10`; anything else is refused before a
+   plan is printed, because the flag multiplies the paid cells.
 
-Without them only `--dry-run` works: it prints the cells (order rotated per task), the caps and
-`estimated attempts`, and exits 0 without starting a process.
+Without them only `--dry-run` works: it prints the cells (order rotated per task), the repetition
+count, the caps and `estimated attempts`, and exits 0 without starting a process. `--keep-raw` is
+an optional live-run flag (default off) that writes the per-cell raw transcript described under
+[What the runner collects](#what-the-runner-collects).
 
 During a live run the attempt counter is persisted in `attempts.json` before every cell and the
 run hard-stops (exit 3) when the cap or the budget is exhausted. There is no retry: a failed cell
 stays a failed cell.
+
+## Repetitions: a paired run from one command
+
+`--repetitions N` plans **N cells per task x arm pair**, each carrying its 0-based index, so
+repetition *k* of one arm and repetition *k* of every other arm answer the same task from the same
+command. Before this flag existed the three paired repetitions of the last pilot came from running
+the whole suite three times, which left the repetition identity out of the record.
+
+| Aspect | Value |
+|---|---|
+| Cells | `tasks x arms x repetitions`; `agents` at `N = 3` is `16 x 4 x 3 = 192` |
+| Plan order | grouped per task: repetition `0` of every arm in rotated order, then repetition `1`, and so on; task `i` repetition `r` starts at arm `(i + r) % arms.length`, so repetitions counterbalance which arm runs first and at `N = 1` the per-task order is unchanged |
+| Default | `1`, and a one-repetition plan keeps the same cell ids in the same order as before (asserted per suite in `plan.test.ts`) |
+| Cap | `10`; each repetition is a full paid suite, so a larger count is a typo or an accident — at `10` the largest suite is 640 cells |
+| Record field | `repetition` on every planned cell (`plan.ts`) and on every `CellResult` (`cells/*.json`, `aggregate.json`) |
+| Cell file | `cells/<task>-arm-<arm>-rep-<k>.json` when `N > 1`; `cells/<task>-arm-<arm>.json` unchanged at `N = 1` |
+| Aggregate | `cells[]` keep their `repetition`, and `repetitionRollup[]` adds one summed entry per index |
+
+### Reading a paired record
+
+Pair on **three** fields at once: `taskId`, `repetition`, and then the two `armId`s you are
+comparing. The cell with `taskId: "<task>", armId: "R", repetition: 2` pairs with the cell
+`taskId: "<task>", armId: "<baseline arm>", repetition: 2` — same task, same index, other arm.
+That is the only pair: two cells of the same arm and task are repeats of each other, and
+`repetition: 0` of one arm is never paired with `repetition: 1` of another. Before pairing,
+`aggregate.json.repetitionRollup` reports the per-index totals (cells, verified, failed, turns,
+wall time, cost, and the mean over the passing cells), so a repetition that is slower or costlier
+overall is visible instead of being averaged away.
+
+### Caps are per run, never per repetition
+
+`--max-attempts` and `--budget-usd`/`--budget-tokens` are totals for the whole invocation: one
+attempt counter and one budget across every cell and every repetition. `N = 3` over the `agents`
+suite needs `--max-attempts 192`, not `64`, and a smaller cap is refused instead of trimming the
+plan. The dry run says so on its caps line:
+
+```text
+caps: attempts 192, budget $10 (per run: one cap across every cell and every repetition, never per repetition)
+```
 
 ## Isolation
 

@@ -1,0 +1,5 @@
+{
+  "service": "ledger-console",
+  "reportsRoot": "data/reports",
+  "maxLabelLength": 64
+}

@@ -11,8 +11,8 @@
  * the host's, byte for byte.
  *
  * The addition is `files`: one array of `{ path, edits }`, each file applied independently. The
- * batch is *not* atomic — a file that fails leaves the files that succeeded changed — and one
- * sentence of the description says so, because a caller that assumes a rollback stops looking.
+ * batch is *not* atomic — a file that fails leaves the files that succeeded changed — and the
+ * prompt metadata says so, because a caller that assumes a rollback stops looking.
  *
  * Concurrency: every file mutation is performed by the host's own `edit` execution, so each one
  * enters the host's `withFileMutationQueue` (declared in `dist/core/tools/file-mutation-queue.d.ts`
@@ -34,7 +34,7 @@ import {
   type ExtensionAPI,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import Type, { type Static } from "typebox";
+import Type from "typebox";
 
 import { cwdOf } from "./session-context.ts";
 
@@ -55,28 +55,17 @@ export const EDIT_BATCH_MAX_BYTES = 65_536;
 /** The host's own cancellation message, so an aborted batch reads exactly as an aborted edit. */
 const OPERATION_ABORTED = "Operation aborted";
 
-export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION =
-  "Several files in one call: each item takes `path` and its `edits`, and each file is applied " +
-  "independently, so a file that fails is reported by name and the files that succeeded stay written.";
-
-/** The one sentence added to the host's own description; the native text stays byte-identical. */
-export const EDIT_MULTIFILE_DESCRIPTION_SUFFIX =
-  "In replacement mode it also edits several files in one call through `files`; the files are not " +
-  "applied atomically, so a file that fails leaves the other changed files changed.";
+export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: each item is a `path` and its `edits`.";
 
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const EDIT_PROMPT_SNIPPET =
-  "Edit files with edit: exact text replacement, several blocks in one file and several files in " +
-  "one non-atomic call";
+export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files in one call";
 
-/** At most three bullets, each naming the tool (S7); the host's own two rules are restated. */
+/** One short bullet naming the tool (S7); the host's rules and the batch form are kept. */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use edit for targeted changes; batch changes to one file in a single edit call.",
-  "In edit, each edits[].oldText must exactly and uniquely match the original file; keep matches short and non-overlapping.",
-  "Use edit `files` to change several files in one call; each file applies independently, so a failed file leaves the others changed.",
+  "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
@@ -163,16 +152,21 @@ const editEditsProperty = Type.Unsafe({
     "inside `files` carries its own edits.",
 });
 
-/** One file of a batch: the host's own `path` and `edits` objects, by reference. */
-const editFileParameters = {
-  path: nativeEdit.parameters.properties.path,
-  edits: nativeEdit.parameters.properties.edits,
-} as const;
+/** The replacement blocks one file takes: the host's own array item shape. */
+export type EditReplacementEdits = readonly { readonly oldText: string; readonly newText: string }[];
 
-export const EditBatchFileSchema = Type.Object(editFileParameters);
-export type EditBatchFile = Static<typeof EditBatchFileSchema>;
-/** The replacement blocks one file takes: the host's own array item type. */
-export type EditReplacementEdits = EditBatchFile["edits"];
+/** One file of a batch, validated by the handler because the declared item stays compact. */
+export interface EditBatchFile {
+  readonly path: string;
+  readonly edits: EditReplacementEdits;
+}
+
+/**
+ * One file of a batch declared compactly: serialising the host's item schema inside `files` again
+ * is paid on every request whether the batch form is used or not, so the handler validates each
+ * item instead.
+ */
+export const EditBatchFileSchema = Type.Any();
 
 const editParameters = {
   path: Type.Optional(editPathProperty),
@@ -252,6 +246,53 @@ function nativeInput(path: string, edits: unknown): EditToolInput {
 function editsOf(file: EditBatchFile): readonly { readonly oldText?: unknown; readonly newText?: unknown }[] {
   const edits = (file as { readonly edits?: unknown }).edits;
   return Array.isArray(edits) ? (edits as readonly { readonly oldText?: unknown; readonly newText?: unknown }[]) : [];
+}
+
+/** A file item with no place to edit: the schema no longer rejects it, so the handler does. */
+function editBatchItemShapeMessage(index: number): string {
+  return `edit: "files" item ${String(index)} must be an object with a string "path".`;
+}
+
+function editBatchItemEditsMessage(index: number): string {
+  return `edit: "files" item ${String(index)} must carry a non-empty "edits" array.`;
+}
+
+function editBatchItemEntryMessage(index: number, editIndex: number): string {
+  return (
+    `edit: "files" item ${String(index)} edit ${String(editIndex)} must be an object with ` +
+    'string "oldText" and "newText".'
+  );
+}
+
+/**
+ * Validates every file of a batch before any file is touched, mirroring what the removed nested
+ * schema enforced: an object with a string `path` and a non-empty `edits` array whose entries each
+ * carry string `oldText` and `newText`.
+ */
+function validateBatchFiles(files: readonly unknown[]): void {
+  for (const [position, file] of files.entries()) {
+    const index = position + 1;
+    if (typeof file !== "object" || file === null || Array.isArray(file)) {
+      throw new Error(editBatchItemShapeMessage(index));
+    }
+    const record = file as Record<string, unknown>;
+    if (typeof record["path"] !== "string") {
+      throw new Error(editBatchItemShapeMessage(index));
+    }
+    const edits = record["edits"];
+    if (!Array.isArray(edits) || edits.length === 0) {
+      throw new Error(editBatchItemEditsMessage(index));
+    }
+    for (const [editPosition, edit] of edits.entries()) {
+      if (typeof edit !== "object" || edit === null || Array.isArray(edit)) {
+        throw new Error(editBatchItemEntryMessage(index, editPosition + 1));
+      }
+      const entry = edit as Record<string, unknown>;
+      if (typeof entry["oldText"] !== "string" || typeof entry["newText"] !== "string") {
+        throw new Error(editBatchItemEntryMessage(index, editPosition + 1));
+      }
+    }
+  }
 }
 
 /** Bytes of the payload the call carries, which is what the budget bounds. */
@@ -338,6 +379,7 @@ export function createEditReplacementTool(
     if (batch.length > EDIT_BATCH_MAX_FILES) {
       throw new Error(editBatchTooManyMessage());
     }
+    validateBatchFiles(batch);
     const bytes = editBatchBytes(batch);
     if (bytes > EDIT_BATCH_MAX_BYTES) {
       throw new Error(editBatchBudgetMessage(bytes));
@@ -377,7 +419,7 @@ export function createEditReplacementTool(
 
   const definition = {
     ...nativeEdit,
-    description: `${nativeEdit.description} ${EDIT_MULTIFILE_DESCRIPTION_SUFFIX}`,
+    description: nativeEdit.description,
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     parameters: EditReplacementInputSchema,

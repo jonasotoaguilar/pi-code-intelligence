@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { ARMS } from "../../../../benchmarks/agents/arms.ts";
+import { ARMS, armById } from "../../../../benchmarks/agents/arms.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
-import { buildPlan } from "../../../../benchmarks/agents/plan.ts";
+import { MAX_REPETITIONS, buildPlan } from "../../../../benchmarks/agents/plan.ts";
 import type { RpcRecord } from "../../../../benchmarks/agents/rpc.ts";
 import {
   childEnvironment,
+  installedPackageCommit,
   main,
   runPilot,
   type PilotDependencies,
   type PilotOptions,
 } from "../../../../benchmarks/agents/runner.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../../../lib/pi/compat/replacement-gate.ts";
+import { DEFAULT_RUN_SEED } from "../../../../benchmarks/agents/types.ts";
 import type { AgentTask, IndexPreparation } from "../../../../benchmarks/agents/types.ts";
+import { TOOL_OWNER_FILE, TOOL_OWNER_RECORD_VERSION } from "../../../../benchmarks/agents/ownership.ts";
 import { createFakeLauncher } from "./support/fake-rpc.ts";
 
 /**
@@ -25,6 +30,7 @@ import { createFakeLauncher } from "./support/fake-rpc.ts";
 
 const MODEL = "example/model";
 const APPROVED_ENV = { PI_CI_PILOT_APPROVED: "1", PI_PILOT_CODEGRAPH_EXTENSION: "/opt/codegraph/ext.ts" };
+const PACKAGE_EXTENSION = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "extensions", "index.ts");
 
 function task(): AgentTask {
   const found = TASKS.find((candidate) => candidate.taskClass === "structural-edit");
@@ -89,7 +95,14 @@ function harness(
     readonly records?: (message: string, call: number) => readonly RpcRecord[];
     readonly stats?: (call: number) => RpcRecord | undefined;
     readonly verified?: boolean;
+    readonly partialScore?: number;
     readonly indexPrep?: (worktree: string) => Promise<IndexPreparation>;
+    /**
+     * The tool record the benchmark's own recorder would have written during the run. `undefined`
+     * writes nothing, which is a cell whose ownership cannot be decided.
+     */
+    readonly ownerRecord?: unknown;
+    readonly packageCommit?: () => string;
   } = {},
 ): Harness {
   const { launch, launches } = createFakeLauncher({
@@ -110,6 +123,9 @@ function harness(
       const agentDir = join(root, "agent");
       mkdirSync(worktree, { recursive: true });
       mkdirSync(agentDir, { recursive: true });
+      if (options.ownerRecord !== undefined) {
+        writeFileSync(join(agentDir, TOOL_OWNER_FILE), `${JSON.stringify(options.ownerRecord)}\n`);
+      }
       return {
         worktree,
         agentDir,
@@ -124,12 +140,14 @@ function harness(
       return options.indexPrep === undefined ? { ms: 0 } : options.indexPrep(worktree);
     },
     launch,
+    ...(options.packageCommit === undefined ? {} : { packageCommit: options.packageCommit }),
     verify: async (verifiedTask) => ({
       passed: options.verified ?? true,
       probe: verifiedTask.verifier.probe,
       exitCode: options.verified === false ? 1 : 0,
       failures: options.verified === false ? ["probe failed"] : [],
       output: "",
+      ...(options.partialScore === undefined ? {} : { partialScore: options.partialScore }),
     }),
   };
   return { deps, launches, prepCalls };
@@ -183,6 +201,7 @@ test("writes one result per cell and wires each arm's extension flags and tool s
     assert.ok((args[args.indexOf("--agent-dir") + 1] ?? "").endsWith("/agent"), arm.id);
 
     const tools = args[args.indexOf("--tools") + 1] ?? "";
+    assert.equal(tools.split(",").includes("codemode"), true, `${arm.id} passes codemode`);
     assert.equal(tools.split(",").includes("explore"), arm.features.explore, `${arm.id} explore tool`);
     assert.equal(tools.split(",").includes("recall"), arm.features.recall, `${arm.id} recall tool`);
 
@@ -231,6 +250,111 @@ test("collects the Stage B metrics from the event stream", async (t) => {
   assert.equal(usage.reasoning, 3);
   assert.equal(metrics.usageSource, "session-stats");
   assert.equal(usage.costUsd, 0.4);
+});
+
+test("the replacement arm writes replacement mode and its gate switch, and arm A keeps neither", async (t) => {
+  const { deps, launches } = harness();
+  const replacement = armById("R");
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A"), replacement], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 2 });
+  const summary = await runPilot(pilot, deps);
+  assert.equal(summary.cells.length, 2);
+  assert.equal(launches.length, 2);
+
+  const [native, replacementCell] = launches;
+  assert.ok(native && replacementCell);
+  const nativeConfig = native.agentConfig as Record<string, unknown>;
+  assert.equal(nativeConfig.integration, undefined, "arm A keeps the shipped mode in its layer");
+  assert.equal(native.launch.env[QUIET_TOOLS_ENV], undefined, "arm A inherits the runner environment");
+
+  const replacementConfig = replacementCell.agentConfig as Record<string, unknown>;
+  assert.deepEqual(
+    replacementConfig.integration,
+    { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+    "the cell asks for the same-name surface through the configuration layer",
+  );
+  assert.equal(replacementCell.launch.env[QUIET_TOOLS_ENV], QUIET_TOOLS_DISABLED);
+
+  // Both arms declare the host's own tool names, so only the arm id tells the cells apart.
+  assert.deepEqual(
+    replacementCell.launch.args[replacementCell.launch.args.indexOf("--tools") + 1],
+    native.launch.args[native.launch.args.indexOf("--tools") + 1],
+  );
+  assert.equal(readCell(pilot.outDir, task().id, "R").armId, "R");
+});
+
+test("the replacement arm's cell records that this package answered, not that it was configured", async (t) => {
+  const owned = ["read", "grep", "edit", "bash"].map((name) => ({ name, path: PACKAGE_EXTENSION }));
+  const { deps } = harness({ ownerRecord: { version: TOOL_OWNER_RECORD_VERSION, tools: owned } });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "verified-pass", JSON.stringify(summary.cells[0]?.errors));
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "replacement", grep: "replacement", edit: "replacement", bash: "replacement" });
+});
+
+test("a replacement arm that silently fell back to the host fails loudly instead of measuring arm A", async (t) => {
+  const { deps } = harness({
+    ownerRecord: {
+      version: TOOL_OWNER_RECORD_VERSION,
+      tools: [
+        { name: "read", path: "builtin:read" },
+        { name: "grep", path: PACKAGE_EXTENSION },
+        { name: "edit", path: PACKAGE_EXTENSION },
+        { name: "bash", path: PACKAGE_EXTENSION },
+      ],
+    },
+  });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "error", "a cell that measured the baseline is not a result");
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "native", grep: "replacement", edit: "replacement", bash: "replacement" });
+  const errors = cell.errors as string[];
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? "", /arm R claims to replace read/);
+  assert.match(errors[0] ?? "", /builtin:read/);
+});
+
+test("a replacement cell with no ownership record is an error, never an assumed success", async (t) => {
+  const { deps } = harness();
+  const plan = buildPlan({ tasks: [task()], arms: [armById("R")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells[0]?.outcome, "error");
+  const cell = readCell(pilot.outDir, task().id, "R");
+  assert.deepEqual(cell.ownership, { read: "unknown", grep: "unknown", edit: "unknown", bash: "unknown" });
+  const errors = cell.errors as string[];
+  assert.equal(errors.length, 4);
+  assert.match(errors.join("\n"), /no record was written/);
+});
+
+test("an arm that claims no replacement records what it observed without failing on it", async (t) => {
+  const { deps } = harness({
+    ownerRecord: {
+      version: TOOL_OWNER_RECORD_VERSION,
+      tools: [
+        { name: "read", path: "builtin:read" },
+        { name: "grep", path: "builtin:grep" },
+        { name: "edit", path: "builtin:edit" },
+        { name: "bash", path: "builtin:bash" },
+      ],
+    },
+  });
+  const pilot = fourCellOptions(t);
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells.length, 4);
+  for (const arm of ARMS) {
+    const cell = readCell(pilot.outDir, task().id, arm.id);
+    assert.equal(cell.outcome, "verified-pass", `${arm.id} does not fail on ownership it never claimed`);
+    assert.deepEqual(cell.ownership, { read: "native", grep: "native", edit: "native", bash: "native" }, arm.id);
+  }
 });
 
 test("a run over its turn limit sends abort and records the limit", async (t) => {
@@ -477,4 +601,255 @@ test("a failed index preparation is an error cell and never launches the host", 
   assert.equal(cell.metrics.wallTimeMs, 120_000, "no prompt was accepted, so the cell paid only for preparation");
   assert.equal(summary.exitCode, 3, "an error cell reports no usage, so the existing dollar-cap rule stops the run");
   assert.equal(summary.stopped, "budget");
+});
+
+/* -------------------------------------------------------------------------- */
+/* Repetitions: one record per repetition, and the count guarded before launch */
+/* -------------------------------------------------------------------------- */
+
+test("each repetition is a separate cell file and a separate record", async (t) => {
+  const { deps } = harness();
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL, repetitions: 2 });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 2 });
+  const summary = await runPilot(pilot, deps);
+
+  assert.equal(summary.cells.length, 2);
+  assert.deepEqual(summary.cells.map((cell) => cell.repetition), [0, 1]);
+  for (const repetition of [0, 1]) {
+    const file = join(pilot.outDir, "cells", `${task().id}-arm-A-rep-${repetition}.json`);
+    const cell = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    assert.equal(cell.repetition, repetition, `repetition ${repetition} is recorded on its own cell`);
+  }
+
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    cells: Array<{ repetition: number }>;
+    repetitionRollup: Array<{ repetition: number; cells: number }>;
+  };
+  assert.deepEqual(aggregate.cells.map((cell) => cell.repetition), [0, 1]);
+  assert.deepEqual(aggregate.repetitionRollup.map((entry) => entry.repetition), [0, 1]);
+  assert.equal(aggregate.repetitionRollup[1]?.cells, 1);
+});
+
+test("aggregate records the run metadata and per-cell warm cache", async (t) => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const { deps } = harness({ packageCommit: () => commit });
+  const plan = buildPlan({
+    tasks: [task()],
+    arms: ARMS,
+    model: MODEL,
+    provider: "example-provider",
+    thinking: "high",
+  });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 4 });
+  await runPilot(pilot, deps);
+
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    thinking: string;
+    provider: string;
+    model: string;
+    hostVersion: string;
+    packageCommit: string;
+    repetitionSeed: number;
+    counterbalanceRule: string;
+    priceTable: string;
+    cells: Array<{ warmCache: boolean }>;
+  };
+  assert.equal(aggregate.thinking, "high");
+  assert.equal(aggregate.provider, "example-provider");
+  assert.equal(aggregate.model, MODEL);
+  assert.equal(aggregate.hostVersion, "1.8.0-test");
+  assert.equal(aggregate.packageCommit, commit);
+  assert.equal(aggregate.repetitionSeed, DEFAULT_RUN_SEED);
+  assert.equal(aggregate.counterbalanceRule, "(taskIndex + repetition) % arms.length");
+  assert.ok(aggregate.priceTable.length > 0, "the pricing/usage source note is recorded");
+  assert.deepEqual(aggregate.cells.map((cell) => cell.warmCache), [false, true, true, true]);
+});
+
+test("aggregate records default thinking and unknown provider/commit without fabricating values", async (t) => {
+  const { deps } = harness({ packageCommit: () => "unknown" });
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL });
+  const pilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  await runPilot(pilot, deps);
+  const aggregate = JSON.parse(readFileSync(join(pilot.outDir, "aggregate.json"), "utf8")) as {
+    thinking: string;
+    provider: string;
+    packageCommit: string;
+    repetitionSeed: number;
+  };
+  assert.equal(aggregate.thinking, "default");
+  assert.equal(aggregate.provider, "unknown");
+  assert.equal(aggregate.packageCommit, "unknown");
+  assert.equal(aggregate.repetitionSeed, DEFAULT_RUN_SEED);
+});
+
+test("the package commit is git rev-parse HEAD or unknown outside a git tree", (t) => {
+  assert.match(installedPackageCommit(), /^[0-9a-f]{40}([0-9a-f]{24})?$/, "inside this repository the commit is real");
+  const outside = mkdtempSync(join(tmpdir(), "pilot-not-git-"));
+  t.after(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+  assert.equal(installedPackageCommit(outside), "unknown");
+});
+
+function recordsWithResult(): readonly RpcRecord[] {
+  return [
+    { type: "agent_start" },
+    { type: "turn_start" },
+    { type: "tool_execution_start", toolCallId: "call_1", toolName: "read", args: { path: "a.ts" } },
+    {
+      type: "tool_execution_end",
+      toolCallId: "call_1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "hello" }] },
+      isError: false,
+    },
+    { type: "agent_settled", aborted: false },
+  ];
+}
+
+test("raw transcripts are written beside the cell only with --keep-raw and resultTools is recorded", async (t) => {
+  const plan = buildPlan({ tasks: [task()], arms: [armById("A")], model: MODEL });
+
+  const off = harness({ records: recordsWithResult });
+  const offPilot = fourCellOptions(t, { plan, maxAttempts: 1 });
+  await runPilot(offPilot, off.deps);
+  const offRaw = join(offPilot.outDir, "cells", `${task().id}-arm-A.raw.jsonl`);
+  assert.throws(() => readFileSync(offRaw, "utf8"), /ENOENT/, "default runs keep no raw transcript");
+  const offCell = readCell(offPilot.outDir, task().id, "A");
+  assert.deepEqual(offCell.resultTools, [
+    {
+      tool: "read",
+      bytes: 5,
+      hash: "2cf24dba5fb0a30e",
+    },
+  ]);
+  const offMetrics = offCell.metrics as Record<string, unknown>;
+  assert.ok(typeof offMetrics.cacheHitRatio === "number");
+  assert.ok(typeof offMetrics.timeToFirstToolMs === "number" && (offMetrics.timeToFirstToolMs as number) >= 0);
+
+  const on = harness({ records: recordsWithResult });
+  const onPilot = fourCellOptions(t, { plan, maxAttempts: 1, keepRaw: true });
+  await runPilot(onPilot, on.deps);
+  const raw = readFileSync(join(onPilot.outDir, "cells", `${task().id}-arm-A.raw.jsonl`), "utf8");
+  const records = raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type?: string });
+  assert.ok(records.some((record) => record.type === "tool_execution_start"));
+  assert.ok(records.some((record) => record.type === "tool_execution_end"));
+});
+
+test("the CLI accepts --keep-raw on a live run and persists one transcript per cell", async (t) => {
+  const { deps, launches } = harness({ records: recordsWithResult });
+  const outDir = outDirFor(t);
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--suite",
+      "headroom",
+      "--arms",
+      "A",
+      "--model",
+      MODEL,
+      "--max-attempts",
+      "4",
+      "--budget-usd",
+      "100",
+      "--keep-raw",
+      "--out",
+      outDir,
+    ],
+    {
+      env: APPROVED_ENV,
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  assert.equal(exitCode, 0, lines.join("\n"));
+  assert.equal(launches.length, 4);
+  const rawFiles = readdirSync(join(outDir, "cells")).filter((name) => name.endsWith(".raw.jsonl"));
+  assert.equal(rawFiles.length, 4);
+});
+
+test("a run writes report.json and prints its paired summary line", async (t) => {
+  const { deps } = harness();
+  const outDir = outDirFor(t);
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--suite",
+      "headroom",
+      "--arms",
+      "A,C",
+      "--model",
+      MODEL,
+      "--max-attempts",
+      "8",
+      "--budget-usd",
+      "100",
+      "--out",
+      outDir,
+    ],
+    {
+      env: APPROVED_ENV,
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    },
+  );
+  assert.equal(exitCode, 0, lines.join("\n"));
+  const report = JSON.parse(readFileSync(join(outDir, "report.json"), "utf8")) as {
+    arms: Array<{ armId: string; cells: number }>;
+    pairs: Array<{ armA: string; armB: string; completePairs: number; incompletePairs: number }>;
+  };
+  assert.deepEqual(report.arms.map((arm) => arm.armId), ["A", "C"]);
+  assert.equal(report.arms[0]?.cells, 4);
+  assert.deepEqual(report.pairs.map((pair) => [pair.armA, pair.armB, pair.completePairs, pair.incompletePairs]), [
+    ["A", "C", 4, 0],
+  ]);
+  const printed = lines.join("\n");
+  assert.match(printed, /report: A 4\/4 verified /);
+  assert.match(printed, /A-C 4 complete, 0 incomplete/);
+});
+
+test("a repetition count outside the guard is refused before any launch", async () => {
+  for (const value of ["0", "-2", "1.5", "abc", String(MAX_REPETITIONS + 1)]) {
+    const { deps, launches } = harness();
+    const lines: string[] = [];
+    const exitCode = await main(["--dry-run", "--model", MODEL, "--repetitions", value], {
+      env: {},
+      deps,
+      write: (line) => lines.push(line),
+      writeError: (line) => lines.push(line),
+    });
+    assert.equal(exitCode, 2, `${value}: ${lines.join("\n")}`);
+    assert.equal(launches.length, 0, `${value} starts nothing`);
+    assert.ok(lines.join("\n").includes("--repetitions"), `${value}: ${lines.join("\n")}`);
+  }
+});
+
+test("a dry run with repetitions prints the cell count, the repetition count and the caps scope", async () => {
+  const { deps, launches } = harness();
+  const lines: string[] = [];
+  const exitCode = await main(
+    ["--dry-run", "--suite", "headroom", "--arms", "A,R", "--repetitions", "3", "--model", MODEL],
+    { env: {}, deps, write: (line) => lines.push(line), writeError: (line) => lines.push(line) },
+  );
+
+  assert.equal(exitCode, 0, lines.join("\n"));
+  assert.equal(launches.length, 0);
+  const text = lines.join("\n");
+  assert.ok(text.includes("4 tasks x 2 arms x 3 repetitions = 24 cells"), text);
+  assert.ok(text.includes("repetitions: 3 (indices 0..2, grouped per task)"), text);
+  assert.ok(text.includes("estimated attempts: 24"), text);
+  assert.ok(text.includes("never per repetition"), text);
+});
+
+test("a verifier partialScore is recorded on the cell", async (t) => {
+  const { deps } = harness({ verified: false, partialScore: 0.75 });
+  const pilot = fourCellOptions(t);
+  await runPilot(pilot, deps);
+  const cell = readCell(pilot.outDir, task().id, "A");
+  assert.equal(cell.partialScore, 0.75);
 });

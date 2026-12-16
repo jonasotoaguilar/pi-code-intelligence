@@ -1,0 +1,40 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/assets",
+      "handlerFile": "src/http/handlers/asset.ts",
+      "operation": "resolveAssetPath"
+    },
+    {
+      "method": "GET",
+      "path": "/avatar",
+      "handlerFile": "src/http/handlers/avatar.ts",
+      "operation": "normaliseAssetPath"
+    },
+    {
+      "method": "GET",
+      "path": "/ledger/export",
+      "handlerFile": "src/http/handlers/export.ts",
+      "operation": "composeReport"
+    },
+    {
+      "method": "GET",
+      "path": "/ledger/search",
+      "handlerFile": "src/http/handlers/search.ts",
+      "operation": "searchEntries"
+    },
+    {
+      "method": "GET",
+      "path": "/status",
+      "handlerFile": "src/http/handlers/status.ts",
+      "operation": "buildFilter"
+    },
+    {
+      "method": "POST",
+      "path": "/ledger/entries",
+      "handlerFile": "src/http/handlers/post-entry.ts",
+      "operation": "appendEntry"
+    }
+  ]
+}

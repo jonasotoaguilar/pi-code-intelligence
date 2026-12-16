@@ -5,11 +5,19 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { NATIVE_TOOL_NAMES, resolveConfig } from "../../../../contracts/config.ts";
+import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV, planReplacementRegistration } from "../../../../lib/pi/compat/replacement-gate.ts";
+import { HOME_MARKER_ENV } from "../../../../lib/pi/compat/session.ts";
 import {
   ARMS,
   CODEGRAPH_EXTENSION_ENV,
   CONVENTIONAL_CODEGRAPH_TOOLS,
+  K_ARMS,
+  PROMPT_ARMS,
+  REPLACEMENT_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  WORKFLOW_ENV,
   armById,
+  armExtensionPaths,
   featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
 
@@ -21,6 +29,7 @@ import {
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 const NATIVE = ["read", "write", "edit", "bash", "find", "grep", "ls"];
+const STANDARD_TOOLS = [...NATIVE, "codemode"];
 
 test("there are exactly four arms in gate order", () => {
   assert.deepEqual(
@@ -36,7 +45,7 @@ test("arm A is native Pi: no extension, no gate feature, native tools only", () 
   const arm = armById("A");
   assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
   assert.deepEqual(arm.extensions, []);
-  assert.deepEqual([...arm.tools].sort(), [...NATIVE].sort());
+  assert.deepEqual([...arm.tools].sort(), [...STANDARD_TOOLS].sort());
   assert.equal(arm.externalProvider, undefined);
   assert.deepEqual(arm.backendTools, []);
 });
@@ -53,21 +62,32 @@ test("arm B adds only the conventional CodeGraph tools, provided by an external 
   }
   assert.equal(arm.tools.includes("explore"), false);
   assert.equal(arm.tools.includes("recall"), false);
-  for (const name of NATIVE) {
+  for (const name of STANDARD_TOOLS) {
     assert.ok(arm.tools.includes(name), name);
   }
   assert.ok((arm.externalProvider?.requirement ?? "").length > 0);
 });
 
-test("arm C turns on explore only, through this package's extension", () => {
+test("arm C turns on explore only, through this package's extension, and lists it first", () => {
   const arm = armById("C");
   assert.deepEqual(arm.features, { explore: true, recall: false, outputShaping: false });
   assert.deepEqual(arm.extensions, ["extensions/index.ts"]);
-  assert.ok(arm.tools.includes("explore"));
+  assert.equal(arm.tools[0], "explore", "explore is first to measure the first-listed position effect");
+  assert.deepEqual(arm.tools.slice(1), [...STANDARD_TOOLS], "the native tools keep their order after explore");
   assert.equal(arm.tools.includes("recall"), false);
   assert.deepEqual(arm.backendTools, ["explore"]);
-  for (const name of NATIVE) {
+  for (const name of STANDARD_TOOLS) {
     assert.ok(arm.tools.includes(name), name);
+  }
+});
+
+test("only arm C moves explore to the front; D, P, R and K keep their recorded tool order", () => {
+  const nativeFirst = [...STANDARD_TOOLS, "explore"];
+  assert.deepEqual(armById("D").tools, [...STANDARD_TOOLS, "explore", "recall"]);
+  assert.deepEqual(armById("P").tools, nativeFirst);
+  assert.deepEqual(armById("R").tools, [...STANDARD_TOOLS]);
+  for (const id of ["K0", "K1", "K2", "K3"] as const) {
+    assert.deepEqual(armById(id).tools, nativeFirst, `${id} keeps explore last`);
   }
 });
 
@@ -78,6 +98,90 @@ test("arm D is arm C plus recall and output shaping", () => {
   assert.ok(arm.tools.includes("explore"));
   assert.ok(arm.tools.includes("recall"));
   assert.deepEqual([...arm.backendTools].sort(), ["explore", "recall"]);
+});
+
+test("every arm declares codemode as part of the standard harness tool surface", () => {
+  const arms = [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS];
+  for (const arm of arms) {
+    assert.ok(arm.tools.includes("codemode"), `${arm.id} declares codemode`);
+  }
+});
+
+test("the replacement arm measures this package's same-name surface, not arm A's native tools", () => {
+  const arm = armById("R");
+  assert.equal(arm.label, "replacement-surface");
+  assert.deepEqual(arm.extensions, ["extensions/index.ts"]);
+  // The names are the host's own: what changes is who registers them, which is why the report
+  // cannot use the tool list to tell R from A.
+  assert.deepEqual([...arm.tools].sort(), [...armById("A").tools].sort());
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.integration, { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] });
+  assert.deepEqual(REPLACEMENT_ARMS.map((candidate) => candidate.id), ["R"]);
+  assert.equal(
+    ARMS.some((candidate) => candidate.id === "R"),
+    false,
+    "the replacement arm never enters the four-arm gate screen",
+  );
+});
+
+test("only the replacement arm writes integration mode, and it resolves without diagnostics", () => {
+  const replacement = featureLayerForArm(armById("R"));
+  assert.deepEqual(replacement.integration, {
+    mode: "replacement",
+    replaceTools: ["grep", "read", "edit", "bash"],
+  });
+  const resolved = resolveConfig({ global: replacement, projectTrusted: false });
+  assert.equal(resolved.config.integration.mode, "replacement");
+  assert.deepEqual([...resolved.config.integration.replaceTools], ["grep", "read", "edit", "bash"]);
+  assert.equal(resolved.diagnostics.length, 0, JSON.stringify(resolved.diagnostics));
+
+  for (const arm of [...ARMS, ...REPLACEMENT_ARMS]) {
+    if (arm.id === "R") {
+      continue;
+    }
+    assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+  }
+});
+
+test("the replacement arm's cells run with the gate's own switch, and no other arm does", () => {
+  const arm = armById("R");
+  assert.deepEqual(arm.cellEnv, { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED });
+  for (const other of ARMS) {
+    assert.equal(other.cellEnv, undefined, `${other.id} inherits the runner environment unchanged`);
+  }
+});
+
+test("a claiming arm loads the ownership recorder, and no other arm does", () => {
+  const root = PACKAGE_ROOT;
+  const replacement = armExtensionPaths(armById("R"), root, {});
+  assert.deepEqual(replacement, [
+    `${root}/extensions/index.ts`,
+    `${root}/benchmarks/agents/extensions/tool-owner.ts`,
+  ]);
+  assert.ok(existsSync(replacement[1] ?? ""), "the recorder exists");
+  for (const other of ARMS) {
+    assert.deepEqual(
+      armExtensionPaths(other, root, {}),
+      other.extensions.map((extension) => `${root}/${extension}`),
+      `${other.id} loads exactly its own extensions`,
+    );
+  }
+});
+
+test("the arm's layer registers the three names under its own environment and nothing without it", () => {
+  const arm = armById("R");
+  const { config } = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+  // A launcher marker with the gate's switch absent: exactly the environment a session that
+  // already loaded another same-name registrar runs in, where the gate declines.
+  const launcher = { [HOME_MARKER_ENV]: "/tmp/agent-home" };
+  const declined = planReplacementRegistration(config.integration, launcher);
+  assert.equal(declined.gate?.status, "declined");
+  assert.deepEqual([...declined.registered], [], "the launcher alone registers nothing");
+
+  const allowed = planReplacementRegistration(config.integration, { ...launcher, ...arm.cellEnv });
+  assert.equal(allowed.gate?.status, "allowed");
+  assert.deepEqual([...allowed.registered], ["grep", "read", "edit", "bash"]);
+  assert.deepEqual([...allowed.skipped], [], "every requested name is one this package implements");
 });
 
 test("every declared extension path exists and is packaged", () => {
@@ -118,5 +222,223 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
       ...(arm.externalProvider?.toolNames ?? []),
     ].sort();
     assert.deepEqual(extra, expected, arm.id);
+  }
+});
+
+test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
+  assert.deepEqual(
+    SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
+    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V"],
+  );
+  const recorded = new Set(
+    [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
+  );
+  for (const arm of SEARCH_WORKFLOW_ARMS) {
+    assert.equal(recorded.has(arm.id), false, `${arm.id} stays out of the recorded arm lists`);
+    assert.equal(armById(arm.id), arm, `${arm.id} resolves by its own id`);
+    assert.ok(arm.tools.includes("codemode"), `${arm.id} keeps codemode`);
+  }
+});
+
+test("arm U registers only the unified search tool surface", () => {
+  const arm = armById("U");
+  assert.deepEqual(arm.tools, ["read", "write", "edit", "bash", "codemode", "search"]);
+  for (const old of ["find", "grep", "ls", "explore"]) {
+    assert.equal(arm.tools.includes(old), false, `U does not declare ${old}`);
+  }
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+  ]);
+  assert.deepEqual(arm.backendTools, ["search"]);
+  assert.equal(arm.integration, undefined);
+  assert.equal(arm.cellEnv, undefined);
+});
+
+test("arm F keeps arm R's replacement surface and backs find with the structural pipeline", () => {
+  const arm = armById("F");
+  const replacement = armById("R");
+  assert.deepEqual(arm.tools, replacement.tools, "the native names stay unchanged");
+  assert.deepEqual(arm.features, replacement.features);
+  assert.deepEqual(arm.integration, replacement.integration);
+  assert.deepEqual(arm.cellEnv, replacement.cellEnv);
+  assert.deepEqual(arm.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/alias-find.ts",
+  ]);
+  assert.deepEqual(arm.backendTools, ["find"]);
+  const root = PACKAGE_ROOT;
+  assert.deepEqual(armExtensionPaths(arm, root, {}), [
+    `${root}/extensions/index.ts`,
+    `${root}/benchmarks/agents/extensions/alias-find.ts`,
+    `${root}/benchmarks/agents/extensions/tool-owner.ts`,
+  ]);
+});
+
+test("arms W and UW declare the playbook extension and select a prompt by env", () => {
+  const c = armById("C");
+  const u = armById("U");
+  const w = armById("W");
+  const uw = armById("UW");
+  assert.deepEqual(w.tools, c.tools);
+  assert.deepEqual(w.features, c.features);
+  assert.deepEqual(w.backendTools, c.backendTools);
+  assert.deepEqual(w.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/workflow-playbook.ts",
+  ]);
+  assert.deepEqual(w.cellEnv, { [WORKFLOW_ENV]: "explore" });
+
+  assert.deepEqual(uw.tools, u.tools);
+  assert.deepEqual(uw.features, u.features);
+  assert.deepEqual(uw.backendTools, u.backendTools);
+  assert.deepEqual(uw.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/workflow-playbook.ts",
+  ]);
+  assert.deepEqual(uw.cellEnv, { [WORKFLOW_ENV]: "unified" });
+});
+
+test("arm N is arm U plus the drift nudge extension and no prompt file", () => {
+  const u = armById("U");
+  const n = armById("N");
+  assert.deepEqual(n.tools, u.tools);
+  assert.deepEqual(n.features, u.features);
+  assert.deepEqual(n.backendTools, u.backendTools);
+  assert.deepEqual(n.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/drift-nudge.ts",
+  ]);
+  assert.equal(n.cellEnv, undefined, "N selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/drift-nudge.ts")));
+  assert.equal(n.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"), false);
+});
+
+test("arm I is the bare native surface plus transparent discovery interception", () => {
+  const arm = armById("I");
+  assert.equal(arm.label, "native-interception");
+  assert.deepEqual(arm.tools, armById("A").tools, "the tool surface stays arm A's native tools");
+  assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false });
+  assert.deepEqual(arm.extensions, ["benchmarks/agents/extensions/intercept-discovery.ts"]);
+  assert.equal(arm.extensions.includes("extensions/index.ts"), false, "the package extension is not loaded");
+  assert.deepEqual(arm.backendTools, []);
+  assert.equal(arm.integration, undefined);
+  assert.equal(arm.cellEnv, undefined, "I selects no env, prompt file or replacement mode");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/intercept-discovery.ts")));
+});
+
+test("arm DS is arm U plus the deepseek-controls extension and no prompt file", () => {
+  const u = armById("U");
+  const ds = armById("DS");
+  assert.equal(ds.label, "deepseek-controls");
+  assert.deepEqual(ds.tools, u.tools, "the unified tool surface and order stay arm U's");
+  assert.deepEqual(ds.features, u.features);
+  assert.deepEqual(ds.backendTools, u.backendTools);
+  assert.deepEqual(ds.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/deepseek-controls.ts",
+  ]);
+  assert.equal(ds.integration, undefined);
+  assert.equal(ds.cellEnv, undefined, "DS selects no prompt file and no env");
+  assert.equal(
+    ds.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+    false,
+    "DS uses before_agent_start metadata, not a prompt section",
+  );
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/deepseek-controls.ts")));
+});
+
+test("arm EX is arm U plus the conditional mode-examples extension", () => {
+  const u = armById("U");
+  const ex = armById("EX");
+  assert.equal(ex.label, "mode-examples");
+  assert.deepEqual(ex.tools, u.tools, "the unified tool surface and order stay arm U's");
+  assert.deepEqual(ex.features, u.features);
+  assert.deepEqual(ex.backendTools, u.backendTools);
+  assert.deepEqual(ex.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/mode-examples.ts",
+  ]);
+  assert.equal(ex.integration, undefined);
+  assert.equal(ex.cellEnv, undefined, "EX selects no prompt file and no env");
+  assert.equal(
+    ex.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+    false,
+    "EX uses before_agent_start sections, not a prompt file",
+  );
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/mode-examples.ts")));
+});
+
+test("arm G is arm U plus the session-level context guard extension", () => {
+  const u = armById("U");
+  const g = armById("G");
+  assert.equal(g.label, "context-guard");
+  assert.deepEqual(g.tools, u.tools, "arm G keeps arm U's exact tool surface and order");
+  assert.deepEqual(g.features, u.features);
+  assert.deepEqual(g.backendTools, u.backendTools);
+  assert.deepEqual(g.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/context-guard.ts",
+  ]);
+  assert.equal(g.integration, undefined);
+  assert.equal(g.cellEnv, undefined, "G selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/context-guard.ts")));
+});
+
+test("arm AR is arm U's surface plus the no-mode routing extension without the U search extension", () => {
+  const u = armById("U");
+  const ar = armById("AR");
+  assert.equal(ar.label, "unified-search-routing");
+  assert.deepEqual(ar.tools, u.tools, "the unified search tool surface keeps arm U's shape");
+  assert.deepEqual(ar.features, u.features);
+  assert.deepEqual(ar.backendTools, ["search"]);
+  assert.deepEqual(ar.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search-routing.ts",
+  ]);
+  assert.equal(
+    ar.extensions.includes("benchmarks/agents/extensions/unified-search.ts"),
+    false,
+    "the two extensions would both register search",
+  );
+  assert.equal(ar.integration, undefined);
+  assert.equal(ar.cellEnv, undefined, "AR selects no env, prompt file or replacement mode");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/unified-search-routing.ts")));
+});
+
+test("arm V is arm U plus the tool-local workflow contract extension", () => {
+  const u = armById("U");
+  const v = armById("V");
+  assert.equal(v.label, "workflow-contract");
+  assert.deepEqual(v.tools, u.tools, "arm V keeps arm U's exact tool surface and order");
+  assert.deepEqual(v.features, u.features);
+  assert.deepEqual(v.backendTools, u.backendTools);
+  assert.deepEqual(v.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/workflow-contract.ts",
+  ]);
+  assert.equal(v.integration, undefined);
+  assert.equal(v.cellEnv, undefined, "V selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/workflow-contract.ts")));
+});
+
+test("the new arms write only their own layer differences and resolve cleanly", () => {
+  const replacement = featureLayerForArm(armById("F"));
+  assert.deepEqual(replacement.integration, armById("R").integration);
+  for (const arm of SEARCH_WORKFLOW_ARMS) {
+    if (arm.id !== "F") {
+      assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+    }
+    const resolved = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+    assert.equal(resolved.diagnostics.length, 0, `${arm.id}: ${JSON.stringify(resolved.diagnostics)}`);
+    assert.equal(resolved.config.features.explore, arm.features.explore, `${arm.id} explore`);
+    assert.equal(resolved.config.prompts.enabled, false, `${arm.id} leaves the shipped prompt layer off`);
   }
 });

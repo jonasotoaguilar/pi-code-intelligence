@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { createCommandRunner } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
-import { namedFiles, scoreFileSet, type SetScore } from "./score.ts";
+import { namedFiles, probePartialScore, scoreFileSet, type SetScore } from "./score.ts";
 import { FIXTURE_DIR } from "./workspace.ts";
 import type { AgentTask, VerifierResult } from "./types.ts";
 
@@ -186,6 +186,10 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
   // Partial credit: the probe decides pass or fail, and this reports how near a failing answer came.
   // An 18-of-20 answer and an empty one both fail, and they are not the same result.
   const score = partialCredit(options.task, options.worktree);
+  const partialScore =
+    score !== undefined
+      ? score.recall
+      : probePartialScore(output, options.task.verifier.editable ?? []);
   const failures = [...protectedChanges, ...parseProbeFailures(output, exitCode)];
   return {
     passed: exitCode === 0 && protectedChanges.length === 0,
@@ -194,6 +198,7 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
     failures,
     output: tail(output),
     ...(score === undefined ? {} : { score }),
+    ...(partialScore === undefined ? {} : { partialScore }),
   };
 }
 

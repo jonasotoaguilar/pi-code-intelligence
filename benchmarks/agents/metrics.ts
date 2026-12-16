@@ -1,4 +1,14 @@
-import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./types.ts";
+import { createHash } from "node:crypto";
+
+import type {
+  ArgumentCounts,
+  ArgumentSelector,
+  CellMetrics,
+  CostSource,
+  ObservedRecord,
+  TokenUsage,
+  ToolResultSummary,
+} from "./types.ts";
 
 /**
  * Metric extraction from the RPC event stream, per IMPLEMENTATION_PLAN §12 and BENCHMARKS §5.
@@ -9,6 +19,12 @@ import type { CellMetrics, CostSource, ObservedRecord, TokenUsage } from "./type
  * from assistant `message_end` records and is replaced by the session totals when the host
  * reports them, because those include nested tool usage. Nothing here estimates tokens: when the
  * provider reports no usage the metrics say so instead of inventing a number.
+ *
+ * A name count cannot say which arguments a call passed, and the same-name surface is only
+ * measurable through its arguments: `reads` and `files` are the batched forms, `section`, `key`,
+ * `symbol`, `pattern` and `glob` are the selectors, and the first token of a `bash` command is the
+ * shell habit itself. All of them arrive in the `args` the stream already carries, so they are read
+ * here rather than captured separately.
  *
  * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
  * for before that window opened, which is also kept as its own field.
@@ -53,6 +69,55 @@ function pathArgument(args: unknown): string | undefined {
   return normalized.startsWith("/") ? undefined : normalized;
 }
 
+/** The selector arguments, in one place so a new selector can never be counted in only one reader. */
+export const ARGUMENT_SELECTORS: readonly ArgumentSelector[] = [
+  "section",
+  "key",
+  "symbol",
+  "pattern",
+  "glob",
+];
+
+/** Every selector at zero, written once so a new selector cannot default differently in two places. */
+function zeroSelectors(): Record<ArgumentSelector, number> {
+  return { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 };
+}
+
+/** The state of a cell that exercised none of these options: zeros, never missing fields. */
+export function zeroArgumentCounts(): ArgumentCounts {
+  return {
+    reads: { calls: 0, ranges: 0 },
+    files: { calls: 0, files: 0 },
+    selectors: zeroSelectors(),
+    commandTokens: {},
+    commandCd: { calls: 0, first: 0 },
+  };
+}
+
+/** The array a batched call passed, when it passed a non-empty one. */
+function arrayArgument(args: unknown, key: string): readonly unknown[] {
+  const object = objectAt(args);
+  const value = object === undefined ? undefined : object[key];
+  return Array.isArray(value) && value.length > 0 ? value : [];
+}
+
+/**
+ * The first token of a `bash` command: the shell's own answer to "which program did the model run"
+ * (`cat`, `sed`, `grep`, `python`, `cd`). A compound command therefore counts by its first program,
+ * which is what makes the habit visible without guessing at intent.
+ */
+/** A `cd` shell command word anywhere in a command line (start, after a separator or a preamble). */
+const CD_COMMAND = /(^|[\s;&|(])cd(\s|$)/;
+
+function commandToken(args: unknown): string | undefined {
+  const object = objectAt(args);
+  const command = object === undefined ? undefined : stringAt(object["command"]);
+  if (command === undefined) {
+    return undefined;
+  }
+  return command.trim().split(/\s+/)[0] || undefined;
+}
+
 function numberAt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -65,6 +130,53 @@ function objectAt(value: unknown): Record<string, unknown> | undefined {
 
 function stringAt(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+/** The model-visible text of a tool result: a string or its text content blocks, joined in order. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const part of content) {
+    const block = objectAt(part);
+    if (block !== undefined && stringAt(block["type"]) === "text") {
+      const text = stringAt(block["text"]);
+      if (text !== undefined) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.join("");
+}
+
+function cacheHitRatioFor(input: number, cacheRead: number, cacheWrite: number): number | undefined {
+  const promptTokens = input + cacheRead + cacheWrite;
+  return promptTokens > 0 ? cacheRead / promptTokens : undefined;
+}
+
+/**
+ * Summarize every finalized tool result as model-visible text bytes and a 16-hex SHA-256 prefix.
+ * The list preserves arrival order; per-tool totals are the sums of `bytes` for entries of that
+ * tool, so repeated results can be spotted without keeping the transcripts.
+ */
+export function summarizeToolResults(records: readonly ObservedRecord[]): readonly ToolResultSummary[] {
+  const summaries: ToolResultSummary[] = [];
+  for (const observed of records) {
+    if (observed.record.type !== "tool_execution_end") {
+      continue;
+    }
+    const tool = stringAt(observed.record["toolName"]) ?? "unknown";
+    const result = objectAt(observed.record["result"]);
+    const text = contentText(result?.["content"]);
+    const bytes = Buffer.byteLength(text, "utf8");
+    const hash = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+    summaries.push({ tool, bytes, hash });
+  }
+  return summaries;
 }
 
 function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): void {
@@ -145,13 +257,20 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     reported: false,
   };
   const toolCallsByName: Record<string, number> = {};
+  const toolSequence: string[] = [];
   const filesRead = new Set<string>();
+  const readCounts = { calls: 0, ranges: 0 };
+  const fileCounts = { calls: 0, files: 0 };
+  const selectors = zeroSelectors();
+  const commandTokens: Record<string, number> = {};
+  const commandCd = { calls: 0, first: 0 };
   let turns = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
   let backendCalls = 0;
   let commandExecutions = 0;
   let timeToFirstEditMs: number | undefined;
+  let timeToFirstToolMs: number | undefined;
 
   for (const observed of input.records) {
     const record = observed.record;
@@ -160,14 +279,53 @@ export function extractMetrics(input: MetricInput): CellMetrics {
         turns += 1;
         break;
       case "tool_execution_start": {
+        if (timeToFirstToolMs === undefined) {
+          timeToFirstToolMs = Math.max(0, observed.atMs - input.startedAtMs);
+        }
         const toolName = stringAt(record["toolName"]) ?? "unknown";
         toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
+        // Order matters for diagnosis: two arms can make the same number of calls and differ on
+        // whether they inspected the repository before editing or went straight to the write.
+        toolSequence.push(toolName);
         // Exploration quality is not how many times a file was opened but how many distinct files
         // were needed: two arms can both fail on turns and differ entirely on whether they read two
         // files or twenty. The path is whatever the tool was asked for, normalised to the worktree.
         const argumentPath = pathArgument(record["args"]);
         if (argumentPath !== undefined) {
           filesRead.add(argumentPath);
+        }
+        // The same-name replacements take `reads` and `files` instead of one path, and the
+        // selectors instead of a range. Counting them here is what lets a run say whether the
+        // batched or selected form was used at all; `filesRead` above keeps its old meaning.
+        const reads = arrayArgument(record["args"], "reads");
+        if (reads.length > 0) {
+          readCounts.calls += 1;
+          readCounts.ranges += reads.length;
+        }
+        const files = arrayArgument(record["args"], "files");
+        if (files.length > 0) {
+          fileCounts.calls += 1;
+          fileCounts.files += files.length;
+        }
+        const callArguments = objectAt(record["args"]);
+        if (callArguments !== undefined) {
+          for (const selector of ARGUMENT_SELECTORS) {
+            const value = stringAt(callArguments[selector]);
+            if (value !== undefined && value.length > 0) {
+              selectors[selector] += 1;
+            }
+          }
+          const token = commandToken(callArguments);
+          if (token !== undefined) {
+            commandTokens[token] = (commandTokens[token] ?? 0) + 1;
+          }
+          const command = stringAt(callArguments["command"]);
+          if (command !== undefined && CD_COMMAND.test(command)) {
+            commandCd.calls += 1;
+            if (/^cd(\s|$)/.test(command.trim())) {
+              commandCd.first += 1;
+            }
+          }
         }
         if (stringAt(record["parentToolCallId"]) === undefined) {
           directToolCalls += 1;
@@ -222,13 +380,23 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     backendCalls,
     commandExecutions,
     timeToFirstEditMs,
+    timeToFirstToolMs,
     wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
     indexPrepMs: input.indexPrepMs ?? 0,
     toolCallsByName,
+    toolSequence,
     filesRead: [...filesRead].sort(),
+    argumentCounts: {
+      reads: readCounts,
+      files: fileCounts,
+      selectors,
+      commandTokens,
+      commandCd,
+    },
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,
+    cacheHitRatio: cacheHitRatioFor(usage.input, usage.cacheRead, usage.cacheWrite),
   };
 }
 
@@ -241,18 +409,22 @@ export function withSessionStats(metrics: CellMetrics, stats: unknown): CellMetr
     return metrics;
   }
   const cost = data === undefined ? undefined : numberAt(data["cost"]);
+  const input = numberAt(tokens["input"]) ?? 0;
+  const cacheRead = numberAt(tokens["cacheRead"]) ?? 0;
+  const cacheWrite = numberAt(tokens["cacheWrite"]) ?? 0;
   return {
     ...metrics,
     usage: {
-      input: numberAt(tokens["input"]) ?? 0,
+      input,
       output: numberAt(tokens["output"]) ?? 0,
-      cacheRead: numberAt(tokens["cacheRead"]) ?? 0,
-      cacheWrite: numberAt(tokens["cacheWrite"]) ?? 0,
+      cacheRead,
+      cacheWrite,
       reasoning: metrics.usage.reasoning,
       total,
       costUsd: cost,
     },
     usageSource: "session-stats",
     costSource: "session-total",
+    cacheHitRatio: cacheHitRatioFor(input, cacheRead, cacheWrite),
   };
 }
