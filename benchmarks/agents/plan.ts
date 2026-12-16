@@ -1,5 +1,6 @@
 import {
   ARMS,
+  AUTOTEST_ARMS,
   K_ARM_REFUSALS,
   MEASURABLE_K_ARMS,
   PROMPT_ARMS,
@@ -8,6 +9,7 @@ import {
   armById,
 } from "./arms.ts";
 import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
+import { AUTOTEST_TASKS } from "./corpus/autotest/tasks.ts";
 import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
@@ -62,7 +64,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, bare Pi plus this package, the shipped-guidance arm, and the same-name replacement
     // arm: the comparison the owner asked for, plus whether replacing beats adding.
     arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
-    selectableArms: SEARCH_WORKFLOW_ARMS,
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS],
   },
   headroom: {
     name: "headroom",
@@ -87,20 +89,28 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
     // replacement surface: the three cells an architecture discovery task compares.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: SEARCH_WORKFLOW_ARMS,
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS],
   },
   hard: {
     name: "hard",
     planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
     tasks: HARD_TASKS,
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: SEARCH_WORKFLOW_ARMS,
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS],
+  },
+  autotest: {
+    name: "autotest",
+    planLabel: "Autotest pilot plan (autoTest on/off)",
+    tasks: AUTOTEST_TASKS,
+    // Bare Pi, the replacement surface with the feature off, and the same surface with autoTest
+    // on: the paired on/off comparison the suite exists for.
+    arms: [armById("A"), armById("R"), armById("AT")],
   },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch", "hard"] as const;
+export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch", "hard", "autotest"] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {

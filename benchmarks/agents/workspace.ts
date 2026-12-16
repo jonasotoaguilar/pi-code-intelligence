@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
+import { materializeAutotestFixture } from "./corpus/autotest/workspace.ts";
 import { materializeHardFixture } from "./corpus/hard/workspace.ts";
 import { materializeHeadroomFixture } from "./corpus/headroom/workspace.ts";
 import { ensureRepository, installDependencies } from "../repos/cache.ts";
@@ -135,7 +136,9 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
  * that looks ordinary.
  */
 export async function plantDefect(root: string, patch: string): Promise<void> {
-  const file = join(CORPUS_DIR, "patches", patch);
+  // Existing tasks name a bare file under `corpus/patches`; a corpus that owns its patches can
+  // name a corpus-relative path instead (arm autotest uses `autotest/patches/...`).
+  const file = patch.includes("/") ? join(CORPUS_DIR, patch) : join(CORPUS_DIR, "patches", patch);
   if (!existsSync(file)) {
     throw new Error(`planted patch not found: ${patch}`);
   }
@@ -155,6 +158,9 @@ export async function materializeWorkspace(
   }
   if (task?.fixture === "non-code") {
     return await materializeNonCodeFixture();
+  }
+  if (task?.fixture === "autotest") {
+    return await materializeAutotestFixture();
   }
   if (task?.fixture === "headroom") {
     return await materializeHeadroomFixture();

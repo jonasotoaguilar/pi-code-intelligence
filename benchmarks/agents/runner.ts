@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
+import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
 import { HARD_FIXTURE_DIR } from "./corpus/hard/workspace.ts";
 import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
 import {
@@ -267,7 +268,13 @@ function unverified(task: AgentTask, reason: string): VerifierResult {
 }
 
 function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: string): string[] {
-  const args = ["--mode", "rpc", "--no-session", "--agent-dir", agentDir, "--model", options.plan.model];
+  const args = ["--mode", "rpc", "--no-session"];
+  // Project trust is granted through the host's documented one-run override, and only for an arm
+  // whose cells need it (autoTest executes tests only in a trusted workspace).
+  if (arm.trustedWorkspace === true) {
+    args.push("--approve");
+  }
+  args.push("--agent-dir", agentDir, "--model", options.plan.model);
   if (options.plan.provider !== undefined) {
     args.push("--provider", options.plan.provider);
   }
@@ -771,7 +778,7 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
@@ -1018,6 +1025,9 @@ export function createLiveDependencies(): PilotDependencies {
       // file, and the probe's verdict is never the one recorded.
       if (task.fixture === "hard") {
         return await verifyTask({ task, worktree, fixtureDir: HARD_FIXTURE_DIR });
+      }
+      if (task.fixture === "autotest") {
+        return await verifyTask({ task, worktree, fixtureDir: AUTOTEST_FIXTURE_DIR });
       }
       if (task.fixture === "headroom") {
         return await verifyTask({ task, worktree, fixtureDir: HEADROOM_FIXTURE_DIR });

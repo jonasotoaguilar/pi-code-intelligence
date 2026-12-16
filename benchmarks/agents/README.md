@@ -26,6 +26,10 @@ node benchmarks/agents/runner.ts --dry-run --suite scale --arms A,R --repetition
 node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,R,U,W,UW,F --repetitions 2 \
   --model example/model
 
+# Auto-test suite: 3 tasks x 3 arms (A, R, AT) x 3 repetitions = 27 cells.
+node benchmarks/agents/runner.ts --dry-run --suite autotest --repetitions 3 \
+  --model example/model
+
 # A live run (refused until the owner approves it — see below).
 PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
   --model <provider/model> --max-attempts 32 --budget-usd 5 --out "$(mktemp -d)/pilot"
@@ -33,7 +37,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves six suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves eight suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -45,16 +49,42 @@ launched) with the names that exist.
 | `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
 | `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
 | `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
+| `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
+| `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) are selectable with `--arms` on
-`arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
-52 cells) and the recorded arm lists stay unchanged.
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
+the auto-test arm `AT` are selectable with `--arms` on `arch`, `repos` and `hard` through each
+suite's `selectableArms`, while the default plans and the recorded arm lists stay unchanged.
 
 The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
 unchanged), and the batch form is evaluated on fewer turns rather than on a cliff. A future
 tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
+
+### The autotest suite (`autotest`)
+
+Three deterministic source tasks on the committed Node project in `corpus/autotest/fixture`:
+`autotest-fix-behavior` (a planted discount bug breaks the shipped tests and only
+`src/discount.mjs` may be edited), `autotest-add-feature` (add `cheapestItem` to
+`src/catalog.mjs` preserving existing exports) and `autotest-refactor-rename` (rename
+`formatCents` to `formatMoney` across modules, callers and tests). The fixture has real
+`node --test` tests so the autoTest adapter selects affected tests; every task protects the whole
+fixture (`protectedPaths: ["."]`) and declares the exact allowed changed files in `editable`, and
+its probe is non-vacuously checked against untouched, gold, wrong and protected-mutation trees.
+
+The default plan is bare Pi (`A`), the replacement surface with autoTest off (`R`) and the same
+surface with `features.autoTest` on (`AT`). Arm `AT` writes `autoTest: true` in its own
+configuration layer only and asks the runner for the host's documented `--approve` project-trust
+grant, because the product executes auto-tests only in a trusted workspace.
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite autotest --arms A,R,AT \
+  --repetitions 3 --model example/model
+```
+
+That prints `3 tasks x 3 arms x 3 repetitions = 27 cells`; the default one-repetition plan is
+3 tasks x 3 arms = 9 cells.
 
 ### The architecture suite (`arch`)
 
@@ -90,7 +120,7 @@ node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitio
 ```
 
 That prints `8 tasks x 3 arms x 5 repetitions = 120 cells`; the default one-repetition plan is 24
-cells, and the other five suites keep 64, 48, 52, 12 and 18. The requested A/U/C check
+cells, and the other suites keep 64, 48, 52, 12, 18, 12 and 9. The requested A/U/C check
 (`--arms A,U,C --repetitions 3`) prints `8 tasks x 3 arms x 3 repetitions = 72 cells`. The Vitest gold
 re-derivation needs the pinned clone cached under
 `~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest`; when it is absent that
@@ -292,6 +322,16 @@ name and did not get it pushes one failure line per unmet claim and the cell's o
 `extensions/index.ts`; the same configuration with a launcher marker and no switch reports
 `builtin:read`, `builtin:edit`, `builtin:grep`; default `augmented` mode reports the same three
 builtins.
+
+### The auto-test arm (AT)
+
+The `AUTOTEST_ARMS` list holds arm `AT`, never appended to any recorded arm list. It keeps arm `R`'s
+exact product surface (same-name replacement for `grep`/`read`/`edit`/`bash`, native `write` and
+`codemode`, the quiet-tools `cellEnv`) and adds only `features.autoTest: true` in its written
+configuration layer. The runner passes the host's documented `--approve` flag for that arm's cells
+so the bench workspace is trusted in the product's own trust model; no production hook or test
+backdoor is used. The `autotest` suite plans it beside `A` and `R`; `--arms AT` also selects it on
+`arch`, `repos` and `hard`.
 
 What this deliberately does **not** do: the recorder is loaded only by a claiming arm, so arms A,
 B, C, D and P record `unknown` for these names. That is the honest value — nothing in their stream

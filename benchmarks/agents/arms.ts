@@ -224,6 +224,35 @@ const REPLACEMENT: ArmDefinition = {
 
 export const REPLACEMENT_ARMS: readonly ArmDefinition[] = [REPLACEMENT];
 
+/**
+ * Arm AT: arm R's exact product surface (same-name replacement for grep/read/edit/bash, native
+ * write/codemode, quiet-tools switch) with `features.autoTest` on. It exists to measure the
+ * agent-level effect of the auto-test hook against bare Pi and against the same surface with the
+ * feature off: turns, tokens, cost and verified pass with on/off paired through the same runner.
+ *
+ * The arm runs in a trusted workspace because the product executes tests only there; the runner
+ * grants that through the host's documented `--approve` flag (`trustedWorkspace`). It is kept in its
+ * own selectable list and out of every recorded arm list, so existing suites and their counts keep
+ * their meaning.
+ */
+const REPLACEMENT_AUTOTEST: ArmDefinition = {
+  id: "AT",
+  label: "replacement-autotest",
+  summary:
+    "Arm R's same-name replacement surface with features.autoTest on, so edit/write turns run the " +
+    "affected tests in the same turn inside a trusted bench workspace.",
+  features: { explore: false, recall: false, outputShaping: false, autoTest: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  trustedWorkspace: true,
+};
+
+/** The auto-test arm, selectable by `--arms AT`; never merged into a recorded arm list. */
+export const AUTOTEST_ARMS: readonly ArmDefinition[] = [REPLACEMENT_AUTOTEST];
+
 /* -------------------------------------------------------------------------- */
 /* New mechanisms: unified search, find alias and workflow playbook           */
 /* -------------------------------------------------------------------------- */
@@ -447,6 +476,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...ARMS,
     ...PROMPT_ARMS,
     ...REPLACEMENT_ARMS,
+    ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
     ...K_ARMS,
   ].find((candidate) => candidate.id === id);
@@ -469,6 +499,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
       outputShaping: arm.features.outputShaping,
       // Written only for the arm that measures it, so the gate arms' layer is byte-identical.
       ...(arm.features.knowledgeRetrieval === true ? { knowledgeRetrieval: true } : {}),
+      // Likewise only for the auto-test arm: every existing layer keeps its exact bytes.
+      ...(arm.features.autoTest === true ? { autoTest: true } : {}),
     },
     // Likewise only for the arm whose policy is the default: K0 and K1 keep the shipped `code`.
     ...(arm.contentPolicy?.appliedBy === "config-key"
