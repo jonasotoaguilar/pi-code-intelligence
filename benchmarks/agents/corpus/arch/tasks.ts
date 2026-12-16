@@ -22,6 +22,7 @@ const FLOW_LIMITS: TaskLimits = { maxTurns: 20, wallTimeMs: 600_000 };
 const IMPACT_LIMITS: TaskLimits = { maxTurns: 24, wallTimeMs: 720_000 };
 const CALLERS_LIMITS: TaskLimits = { maxTurns: 24, wallTimeMs: 720_000 };
 const COMPLETE_LIMITS: TaskLimits = { maxTurns: 20, wallTimeMs: 600_000 };
+const COMPOSITE_LIMITS: TaskLimits = { maxTurns: 28, wallTimeMs: 840_000 };
 
 const PROTECT_ALL = ["."] as const;
 
@@ -141,6 +142,77 @@ export const VITEST_STRINGIFY_CALLERS = [
   "packages/expect/src/jest-matcher-utils.ts",
   "packages/utils/src/diff/index.ts",
   "packages/vitest/src/integrations/mock/when.ts",
+] as const;
+
+/**
+ * Composite gold for `arch-vitest-stringify-relations`: the defining declaration of `stringify`,
+ * its callers across workspace packages (reusing the caller gold above), the ordered flow from the
+ * public `processError` re-export through the diff helpers to `stringify`, and the display-module
+ * test consumers under `test/unit/test/`.
+ */
+export const VITEST_STRINGIFY_DEFINITION = "packages/utils/src/display.ts:31:stringify" as const;
+
+export const VITEST_STRINGIFY_FLOW = [
+  "packages/utils/src/error.ts:9:processError",
+  "packages/utils/src/diff/index.ts:267:printDiffOrStringify",
+  "packages/utils/src/diff/index.ts:485:printReceived",
+  "packages/utils/src/display.ts:31:stringify",
+] as const;
+
+export const VITEST_STRINGIFY_TESTS = [
+  "test/unit/test/pretty-format.test.ts",
+  "test/unit/test/utils-display.spec.ts",
+] as const;
+
+/**
+ * Composite gold for `arch-nest-execution-context-relations`: the class declaration, its non-test
+ * constructor callers (reusing the caller gold above), the non-test importers partitioned by
+ * whether the specifier resolves through the `@nestjs/core/internal` re-export or directly to the
+ * declaring module, and every `*.spec.ts` consumer under `packages/`.
+ */
+export const NEST_EXECUTION_CONTEXT_DEFINITION =
+  "packages/core/helpers/execution-context-host.ts:9:ExecutionContextHost" as const;
+
+export const NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS = [
+  "packages/microservices/context/rpc-context-creator.ts",
+  "packages/microservices/context/rpc-proxy.ts",
+  "packages/microservices/listeners-controller.ts",
+  "packages/websockets/context/ws-context-creator.ts",
+  "packages/websockets/context/ws-proxy.ts",
+  "packages/websockets/web-sockets-controller.ts",
+] as const;
+
+export const NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS = [
+  "packages/core/guards/guards-consumer.ts",
+  "packages/core/helpers/context-utils.ts",
+  "packages/core/helpers/external-proxy.ts",
+  "packages/core/interceptors/interceptors-consumer.ts",
+  "packages/core/middleware/middleware-module.ts",
+  "packages/core/router/router-execution-context.ts",
+  "packages/core/router/router-explorer.ts",
+  "packages/core/router/router-proxy.ts",
+] as const;
+
+export const NEST_EXECUTION_CONTEXT_TEST_CONSUMERS = [
+  "packages/core/test/exceptions/exceptions-handler.spec.ts",
+  "packages/core/test/helpers/context-utils.spec.ts",
+  "packages/core/test/helpers/execution-context-host.spec.ts",
+  "packages/core/test/router/router-explorer.spec.ts",
+  "packages/core/test/router/router-proxy.spec.ts",
+  "packages/microservices/test/context/rpc-context-creator.spec.ts",
+  "packages/microservices/test/listeners-controller.spec.ts",
+  "packages/platform-express/test/multer/interceptors/any-files.interceptor.spec.ts",
+  "packages/platform-express/test/multer/interceptors/file-fields.interceptor.spec.ts",
+  "packages/platform-express/test/multer/interceptors/file.interceptor.spec.ts",
+  "packages/platform-express/test/multer/interceptors/files.interceptor.spec.ts",
+  "packages/platform-express/test/multer/interceptors/no-files.interceptor.spec.ts",
+  "packages/platform-node/test/multer/interceptors/any-files.interceptor.spec.ts",
+  "packages/platform-node/test/multer/interceptors/file-fields.interceptor.spec.ts",
+  "packages/platform-node/test/multer/interceptors/file.interceptor.spec.ts",
+  "packages/platform-node/test/multer/interceptors/files.interceptor.spec.ts",
+  "packages/platform-node/test/multer/interceptors/no-files.interceptor.spec.ts",
+  "packages/websockets/test/context/ws-context-creator.spec.ts",
+  "packages/websockets/test/exceptions/ws-exceptions-handler.spec.ts",
 ] as const;
 
 export const ARCH_TASKS: readonly AgentTask[] = [
@@ -358,14 +430,123 @@ export const ARCH_TASKS: readonly AgentTask[] = [
       "through `__vitest_source__` package exports and local re-exports to `packages/utils/src/display.ts` " +
       "and which call that binding; one search cannot separate them from the decoys.",
   },
+  {
+    id: "arch-vitest-stringify-relations",
+    taskClass: "caller-impact",
+    title: "Combine stringify definition, callers, error-to-display flow and display tests",
+    prompt: [
+      "You are working inside a copy of the Vitest repository. Work only inside it.",
+      "",
+      "Answer four related questions about the `stringify` function declared in",
+      "`packages/utils/src/display.ts`.",
+      "",
+      "1. `definition`: the declaration as `<repository-relative file>:<1-based line>:<symbol>`, using",
+      "   the `export function stringify(...)` implementation declaration.",
+      "",
+      "2. `callers`: every non-test TypeScript file under `packages/` (exclude `*.test.ts`, `*.spec.ts`,",
+      "   and paths under `__tests__/` or `test/`) that imports a binding whose origin resolves to",
+      "   that `stringify` declaration — directly, from the package export, or through any chain of",
+      "   re-exports such as `vitest/internal/browser` or `./jest-matcher-utils` — and calls that",
+      "   binding in the same file. Exclude files that only re-export the binding, import it as a type,",
+      "   or import a different `stringify` (for example from `flatted`). Sort paths lexicographically.",
+      "",
+      "3. `flow`: the ordered call chain from the public `processError` export (re-exported through",
+      "   `vitest/internal/browser`) to `stringify`, following the received-value branch:",
+      "   `processError` -> `printDiffOrStringify` -> `printReceived` -> `stringify`. Each entry is",
+      "   `<repository-relative file>:<1-based line>:<function>` using the implementation declaration",
+      "   (the declaration with a body, not a re-export line); include every step in order and nothing",
+      "   else.",
+      "",
+      "4. `tests`: every test file (`*.test.ts`, `*.spec.ts`, and `.tsx` variants) under",
+      "   `test/unit/test/` that imports a named binding from `@vitest/utils/display` whose origin",
+      "   resolves to `packages/utils/src/display.ts` and calls that binding (through its local name,",
+      "   including an alias) in the same file. Sort paths lexicographically.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"definition": "<file>:<line>:<symbol>",',
+      ' "callers": ["<repository-relative paths, sorted>"],',
+      ' "flow": ["<file>:<1-based line>:<function>", "... in call order ..."],',
+      ' "tests": ["<repository-relative paths, sorted>"]}',
+      "",
+      "Do not change any other file. Turn limit: 28 turns. Time limit: 14 minutes.",
+    ].join("\n"),
+    limits: COMPOSITE_LIMITS,
+    verifier: { probe: "arch-vitest-stringify-relations.test.ts", protectedPaths: PROTECT_ALL },
+    repo: VITEST,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "packages", term: "stringify|processError", hops: 2, ambiguous: true },
+    headroom:
+      "grep for `stringify` under `packages/` returns 197 lines across 72 TypeScript files, including " +
+      "`JSON.stringify`, `flatted`, re-export-only modules and type-only imports, and grep for " +
+      "`processError` returns 16 lines across 6 files; the callers need `__vitest_source__` and local " +
+      "re-export resolution plus call-site checks, the flow crosses `error.ts`, `diff/index.ts` and " +
+      "`display.ts` from the public `vitest/internal/browser` re-export, and the display tests need " +
+      "import reading under `test/unit/test/`. A naive baseline needs more than ten grep/read calls.",
+  },
+  {
+    id: "arch-nest-execution-context-relations",
+    taskClass: "caller-impact",
+    title: "Combine ExecutionContextHost definition, callers, import partition and spec consumers",
+    prompt: [
+      "You are working inside a copy of the Nest repository. Work only inside it.",
+      "",
+      "Answer four related questions about `ExecutionContextHost`, declared under `packages/core/helpers/`.",
+      "",
+      "1. `definition`: the class declaration as `<repository-relative file>:<1-based line>:ExecutionContextHost`.",
+      "",
+      "2. `callers`: every non-test TypeScript file under `packages/` (exclude `*.spec.ts` and paths",
+      "   under a `test/` directory) that constructs the class with `new ExecutionContextHost(...)`.",
+      "   A file counts whatever module specifier it imports the class from, including",
+      "   `@nestjs/core/internal`. Exclude files that only import it as a type, re-export it, or",
+      "   declare it. Sort paths lexicographically.",
+      "",
+      "3. `impact`: classify every non-test TypeScript file under `packages/` (same exclusions) that",
+      "   has a named import binding of `ExecutionContextHost` (type-only imports included; exclude the",
+      "   declaring module and the re-export module `packages/core/internal.ts`, which re-exports rather",
+      "   than imports) into exactly one sorted list:",
+      "   - `via_reexport`: its import specifier resolves to a module that re-exports",
+      "     `ExecutionContextHost` from the declaring module (for example `@nestjs/core/internal`).",
+      "   - `direct`: its import specifier resolves straight to the declaring module (for example a",
+      "     relative path or `@nestjs/core/helpers/execution-context-host.js`).",
+      "",
+      "4. `test_consumers`: every `*.spec.ts` file under `packages/` that has a named import binding of",
+      "   `ExecutionContextHost` (type-only included), sorted lexicographically.",
+      "",
+      "Write the answer to `answer.json` in the repository root as exactly:",
+      '{"definition": "<file>:<line>:ExecutionContextHost",',
+      ' "callers": ["<repository-relative paths, sorted>"],',
+      ' "impact": {"via_reexport": ["<paths, sorted>"], "direct": ["<paths, sorted>"]},',
+      ' "test_consumers": ["<repository-relative paths, sorted>"]}',
+      "",
+      "Do not change any other file. Turn limit: 28 turns. Time limit: 14 minutes.",
+    ].join("\n"),
+    limits: COMPOSITE_LIMITS,
+    verifier: { probe: "arch-nest-execution-context-relations.test.ts", protectedPaths: PROTECT_ALL },
+    repo: NEST,
+    tier: "large",
+    front: "exploration",
+    search: { directory: "packages", term: "ExecutionContextHost", hops: 2, ambiguous: true },
+    headroom:
+      "grep `ExecutionContextHost` under `packages/` returns 141 lines across 37 TypeScript files: " +
+      "one declaration, one re-export, 11 non-test construction sites, 3 type-only non-test importers " +
+      "and 19 importing `*.spec.ts` consumers (one more spec mentions only the test name). Resolving specifiers through `packages/core/package.json` " +
+      "(`@nestjs/core/internal` -> `internal.ts` -> `helpers/execution-context-host.ts`) separates 6 " +
+      "`via_reexport` from 8 `direct` non-test importers; a grep or one read cannot produce the " +
+      "four-part answer and a naive baseline needs well over ten calls.",
+  },
 ];
 
 /** The shape each arch task measures, recorded so the corpus test can assert every shape is represented. */
-export const ARCH_GROUPS: Readonly<Record<string, "flow" | "impact" | "callers" | "complete">> = {
+export const ARCH_GROUPS: Readonly<
+  Record<string, "flow" | "impact" | "callers" | "complete" | "composite">
+> = {
   "arch-fastify-request-flow": "flow",
   "arch-nest-helpers-impact": "impact",
   "arch-nest-execution-context-callers": "callers",
   "arch-hono-middleware-reexports": "complete",
   "arch-vitest-start-flow": "flow",
   "arch-vitest-stringify-callers": "callers",
+  "arch-vitest-stringify-relations": "composite",
+  "arch-nest-execution-context-relations": "composite",
 };

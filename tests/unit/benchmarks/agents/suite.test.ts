@@ -251,7 +251,7 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   );
   const printed = lines.join("\n");
   assert.equal(exitCode, 0, printed);
-  assert.ok(printed.includes("6 tasks x 6 arms x 2 repetitions = 72 cells, one run per cell"), printed);
+  assert.ok(printed.includes("8 tasks x 6 arms x 2 repetitions = 96 cells, one run per cell"), printed);
   for (const label of ["arm U", "arm W", "arm UW", "arm F"]) {
     assert.ok(printed.includes(label), `${label} is planned: ${printed}`);
   }
@@ -266,8 +266,8 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   });
   assert.equal(archExit, 0, defaultArch.join("\n"));
   assert.ok(
-    defaultArch.join("\n").includes("6 tasks x 3 arms = 18 cells"),
-    "the default arch plan keeps its eighteen cells",
+    defaultArch.join("\n").includes("8 tasks x 3 arms = 24 cells"),
+    "the default arch plan keeps its twenty-four cells",
   );
 
   const defaultRepos: string[] = [];
@@ -315,7 +315,7 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   const nudgePrinted = nudgeLines.join("\n");
   assert.equal(nudgeExit, 0, nudgePrinted);
   assert.ok(
-    nudgePrinted.includes("6 tasks x 5 arms x 3 repetitions = 90 cells, one run per cell"),
+    nudgePrinted.includes("8 tasks x 5 arms x 3 repetitions = 120 cells, one run per cell"),
     nudgePrinted,
   );
   assert.ok(nudgePrinted.includes("arm N (unified-search-drift-nudge)"), nudgePrinted);
@@ -333,7 +333,7 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   const interceptPrinted = interceptLines.join("\n");
   assert.equal(interceptExit, 0, interceptPrinted);
   assert.ok(
-    interceptPrinted.includes("6 tasks x 3 arms x 3 repetitions = 54 cells, one run per cell"),
+    interceptPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
     interceptPrinted,
   );
   assert.ok(interceptPrinted.includes("arm I (native-interception)"), interceptPrinted);
@@ -353,7 +353,7 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   const dsPrinted = dsLines.join("\n");
   assert.equal(dsExit, 0, dsPrinted);
   assert.ok(
-    dsPrinted.includes("6 tasks x 3 arms x 3 repetitions = 54 cells, one run per cell"),
+    dsPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
     dsPrinted,
   );
   assert.ok(dsPrinted.includes("arm DS (deepseek-controls)"), dsPrinted);

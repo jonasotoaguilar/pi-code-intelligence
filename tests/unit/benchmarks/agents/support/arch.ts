@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
 
 import { defaultCacheRoot, repositorySlug } from "../../../../../benchmarks/repos/cache.ts";
@@ -65,12 +65,20 @@ function posixExists(root: string, relativePath: string): boolean {
   return existsSync(join(root, relativePath));
 }
 
+function posixFile(root: string, relativePath: string): boolean {
+  try {
+    return statSync(join(root, relativePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveRelative(root: string, fromFile: string, specifier: string): string | undefined {
   const base = posix.normalize(posix.join(posix.dirname(fromFile), specifier));
   const candidates = base.endsWith(".js")
     ? [base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx")]
     : [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`];
-  return candidates.find((candidate) => posixExists(root, candidate));
+  return candidates.find((candidate) => posixFile(root, candidate));
 }
 
 function resolveNestCore(root: string, specifier: string): string | undefined {
@@ -481,6 +489,7 @@ function resolveVitestImport(
 
 interface VitestNamedImport {
   readonly imported: string;
+  readonly local: string;
   readonly module: string;
   readonly typeOnly: boolean;
 }
@@ -498,9 +507,11 @@ function vitestNamedImports(source: string): VitestNamedImport[] {
       }
       const partType = /^type\s+/.test(trimmed);
       const cleaned = trimmed.replace(/^type\s+/, "");
-      const imported = cleaned.split(/\s+as\s+/)[0]?.trim() ?? "";
+      const names = cleaned.split(/\s+as\s+/);
+      const imported = names[0]?.trim() ?? "";
+      const local = names[1]?.trim() ?? imported;
       if (imported.length > 0) {
-        out.push({ imported, module, typeOnly: wholeType || partType });
+        out.push({ imported, local, module, typeOnly: wholeType || partType });
       }
     }
   }
@@ -655,4 +666,161 @@ export function deriveVitestStringifyCallers(root: string): string[] {
     }
   }
   return [...new Set(callers)].sort();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Composite relation gold: Vitest stringify + display test consumers          */
+/* -------------------------------------------------------------------------- */
+
+const VITEST_STRINGIFY_DECLARATION = "packages/utils/src/display.ts";
+const VITEST_STRINGIFY_FLOW_STEPS = [
+  {
+    file: "packages/utils/src/error.ts",
+    symbol: "processError",
+    declaration: /^export function processError\s*\(/,
+  },
+  {
+    file: "packages/utils/src/diff/index.ts",
+    symbol: "printDiffOrStringify",
+    declaration: /^export function printDiffOrStringify\s*\(/,
+  },
+  {
+    file: "packages/utils/src/diff/index.ts",
+    symbol: "printReceived",
+    declaration: /^function printReceived\s*\(/,
+  },
+  {
+    file: "packages/utils/src/display.ts",
+    symbol: "stringify",
+    declaration: /^export function stringify\s*\(/,
+  },
+] as const;
+
+export function deriveVitestStringifyDefinition(root: string): string {
+  const declaration = VITEST_STRINGIFY_FLOW_STEPS[3];
+  const lines = readRepo(root, VITEST_STRINGIFY_DECLARATION).split("\n");
+  const index = lines.findLastIndex((line) => declaration.declaration.test(line.trim()));
+  if (index < 0) {
+    throw new Error(`${declaration.symbol} is not declared in ${VITEST_STRINGIFY_DECLARATION}`);
+  }
+  return `${VITEST_STRINGIFY_DECLARATION}:${String(index + 1)}:${declaration.symbol}`;
+}
+
+export function deriveVitestStringifyFlow(root: string): string[] {
+  return VITEST_STRINGIFY_FLOW_STEPS.map((step) => {
+    const lines = readRepo(root, step.file).split("\n");
+    const index = lines.findLastIndex((line) => step.declaration.test(line.trim()));
+    if (index < 0) {
+      throw new Error(`${step.symbol} is not declared in ${step.file}`);
+    }
+    return `${step.file}:${String(index + 1)}:${step.symbol}`;
+  });
+}
+
+export function vitestStringifyFlowCallEdges(root: string): Array<{ from: string; to: string; calls: boolean }> {
+  const edges: Array<{ from: string; to: string; calls: boolean }> = [];
+  for (let index = 0; index < VITEST_STRINGIFY_FLOW_STEPS.length - 1; index += 1) {
+    const from = VITEST_STRINGIFY_FLOW_STEPS[index];
+    const to = VITEST_STRINGIFY_FLOW_STEPS[index + 1];
+    if (from === undefined || to === undefined) {
+      continue;
+    }
+    const source = readRepo(root, from.file);
+    const calls = new RegExp(`\\b${escapes(to.symbol)}\\s*\\(`).test(source);
+    edges.push({ from: `${from.file}:${from.symbol}`, to: `${to.file}:${to.symbol}`, calls });
+  }
+  return edges;
+}
+
+export function deriveVitestDisplayTestConsumers(root: string): string[] {
+  const workspace = vitestWorkspace(root);
+  const declaration = VITEST_STRINGIFY_DECLARATION;
+  const tests: string[] = [];
+  const files = repoFiles(root, "test/unit/test", [".ts", ".tsx"]).filter((file) =>
+    /\.(?:test|spec)\.tsx?$/.test(file),
+  );
+  for (const file of files) {
+    const source = readRepo(root, file);
+    for (const binding of vitestNamedImports(source)) {
+      if (binding.typeOnly) {
+        continue;
+      }
+      const target = resolveVitestImport(root, workspace, file, binding.module);
+      if (target === undefined) {
+        continue;
+      }
+      const origin = resolveVitestExportOrigin(root, workspace, target, binding.imported);
+      if (origin === declaration && vitestCallsBinding(source, binding.local)) {
+        tests.push(file);
+        break;
+      }
+    }
+  }
+  return [...new Set(tests)].sort();
+}
+
+export function deriveVitestStringifyRelations(root: string): {
+  definition: string;
+  callers: string[];
+  flow: string[];
+  tests: string[];
+} {
+  return {
+    definition: deriveVitestStringifyDefinition(root),
+    callers: deriveVitestStringifyCallers(root),
+    flow: deriveVitestStringifyFlow(root),
+    tests: deriveVitestDisplayTestConsumers(root),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Composite relation gold: Nest ExecutionContextHost + import partition      */
+/* -------------------------------------------------------------------------- */
+
+const NEST_EXECUTION_CONTEXT_DECLARATION = "packages/core/helpers/execution-context-host.ts";
+
+export function deriveNestExecutionContextRelations(root: string): {
+  definition: string;
+  callers: string[];
+  impact: { via_reexport: string[]; direct: string[] };
+  test_consumers: string[];
+} {
+  const lines = readRepo(root, NEST_EXECUTION_CONTEXT_DECLARATION).split("\n");
+  const declarationLine = lines.findIndex((line) => /^export class ExecutionContextHost\b/.test(line.trim()));
+  if (declarationLine < 0) {
+    throw new Error("ExecutionContextHost is not declared");
+  }
+  const viaReexport = new Set<string>();
+  const direct = new Set<string>();
+  for (const file of nestNonTestFiles(root)) {
+    for (const binding of namedImportBindings(readRepo(root, file))) {
+      if (binding.imported !== "ExecutionContextHost") {
+        continue;
+      }
+      const target = resolveImport(root, file, binding.module);
+      if (target === undefined || !exportsSymbol(root, target, "ExecutionContextHost")) {
+        continue;
+      }
+      if (target === NEST_EXECUTION_CONTEXT_DECLARATION) {
+        direct.add(file);
+      } else {
+        viaReexport.add(file);
+      }
+    }
+  }
+  const testConsumers = repoFiles(root, "packages", [".ts", ".tsx"])
+    .filter((file) => file.endsWith(".spec.ts"))
+    .filter((file) =>
+      namedImportBindings(readRepo(root, file)).some((binding) => binding.imported === "ExecutionContextHost"),
+    )
+    .sort();
+  return {
+    definition: `${NEST_EXECUTION_CONTEXT_DECLARATION}:${String(declarationLine + 1)}:ExecutionContextHost`,
+    callers: deriveNestExecutionContextHostCallers(root),
+    impact: {
+      via_reexport: [...viaReexport].sort(),
+      direct: [...direct].sort(),
+    },
+    test_consumers: testConsumers,
+  };
 }

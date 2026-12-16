@@ -22,7 +22,7 @@ node benchmarks/agents/runner.ts --dry-run --suite headroom --arms A,R --repetit
 node benchmarks/agents/runner.ts --dry-run --suite scale --arms A,R --repetitions 3 \
   --model example/model
 
-# New mechanism arms on the architecture suite: 6 tasks x 6 arms x 2 = 72 cells.
+# New mechanism arms on the architecture suite: 8 tasks x 6 arms x 2 = 96 cells.
 node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,R,U,W,UW,F --repetitions 2 \
   --model example/model
 
@@ -44,7 +44,7 @@ launched) with the names that exist.
 | `repos` | `corpus/repos/tasks.ts`, 13 | A, C, `PROMPT_ARMS` P, `REPLACEMENT_ARMS` R | 52 | the task's pinned clone |
 | `headroom` | `corpus/headroom/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `fixtures/headroom-repo` |
 | `scale` | `corpus/scale/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | `fixtures/headroom-repo` |
-| `arch` | `corpus/arch/tasks.ts`, 6 | A, C, `REPLACEMENT_ARMS` R | 18 | the task's pinned clone |
+| `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`) are selectable with `--arms` on
@@ -58,9 +58,10 @@ tight-cap sensitivity run is a separate, opt-in corpus change, not the default.
 
 ### The architecture suite (`arch`)
 
-Six deterministic architecture-discovery tasks on pinned clones — fastify, nest, hono and the much
+Eight deterministic architecture-discovery tasks on pinned clones — fastify, nest, hono and the much
 larger Vitest workspace (589 TypeScript files under `packages/` across 14 packages) — covering the
-four shapes, all `front: exploration` and `tier: large`. A suite of its own because the previous
+four base shapes plus two composite tasks that require several relations at once, all
+`front: exploration` and `tier: large`. A suite of its own because the previous
 corpora measured whether one pattern finds a file set; these measure whether the
 separately-declared `explore` gets chosen and pays off where the baseline's shell needs many calls:
 
@@ -72,10 +73,14 @@ separately-declared `explore` gets chosen and pays off where the baseline's shel
 | `arch-hono-middleware-reexports` | complete set | middleware directories whose `index.ts` re-exports a sibling factory | re-export resolution against sibling value declarations in the pinned hono clone |
 | `arch-vitest-start-flow` | cross-package flow | ordered `file:line:function` chain from public `startVitest` to `@vitest/utils` `deepMerge` | declaration lines and call edges in the pinned vitest clone, resolving `__vitest_source__` package exports |
 | `arch-vitest-stringify-callers` | callers across re-exports | exact non-test callers of `stringify` declared in `packages/utils/src/display.ts` | import-binding origin through package exports and local re-exports, excluding `flatted` and type-only decoys in the pinned vitest clone |
+| `arch-vitest-stringify-relations` | composite | object with `definition`, re-export-resolved `callers`, ordered `flow` from public `processError` to `stringify`, and display-module `tests` | declaration line, caller origin, call edges (`processError` -> `printDiffOrStringify` -> `printReceived` -> `stringify`) and `test/unit/test/` imports in the pinned vitest clone |
+| `arch-nest-execution-context-relations` | composite | object with `definition`, constructor `callers`, `impact` partition (`via_reexport` vs `direct`) and `test_consumers` | declaration line, `new ExecutionContextHost(...)` sites, specifier resolution through `@nestjs/core/internal` versus the declaring module, and `*.spec.ts` imports in the pinned nest clone |
 
 Each task carries a `headroom` note naming why one grep/read cannot answer it, protects the whole
 tree (`protectedPaths: ["."]`), and is graded by a committed `node --test` probe comparing
-`answer.json` to a literal array — no judge model. Gold lives in `corpus/arch/gold/answers/` and is
+`answer.json` to literal gold (arrays or objects) — no judge model. The composite probes test each
+answer part separately, so the existing verifier partial score reports which parts were answered
+while pass still requires every part and the schema. Gold lives in `corpus/arch/gold/answers/` and is
 re-derived from the pinned clones by `arch-corpus.test.ts` when the cache is warm (the clone is
 absent only when the cache is cold, in which case that re-derivation skips with its reason while
 the literal reference answer still pins the probe). Plan it with:
@@ -84,8 +89,9 @@ the literal reference answer still pins the probe). Plan it with:
 node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitions 5 --model example/model
 ```
 
-That prints `6 tasks x 3 arms x 5 repetitions = 90 cells`; the default one-repetition plan is 18
-cells, and the five previously recorded suites keep 64, 48, 52, 12 and 18. The Vitest gold
+That prints `8 tasks x 3 arms x 5 repetitions = 120 cells`; the default one-repetition plan is 24
+cells, and the other five suites keep 64, 48, 52, 12 and 18. The requested A/U/C check
+(`--arms A,U,C --repetitions 3`) prints `8 tasks x 3 arms x 3 repetitions = 72 cells`. The Vitest gold
 re-derivation needs the pinned clone cached under
 `~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest`; when it is absent that
 re-derivation skips with that explicit reason while the committed probes still pin the literals.

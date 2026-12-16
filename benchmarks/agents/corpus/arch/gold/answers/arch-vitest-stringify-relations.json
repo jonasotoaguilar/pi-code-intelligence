@@ -1,0 +1,22 @@
+{
+  "definition": "packages/utils/src/display.ts:31:stringify",
+  "callers": [
+    "packages/browser/src/client/tester/context.ts",
+    "packages/expect/src/jest-asymmetric-matchers.ts",
+    "packages/expect/src/jest-expect.ts",
+    "packages/expect/src/jest-extend.ts",
+    "packages/expect/src/jest-matcher-utils.ts",
+    "packages/utils/src/diff/index.ts",
+    "packages/vitest/src/integrations/mock/when.ts"
+  ],
+  "flow": [
+    "packages/utils/src/error.ts:9:processError",
+    "packages/utils/src/diff/index.ts:267:printDiffOrStringify",
+    "packages/utils/src/diff/index.ts:485:printReceived",
+    "packages/utils/src/display.ts:31:stringify"
+  ],
+  "tests": [
+    "test/unit/test/pretty-format.test.ts",
+    "test/unit/test/utils-display.spec.ts"
+  ]
+}

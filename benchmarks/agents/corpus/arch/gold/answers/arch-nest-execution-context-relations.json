@@ -1,0 +1,57 @@
+{
+  "definition": "packages/core/helpers/execution-context-host.ts:9:ExecutionContextHost",
+  "callers": [
+    "packages/core/guards/guards-consumer.ts",
+    "packages/core/helpers/context-utils.ts",
+    "packages/core/helpers/external-proxy.ts",
+    "packages/core/interceptors/interceptors-consumer.ts",
+    "packages/core/middleware/middleware-module.ts",
+    "packages/core/router/router-explorer.ts",
+    "packages/core/router/router-proxy.ts",
+    "packages/microservices/context/rpc-proxy.ts",
+    "packages/microservices/listeners-controller.ts",
+    "packages/websockets/context/ws-proxy.ts",
+    "packages/websockets/web-sockets-controller.ts"
+  ],
+  "impact": {
+    "via_reexport": [
+      "packages/microservices/context/rpc-context-creator.ts",
+      "packages/microservices/context/rpc-proxy.ts",
+      "packages/microservices/listeners-controller.ts",
+      "packages/websockets/context/ws-context-creator.ts",
+      "packages/websockets/context/ws-proxy.ts",
+      "packages/websockets/web-sockets-controller.ts"
+    ],
+    "direct": [
+      "packages/core/guards/guards-consumer.ts",
+      "packages/core/helpers/context-utils.ts",
+      "packages/core/helpers/external-proxy.ts",
+      "packages/core/interceptors/interceptors-consumer.ts",
+      "packages/core/middleware/middleware-module.ts",
+      "packages/core/router/router-execution-context.ts",
+      "packages/core/router/router-explorer.ts",
+      "packages/core/router/router-proxy.ts"
+    ]
+  },
+  "test_consumers": [
+    "packages/core/test/exceptions/exceptions-handler.spec.ts",
+    "packages/core/test/helpers/context-utils.spec.ts",
+    "packages/core/test/helpers/execution-context-host.spec.ts",
+      "packages/core/test/router/router-explorer.spec.ts",
+    "packages/core/test/router/router-proxy.spec.ts",
+    "packages/microservices/test/context/rpc-context-creator.spec.ts",
+    "packages/microservices/test/listeners-controller.spec.ts",
+    "packages/platform-express/test/multer/interceptors/any-files.interceptor.spec.ts",
+    "packages/platform-express/test/multer/interceptors/file-fields.interceptor.spec.ts",
+    "packages/platform-express/test/multer/interceptors/file.interceptor.spec.ts",
+    "packages/platform-express/test/multer/interceptors/files.interceptor.spec.ts",
+    "packages/platform-express/test/multer/interceptors/no-files.interceptor.spec.ts",
+    "packages/platform-node/test/multer/interceptors/any-files.interceptor.spec.ts",
+    "packages/platform-node/test/multer/interceptors/file-fields.interceptor.spec.ts",
+    "packages/platform-node/test/multer/interceptors/file.interceptor.spec.ts",
+    "packages/platform-node/test/multer/interceptors/files.interceptor.spec.ts",
+    "packages/platform-node/test/multer/interceptors/no-files.interceptor.spec.ts",
+    "packages/websockets/test/context/ws-context-creator.spec.ts",
+    "packages/websockets/test/exceptions/ws-exceptions-handler.spec.ts"
+  ]
+}

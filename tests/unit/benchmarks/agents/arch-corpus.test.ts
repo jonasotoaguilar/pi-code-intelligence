@@ -9,23 +9,34 @@ import {
   ARCH_TASKS,
   FASTIFY_REQUEST_FLOW,
   HONO_SPLIT_MIDDLEWARE,
+  NEST_EXECUTION_CONTEXT_DEFINITION,
+  NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS,
   NEST_EXECUTION_CONTEXT_HOST_CALLERS,
+  NEST_EXECUTION_CONTEXT_TEST_CONSUMERS,
+  NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS,
   NEST_HELPERS_AFFECTED,
   NEST_HELPERS_UNAFFECTED,
   VITEST_FLOW,
   VITEST_STRINGIFY_CALLERS,
+  VITEST_STRINGIFY_DEFINITION,
+  VITEST_STRINGIFY_FLOW,
+  VITEST_STRINGIFY_TESTS,
 } from "../../../../benchmarks/agents/corpus/arch/tasks.ts";
 import {
   cachedRepo,
   deriveFastifyFlow,
   deriveHonoReexportedMiddleware,
   deriveNestExecutionContextHostCallers,
+  deriveNestExecutionContextRelations,
   deriveNestHelpersImpact,
   deriveVitestFlow,
   deriveVitestStringifyCallers,
+  deriveVitestStringifyRelations,
   fastifyFlowCallEdges,
   importModulesFor,
+  readRepo,
   vitestFlowCallEdges,
+  vitestStringifyFlowCallEdges,
 } from "./support/arch.ts";
 
 /**
@@ -56,13 +67,13 @@ function keysTheProbeReads(probe: string): readonly string[] {
   return [...keys];
 }
 
-test("the arch corpus is six tasks covering the four shapes on pinned repositories", () => {
+test("the arch corpus is eight tasks covering the five shapes on pinned repositories", () => {
   const ids = ARCH_TASKS.map((task) => task.id);
-  assert.equal(ARCH_TASKS.length, 6);
+  assert.equal(ARCH_TASKS.length, 8);
   assert.equal(new Set(ids).size, ids.length, "task ids are unique");
   assert.deepEqual(
     [...new Set(Object.values(ARCH_GROUPS))].sort(),
-    ["callers", "complete", "flow", "impact"],
+    ["callers", "complete", "composite", "flow", "impact"],
     "every shape is represented",
   );
   for (const task of ARCH_TASKS) {
@@ -81,7 +92,7 @@ test("the arch corpus is six tasks covering the four shapes on pinned repositori
 test("arch task ids all declare a shape", () => {
   const ids = Object.keys(ARCH_GROUPS).sort();
   assert.deepEqual(ids, ARCH_TASKS.map((task) => task.id).sort());
-  assert.equal(new Set(Object.values(ARCH_GROUPS)).size, 4);
+  assert.equal(new Set(Object.values(ARCH_GROUPS)).size, 5);
 });
 
 test("every arch task states why a text search cannot answer it", () => {
@@ -120,6 +131,21 @@ test("the reference answers are the corpus' own and are complete", () => {
   assert.deepEqual(referenceAnswer("arch-vitest-start-flow"), { flow: [...VITEST_FLOW] });
   assert.deepEqual(referenceAnswer("arch-vitest-stringify-callers"), {
     callers: [...VITEST_STRINGIFY_CALLERS],
+  });
+  assert.deepEqual(referenceAnswer("arch-vitest-stringify-relations"), {
+    definition: VITEST_STRINGIFY_DEFINITION,
+    callers: [...VITEST_STRINGIFY_CALLERS],
+    flow: [...VITEST_STRINGIFY_FLOW],
+    tests: [...VITEST_STRINGIFY_TESTS],
+  });
+  assert.deepEqual(referenceAnswer("arch-nest-execution-context-relations"), {
+    definition: NEST_EXECUTION_CONTEXT_DEFINITION,
+    callers: [...NEST_EXECUTION_CONTEXT_HOST_CALLERS],
+    impact: {
+      via_reexport: [...NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS],
+      direct: [...NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS],
+    },
+    test_consumers: [...NEST_EXECUTION_CONTEXT_TEST_CONSUMERS],
   });
 });
 
@@ -259,4 +285,80 @@ test("the vitest stringify caller gold resolves re-exports and excludes decoys",
       `${decoy} is not a direct caller of the @vitest/utils stringify binding`,
     );
   }
+});
+
+test("the vitest stringify composite gold matches the pinned clone's definition, callers, flow and tests", (t) => {
+  const repo = ARCH_TASKS.find((task) => task.id === "arch-vitest-stringify-relations")?.repo;
+  assert.ok(repo);
+  const clone = cachedRepo(repo);
+  if (clone === undefined) {
+    t.skip("vitest clone is not cached at the pinned commit; the reference answer still pins the composite");
+    return;
+  }
+  const derived = deriveVitestStringifyRelations(clone);
+  assert.deepEqual(derived, {
+    definition: VITEST_STRINGIFY_DEFINITION,
+    callers: [...VITEST_STRINGIFY_CALLERS],
+    flow: [...VITEST_STRINGIFY_FLOW],
+    tests: [...VITEST_STRINGIFY_TESTS],
+  });
+  assert.equal(derived.callers.length, 7, "seven non-test callers resolve to display stringify");
+  assert.equal(derived.flow.length, 4, "the public error entry to stringify chain has four declarations");
+  const edges = vitestStringifyFlowCallEdges(clone);
+  assert.equal(edges.length, 3);
+  for (const edge of edges) {
+    assert.equal(edge.calls, true, `${edge.from} calls ${edge.to}`);
+  }
+  assert.ok(
+    readRepo(clone, "packages/vitest/src/public/browser.ts").includes(
+      "export { processError } from '@vitest/utils/error'",
+    ),
+    "the flow starts at the public processError re-export",
+  );
+});
+
+test("the nest execution-context composite gold matches the pinned clone's definition, callers, partition and spec consumers", (t) => {
+  const repo = ARCH_TASKS.find((task) => task.id === "arch-nest-execution-context-relations")?.repo;
+  assert.ok(repo);
+  const clone = cachedRepo(repo);
+  if (clone === undefined) {
+    t.skip("nest clone is not cached at the pinned commit; the reference answer still pins the composite");
+    return;
+  }
+  const derived = deriveNestExecutionContextRelations(clone);
+  assert.deepEqual(derived, {
+    definition: NEST_EXECUTION_CONTEXT_DEFINITION,
+    callers: [...NEST_EXECUTION_CONTEXT_HOST_CALLERS],
+    impact: {
+      via_reexport: [...NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS],
+      direct: [...NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS],
+    },
+    test_consumers: [...NEST_EXECUTION_CONTEXT_TEST_CONSUMERS],
+  });
+  assert.equal(derived.callers.length, 11);
+  assert.equal(derived.impact.via_reexport.length, 6);
+  assert.equal(derived.impact.direct.length, 8);
+  assert.equal(derived.test_consumers.length, 19);
+  const overlap = derived.impact.via_reexport.filter((file) =>
+    (derived.impact.direct as readonly string[]).includes(file),
+  );
+  assert.deepEqual(overlap, [], "the import partition lists do not overlap");
+  for (const file of NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS) {
+    assert.ok(
+      importModulesFor(clone, file, "ExecutionContextHost").includes("@nestjs/core/internal"),
+      `${file} reaches the class through the internal re-export`,
+    );
+  }
+  for (const file of NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS) {
+    assert.ok(
+      importModulesFor(clone, file, "ExecutionContextHost").some((module) => module.startsWith(".")),
+      `${file} imports the declaring module directly`,
+    );
+  }
+  const notTestConsumer = "packages/platform-fastify/test/multipart/fake-request.ts";
+  assert.equal(
+    (derived.test_consumers as readonly string[]).includes(notTestConsumer),
+    false,
+    `${notTestConsumer} is a test helper, not a *.spec.ts consumer`,
+  );
 });
