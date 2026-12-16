@@ -244,3 +244,5 @@ T4 — Hook integration on `edit`/`write`, deterministic summary, detail ref, fa
 T5 — Bash test-run observation and conservative recycling from complete unfiltered runs; filtered/partial never recyclable; safety tests.
 T6 — Mutation oracle + `autotest` matrix fixtures/probes (Node/Python/Go/Rust real where available; Vitest/Jest/pytest shims) and agent bench with feature on/off; measure escaped failures, tests saved, latency, turns/tokens/cost.
 T7 — Versioned docs, boundary/performance audit, full gates, paid bench runs, adjustments, PR and merge.
+
+T6c — Fix Node TAP multi-file attribution gap found in T6b: when a selected run spans multiple test files and TAP omits file locations for passing tests, attribute outcomes by unique selected test names from enumeration/TestRefs (duplicates/ambiguous remain unmatched gap); add regression tests covering oracle selected multi-file runs and hook summary on multi-file edits.
