@@ -26,6 +26,7 @@ import {
   type AutoTestExecutionOutcome,
 } from "../../lib/autotest/execution.ts";
 import { captureEnvFingerprint } from "../../lib/autotest/fingerprints.ts";
+import { isGlobalGap } from "../../lib/autotest/graph/gaps.ts";
 import { ensureTestMap, queryAffectedTests, type TestMapBuildReport } from "../../lib/autotest/graph/map.ts";
 import type { TestMapSnapshot } from "../../lib/autotest/graph/types.ts";
 import { canonicalWorkspaceRoot } from "../../lib/autotest/paths.ts";
@@ -753,6 +754,17 @@ function measureMapAndSelection(input: {
 
   const incrementalSamples: number[] = [];
   let incrementalMode = "skipped";
+  let incrementalRows: MapRows | undefined;
+  const gapState =
+    snapshot === undefined
+      ? undefined
+      : {
+          total: snapshot.gaps.length,
+          global: snapshot.metadata.buildGaps.filter((gap) => isGlobalGap(gap)).length,
+          local: snapshot.gaps.length - snapshot.metadata.buildGaps.filter((gap) => isGlobalGap(gap)).length,
+          uncertainTests: snapshot.tests.filter((test) => test.uncertain === true).length,
+          complete: snapshot.metadata.complete,
+        };
   if (coldOk && fixtures.sourceFile !== undefined) {
     for (let index = 0; index < config.iterations.incremental; index += 1) {
       appendFileSync(join(root, fixtures.sourceFile), sourceComment(fixtures.sourceFile, `inc-${String(index)}`), "utf8");
@@ -768,6 +780,14 @@ function measureMapAndSelection(input: {
       incrementalSamples.push(timed.durationMs);
       if (timed.value?.status === "found") {
         incrementalMode = `${timed.value.value.mode}:${timed.value.value.reason}`;
+        if (timed.value.value.rowsTouched !== undefined) {
+          incrementalRows = {
+            files: timed.value.value.rowsTouched.files,
+            edges: timed.value.value.rowsTouched.edges,
+            gaps: timed.value.value.rowsTouched.gaps,
+            tests: timed.value.value.rowsTouched.tests,
+          };
+        }
       } else if (timed.error !== undefined) {
         notes.push(`${repoId}: incremental ensureTestMap error: ${timed.error}`);
       } else if (timed.value !== undefined) {
@@ -775,7 +795,7 @@ function measureMapAndSelection(input: {
       }
     }
     notes.push(
-      `${repoId}: 1-file incremental ensureTestMap observed mode=${incrementalMode} (source=${fixtures.sourceFile}, samples=${String(incrementalSamples.length)})`,
+      `${repoId}: 1-file incremental ensureTestMap observed mode=${incrementalMode} (source=${fixtures.sourceFile}, samples=${String(incrementalSamples.length)}, lastRowsTouched=${incrementalRows === undefined ? "n/a" : `${String(incrementalRows.files)}/${String(incrementalRows.edges)}/${String(incrementalRows.gaps)}/${String(incrementalRows.tests)}`})`,
     );
   } else if (!coldOk) {
     notes.push(`${repoId}: incremental ensureTestMap skipped because cold map failed`);
@@ -785,6 +805,7 @@ function measureMapAndSelection(input: {
 
   const querySamples: number[] = [];
   const selectSamples: number[] = [];
+  let selectionSummary: string | undefined;
   if (coldOk && fixtures.sourceFile !== undefined) {
     // One untimed warm-up call each, then measured samples.
     timeSync(() =>
@@ -829,13 +850,17 @@ function measureMapAndSelection(input: {
         ) {
           notes.push(`${repoId}: selectTests fallback/timeout reason=${selection.value.reasons.map((entry) => entry.code).join(",") || "duration"}`);
         }
+        if (selectionSummary === undefined) {
+          selectionSummary = `wholeSuite=${String(selection.value.wholeSuite)} filtered=${String(selection.value.filtered)} targets=${String(selection.value.targets.length)} uncertainTargets=${String(selection.value.targets.filter((target) => target.uncertain === true).length)} recycleEligible=${String(selection.value.recycleEligible)} reasons=${selection.value.reasons.map((entry) => entry.code).join(",") || "none"}`;
+        }
       } else if (selection.value?.status === "degraded") {
         notes.push(`${repoId}: selectTests degraded reasons=${selection.value.reasons.map((entry) => entry.code).join(",") || "none"}`);
       }
     }
-    if (snapshot !== undefined && snapshot.metadata.complete === false) {
+    if (selectionSummary !== undefined) notes.push(`${repoId}: warm select ${selectionSummary}`);
+    if (gapState !== undefined) {
       notes.push(
-        `${repoId}: map metadata complete=false (${String(snapshot.gaps.length)} gaps), so selection widens/recycle is ineligible and incremental rebuilds may be full`,
+        `${repoId}: map gaps total=${String(gapState.total)} global=${String(gapState.global)} local=${String(gapState.local)} uncertainTests=${String(gapState.uncertainTests)} complete=${String(gapState.complete)}`,
       );
     }
   }
@@ -850,6 +875,7 @@ function measureMapAndSelection(input: {
   }
   const snapshotRows = recycleSnapshot === undefined ? zeroRows() : snapshotRowsOf(recycleSnapshot);
   const queryPlanSamples: number[] = [];
+  const targetedReadSamples: number[] = [];
   let recycleStatus = "skipped";
   let recycleNote = "no snapshot/tests available";
   if (recycleSnapshot !== undefined && recycleSnapshot.tests.length > 0) {
@@ -885,13 +911,19 @@ function measureMapAndSelection(input: {
           ],
         };
         timeSync(() => store.queryRecyclablePlan(query));
+        timeSync(() => store.readTestMapTestRecords({ workspaceId: workspace.id, testIds: [chosen.testId] }));
         for (let index = 0; index < config.iterations.warmQuery; index += 1) {
           const timed = timeSync(() => store.queryRecyclablePlan(query));
           queryPlanSamples.push(timed.durationMs);
           if (timed.error !== undefined) notes.push(`${repoId}: queryRecyclablePlan error: ${timed.error}`);
+          const targeted = timeSync(() =>
+            store.readTestMapTestRecords({ workspaceId: workspace.id, testIds: [chosen.testId] }),
+          );
+          targetedReadSamples.push(targeted.durationMs);
+          if (targeted.error !== undefined) notes.push(`${repoId}: readTestMapTestRecords error: ${targeted.error}`);
         }
         recycleStatus = "measured";
-        recycleNote = `readTestMapSnapshot reloads the full ${String(snapshotRows.files)} files/${String(snapshotRows.edges)} edges/${String(snapshotRows.gaps)} gaps/${String(snapshotRows.tests)} tests each time; hook reads it only when recycle is eligible`;
+        recycleNote = `readTestMapSnapshot reloads the full ${String(snapshotRows.files)} files/${String(snapshotRows.edges)} edges/${String(snapshotRows.gaps)} gaps/${String(snapshotRows.tests)} tests; the hook now reads only selected test records (${String(targetedReadSamples.length)} samples) instead of reloading the snapshot`;
       }
     }
   }
@@ -907,8 +939,12 @@ function measureMapAndSelection(input: {
         snapshotReloadMs: summarizeSamples(snapshotReloadSamples),
         snapshotRows,
         queryPlanMs: summarizeSamples(queryPlanSamples),
+        targetedReadMs: summarizeSamples(targetedReadSamples),
         note: recycleNote,
       },
+      ...(gapState === undefined ? {} : { gapState }),
+      ...(incrementalMode === "skipped" ? {} : { incrementalMode }),
+      ...(incrementalRows === undefined ? {} : { incrementalRows }),
     },
     snapshot,
     walked,
@@ -1456,10 +1492,12 @@ function parseCliArgs(argv: readonly string[]): {
   readonly mode: RunMode;
   readonly reportDir: string;
   readonly repoIds: readonly string[] | undefined;
+  readonly reportName: string;
 } {
   let mode: RunMode = "full";
   let reportDir = REPORTS_DIR;
   let repoIds: string[] | undefined;
+  let reportName = "perf-after";
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === undefined) continue;
@@ -1481,9 +1519,17 @@ function parseCliArgs(argv: readonly string[]): {
       }
     } else if (arg.startsWith("--report-dir=")) {
       reportDir = resolve(arg.slice("--report-dir=".length));
+    } else if (arg === "--report-name") {
+      const value = argv[index + 1];
+      if (value !== undefined) {
+        reportName = value;
+        index += 1;
+      }
+    } else if (arg.startsWith("--report-name=")) {
+      reportName = arg.slice("--report-name=".length);
     }
   }
-  return { mode, reportDir, repoIds };
+  return { mode, reportDir, repoIds, reportName };
 }
 
 export async function runPerfBenchmark(options: {
@@ -1492,6 +1538,7 @@ export async function runPerfBenchmark(options: {
   readonly repoIds?: readonly string[];
   readonly fixtures?: readonly RepoFixtureSpec[];
   readonly writeReports?: boolean;
+  readonly reportName?: string;
 }): Promise<PerfBaselineReport> {
   const config = perfConfigForMode(options.mode);
   const resolved = resolveRepoFixtures(options.fixtures ?? DEFAULT_REPO_FIXTURES, {
@@ -1548,9 +1595,10 @@ export async function runPerfBenchmark(options: {
   }
   if (options.writeReports !== false) {
     const reportDir = options.reportDir ?? REPORTS_DIR;
+    const reportName = options.reportName ?? "perf-baseline";
     mkdirSync(reportDir, { recursive: true });
-    writeFileSync(join(reportDir, "perf-baseline.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    writeFileSync(join(reportDir, "perf-baseline.md"), formatPerfMarkdown(report), "utf8");
+    writeFileSync(join(reportDir, `${reportName}.json`), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    writeFileSync(join(reportDir, `${reportName}.md`), formatPerfMarkdown(report), "utf8");
   }
   return report;
 }
@@ -1560,6 +1608,7 @@ async function main(): Promise<void> {
   const report = await runPerfBenchmark({
     mode: args.mode,
     reportDir: args.reportDir,
+    reportName: args.reportName,
     ...(args.repoIds === undefined ? {} : { repoIds: args.repoIds }),
   });
   process.stdout.write(`${formatPerfMarkdown(report)}\n`);

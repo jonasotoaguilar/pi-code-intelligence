@@ -75,11 +75,11 @@
     {
       "id": "vitest-dynamic",
       "category": "dynamic",
-      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": ["src/dynamic-gap.mjs", "src/math.mjs"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["map-incomplete"],
+        "selectionMode": "filtered",
+        "reasonCodes": ["dynamic-import"],
         "gapCodes": ["dynamic-import"],
         "oracleFailing": ["math adds direct"]
       },

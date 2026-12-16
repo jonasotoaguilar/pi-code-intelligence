@@ -270,11 +270,20 @@ export interface MapRows {
   readonly tests: number;
 }
 
+export interface GapState {
+  readonly total: number;
+  readonly global: number;
+  readonly local: number;
+  readonly uncertainTests: number;
+  readonly complete: boolean;
+}
+
 export interface RecycleReport {
   readonly status: string;
   readonly snapshotReloadMs: SampleSummary;
   readonly snapshotRows: MapRows;
   readonly queryPlanMs: SampleSummary;
+  readonly targetedReadMs?: SampleSummary;
   readonly note: string;
 }
 
@@ -291,6 +300,9 @@ export interface MapReport {
   readonly queryAffected: SampleSummary;
   readonly selectTests: SampleSummary;
   readonly recycle: RecycleReport;
+  readonly gapState?: GapState;
+  readonly incrementalMode?: string;
+  readonly incrementalRows?: MapRows;
 }
 
 export interface HookReport {
@@ -534,14 +546,20 @@ export function formatPerfMarkdown(report: PerfBaselineReport): string {
   lines.push("## Map and selection details");
   lines.push("");
   lines.push(
-    "| Repo | Files | Walked | Hashed | Extracted | Tests | Rows written (files/edges/gaps/tests) | Incremental | Affected query | selectTests |",
+    "| Repo | Files | Walked | Hashed | Extracted | Tests | Rows written (files/edges/gaps/tests) | Incremental | Affected query | selectTests | Gaps (total/global/local/uncertain) | Complete | Incremental mode |",
   );
-  lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const repo of report.repos) {
     const cold = repo.map.coldFull;
     const rows = cold.rowsWritten;
+    const gapState = repo.map.gapState;
+    const gapCell =
+      gapState === undefined
+        ? "-"
+        : `${String(gapState.total)}/${String(gapState.global)}/${String(gapState.local)}/${String(gapState.uncertainTests)}`;
+    const completeCell = gapState === undefined ? "-" : gapState.complete ? "yes" : "no";
     lines.push(
-      `| ${repo.id} | ${String(repo.sourceFileCount)} | ${String(cold.filesWalked)} | ${String(cold.filesHashed)} | ${String(cold.filesExtracted)} | ${String(cold.testsEnumerated)} | ${String(rows.files)}/${String(rows.edges)}/${String(rows.gaps)}/${String(rows.tests)} | ${ms(repo.map.incremental)} | ${ms(repo.map.queryAffected)} | ${ms(repo.map.selectTests)} |`,
+      `| ${repo.id} | ${String(repo.sourceFileCount)} | ${String(cold.filesWalked)} | ${String(cold.filesHashed)} | ${String(cold.filesExtracted)} | ${String(cold.testsEnumerated)} | ${String(rows.files)}/${String(rows.edges)}/${String(rows.gaps)}/${String(rows.tests)} | ${ms(repo.map.incremental)} | ${ms(repo.map.queryAffected)} | ${ms(repo.map.selectTests)} | ${gapCell} | ${completeCell} | ${mdCell(repo.map.incrementalMode ?? "-")} |`,
     );
   }
   lines.push("");
@@ -586,12 +604,13 @@ export function formatPerfMarkdown(report: PerfBaselineReport): string {
   lines.push("");
   lines.push("## Recycle path");
   lines.push("");
-  lines.push("| Repo | Status | Snapshot reload p50 ms | Snapshot rows (files/edges/gaps/tests) | Query plan p50 ms | Note |");
-  lines.push("| --- | --- | --- | --- | --- | --- |");
+  lines.push("| Repo | Status | Snapshot reload p50 ms | Targeted read p50 ms | Snapshot rows (files/edges/gaps/tests) | Query plan p50 ms | Note |");
+  lines.push("| --- | --- | --- | --- | --- | --- | --- |");
   for (const repo of report.repos) {
     const recycle = repo.map.recycle;
+    const targeted = recycle.targetedReadMs === undefined ? "-" : recycle.targetedReadMs.p50.toFixed(2);
     lines.push(
-      `| ${repo.id} | ${recycle.status} | ${recycle.snapshotReloadMs.p50.toFixed(2)} | ${String(recycle.snapshotRows.files)}/${String(recycle.snapshotRows.edges)}/${String(recycle.snapshotRows.gaps)}/${String(recycle.snapshotRows.tests)} | ${recycle.queryPlanMs.p50.toFixed(2)} | ${mdCell(recycle.note)} |`,
+      `| ${repo.id} | ${recycle.status} | ${recycle.snapshotReloadMs.p50.toFixed(2)} | ${targeted} | ${String(recycle.snapshotRows.files)}/${String(recycle.snapshotRows.edges)}/${String(recycle.snapshotRows.gaps)}/${String(recycle.snapshotRows.tests)} | ${recycle.queryPlanMs.p50.toFixed(2)} | ${mdCell(recycle.note)} |`,
     );
   }
   lines.push("");

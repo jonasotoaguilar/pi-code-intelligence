@@ -97,21 +97,28 @@ describe("selection engine and widening rules", () => {
     assert.deepEqual(noMatch.targets.map((target) => target.file), allFiles);
   });
 
-  it("widens the whole workspace when a dynamic import makes the map incomplete", (t) => {
+  it("scopes an unrelated dynamic-import file gap without widening or invalidating clean closures", (t) => {
     const temp = createTestWorkspace(t, "autotest-selection-dynamic-");
     writeGraphFixture(temp.root);
     writeWorkspaceFile(temp.root, "src/dynamic.ts", "const loaded = import(getName());\nexport const loadedValue = loaded;\n");
     const adapter = createNodeTestAdapter();
     const workspace = { id: "ws-dyn", root: temp.root };
     const report = unwrapStore(ensureTestMap(workspace, [adapter], { store: temp.store }), "ensure map");
-    assert.equal(report.metadata.complete, false);
+    assert.equal(report.metadata.complete, true);
     assert.ok(report.gaps.some((gap) => gap.code === "dynamic-import"));
 
     const selection = selectTests(workspace, ["src/a.ts"], { store: temp.store, adapters: [adapter] });
-    assert.equal(selection.wholeSuite, true);
-    assert.equal(selection.completeness, "partial");
-    assert.ok(selection.reasons.some((reason) => reason.code === "map-incomplete"));
-    assert.ok(selection.gaps.some((gap) => gap.code === "dynamic-import"));
+    assert.equal(selection.wholeSuite, false);
+    assert.equal(selection.filtered, true);
+    assert.equal(selection.completeness, "complete");
+    assert.deepEqual(selection.targets.map((target) => target.file), [
+      "tests/a.test.ts",
+      "tests/b.test.ts",
+      "tests/c.test.ts",
+    ]);
+    assert.ok(selection.targets.every((target) => target.uncertain !== true));
+    assert.equal(selection.recycleEligible, true);
+    assert.ok(!selection.reasons.some((reason) => reason.code === "map-incomplete"));
   });
 
   it("selects integration tests by import record and widens conservatively for e2e and unknown kinds", (t) => {

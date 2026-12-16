@@ -95,11 +95,17 @@ export interface TestMapTestRef {
   readonly symbol?: string | null;
   readonly kind: TestKind;
   readonly granularity: TestGranularity;
+  /** True when the test closure contains a local gap or exceeded a closure bound. */
+  readonly uncertain?: boolean;
+  /** Gap details explaining why the closure is uncertain. */
+  readonly uncertainty?: readonly TestMapGapRecord[];
 }
 
 export interface TestMapTestRecord extends TestMapTestRef {
   readonly dependencyDigest: string;
   readonly dependencies: readonly FileDigestEntry[];
+  readonly uncertain: boolean;
+  readonly uncertainty: readonly TestMapGapRecord[];
 }
 
 export interface TestMapSnapshot {
@@ -126,6 +132,32 @@ export interface WriteTestMapResult {
   readonly tests: number;
 }
 
+export interface TestMapIncrementalInput {
+  readonly workspace: { readonly id: string; readonly root: string };
+  readonly metadata: Omit<TestMapMetadata, "workspaceId">;
+  readonly upsertFiles: readonly TestMapFileRecord[];
+  readonly deleteFiles: readonly string[];
+  readonly deleteEdgesFrom: readonly string[];
+  readonly deleteEdgesTo: readonly string[];
+  readonly upsertEdges: readonly TestMapEdgeRecord[];
+  readonly deleteGapsFiles: readonly string[];
+  readonly upsertGaps: readonly TestMapGapRecord[];
+  readonly deleteTests: readonly string[];
+  readonly upsertTests: readonly TestMapTestRecord[];
+}
+
+export interface TestMapIncrementalResult {
+  readonly filesUpserted: number;
+  readonly filesDeleted: number;
+  readonly edgesUpserted: number;
+  readonly edgesDeleted: number;
+  readonly gapsUpserted: number;
+  readonly gapsDeleted: number;
+  readonly testsUpserted: number;
+  readonly testsDeleted: number;
+  readonly dependenciesUpserted: number;
+}
+
 export interface TestMapAffectedQuery {
   readonly workspaceId: string;
   readonly files: readonly string[];
@@ -139,6 +171,7 @@ export interface TestMapAffectedResult {
   readonly changedGaps: readonly TestMapGapRecord[];
   readonly tests: readonly TestMapTestRef[];
   readonly matchedCount: number;
+  readonly uncertainCount?: number;
   readonly totalTests: number;
   readonly kindCounts: Readonly<Record<TestKind, number>>;
   readonly truncated: boolean;

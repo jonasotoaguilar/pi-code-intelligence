@@ -2,6 +2,7 @@ import { posix } from "node:path";
 
 import { createDefaultAdapters } from "./adapters/index.ts";
 import type { Adapter, ArgvPlan, TestRef, TestSelection } from "./adapters/types.ts";
+import { detectAvailableAdapters, enumerateAdapters, type EnumeratedAdapters } from "./analysis.ts";
 import { queryAffectedTests, type AffectedTestsResult } from "./graph/map.ts";
 import type { SelectionCompleteness, SelectionGap, SelectionReason } from "./graph/types.ts";
 import { confineWorkspacePath } from "./paths.ts";
@@ -11,6 +12,10 @@ import type { TestGranularity, TestKind } from "./types.ts";
 export interface SelectTestsOptions {
   readonly store: AutotestStore;
   readonly adapters?: readonly Adapter[];
+  /** Already-detected active adapters shared by the hook pass. */
+  readonly detectedAdapters?: readonly Adapter[];
+  /** Already-enumerated tests/gaps shared by the hook pass. */
+  readonly enumerated?: EnumeratedAdapters;
   readonly envFingerprint?: string;
   readonly now?: () => number;
   readonly timeoutMs?: number;
@@ -29,6 +34,8 @@ export interface SelectionTarget {
   readonly symbol?: string | null;
   readonly kind: TestKind;
   readonly granularity: TestGranularity;
+  /** True when the map closure is uncertain/local-gap; never recycled. */
+  readonly uncertain?: boolean;
 }
 
 export interface AdapterSelectionFilter {
@@ -49,57 +56,13 @@ export interface SelectionResult {
   readonly durationMs: number;
   readonly filters: readonly AdapterSelectionFilter[];
   readonly argvPlans: readonly ArgvPlan[];
+  /** True only for a bounded, filtered selection where clean closures may recycle. */
+  readonly recycleEligible: boolean;
 }
 
 interface Enumerated {
   readonly refs: readonly TestRef[];
   readonly gaps: readonly SelectionGap[];
-}
-
-function detectAdapters(root: string, adapters: readonly Adapter[]): Adapter[] {
-  const available: Adapter[] = [];
-  for (const adapter of adapters) {
-    try {
-      if (adapter.detect({ root }).status === "available") available.push(adapter);
-    } catch {
-      // Detection failures make the adapter unavailable; selection widens/reports.
-    }
-  }
-  return available.sort((left, right) => left.id.localeCompare(right.id) || left.version.localeCompare(right.version));
-}
-
-function enumerateAll(root: string, adapters: readonly Adapter[]): Enumerated {
-  const refs: TestRef[] = [];
-  const gaps: SelectionGap[] = [];
-  for (const adapter of adapters) {
-    try {
-      const result = adapter.enumerate({ root });
-      refs.push(...result.tests);
-      if (!result.complete || result.unknowns.length > 0) {
-        gaps.push({
-          code: "adapter-enumeration-incomplete",
-          detail: `${adapter.id}: ${result.unknowns[0] ?? "enumeration is incomplete"}`,
-        });
-      }
-    } catch (error) {
-      gaps.push({
-        code: "adapter-enumeration-incomplete",
-        detail: `${adapter.id}: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    }
-  }
-  refs.sort(
-    (left, right) =>
-      left.adapter.localeCompare(right.adapter) ||
-      left.file.localeCompare(right.file) ||
-      left.name.localeCompare(right.name) ||
-      left.id.localeCompare(right.id),
-  );
-  const unique = new Map<string, TestRef>();
-  for (const ref of refs) {
-    if (!unique.has(ref.id)) unique.set(ref.id, ref);
-  }
-  return { refs: [...unique.values()], gaps };
 }
 
 function normalizeChanged(root: string, files: readonly string[]): string[] {
@@ -129,7 +92,7 @@ function dedupeGaps(gaps: readonly SelectionGap[]): SelectionGap[] {
   return [...map.values()];
 }
 
-function toSelectionTarget(ref: TestRef): SelectionTarget {
+function toSelectionTarget(ref: TestRef, uncertain = false): SelectionTarget {
   return {
     testId: ref.id,
     id: ref.id,
@@ -140,6 +103,7 @@ function toSelectionTarget(ref: TestRef): SelectionTarget {
     ...(ref.symbol === undefined ? {} : { symbol: ref.symbol }),
     kind: ref.kind,
     granularity: ref.granularity,
+    uncertain,
   };
 }
 
@@ -249,7 +213,7 @@ function fallbackResult(input: {
   const wholeSuite = changedTestRefs.length === 0;
   const rawTargets = wholeSuite ? input.allRefs : changedTestRefs;
   const bounded = applyBounds(rawTargets, input.maxTests, [], input.completeness ?? "partial");
-  const targets = bounded.refs.map(toSelectionTarget);
+  const targets = bounded.refs.map((ref) => toSelectionTarget(ref));
   const { filters, argvPlans } = buildArgvPlans(input.root, targets, input.adapters);
   return {
     adapterId: adapterIdOf(input.adapters),
@@ -267,6 +231,7 @@ function fallbackResult(input: {
     durationMs: input.durationMs,
     filters,
     argvPlans,
+    recycleEligible: false,
   };
 }
 
@@ -287,7 +252,12 @@ export function selectTests(
   const elapsed = (): number => Math.max(0, now() - start);
   const root = workspace.root;
   const adaptersInput = options.adapters ?? createDefaultAdapters();
-  const available = detectAdapters(root, adaptersInput);
+  const available =
+    options.detectedAdapters !== undefined
+      ? [...options.detectedAdapters].sort(
+          (left, right) => left.id.localeCompare(right.id) || left.version.localeCompare(right.version),
+        )
+      : detectAvailableAdapters(root, adaptersInput);
   if (available.length === 0) {
     const detail = "no test runner adapter is available for this workspace";
     return {
@@ -303,13 +273,38 @@ export function selectTests(
       durationMs: elapsed(),
       filters: [],
       argvPlans: [],
+      recycleEligible: false,
     };
   }
 
   const normalizedChanged = normalizeChanged(root, changedFiles);
   let enumerated: Enumerated | undefined;
   const enumerate = (): Enumerated => {
-    if (enumerated === undefined) enumerated = enumerateAll(root, available);
+    if (enumerated === undefined) {
+      if (options.enumerated !== undefined) {
+        const unique = new Map<string, TestRef>();
+        for (const ref of options.enumerated.tests) {
+          if (!unique.has(ref.id)) unique.set(ref.id, ref);
+        }
+        enumerated = {
+          refs: [...unique.values()].sort(
+            (left, right) =>
+              left.adapter.localeCompare(right.adapter) ||
+              left.file.localeCompare(right.file) ||
+              left.name.localeCompare(right.name) ||
+              left.id.localeCompare(right.id),
+          ),
+          gaps: options.enumerated.gaps.map((gap) => ({
+            code: gap.code,
+            detail: gap.detail,
+            ...(gap.file === undefined ? {} : { file: gap.file }),
+          })),
+        };
+      } else {
+        const result = enumerateAdapters(root, available);
+        enumerated = { refs: result.tests, gaps: [...result.gaps] };
+      }
+    }
     return enumerated;
   };
 
@@ -324,7 +319,7 @@ export function selectTests(
       reasons.push({ code: "enumerate-incomplete", detail: current.gaps.map((gap) => gap.detail).join("; ") });
     }
     const bounded = applyBounds(current.refs, maxTests, reasons, completeness);
-    const targets = bounded.refs.map(toSelectionTarget);
+    const targets = bounded.refs.map((ref) => toSelectionTarget(ref));
     const plans = buildArgvPlans(root, targets, available);
     return {
       adapterId: adapterIdOf(available),
@@ -339,6 +334,7 @@ export function selectTests(
       durationMs: elapsed(),
       filters: plans.filters,
       argvPlans: plans.argvPlans,
+      recycleEligible: false,
     };
   }
 
@@ -457,8 +453,10 @@ export function selectTests(
 
   const bounded = applyBounds(selectedRefs, maxTests, dedupeReasons(reasons), completeness);
   const finalRefs = bounded.refs;
-  const targets = finalRefs.map(toSelectionTarget);
+  const uncertainById = new Map(data.tests.map((test) => [test.testId, test.uncertain === true]));
+  const targets = finalRefs.map((ref) => toSelectionTarget(ref, uncertainById.get(ref.id) === true));
   const plans = buildArgvPlans(root, targets, available);
+  const finalTruncated = truncated || bounded.truncated;
   return {
     adapterId: adapterIdOf(available),
     targets,
@@ -468,9 +466,10 @@ export function selectTests(
     completeness: bounded.completeness,
     gaps: dedupeGaps(gaps),
     status: "selected",
-    truncated: truncated || bounded.truncated,
+    truncated: finalTruncated,
     durationMs: elapsed(),
     filters: plans.filters,
     argvPlans: plans.argvPlans,
+    recycleEligible: !wholeSuite && !finalTruncated,
   };
 }

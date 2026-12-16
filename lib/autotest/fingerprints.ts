@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 import { isSha256Hex, sha256Hex } from "../storage/hash.ts";
 
@@ -19,9 +19,50 @@ export function digestContent(content: string | Uint8Array): string {
   return sha256Hex(typeof content === "string" ? new TextEncoder().encode(content) : content);
 }
 
-/** Reads a file's bytes and returns their SHA-256 digest. */
+interface HashStampEntry {
+  readonly stamp: string;
+  readonly hash: string;
+}
+
+const HASH_STAMP_CACHE = new Map<string, HashStampEntry>();
+const HASH_STAMP_LIMIT = 4_096;
+
+function fileStamp(filePath: string): string | undefined {
+  try {
+    const stat = statSync(filePath, { bigint: true });
+    return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Clears the in-memory mtime+size hash cache (tests and diagnostics). */
+export function clearFileHashCache(): void {
+  HASH_STAMP_CACHE.clear();
+}
+
+/**
+ * Reads a file's bytes and returns their SHA-256 digest. An unchanged
+ * mtime+size+inode stamp skips re-reading and re-hashing the file.
+ */
 export function digestFile(filePath: string): string {
-  return sha256Hex(readFileSync(filePath));
+  const before = fileStamp(filePath);
+  if (before !== undefined) {
+    const cached = HASH_STAMP_CACHE.get(filePath);
+    if (cached !== undefined && cached.stamp === before) return cached.hash;
+  }
+  const hash = sha256Hex(readFileSync(filePath));
+  if (before !== undefined) {
+    const after = fileStamp(filePath);
+    if (after === before) {
+      if (HASH_STAMP_CACHE.size >= HASH_STAMP_LIMIT) {
+        const oldest = HASH_STAMP_CACHE.keys().next().value;
+        if (oldest !== undefined) HASH_STAMP_CACHE.delete(oldest);
+      }
+      HASH_STAMP_CACHE.set(filePath, { stamp: before, hash });
+    }
+  }
+  return hash;
 }
 
 function normalizeEntryPath(rawPath: string): string {

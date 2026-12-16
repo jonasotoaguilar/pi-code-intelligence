@@ -11,15 +11,20 @@ import {
   type ParsedTestRecord,
   type TestRef,
 } from "./adapters/index.ts";
+import {
+  analyzeWorkspace,
+  collectAdapterFingerprintInputs,
+  configFingerprintFromInputs,
+  detectAvailableAdapters,
+} from "./analysis.ts";
 import { normalizeAdapterVariant } from "./bash-command.ts";
 import {
   captureEnvFingerprint,
-  digestFile,
   digestFileSet,
   type FileDigestEntry,
 } from "./fingerprints.ts";
 import { ensureTestMap, type TestMapBuildReport } from "./graph/map.ts";
-import type { TestMapSnapshot } from "./graph/types.ts";
+import type { TestMapTestRecord } from "./graph/types.ts";
 import { canonicalWorkspaceRoot, confineWorkspacePath } from "./paths.ts";
 import { buildResultInputsForTargets, safeTestFileDigest, type ResultTarget } from "./result-mapping.ts";
 import { buildTargetArgvPlans, selectTests, type SelectionTarget, type TargetArgvPlan } from "./selection.ts";
@@ -174,15 +179,7 @@ export function workspaceForCwd(cwd: string | undefined): WorkspaceRef | undefin
 }
 
 export function activeTestAdapters(root: string, adapters: readonly Adapter[]): Adapter[] {
-  const active: Adapter[] = [];
-  for (const adapter of adapters) {
-    try {
-      if (adapter.detect({ root }).status === "available") active.push(adapter);
-    } catch {
-      // Detection failures make the adapter unavailable; execution fails open without one.
-    }
-  }
-  return active.sort((left, right) => left.id.localeCompare(right.id) || left.version.localeCompare(right.version));
+  return detectAvailableAdapters(root, adapters);
 }
 
 function enumerateRefs(root: string, adapters: readonly Adapter[]): TestRef[] {
@@ -218,33 +215,13 @@ function toSelectionTarget(ref: TestRef): SelectionTarget {
     ...(ref.symbol === undefined ? {} : { symbol: ref.symbol }),
     kind: ref.kind,
     granularity: ref.granularity,
+    uncertain: false,
   };
 }
 
 export function computeAdapterConfigFingerprint(root: string, adapters: readonly Adapter[]): string {
-  const entries = new Map<string, string>();
-  for (const adapter of adapters) {
-    let inputs: readonly { readonly path: string; readonly role: string }[] = [];
-    try {
-      inputs = adapter.fingerprintInputs({ root });
-    } catch {
-      inputs = [];
-    }
-    for (const input of inputs) {
-      const confined = confineWorkspacePath(root, input.path);
-      if (confined.status !== "accepted" || entries.has(confined.relativePath)) continue;
-      try {
-        entries.set(confined.relativePath, digestFile(confined.absolutePath));
-      } catch {
-        // A missing config input is simply not in the fingerprint.
-      }
-    }
-  }
-  const files: FileDigestEntry[] = [...entries.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([path, contentHash]) => ({ path, contentHash }));
   try {
-    return digestFileSet(files);
+    return configFingerprintFromInputs(collectAdapterFingerprintInputs(root, adapters));
   } catch {
     return digestFileSet([]);
   }
@@ -384,14 +361,18 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
     if (changed.length === 0) return { status: "unchanged", reason: "invalid-path" };
     if (signalAborted()) return { status: "unchanged", reason: "runner-cancelled" };
 
-    const active = activeTestAdapters(canonicalRoot, adapters);
+    const envFingerprint = captureEnvFingerprint(input.env === undefined ? {} : { env: input.env });
+    const analysis = analyzeWorkspace(canonicalRoot, adapters, {
+      changedFiles: changed,
+      envFingerprint,
+    });
+    const active = [...analysis.activeAdapters];
     if (active.length === 0) return { status: "unchanged", reason: "no-adapters" };
 
-    const refs = enumerateRefs(canonicalRoot, active);
+    const refs = analysis.enumeration.tests.length > 0 ? [...analysis.enumeration.tests] : enumerateRefs(canonicalRoot, active);
     const testFiles = new Set(refs.map((ref) => ref.file));
     const testChanged = changed.every((file) => testFiles.has(file));
-    const envFingerprint = captureEnvFingerprint(input.env === undefined ? {} : { env: input.env });
-    const configFingerprint = computeAdapterConfigFingerprint(canonicalRoot, active);
+    const configFingerprint = analysis.configFingerprint;
 
     let targets: SelectionTarget[];
     let filtered: boolean;
@@ -414,6 +395,9 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
           envFingerprint,
           now,
           timeoutMs: Math.max(1, Math.min(mapTimeoutMs, remainingForMap)),
+          detectedAdapters: active,
+          enumerated: analysis.enumeration,
+          fingerprintInputs: analysis.fingerprintInputs,
         });
         void mapResult;
       } catch {
@@ -424,6 +408,8 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       const selection = selectTests(workspace, changed, {
         store: input.store,
         adapters: active,
+        detectedAdapters: active,
+        enumerated: analysis.enumeration,
         envFingerprint,
         now,
         timeoutMs: Math.max(1, Math.min(selectionTimeoutMs, remainingForSelection)),
@@ -434,14 +420,7 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       targets = [...selection.targets];
       filtered = selection.filtered;
       filterMode = selection.wholeSuite ? "whole-suite" : "selected";
-      recycleEligible =
-        selection.status === "selected" &&
-        selection.wholeSuite === false &&
-        selection.filtered === true &&
-        selection.completeness === "complete" &&
-        selection.truncated === false &&
-        selection.gaps.length === 0 &&
-        selection.reasons.length === 0;
+      recycleEligible = selection.status === "selected" && selection.recycleEligible;
     }
 
     const initialPlans = buildTargetArgvPlans(canonicalRoot, targets, active);
@@ -454,7 +433,7 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       readonly dependencyDigest: string;
       readonly dependencies?: readonly FileDigestEntry[];
     }
-    let recycleSnapshot: TestMapSnapshot | undefined;
+    let mapRecordsById = new Map<string, TestMapTestRecord>();
     let recycledEntries: RecycledEntry[] = [];
     let remainingTargets: SelectionTarget[] = [...targets];
     let runPlans: TargetArgvPlan[] = initialPlans;
@@ -463,81 +442,91 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       const recycleStarted = now();
       const recycleDeadline = recycleStarted + AUTOTEST_RECYCLE_QUERY_BUDGET_MS;
       const withinBudget = (): boolean => now() <= recycleDeadline && now() < deadlineAt;
-      const snapshotResult = input.store.readTestMapSnapshot({ workspaceId: workspace.id });
+      const metadataResult = input.store.readTestMapMetadata({ workspaceId: workspace.id });
       if (
         withinBudget() &&
-        snapshotResult.status === "found" &&
-        snapshotResult.value.metadata.complete === true &&
-        (snapshotResult.value.metadata.envFingerprint === undefined ||
-          snapshotResult.value.metadata.envFingerprint === envFingerprint)
+        metadataResult.status === "found" &&
+        metadataResult.value !== undefined &&
+        metadataResult.value.complete === true &&
+        (metadataResult.value.envFingerprint === undefined ||
+          metadataResult.value.envFingerprint === envFingerprint)
       ) {
-        const snapshot = snapshotResult.value;
-        const byAdapter = new Map<string, SelectionTarget[]>();
-        for (const target of targets) {
-          const list = byAdapter.get(target.adapterId) ?? [];
-          list.push(target);
-          byAdapter.set(target.adapterId, list);
-        }
-        const plannedById = new Map<string, RecycledEntry>();
-        let budgetExceeded = false;
-        for (const [adapterId, groupTargets] of [...byAdapter.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-          if (!withinBudget()) {
-            budgetExceeded = true;
-            break;
+        // Bounded targeted read: only the selected tests' map records/dependencies are loaded,
+        // never a full snapshot of every file/edge/gap/test.
+        const recordsResult = withinBudget()
+          ? input.store.readTestMapTestRecords({
+              workspaceId: workspace.id,
+              testIds: targets.map((target) => target.testId),
+              limit: Math.max(1, targets.length),
+            })
+          : undefined;
+        if (withinBudget() && recordsResult !== undefined && recordsResult.status === "found") {
+          mapRecordsById = new Map(recordsResult.value.map((record) => [record.testId, record]));
+          const byAdapter = new Map<string, SelectionTarget[]>();
+          for (const target of targets) {
+            const list = byAdapter.get(target.adapterId) ?? [];
+            list.push(target);
+            byAdapter.set(target.adapterId, list);
           }
-          const adapter = active.find((candidate) => candidate.id === adapterId);
-          const planEntry = initialPlans.find((candidate) => candidate.adapterId === adapterId);
-          if (adapter === undefined || planEntry === undefined) continue;
-          const variant = normalizeAdapterVariant(adapterId, [planEntry.plan.command, ...planEntry.plan.args]);
-          if (variant === undefined) continue;
-          const prepared: RecycledEntry[] = [];
-          for (const target of groupTargets) {
-            const mapRecord = snapshot.tests.find(
-              (test) => test.testId === target.testId && test.file === target.file && test.name === target.name,
-            );
-            if (mapRecord === undefined) continue;
-            const safe = safeTestFileDigest(canonicalRoot, target.file);
-            if (!safe.validPath) continue;
-            prepared.push({
-              target,
-              file: safe.path,
-              testFileDigest: safe.digest,
-              dependencyDigest: mapRecord.dependencyDigest,
-              ...(mapRecord.dependencies.length === 0 ? {} : { dependencies: mapRecord.dependencies }),
+          const plannedById = new Map<string, RecycledEntry>();
+          let budgetExceeded = false;
+          for (const [adapterId, groupTargets] of [...byAdapter.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+            if (!withinBudget()) {
+              budgetExceeded = true;
+              break;
+            }
+            const adapter = active.find((candidate) => candidate.id === adapterId);
+            const planEntry = initialPlans.find((candidate) => candidate.adapterId === adapterId);
+            if (adapter === undefined || planEntry === undefined) continue;
+            const variant = normalizeAdapterVariant(adapterId, [planEntry.plan.command, ...planEntry.plan.args]);
+            if (variant === undefined) continue;
+            const prepared: RecycledEntry[] = [];
+            for (const target of groupTargets) {
+              if (target.uncertain === true) continue;
+              const mapRecord = mapRecordsById.get(target.testId);
+              if (mapRecord === undefined || mapRecord.file !== target.file || mapRecord.name !== target.name) continue;
+              if (mapRecord.uncertain === true) continue;
+              const safe = safeTestFileDigest(canonicalRoot, target.file);
+              if (!safe.validPath) continue;
+              prepared.push({
+                target,
+                file: safe.path,
+                testFileDigest: safe.digest,
+                dependencyDigest: mapRecord.dependencyDigest,
+                ...(mapRecord.dependencies.length === 0 ? {} : { dependencies: mapRecord.dependencies }),
+              });
+            }
+            if (prepared.length === 0) continue;
+            const query = input.store.queryRecyclablePlan({
+              workspaceId: workspace.id,
+              envFingerprint,
+              configFingerprint,
+              runner: { runner: adapter.id, adapterVersion: adapter.version, command: variant, filter: null },
+              tests: prepared.map((entry) => ({
+                testId: entry.target.testId,
+                file: entry.file,
+                name: entry.target.name,
+                ...(entry.target.symbol === undefined || entry.target.symbol === null ? {} : { symbol: entry.target.symbol }),
+                kind: entry.target.kind,
+                testFileDigest: entry.testFileDigest,
+                dependencyDigest: entry.dependencyDigest,
+                uncertain: entry.target.uncertain,
+              })),
             });
+            if (query.status !== "found") continue;
+            for (const entry of prepared) {
+              const decision = query.value.entries.find((candidate) => candidate.testId === entry.target.testId);
+              if (decision?.recyclable === true) plannedById.set(entry.target.testId, entry);
+            }
           }
-          if (prepared.length === 0) continue;
-          const query = input.store.queryRecyclablePlan({
-            workspaceId: workspace.id,
-            envFingerprint,
-            configFingerprint,
-            runner: { runner: adapter.id, adapterVersion: adapter.version, command: variant, filter: null },
-            tests: prepared.map((entry) => ({
-              testId: entry.target.testId,
-              file: entry.file,
-              name: entry.target.name,
-              ...(entry.target.symbol === undefined || entry.target.symbol === null ? {} : { symbol: entry.target.symbol }),
-              kind: entry.target.kind,
-              testFileDigest: entry.testFileDigest,
-              dependencyDigest: entry.dependencyDigest,
-            })),
-          });
-          if (query.status !== "found") continue;
-          for (const entry of prepared) {
-            const decision = query.value.entries.find((candidate) => candidate.testId === entry.target.testId);
-            if (decision?.recyclable === true) plannedById.set(entry.target.testId, entry);
+          if (!budgetExceeded && withinBudget() && plannedById.size > 0) {
+            recycledEntries = targets
+              .filter((target) => plannedById.has(target.testId))
+              .map((target) => plannedById.get(target.testId) as RecycledEntry);
+            remainingTargets = targets.filter((target) => !plannedById.has(target.testId));
+            runPlans = buildTargetArgvPlans(canonicalRoot, remainingTargets, active);
           }
         }
-        if (!budgetExceeded && withinBudget() && plannedById.size > 0) {
-          recycledEntries = targets
-            .filter((target) => plannedById.has(target.testId))
-            .map((target) => plannedById.get(target.testId) as RecycledEntry);
-          remainingTargets = targets.filter((target) => !plannedById.has(target.testId));
-          runPlans = buildTargetArgvPlans(canonicalRoot, remainingTargets, active);
-          recycleSnapshot = snapshot;
-        }
-      } else {
-        recycleSnapshot = snapshotResult.status === "found" ? snapshotResult.value : undefined;
       }
     }
 
@@ -675,9 +664,9 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
     const runId = recordedRun.value.runId;
 
     const freshTargets: ResultTarget[] = remainingTargets.map((target) => {
-      const mapRecord = recycleSnapshot?.tests.find(
-        (test) => test.testId === target.testId && test.file === target.file && test.name === target.name,
-      );
+      const candidate = mapRecordsById.get(target.testId);
+      const mapRecord =
+        candidate !== undefined && candidate.file === target.file && candidate.name === target.name ? candidate : undefined;
       return {
         testId: target.testId,
         adapterId: target.adapterId,

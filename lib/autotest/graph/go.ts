@@ -8,13 +8,24 @@ function packageDirOf(file: string): string {
   return dir === "." ? "" : dir;
 }
 
-function parseGoModule(view: WorkspaceView): string | undefined {
-  if (!view.hasFile("go.mod")) return undefined;
-  const loaded = view.readText("go.mod");
-  if (loaded.text === undefined) return undefined;
-  const match = /^\s*module\s+(?:"([^"]+)"|([^\s]+))/m.exec(loaded.text);
-  if (match === null) return undefined;
-  return (match[1] ?? match[2] ?? "").trim();
+function parseGoModule(view: WorkspaceView, file: string): string | undefined {
+  // Resolve the nearest ancestor go.mod (nested Go modules are valid workspaces), then fall
+  // back to the workspace root. Only a missing module directive is a workspace-level gap.
+  let dir = posix.dirname(file);
+  if (dir === ".") dir = "";
+  for (;;) {
+    const candidate = dir.length === 0 ? "go.mod" : `${dir}/go.mod`;
+    if (view.hasFile(candidate)) {
+      const loaded = view.readText(candidate);
+      if (loaded.text === undefined) return undefined;
+      const match = /^\s*module\s+(?:"([^"]+)"|([^\s]+))/m.exec(loaded.text);
+      if (match === null) return undefined;
+      return (match[1] ?? match[2] ?? "").trim();
+    }
+    if (dir.length === 0) return undefined;
+    const parent = posix.dirname(dir);
+    dir = parent === "." ? "" : parent;
+  }
 }
 
 interface ParsedGoImports {
@@ -65,7 +76,7 @@ export function extractGoFromView(view: WorkspaceView, file: string): FileDepend
       gaps: loaded.gap === undefined ? [] : [loaded.gap],
     };
   }
-  const modulePath = parseGoModule(view);
+  const modulePath = parseGoModule(view, file);
   const gaps: GraphGap[] = [];
   const dependencies: string[] = [];
   const externalImports: string[] = [];

@@ -89,6 +89,7 @@ function skip(reason: AutoTestFailureReason): AutoTestMutationResult {
 
 export function createAutoTestController(deps: AutoTestControllerDeps): AutoTestController {
   let queue: Promise<void> = Promise.resolve();
+  const sharedAdapters = deps.adapters ?? createDefaultAdapters();
 
   function serialized<T>(task: () => Promise<T>): Promise<T> {
     const next = queue.then(task, task);
@@ -115,7 +116,7 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
         trigger: request.trigger,
         toolCallId: request.toolCallId,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
-        ...(deps.adapters === undefined ? {} : { adapters: deps.adapters }),
+        adapters: sharedAdapters,
         ...(deps.runner === undefined ? {} : { runner: deps.runner }),
         ...(deps.now === undefined ? {} : { now: deps.now }),
         ...(deps.env === undefined ? {} : { env: deps.env }),
@@ -149,10 +150,10 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
       if (workspace === undefined) return { status: "skipped", reason: "no-workspace" };
       // A complete bash run can only seed recyclable passes against a complete map. Build the
       // map once when it is missing (bounded); direct observation without a map stays non-seeding.
-      const snapshot = store.readTestMapSnapshot({ workspaceId: workspace.id });
-      if (snapshot.status !== "found") {
+      const metadata = store.readTestMapMetadata({ workspaceId: workspace.id });
+      if (metadata.status !== "found" || metadata.value === undefined) {
         try {
-          const adapters = deps.adapters ?? createDefaultAdapters();
+          const adapters = sharedAdapters;
           const active = activeTestAdapters(workspace.root, adapters);
           if (active.length > 0) {
             const ensureMap = deps.ensureMap ?? ensureTestMap;
@@ -175,7 +176,7 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
         output: request.output,
         outputComplete: request.outputComplete,
         ...(request.exitCode === undefined ? {} : { exitCode: request.exitCode }),
-        ...(deps.adapters === undefined ? {} : { adapters: deps.adapters }),
+        adapters: sharedAdapters,
         ...(deps.now === undefined ? {} : { now: deps.now }),
         ...(deps.env === undefined ? {} : { env: deps.env }),
       });

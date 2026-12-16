@@ -85,11 +85,11 @@
     {
       "id": "rust-dynamic",
       "category": "dynamic",
-      "description": "An unresolved module declaration makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": ["src/dynamic_gap.rs", "src/math.rs"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["map-incomplete"],
+        "selectionMode": "filtered",
+        "reasonCodes": ["rust-module-unresolved"],
         "gapCodes": ["rust-module-unresolved"],
         "oracleFailing": ["math::tests::math_direct"]
       },

@@ -89,14 +89,20 @@ export function observeBashTestRun(input: BashTestObservationInput): BashTestObs
       active.length > 0 ? active : adapters,
     );
 
-    const snapshotResult = input.store.readTestMapSnapshot({ workspaceId: workspace.id });
-    const snapshot = snapshotResult.status === "found" ? snapshotResult.value : undefined;
+    const metadataResult = input.store.readTestMapMetadata({ workspaceId: workspace.id });
+    const metadata = metadataResult.status === "found" ? metadataResult.value : undefined;
     const mapUsable =
-      snapshot !== undefined &&
-      snapshot.metadata.complete === true &&
-      (snapshot.metadata.envFingerprint === undefined ||
-        snapshot.metadata.envFingerprint === envFingerprint);
-    const mapTargets = snapshot?.tests ?? [];
+      metadata !== undefined &&
+      metadata.complete === true &&
+      (metadata.envFingerprint === undefined || metadata.envFingerprint === envFingerprint);
+    const recordsResult =
+      mapUsable && input.store.readTestMapTestRecords !== undefined
+        ? input.store.readTestMapTestRecords({ workspaceId: workspace.id })
+        : undefined;
+    const mapTargets = recordsResult !== undefined && recordsResult.status === "found" ? recordsResult.value : [];
+    const uncertainTargetIds = new Set(
+      mapTargets.filter((target) => target.uncertain === true).map((target) => target.testId),
+    );
 
     const nodeCompleteFiles =
       adapter.id === "node-test" &&
@@ -164,7 +170,11 @@ export function observeBashTestRun(input: BashTestObservationInput): BashTestObs
       allParsedMapped = built.mappedParsedCount === parsed.tests.length;
       const adapterTargets = mapTargets.filter((target) => target.adapterId === adapter.id);
       const mappedIds = new Set(built.mappedTargetIds);
-      coveredMapAdapterTargets = adapterTargets.every((target) => mappedIds.has(target.testId));
+      // Only known-clean closures may seed a recyclable PASS; uncertain closures are skipped
+      // (non-pass observations for them are still kept so an older PASS can never recycle).
+      coveredMapAdapterTargets = adapterTargets
+        .filter((target) => !uncertainTargetIds.has(target.testId))
+        .every((target) => mappedIds.has(target.testId));
       // A non-pass result that could not be attributed to one file must still invalidate every
       // candidate target for this adapter, so an older complete PASS can never be recycled over it.
       const severity: Readonly<Record<TestOutcome, number>> = { pass: 0, skip: 1, flaky: 2, error: 3, fail: 4 };
@@ -192,7 +202,9 @@ export function observeBashTestRun(input: BashTestObservationInput): BashTestObs
           });
         }
       }
-      resultInputs = inputs;
+      resultInputs = inputs.filter(
+        (input) => !(uncertainTargetIds.has(input.testId) && input.outcome === "pass"),
+      );
     }
 
     const mapMatchedAll = mapUsable && allParsedMapped && coveredMapAdapterTargets;

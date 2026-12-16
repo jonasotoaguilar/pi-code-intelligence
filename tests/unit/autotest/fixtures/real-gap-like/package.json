@@ -1,0 +1,5 @@
+{
+  "name": "real-gap-like-fixture",
+  "private": true,
+  "scripts": { "test": "node --test" }
+}
