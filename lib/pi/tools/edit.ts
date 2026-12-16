@@ -36,6 +36,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 
+import { appendSummaryToResult } from "../hooks/auto-test.ts";
 import { cwdOf } from "./session-context.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
@@ -217,6 +218,15 @@ export interface EditBatchDetails {
 
 export type EditReplacementDetails = EditToolDetails | EditBatchDetails | undefined;
 
+/** What the owned edit reports to the auto-test hook after a successful change. */
+export interface EditAutoTestRequest {
+  readonly changedFiles: readonly string[];
+  readonly cwd?: string;
+  readonly toolCallId: string;
+  readonly trigger: "edit";
+  readonly signal?: AbortSignal;
+}
+
 export interface EditReplacementDeps {
   /**
    * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
@@ -224,6 +234,55 @@ export interface EditReplacementDeps {
    * and therefore that its per-file mutation queue serialises them.
    */
   editDefinition?(cwd: string): NativeEditDefinition;
+  /**
+   * Auto-test hook (T4). Absent or disabled, every result is the host's own byte for byte; when it
+   * completes with a summary, one deterministic line is appended after the host's content while
+   * `details`, `structuredContent` and `isError` stay untouched.
+   */
+  autoTest?(request: EditAutoTestRequest): Promise<string | undefined>;
+}
+
+function changedFilesFromSingleEdit(params: EditReplacementInput, result: Record<string, unknown>): string[] {
+  if (typeof params.path !== "string" || params.path.length === 0) return [];
+  if (result["isError"] === true) return [];
+  if (
+    Array.isArray(params.edits) &&
+    params.edits.length > 0 &&
+    params.edits.every((edit) => edit.oldText === edit.newText)
+  ) {
+    return [];
+  }
+  const details = result["details"];
+  if (typeof details === "object" && details !== null) {
+    const record = details as Record<string, unknown>;
+    if (record["changed"] === false) return [];
+    if (typeof record["patch"] === "string" && record["patch"].trim() === "") return [];
+    if (typeof record["diff"] === "string" && record["diff"].trim() === "") return [];
+  }
+  return [params.path];
+}
+
+async function autoTestSummaryFor(
+  deps: EditReplacementDeps,
+  changedFiles: readonly string[],
+  cwd: string | undefined,
+  toolCallId: string,
+  signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+  if (deps.autoTest === undefined || changedFiles.length === 0 || signal?.aborted === true) return undefined;
+  try {
+    const summary = await deps.autoTest({
+      changedFiles,
+      ...(cwd === undefined ? {} : { cwd }),
+      toolCallId,
+      trigger: "edit",
+      ...(signal === undefined ? {} : { signal }),
+    });
+    return typeof summary === "string" && summary.length > 0 ? summary : undefined;
+  } catch {
+    // Auto-test is fail-open: an error never costs the host result.
+    return undefined;
+  }
 }
 
 type EditExecute = NonNullable<
@@ -365,13 +424,23 @@ export function createEditReplacementTool(
     const definition = definitionFor(deps, ctx);
     if (batch === undefined) {
       // The host's own call: its validation, its queue, its errors and its result object.
-      return (await definition.execute(
+      const result = (await definition.execute(
         toolCallId,
         nativeInput(path ?? "", params.edits),
         signal,
         onUpdate,
         ctx,
       )) as EditExecuteResult;
+      if (result === undefined || result === null || typeof result !== "object") return result;
+      const summary = await autoTestSummaryFor(
+        deps,
+        changedFilesFromSingleEdit(params, result as unknown as Record<string, unknown>),
+        cwdOf(ctx),
+        toolCallId,
+        signal,
+      );
+      if (summary === undefined) return result;
+      return appendSummaryToResult(result as unknown as Record<string, unknown>, summary) as unknown as EditExecuteResult;
     }
     if (batch.length === 0) {
       throw new Error(EDIT_BATCH_EMPTY_MESSAGE);
@@ -409,12 +478,20 @@ export function createEditReplacementTool(
       blocks.push(editBatchPartialNotice(edited, failed));
     }
     const text = blocks.join("\n");
-    return {
+    const result: Record<string, unknown> = {
       content: [{ type: "text" as const, text }],
       details: { files, edited, failed },
       // A partial batch is a failure of the call, reported without losing what it did change.
       ...(failed > 0 ? { isError: true } : {}),
     };
+    const summary = await autoTestSummaryFor(
+      deps,
+      files.filter((file) => file.status === "edited").map((file) => file.path),
+      cwdOf(ctx),
+      toolCallId,
+      signal,
+    );
+    return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
   };
 
   const definition = {

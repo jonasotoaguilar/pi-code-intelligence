@@ -148,19 +148,29 @@ function goPackage(file: string): string {
   return dir === "." ? "." : `./${dir}`;
 }
 
-function buildArgvPlans(
+export interface TargetArgvPlan {
+  readonly adapterId: string;
+  readonly adapter: Adapter;
+  readonly selection: TestSelection;
+  readonly plan: ArgvPlan;
+}
+
+/**
+ * Builds deterministic adapter argv plans for an explicit target list. Shared by the selection
+ * engine and the hook executor so both invoke a runner with the same argv and ordering.
+ */
+export function buildTargetArgvPlans(
   root: string,
   targets: readonly SelectionTarget[],
   adapters: readonly Adapter[],
-): { readonly filters: AdapterSelectionFilter[]; readonly argvPlans: ArgvPlan[] } {
+): TargetArgvPlan[] {
   const byAdapter = new Map<string, SelectionTarget[]>();
   for (const target of targets) {
     const list = byAdapter.get(target.adapterId) ?? [];
     list.push(target);
     byAdapter.set(target.adapterId, list);
   }
-  const filters: AdapterSelectionFilter[] = [];
-  const argvPlans: ArgvPlan[] = [];
+  const result: TargetArgvPlan[] = [];
   for (const [adapterId, list] of [...byAdapter.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     const adapter = adapters.find((candidate) => candidate.id === adapterId);
     if (adapter === undefined) continue;
@@ -175,14 +185,25 @@ function buildArgvPlans(
     } else {
       selection = { root, files };
     }
-    filters.push({ adapterId, selection });
     try {
-      argvPlans.push(adapter.argv(selection));
+      result.push({ adapterId, adapter, selection, plan: adapter.argv(selection) });
     } catch {
       // A runner that cannot build argv is reported by the callback's fallback path.
     }
   }
-  return { filters, argvPlans };
+  return result;
+}
+
+function buildArgvPlans(
+  root: string,
+  targets: readonly SelectionTarget[],
+  adapters: readonly Adapter[],
+): { readonly filters: AdapterSelectionFilter[]; readonly argvPlans: ArgvPlan[] } {
+  const plans = buildTargetArgvPlans(root, targets, adapters);
+  return {
+    filters: plans.map((entry) => ({ adapterId: entry.adapterId, selection: entry.selection })),
+    argvPlans: plans.map((entry) => entry.plan),
+  };
 }
 
 function adapterIdOf(adapters: readonly Adapter[]): string | null {

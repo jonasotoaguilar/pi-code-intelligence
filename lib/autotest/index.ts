@@ -6,3 +6,4 @@ export * from "./store.ts";
 export * from "./adapters/index.ts";
 export * from "./graph/index.ts";
 export * from "./selection.ts";
+export * from "./execution.ts";

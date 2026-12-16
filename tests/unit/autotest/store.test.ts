@@ -177,6 +177,7 @@ describe("autotest store path and schema", () => {
       "map_metadata",
       "map_test_dependencies",
       "map_tests",
+      "run_details",
       "runs",
       "schema_meta",
       "test_results",

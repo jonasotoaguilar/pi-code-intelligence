@@ -557,3 +557,103 @@ export type RecallResult = Static<typeof RecallResultSchema>;
  */
 export const RECALL_NOTE =
   "A recall read is not evidence that the current filesystem, files or test results are unchanged; nothing was re-executed.";
+
+/* -------------------------------------------------------------------------- */
+/* test_evidence: stored auto-test run detail (T4, S3, A6)                    */
+/* -------------------------------------------------------------------------- */
+
+export const TEST_EVIDENCE_TOOL_NAME = "test_evidence";
+
+/** TOOL_CONTRACTS §2 style: a stored read of run output, never a rerun. */
+export const TEST_EVIDENCE_TOOL_DESCRIPTION =
+  "Read the stored output of an auto-test run by its detail ref (for example AT-12) without rerunning any tests. Supports bounded line paging.";
+
+/** Detail refs are derived from the durable run id, so the same run always has the same ref. */
+export const TEST_EVIDENCE_REF_PREFIX = "AT-";
+export const TEST_EVIDENCE_REF_PATTERN = "^AT-[1-9][0-9]{0,9}$";
+
+export function testEvidenceRef(runId: number): string {
+  if (!Number.isInteger(runId) || runId < 1) {
+    throw new Error("a test evidence ref requires a positive integer run id");
+  }
+  return `${TEST_EVIDENCE_REF_PREFIX}${String(runId)}`;
+}
+
+export function parseTestEvidenceRef(ref: string): number | undefined {
+  if (typeof ref !== "string" || !new RegExp(TEST_EVIDENCE_REF_PATTERN).test(ref)) {
+    return undefined;
+  }
+  const runId = Number(ref.slice(TEST_EVIDENCE_REF_PREFIX.length));
+  return Number.isSafeInteger(runId) && runId >= 1 ? runId : undefined;
+}
+
+export const TestEvidenceInputSchema = Type.Object(
+  {
+    ref: Type.String({
+      minLength: 1,
+      maxLength: 32,
+      description: "Detail ref printed in an auto-test summary, for example AT-12.",
+    }),
+    offset: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_000 })),
+  },
+  strict,
+);
+export type TestEvidenceInput = Static<typeof TestEvidenceInputSchema>;
+
+export const TEST_EVIDENCE_STATUSES = ["found", "partial", "not-found", "unavailable"] as const;
+
+export const TestEvidenceRecordSchema = Type.Object(
+  {
+    ref: nonEmpty,
+    runId: Type.Integer({ minimum: 1 }),
+    command: nonEmpty,
+    runner: nonEmpty,
+    adapterVersion: nonEmpty,
+    complete: Type.Boolean(),
+    filtered: Type.Boolean(),
+    exitCode: Type.Optional(Type.Integer()),
+    recordedAt: Type.Integer(),
+    truncated: Type.Boolean(),
+    reason: Type.Optional(nonEmpty),
+  },
+  strict,
+);
+export type TestEvidenceRecord = Static<typeof TestEvidenceRecordSchema>;
+
+export const TestEvidencePageSchema = Type.Object(
+  {
+    offset: Type.Integer({ minimum: 1 }),
+    limit: Type.Integer({ minimum: 1 }),
+    returned: Type.Integer({ minimum: 0 }),
+    totalLines: Type.Integer({ minimum: 0 }),
+    totalBytes: Type.Integer({ minimum: 0 }),
+    omittedBefore: Type.Optional(RecallRangeSchema),
+    omittedAfter: Type.Optional(RecallRangeSchema),
+    omittedLines: Type.Integer({ minimum: 0 }),
+    omittedBytes: Type.Integer({ minimum: 0 }),
+    limitedByBytes: Type.Optional(Type.Boolean()),
+  },
+  strict,
+);
+export type TestEvidencePage = Static<typeof TestEvidencePageSchema>;
+
+const evidenceFoundFields = {
+  ref: nonEmpty,
+  runId: Type.Integer({ minimum: 1 }),
+  record: TestEvidenceRecordSchema,
+  page: TestEvidencePageSchema,
+  lines: Type.Array(RecallLineSchema),
+  note: nonEmpty,
+} as const;
+
+export const TestEvidenceResultSchema = Type.Union([
+  Type.Object({ status: Type.Literal("found"), ...evidenceFoundFields }, strict),
+  Type.Object({ status: Type.Literal("partial"), ...evidenceFoundFields }, strict),
+  Type.Object({ status: Type.Literal("not-found"), ref: Type.String(), message: nonEmpty, note: nonEmpty }, strict),
+  Type.Object({ status: Type.Literal("unavailable"), ref: Type.String(), message: nonEmpty, note: nonEmpty }, strict),
+]);
+export type TestEvidenceResult = Static<typeof TestEvidenceResultSchema>;
+
+export const TEST_EVIDENCE_NOTE =
+  "Test evidence is stored output from an earlier run; nothing was re-executed and it is not evidence about the current workspace.";

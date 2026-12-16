@@ -34,7 +34,7 @@ import type {
  * workspace root, every query is parameterized, and no shell is ever started.
  */
 
-export const AUTOTEST_SCHEMA_VERSION = 2;
+export const AUTOTEST_SCHEMA_VERSION = 3;
 
 const EXPECTED_TABLES = [
   "config_fingerprints",
@@ -47,6 +47,7 @@ const EXPECTED_TABLES = [
   "map_metadata",
   "map_test_dependencies",
   "map_tests",
+  "run_details",
   "runs",
   "schema_meta",
   "test_results",
@@ -137,6 +138,17 @@ CREATE TABLE test_results (
 );
 CREATE INDEX test_results_latest ON test_results (workspace_id, test_id, run_id DESC, result_id DESC);
 CREATE INDEX test_results_recent ON test_results (workspace_id, result_id DESC);
+CREATE TABLE run_details (
+  run_id INTEGER NOT NULL PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  output TEXT NOT NULL,
+  truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+  reason TEXT,
+  recorded_at INTEGER NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE INDEX run_details_workspace ON run_details (workspace_id, run_id);
 CREATE TABLE map_metadata (
   workspace_id TEXT NOT NULL PRIMARY KEY,
   adapter_set TEXT NOT NULL,
@@ -310,11 +322,39 @@ export interface RecentTestResult {
   readonly recordedAt: number;
 }
 
+export interface RecordRunDetailInput {
+  readonly runId: number;
+  readonly workspaceId: string;
+  readonly output: string;
+  readonly truncated?: boolean;
+  readonly reason?: string;
+}
+
+export interface RunDetailRecord {
+  readonly runId: number;
+  readonly workspaceId: string;
+  readonly command: string;
+  readonly runner: string;
+  readonly adapterVersion: string;
+  readonly complete: boolean;
+  readonly filtered: boolean;
+  readonly exitCode: number | null;
+  readonly output: string;
+  readonly truncated: boolean;
+  readonly reason?: string;
+  readonly recordedAt: number;
+}
+
 export interface AutotestStore {
   readonly databasePath: string;
   readonly schemaVersion: number;
   recordRun(input: RecordRunInput): StoreResult<{ readonly runId: number }>;
   recordTestResults(runId: number, results: readonly TestResultInput[]): StoreResult<{ readonly recorded: number }>;
+  recordRunDetail(input: RecordRunDetailInput): StoreResult<{ readonly runId: number; readonly recorded: boolean }>;
+  readRunDetail(query: {
+    readonly workspaceId: string;
+    readonly runId: number;
+  }): StoreResult<RunDetailRecord>;
   queryRecyclablePlan(query: RecyclablePlanQuery): StoreResult<RecyclablePlan>;
   listRecentResults(query: RecentResultsQuery): StoreResult<readonly RecentTestResult[]>;
   readTestMapMetadata(query: { readonly workspaceId: string }): StoreResult<TestMapMetadata | undefined>;
@@ -1116,6 +1156,114 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
         };
       });
       return { status: "found", value: results };
+    },
+
+    recordRunDetail(input: RecordRunDetailInput): StoreResult<{ readonly runId: number; readonly recorded: boolean }> {
+      if (!isRecord(input)) return { status: "invalid", reason: "run detail input must be an object" };
+      if (!isInteger(input.runId) || input.runId < 1) {
+        return { status: "invalid", reason: "runId must be a positive integer" };
+      }
+      if (!isNonEmptyString(input.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      if (typeof input.output !== "string") {
+        return { status: "invalid", reason: "output must be a string" };
+      }
+      if (input.truncated !== undefined && typeof input.truncated !== "boolean") {
+        return { status: "invalid", reason: "truncated must be a boolean" };
+      }
+      const reason = input.reason;
+      if (reason !== undefined && (typeof reason !== "string" || reason.trim().length === 0)) {
+        return { status: "invalid", reason: "reason must be a non-empty string" };
+      }
+      const runRow = db
+        .prepare("SELECT workspace_id FROM runs WHERE run_id = ?")
+        .get(input.runId) as Row | undefined;
+      if (runRow === undefined) return { status: "invalid", reason: "run does not exist" };
+      if (asString(runRow["workspace_id"]) !== input.workspaceId) {
+        return { status: "invalid", reason: "run does not belong to this workspace" };
+      }
+      const timestamp = now();
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        db.prepare(
+          `INSERT INTO run_details (run_id, workspace_id, output, truncated, reason, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET
+             output = excluded.output,
+             truncated = excluded.truncated,
+             reason = excluded.reason,
+             recorded_at = excluded.recorded_at`,
+        ).run(
+          input.runId,
+          input.workspaceId,
+          input.output,
+          input.truncated === true ? 1 : 0,
+          reason === undefined ? null : reason,
+          timestamp,
+        );
+        db.exec("COMMIT");
+        return { status: "found", value: { runId: input.runId, recorded: true } };
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Transaction already rolled back.
+        }
+        return { status: "invalid", reason: `recordRunDetail failed: ${messageOf(error)}` };
+      }
+    },
+
+    readRunDetail(query: {
+      readonly workspaceId: string;
+      readonly runId: number;
+    }): StoreResult<RunDetailRecord> {
+      if (!isRecord(query) || !isNonEmptyString(query.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      if (!isInteger(query.runId) || query.runId < 1) {
+        return { status: "invalid", reason: "runId must be a positive integer" };
+      }
+      const row = db
+        .prepare(
+          `SELECT
+             d.run_id AS run_id,
+             d.workspace_id AS workspace_id,
+             d.output AS output,
+             d.truncated AS truncated,
+             d.reason AS reason,
+             d.recorded_at AS recorded_at,
+             r.command AS command,
+             r.runner AS runner,
+             r.adapter_version AS adapter_version,
+             r.complete AS complete,
+             r.filtered AS filtered,
+             r.exit_code AS exit_code
+           FROM run_details d
+           JOIN runs r ON r.run_id = d.run_id
+           WHERE d.run_id = ? AND d.workspace_id = ? AND r.workspace_id = ?`,
+        )
+        .get(query.runId, query.workspaceId, query.workspaceId) as Row | undefined;
+      if (row === undefined) return { status: "invalid", reason: "run-detail-not-found" };
+      const rawExit = row["exit_code"];
+      const rawReason = row["reason"];
+      return {
+        status: "found",
+        value: {
+          runId: asNumber(row["run_id"]),
+          workspaceId: asString(row["workspace_id"]),
+          command: asString(row["command"]),
+          runner: asString(row["runner"]),
+          adapterVersion: asString(row["adapter_version"]),
+          complete: asBoolean(row["complete"]),
+          filtered: asBoolean(row["filtered"]),
+          exitCode: rawExit === null || rawExit === undefined ? null : asNumber(rawExit),
+          output: asString(row["output"]),
+          truncated: asBoolean(row["truncated"]),
+          ...(typeof rawReason === "string" ? { reason: rawReason } : {}),
+          recordedAt: asNumber(row["recorded_at"]),
+        },
+      };
     },
 
     readTestMapMetadata(query: { readonly workspaceId: string }): StoreResult<TestMapMetadata | undefined> {

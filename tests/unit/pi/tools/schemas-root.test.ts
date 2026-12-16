@@ -24,6 +24,7 @@ import { createExploreTool } from "../../../../lib/pi/tools/explore.ts";
 import { createGrepReplacementTool } from "../../../../lib/pi/tools/grep.ts";
 import { createReadReplacementTool } from "../../../../lib/pi/tools/read.ts";
 import { createRecallTool } from "../../../../lib/pi/tools/recall.ts";
+import { createTestEvidenceTool } from "../../../../lib/pi/tools/test-evidence.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
 /** The keywords Anthropic, OpenAI and Gemini reject at the root of a tool's parameters. */
@@ -64,6 +65,7 @@ function registeredSchemas(): RegisteredSchema[] {
     schemaOf(createExploreTool({ resolveWorkspace: unresolvedWorkspace })),
     schemaOf(createExploreTool({ resolveWorkspace: unresolvedWorkspace, knowledgeRetrieval: true })),
     schemaOf(createRecallTool({ recallService: () => undefined })),
+    schemaOf(createTestEvidenceTool({ enabled: () => false, store: () => undefined, workspaceId: () => undefined })),
   ];
 }
 
@@ -91,7 +93,7 @@ describe("every registered tool input schema is a plain object at its root", () 
 
   test("the walk covers every registered tool", () => {
     const names = schemas.map((schema) => schema.name).sort();
-    for (const name of ["bash", "edit", "explore", "grep", "read", "recall"]) {
+    for (const name of ["bash", "edit", "explore", "grep", "read", "recall", "test_evidence"]) {
       assert.ok(names.includes(name), `${name} is registered by this package and must be walked`);
     }
   });

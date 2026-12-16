@@ -36,6 +36,8 @@ export interface EnsureTestMapOptions {
   readonly maxDependenciesPerTest?: number;
   readonly maxFiles?: number;
   readonly maxFileBytes?: number;
+  /** Optional bound on the synchronous map build/update; expiry returns unavailable. */
+  readonly timeoutMs?: number;
 }
 
 export interface TestMapBuildReport {
@@ -497,6 +499,8 @@ export function ensureTestMap(
   }
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const deadlineAt = options.timeoutMs === undefined ? undefined : timestamp + Math.max(0, options.timeoutMs);
+  const timedOut = (): boolean => deadlineAt !== undefined && now() >= deadlineAt;
   const root = workspace.root;
 
   const walked = walkWorkspaceFiles(root, { maxFiles });
@@ -579,6 +583,7 @@ export function ensureTestMap(
     }
     const extractedFiles: string[] = [];
     for (const file of normalizedChanged.normalized) {
+      if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
       if (!view.hasFile(file)) continue;
       const language = languageForFile(file);
       const previous = state.files.get(file);
@@ -598,6 +603,7 @@ export function ensureTestMap(
       extractedFiles.push(file);
     }
     finalizeDependencyFiles(state, view);
+    if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
     const refs = enumerateTests(root, active, state);
     const tests = buildTests(state, view, refs, maxDepth, maxDependenciesPerTest);
     const gaps = stateGlobalGaps(state);
@@ -638,6 +644,7 @@ export function ensureTestMap(
   }
   const extractedFiles: string[] = [];
   for (const file of walked) {
+    if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
     const language = languageForFile(file);
     if (language === "unknown") continue;
     const extracted = extractFileFromView(view, file);
@@ -645,6 +652,7 @@ export function ensureTestMap(
     extractedFiles.push(file);
   }
   finalizeDependencyFiles(state, view);
+  if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
   const refs = enumerateTests(root, active, state);
   const tests = buildTests(state, view, refs, maxDepth, maxDependenciesPerTest);
   const gaps = stateGlobalGaps(state);
