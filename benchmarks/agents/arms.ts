@@ -41,6 +41,7 @@ const WORKFLOW_PLAYBOOK_EXTENSION = "benchmarks/agents/extensions/workflow-playb
 const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
 const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-discovery.ts";
 const DEEPSEEK_CONTROLS_EXTENSION = "benchmarks/agents/extensions/deepseek-controls.ts";
+const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -335,6 +336,22 @@ const DEEPSEEK_CONTROLS: ArmDefinition = {
 };
 
 /**
+ * Arm EX: arm U plus one conditional worked-example section emitted in `before_agent_start` only
+ * while `search` is active. No new tool, schema change, prompt file or mid-session message.
+ */
+const SEARCH_MODE_EXAMPLES: ArmDefinition = {
+  id: "EX",
+  label: "mode-examples",
+  summary:
+    "Arm U plus one conditional worked-example section for search modes in the system prompt, " +
+    "emitted only while search is active with fixed bytes per session.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, MODE_EXAMPLES_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
  * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
@@ -346,6 +363,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   UNIFIED_SEARCH_DRIFT_NUDGE,
   NATIVE_INTERCEPTION,
   DEEPSEEK_CONTROLS,
+  SEARCH_MODE_EXAMPLES,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];

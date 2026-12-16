@@ -47,7 +47,7 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`) are selectable with `--arms` on
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`) are selectable with `--arms` on
 `arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
 52 cells) and the recorded arm lists stay unchanged.
 
@@ -109,7 +109,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`)
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
 `REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
@@ -123,6 +123,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | `N` | Arm U plus drift nudge (no prompt file) | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/drift-nudge.ts` | arm U's tools and features; no env |
 | `I` | Bare native Pi plus transparent discovery interception | `benchmarks/agents/extensions/intercept-discovery.ts` | arm A's native tools and features; `backendTools: []`; no env |
 | `DS` | Arm U plus search listed first and tool-local bash/search metadata | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/deepseek-controls.ts` | arm U's tools and features; no prompt file, no custom section, no env |
+| `EX` | Arm U plus one conditional worked-example section for `search` modes | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/mode-examples.ts` | arm U's tools and features; no prompt file, no env |
 
 **Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
 omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
@@ -170,6 +171,17 @@ git and running programs; never shell `grep`/`find`/`ls`/`cat`/`sed`/`awk` for d
 `search`), preserving the host's existing bash guideline, and writes the unified `search` snippet and
 guidelines naming `search`, its modes and related context. It never returns `systemPrompt` or adds a
 section, and repeated turns write byte-identical metadata.
+
+**Mode examples (`EX`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/mode-examples.ts`, with no prompt file and no env. In
+`before_agent_start` it writes one section (`search_mode_examples`) through the host's mutable
+`systemPromptOptions.sections` only while `selectedTools` includes `search`; otherwise it removes
+only its own key so unrelated events stay untouched. The section carries six short worked call/result
+examples (one each for `callers`, `impact`, `flow`, `related`, `symbol` and `text`) plus two rules
+(one call instead of splitting a relational question into shell greps; `text` only for literal or
+regex patterns, and verify the answer matches the requested output such as complete set and sorted
+paths). It fits in 900 UTF-8 bytes, registers no tool and changes no schema, returns no forced
+prompt, and writes byte-identical text on every turn.
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
 `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard

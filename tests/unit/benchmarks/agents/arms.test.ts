@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW", "N", "I", "DS"],
+    ["U", "F", "W", "UW", "N", "I", "DS", "EX"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -350,6 +350,28 @@ test("arm DS is arm U plus the deepseek-controls extension and no prompt file", 
     "DS uses before_agent_start metadata, not a prompt section",
   );
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/deepseek-controls.ts")));
+});
+
+test("arm EX is arm U plus the conditional mode-examples extension", () => {
+  const u = armById("U");
+  const ex = armById("EX");
+  assert.equal(ex.label, "mode-examples");
+  assert.deepEqual(ex.tools, u.tools, "the unified tool surface and order stay arm U's");
+  assert.deepEqual(ex.features, u.features);
+  assert.deepEqual(ex.backendTools, u.backendTools);
+  assert.deepEqual(ex.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/mode-examples.ts",
+  ]);
+  assert.equal(ex.integration, undefined);
+  assert.equal(ex.cellEnv, undefined, "EX selects no prompt file and no env");
+  assert.equal(
+    ex.extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+    false,
+    "EX uses before_agent_start sections, not a prompt file",
+  );
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/mode-examples.ts")));
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {

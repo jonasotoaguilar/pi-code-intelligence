@@ -359,6 +359,26 @@ test("the new mechanism arms are selectable on arch and repos while default plan
   assert.ok(dsPrinted.includes("arm DS (deepseek-controls)"), dsPrinted);
   assert.ok(dsPrinted.includes("arm U (unified-search)"), dsPrinted);
   assert.ok(dsPrinted.includes("arm A (native-pi)"), dsPrinted);
+
+  const exLines: string[] = [];
+  const exExit = await main(
+    ["--dry-run", "--suite", "arch", "--arms", "A,U,EX", "--repetitions", "3", "--model", MODEL],
+    {
+      env: {},
+      deps: harness().deps,
+      write: (line) => exLines.push(line),
+      writeError: (line) => exLines.push(line),
+    },
+  );
+  const exPrinted = exLines.join("\n");
+  assert.equal(exExit, 0, exPrinted);
+  assert.ok(
+    exPrinted.includes("8 tasks x 3 arms x 3 repetitions = 72 cells, one run per cell"),
+    exPrinted,
+  );
+  assert.ok(exPrinted.includes("arm EX (mode-examples)"), exPrinted);
+  assert.ok(exPrinted.includes("arm U (unified-search)"), exPrinted);
+  assert.ok(exPrinted.includes("arm A (native-pi)"), exPrinted);
 });
 
 test("an unknown suite is refused by name with exit 2 and nothing launched", async () => {
