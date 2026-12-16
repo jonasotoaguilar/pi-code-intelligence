@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { extractAutoTestSummarySignals, zeroAutoTestMetrics } from "./autotest-metrics.ts";
+import { classifyBenchTestCommand } from "./test-commands.ts";
 import type {
   ArgumentCounts,
   ArgumentSelector,
@@ -243,6 +245,66 @@ export function declaredTools(records: readonly ObservedRecord[]): string[] | un
   return undefined;
 }
 
+/**
+ * Serializes observed records for `--keep-raw` JSONL. Every line keeps the RPC record fields at the
+ * top level and adds when it occurred (`atMs`, `at`); a tool start/end pair also carries its
+ * paired `durationMs`, so raw transcripts can be re-analyzed without the runner's memory state.
+ */
+export function serializeRawTranscript(records: readonly ObservedRecord[]): string {
+  const starts = new Map<string, number>();
+  const durations = new Map<string, number>();
+  for (const observed of records) {
+    if (observed.record.type === "tool_execution_start") {
+      const callId = stringAt(observed.record["toolCallId"]);
+      if (callId !== undefined) starts.set(callId, observed.atMs);
+      continue;
+    }
+    if (observed.record.type === "tool_execution_end") {
+      const callId = stringAt(observed.record["toolCallId"]);
+      const startedAt = callId === undefined ? undefined : starts.get(callId);
+      if (callId !== undefined && startedAt !== undefined) {
+        durations.set(callId, Math.max(0, observed.atMs - startedAt));
+      }
+    }
+  }
+  return records
+    .map((observed) => {
+      const callId = stringAt(observed.record["toolCallId"]);
+      const durationMs =
+        callId !== undefined &&
+        (observed.record.type === "tool_execution_start" || observed.record.type === "tool_execution_end")
+          ? durations.get(callId)
+          : undefined;
+      const line: Record<string, unknown> = {
+        ...observed.record,
+        atMs: observed.atMs,
+        at: new Date(observed.atMs).toISOString(),
+        ...(durationMs === undefined ? {} : { durationMs }),
+      };
+      return `${JSON.stringify(line)}\n`;
+    })
+    .join("");
+}
+
+function unionDurationMs(intervals: readonly { readonly start: number; readonly end: number }[]): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((left, right) => left.start - right.start);
+  let total = 0;
+  let currentStart = sorted[0]?.start ?? 0;
+  let currentEnd = sorted[0]?.end ?? 0;
+  for (const interval of sorted.slice(1)) {
+    if (interval.start <= currentEnd) {
+      currentEnd = Math.max(currentEnd, interval.end);
+    } else {
+      total += Math.max(0, currentEnd - currentStart);
+      currentStart = interval.start;
+      currentEnd = interval.end;
+    }
+  }
+  total += Math.max(0, currentEnd - currentStart);
+  return total;
+}
+
 export function extractMetrics(input: MetricInput): CellMetrics {
   const usage: UsageAccumulator = {
     input: 0,
@@ -265,24 +327,41 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const commandTokens: Record<string, number> = {};
   const commandCd = { calls: 0, first: 0 };
   let turns = 0;
+  let currentTurn = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
   let backendCalls = 0;
   let commandExecutions = 0;
   let timeToFirstEditMs: number | undefined;
   let timeToFirstToolMs: number | undefined;
+  let testCommandsFull = 0;
+  let testCommandsFiltered = 0;
+  let testCommandsUnknown = 0;
+  let testCommandsAfterEdit = 0;
+  let testCommandsSameTurnAfterEdit = 0;
+  let hasSeenEdit = false;
+  let lastEditTurn = 0;
+  const testCommandTurns = new Set<number>();
+  const testCommandCounts = new Map<string, number>();
+  const pendingTestStarts = new Map<string, number>();
+  const testCommandIntervals: Array<{ readonly start: number; readonly end: number }> = [];
 
   for (const observed of input.records) {
     const record = observed.record;
     switch (record.type) {
       case "turn_start":
         turns += 1;
+        currentTurn = turns;
         break;
       case "tool_execution_start": {
         if (timeToFirstToolMs === undefined) {
           timeToFirstToolMs = Math.max(0, observed.atMs - input.startedAtMs);
         }
         const toolName = stringAt(record["toolName"]) ?? "unknown";
+        if (toolName === "edit" || toolName === "write") {
+          hasSeenEdit = true;
+          lastEditTurn = currentTurn;
+        }
         toolCallsByName[toolName] = (toolCallsByName[toolName] ?? 0) + 1;
         // Order matters for diagnosis: two arms can make the same number of calls and differ on
         // whether they inspected the repository before editing or went straight to the write.
@@ -326,6 +405,25 @@ export function extractMetrics(input: MetricInput): CellMetrics {
               commandCd.first += 1;
             }
           }
+          if (toolName === "bash" && command !== undefined) {
+            const assessment = classifyBenchTestCommand(command);
+            if (assessment.isTestCommand) {
+              if (assessment.category === "full") testCommandsFull += 1;
+              else if (assessment.category === "filtered") testCommandsFiltered += 1;
+              else testCommandsUnknown += 1;
+              testCommandTurns.add(currentTurn);
+              testCommandCounts.set(
+                assessment.normalizedCommand,
+                (testCommandCounts.get(assessment.normalizedCommand) ?? 0) + 1,
+              );
+              if (hasSeenEdit) {
+                testCommandsAfterEdit += 1;
+                if (lastEditTurn === currentTurn) testCommandsSameTurnAfterEdit += 1;
+              }
+              const callId = stringAt(record["toolCallId"]);
+              if (callId !== undefined) pendingTestStarts.set(callId, observed.atMs);
+            }
+          }
         }
         if (stringAt(record["parentToolCallId"]) === undefined) {
           directToolCalls += 1;
@@ -343,6 +441,15 @@ export function extractMetrics(input: MetricInput): CellMetrics {
         }
         break;
       }
+      case "tool_execution_end": {
+        const callId = stringAt(record["toolCallId"]);
+        const startedAt = callId === undefined ? undefined : pendingTestStarts.get(callId);
+        if (callId !== undefined && startedAt !== undefined) {
+          testCommandIntervals.push({ start: startedAt, end: observed.atMs });
+          pendingTestStarts.delete(callId);
+        }
+        break;
+      }
       case "message_end": {
         const message = objectAt(record["message"]);
         if (message !== undefined && stringAt(message["role"]) === "assistant") {
@@ -357,6 +464,11 @@ export function extractMetrics(input: MetricInput): CellMetrics {
         break;
     }
   }
+
+  const repeatedGroups = [...testCommandCounts.values()].filter((count) => count > 1).length;
+  const repeatedTestCommands = Math.max(0, [...testCommandCounts.values()].reduce((sum, count) => sum + (count - 1), 0));
+  const summarySignals = extractAutoTestSummarySignals(input.records);
+  const autoTest = summarySignals.total > 0 ? zeroAutoTestMetrics(summarySignals, false) : undefined;
 
   const totals: TokenUsage = {
     input: usage.input,
@@ -397,6 +509,17 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,
     cacheHitRatio: cacheHitRatioFor(usage.input, usage.cacheRead, usage.cacheWrite),
+    testCommandsTotal: testCommandsFull + testCommandsFiltered + testCommandsUnknown,
+    testCommandsFull,
+    testCommandsFiltered,
+    testCommandsUnknown,
+    testCommandTurns: testCommandTurns.size,
+    testCommandWallMs: unionDurationMs(testCommandIntervals),
+    testCommandsAfterEdit,
+    testCommandsSameTurnAfterEdit,
+    repeatedTestCommands,
+    repeatedTestCommandGroups: repeatedGroups,
+    ...(autoTest === undefined ? {} : { autoTest }),
   };
 }
 

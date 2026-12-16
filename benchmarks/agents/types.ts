@@ -10,9 +10,43 @@ import type { RpcRecord } from "./rpc.ts";
  */
 
 /** One pilot: `agents` is the 16 x A-D screen, `non-code` the 12 x K0-K3 pilot. */
-export type SuiteName = "agents" | "non-code" | "repos" | "headroom" | "scale" | "arch" | "hard" | "autotest";
+export type SuiteName =
+  | "agents"
+  | "non-code"
+  | "repos"
+  | "headroom"
+  | "scale"
+  | "arch"
+  | "hard"
+  | "autotest"
+  | "autotest-tdd";
 
-export type ArmId = "A" | "B" | "C" | "D" | "P" | "R" | "K0" | "K1" | "K2" | "K3" | "U" | "F" | "W" | "UW" | "N" | "I" | "DS" | "EX" | "G" | "AR" | "V" | "AT";
+export type ArmId =
+  | "A"
+  | "B"
+  | "C"
+  | "D"
+  | "P"
+  | "R"
+  | "K0"
+  | "K1"
+  | "K2"
+  | "K3"
+  | "U"
+  | "F"
+  | "W"
+  | "UW"
+  | "N"
+  | "I"
+  | "DS"
+  | "EX"
+  | "G"
+  | "AR"
+  | "V"
+  | "AT"
+  | "ATG"
+  | "ATD"
+  | "ATC";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -113,12 +147,26 @@ export interface ArmDefinition {
    * carries no project-local trust resource that would grant trust implicitly.
    */
   readonly trustedWorkspace?: boolean;
+  /**
+   * The `autotest` configuration section this arm writes, when its policy differs from the shipped
+   * defaults. Absent for every existing arm so its configuration layer stays byte-identical.
+   */
+  readonly autotest?: AutoTestArmConfig;
 }
 
 /** The configuration-layer fragment that asks this package to own the host's tool names. */
 export interface ArmIntegration {
   readonly mode: "replacement";
   readonly replaceTools: readonly Config["integration"]["replaceTools"][number][];
+}
+
+/** The `autotest` configuration fragment an arm writes; absent means the shipped defaults. */
+export interface AutoTestArmConfig {
+  readonly trigger?: Config["autotest"]["trigger"];
+  readonly scope?: Config["autotest"]["scope"];
+  readonly skipWhenAllRecyclable?: boolean;
+  readonly maxHookMs?: number;
+  readonly noRerunGuidance?: boolean;
 }
 
 export type TaskClass =
@@ -186,7 +234,7 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd";
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.
@@ -301,6 +349,47 @@ export interface ArgumentCounts {
   readonly commandCd: { readonly calls: number; readonly first: number };
 }
 
+/** Summary lines appended by the auto-test hook, detected in tool results or event text. */
+export interface AutoTestSummarySignals {
+  readonly total: number;
+  readonly transitive: number;
+  readonly testChanged: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly recycledTests: number;
+  readonly refs: readonly string[];
+}
+
+/**
+ * Auto-test hook counters read from the cell's SQLite store (read-only) and its event stream.
+ * `dbPresent` distinguishes a cell whose agent directory carried the store from summary-only text.
+ */
+export interface AutoTestMetrics {
+  readonly dbPresent: boolean;
+  readonly runsTotal: number;
+  readonly runsBySource: Readonly<Record<"hook" | "bash" | "unknown", number>>;
+  readonly hookRuns: number;
+  readonly completeRuns: number;
+  readonly filteredRuns: number;
+  readonly hookCompleteRuns: number;
+  readonly hookFilteredRuns: number;
+  readonly recycledTests: number;
+  readonly recycledRuns: number;
+  readonly widenRuns: number;
+  readonly widenReasons: Readonly<Record<string, number>>;
+  readonly timeoutRuns: number;
+  readonly timeoutReasons: Readonly<Record<string, number>>;
+  readonly failureReasons: Readonly<Record<string, number>>;
+  readonly selectedTests: number;
+  readonly executedTests: number;
+  readonly hookSelectedTests: number;
+  readonly hookExecutedTests: number;
+  readonly hookDurationSumMs: number;
+  readonly hookDurationMaxMs: number;
+  readonly hookDurationSamples: number;
+  readonly summaries: AutoTestSummarySignals;
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -332,6 +421,18 @@ export interface CellMetrics {
   readonly costSource: CostSource;
   /** `cacheRead / (input + cacheRead + cacheWrite)` as reported; undefined with no prompt tokens. */
   readonly cacheHitRatio: number | undefined;
+  // Optional instrumentation added for the T12/autotest-tdd suite; older records keep their shape.
+  readonly testCommandsTotal?: number;
+  readonly testCommandsFull?: number;
+  readonly testCommandsFiltered?: number;
+  readonly testCommandsUnknown?: number;
+  readonly testCommandTurns?: number;
+  readonly testCommandWallMs?: number;
+  readonly testCommandsAfterEdit?: number;
+  readonly testCommandsSameTurnAfterEdit?: number;
+  readonly repeatedTestCommands?: number;
+  readonly repeatedTestCommandGroups?: number;
+  readonly autoTest?: AutoTestMetrics;
 }
 
 /** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */

@@ -1,3 +1,9 @@
+import {
+  aggregateAutoTest,
+  aggregateTestCommands,
+  type AutoTestAggregate,
+  type TestCommandAggregate,
+} from "./aggregates.ts";
 import { ARGUMENT_SELECTORS, zeroArgumentCounts } from "./metrics.ts";
 import type { ArgumentCounts, ArgumentSelector, CellResult, TaskFront, TaskTier } from "./types.ts";
 
@@ -39,6 +45,10 @@ export interface RollupEntry {
    * zero, so a reader never has to treat a missing object as "not measured".
    */
   readonly argumentCounts: ArgumentCounts;
+  /** T10 test-command counters summed over the entry's cells; absent on older records. */
+  readonly testCommands?: TestCommandAggregate;
+  /** T10 auto-test hook counters summed over the entry's cells; absent when no cell has them. */
+  readonly autoTest?: AutoTestAggregate;
   /**
    * Mean partial credit across the cells whose answer is a file set, so a run of near misses is
    * distinguishable from a run of empty answers. Absent when no cell carries a gold set.
@@ -73,6 +83,7 @@ interface RollupAccumulator {
   scoredPrecision: number;
   scored: number;
   toolCalls: Record<string, number>;
+  cellList: CellResult[];
   argumentCounts: {
     reads: { calls: number; ranges: number };
     files: { calls: number; files: number };
@@ -179,11 +190,13 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       scored: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
       toolCalls: {},
+      cellList: [],
       argumentCounts: zeroArgumentCounts(),
     };
 
     const metrics = cell.metrics;
     const usage = (metrics.usage ?? {}) as unknown as Record<string, unknown>;
+    entry.cellList.push(cell);
     addCellTotals(entry.totals, cell);
     entry.tokens = {
       input: entry.tokens.input + numeric(usage["input"]),
@@ -219,31 +232,37 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
   }
 
   return [...entries.values()]
-    .map((entry) => ({
-      key: `${entry.tier}/${entry.front}`,
-      tier: entry.tier,
-      front: entry.front,
-      cells: entry.totals.cells,
-      verified: entry.totals.verified,
-      ...(entry.totals.verified === 0 ? {} : { onSuccess: onSuccessOf(entry.totals) }),
-      ...(entry.scored === 0
-        ? {}
-        : {
-            answerScore: {
-              recall: entry.scoredRecall / entry.scored,
-              precision: entry.scoredPrecision / entry.scored,
-              scored: entry.scored,
-            },
-          }),
-      failed: entry.totals.failed,
-      turns: entry.totals.turns,
-      wallTimeMs: entry.totals.wallTimeMs,
-      // Rounded to the micro-dollar the usage records already carry, so the file stays readable.
-      costUsd: Math.round(entry.totals.costUsd * 1e6) / 1e6,
-      tokens: entry.tokens,
-      toolCalls: entry.toolCalls,
-      argumentCounts: entry.argumentCounts,
-    }))
+    .map((entry) => {
+      const testCommands = aggregateTestCommands(entry.cellList);
+      const autoTest = aggregateAutoTest(entry.cellList);
+      return {
+        key: `${entry.tier}/${entry.front}`,
+        tier: entry.tier,
+        front: entry.front,
+        cells: entry.totals.cells,
+        verified: entry.totals.verified,
+        ...(entry.totals.verified === 0 ? {} : { onSuccess: onSuccessOf(entry.totals) }),
+        ...(entry.scored === 0
+          ? {}
+          : {
+              answerScore: {
+                recall: entry.scoredRecall / entry.scored,
+                precision: entry.scoredPrecision / entry.scored,
+                scored: entry.scored,
+              },
+            }),
+        failed: entry.totals.failed,
+        turns: entry.totals.turns,
+        wallTimeMs: entry.totals.wallTimeMs,
+        // Rounded to the micro-dollar the usage records already carry, so the file stays readable.
+        costUsd: Math.round(entry.totals.costUsd * 1e6) / 1e6,
+        tokens: entry.tokens,
+        toolCalls: entry.toolCalls,
+        argumentCounts: entry.argumentCounts,
+        ...(testCommands === undefined ? {} : { testCommands }),
+        ...(autoTest === undefined ? {} : { autoTest }),
+      };
+    })
     .sort((left, right) => left.key.localeCompare(right.key));
 }
 

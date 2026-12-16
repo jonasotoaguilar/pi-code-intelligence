@@ -1,3 +1,9 @@
+import {
+  aggregateAutoTest,
+  aggregateTestCommands,
+  type AutoTestAggregate,
+  type TestCommandAggregate,
+} from "./aggregates.ts";
 import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { ArmId, CellOutcome, CellResult, TaskFront, TaskTier } from "./types.ts";
 
@@ -85,6 +91,10 @@ export interface ArmSummary {
   readonly costPerVerifiedSuccessUsd: number | null;
   /** Partial-credit distribution, so a near miss is distinguishable from an empty answer. */
   readonly partialScore: PartialScoreSummary;
+  /** T10 test-command counters summed over this arm's cells; absent on older records. */
+  readonly testCommands?: TestCommandAggregate;
+  /** T10 auto-test hook counters summed over this arm's cells; absent when no cell has the DB. */
+  readonly autoTest?: AutoTestAggregate;
 }
 
 export interface PairedDifference {
@@ -103,6 +113,20 @@ export interface PairedDifferences {
   readonly tokens: PairedDifference;
   readonly costUsd: PairedDifference;
   readonly wallTimeMs: PairedDifference;
+  // Optional T10 instrumentation diffs; absent when neither cell in the pair carries the field.
+  readonly testCommandsTotal?: PairedDifference;
+  readonly testCommandsFull?: PairedDifference;
+  readonly testCommandsFiltered?: PairedDifference;
+  readonly testCommandsUnknown?: PairedDifference;
+  readonly testCommandTurns?: PairedDifference;
+  readonly testCommandWallMs?: PairedDifference;
+  readonly testCommandsAfterEdit?: PairedDifference;
+  readonly testCommandsSameTurnAfterEdit?: PairedDifference;
+  readonly repeatedTestCommands?: PairedDifference;
+  readonly autoTestHookRuns?: PairedDifference;
+  readonly autoTestRecycledTests?: PairedDifference;
+  readonly autoTestExecutedTests?: PairedDifference;
+  readonly autoTestHookDurationMs?: PairedDifference;
 }
 
 export interface PairedVerdict {
@@ -327,6 +351,27 @@ interface MetricDiff {
   readonly wallTimeMs: number[];
 }
 
+interface PairedExtraDefinition {
+  readonly key: string;
+  readonly read: (cell: CellResult) => number | undefined;
+}
+
+const PAIRED_EXTRA_DEFINITIONS: readonly PairedExtraDefinition[] = [
+  { key: "testCommandsTotal", read: (cell) => cell.metrics.testCommandsTotal },
+  { key: "testCommandsFull", read: (cell) => cell.metrics.testCommandsFull },
+  { key: "testCommandsFiltered", read: (cell) => cell.metrics.testCommandsFiltered },
+  { key: "testCommandsUnknown", read: (cell) => cell.metrics.testCommandsUnknown },
+  { key: "testCommandTurns", read: (cell) => cell.metrics.testCommandTurns },
+  { key: "testCommandWallMs", read: (cell) => cell.metrics.testCommandWallMs },
+  { key: "testCommandsAfterEdit", read: (cell) => cell.metrics.testCommandsAfterEdit },
+  { key: "testCommandsSameTurnAfterEdit", read: (cell) => cell.metrics.testCommandsSameTurnAfterEdit },
+  { key: "repeatedTestCommands", read: (cell) => cell.metrics.repeatedTestCommands },
+  { key: "autoTestHookRuns", read: (cell) => cell.metrics.autoTest?.hookRuns },
+  { key: "autoTestRecycledTests", read: (cell) => cell.metrics.autoTest?.recycledTests },
+  { key: "autoTestExecutedTests", read: (cell) => cell.metrics.autoTest?.executedTests },
+  { key: "autoTestHookDurationMs", read: (cell) => cell.metrics.autoTest?.hookDurationSumMs },
+];
+
 function diffOf(a: CellResult, b: CellResult): {
   readonly passRate: number;
   readonly turns: number;
@@ -370,6 +415,17 @@ function computePairedVerdict(
   let onlyB = 0;
   let bothNotPass = 0;
   const diffs: MetricDiff = { passRate: [], turns: [], tokens: [], costUsd: [], wallTimeMs: [] };
+  const activeExtras = PAIRED_EXTRA_DEFINITIONS.filter((definition) =>
+    complete.some(
+      (pair) => definition.read(pair.a) !== undefined || definition.read(pair.b) !== undefined,
+    ),
+  );
+  const extraDiffs = new Map<string, number[]>();
+  const extraSamples = new Map<string, number[]>();
+  for (const definition of activeExtras) {
+    extraDiffs.set(definition.key, []);
+    extraSamples.set(definition.key, []);
+  }
 
   for (const pair of complete) {
     const aPass = pair.a.outcome === "verified-pass";
@@ -389,6 +445,11 @@ function computePairedVerdict(
     diffs.tokens.push(diff.tokens);
     diffs.costUsd.push(diff.costUsd);
     diffs.wallTimeMs.push(diff.wallTimeMs);
+    for (const definition of activeExtras) {
+      const a = definition.read(pair.a) ?? 0;
+      const b = definition.read(pair.b) ?? 0;
+      extraDiffs.get(definition.key)?.push(b - a);
+    }
   }
 
   const clusters = new Map<string, PairObservation[]>();
@@ -411,6 +472,8 @@ function computePairedVerdict(
       let tokens = 0;
       let costUsd = 0;
       let wallTimeMs = 0;
+      const extraSums = new Map<string, number>();
+      for (const definition of activeExtras) extraSums.set(definition.key, 0);
       for (let slot = 0; slot < clusterLists.length; slot += 1) {
         const index = Math.floor(random() * clusterLists.length);
         const cluster = clusterLists[Math.min(index, clusterLists.length - 1)] ?? [];
@@ -422,6 +485,11 @@ function computePairedVerdict(
           tokens += diff.tokens;
           costUsd += diff.costUsd;
           wallTimeMs += diff.wallTimeMs;
+          for (const definition of activeExtras) {
+            const a = definition.read(pair.a) ?? 0;
+            const b = definition.read(pair.b) ?? 0;
+            extraSums.set(definition.key, (extraSums.get(definition.key) ?? 0) + (b - a));
+          }
         }
       }
       if (count > 0) {
@@ -430,10 +498,26 @@ function computePairedVerdict(
         samples.tokens.push(tokens / count);
         samples.costUsd.push(costUsd / count);
         samples.wallTimeMs.push(wallTimeMs / count);
+        for (const definition of activeExtras) {
+          extraSamples.get(definition.key)?.push((extraSums.get(definition.key) ?? 0) / count);
+        }
       }
     }
   }
 
+  const pairedDifferences: Record<string, unknown> = {
+    passRate: pairedDifference(diffs.passRate, samples.passRate),
+    turns: pairedDifference(diffs.turns, samples.turns),
+    tokens: pairedDifference(diffs.tokens, samples.tokens),
+    costUsd: pairedDifference(diffs.costUsd, samples.costUsd),
+    wallTimeMs: pairedDifference(diffs.wallTimeMs, samples.wallTimeMs),
+  };
+  for (const definition of activeExtras) {
+    pairedDifferences[definition.key] = pairedDifference(
+      extraDiffs.get(definition.key) ?? [],
+      extraSamples.get(definition.key) ?? [],
+    );
+  }
   return {
     completePairs: complete.length,
     incompletePairs,
@@ -444,13 +528,7 @@ function computePairedVerdict(
       discordant: onlyA + onlyB,
       pValue: exactMcNemarPValue(onlyA, onlyB),
     },
-    pairedDifferences: {
-      passRate: pairedDifference(diffs.passRate, samples.passRate),
-      turns: pairedDifference(diffs.turns, samples.turns),
-      tokens: pairedDifference(diffs.tokens, samples.tokens),
-      costUsd: pairedDifference(diffs.costUsd, samples.costUsd),
-      wallTimeMs: pairedDifference(diffs.wallTimeMs, samples.wallTimeMs),
-    },
+    pairedDifferences: pairedDifferences as unknown as PairedDifferences,
   };
 }
 
@@ -488,6 +566,8 @@ export function buildReport(
       const armCells = cells.filter((cell) => cell.armId === armId);
       const armOutcomes = countOutcomes(armCells);
       const armCost = totalCostOf(armCells);
+      const testCommands = aggregateTestCommands(armCells);
+      const autoTest = aggregateAutoTest(armCells);
       return {
         armId,
         cells: armCells.length,
@@ -497,6 +577,8 @@ export function buildReport(
         costPerVerifiedSuccessUsd:
           armOutcomes["verified-pass"] === 0 ? null : armCost / armOutcomes["verified-pass"],
         partialScore: partialScoreOf(armCells),
+        ...(testCommands === undefined ? {} : { testCommands }),
+        ...(autoTest === undefined ? {} : { autoTest }),
       };
     });
 

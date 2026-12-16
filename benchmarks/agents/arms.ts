@@ -253,6 +253,66 @@ const REPLACEMENT_AUTOTEST: ArmDefinition = {
 /** The auto-test arm, selectable by `--arms AT`; never merged into a recorded arm list. */
 export const AUTOTEST_ARMS: readonly ArmDefinition[] = [REPLACEMENT_AUTOTEST];
 
+/**
+ * T12 policy arms: each keeps arm AT's exact surface and trust grant and adds one `autotest`
+ * configuration fragment. They are selectable through `SEARCH_WORKFLOW_ARMS` and the new
+ * `autotest-tdd` suite while the recorded arm lists stay untouched.
+ */
+const REPLACEMENT_AUTOTEST_GUIDANCE: ArmDefinition = {
+  id: "ATG",
+  label: "replacement-autotest-guidance",
+  summary:
+    "Arm AT plus autotest.noRerunGuidance, so the system prompt tells the model not to re-run " +
+    "tests the hook already reported unless the summary is FAILED or scope changed.",
+  features: { explore: false, recall: false, outputShaping: false, autoTest: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  trustedWorkspace: true,
+  autotest: { noRerunGuidance: true },
+};
+
+const REPLACEMENT_AUTOTEST_DIRECT: ArmDefinition = {
+  id: "ATD",
+  label: "replacement-autotest-direct",
+  summary:
+    "Arm AT with autotest.scope=direct, so the hook runs direct tests only instead of the full " +
+    "transitive closure.",
+  features: { explore: false, recall: false, outputShaping: false, autoTest: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  trustedWorkspace: true,
+  autotest: { scope: "direct" },
+};
+
+const REPLACEMENT_AUTOTEST_CODE_TRIGGER: ArmDefinition = {
+  id: "ATC",
+  label: "replacement-autotest-code-trigger",
+  summary:
+    "Arm AT with autotest.trigger=code-and-tests-only, so edits to docs/config paths do not run " +
+    "the auto-test hook.",
+  features: { explore: false, recall: false, outputShaping: false, autoTest: true },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["grep", "read", "edit", "bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  trustedWorkspace: true,
+  autotest: { trigger: "code-and-tests-only" },
+};
+
+/** The T12 policy arms, kept separate from `AUTOTEST_ARMS` so arm AT's recorded record stays exact. */
+export const AUTOTEST_POLICY_ARMS: readonly ArmDefinition[] = [
+  REPLACEMENT_AUTOTEST_GUIDANCE,
+  REPLACEMENT_AUTOTEST_DIRECT,
+  REPLACEMENT_AUTOTEST_CODE_TRIGGER,
+];
+
 /* -------------------------------------------------------------------------- */
 /* New mechanisms: unified search, find alias and workflow playbook           */
 /* -------------------------------------------------------------------------- */
@@ -450,6 +510,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   UNIFIED_SEARCH_CONTEXT_GUARD,
   UNIFIED_SEARCH_ROUTING,
   UNIFIED_SEARCH_WORKFLOW_CONTRACT,
+  ...AUTOTEST_POLICY_ARMS,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
@@ -499,9 +560,11 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
       outputShaping: arm.features.outputShaping,
       // Written only for the arm that measures it, so the gate arms' layer is byte-identical.
       ...(arm.features.knowledgeRetrieval === true ? { knowledgeRetrieval: true } : {}),
-      // Likewise only for the auto-test arm: every existing layer keeps its exact bytes.
+      // Likewise only for the auto-test arms: every existing layer keeps its exact bytes.
       ...(arm.features.autoTest === true ? { autoTest: true } : {}),
     },
+    // Only a T12 policy arm writes this section; AT and every existing arm keep their exact bytes.
+    ...(arm.autotest === undefined ? {} : { autotest: { ...arm.autotest } }),
     // Likewise only for the arm whose policy is the default: K0 and K1 keep the shipped `code`.
     ...(arm.contentPolicy?.appliedBy === "config-key"
       ? { explore: { defaultContent: arm.contentPolicy.selector } }
