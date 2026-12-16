@@ -47,7 +47,7 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW", "N", "I", "DS", "EX"],
+      ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });
@@ -57,6 +57,7 @@ describe("the workflow playbook arms", () => {
     assert.equal(armById("I").cellEnv, undefined, "I augments results without a playbook prompt file");
     assert.equal(armById("DS").cellEnv, undefined, "DS mutates prompt metadata without a prompt file");
     assert.equal(armById("EX").cellEnv, undefined, "EX emits a conditional section without a prompt file");
+    assert.equal(armById("G").cellEnv, undefined, "G guards context without a prompt file or env");
     assert.equal(
       armById("EX").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
       false,
@@ -76,6 +77,11 @@ describe("the workflow playbook arms", () => {
       armById("N").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
       false,
       "N uses the drift nudge, not the playbook prompt",
+    );
+    assert.equal(
+      armById("G").extensions.includes("benchmarks/agents/extensions/workflow-playbook.ts"),
+      false,
+      "G uses the cross-tool context guard, not a prompt section",
     );
   });
 

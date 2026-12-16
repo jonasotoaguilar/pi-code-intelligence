@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW", "N", "I", "DS", "EX"],
+    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -372,6 +372,23 @@ test("arm EX is arm U plus the conditional mode-examples extension", () => {
     "EX uses before_agent_start sections, not a prompt file",
   );
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/mode-examples.ts")));
+});
+
+test("arm G is arm U plus the session-level context guard extension", () => {
+  const u = armById("U");
+  const g = armById("G");
+  assert.equal(g.label, "context-guard");
+  assert.deepEqual(g.tools, u.tools, "arm G keeps arm U's exact tool surface and order");
+  assert.deepEqual(g.features, u.features);
+  assert.deepEqual(g.backendTools, u.backendTools);
+  assert.deepEqual(g.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/unified-search.ts",
+    "benchmarks/agents/extensions/context-guard.ts",
+  ]);
+  assert.equal(g.integration, undefined);
+  assert.equal(g.cellEnv, undefined, "G selects no prompt file and no env");
+  assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/context-guard.ts")));
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {

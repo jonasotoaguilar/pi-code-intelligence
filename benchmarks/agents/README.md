@@ -47,7 +47,7 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
-run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`) are selectable with `--arms` on
+run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`) are selectable with `--arms` on
 `arch`, `repos` and `hard` through each suite's `selectableArms`, while the default plans (18 and
 52 cells) and the recorded arm lists stay unchanged.
 
@@ -109,7 +109,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
-### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`)
+### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
 `REPLACEMENT_ARMS` or `K_ARMS`. It is selectable on `arch`, `repos` and `hard` with `--arms`.
@@ -124,6 +124,7 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | `I` | Bare native Pi plus transparent discovery interception | `benchmarks/agents/extensions/intercept-discovery.ts` | arm A's native tools and features; `backendTools: []`; no env |
 | `DS` | Arm U plus search listed first and tool-local bash/search metadata | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/deepseek-controls.ts` | arm U's tools and features; no prompt file, no custom section, no env |
 | `EX` | Arm U plus one conditional worked-example section for `search` modes | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/mode-examples.ts` | arm U's tools and features; no prompt file, no env |
+| `G` | Arm U plus a session-level cross-tool context guard | `extensions/index.ts`, `benchmarks/agents/extensions/unified-search.ts`, `benchmarks/agents/extensions/context-guard.ts` | arm U's tools and features; no prompt file, no env |
 
 **Unified `search` (`U`)** registers one tool with `mode`: `auto` (the default when `mode` is
 omitted), `text` (literal/regex content, grep-like), `path` (find/ls), `symbol`, `callers`,
@@ -182,6 +183,20 @@ examples (one each for `callers`, `impact`, `flow`, `related`, `symbol` and `tex
 regex patterns, and verify the answer matches the requested output such as complete set and sorted
 paths). It fits in 900 UTF-8 bytes, registers no tool and changes no schema, returns no forced
 prompt, and writes byte-identical text on every turn.
+
+**Context guard (`G`)** loads arm U's exact tools, features and extensions plus
+`benchmarks/agents/extensions/context-guard.ts`, with no prompt file and no env. It registers a
+same-name `read` wrapper that delegates every non-elided call to the host's own read definition
+(content, details, structured content and errors unchanged) and one `tool_result` observer for
+`search`, `edit`, `write` and simple `bash` (`cat`, `sed`, redirections and common file writes). Per
+session it records absolute path -> content version (sha256 of current bytes) and the 1-indexed line
+ranges delivered by each tool. A read whose file version is unchanged and whose requested range is
+fully covered returns a compact `read: <path>:<start>-<end> is already in this session's context
+(unchanged since <tool>; version <hash8>); request a different range to see bytes again.` stub with
+host-compatible `content` and `structuredContent`; partial, uncovered, truncated, edit/write/bash
+mutated or changed-on-disk ranges return fresh host bytes. There is no schema change: requesting a
+different range shows fresh content. The observer returns `undefined` (never edits a result) and
+neither the system prompt nor any message is touched.
 
 Every arm — A-D, P, R and K0-K3 — passes the same base tool list plus `codemode`:
 `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, `codemode`. `codemode` is a standard

@@ -42,6 +42,7 @@ const DRIFT_NUDGE_EXTENSION = "benchmarks/agents/extensions/drift-nudge.ts";
 const INTERCEPT_DISCOVERY_EXTENSION = "benchmarks/agents/extensions/intercept-discovery.ts";
 const DEEPSEEK_CONTROLS_EXTENSION = "benchmarks/agents/extensions/deepseek-controls.ts";
 const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
+const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -352,6 +353,23 @@ const SEARCH_MODE_EXAMPLES: ArmDefinition = {
 };
 
 /**
+ * Arm G: arm U's exact tools, features and extensions plus one session-level cross-tool context
+ * guard extension. A same-name `read` wrapper returns fresh host content unless the unchanged
+ * requested range is fully covered by earlier read/search/cat/sed deliveries; no prompt change.
+ */
+const UNIFIED_SEARCH_CONTEXT_GUARD: ArmDefinition = {
+  id: "G",
+  label: "context-guard",
+  summary:
+    "Arm U plus a session-level cross-tool context guard: repeated unchanged fully covered reads " +
+    "return a compact stub, while partial, uncovered, truncated or mutated ranges stay fresh.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, UNIFIED_SEARCH_EXTENSION, CONTEXT_GUARD_EXTENSION],
+  tools: ["read", "write", "edit", "bash", "codemode", "search"],
+  backendTools: ["search"],
+};
+
+/**
  * The new mechanism arms, kept out of every recorded list so the existing suites and their cell
  * counts keep their meaning. `arch`, `repos` and `hard` allow them through `--arms`.
  */
@@ -364,6 +382,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   NATIVE_INTERCEPTION,
   DEEPSEEK_CONTROLS,
   SEARCH_MODE_EXAMPLES,
+  UNIFIED_SEARCH_CONTEXT_GUARD,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
