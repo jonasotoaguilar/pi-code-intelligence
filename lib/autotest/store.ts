@@ -239,6 +239,8 @@ export interface RecordRunInput {
   readonly filtered: boolean;
   readonly hermetic: boolean;
   readonly command: string;
+  /** Optional normalized variant used for the runner fingerprint (raw command stays displayed). */
+  readonly runnerFingerprintCommand?: string;
   readonly runner: string;
   readonly adapterVersion: string;
   readonly filter?: string | null;
@@ -520,6 +522,7 @@ function validateRunInput(input: unknown): { status: "ok"; value: {
   filtered: boolean;
   hermetic: boolean;
   command: string;
+  runnerFingerprintCommand: string;
   runner: string;
   adapterVersion: string;
   filter: string | null;
@@ -539,9 +542,13 @@ function validateRunInput(input: unknown): { status: "ok"; value: {
     return { status: "invalid", reason: "complete, filtered and hermetic must be booleans" };
   }
   const command = input["command"];
+  const runnerFingerprintCommand = input["runnerFingerprintCommand"];
   const runner = input["runner"];
   const adapterVersion = input["adapterVersion"];
   if (!isNonEmptyString(command)) return { status: "invalid", reason: "command must be a non-empty string" };
+  if (runnerFingerprintCommand !== undefined && !isNonEmptyString(runnerFingerprintCommand)) {
+    return { status: "invalid", reason: "runnerFingerprintCommand must be a non-empty string" };
+  }
   if (!isNonEmptyString(runner)) return { status: "invalid", reason: "runner must be a non-empty string" };
   if (!isNonEmptyString(adapterVersion)) return { status: "invalid", reason: "adapterVersion must be a non-empty string" };
   const rawFilter = input["filter"];
@@ -580,6 +587,7 @@ function validateRunInput(input: unknown): { status: "ok"; value: {
       filtered,
       hermetic,
       command,
+      runnerFingerprintCommand: runnerFingerprintCommand ?? command,
       runner,
       adapterVersion,
       filter,
@@ -750,7 +758,7 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
       const runnerFingerprint = computeRunnerFingerprint({
         runner: value.runner,
         adapterVersion: value.adapterVersion,
-        command: value.command,
+        command: value.runnerFingerprintCommand,
         filter: value.filter,
       });
       const timestamp = now();

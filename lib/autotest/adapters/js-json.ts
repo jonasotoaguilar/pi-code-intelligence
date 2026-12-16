@@ -68,7 +68,11 @@ export function parseJsRunnerJson(
   format: "vitest-json" | "jest-json",
 ): ParsedReport {
   const timedOut = input.timedOut === true;
-  const stdout = input.stdout.trim();
+  const source =
+    input.reportText !== undefined && input.reportText.trim().length > 0
+      ? input.reportText
+      : input.stdout;
+  const stdout = source.trim();
   if (stdout.length === 0) {
     return emptyReport(adapter, format, input, false, ["empty output: no JSON report was captured"]);
   }

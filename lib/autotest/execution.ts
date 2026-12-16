@@ -11,18 +11,19 @@ import {
   type ParsedTestRecord,
   type TestRef,
 } from "./adapters/index.ts";
+import { normalizeAdapterVariant } from "./bash-command.ts";
 import {
   captureEnvFingerprint,
-  digestContent,
   digestFile,
   digestFileSet,
   type FileDigestEntry,
 } from "./fingerprints.ts";
 import { ensureTestMap, type TestMapBuildReport } from "./graph/map.ts";
+import type { TestMapSnapshot } from "./graph/types.ts";
 import { canonicalWorkspaceRoot, confineWorkspacePath } from "./paths.ts";
+import { buildResultInputsForTargets, safeTestFileDigest, type ResultTarget } from "./result-mapping.ts";
 import { buildTargetArgvPlans, selectTests, type SelectionTarget, type TargetArgvPlan } from "./selection.ts";
-import type { AutotestStore, StoreResult, WorkspaceRef } from "./store.ts";
-import { isTestKind, isTestOutcome, type TestKind, type TestOutcome } from "./types.ts";
+import type { AutotestStore, StoreResult, TestResultInput, WorkspaceRef } from "./store.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { workspaceIdFor } from "../workspace/identity.ts";
 
@@ -41,6 +42,7 @@ export const AUTOTEST_MAP_TIMEOUT_MS = 5_000;
 export const AUTOTEST_EXECUTION_TIMEOUT_MS = 30_000;
 export const AUTOTEST_MAX_OUTPUT_BYTES = 1_048_576;
 export const AUTOTEST_DETAIL_MAX_BYTES = 1_048_576;
+export const AUTOTEST_RECYCLE_QUERY_BUDGET_MS = 100;
 
 const DEADLINE_GRACE_MS = 50;
 
@@ -98,6 +100,7 @@ export type AutoTestExecutionOutcome =
       readonly passed: number;
       readonly failed: number;
       readonly total: number;
+      readonly recycled?: number;
     }
   | {
       readonly status: "unchanged";
@@ -112,15 +115,18 @@ export interface AutoTestSummaryInput {
   readonly total: number;
   readonly failed: number;
   readonly ref: string;
+  readonly recycled?: number;
 }
 
 export function formatAutoTestSummary(input: AutoTestSummaryInput): string {
   const prefix = input.testChanged ? "Test changed" : "Transitive tests";
   const counts = `${String(input.passed)}/${String(input.total)}`;
+  const recycled = input.recycled !== undefined && input.recycled > 0 ? `, ${String(input.recycled)} recycled` : "";
   if (input.failed > 0) {
-    return `${prefix} ${counts} FAILED (${String(input.failed)} failed), detail in ${input.ref}`;
+    return `${prefix} ${counts} FAILED (${String(input.failed)} failed${recycled}), detail in ${input.ref}`;
   }
-  return `${prefix} ${counts} PASSED, detail in ${input.ref}`;
+  const suffix = input.recycled !== undefined && input.recycled > 0 ? ` (${String(input.recycled)} recycled)` : "";
+  return `${prefix} ${counts} PASSED${suffix}, detail in ${input.ref}`;
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
@@ -167,7 +173,7 @@ export function workspaceForCwd(cwd: string | undefined): WorkspaceRef | undefin
   return { id: workspaceIdFor(root), root };
 }
 
-function activeAdapters(root: string, adapters: readonly Adapter[]): Adapter[] {
+export function activeTestAdapters(root: string, adapters: readonly Adapter[]): Adapter[] {
   const active: Adapter[] = [];
   for (const adapter of adapters) {
     try {
@@ -215,7 +221,7 @@ function toSelectionTarget(ref: TestRef): SelectionTarget {
   };
 }
 
-function computeConfigFingerprint(root: string, adapters: readonly Adapter[]): string {
+export function computeAdapterConfigFingerprint(root: string, adapters: readonly Adapter[]): string {
   const entries = new Map<string, string>();
   for (const adapter of adapters) {
     let inputs: readonly { readonly path: string; readonly role: string }[] = [];
@@ -246,40 +252,6 @@ function computeConfigFingerprint(root: string, adapters: readonly Adapter[]): s
 
 function describeCommand(plan: ArgvPlan): string {
   return [plan.command, ...plan.args].join(" ");
-}
-
-function safeTestFileDigest(root: string, file: string): { digest: string; path: string; validPath: boolean } {
-  const confined = confineWorkspacePath(root, file);
-  if (confined.status === "accepted") {
-    try {
-      return { digest: digestFile(confined.absolutePath), path: confined.relativePath, validPath: true };
-    } catch {
-      return { digest: digestContent(`missing-test-file:${confined.relativePath}`), path: confined.relativePath, validPath: false };
-    }
-  }
-  return { digest: digestContent(`invalid-test-path:${file}`), path: "unknown", validPath: false };
-}
-
-function resultInputsForTests(root: string, tests: readonly ParsedTestRecord[]) {
-  return tests.map((test) => {
-    const safe = safeTestFileDigest(root, test.file);
-    const kind: TestKind = isTestKind(test.kind) ? test.kind : "unknown";
-    const outcome: TestOutcome = isTestOutcome(test.outcome) ? test.outcome : "error";
-    const dependencyDigest = safe.validPath
-      ? digestFileSet([{ path: safe.path, contentHash: safe.digest }])
-      : digestFileSet([]);
-    return {
-      testId: test.id.length > 0 ? test.id : `autotest|${safe.path}|${test.name}`,
-      file: safe.path,
-      name: test.name.length > 0 ? test.name : "test",
-      ...(test.symbol === undefined ? {} : { symbol: test.symbol }),
-      kind,
-      outcome,
-      durationMs: Math.max(0, Math.round(Number.isFinite(test.durationMs) ? test.durationMs : 0)),
-      testFileDigest: safe.digest,
-      dependencyDigest,
-    };
-  });
 }
 
 function countOutcomes(tests: readonly ParsedTestRecord[]): { passed: number; failed: number; total: number } {
@@ -412,18 +384,19 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
     if (changed.length === 0) return { status: "unchanged", reason: "invalid-path" };
     if (signalAborted()) return { status: "unchanged", reason: "runner-cancelled" };
 
-    const active = activeAdapters(canonicalRoot, adapters);
+    const active = activeTestAdapters(canonicalRoot, adapters);
     if (active.length === 0) return { status: "unchanged", reason: "no-adapters" };
 
     const refs = enumerateRefs(canonicalRoot, active);
     const testFiles = new Set(refs.map((ref) => ref.file));
     const testChanged = changed.every((file) => testFiles.has(file));
     const envFingerprint = captureEnvFingerprint(input.env === undefined ? {} : { env: input.env });
-    const configFingerprint = computeConfigFingerprint(canonicalRoot, active);
+    const configFingerprint = computeAdapterConfigFingerprint(canonicalRoot, active);
 
     let targets: SelectionTarget[];
     let filtered: boolean;
     let filterMode: string;
+    let recycleEligible = false;
 
     if (testChanged) {
       const changedSet = new Set(changed);
@@ -461,15 +434,117 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       targets = [...selection.targets];
       filtered = selection.filtered;
       filterMode = selection.wholeSuite ? "whole-suite" : "selected";
+      recycleEligible =
+        selection.status === "selected" &&
+        selection.wholeSuite === false &&
+        selection.filtered === true &&
+        selection.completeness === "complete" &&
+        selection.truncated === false &&
+        selection.gaps.length === 0 &&
+        selection.reasons.length === 0;
     }
 
-    const plans = buildTargetArgvPlans(canonicalRoot, targets, active);
-    if (plans.length === 0) return { status: "unchanged", reason: "no-tests" };
+    const initialPlans = buildTargetArgvPlans(canonicalRoot, targets, active);
+    if (initialPlans.length === 0) return { status: "unchanged", reason: "no-tests" };
+
+    interface RecycledEntry {
+      readonly target: SelectionTarget;
+      readonly file: string;
+      readonly testFileDigest: string;
+      readonly dependencyDigest: string;
+      readonly dependencies?: readonly FileDigestEntry[];
+    }
+    let recycleSnapshot: TestMapSnapshot | undefined;
+    let recycledEntries: RecycledEntry[] = [];
+    let remainingTargets: SelectionTarget[] = [...targets];
+    let runPlans: TargetArgvPlan[] = initialPlans;
+
+    if (recycleEligible && !signalAborted()) {
+      const recycleStarted = now();
+      const recycleDeadline = recycleStarted + AUTOTEST_RECYCLE_QUERY_BUDGET_MS;
+      const withinBudget = (): boolean => now() <= recycleDeadline && now() < deadlineAt;
+      const snapshotResult = input.store.readTestMapSnapshot({ workspaceId: workspace.id });
+      if (
+        withinBudget() &&
+        snapshotResult.status === "found" &&
+        snapshotResult.value.metadata.complete === true &&
+        (snapshotResult.value.metadata.envFingerprint === undefined ||
+          snapshotResult.value.metadata.envFingerprint === envFingerprint)
+      ) {
+        const snapshot = snapshotResult.value;
+        const byAdapter = new Map<string, SelectionTarget[]>();
+        for (const target of targets) {
+          const list = byAdapter.get(target.adapterId) ?? [];
+          list.push(target);
+          byAdapter.set(target.adapterId, list);
+        }
+        const plannedById = new Map<string, RecycledEntry>();
+        let budgetExceeded = false;
+        for (const [adapterId, groupTargets] of [...byAdapter.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+          if (!withinBudget()) {
+            budgetExceeded = true;
+            break;
+          }
+          const adapter = active.find((candidate) => candidate.id === adapterId);
+          const planEntry = initialPlans.find((candidate) => candidate.adapterId === adapterId);
+          if (adapter === undefined || planEntry === undefined) continue;
+          const variant = normalizeAdapterVariant(adapterId, [planEntry.plan.command, ...planEntry.plan.args]);
+          if (variant === undefined) continue;
+          const prepared: RecycledEntry[] = [];
+          for (const target of groupTargets) {
+            const mapRecord = snapshot.tests.find(
+              (test) => test.testId === target.testId && test.file === target.file && test.name === target.name,
+            );
+            if (mapRecord === undefined) continue;
+            const safe = safeTestFileDigest(canonicalRoot, target.file);
+            if (!safe.validPath) continue;
+            prepared.push({
+              target,
+              file: safe.path,
+              testFileDigest: safe.digest,
+              dependencyDigest: mapRecord.dependencyDigest,
+              ...(mapRecord.dependencies.length === 0 ? {} : { dependencies: mapRecord.dependencies }),
+            });
+          }
+          if (prepared.length === 0) continue;
+          const query = input.store.queryRecyclablePlan({
+            workspaceId: workspace.id,
+            envFingerprint,
+            configFingerprint,
+            runner: { runner: adapter.id, adapterVersion: adapter.version, command: variant, filter: null },
+            tests: prepared.map((entry) => ({
+              testId: entry.target.testId,
+              file: entry.file,
+              name: entry.target.name,
+              ...(entry.target.symbol === undefined || entry.target.symbol === null ? {} : { symbol: entry.target.symbol }),
+              kind: entry.target.kind,
+              testFileDigest: entry.testFileDigest,
+              dependencyDigest: entry.dependencyDigest,
+            })),
+          });
+          if (query.status !== "found") continue;
+          for (const entry of prepared) {
+            const decision = query.value.entries.find((candidate) => candidate.testId === entry.target.testId);
+            if (decision?.recyclable === true) plannedById.set(entry.target.testId, entry);
+          }
+        }
+        if (!budgetExceeded && withinBudget() && plannedById.size > 0) {
+          recycledEntries = targets
+            .filter((target) => plannedById.has(target.testId))
+            .map((target) => plannedById.get(target.testId) as RecycledEntry);
+          remainingTargets = targets.filter((target) => !plannedById.has(target.testId));
+          runPlans = buildTargetArgvPlans(canonicalRoot, remainingTargets, active);
+          recycleSnapshot = snapshot;
+        }
+      } else {
+        recycleSnapshot = snapshotResult.status === "found" ? snapshotResult.value : undefined;
+      }
+    }
 
     const observations: Observation[] = [];
     let failureReason: AutoTestFailureReason | undefined;
 
-    for (const plan of plans) {
+    for (const plan of runPlans) {
       const remaining = deadlineAt - now();
       if (remaining <= 0 || signalAborted()) {
         failureReason = signalAborted() ? "runner-cancelled" : "timeout";
@@ -541,18 +616,41 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
     }
 
     const parsedTests = observations.flatMap((observation) => observation.parsed?.tests ?? []);
-    const counts = countOutcomes(parsedTests);
+    const freshCounts = countOutcomes(parsedTests);
+    const recycledCount = recycledEntries.length;
+    const counts = {
+      passed: freshCounts.passed + recycledCount,
+      failed: freshCounts.failed,
+      total: freshCounts.total + recycledCount,
+    };
+    const metadataPlans = runPlans.length > 0 ? runPlans : initialPlans;
     const command =
       observations.length > 0
         ? observations.map((observation) => describeCommand(observation.plan.plan)).join(" ; ")
-        : plans.map((plan) => describeCommand(plan.plan)).join(" ; ");
-    const runnerName = [...new Set(plans.map((plan) => plan.adapter.id))].join(",");
-    const adapterVersion = [...new Set(plans.map((plan) => plan.adapter.version))].join(",");
-    const output = observations
+        : metadataPlans.map((plan) => describeCommand(plan.plan)).join(" ; ");
+    const runnerName = [...new Set(metadataPlans.map((plan) => plan.adapter.id))].join(",");
+    const adapterVersion = [...new Set(metadataPlans.map((plan) => plan.adapter.version))].join(",");
+    const executedOutput = observations
       .map((observation) => observation.output)
       .filter((text) => text.length > 0)
       .join("\n");
-    const truncated = observations.some((observation) => observation.truncated);
+    const recycledNote =
+      recycledCount > 0
+        ? `Recycled ${String(recycledCount)} PASS target(s) from complete stored runs: ${recycledEntries
+            .map((entry) => `${entry.target.file}::${entry.target.name}`)
+            .sort((left, right) => left.localeCompare(right))
+            .join(", ")}`
+        : undefined;
+    let output = executedOutput;
+    if (recycledNote !== undefined) {
+      output = output.length > 0 ? `${output}${output.endsWith("\n") ? "" : "\n"}${recycledNote}` : recycledNote;
+    }
+    let truncated = observations.some((observation) => observation.truncated);
+    if (recycledNote !== undefined) {
+      const boundedOutput = boundDetailText(output, detailMaxBytes);
+      output = boundedOutput.text;
+      truncated = truncated || boundedOutput.truncated;
+    }
     const exitCode = observations.find((observation) => observation.result !== undefined)?.result?.exitCode ?? null;
     const finishedAt = Math.max(startedAt, Math.trunc(now()));
     const runFiltered = filtered;
@@ -576,8 +674,44 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
     if (recordedRun.status !== "found") return { status: "unchanged", reason: "store-write-failed", detail: recordedRun.reason };
     const runId = recordedRun.value.runId;
 
-    if (parsedTests.length > 0) {
-      const recordedResults = input.store.recordTestResults(runId, resultInputsForTests(canonicalRoot, parsedTests));
+    const freshTargets: ResultTarget[] = remainingTargets.map((target) => {
+      const mapRecord = recycleSnapshot?.tests.find(
+        (test) => test.testId === target.testId && test.file === target.file && test.name === target.name,
+      );
+      return {
+        testId: target.testId,
+        adapterId: target.adapterId,
+        file: target.file,
+        name: target.name,
+        ...(target.symbol === undefined || target.symbol === null ? {} : { symbol: target.symbol }),
+        kind: target.kind,
+        granularity: target.granularity,
+        ...(mapRecord === undefined
+          ? {}
+          : { dependencyDigest: mapRecord.dependencyDigest, dependencies: mapRecord.dependencies }),
+      };
+    });
+    const freshResultInputs: TestResultInput[] =
+      parsedTests.length > 0
+        ? [
+            ...buildResultInputsForTargets(canonicalRoot, parsedTests, freshTargets, { root: canonicalRoot }).inputs,
+          ]
+        : [];
+    const recycledInputs: TestResultInput[] = recycledEntries.map((entry) => ({
+      testId: entry.target.testId,
+      file: entry.file,
+      name: entry.target.name,
+      ...(entry.target.symbol === undefined || entry.target.symbol === null ? {} : { symbol: entry.target.symbol }),
+      kind: entry.target.kind,
+      outcome: "pass" as const,
+      durationMs: 0,
+      testFileDigest: entry.testFileDigest,
+      dependencyDigest: entry.dependencyDigest,
+      ...(entry.dependencies === undefined ? {} : { dependencies: [...entry.dependencies] }),
+    }));
+    const allResultInputs = [...freshResultInputs, ...recycledInputs];
+    if (allResultInputs.length > 0) {
+      const recordedResults = input.store.recordTestResults(runId, allResultInputs);
       if (recordedResults.status !== "found") {
         return { status: "unchanged", reason: "store-write-failed", runId, detail: recordedResults.reason };
       }
@@ -603,6 +737,7 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       total: counts.total,
       failed: counts.failed,
       ref,
+      ...(recycledCount > 0 ? { recycled: recycledCount } : {}),
     });
     return {
       status: "completed",
@@ -613,6 +748,7 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
       passed: counts.passed,
       failed: counts.failed,
       total: counts.total,
+      ...(recycledCount > 0 ? { recycled: recycledCount } : {}),
     };
   } catch (error) {
     return {

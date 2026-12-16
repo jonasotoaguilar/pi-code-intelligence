@@ -3,15 +3,21 @@ import Value from "typebox/value";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
 import type { CommandRunner } from "../../../contracts/ports.ts";
+import { createDefaultAdapters } from "../../autotest/adapters/index.ts";
 import type { Adapter } from "../../autotest/adapters/types.ts";
+import { observeBashTestRun } from "../../autotest/bash-observe.ts";
 import {
+  activeTestAdapters,
   runAffectedAutoTests,
   workspaceForCwd,
   type AutoTestExecutionOutcome,
   type AutoTestFailureReason,
   type AutoTestTrigger,
 } from "../../autotest/execution.ts";
+import { captureEnvFingerprint } from "../../autotest/fingerprints.ts";
+import { ensureTestMap } from "../../autotest/graph/map.ts";
 import type { AutotestStore } from "../../autotest/store.ts";
+import { readBashFacts } from "./bash-result.ts";
 
 /**
  * Pi-side wiring of the auto-test hook (T4, D5).
@@ -54,8 +60,25 @@ export interface AutoTestMutationResult {
   readonly outcome: AutoTestExecutionOutcome;
 }
 
+export interface AutoTestBashRequest {
+  readonly command: string;
+  readonly output: string;
+  readonly outputComplete: boolean;
+  readonly exitCode?: number | null;
+  readonly cwd?: string;
+  readonly toolCallId: string;
+}
+
+export interface AutoTestBashObservationResult {
+  readonly status: "recorded" | "skipped";
+  readonly reason?: string;
+  readonly runId?: number;
+}
+
 export interface AutoTestController {
   runMutation(request: AutoTestMutationRequest): Promise<AutoTestMutationResult>;
+  /** Observes a bash test command/result pair; never executes a test or edits the host result. */
+  observeBash(request: AutoTestBashRequest): Promise<AutoTestBashObservationResult>;
   /** The workspace id the retrieval tool should read; undefined when no workspace is explicit. */
   workspaceId(): string | undefined;
 }
@@ -115,9 +138,60 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
     }
   }
 
+  async function executeBash(request: AutoTestBashRequest): Promise<AutoTestBashObservationResult> {
+    try {
+      if (!deps.enabled()) return { status: "skipped", reason: "disabled" };
+      if (!deps.trusted()) return { status: "skipped", reason: "untrusted" };
+      const store = deps.store();
+      if (store === undefined) return { status: "skipped", reason: "store-unavailable" };
+      const cwd = request.cwd ?? deps.cwd?.();
+      const workspace = workspaceForCwd(cwd);
+      if (workspace === undefined) return { status: "skipped", reason: "no-workspace" };
+      // A complete bash run can only seed recyclable passes against a complete map. Build the
+      // map once when it is missing (bounded); direct observation without a map stays non-seeding.
+      const snapshot = store.readTestMapSnapshot({ workspaceId: workspace.id });
+      if (snapshot.status !== "found") {
+        try {
+          const adapters = deps.adapters ?? createDefaultAdapters();
+          const active = activeTestAdapters(workspace.root, adapters);
+          if (active.length > 0) {
+            const ensureMap = deps.ensureMap ?? ensureTestMap;
+            const envFingerprint = captureEnvFingerprint(deps.env === undefined ? {} : { env: deps.env });
+            ensureMap(workspace, active, {
+              store,
+              envFingerprint,
+              timeoutMs: deps.mapTimeoutMs ?? 5_000,
+              ...(deps.now === undefined ? {} : { now: deps.now }),
+            });
+          }
+        } catch {
+          // A failed map build leaves the observation non-recyclable, never fails the bash result.
+        }
+      }
+      const outcome = observeBashTestRun({
+        store,
+        workspace,
+        command: request.command,
+        output: request.output,
+        outputComplete: request.outputComplete,
+        ...(request.exitCode === undefined ? {} : { exitCode: request.exitCode }),
+        ...(deps.adapters === undefined ? {} : { adapters: deps.adapters }),
+        ...(deps.now === undefined ? {} : { now: deps.now }),
+        ...(deps.env === undefined ? {} : { env: deps.env }),
+      });
+      if (outcome.status === "recorded") return { status: "recorded", runId: outcome.runId };
+      return { status: "skipped", reason: outcome.reason };
+    } catch {
+      return { status: "skipped", reason: "unexpected-error" };
+    }
+  }
+
   return {
     runMutation(request: AutoTestMutationRequest): Promise<AutoTestMutationResult> {
       return serialized(() => execute(request));
+    },
+    observeBash(request: AutoTestBashRequest): Promise<AutoTestBashObservationResult> {
+      return serialized(() => executeBash(request));
     },
     workspaceId(): string | undefined {
       return workspaceForCwd(deps.cwd?.())?.id;
@@ -227,16 +301,55 @@ export async function processWriteAutoTestResult(
   }
 }
 
+async function processBashAutoTestResult(
+  event: unknown,
+  controller: AutoTestController,
+  processed: Set<string>,
+): Promise<undefined> {
+  try {
+    if (typeof event !== "object" || event === null) return undefined;
+    const record = event as Record<string, unknown>;
+    if (record["toolName"] !== "bash") return undefined;
+    const facts = readBashFacts(event);
+    if (facts === undefined) return undefined;
+    const callId = record["toolCallId"];
+    if (typeof callId !== "string" || callId.length === 0) return undefined;
+    if (processed.has(callId)) return undefined;
+    processed.add(callId);
+    await controller.observeBash({
+      command: facts.command,
+      output: facts.capturedText,
+      outputComplete: facts.completeness === "complete",
+      ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
+      toolCallId: callId,
+    });
+  } catch {
+    // Observation never throws into the host and never rewrites the bash result.
+  }
+  return undefined;
+}
+
 export function registerWriteAutoTestHook(
   pi: Pick<ExtensionAPI, "on">,
   controller: AutoTestController,
 ): { registered: boolean } {
   const processed = new Set<string>();
-  pi.on("tool_result", (event: unknown) => {
+  const bashProcessed = new Set<string>();
+  pi.on("tool_result", async (event: unknown) => {
     if (processed.size > MAX_TRACKED_CALLS) {
       const keep = [...processed].slice(Math.floor(MAX_TRACKED_CALLS / 2));
       processed.clear();
       for (const id of keep) processed.add(id);
+    }
+    if (bashProcessed.size > MAX_TRACKED_CALLS) {
+      const keep = [...bashProcessed].slice(Math.floor(MAX_TRACKED_CALLS / 2));
+      bashProcessed.clear();
+      for (const id of keep) bashProcessed.add(id);
+    }
+    const record = typeof event === "object" && event !== null ? (event as Record<string, unknown>) : undefined;
+    if (record !== undefined && record["toolName"] === "bash") {
+      await processBashAutoTestResult(event, controller, bashProcessed);
+      return undefined;
     }
     return processWriteAutoTestResult(event, controller, processed);
   });

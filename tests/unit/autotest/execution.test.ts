@@ -63,6 +63,22 @@ describe("auto-test summary and detail formatting", () => {
       formatAutoTestSummary({ testChanged: true, passed: 5, total: 8, failed: 3, ref: "AT-8" }),
       "Test changed 5/8 FAILED (3 failed), detail in AT-8",
     );
+    assert.equal(
+      formatAutoTestSummary({ testChanged: false, passed: 13, total: 13, failed: 0, ref: "AT-9", recycled: 12 }),
+      "Transitive tests 13/13 PASSED (12 recycled), detail in AT-9",
+    );
+    assert.equal(
+      formatAutoTestSummary({ testChanged: false, passed: 12, total: 14, failed: 2, ref: "AT-10", recycled: 12 }),
+      "Transitive tests 12/14 FAILED (2 failed, 12 recycled), detail in AT-10",
+    );
+    assert.equal(
+      formatAutoTestSummary({ testChanged: true, passed: 5, total: 8, failed: 0, ref: "AT-11", recycled: 3 }),
+      "Test changed 5/8 PASSED (3 recycled), detail in AT-11",
+    );
+    assert.equal(
+      formatAutoTestSummary({ testChanged: true, passed: 5, total: 8, failed: 3, ref: "AT-12", recycled: 3 }),
+      "Test changed 5/8 FAILED (3 failed, 3 recycled), detail in AT-12",
+    );
   });
 
   it("bounds detail bytes safely and combines stdout/stderr deterministically", () => {
