@@ -106,7 +106,7 @@ mod tests {
     assert.equal(affected.wholeSuite, false);
     assert.deepEqual(
       affected.tests.map((test) => `${test.file}:${test.name}`).sort(),
-      ["src/foo.rs:tests::foo_works", "src/lib.rs:tests::lib_works", "tests/api.rs:it_works"],
+      ["src/foo.rs:foo::tests::foo_works", "src/lib.rs:tests::lib_works", "tests/api.rs:it_works"],
     );
 
     const selection = selectTests(workspace, ["src/foo.rs"], { store: temp.store, adapters: [adapter] });
@@ -119,6 +119,6 @@ mod tests {
     assert.equal(plan?.command, "cargo");
     assert.ok(plan?.args.includes("test"));
     assert.ok(plan?.args.includes("--test"));
-    assert.ok(plan?.args.includes("tests::foo_works"));
+    assert.ok(plan?.args.includes("foo::tests::foo_works"));
   });
 });

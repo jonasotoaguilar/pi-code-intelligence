@@ -239,8 +239,15 @@ export function computeUnmatchedFilters(
     }
   }
   if (selection.packages !== undefined) {
+    const normalizePackage = (value: string): string => value.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
     for (const packageName of selection.packages) {
-      if (![...seen.packages].some((candidate) => candidate === packageName || candidate.endsWith(`/${packageName}`))) {
+      const target = normalizePackage(packageName);
+      if (
+        ![...seen.packages].some((candidate) => {
+          const normalized = normalizePackage(candidate);
+          return normalized === target || normalized.endsWith(`/${target}`);
+        })
+      ) {
         unmatched.push(packageName);
       }
     }

@@ -111,10 +111,20 @@ function parseIntegrationFile(file: string, source: string): { refs: TestRef[]; 
   return { refs, unknowns };
 }
 
+function rustModulePrefix(file: string): string[] {
+  const normalized = file.replaceAll("\\", "/");
+  const srcMarker = normalized.includes("/src/") ? normalized.slice(normalized.lastIndexOf("/src/") + 5) : normalized.startsWith("src/") ? normalized.slice(4) : normalized;
+  if (srcMarker === "lib.rs" || srcMarker === "main.rs") return [];
+  let stem = srcMarker.replace(/\.rs$/, "");
+  if (stem.endsWith("/mod")) stem = stem.slice(0, -4);
+  return stem.split("/").filter((segment) => segment.length > 0);
+}
+
 function parseUnitFile(file: string, source: string): { refs: TestRef[]; unknowns: string[] } {
   const refs: TestRef[] = [];
   const unknowns: string[] = [];
   const occurrences = new Map<string, number>();
+  const modulePrefix = rustModulePrefix(file);
   let cfgPending = false;
   let inCfg = false;
   let moduleName = "";
@@ -122,7 +132,7 @@ function parseUnitFile(file: string, source: string): { refs: TestRef[]; unknown
   let pendingTest = false;
 
   const add = (prefix: string, fn: string): void => {
-    const name = `${prefix}::${fn}`;
+    const name = [...modulePrefix, prefix, fn].filter((part) => part.length > 0).join("::");
     const kind: TestKind = rustKind(file, fn, "unit");
     const granularity = name === fn && isSymbolSelectable(kind) ? "symbol" : "file";
     const occurrence = occurrences.get(name) ?? 0;
@@ -499,7 +509,8 @@ function parseLibtestText(input: ReportInput): ParsedReport {
   const tests: ParsedTestRecord[] = [];
   const occurrences = new Map<string, number>();
   let sawRunning = false;
-  let summary: { passed: number; failed: number; ignored: number } | undefined;
+  let summaryCount = 0;
+  const summary = { passed: 0, failed: 0, ignored: 0 };
   const fallbackFile =
     input.selection?.files !== undefined && input.selection.files.length === 1
       ? relativeToWorkspace(input.workspaceRoot ?? input.selection.root, input.selection.files[0] as string)
@@ -535,17 +546,16 @@ function parseLibtestText(input: ReportInput): ParsedReport {
     }
     const summaryMatch = summaryPattern.exec(line);
     if (summaryMatch !== null) {
-      summary = {
-        passed: Number(summaryMatch[1]),
-        failed: Number(summaryMatch[2]),
-        ignored: Number(summaryMatch[3]),
-      };
+      summaryCount += 1;
+      summary.passed += Number(summaryMatch[1]);
+      summary.failed += Number(summaryMatch[2]);
+      summary.ignored += Number(summaryMatch[3]);
     }
   }
-  if (!sawRunning && summary === undefined && tests.length === 0) {
+  if (!sawRunning && summaryCount === 0 && tests.length === 0) {
     return emptyRustReport(input, "libtest", ["output does not look like libtest output"]);
   }
-  if (summary === undefined) {
+  if (summaryCount === 0) {
     errors.push("libtest summary line is missing");
   } else {
     const actualPassed = tests.filter((test) => test.outcome === "pass").length;
@@ -576,7 +586,7 @@ function parseLibtestText(input: ReportInput): ParsedReport {
     completeness: complete ? "complete" : "partial",
     tests,
     unmatchedFilters: computeUnmatchedFilters(input.selection, seen, input.workspaceRoot),
-    noTests: summary !== undefined && summary.passed + summary.failed + summary.ignored === 0 && tests.length === 0,
+    noTests: summaryCount > 0 && summary.passed + summary.failed + summary.ignored === 0 && tests.length === 0,
     timedOut: input.timedOut === true,
     buildFailures: [],
     errors,

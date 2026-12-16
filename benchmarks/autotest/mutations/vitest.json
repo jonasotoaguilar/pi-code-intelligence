@@ -1,0 +1,156 @@
+{
+  "fixture": "vitest",
+  "framework": "vitest",
+  "language": "javascript",
+  "runnerKind": "shim",
+  "cases": [
+    {
+      "id": "vitest-direct",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the module.",
+      "changedFiles": ["src/math.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/math.spec.mjs"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/math.mjs", "from": "return a + b;", "to": "return a - b;" }
+      ]
+    },
+    {
+      "id": "vitest-indirect",
+      "category": "indirect",
+      "description": "Changing C selects chain.spec.mjs through chain-a -> chain-b -> chain-c.",
+      "changedFiles": ["src/chain-c.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/chain.spec.mjs"],
+        "oracleFailing": ["chain computes indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain-c.mjs", "from": "export const c = 3;", "to": "export const c = 4;" }
+      ]
+    },
+    {
+      "id": "vitest-test-edit",
+      "category": "test-edit",
+      "description": "Editing a spec file selects the changed test file and reports its failure.",
+      "changedFiles": ["tests/unit/math.spec.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/math.spec.mjs"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "tests/unit/math.spec.mjs",
+          "from": "assert.equal(add(1, 2), 3);",
+          "to": "assert.equal(add(1, 2), 4);"
+        }
+      ]
+    },
+    {
+      "id": "vitest-config",
+      "category": "config",
+      "description": "Manifest, lockfile and vitest config changes widen selection to the whole suite.",
+      "changedFiles": ["package-lock.json", "package.json", "vitest.config.ts"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["config-change", "lockfile-change", "manifest-change"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "replace", "file": "package.json", "from": "\"version\": \"1.0.0\"", "to": "\"version\": \"1.0.1\"" },
+        { "op": "replace", "file": "package-lock.json", "from": "\"version\": \"1.0.0\"", "to": "\"version\": \"1.0.1\"" },
+        {
+          "op": "replace",
+          "file": "vitest.config.ts",
+          "from": "include: [\"tests/**/*.spec.mjs\"],",
+          "to": "include: [\"tests/**/*.spec.mjs\"], // oracle config mutation"
+        }
+      ]
+    },
+    {
+      "id": "vitest-dynamic",
+      "category": "dynamic",
+      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": ["src/dynamic-gap.mjs", "src/math.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["map-incomplete"],
+        "gapCodes": ["dynamic-import"],
+        "oracleFailing": ["math adds direct"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "src/dynamic-gap.mjs",
+          "content": "const target = \"./math.mjs\";\n\nexport async function loadDynamic() {\n  return import(target);\n}\n"
+        },
+        { "op": "replace", "file": "src/math.mjs", "from": "return a + b;", "to": "return a - b;" }
+      ]
+    },
+    {
+      "id": "vitest-e2e",
+      "category": "e2e",
+      "description": "An e2e spec kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": ["tests/e2e/checkout.e2e.spec.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["e2e-widening"],
+        "oracleFailing": ["e2e checkout flow"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "tests/e2e/checkout.e2e.spec.mjs",
+          "content": "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\n\ntest(\"e2e checkout flow\", () => {\n  assert.equal(1, 2);\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "vitest-no-match",
+      "category": "no-match",
+      "description": "Changing a production file with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["src/unused.mjs"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "src/unused.mjs", "content": "export const unused = 1;\n" }
+      ]
+    },
+    {
+      "id": "vitest-unsupported",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": ["scripts/tool.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "scripts/tool.rb", "content": "puts \"unsupported fixture asset\"\n" }
+      ]
+    },
+    {
+      "id": "vitest-recycle-safety",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["src/chain-c.mjs"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["tests/unit/chain.spec.mjs"],
+        "oracleFailing": ["chain computes indirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "src/chain-c.mjs", "from": "export const c = 3;", "to": "export const c = 4;" }
+      ]
+    }
+  ]
+}

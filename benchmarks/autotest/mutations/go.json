@@ -1,0 +1,159 @@
+{
+  "fixture": "go",
+  "framework": "go",
+  "language": "go",
+  "runnerKind": "real",
+  "cases": [
+    {
+      "id": "go-direct",
+      "category": "direct",
+      "description": "Direct production behavior change fails the one unit test that imports the package.",
+      "changedFiles": ["pkg/math/math.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["pkg/math/math_test.go"],
+        "oracleFailing": ["TestMathDirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "pkg/math/math.go", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "go-indirect",
+      "category": "indirect",
+      "description": "Changing chainc selects chain_test.go through chaina -> chainb -> chainc imports.",
+      "changedFiles": ["pkg/chainc/c.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["pkg/chaina/chain_test.go"],
+        "oracleFailing": ["TestChainIndirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "pkg/chainc/c.go", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "go-test-edit",
+      "category": "test-edit",
+      "description": "Editing a test file selects the changed test and reports its failure.",
+      "changedFiles": ["pkg/math/math_test.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["pkg/math/math_test.go"],
+        "oracleFailing": ["TestMathDirect"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "pkg/math/math_test.go",
+          "from": "if DirectValue() != 3 {",
+          "to": "if DirectValue() != 4 {"
+        }
+      ]
+    },
+    {
+      "id": "go-config",
+      "category": "config",
+      "description": "go.mod and go.sum changes widen selection to the whole suite.",
+      "changedFiles": ["go.mod", "go.sum"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["lockfile-change", "manifest-change"],
+        "oracleFailing": []
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "go.mod",
+          "from": "go 1.22",
+          "to": "go 1.22\n// oracle manifest mutation"
+        },
+        { "op": "write", "file": "go.sum", "content": "\n" }
+      ]
+    },
+    {
+      "id": "go-dynamic",
+      "category": "dynamic",
+      "description": "An unresolved local import makes the map incomplete and widens to the whole suite.",
+      "changedFiles": ["pkg/dynamicgap/dynamic.go", "pkg/math/math.go"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["map-incomplete"],
+        "gapCodes": ["unresolved-local-package"],
+        "oracleFailing": ["TestMathDirect"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "pkg/dynamicgap/dynamic.go",
+          "content": "package dynamicgap\n\nimport \"example.com/autotestfixture/pkg/missingpkg\"\n\nfunc Loaded() int {\n\treturn missingpkg.Value()\n}\n"
+        },
+        { "op": "replace", "file": "pkg/math/math.go", "from": "return 3", "to": "return 4" }
+      ]
+    },
+    {
+      "id": "go-e2e",
+      "category": "e2e",
+      "description": "An e2e test kind widens selection to the whole suite so the e2e failure is not escaped.",
+      "changedFiles": ["e2e/flow_test.go"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["e2e-widening"],
+        "oracleFailing": ["TestE2EFlow"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "e2e/flow_test.go",
+          "content": "package e2e\n\nimport \"testing\"\n\nfunc TestE2EFlow(t *testing.T) {\n\tt.Fatalf(\"e2e failure\")\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "go-no-match",
+      "category": "no-match",
+      "description": "Changing a production package with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["pkg/unused/unused.go"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"],
+        "oracleFailing": []
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "pkg/unused/unused.go",
+          "content": "package unused\n\nfunc UnusedValue() int {\n\treturn 1\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "go-unsupported",
+      "category": "unsupported",
+      "description": "An unsupported file extension widens selection to the whole suite.",
+      "changedFiles": ["scripts/tool.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "oracleFailing": []
+      },
+      "patch": [
+        { "op": "write", "file": "scripts/tool.rb", "content": "puts \"unsupported fixture asset\"\n" }
+      ]
+    },
+    {
+      "id": "go-recycle-safety",
+      "category": "recycle",
+      "description": "A complete pass recycles until a dependency changes; failure/skip/flaky never recycle a stale PASS.",
+      "changedFiles": ["pkg/chainc/c.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "selectedFiles": ["pkg/chaina/chain_test.go"],
+        "oracleFailing": ["TestChainIndirect"]
+      },
+      "patch": [
+        { "op": "replace", "file": "pkg/chainc/c.go", "from": "return 3", "to": "return 4" }
+      ]
+    }
+  ]
+}

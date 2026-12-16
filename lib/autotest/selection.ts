@@ -179,7 +179,9 @@ export function buildTargetArgvPlans(
     let selection: TestSelection;
     if (adapterId === "go") {
       const packages = [...new Set(files.map(goPackage))].sort((left, right) => left.localeCompare(right));
-      selection = { root, packages, names, files };
+      // `go test -json` reports package import paths, never source file paths; keep file
+      // selectors out of the plan selection so they are not misread as unmatched filters.
+      selection = { root, packages, names };
     } else if (adapterId === "rust") {
       selection = { root, files, names };
     } else {
