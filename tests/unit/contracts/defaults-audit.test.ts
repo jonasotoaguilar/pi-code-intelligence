@@ -140,6 +140,41 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "policy, tighten-only for project layers, trusted workspaces only; ships off until T4/T6 measure selection " +
       "recall and loop savings",
   },
+  "autotest.trigger": {
+    value: "all-edits",
+    status: "documented",
+    evidence:
+      "T12 cost-aware hook policy preserves the current edit+write trigger behavior; non-default trigger policies " +
+      "trade cost against coverage and must be benchmarked before adoption",
+  },
+  "autotest.scope": {
+    value: "transitive",
+    status: "documented",
+    evidence:
+      "T12 cost-aware hook policy preserves the current full transitive closure selection; direct/depth1/depth2 " +
+      "trade recall for cost and are not defaults until measured",
+  },
+  "autotest.skipWhenAllRecyclable": {
+    value: false,
+    status: "documented",
+    evidence:
+      "T12 default preserves the current recycled-summary/run path; opt-in skips creating a new run/detail/summary " +
+      "when every selected test is recyclable and leaves failure/mixed/widened paths unchanged",
+  },
+  "autotest.maxHookMs": {
+    value: 30000,
+    status: "conservative",
+    evidence:
+      "T12 carries the existing 30s internal hook deadline into configuration, bounded to 1..300000 ms and clamped " +
+      "at runtime; selection/map budgets remain separate",
+  },
+  "autotest.noRerunGuidance": {
+    value: false,
+    status: "off-until-gate",
+    evidence:
+      "T12 model-facing `do not re-run the same tests` guideline is opt-in and unmeasured; off preserves prompt " +
+      "bytes and only emits the fixed-length section when explicitly enabled with autoTest",
+  },
   "explore.defaultContent": {
     value: "code",
     status: "documented",
@@ -276,6 +311,7 @@ describe("shipped defaults (B04 audit)", () => {
       .filter(([, entry]) => entry.status === "off-until-gate")
       .map(([path]) => path);
     assert.deepEqual(offUntilGate.sort(), [
+      "autotest.noRerunGuidance",
       "features.augmentation",
       "features.autoTest",
       "features.explore",

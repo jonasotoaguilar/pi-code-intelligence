@@ -9,6 +9,16 @@ import { confineWorkspacePath } from "./paths.ts";
 import type { AutotestStore, StoreResult, WorkspaceRef } from "./store.ts";
 import type { TestGranularity, TestKind } from "./types.ts";
 
+/** Selection reach around changed files; `transitive` is the historical full closure. */
+export type SelectionScope = "transitive" | "direct" | "depth1" | "depth2";
+
+/** Reverse-edge hops allowed from a changed file to a test file for each narrowed scope. */
+const SCOPE_MAX_HOPS: Readonly<Record<Exclude<SelectionScope, "transitive">, number>> = {
+  direct: 1,
+  depth1: 2,
+  depth2: 3,
+};
+
 export interface SelectTestsOptions {
   readonly store: AutotestStore;
   readonly adapters?: readonly Adapter[];
@@ -21,6 +31,7 @@ export interface SelectTestsOptions {
   readonly timeoutMs?: number;
   readonly maxTests?: number;
   readonly fullSuite?: boolean;
+  readonly scope?: SelectionScope;
   readonly signal?: AbortSignal;
 }
 
@@ -56,6 +67,8 @@ export interface SelectionResult {
   readonly durationMs: number;
   readonly filters: readonly AdapterSelectionFilter[];
   readonly argvPlans: readonly ArgvPlan[];
+  /** Policy scope applied to this selection; `transitive` is the default full closure. */
+  readonly scope: SelectionScope;
   /** True only for a bounded, filtered selection where clean closures may recycle. */
   readonly recycleEligible: boolean;
 }
@@ -206,6 +219,7 @@ function fallbackResult(input: {
   readonly detail: string;
   readonly maxTests: number;
   readonly durationMs: number;
+  readonly scope: SelectionScope;
   readonly completeness?: SelectionCompleteness;
 }): SelectionResult {
   const changedSet = new Set(input.normalizedChanged);
@@ -231,6 +245,7 @@ function fallbackResult(input: {
     durationMs: input.durationMs,
     filters,
     argvPlans,
+    scope: input.scope,
     recycleEligible: false,
   };
 }
@@ -249,6 +264,7 @@ export function selectTests(
   const start = now();
   const timeoutMs = options.timeoutMs ?? 500;
   const maxTests = options.maxTests ?? 200;
+  const scope: SelectionScope = options.scope ?? "transitive";
   const elapsed = (): number => Math.max(0, now() - start);
   const root = workspace.root;
   const adaptersInput = options.adapters ?? createDefaultAdapters();
@@ -273,6 +289,7 @@ export function selectTests(
       durationMs: elapsed(),
       filters: [],
       argvPlans: [],
+      scope,
       recycleEligible: false,
     };
   }
@@ -334,6 +351,7 @@ export function selectTests(
       durationMs: elapsed(),
       filters: plans.filters,
       argvPlans: plans.argvPlans,
+      scope,
       recycleEligible: false,
     };
   }
@@ -373,6 +391,7 @@ export function selectTests(
       detail,
       maxTests,
       durationMs: elapsed(),
+      scope,
     });
   }
 
@@ -391,6 +410,7 @@ export function selectTests(
   let wholeSuite = data.wholeSuite;
   let completeness = data.completeness;
   let truncated = data.truncated;
+  const uncertainById = new Map(data.tests.map((test) => [test.testId, test.uncertain === true]));
 
   if (current.gaps.length > 0) {
     wholeSuite = true;
@@ -438,6 +458,49 @@ export function selectTests(
     }
   }
 
+  if (!wholeSuite && scope !== "transitive" && selectedRefs.length > 0) {
+    // Narrow scope only filters clean matched tests; uncertain closures are always kept, and any
+    // safety widening (e2e/unknown/config/global gaps) already set `wholeSuite` above.
+    const maxHops = SCOPE_MAX_HOPS[scope];
+    const reachable = new Set<string>();
+    let frontier = [...normalizedChanged];
+    const visited = new Set(frontier);
+    let edgeReadFailed = false;
+    for (let hop = 0; hop < maxHops && frontier.length > 0; hop += 1) {
+      const edges = options.store.readTestMapEdges({ workspaceId: workspace.id, to: frontier });
+      if (edges.status !== "found") {
+        edgeReadFailed = true;
+        break;
+      }
+      const next = new Set<string>();
+      for (const edge of edges.value) {
+        if (!visited.has(edge.from)) {
+          visited.add(edge.from);
+          next.add(edge.from);
+          reachable.add(edge.from);
+        }
+      }
+      frontier = [...next].sort((left, right) => left.localeCompare(right));
+    }
+    if (edgeReadFailed) {
+      reasons.push({
+        code: "scope-degraded",
+        detail: `scope ${scope} could not read map edges; keeping the transitive selection`,
+      });
+    } else {
+      const before = selectedRefs.length;
+      selectedRefs = selectedRefs.filter(
+        (ref) => uncertainById.get(ref.id) === true || reachable.has(ref.file),
+      );
+      if (selectedRefs.length < before) {
+        reasons.push({
+          code: "scope-filtered",
+          detail: `scope ${scope} kept ${String(selectedRefs.length)} of ${String(before)} matched test(s)`,
+        });
+      }
+    }
+  }
+
   if (now() > start + Math.max(0, timeoutMs)) {
     return fallbackResult({
       root,
@@ -448,12 +511,12 @@ export function selectTests(
       detail: `selection exceeded the ${timeoutMs}ms hard timeout during post-query processing`,
       maxTests,
       durationMs: elapsed(),
+      scope,
     });
   }
 
   const bounded = applyBounds(selectedRefs, maxTests, dedupeReasons(reasons), completeness);
   const finalRefs = bounded.refs;
-  const uncertainById = new Map(data.tests.map((test) => [test.testId, test.uncertain === true]));
   const targets = finalRefs.map((ref) => toSelectionTarget(ref, uncertainById.get(ref.id) === true));
   const plans = buildArgvPlans(root, targets, available);
   const finalTruncated = truncated || bounded.truncated;
@@ -470,6 +533,7 @@ export function selectTests(
     durationMs: elapsed(),
     filters: plans.filters,
     argvPlans: plans.argvPlans,
+    scope,
     recycleEligible: !wholeSuite && !finalTruncated,
   };
 }

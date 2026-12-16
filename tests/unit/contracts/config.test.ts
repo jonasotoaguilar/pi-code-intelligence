@@ -31,6 +31,13 @@ describe("DEFAULT_CONFIG", () => {
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
       explore: { defaultContent: "code" },
+      autotest: {
+        trigger: "all-edits",
+        scope: "transitive",
+        skipWhenAllRecyclable: false,
+        maxHookMs: 30000,
+        noRerunGuidance: false,
+      },
       prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
       roles: { default: "default", routing: {} },
       modelProfiles: { default: "universal", routing: {} },
@@ -148,6 +155,46 @@ describe("validateConfigLayer", () => {
       assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.knowledgeRetrieval"));
     }
     assert.equal(validateConfigLayer({ features: { knowledgeIndexing: true } }).ok, false);
+  });
+
+  it("accepts the auto-test policy settings with strict values and bounds", () => {
+    assert.equal(
+      validateConfigLayer({
+        autotest: {
+          trigger: "code-and-tests-only",
+          scope: "depth1",
+          skipWhenAllRecyclable: true,
+          maxHookMs: 500,
+          noRerunGuidance: true,
+        },
+      }).ok,
+      true,
+    );
+    for (const trigger of ["all-edits", "code-and-tests-only", "edit-only", "off"]) {
+      assert.equal(validateConfigLayer({ autotest: { trigger } }).ok, true, trigger);
+    }
+    for (const scope of ["transitive", "direct", "depth1", "depth2"]) {
+      assert.equal(validateConfigLayer({ autotest: { scope } }).ok, true, scope);
+    }
+    const invalid: Array<[unknown, string]> = [
+      [{ autotest: { trigger: "every-edit" } }, "autotest.trigger"],
+      [{ autotest: { scope: "symbol" } }, "autotest.scope"],
+      [{ autotest: { skipWhenAllRecyclable: "yes" } }, "autotest.skipWhenAllRecyclable"],
+      [{ autotest: { noRerunGuidance: 1 } }, "autotest.noRerunGuidance"],
+      [{ autotest: { maxHookMs: 0 } }, "autotest.maxHookMs"],
+      [{ autotest: { maxHookMs: 300001 } }, "autotest.maxHookMs"],
+      [{ autotest: { maxHookMs: 12.5 } }, "autotest.maxHookMs"],
+      [{ autotest: { surprise: true } }, "autotest.surprise"],
+    ];
+    for (const [layer, path] of invalid) {
+      const result = validateConfigLayer(layer);
+      assert.equal(result.ok, false, JSON.stringify(layer));
+      if (result.ok) continue;
+      assert.ok(
+        result.diagnostics.some((d) => d.path === path && (d.code === "invalid" || d.code === "unknown-key")),
+        `${JSON.stringify(layer)} -> ${JSON.stringify(result.diagnostics)}`,
+      );
+    }
   });
 
   it("accepts the auto-test flag as a boolean only", () => {
@@ -353,6 +400,89 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.features.autoTest, false);
     assert.equal(tighten.sources["features.autoTest"], "project");
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project layer only tighten auto-test policy settings", () => {
+    const tighten = resolve({
+      projectTrusted: true,
+      project: {
+        autotest: {
+          trigger: "code-and-tests-only",
+          scope: "direct",
+          skipWhenAllRecyclable: true,
+          maxHookMs: 5000,
+          noRerunGuidance: false,
+        },
+      },
+    });
+    assert.equal(tighten.config.autotest.trigger, "code-and-tests-only");
+    assert.equal(tighten.config.autotest.scope, "direct");
+    assert.equal(tighten.config.autotest.skipWhenAllRecyclable, true);
+    assert.equal(tighten.config.autotest.maxHookMs, 5000);
+    assert.equal(tighten.sources["autotest.trigger"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+
+    const widenTrigger = resolve({
+      projectTrusted: true,
+      global: { autotest: { trigger: "off" } },
+      project: { autotest: { trigger: "all-edits" } },
+    });
+    assert.equal(widenTrigger.config.autotest.trigger, "off");
+    assert.ok(
+      widenTrigger.diagnostics.some((d) => d.layer === "project" && d.path === "autotest.trigger" && d.code === "protected"),
+    );
+
+    const widenScope = resolve({
+      projectTrusted: true,
+      global: { autotest: { scope: "direct" } },
+      project: { autotest: { scope: "transitive" } },
+    });
+    assert.equal(widenScope.config.autotest.scope, "direct");
+    assert.ok(
+      widenScope.diagnostics.some((d) => d.layer === "project" && d.path === "autotest.scope" && d.code === "protected"),
+    );
+
+    const widenRecycle = resolve({
+      projectTrusted: true,
+      global: { autotest: { skipWhenAllRecyclable: true } },
+      project: { autotest: { skipWhenAllRecyclable: false } },
+    });
+    assert.equal(widenRecycle.config.autotest.skipWhenAllRecyclable, true);
+    assert.ok(
+      widenRecycle.diagnostics.some(
+        (d) => d.layer === "project" && d.path === "autotest.skipWhenAllRecyclable" && d.code === "protected",
+      ),
+    );
+
+    const widenBudget = resolve({
+      projectTrusted: true,
+      global: { autotest: { maxHookMs: 5000 } },
+      project: { autotest: { maxHookMs: 10000 } },
+    });
+    assert.equal(widenBudget.config.autotest.maxHookMs, 5000);
+    assert.ok(
+      widenBudget.diagnostics.some((d) => d.layer === "project" && d.path === "autotest.maxHookMs" && d.code === "protected"),
+    );
+
+    const widenGuidance = resolve({
+      projectTrusted: true,
+      project: { autotest: { noRerunGuidance: true } },
+    });
+    assert.equal(widenGuidance.config.autotest.noRerunGuidance, false);
+    assert.ok(
+      widenGuidance.diagnostics.some(
+        (d) => d.layer === "project" && d.path === "autotest.noRerunGuidance" && d.code === "protected",
+      ),
+    );
+
+    const tightenGuidance = resolve({
+      projectTrusted: true,
+      global: { autotest: { noRerunGuidance: true } },
+      project: { autotest: { noRerunGuidance: false } },
+    });
+    assert.equal(tightenGuidance.config.autotest.noRerunGuidance, false);
+    assert.equal(tightenGuidance.sources["autotest.noRerunGuidance"], "project");
+    assert.deepEqual(tightenGuidance.diagnostics, []);
   });
 
   it("lets a session layer enable the auto-test flag without a restart", () => {

@@ -56,6 +56,103 @@ describe("selection engine and widening rules", () => {
     assert.deepEqual(changedTest.targets.map((target) => target.file), ["tests/a.test.ts"]);
   });
 
+  it("bounds selection by scope depth while defaulting to transitive and preserving safety widening", (t) => {
+    const temp = createTestWorkspace(t, "autotest-selection-scope-");
+    writeGraphFixture(temp.root);
+    const adapter = createNodeTestAdapter();
+    const workspace = { id: "ws-scope", root: temp.root };
+    unwrapStore(ensureTestMap(workspace, [adapter], { store: temp.store }), "ensure map");
+
+    const transitive = selectTests(workspace, ["src/a.ts"], { store: temp.store, adapters: [adapter] });
+    assert.equal(transitive.scope, "transitive");
+    assert.deepEqual(transitive.targets.map((target) => target.file), [
+      "tests/a.test.ts",
+      "tests/b.test.ts",
+      "tests/c.test.ts",
+    ]);
+    assert.ok(!transitive.reasons.some((reason) => reason.code === "scope-filtered"));
+
+    const direct = selectTests(workspace, ["src/a.ts"], {
+      store: temp.store,
+      adapters: [adapter],
+      scope: "direct",
+    });
+    assert.equal(direct.scope, "direct");
+    assert.equal(direct.wholeSuite, false);
+    assert.equal(direct.filtered, true);
+    assert.deepEqual(direct.targets.map((target) => target.file), ["tests/a.test.ts"]);
+    assert.ok(direct.reasons.some((reason) => reason.code === "scope-filtered"));
+
+    const depth1 = selectTests(workspace, ["src/a.ts"], {
+      store: temp.store,
+      adapters: [adapter],
+      scope: "depth1",
+    });
+    assert.equal(depth1.scope, "depth1");
+    assert.deepEqual(depth1.targets.map((target) => target.file), ["tests/a.test.ts", "tests/b.test.ts"]);
+
+    const depth2 = selectTests(workspace, ["src/a.ts"], {
+      store: temp.store,
+      adapters: [adapter],
+      scope: "depth2",
+    });
+    assert.equal(depth2.scope, "depth2");
+    assert.deepEqual(depth2.targets.map((target) => target.file), [
+      "tests/a.test.ts",
+      "tests/b.test.ts",
+      "tests/c.test.ts",
+    ]);
+
+    // Direct scope narrows the matching test side without changing conservative widening.
+    const manifest = selectTests(workspace, ["package.json"], {
+      store: temp.store,
+      adapters: [adapter],
+      scope: "direct",
+    });
+    assert.equal(manifest.wholeSuite, true);
+    assert.ok(manifest.reasons.some((reason) => reason.code === "manifest-change"));
+  });
+
+  it("always includes uncertain closures under narrowed scope and still widens on e2e", (t) => {
+    const uncertainTemp = createTestWorkspace(t, "autotest-selection-scope-uncertain-");
+    writeWorkspaceFile(uncertainTemp.root, "package.json", JSON.stringify({ name: "scope-uncertain", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(uncertainTemp.root, "src/clean.ts", "export const clean = 1;\n");
+    writeWorkspaceFile(uncertainTemp.root, "src/dynamic.ts", "const loaded = import(getName());\nexport const loadedValue = loaded;\n");
+    writeWorkspaceFile(uncertainTemp.root, "tests/clean.test.ts", 'import { clean } from "../src/clean";\n');
+    writeWorkspaceFile(uncertainTemp.root, "tests/uncertain.test.ts", 'import { loadedValue } from "../src/dynamic";\n');
+    const adapter = createNodeTestAdapter();
+    const uncertainWorkspace = { id: "ws-scope-uncertain", root: uncertainTemp.root };
+    unwrapStore(ensureTestMap(uncertainWorkspace, [adapter], { store: uncertainTemp.store }), "ensure uncertain map");
+    const narrowed = selectTests(uncertainWorkspace, ["src/clean.ts"], {
+      store: uncertainTemp.store,
+      adapters: [adapter],
+      scope: "direct",
+    });
+    assert.equal(narrowed.wholeSuite, false);
+    assert.deepEqual(
+      narrowed.targets.map((target) => ({ file: target.file, uncertain: target.uncertain })),
+      [
+        { file: "tests/clean.test.ts", uncertain: false },
+        { file: "tests/uncertain.test.ts", uncertain: true },
+      ],
+    );
+
+    const e2eTemp = createTestWorkspace(t, "autotest-selection-scope-e2e-");
+    writeWorkspaceFile(e2eTemp.root, "src/a.ts", "export const a = 1;\n");
+    writeWorkspaceFile(e2eTemp.root, "tests/a.test.ts", 'import { a } from "../src/a";\n');
+    writeWorkspaceFile(e2eTemp.root, "tests/e2e/checkout.e2e.test.ts", "export const flow = 1;\n");
+    const e2eAdapter = createNodeTestAdapter();
+    const e2eWorkspace = { id: "ws-scope-e2e", root: e2eTemp.root };
+    unwrapStore(ensureTestMap(e2eWorkspace, [e2eAdapter], { store: e2eTemp.store }), "ensure e2e map");
+    const e2e = selectTests(e2eWorkspace, ["src/a.ts"], {
+      store: e2eTemp.store,
+      adapters: [e2eAdapter],
+      scope: "direct",
+    });
+    assert.equal(e2e.wholeSuite, true);
+    assert.ok(e2e.reasons.some((reason) => reason.code === "e2e-widening"));
+  });
+
   it("widens to the whole suite on config, lockfile, generated, unsupported, dynamic and no-match changes", (t) => {
     const temp = createTestWorkspace(t, "autotest-selection-widen-");
     writeGraphFixture(temp.root);

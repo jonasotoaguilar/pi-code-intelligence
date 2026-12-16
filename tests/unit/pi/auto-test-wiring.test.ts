@@ -212,4 +212,64 @@ describe("auto-test composition wiring", () => {
       else process.env["GENTLE_PI_QUIET_TOOLS"] = previousQuiet;
     }
   });
+
+  test("noRerunGuidance registers only with autoTest enabled and emits fixed section bytes", async () => {
+    const expected =
+      "When the auto-test summary reports the tests for edited files, do not re-run the same tests unless the summary is FAILED or scope changed.";
+    const event = () => ({
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "implement the task",
+      systemPromptOptions: {
+        selectedTools: ["read", "grep", "bash", "edit", "write", "test_evidence"],
+        hiddenTools: [],
+        toolSnippets: {},
+        toolGuidelines: {},
+        promptGuidelines: [],
+        appendSystemPrompt: "",
+        sections: {},
+        contextFiles: [],
+        skills: [],
+        cwd: "/repo",
+      },
+    });
+
+    const off = harness({
+      config: { autotest: { noRerunGuidance: true } },
+      setup: writeNodeFixture,
+    });
+    registerCodeIntelligence(off.host.pi as never, { agentDir: () => off.agentDir });
+    await emit(off.host, "session_start", { type: "session_start", reason: "startup" }, off.ctx);
+    const offEvent = event();
+    const offBefore = JSON.stringify(offEvent);
+    await emit(off.host, "before_agent_start", offEvent, off.ctx);
+    assert.equal(JSON.stringify(offEvent), offBefore);
+    assert.equal(off.host.handlers.get("before_agent_start")?.length ?? 0, 0);
+    await emit(off.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, off.ctx);
+
+    const noFlag = harness({ config: { features: { autoTest: true } }, setup: writeNodeFixture });
+    registerCodeIntelligence(noFlag.host.pi as never, { agentDir: () => noFlag.agentDir });
+    await emit(noFlag.host, "session_start", { type: "session_start", reason: "startup" }, noFlag.ctx);
+    const noFlagEvent = event();
+    const noFlagBefore = JSON.stringify(noFlagEvent);
+    await emit(noFlag.host, "before_agent_start", noFlagEvent, noFlag.ctx);
+    assert.equal(JSON.stringify(noFlagEvent), noFlagBefore);
+    assert.equal(noFlag.host.handlers.get("before_agent_start")?.length ?? 0, 0);
+    await emit(noFlag.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, noFlag.ctx);
+
+    const on = harness({
+      config: { features: { autoTest: true }, autotest: { noRerunGuidance: true } },
+      setup: writeNodeFixture,
+    });
+    registerCodeIntelligence(on.host.pi as never, { agentDir: () => on.agentDir });
+    await emit(on.host, "session_start", { type: "session_start", reason: "startup" }, on.ctx);
+    const onEvent = event();
+    await emit(on.host, "before_agent_start", onEvent, on.ctx);
+    const sections = (onEvent.systemPromptOptions as { sections: Record<string, string> }).sections;
+    assert.equal(sections["pi_code_intelligence_autotest"], expected);
+    assert.ok(Buffer.byteLength(expected, "utf8") <= 200);
+    assert.equal(await emit(on.host, "before_agent_start", onEvent, on.ctx), undefined);
+    assert.deepEqual((onEvent.systemPromptOptions as { sections: Record<string, string> }).sections, sections);
+    await emit(on.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, on.ctx);
+  });
 });

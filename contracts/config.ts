@@ -69,6 +69,31 @@ const output = Type.Object(
  * measure the `auto` policy, and a benchmark cannot force a per-call argument (BENCHMARKS §10.2).
  */
 const exploreSettings = Type.Object({ defaultContent: Type.Enum(EXPLORE_CONTENT_VALUES) }, strict);
+/**
+ * Cost-aware auto-test hook policy (T12). Every default preserves the behavior that shipped before
+ * the policy keys existed; non-default trigger/scope values trade cost against coverage and must be
+ * benchmarked before adoption.
+ */
+const autotest = Type.Object(
+  {
+    trigger: Type.Union([
+      Type.Literal("all-edits"),
+      Type.Literal("code-and-tests-only"),
+      Type.Literal("edit-only"),
+      Type.Literal("off"),
+    ]),
+    scope: Type.Union([
+      Type.Literal("transitive"),
+      Type.Literal("direct"),
+      Type.Literal("depth1"),
+      Type.Literal("depth2"),
+    ]),
+    skipWhenAllRecyclable: Type.Boolean(),
+    maxHookMs: Type.Integer({ minimum: 1, maximum: 300_000 }),
+    noRerunGuidance: Type.Boolean(),
+  },
+  strict,
+);
 const prompts = Type.Object(
   { enabled: Type.Boolean(), globalGuidelines: Type.Boolean(), roleGuidelines: Type.Boolean() },
   strict,
@@ -88,6 +113,7 @@ export const ConfigSchema = Type.Object(
     features,
     output,
     explore: exploreSettings,
+    autotest,
     prompts,
     roles,
     modelProfiles,
@@ -106,6 +132,7 @@ export const ConfigLayerSchema = Type.Object(
     features: Type.Optional(partial(features)),
     output: Type.Optional(partial(output)),
     explore: Type.Optional(partial(exploreSettings)),
+    autotest: Type.Optional(partial(autotest)),
     prompts: Type.Optional(partial(prompts)),
     roles: Type.Optional(partial(roles)),
     modelProfiles: Type.Optional(partial(modelProfiles)),
@@ -135,6 +162,13 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
   explore: { defaultContent: "code" },
+  autotest: {
+    trigger: "all-edits",
+    scope: "transitive",
+    skipWhenAllRecyclable: false,
+    maxHookMs: 30_000,
+    noRerunGuidance: false,
+  },
   prompts: { enabled: false, globalGuidelines: true, roleGuidelines: true },
   roles: { default: "default", routing: {} },
   modelProfiles: { default: "universal", routing: {} },
@@ -173,6 +207,63 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.autoTest",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+
+/** Higher rank is stricter (runs fewer tests). A project may only move upward. */
+const AUTOTEST_TRIGGER_TIGHTNESS: Readonly<Record<string, number>> = {
+  "all-edits": 0,
+  "code-and-tests-only": 1,
+  "edit-only": 2,
+  off: 3,
+};
+const AUTOTEST_SCOPE_TIGHTNESS: Readonly<Record<string, number>> = {
+  transitive: 0,
+  depth2: 1,
+  depth1: 2,
+  direct: 3,
+};
+
+/** Project layers may tighten auto-test policy (less execution/guidance), never widen it. */
+function projectAutotestIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
+  const protectedIssue = (message: string): ConfigIssue => ({ path, code: "protected", message });
+  switch (path) {
+    case "autotest.trigger": {
+      const next = AUTOTEST_TRIGGER_TIGHTNESS[String(value)];
+      const existing = AUTOTEST_TRIGGER_TIGHTNESS[current.autotest.trigger];
+      if (next === undefined || existing === undefined || next < existing) {
+        return protectedIssue(`Project configuration may only tighten ${path}.`);
+      }
+      return undefined;
+    }
+    case "autotest.scope": {
+      const next = AUTOTEST_SCOPE_TIGHTNESS[String(value)];
+      const existing = AUTOTEST_SCOPE_TIGHTNESS[current.autotest.scope];
+      if (next === undefined || existing === undefined || next < existing) {
+        return protectedIssue(`Project configuration may only tighten ${path}.`);
+      }
+      return undefined;
+    }
+    case "autotest.skipWhenAllRecyclable": {
+      if (current.autotest.skipWhenAllRecyclable && value !== true) {
+        return protectedIssue(`Project configuration may only tighten ${path}.`);
+      }
+      return undefined;
+    }
+    case "autotest.maxHookMs": {
+      if (typeof value !== "number" || value > current.autotest.maxHookMs) {
+        return protectedIssue(`Project configuration may only tighten ${path}.`);
+      }
+      return undefined;
+    }
+    case "autotest.noRerunGuidance": {
+      if (value !== false) {
+        return protectedIssue(`Project configuration may only turn ${path} off.`);
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -336,6 +427,10 @@ export function resolveConfig(input: ResolveInput): ResolvedConfig {
         report([{ path, code: "protected", message: `Project configuration cannot change ${path}.` }]);
       } else if (name === "project" && PROJECT_TIGHTEN_ONLY_PATHS.includes(path) && value !== false) {
         report([{ path, code: "protected", message: `Project configuration may only turn ${path} off.` }]);
+      } else if (name === "project" && path.startsWith("autotest.")) {
+        const issue = projectAutotestIssue(path, value, config);
+        if (issue !== undefined) report([issue]);
+        else accepted.push(entry);
       } else {
         accepted.push(entry);
       }

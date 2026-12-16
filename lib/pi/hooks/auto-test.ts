@@ -12,6 +12,7 @@ import {
   workspaceForCwd,
   type AutoTestExecutionOutcome,
   type AutoTestFailureReason,
+  type AutoTestPolicy,
   type AutoTestTrigger,
 } from "../../autotest/execution.ts";
 import { captureEnvFingerprint } from "../../autotest/fingerprints.ts";
@@ -43,6 +44,7 @@ export interface AutoTestControllerDeps {
   timeoutMs?: number;
   maxOutputBytes?: number;
   detailMaxBytes?: number;
+  policy?: () => Partial<AutoTestPolicy> | undefined;
   ensureMap?: Parameters<typeof runAffectedAutoTests>[0]["ensureMap"];
 }
 
@@ -109,6 +111,7 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
       const cwd = request.cwd ?? deps.cwd?.();
       const workspace = workspaceForCwd(cwd);
       if (workspace === undefined) return skip("no-workspace");
+      const policy = deps.policy?.();
       const outcome = await runAffectedAutoTests({
         store,
         workspace,
@@ -125,6 +128,7 @@ export function createAutoTestController(deps: AutoTestControllerDeps): AutoTest
         ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
         ...(deps.maxOutputBytes === undefined ? {} : { maxOutputBytes: deps.maxOutputBytes }),
         ...(deps.detailMaxBytes === undefined ? {} : { detailMaxBytes: deps.detailMaxBytes }),
+        ...(policy === undefined ? {} : { policy }),
         ...(deps.ensureMap === undefined ? {} : { ensureMap: deps.ensureMap }),
       });
       return outcome.status === "completed" ? { summary: outcome.summary, outcome } : { outcome };
@@ -328,6 +332,43 @@ async function processBashAutoTestResult(
     // Observation never throws into the host and never rewrites the bash result.
   }
   return undefined;
+}
+
+/** Stable section key and fixed bytes for the opt-in no-rerun guideline (<= 200 bytes). */
+export const AUTOTEST_GUIDANCE_SECTION_ID = "pi_code_intelligence_autotest";
+export const AUTOTEST_NO_RERUN_GUIDANCE =
+  "When the auto-test summary reports the tests for edited files, do not re-run the same tests unless the summary is FAILED or scope changed.";
+
+/**
+ * Opt-in model guidance (T12): emits one compact fixed section through the existing
+ * `before_agent_start`/`systemPromptOptions.sections` seam, without touching other sections or a
+ * forced prompt. With the flag off the handler is not registered, so prompt bytes are unchanged.
+ */
+export function registerAutoTestGuidanceHook(
+  pi: Pick<ExtensionAPI, "on">,
+  options: { enabled(): boolean },
+): { registered: boolean } {
+  pi.on("before_agent_start", (event: unknown) => {
+    try {
+      if (!options.enabled()) return undefined;
+      if (typeof event !== "object" || event === null) return undefined;
+      const record = event as Record<string, unknown>;
+      const optionsValue = record["systemPromptOptions"];
+      if (typeof optionsValue !== "object" || optionsValue === null) return undefined;
+      const promptOptions = optionsValue as Record<string, unknown>;
+      const forced = promptOptions["forceSystemPrompt"];
+      if (typeof forced === "string" && forced.length > 0) return undefined;
+      const sections = promptOptions["sections"];
+      if (typeof sections !== "object" || sections === null) return undefined;
+      const sectionMap = sections as Record<string, unknown>;
+      if (sectionMap[AUTOTEST_GUIDANCE_SECTION_ID] === AUTOTEST_NO_RERUN_GUIDANCE) return undefined;
+      sectionMap[AUTOTEST_GUIDANCE_SECTION_ID] = AUTOTEST_NO_RERUN_GUIDANCE;
+    } catch {
+      // Guidance is optional: a malformed event is left untouched.
+    }
+    return undefined;
+  });
+  return { registered: true };
 }
 
 export function registerWriteAutoTestHook(
