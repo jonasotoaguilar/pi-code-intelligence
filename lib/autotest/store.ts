@@ -7,7 +7,22 @@ import { readSchemaVersion } from "../storage/sqlite/migrations.ts";
 import { computeRunnerFingerprint, digestFileSet, type FileDigestEntry, type RunnerFingerprintInput } from "./fingerprints.ts";
 import { confineWorkspacePath } from "./paths.ts";
 import { decideRecyclable, type RecycleDecision, type RecycleReason } from "./recycle.ts";
-import { isSha256Hex, isTestKind, isTestOutcome, type TestKind, type TestOutcome } from "./types.ts";
+import { isSha256Hex, isTestGranularity, isTestKind, isTestOutcome, type TestKind, type TestOutcome } from "./types.ts";
+import type {
+  GraphGap,
+  MapFingerprintInput,
+  TestMapAffectedQuery,
+  TestMapAffectedResult,
+  TestMapEdgeRecord,
+  TestMapFileRecord,
+  TestMapGapRecord,
+  TestMapMetadata,
+  TestMapSnapshot,
+  TestMapTestRecord,
+  TestMapTestRef,
+  WriteTestMapInput,
+  WriteTestMapResult,
+} from "./graph/types.ts";
 
 /**
  * Auto-test result store.
@@ -19,13 +34,19 @@ import { isSha256Hex, isTestKind, isTestOutcome, type TestKind, type TestOutcome
  * workspace root, every query is parameterized, and no shell is ever started.
  */
 
-export const AUTOTEST_SCHEMA_VERSION = 1;
+export const AUTOTEST_SCHEMA_VERSION = 2;
 
 const EXPECTED_TABLES = [
   "config_fingerprints",
   "depset_fingerprints",
   "env_fingerprints",
   "input_fingerprints",
+  "map_file_edges",
+  "map_file_gaps",
+  "map_files",
+  "map_metadata",
+  "map_test_dependencies",
+  "map_tests",
   "runs",
   "schema_meta",
   "test_results",
@@ -116,7 +137,73 @@ CREATE TABLE test_results (
 );
 CREATE INDEX test_results_latest ON test_results (workspace_id, test_id, run_id DESC, result_id DESC);
 CREATE INDEX test_results_recent ON test_results (workspace_id, result_id DESC);
-`;
+CREATE TABLE map_metadata (
+  workspace_id TEXT NOT NULL PRIMARY KEY,
+  adapter_set TEXT NOT NULL,
+  map_fingerprint TEXT NOT NULL,
+  env_fingerprint TEXT,
+  built_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+  graph_version TEXT NOT NULL,
+  build_gaps TEXT NOT NULL,
+  fingerprint_inputs TEXT NOT NULL,
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE TABLE map_files (
+  workspace_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  language TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  supported INTEGER NOT NULL CHECK (supported IN (0, 1)),
+  in_graph INTEGER NOT NULL CHECK (in_graph IN (0, 1)),
+  PRIMARY KEY (workspace_id, path),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE INDEX map_files_language ON map_files (workspace_id, language);
+CREATE TABLE map_file_edges (
+  workspace_id TEXT NOT NULL,
+  from_path TEXT NOT NULL,
+  to_path TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, from_path, to_path),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE INDEX map_file_edges_to ON map_file_edges (workspace_id, to_path, from_path);
+CREATE TABLE map_file_gaps (
+  workspace_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  code TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, file_path, code, detail),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE INDEX map_file_gaps_file ON map_file_gaps (workspace_id, file_path);
+CREATE TABLE map_tests (
+  workspace_id TEXT NOT NULL,
+  test_id TEXT NOT NULL,
+  adapter_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  symbol TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('unit', 'component', 'integration', 'e2e', 'unknown')),
+  granularity TEXT NOT NULL CHECK (granularity IN ('symbol', 'file', 'suite', 'package')),
+  dependency_digest TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, test_id),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (workspace_id) ON DELETE CASCADE
+);
+CREATE INDEX map_tests_file ON map_tests (workspace_id, file_path);
+CREATE INDEX map_tests_adapter ON map_tests (workspace_id, adapter_id);
+CREATE TABLE map_test_dependencies (
+  workspace_id TEXT NOT NULL,
+  test_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, test_id, file_path),
+  FOREIGN KEY (workspace_id, test_id) REFERENCES map_tests (workspace_id, test_id) ON DELETE CASCADE
+);
+CREATE INDEX map_test_dependencies_file ON map_test_dependencies (workspace_id, file_path, test_id);
+`; 
 
 export function autotestDatabasePath(agentDir: string): string {
   return join(agentDir, "code-intelligence", "autotest", "autotest.db");
@@ -126,7 +213,7 @@ export type StoreResult<T> =
   | { readonly status: "found"; readonly value: T }
   | { readonly status: "invalid"; readonly reason: string }
   | { readonly status: "conflict"; readonly reason: string }
-  | { readonly status: "unavailable"; readonly reason: string };
+  | { readonly status: "unavailable"; readonly reason: string; readonly detail?: string };
 
 export interface WorkspaceRef {
   readonly id: string;
@@ -230,6 +317,11 @@ export interface AutotestStore {
   recordTestResults(runId: number, results: readonly TestResultInput[]): StoreResult<{ readonly recorded: number }>;
   queryRecyclablePlan(query: RecyclablePlanQuery): StoreResult<RecyclablePlan>;
   listRecentResults(query: RecentResultsQuery): StoreResult<readonly RecentTestResult[]>;
+  readTestMapMetadata(query: { readonly workspaceId: string }): StoreResult<TestMapMetadata | undefined>;
+  readTestMapSnapshot(query: { readonly workspaceId: string }): StoreResult<TestMapSnapshot>;
+  writeTestMap(input: WriteTestMapInput): StoreResult<WriteTestMapResult>;
+  queryTestMapAffected(query: TestMapAffectedQuery): StoreResult<TestMapAffectedResult>;
+  listTestMapTests(query: { readonly workspaceId: string; readonly limit?: number }): StoreResult<readonly TestMapTestRef[]>;
   close(): void;
 }
 
@@ -466,6 +558,117 @@ function normalizeSafeRelativePath(candidate: string): string | undefined {
   while (path.startsWith("./")) path = path.slice(2);
   if (path.length === 0 || path.startsWith("/") || path.split("/").includes("..")) return undefined;
   return path;
+}
+
+function parseJsonText(value: unknown): unknown {
+  if (typeof value !== "string") return undefined;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseGapArray(value: unknown): GraphGap[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const gaps: GraphGap[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) return undefined;
+    const code = entry["code"];
+    const detail = entry["detail"];
+    const file = entry["file"];
+    if (!isNonEmptyString(code) || typeof detail !== "string") return undefined;
+    if (file !== undefined && (typeof file !== "string" || file.includes("\u0000"))) return undefined;
+    gaps.push(file === undefined ? { code, detail } : { code, detail, file });
+  }
+  return gaps;
+}
+
+function parseFingerprintInputs(value: unknown): MapFingerprintInput[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const inputs: MapFingerprintInput[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) return undefined;
+    const path = entry["path"];
+    const role = entry["role"];
+    const contentHash = entry["contentHash"];
+    const safePath = typeof path === "string" ? normalizeSafeRelativePath(path) : undefined;
+    if (safePath === undefined || !isNonEmptyString(role) || !isSha256Hex(contentHash)) return undefined;
+    inputs.push({ path: safePath, role: role as MapFingerprintInput["role"], contentHash });
+  }
+  return inputs;
+}
+
+function mapMetadataFromRow(row: Row | undefined): TestMapMetadata | undefined {
+  if (row === undefined) return undefined;
+  const buildGaps = parseGapArray(parseJsonText(row["build_gaps"]));
+  const fingerprintInputs = parseFingerprintInputs(parseJsonText(row["fingerprint_inputs"]));
+  if (buildGaps === undefined || fingerprintInputs === undefined) return undefined;
+  const workspaceId = row["workspace_id"];
+  const adapterSet = row["adapter_set"];
+  const mapFingerprint = row["map_fingerprint"];
+  const envFingerprint = row["env_fingerprint"];
+  const builtAt = row["built_at"];
+  const updatedAt = row["updated_at"];
+  const graphVersion = row["graph_version"];
+  if (!isNonEmptyString(workspaceId) || !isNonEmptyString(adapterSet) || !isNonEmptyString(graphVersion)) return undefined;
+  if (!isNonEmptyString(mapFingerprint) || !isInteger(builtAt) || !isInteger(updatedAt)) return undefined;
+  if (envFingerprint !== null && envFingerprint !== undefined && !isNonEmptyString(envFingerprint)) return undefined;
+  return {
+    workspaceId,
+    adapterSet,
+    mapFingerprint,
+    ...(typeof envFingerprint === "string" ? { envFingerprint } : {}),
+    builtAt,
+    updatedAt,
+    complete: asBoolean(row["complete"]),
+    graphVersion,
+    buildGaps,
+    fingerprintInputs,
+  };
+}
+
+function validateMapMetadataInput(
+  raw: unknown,
+): { readonly status: "ok"; readonly value: Omit<TestMapMetadata, "workspaceId"> } | { readonly status: "invalid"; readonly reason: string } {
+  if (!isRecord(raw)) return { status: "invalid", reason: "map metadata must be an object" };
+  const adapterSet = raw["adapterSet"];
+  const mapFingerprint = raw["mapFingerprint"];
+  const envFingerprint = raw["envFingerprint"];
+  const builtAt = raw["builtAt"];
+  const updatedAt = raw["updatedAt"];
+  const complete = raw["complete"];
+  const graphVersion = raw["graphVersion"];
+  if (!isNonEmptyString(adapterSet)) return { status: "invalid", reason: "adapterSet must be a non-empty string" };
+  if (!isSha256Hex(mapFingerprint)) return { status: "invalid", reason: "mapFingerprint must be a SHA-256 hex digest" };
+  if (envFingerprint !== undefined && envFingerprint !== null && !isNonEmptyString(envFingerprint)) {
+    return { status: "invalid", reason: "envFingerprint must be a non-empty string" };
+  }
+  if (!isInteger(builtAt) || !isInteger(updatedAt)) {
+    return { status: "invalid", reason: "builtAt and updatedAt must be integer timestamps" };
+  }
+  if (typeof complete !== "boolean") return { status: "invalid", reason: "complete must be a boolean" };
+  if (!isNonEmptyString(graphVersion)) return { status: "invalid", reason: "graphVersion must be a non-empty string" };
+  const buildGaps = parseGapArray(raw["buildGaps"]);
+  if (buildGaps === undefined) return { status: "invalid", reason: "buildGaps must be a gap array" };
+  const fingerprintInputs = parseFingerprintInputs(raw["fingerprintInputs"]);
+  if (fingerprintInputs === undefined) {
+    return { status: "invalid", reason: "fingerprintInputs must be a fingerprint input array" };
+  }
+  return {
+    status: "ok",
+    value: {
+      adapterSet,
+      mapFingerprint,
+      ...(typeof envFingerprint === "string" ? { envFingerprint } : {}),
+      builtAt,
+      updatedAt,
+      complete,
+      graphVersion,
+      buildGaps,
+      fingerprintInputs,
+    },
+  };
 }
 
 function createStore(db: DatabaseSync, databasePath: string, now: () => number): AutotestStore {
@@ -913,6 +1116,468 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
         };
       });
       return { status: "found", value: results };
+    },
+
+    readTestMapMetadata(query: { readonly workspaceId: string }): StoreResult<TestMapMetadata | undefined> {
+      if (!isRecord(query) || !isNonEmptyString(query.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      const row = db
+        .prepare("SELECT * FROM map_metadata WHERE workspace_id = ?")
+        .get(query.workspaceId) as Row | undefined;
+      if (row === undefined) return { status: "found", value: undefined };
+      const metadata = mapMetadataFromRow(row);
+      if (metadata === undefined) return { status: "invalid", reason: "stored map metadata is malformed" };
+      return { status: "found", value: metadata };
+    },
+
+    writeTestMap(input: WriteTestMapInput): StoreResult<WriteTestMapResult> {
+      if (!isRecord(input)) return { status: "invalid", reason: "map input must be an object" };
+      const workspace = validateWorkspace(input.workspace);
+      if (workspace.status !== "ok") return { status: "invalid", reason: workspace.reason };
+      const existingByRoot = db
+        .prepare("SELECT workspace_id FROM workspaces WHERE root = ?")
+        .get(workspace.root) as Row | undefined;
+      if (existingByRoot !== undefined && asString(existingByRoot["workspace_id"]) !== workspace.id) {
+        return { status: "conflict", reason: "workspace root is owned by another workspace id" };
+      }
+      const existingById = db
+        .prepare("SELECT root FROM workspaces WHERE workspace_id = ?")
+        .get(workspace.id) as Row | undefined;
+      if (existingById !== undefined && asString(existingById["root"]) !== workspace.root) {
+        return { status: "conflict", reason: "workspace id is registered with a different root" };
+      }
+      const metadata = validateMapMetadataInput(input.metadata);
+      if (metadata.status !== "ok") return { status: "invalid", reason: metadata.reason };
+      if (!Array.isArray(input.files) || !Array.isArray(input.edges) || !Array.isArray(input.gaps) || !Array.isArray(input.tests)) {
+        return { status: "invalid", reason: "map files, edges, gaps and tests must be arrays" };
+      }
+
+      const files: TestMapFileRecord[] = [];
+      for (const raw of input.files) {
+        if (!isRecord(raw)) return { status: "invalid", reason: "map file must be an object" };
+        const path = typeof raw["path"] === "string" ? normalizeSafeRelativePath(raw["path"]) : undefined;
+        const language = raw["language"];
+        const contentHash = raw["contentHash"];
+        const supported = raw["supported"];
+        const inGraph = raw["inGraph"];
+        if (path === undefined) return { status: "invalid", reason: "map file path is invalid" };
+        if (!isNonEmptyString(language)) return { status: "invalid", reason: "map file language must be a non-empty string" };
+        if (!isSha256Hex(contentHash)) return { status: "invalid", reason: "map file contentHash must be a SHA-256 hex digest" };
+        if (typeof supported !== "boolean" || typeof inGraph !== "boolean") {
+          return { status: "invalid", reason: "map file supported/inGraph must be booleans" };
+        }
+        files.push({ path, language, contentHash, supported, inGraph });
+      }
+
+      const edges: TestMapEdgeRecord[] = [];
+      for (const raw of input.edges) {
+        if (!isRecord(raw)) return { status: "invalid", reason: "map edge must be an object" };
+        const from = typeof raw["from"] === "string" ? normalizeSafeRelativePath(raw["from"]) : undefined;
+        const to = typeof raw["to"] === "string" ? normalizeSafeRelativePath(raw["to"]) : undefined;
+        if (from === undefined || to === undefined) return { status: "invalid", reason: "map edge path is invalid" };
+        edges.push({ from, to });
+      }
+
+      const gaps: TestMapGapRecord[] = [];
+      for (const raw of input.gaps) {
+        if (!isRecord(raw)) return { status: "invalid", reason: "map gap must be an object" };
+        const file = typeof raw["file"] === "string" ? normalizeSafeRelativePath(raw["file"]) : undefined;
+        const code = raw["code"];
+        const detail = raw["detail"];
+        if (file === undefined || !isNonEmptyString(code) || typeof detail !== "string") {
+          return { status: "invalid", reason: "map gap fields are invalid" };
+        }
+        gaps.push({ file, code, detail });
+      }
+
+      interface PreparedMapTest {
+        readonly ref: TestMapTestRef;
+        readonly dependencyDigest: string;
+        readonly dependencies: readonly FileDigestEntry[];
+      }
+      const tests: PreparedMapTest[] = [];
+      for (const raw of input.tests) {
+        if (!isRecord(raw)) return { status: "invalid", reason: "map test must be an object" };
+        const testId = raw["testId"];
+        const adapterId = raw["adapterId"];
+        const file = typeof raw["file"] === "string" ? normalizeSafeRelativePath(raw["file"]) : undefined;
+        const name = raw["name"];
+        const symbol = raw["symbol"];
+        const kind = raw["kind"];
+        const granularity = raw["granularity"];
+        const dependencyDigest = raw["dependencyDigest"];
+        if (!isNonEmptyString(testId) || !isNonEmptyString(adapterId) || file === undefined || !isNonEmptyString(name)) {
+          return { status: "invalid", reason: "map test identity is invalid" };
+        }
+        if (symbol !== undefined && symbol !== null && (typeof symbol !== "string" || symbol.includes("\u0000"))) {
+          return { status: "invalid", reason: "map test symbol must be a string or null" };
+        }
+        if (!isTestKind(kind)) return { status: "invalid", reason: "map test kind is invalid" };
+        if (!isTestGranularity(granularity)) return { status: "invalid", reason: "map test granularity is invalid" };
+        if (!isSha256Hex(dependencyDigest)) {
+          return { status: "invalid", reason: "map test dependencyDigest must be a SHA-256 hex digest" };
+        }
+        if (!Array.isArray(raw["dependencies"])) {
+          return { status: "invalid", reason: "map test dependencies must be an array" };
+        }
+        const dependencies: FileDigestEntry[] = [];
+        for (const dependency of raw["dependencies"]) {
+          if (!isRecord(dependency)) return { status: "invalid", reason: "map dependency must be an object" };
+          const depPath = typeof dependency["path"] === "string" ? normalizeSafeRelativePath(dependency["path"]) : undefined;
+          const depHash = dependency["contentHash"];
+          if (depPath === undefined) return { status: "invalid", reason: "map dependency path is invalid" };
+          if (!isSha256Hex(depHash)) return { status: "invalid", reason: "map dependency contentHash must be a SHA-256 hex digest" };
+          dependencies.push({ path: depPath, contentHash: depHash });
+        }
+        try {
+          if (digestFileSet(dependencies) !== dependencyDigest) {
+            return { status: "invalid", reason: "map test dependencyDigest does not match dependencies" };
+          }
+        } catch (error) {
+          return { status: "invalid", reason: messageOf(error) };
+        }
+        tests.push({
+          ref: {
+            testId,
+            adapterId,
+            file,
+            name,
+            ...(typeof symbol === "string" ? { symbol } : {}),
+            kind,
+            granularity,
+          },
+          dependencyDigest,
+          dependencies,
+        });
+      }
+
+      const md = metadata.value;
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        db.prepare("INSERT INTO workspaces (workspace_id, root) VALUES (?, ?) ON CONFLICT(workspace_id) DO NOTHING").run(
+          workspace.id,
+          workspace.root,
+        );
+        db.prepare("DELETE FROM map_test_dependencies WHERE workspace_id = ?").run(workspace.id);
+        db.prepare("DELETE FROM map_tests WHERE workspace_id = ?").run(workspace.id);
+        db.prepare("DELETE FROM map_file_edges WHERE workspace_id = ?").run(workspace.id);
+        db.prepare("DELETE FROM map_file_gaps WHERE workspace_id = ?").run(workspace.id);
+        db.prepare("DELETE FROM map_files WHERE workspace_id = ?").run(workspace.id);
+        db.prepare("DELETE FROM map_metadata WHERE workspace_id = ?").run(workspace.id);
+        db.prepare(
+          `INSERT INTO map_metadata (
+             workspace_id, adapter_set, map_fingerprint, env_fingerprint, built_at, updated_at,
+             complete, graph_version, build_gaps, fingerprint_inputs
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          workspace.id,
+          md.adapterSet,
+          md.mapFingerprint,
+          md.envFingerprint ?? null,
+          md.builtAt,
+          md.updatedAt,
+          md.complete ? 1 : 0,
+          md.graphVersion,
+          JSON.stringify(md.buildGaps),
+          JSON.stringify(md.fingerprintInputs),
+        );
+        const insertFile = db.prepare(
+          `INSERT INTO map_files (workspace_id, path, language, content_hash, supported, in_graph)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const file of files) {
+          insertFile.run(
+            workspace.id,
+            file.path,
+            file.language,
+            file.contentHash,
+            file.supported ? 1 : 0,
+            file.inGraph ? 1 : 0,
+          );
+        }
+        const insertEdge = db.prepare(
+          `INSERT OR IGNORE INTO map_file_edges (workspace_id, from_path, to_path) VALUES (?, ?, ?)`,
+        );
+        for (const edge of edges) insertEdge.run(workspace.id, edge.from, edge.to);
+        const insertGap = db.prepare(
+          `INSERT OR IGNORE INTO map_file_gaps (workspace_id, file_path, code, detail) VALUES (?, ?, ?, ?)`,
+        );
+        for (const gap of gaps) insertGap.run(workspace.id, gap.file, gap.code, gap.detail);
+        const insertTest = db.prepare(
+          `INSERT INTO map_tests (
+             workspace_id, test_id, adapter_id, file_path, name, symbol, kind, granularity,
+             dependency_digest, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const insertDependency = db.prepare(
+          `INSERT INTO map_test_dependencies (workspace_id, test_id, file_path, content_hash)
+           VALUES (?, ?, ?, ?)`,
+        );
+        for (const test of tests) {
+          insertTest.run(
+            workspace.id,
+            test.ref.testId,
+            test.ref.adapterId,
+            test.ref.file,
+            test.ref.name,
+            test.ref.symbol ?? null,
+            test.ref.kind,
+            test.ref.granularity,
+            test.dependencyDigest,
+            md.updatedAt,
+          );
+          for (const dependency of test.dependencies) {
+            insertDependency.run(workspace.id, test.ref.testId, dependency.path, dependency.contentHash);
+          }
+        }
+        db.exec("COMMIT");
+        return {
+          status: "found",
+          value: { files: files.length, edges: edges.length, gaps: gaps.length, tests: tests.length },
+        };
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Transaction already rolled back.
+        }
+        return { status: "invalid", reason: `writeTestMap failed: ${messageOf(error)}` };
+      }
+    },
+
+    readTestMapSnapshot(query: { readonly workspaceId: string }): StoreResult<TestMapSnapshot> {
+      if (!isRecord(query) || !isNonEmptyString(query.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      const metaRow = db
+        .prepare("SELECT * FROM map_metadata WHERE workspace_id = ?")
+        .get(query.workspaceId) as Row | undefined;
+      if (metaRow === undefined) return { status: "invalid", reason: "map-not-found" };
+      const metadata = mapMetadataFromRow(metaRow);
+      if (metadata === undefined) return { status: "invalid", reason: "stored map metadata is malformed" };
+      const fileRows = db
+        .prepare("SELECT path, language, content_hash, supported, in_graph FROM map_files WHERE workspace_id = ? ORDER BY path")
+        .all(query.workspaceId) as Row[];
+      const files = fileRows.map((row): TestMapFileRecord => ({
+        path: asString(row["path"]),
+        language: asString(row["language"]),
+        contentHash: asString(row["content_hash"]),
+        supported: asBoolean(row["supported"]),
+        inGraph: asBoolean(row["in_graph"]),
+      }));
+      const edgeRows = db
+        .prepare("SELECT from_path, to_path FROM map_file_edges WHERE workspace_id = ? ORDER BY from_path, to_path")
+        .all(query.workspaceId) as Row[];
+      const edges = edgeRows.map((row): TestMapEdgeRecord => ({
+        from: asString(row["from_path"]),
+        to: asString(row["to_path"]),
+      }));
+      const gapRows = db
+        .prepare("SELECT file_path, code, detail FROM map_file_gaps WHERE workspace_id = ? ORDER BY file_path, code, detail")
+        .all(query.workspaceId) as Row[];
+      const gaps = gapRows.map((row): TestMapGapRecord => ({
+        file: asString(row["file_path"]),
+        code: asString(row["code"]),
+        detail: asString(row["detail"]),
+      }));
+      const depRows = db
+        .prepare(
+          `SELECT test_id, file_path, content_hash FROM map_test_dependencies
+           WHERE workspace_id = ? ORDER BY test_id, file_path`,
+        )
+        .all(query.workspaceId) as Row[];
+      const depsByTest = new Map<string, FileDigestEntry[]>();
+      for (const row of depRows) {
+        const testId = asString(row["test_id"]);
+        const list = depsByTest.get(testId) ?? [];
+        list.push({ path: asString(row["file_path"]), contentHash: asString(row["content_hash"]) });
+        depsByTest.set(testId, list);
+      }
+      const testRows = db
+        .prepare(
+          `SELECT test_id, adapter_id, file_path, name, symbol, kind, granularity, dependency_digest
+           FROM map_tests WHERE workspace_id = ? ORDER BY adapter_id, file_path, name, test_id`,
+        )
+        .all(query.workspaceId) as Row[];
+      const tests = testRows.map((row): TestMapTestRecord => {
+        const symbol = row["symbol"];
+        const testId = asString(row["test_id"]);
+        return {
+          testId,
+          adapterId: asString(row["adapter_id"]),
+          file: asString(row["file_path"]),
+          name: asString(row["name"]),
+          ...(typeof symbol === "string" ? { symbol } : {}),
+          kind: isTestKind(row["kind"]) ? (row["kind"] as TestKind) : "unknown",
+          granularity: isTestGranularity(row["granularity"]) ? (row["granularity"] as TestMapTestRecord["granularity"]) : "file",
+          dependencyDigest: asString(row["dependency_digest"]),
+          dependencies: depsByTest.get(testId) ?? [],
+        };
+      });
+      return { status: "found", value: { metadata, files, edges, gaps, tests } };
+    },
+
+    queryTestMapAffected(query: TestMapAffectedQuery): StoreResult<TestMapAffectedResult> {
+      if (!isRecord(query) || !isNonEmptyString(query.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      if (!Array.isArray(query.files)) return { status: "invalid", reason: "files must be an array" };
+      const maxTests = query.maxTests ?? 200;
+      if (!isInteger(maxTests) || maxTests < 1 || maxTests > 100_000) {
+        return { status: "invalid", reason: "maxTests must be a positive integer" };
+      }
+      if (query.envFingerprint !== undefined && !isNonEmptyString(query.envFingerprint)) {
+        return { status: "invalid", reason: "envFingerprint must be a non-empty string" };
+      }
+      const normalizedFiles: string[] = [];
+      for (const rawFile of query.files) {
+        const normalized = typeof rawFile === "string" ? normalizeSafeRelativePath(rawFile) : undefined;
+        if (normalized === undefined) return { status: "invalid", reason: "file path is invalid" };
+        normalizedFiles.push(normalized);
+      }
+      const uniqueFiles = [...new Set(normalizedFiles)].sort((left, right) => left.localeCompare(right));
+      const kindCounts: Record<TestKind, number> = { unit: 0, component: 0, integration: 0, e2e: 0, unknown: 0 };
+      const metaRow = db
+        .prepare("SELECT * FROM map_metadata WHERE workspace_id = ?")
+        .get(query.workspaceId) as Row | undefined;
+      if (metaRow === undefined) {
+        return {
+          status: "found",
+          value: {
+            metadata: undefined,
+            changedFiles: [],
+            changedGaps: [],
+            tests: [],
+            matchedCount: 0,
+            totalTests: 0,
+            kindCounts,
+            truncated: false,
+          },
+        };
+      }
+      const metadata = mapMetadataFromRow(metaRow);
+      if (metadata === undefined) return { status: "invalid", reason: "stored map metadata is malformed" };
+      const fileStatement = db.prepare(
+        "SELECT path, language, content_hash, supported, in_graph FROM map_files WHERE workspace_id = ? AND path = ?",
+      );
+      const gapStatement = db.prepare(
+        "SELECT file_path, code, detail FROM map_file_gaps WHERE workspace_id = ? AND file_path = ? ORDER BY code, detail",
+      );
+      const changedFiles: TestMapFileRecord[] = [];
+      const changedGaps: TestMapGapRecord[] = [];
+      for (const file of uniqueFiles) {
+        const row = fileStatement.get(query.workspaceId, file) as Row | undefined;
+        if (row !== undefined) {
+          changedFiles.push({
+            path: asString(row["path"]),
+            language: asString(row["language"]),
+            contentHash: asString(row["content_hash"]),
+            supported: asBoolean(row["supported"]),
+            inGraph: asBoolean(row["in_graph"]),
+          });
+        }
+        const gapRows = gapStatement.all(query.workspaceId, file) as Row[];
+        for (const gapRow of gapRows) {
+          changedGaps.push({
+            file: asString(gapRow["file_path"]),
+            code: asString(gapRow["code"]),
+            detail: asString(gapRow["detail"]),
+          });
+        }
+      }
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS count FROM map_tests WHERE workspace_id = ?")
+        .get(query.workspaceId) as Row | undefined;
+      const totalTests = asNumber(countRow?.["count"] ?? 0);
+      const kindRows = db
+        .prepare("SELECT kind, COUNT(*) AS count FROM map_tests WHERE workspace_id = ? GROUP BY kind")
+        .all(query.workspaceId) as Row[];
+      for (const row of kindRows) {
+        const kind = row["kind"];
+        if (isTestKind(kind)) kindCounts[kind] = asNumber(row["count"]);
+      }
+      const matchStatement = db.prepare(
+        `SELECT t.test_id, t.adapter_id, t.file_path, t.name, t.symbol, t.kind, t.granularity
+         FROM map_test_dependencies d
+         JOIN map_tests t ON t.workspace_id = d.workspace_id AND t.test_id = d.test_id
+         WHERE d.workspace_id = ? AND d.file_path = ?
+         ORDER BY t.adapter_id, t.file_path, t.name, t.test_id
+         LIMIT ?`,
+      );
+      const matched = new Map<string, TestMapTestRef>();
+      for (const file of uniqueFiles) {
+        const rows = matchStatement.all(query.workspaceId, file, maxTests + 1) as Row[];
+        for (const row of rows) {
+          const testId = asString(row["test_id"]);
+          if (matched.has(testId)) continue;
+          const symbol = row["symbol"];
+          matched.set(testId, {
+            testId,
+            adapterId: asString(row["adapter_id"]),
+            file: asString(row["file_path"]),
+            name: asString(row["name"]),
+            ...(typeof symbol === "string" ? { symbol } : {}),
+            kind: isTestKind(row["kind"]) ? (row["kind"] as TestKind) : "unknown",
+            granularity: isTestGranularity(row["granularity"])
+              ? (row["granularity"] as TestMapTestRef["granularity"])
+              : "file",
+          });
+        }
+      }
+      const refs = [...matched.values()].sort(
+        (left, right) =>
+          left.adapterId.localeCompare(right.adapterId) ||
+          left.file.localeCompare(right.file) ||
+          left.name.localeCompare(right.name) ||
+          left.testId.localeCompare(right.testId),
+      );
+      const truncated = refs.length > maxTests;
+      return {
+        status: "found",
+        value: {
+          metadata,
+          changedFiles,
+          changedGaps,
+          tests: truncated ? refs.slice(0, maxTests) : refs,
+          matchedCount: refs.length,
+          totalTests,
+          kindCounts,
+          truncated,
+        },
+      };
+    },
+
+    listTestMapTests(query: { readonly workspaceId: string; readonly limit?: number }): StoreResult<readonly TestMapTestRef[]> {
+      if (!isRecord(query) || !isNonEmptyString(query.workspaceId)) {
+        return { status: "invalid", reason: "workspaceId must be a non-empty string" };
+      }
+      const limit = query.limit ?? 500;
+      if (!isInteger(limit) || limit < 1 || limit > 10_000) {
+        return { status: "invalid", reason: "limit must be an integer between 1 and 10000" };
+      }
+      const rows = db
+        .prepare(
+          `SELECT test_id, adapter_id, file_path, name, symbol, kind, granularity
+           FROM map_tests WHERE workspace_id = ?
+           ORDER BY adapter_id, file_path, name, test_id LIMIT ?`,
+        )
+        .all(query.workspaceId, limit) as Row[];
+      const tests = rows.map((row): TestMapTestRef => {
+        const symbol = row["symbol"];
+        return {
+          testId: asString(row["test_id"]),
+          adapterId: asString(row["adapter_id"]),
+          file: asString(row["file_path"]),
+          name: asString(row["name"]),
+          ...(typeof symbol === "string" ? { symbol } : {}),
+          kind: isTestKind(row["kind"]) ? (row["kind"] as TestKind) : "unknown",
+          granularity: isTestGranularity(row["granularity"])
+            ? (row["granularity"] as TestMapTestRef["granularity"])
+            : "file",
+        };
+      });
+      return { status: "found", value: tests };
     },
   };
 }
