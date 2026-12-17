@@ -18,6 +18,7 @@ import type { RequestContext } from "../../../contracts/workspace.ts";
 import { createCommandRunner, inheritedEnv } from "../../../lib/providers/exec.ts";
 import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
 import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
+import { createGitFixture } from "../explore/fixture.ts";
 import {
   addWorktree,
   commandAvailable,
@@ -295,6 +296,109 @@ test("an absent backend is unavailable through an empty PATH", { skip }, async (
   } finally {
     emptyPath.cleanup();
   }
+});
+
+test("one logical request reuses one warm status probe across the real CLI provider chain", { skip }, async (t) => {
+  const fixtureDir = makeTempDir("pi-ci-cg-chain-");
+  const sandbox = makeTempDir("pi-ci-cg-chain-env-");
+  t.after(() => {
+    fixtureDir.cleanup();
+    sandbox.cleanup();
+  });
+  const root = fixtureDir.root;
+  fixtureDir.write("src/format.ts", FORMAT);
+  fixtureDir.write("src/handlers.ts", `import { report } from "./format";\n\nexport function run(): string {\n  return report(100);\n}\n`);
+  const home = join(sandbox.root, "home");
+  const temp = join(sandbox.root, "tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(temp, { recursive: true });
+  const base = createCommandRunner({
+    baseEnv: {
+      ...inheritedEnv(),
+      HOME: home,
+      TMPDIR: temp,
+      DO_NOT_TRACK: "1",
+      NO_COLOR: "1",
+      LC_ALL: "C",
+    },
+  });
+  const init = await base.run("codegraph", {
+    args: ["init", "-y", root],
+    cwd: root,
+    timeoutMs: 120_000,
+  });
+  assert.equal(init.exitCode, 0, init.stderr);
+
+  const calls: Array<string | undefined> = [];
+  const runner = {
+    run(command: string, request: Parameters<typeof base.run>[1]) {
+      calls.push(request.args[0]);
+      return base.run(command, request);
+    },
+  };
+  const provider = createCodegraphProvider({ runner });
+  const context = contextFor(root);
+  const opened = await provider.open(context);
+  assert.equal(opened.status, "ready", JSON.stringify(opened));
+  const search = await provider.search(context, { term: "report", limit: 5 });
+  assert.equal(search.status, "ok", JSON.stringify(search));
+  assert.ok(itemsOf(search).some((item) => item.kind === "symbol" && item.name === "report"));
+  const relationships = await provider.relationships(context, { direction: "callers", symbol: "report" });
+  assert.ok(
+    relationships.status === "ok" || relationships.status === "partial",
+    JSON.stringify(relationships),
+  );
+  const impact = await provider.impact(context, { symbol: "report", depth: 2 });
+  assert.equal(impact.status, "partial", JSON.stringify(impact));
+
+  assert.deepEqual(calls, ["status", "query", "callers", "impact"]);
+  assert.equal(calls.filter((verb) => verb === "status").length, 1);
+});
+
+function exactRefreshHit(outcome: EvidenceOutcome): boolean {
+  if (!("value" in outcome)) return false;
+  return outcome.value.items.some(
+    (item) =>
+      item.kind === "symbol" &&
+      item.name === "refreshSession" &&
+      item.refs[0]?.relativePath === "src/session.ts",
+  );
+}
+
+test("real same-line symbol rename between open and search is not verified as the old symbol", { skip }, async (t) => {
+  const fx = await createGitFixture();
+  t.after(() => fx.cleanup());
+  await fx.index();
+  const a = createCodegraphProvider();
+  const b = createCodegraphProvider();
+  const c = contextFor(fx.root, undefined, 30_000);
+  assert.equal((await a.open(c)).status, "ready");
+  assert.equal((await b.open(c)).status, "ready");
+  const before = fx.read("src/session.ts");
+  const after = before.replace("function refreshSession", "function alteredSession");
+  assert.notEqual(before, after);
+  assert.equal(before.length, after.length);
+  fx.write("src/session.ts", after);
+  const candidate = await b.search(c, { term: "refreshSession", limit: 5 });
+  const baseline = await a.search(c, { term: "refreshSession", limit: 5 });
+  assert.equal(exactRefreshHit(baseline), false);
+  assert.equal(exactRefreshHit(candidate), false);
+});
+
+test("real replacement of local .codegraph directory cannot reuse ready", { skip }, async (t) => {
+  const fx = await createGitFixture();
+  t.after(() => fx.cleanup());
+  await fx.index();
+  const a = createCodegraphProvider();
+  const b = createCodegraphProvider();
+  const c = contextFor(fx.root, undefined, 30_000);
+  assert.equal((await a.open(c)).status, "ready");
+  assert.equal((await b.open(c)).status, "ready");
+  renameSync(join(fx.root, ".codegraph"), join(fx.root, "saved-index"));
+  mkdirSync(join(fx.root, ".codegraph"));
+  const [actual, expected] = await Promise.all([b.open(c), a.open(c)]);
+  assert.notEqual(expected.status, "ready");
+  assert.equal(actual.status, expected.status);
 });
 
 test("a deadline kills the child and leaves no process", { skip }, async () => {

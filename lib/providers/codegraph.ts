@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readlinkSync } from "node:fs";
+import { join } from "node:path";
+
 import { type Static, type TSchema } from "typebox";
 import Value from "typebox/value";
 
@@ -331,10 +335,107 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     cancellation: true,
     languages: [],
   };
-  // Compatible running-CLI evidence observed during an open-led logical request. The request
-  // context's AbortSignal is per call and is shared by derived phase contexts, so this never
-  // crosses requests and never caches index status.
-  const requestVersions = new WeakMap<AbortSignal, { readonly scope: string; readonly cliVersion: string }>();
+  type SafeBinding = Extract<
+    Awaited<ReturnType<typeof inspectCodegraphIndexBinding>>,
+    { readonly status: "local" | "managed" }
+  >;
+  interface StatusSnapshot {
+    readonly index: IndexStatus;
+    readonly version: VersionObservations;
+    readonly bindingIdentity: string;
+    readonly freshness: string;
+    readonly epoch: number;
+  }
+  interface RequestLocalState {
+    readonly scope: string;
+    cliVersion?: string;
+    status?: StatusSnapshot;
+    generation: number;
+    probeSequence: number;
+    publishedSequence: number;
+  }
+  const FINGERPRINT_SKIP_DIRS = new Set([".git", ".codegraph", "node_modules"]);
+  function workspaceFingerprint(root: string): string {
+    const hash = createHash("sha256");
+    const walk = (dir: string, prefix: string): void => {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+      for (const entry of entries) {
+        const relativePath = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
+        const fullPath = join(dir, entry.name);
+        if (entry.isSymbolicLink()) {
+          try {
+            const info = lstatSync(fullPath, { bigint: true });
+            hash.update(`L\0${relativePath}\0${info.dev}\0${info.ino}\0${info.mtimeNs}\0${readlinkSync(fullPath)}\n`);
+          } catch {
+            hash.update(`M\0${relativePath}\n`);
+          }
+          continue;
+        }
+        if (entry.isDirectory()) {
+          if (FINGERPRINT_SKIP_DIRS.has(entry.name)) continue;
+          walk(fullPath, relativePath);
+          continue;
+        }
+        if (entry.isFile()) {
+          try {
+            const info = lstatSync(fullPath, { bigint: true });
+            hash.update(
+              `F\0${relativePath}\0${info.size}\0${info.mtimeNs}\0${info.ctimeNs}\0${info.dev}\0${info.ino}\n`,
+            );
+          } catch {
+            hash.update(`M\0${relativePath}\n`);
+          }
+        }
+      }
+    };
+    walk(root, "");
+    return hash.digest("hex");
+  }
+  function bindingIdentity(binding: SafeBinding): string | undefined {
+    try {
+      const link = lstatSync(binding.linkPath, { bigint: true });
+      if (binding.status === "local") {
+        return ["local", binding.linkPath, binding.indexPath, `${link.dev}`, `${link.ino}`].join("\0");
+      }
+      const target = lstatSync(binding.indexPath, { bigint: true });
+      const metadata = binding.metadata;
+      return [
+        "managed",
+        binding.linkPath,
+        binding.indexPath,
+        `${link.dev}`,
+        `${link.ino}`,
+        `${target.dev}`,
+        `${target.ino}`,
+        readlinkSync(binding.linkPath),
+        JSON.stringify({
+          schemaVersion: metadata.schemaVersion,
+          managed: metadata.managed,
+          key: metadata.key,
+          storeRoot: metadata.storeRoot,
+          worktreeRoot: metadata.worktreeRoot,
+          gitCommonDir: metadata.gitCommonDir,
+          gitDir: metadata.gitDir,
+          repoIdentity: metadata.repoIdentity,
+          sourcePath: metadata.sourcePath,
+          createdAt: metadata.createdAt,
+        }),
+      ].join("\0");
+    } catch {
+      return undefined;
+    }
+  }
+  // Request-local evidence is keyed by both the per-call AbortSignal and the logical call scope,
+  // so derived phase contexts share it while fresh signals or fresh call identities cannot.
+  // The provider mutation epoch invalidates in-flight probes and snapshots across request scopes.
+  const requestStates = new WeakMap<AbortSignal, Map<string, RequestLocalState>>();
+  let requestMutationEpoch = 0;
   function requestVersionScope(ctx: RequestContext): string {
     return [
       ctx.workspace.id,
@@ -345,15 +446,84 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       ctx.parentCallId ?? "",
     ].join("\0");
   }
-  function knownRequestVersion(ctx: RequestContext): string | undefined {
-    const entry = requestVersions.get(ctx.signal);
-    if (entry === undefined || entry.scope !== requestVersionScope(ctx)) {
-      return undefined;
+  function currentRequestState(ctx: RequestContext): RequestLocalState | undefined {
+    return requestStates.get(ctx.signal)?.get(requestVersionScope(ctx));
+  }
+  function ensureRequestState(ctx: RequestContext): RequestLocalState {
+    let states = requestStates.get(ctx.signal);
+    if (states === undefined) {
+      states = new Map();
+      requestStates.set(ctx.signal, states);
     }
-    return entry.cliVersion;
+    const scope = requestVersionScope(ctx);
+    let state = states.get(scope);
+    if (state === undefined) {
+      state = { scope, generation: 0, probeSequence: 0, publishedSequence: 0 };
+      states.set(scope, state);
+    }
+    return state;
+  }
+  function stateUnchanged(ctx: RequestContext, state: RequestLocalState, generation: number): boolean {
+    return currentRequestState(ctx) === state && state.scope === requestVersionScope(ctx) && state.generation === generation;
+  }
+  function knownRequestVersion(ctx: RequestContext): string | undefined {
+    return currentRequestState(ctx)?.cliVersion;
   }
   function rememberRequestVersion(ctx: RequestContext, cliVersion: string): void {
-    requestVersions.set(ctx.signal, { scope: requestVersionScope(ctx), cliVersion });
+    ensureRequestState(ctx).cliVersion = cliVersion;
+  }
+  function dropRequestStatus(state: RequestLocalState): void {
+    state.generation += 1;
+    delete state.status;
+  }
+  function invalidateRequestStatus(ctx: RequestContext): void {
+    requestMutationEpoch += 1;
+    dropRequestStatus(ensureRequestState(ctx));
+  }
+  function cloneIndexStatus(index: IndexStatus): IndexStatus {
+    return {
+      ...index,
+      pendingChanges: { ...index.pendingChanges },
+      languages: [...index.languages],
+      ...(index.counts === undefined ? {} : { counts: { ...index.counts } }),
+    };
+  }
+  function cloneVersionObservations(version: VersionObservations): VersionObservations {
+    return { ...version };
+  }
+  async function cachedRequestStatus(
+    ctx: RequestContext,
+    state: RequestLocalState,
+    generation: number,
+  ): Promise<StatusRead | undefined> {
+    if (ctx.signal.aborted || ctx.deadlineMs <= 1) return undefined;
+    if (state.generation !== generation || state.status === undefined) return undefined;
+    const snapshot = state.status;
+    if (snapshot.epoch !== requestMutationEpoch) {
+      dropRequestStatus(state);
+      return undefined;
+    }
+    const binding = await inspectCodegraphIndexBinding(ctx.workspace);
+    if (!stateUnchanged(ctx, state, generation) || state.status !== snapshot) return undefined;
+    const liveBindingIdentity =
+      binding.status === "local" || binding.status === "managed" ? bindingIdentity(binding) : undefined;
+    if (liveBindingIdentity === undefined || liveBindingIdentity !== snapshot.bindingIdentity) {
+      dropRequestStatus(state);
+      return undefined;
+    }
+    const freshness = workspaceFingerprint(ctx.workspace.root);
+    if (!stateUnchanged(ctx, state, generation) || state.status !== snapshot) return undefined;
+    if (freshness !== snapshot.freshness) {
+      dropRequestStatus(state);
+      return undefined;
+    }
+    if (ctx.signal.aborted || ctx.deadlineMs <= 1) return undefined;
+    observed = { ...observed, languages: [...snapshot.index.languages] };
+    return {
+      status: "ok",
+      value: cloneIndexStatus(snapshot.index),
+      version: cloneVersionObservations(snapshot.version),
+    };
   }
 
   async function runCli(ctx: RequestContext, args: readonly string[], timeoutMs: number): Promise<CliCall> {
@@ -412,6 +582,15 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     } = {},
   ): Promise<StatusRead> {
     const emptyVersion = versionObservations();
+    let state = ensureRequestState(ctx);
+    const cached = await cachedRequestStatus(ctx, state, state.generation);
+    if (cached !== undefined) return cached;
+    state = ensureRequestState(ctx);
+    const generation = state.generation;
+    const epoch = requestMutationEpoch;
+    const probeSequence = ++state.probeSequence;
+    const captureFreshness = !ctx.signal.aborted && ctx.deadlineMs > 1;
+    const freshnessBefore = captureFreshness ? workspaceFingerprint(ctx.workspace.root) : undefined;
     const call = await runCli(ctx, ["status", "--json", ctx.workspace.root], statusTimeoutMs);
     if (call.status !== "ok") {
       return { status: "failure", outcome: call, version: emptyVersion };
@@ -474,7 +653,8 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       };
     }
     const version = versionObservations(versionCheck.version);
-    if (parsed.value.version === undefined) {
+    const statusCarriedVersion = parsed.value.version !== undefined;
+    if (!statusCarriedVersion) {
       rememberRequestVersion(ctx, versionCheck.version);
     }
     if (canonicalClaim !== expectedRoot) {
@@ -492,6 +672,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         version,
       };
     }
+    let readyBindingIdentity: string | undefined;
     if (parsed.value.initialized) {
       const binding = await inspectCodegraphIndexBinding(ctx.workspace);
       const acceptedAbsent = options.allowAbsentBinding === true && binding.status === "absent";
@@ -509,15 +690,46 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
           version,
         };
       }
+      if (binding.status === "local" || binding.status === "managed") {
+        readyBindingIdentity = bindingIdentity(binding);
+      }
     }
     const index = toIndexStatus(parsed.value, expectedRoot, versionCheck.version);
     observed = { ...observed, languages: [...index.languages] };
+    const freshnessAfter = captureFreshness ? workspaceFingerprint(ctx.workspace.root) : undefined;
+    if (
+      statusCarriedVersion &&
+      readyBindingIdentity !== undefined &&
+      freshnessBefore !== undefined &&
+      freshnessAfter === freshnessBefore &&
+      isUsable(index) &&
+      requestMutationEpoch === epoch &&
+      probeSequence > state.publishedSequence &&
+      stateUnchanged(ctx, state, generation)
+    ) {
+      state.status = {
+        index: cloneIndexStatus(index),
+        version: cloneVersionObservations(version),
+        bindingIdentity: readyBindingIdentity,
+        freshness: freshnessAfter,
+        epoch,
+      };
+      state.publishedSequence = probeSequence;
+    }
     return { status: "ok", value: index, version };
   }
 
   /** Runs one bounded sync; the caller decides whether a second status is worth it. */
   async function runSync(ctx: RequestContext): Promise<{ status: "ok" } | TerminalOutcome> {
-    const call = await runCli(ctx, ["sync", ctx.workspace.root], syncTimeoutMs);
+    invalidateRequestStatus(ctx);
+    let call: CliCall;
+    try {
+      call = await runCli(ctx, ["sync", ctx.workspace.root], syncTimeoutMs);
+    } catch (error) {
+      invalidateRequestStatus(ctx);
+      throw error;
+    }
+    invalidateRequestStatus(ctx);
     if (call.status !== "ok") {
       return call;
     }
@@ -656,7 +868,15 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     ctx: RequestContext,
     knownVersion?: string,
   ): Promise<{ status: "ok"; index: IndexStatus } | { status: "blocked"; outcome: TerminalOutcome }> {
-    const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
+    invalidateRequestStatus(ctx);
+    let init: CliCall;
+    try {
+      init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
+    } catch (error) {
+      invalidateRequestStatus(ctx);
+      throw error;
+    }
+    invalidateRequestStatus(ctx);
     if (init.status !== "ok") {
       return { status: "blocked", outcome: init };
     }
@@ -718,9 +938,11 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     | { readonly status: "ok"; readonly index: IndexStatus; readonly limits: readonly string[] }
     | { readonly status: "blocked"; readonly outcome: TerminalOutcome }
   > {
+    invalidateRequestStatus(ctx);
     const initialInspection = await inspectCodegraphIndexBinding(ctx.workspace);
     const initialRefusal = inspectionRefusal(initialInspection);
     if (initialRefusal !== undefined) {
+      invalidateRequestStatus(ctx);
       return { status: "blocked", outcome: initialRefusal };
     }
 
@@ -731,11 +953,13 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     );
     if (result.status === "ok") {
       if (result.value.status === "blocked") {
+        invalidateRequestStatus(ctx);
         return result.value;
       }
       return { status: "ok", index: result.value.index, limits: [] };
     }
     if (result.status === "locked") {
+      invalidateRequestStatus(ctx);
       return {
         status: "blocked",
         outcome: {
@@ -746,15 +970,18 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       };
     }
     if (result.status === "refused") {
+      invalidateRequestStatus(ctx);
       return { status: "blocked", outcome: bindingRefusal(result.detail) };
     }
 
     const fallbackInspection = await inspectCodegraphIndexBinding(ctx.workspace);
     const fallbackRefusal = inspectionRefusal(fallbackInspection);
     if (fallbackRefusal !== undefined) {
+      invalidateRequestStatus(ctx);
       return { status: "blocked", outcome: fallbackRefusal };
     }
     if (fallbackInspection.status === "managed") {
+      invalidateRequestStatus(ctx);
       return {
         status: "blocked",
         outcome: bindingRefusal(
@@ -764,6 +991,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     }
     const fallback = await runExactInit(ctx, knownVersion);
     if (fallback.status === "blocked") {
+      invalidateRequestStatus(ctx);
       return fallback;
     }
     return {

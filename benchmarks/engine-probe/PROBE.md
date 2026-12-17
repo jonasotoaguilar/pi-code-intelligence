@@ -178,6 +178,25 @@ node benchmarks/engine-probe/probe.ts --repos=express # faster single-repo run
 node benchmarks/engine-probe/probe-format.ts          # rewrites PROBE.md from report.json
 node benchmarks/engine-probe/probe-check.ts           # validates report/PROBE shape
 node --test benchmarks/engine-probe/probe-helpers.test.ts
+node benchmarks/engine-probe/provider-chain.ts --base=29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf
 ```
 
-Artifacts: `benchmarks/engine-probe/probe.ts` (orchestrator), `codegraph-worker.ts` (isolated in-process library worker), `parser-probe.ts` (own extractors + parser prototypes), `probe-helpers.ts` (pure helpers), `probe-format.ts` (this report), `probe-helpers.test.ts` (self-check tests), `probe-check.ts` (report check), `report.json` (all measured samples/details), `PROBE.md` (this file). No production files were changed.
+Artifacts: `benchmarks/engine-probe/probe.ts` (orchestrator), `codegraph-worker.ts` (isolated in-process library worker), `parser-probe.ts` (own extractors + parser prototypes), `probe-helpers.ts` (pure helpers), `probe-format.ts` (this report), `probe-helpers.test.ts` (self-check tests), `probe-check.ts` (report check), `report.json` (all measured samples/details), `provider-chain.ts` (baseline-vs-candidate request-chain probe), `provider-chain-report.json` (chain measurements), `PROBE.md` (this file). The T11 probe changed no production files; the provider-chain probe measures the T3/S4 provider implementation.
+
+## 7. Provider chain status reuse (T3/S4)
+
+Measured 2026-12-17 with `node benchmarks/engine-probe/provider-chain.ts --base=29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf` on Node v22.23.3 (linux/x64, 8 CPUs), installed PATH `codegraph` 1.6.7 at `/home/sv-home/.local/bin/codegraph`. Baseline source was extracted with a safe `git archive` of `lib/` and `contracts/` at the explicit base ref into a disposable OS temp scratch with the existing `node_modules` symlinked (no install and no secrets copied). Each pinned repository was copied from the existing cache into a fresh temp directory and indexed once with `prepareCodegraphIndex`; cached/upstream checkouts were never indexed or mutated. Warmups/samples ran against the same copy/index; index digests were unchanged before and after.
+
+Pins: fastify `979444f67fc5fc206d9c738e2ab6a3c65c36d56a`, hono `f6e5ce1473781ffa1fa245c78c4767a78988515c` (from the existing corpus pin), vitest `25fee541c9b98a55f5ec622862b87641b4e40d30`. Source fingerprints: baseline digest `fd50d26de54f4ad12ef55ead1732afac210820ab10aa33d148da29f1ea60a367` (`lib/providers/codegraph.ts` `2297a46d7b5b415887e8695f9bd38a4e5377c67cf33a28e17c764017c788beec`), candidate digest `ae8f53f85448219897d24348018ce5e1621eb771c2ceaa4bf609d758243f3853` (`lib/providers/codegraph.ts` `5357f8b48fc8a5d0a93796dc1e5386364e579b989919e7002e61c80ab7c37e84`); only `lib/providers/codegraph.ts` differed.
+
+Design: 1 warmup per variant (not counted), 5 measured samples per variant, interleaved alternating order (baseline→candidate on even iterations, candidate→baseline on odd), fresh AbortSignal and callId per repetition, one RequestContext for the `open` → `search` → `relationships` → `impact` chain. Chain wall time in ms:
+
+| Repo | Baseline p50 (range) | Change p50 (range) | Status spawns (5 samples) | Total spawns (5 samples) | Semantics parity |
+| --- | --- | --- | --- | --- | --- |
+| fastify | 4491.96 (4433.03–4502.30) | 2080.61 (2047.00–2093.65) | 20 → 5 | 35 → 20 | 5/5 identical; search 5, callers 4, impact 221 |
+| hono | 4952.81 (4938.52–4971.84) | 2367.82 (2343.82–2415.86) | 20 → 5 | 35 → 20 | 5/5 identical; search 5, callers 5 (partial/truncated), impact 246 |
+| vitest | 8142.37 (8121.25–8175.31) | 3208.60 (3167.81–3240.69) | 20 → 5 | 35 → 20 | 5/5 identical; search 5, callers 3, impact 6 |
+
+Every measured chain spawned 1 `status`, 1 `query`, 1 `callers` and 1 `impact` under the change versus 4 `status` plus those three under baseline; all CLI spawns exited zero with no cancellation, timeout or spawn error. Per-operation p50 also dropped for `search` (fastify 1137.98→340.86, hono 1224.14→347.60, vitest 2110.92→421.05), `relationships` (1165.34→347.07, 1270.14→394.79, 2137.35→426.99) and `impact` (1359.85→556.85, 1565.63→683.52, 2114.90→423.49), while `open` stayed one status probe (800.98→832.27, 901.45→931.60, 1791.32→1944.59); the small open increase is the corrected candidate's baseline workspace-freshness and binding-identity scan. Typed outcomes for search hits, relationships and impact were byte-identical per iteration and across all samples (single result digest per variant per repo).
+
+Limits: this is a provider-chain microbenchmark on 3 already-provisioned pinned repositories, not an agent-turn, token, task-pass or product-speed claim; it does not rerun T11 installs/parser matrix, daemon/library-worker probes, or graph query/result caching. The candidate also checks live binding identity and workspace source-metadata freshness on reuse; that filesystem scan is included in the candidate timings. The change is intended to remove repeated intra-request status probes only; fresh logical requests still probe status independently, timings vary per run, and exact per-sample samples/spawns/order/source fingerprints are in `provider-chain-report.json`.

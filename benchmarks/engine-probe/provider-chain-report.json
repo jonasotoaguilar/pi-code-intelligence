@@ -1,0 +1,3180 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-17T04:43:41.992Z",
+  "command": "node benchmarks/engine-probe/provider-chain.ts --base=29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf",
+  "design": {
+    "warmupPerVariant": 1,
+    "samplesPerVariant": 5,
+    "order": "interleaved per iteration: baseline then candidate on even iterations, candidate then baseline on odd iterations",
+    "freshRequestPerSample": "new AbortSignal and fresh callId per repetition; one RequestContext within the open->search->relationships->impact chain",
+    "chain": "open -> search -> relationships -> impact"
+  },
+  "temporaryRoot": "/tmp/gp974yJv/gal8yFGJ/pi-provider-chain-T47FOF",
+  "environment": {
+    "node": "v22.23.3",
+    "platform": "linux",
+    "arch": "x64",
+    "osRelease": "6.12.111+deb13-amd64",
+    "cpus": 8,
+    "codegraphCliVersion": "1.6.7",
+    "codegraphCliPath": "/home/sv-home/.local/bin/codegraph"
+  },
+  "sourceFingerprints": {
+    "baseline": {
+      "ref": "29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf",
+      "resolvedCommit": "29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf",
+      "digest": "fd50d26de54f4ad12ef55ead1732afac210820ab10aa33d148da29f1ea60a367",
+      "files": 177,
+      "codegraphSha256": "2297a46d7b5b415887e8695f9bd38a4e5377c67cf33a28e17c764017c788beec"
+    },
+    "candidate": {
+      "commit": "29f5d6dd553c2039127e9c5b387e88a67a9693c2d21a28cd99b1dea84d307ccf",
+      "digest": "ae8f53f85448219897d24348018ce5e1621eb771c2ceaa4bf609d758243f3853",
+      "files": 177,
+      "codegraphSha256": "5357f8b48fc8a5d0a93796dc1e5386364e579b989919e7002e61c80ab7c37e84"
+    },
+    "changedFiles": [
+      {
+        "path": "lib/providers/codegraph.ts",
+        "baselineSha256": "2297a46d7b5b415887e8695f9bd38a4e5377c67cf33a28e17c764017c788beec",
+        "candidateSha256": "5357f8b48fc8a5d0a93796dc1e5386364e579b989919e7002e61c80ab7c37e84"
+      }
+    ]
+  },
+  "repos": [
+    {
+      "id": "fastify",
+      "pinnedCommit": "979444f67fc5fc206d9c738e2ab6a3c65c36d56a",
+      "cachePath": "/home/sv-home/.cache/pi-code-intelligence/bench-repos/github.com-fastify-fastify",
+      "terms": [
+        "Hooks",
+        "buildHooks"
+      ],
+      "symbol": "Hooks",
+      "actualPin": "979444f67fc5fc206d9c738e2ab6a3c65c36d56a",
+      "copy": {
+        "files": 396,
+        "bytes": 3154090
+      },
+      "indexPreparation": {
+        "ms": 14936,
+        "minimumVersion": "1.6.5",
+        "testedVersion": "1.6.7",
+        "cliVersion": "1.6.7",
+        "builtWithVersion": "1.6.7",
+        "reindexRecommended": false
+      },
+      "status": "measured",
+      "measurement": {
+        "indexBefore": {
+          "digest": "9436e2ab9788823ad463e0ae488c3730cf779ebc5059155f3f67fe1b0bab20ce",
+          "bytes": 18198757,
+          "files": 4
+        },
+        "indexAfter": {
+          "digest": "9436e2ab9788823ad463e0ae488c3730cf779ebc5059155f3f67fe1b0bab20ce",
+          "bytes": 18198757,
+          "files": 4
+        },
+        "indexUnchanged": true,
+        "warmup": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 4575.15,
+                "durationsMs": {
+                  "open": 804.6,
+                  "search": 1187.1,
+                  "relationships": 1147.54,
+                  "impact": 1435.81
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 4575.154946999999,
+              "p50": 4575.154946999999,
+              "p95": 4575.154946999999,
+              "max": 4575.154946999999,
+              "mean": 4575.154946999999
+            },
+            "wallRange": {
+              "min": 4575.15,
+              "max": 4575.15
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 804.5954729999976,
+                "p50": 804.5954729999976,
+                "p95": 804.5954729999976,
+                "max": 804.5954729999976,
+                "mean": 804.5954729999976
+              },
+              "search": {
+                "count": 1,
+                "min": 1187.102179999998,
+                "p50": 1187.102179999998,
+                "p95": 1187.102179999998,
+                "max": 1187.102179999998,
+                "mean": 1187.102179999998
+              },
+              "relationships": {
+                "count": 1,
+                "min": 1147.5443030000024,
+                "p50": 1147.5443030000024,
+                "p95": 1147.5443030000024,
+                "max": 1147.5443030000024,
+                "mean": 1147.5443030000024
+              },
+              "impact": {
+                "count": 1,
+                "min": 1435.8069880000003,
+                "p50": 1435.8069880000003,
+                "p95": 1435.8069880000003,
+                "max": 1435.8069880000003,
+                "mean": 1435.8069880000003
+              }
+            },
+            "spawns": {
+              "total": 7,
+              "totalMs": 4271.31,
+              "byCommand": {
+                "status": {
+                  "count": 4,
+                  "totalMs": 3220.22
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 318.18
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 343.05
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 389.87
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 2144.01,
+                "durationsMs": {
+                  "open": 832.22,
+                  "search": 345.27,
+                  "relationships": 353.99,
+                  "impact": 612.51
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 2144.0068790000005,
+              "p50": 2144.0068790000005,
+              "p95": 2144.0068790000005,
+              "max": 2144.0068790000005,
+              "mean": 2144.0068790000005
+            },
+            "wallRange": {
+              "min": 2144.01,
+              "max": 2144.01
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 832.2171000000017,
+                "p50": 832.2171000000017,
+                "p95": 832.2171000000017,
+                "max": 832.2171000000017,
+                "mean": 832.2171000000017
+              },
+              "search": {
+                "count": 1,
+                "min": 345.26977500000066,
+                "p50": 345.26977500000066,
+                "p95": 345.26977500000066,
+                "max": 345.26977500000066,
+                "mean": 345.26977500000066
+              },
+              "relationships": {
+                "count": 1,
+                "min": 353.9860200000003,
+                "p50": 353.9860200000003,
+                "p95": 353.9860200000003,
+                "max": 353.9860200000003,
+                "mean": 353.9860200000003
+              },
+              "impact": {
+                "count": 1,
+                "min": 612.5071239999997,
+                "p50": 612.5071239999997,
+                "p95": 612.5071239999997,
+                "max": 612.5071239999997,
+                "mean": 612.5071239999997
+              }
+            },
+            "spawns": {
+              "total": 4,
+              "totalMs": 1892.03,
+              "byCommand": {
+                "status": {
+                  "count": 1,
+                  "totalMs": 804.27
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 321.03
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 335.36
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 431.37
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "samples": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 4433.43,
+                "durationsMs": {
+                  "open": 812.05,
+                  "search": 1116.48,
+                  "relationships": 1150.93,
+                  "impact": 1353.92
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 4502.3,
+                "durationsMs": {
+                  "open": 794.44,
+                  "search": 1143.05,
+                  "relationships": 1186.82,
+                  "impact": 1377.97
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 4491.96,
+                "durationsMs": {
+                  "open": 827.41,
+                  "search": 1137.98,
+                  "relationships": 1183.9,
+                  "impact": 1342.64
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 4492.33,
+                "durationsMs": {
+                  "open": 800.98,
+                  "search": 1140.69,
+                  "relationships": 1151.15,
+                  "impact": 1399.5
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 4433.03,
+                "durationsMs": {
+                  "open": 789.27,
+                  "search": 1118.56,
+                  "relationships": 1165.34,
+                  "impact": 1359.85
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 4433.034367,
+              "p50": 4491.962090000001,
+              "p95": 4502.302596999998,
+              "max": 4502.302596999998,
+              "mean": 4470.611746
+            },
+            "wallRange": {
+              "min": 4433.03,
+              "max": 4502.3
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 789.2658959999972,
+                "p50": 800.9772009999942,
+                "p95": 827.4086360000001,
+                "max": 827.4086360000001,
+                "mean": 804.8288585999974
+              },
+              "search": {
+                "count": 5,
+                "min": 1116.4836279999981,
+                "p50": 1137.982925000004,
+                "p95": 1143.0492479999957,
+                "max": 1143.0492479999957,
+                "mean": 1131.352505399999
+              },
+              "relationships": {
+                "count": 5,
+                "min": 1150.9310100000002,
+                "p50": 1165.3366529999985,
+                "p95": 1186.815717999998,
+                "max": 1186.815717999998,
+                "mean": 1167.6259749999983
+              },
+              "impact": {
+                "count": 5,
+                "min": 1342.6395360000024,
+                "p50": 1359.8527489999979,
+                "p95": 1399.4957009999998,
+                "max": 1399.4957009999998,
+                "mean": 1366.7755722000002
+              }
+            },
+            "spawns": {
+              "total": 35,
+              "totalMs": 21438.01,
+              "byCommand": {
+                "status": {
+                  "count": 20,
+                  "totalMs": 16155.56
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1620.32
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1689.91
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 1972.22
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 2093.65,
+                "durationsMs": {
+                  "open": 846.85,
+                  "search": 343.74,
+                  "relationships": 346.18,
+                  "impact": 556.85
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 2047,
+                "durationsMs": {
+                  "open": 799.07,
+                  "search": 340.67,
+                  "relationships": 347.07,
+                  "impact": 560.17
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 2084.23,
+                "durationsMs": {
+                  "open": 832.27,
+                  "search": 345.32,
+                  "relationships": 348.92,
+                  "impact": 557.69
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 2065.91,
+                "durationsMs": {
+                  "open": 823.89,
+                  "search": 340.86,
+                  "relationships": 347.88,
+                  "impact": 553.25
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 2080.61,
+                "durationsMs": {
+                  "open": 841.92,
+                  "search": 338.78,
+                  "relationships": 344.71,
+                  "impact": 555.18
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 4
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 221,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 2046.995497,
+              "p50": 2080.614005999996,
+              "p95": 2093.6496670000015,
+              "max": 2093.6496670000015,
+              "mean": 2074.2791302000014
+            },
+            "wallRange": {
+              "min": 2047,
+              "max": 2093.65
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 799.0651550000002,
+                "p50": 832.2739520000032,
+                "p95": 846.8530100000025,
+                "max": 846.8530100000025,
+                "mean": 828.8005656000008
+              },
+              "search": {
+                "count": 5,
+                "min": 338.77618699999584,
+                "p50": 340.8646829999998,
+                "p95": 345.31919899999775,
+                "max": 345.31919899999775,
+                "mean": 341.87508019999876
+              },
+              "relationships": {
+                "count": 5,
+                "min": 344.7058479999978,
+                "p50": 347.06881799999974,
+                "p95": 348.92347500000324,
+                "max": 348.92347500000324,
+                "mean": 346.95071139999925
+              },
+              "impact": {
+                "count": 5,
+                "min": 553.2545939999982,
+                "p50": 556.8543490000011,
+                "p95": 560.1650320000008,
+                "max": 560.1650320000008,
+                "mean": 556.6295875999997
+              }
+            },
+            "spawns": {
+              "total": 20,
+              "totalMs": 9306.36,
+              "byCommand": {
+                "status": {
+                  "count": 5,
+                  "totalMs": 4055.52
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1627.78
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1670.35
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 1952.72
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "order": [
+          {
+            "iteration": 0,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 0,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "candidate"
+          }
+        ],
+        "parity": {
+          "comparedIterations": 5,
+          "identicalIterations": 5,
+          "mismatches": [],
+          "baselineResultDigests": [
+            "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb"
+          ],
+          "candidateResultDigests": [
+            "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb"
+          ],
+          "allSamplesIdentical": true
+        },
+        "semantics": {
+          "chosenSymbol": "Hooks",
+          "chosenTerms": [
+            "Hooks",
+            "buildHooks"
+          ],
+          "baselineDigests": [
+            "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb"
+          ],
+          "candidateDigests": [
+            "fb441933e092a0286907722e8a4d35f36c7084abea82a94419660c746310c3bb"
+          ],
+          "firstSampleSummary": {
+            "baseline": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "ok",
+                "items": 4
+              },
+              "impact": {
+                "status": "partial",
+                "items": 221,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            },
+            "candidate": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "ok",
+                "items": 4
+              },
+              "impact": {
+                "status": "partial",
+                "items": 221,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "hono",
+      "pinnedCommit": "f6e5ce1473781ffa1fa245c78c4767a78988515c",
+      "cachePath": "/home/sv-home/.cache/pi-code-intelligence/bench-repos/github.com-honojs-hono",
+      "terms": [
+        "Hono",
+        "test"
+      ],
+      "symbol": "Hono",
+      "actualPin": "f6e5ce1473781ffa1fa245c78c4767a78988515c",
+      "copy": {
+        "files": 544,
+        "bytes": 5210831
+      },
+      "indexPreparation": {
+        "ms": 20235,
+        "minimumVersion": "1.6.5",
+        "testedVersion": "1.6.7",
+        "cliVersion": "1.6.7",
+        "builtWithVersion": "1.6.7",
+        "reindexRecommended": false
+      },
+      "status": "measured",
+      "measurement": {
+        "indexBefore": {
+          "digest": "d265ed8dd7226b8346b1f1d184dc9ebf5bc8c55f800fcab36a13d05911d38da8",
+          "bytes": 31084773,
+          "files": 4
+        },
+        "indexAfter": {
+          "digest": "d265ed8dd7226b8346b1f1d184dc9ebf5bc8c55f800fcab36a13d05911d38da8",
+          "bytes": 31084773,
+          "files": 4
+        },
+        "indexUnchanged": true,
+        "warmup": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 5194.87,
+                "durationsMs": {
+                  "open": 894.9,
+                  "search": 1241.84,
+                  "relationships": 1448.34,
+                  "impact": 1609.76
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 5194.872148999988,
+              "p50": 5194.872148999988,
+              "p95": 5194.872148999988,
+              "max": 5194.872148999988,
+              "mean": 5194.872148999988
+            },
+            "wallRange": {
+              "min": 5194.87,
+              "max": 5194.87
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 894.9031569999934,
+                "p50": 894.9031569999934,
+                "p95": 894.9031569999934,
+                "max": 894.9031569999934,
+                "mean": 894.9031569999934
+              },
+              "search": {
+                "count": 1,
+                "min": 1241.839685999992,
+                "p50": 1241.839685999992,
+                "p95": 1241.839685999992,
+                "max": 1241.839685999992,
+                "mean": 1241.839685999992
+              },
+              "relationships": {
+                "count": 1,
+                "min": 1448.3394140000019,
+                "p50": 1448.3394140000019,
+                "p95": 1448.3394140000019,
+                "max": 1448.3394140000019,
+                "mean": 1448.3394140000019
+              },
+              "impact": {
+                "count": 1,
+                "min": 1609.7613589999964,
+                "p50": 1609.7613589999964,
+                "p95": 1609.7613589999964,
+                "max": 1609.7613589999964,
+                "mean": 1609.7613589999964
+              }
+            },
+            "spawns": {
+              "total": 7,
+              "totalMs": 4955.08,
+              "byCommand": {
+                "status": {
+                  "count": 4,
+                  "totalMs": 3736.02
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 337.17
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 429.67
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 452.22
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 2557.28,
+                "durationsMs": {
+                  "open": 1085.53,
+                  "search": 383.13,
+                  "relationships": 388.74,
+                  "impact": 699.85
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 2557.281062000009,
+              "p50": 2557.281062000009,
+              "p95": 2557.281062000009,
+              "max": 2557.281062000009,
+              "mean": 2557.281062000009
+            },
+            "wallRange": {
+              "min": 2557.28,
+              "max": 2557.28
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 1085.5335500000074,
+                "p50": 1085.5335500000074,
+                "p95": 1085.5335500000074,
+                "max": 1085.5335500000074,
+                "mean": 1085.5335500000074
+              },
+              "search": {
+                "count": 1,
+                "min": 383.1346749999939,
+                "p50": 383.1346749999939,
+                "p95": 383.1346749999939,
+                "max": 383.1346749999939,
+                "mean": 383.1346749999939
+              },
+              "relationships": {
+                "count": 1,
+                "min": 388.73858399999153,
+                "p50": 388.73858399999153,
+                "p95": 388.73858399999153,
+                "max": 388.73858399999153,
+                "mean": 388.73858399999153
+              },
+              "impact": {
+                "count": 1,
+                "min": 699.8463819999888,
+                "p50": 699.8463819999888,
+                "p95": 699.8463819999888,
+                "max": 699.8463819999888,
+                "mean": 699.8463819999888
+              }
+            },
+            "spawns": {
+              "total": 4,
+              "totalMs": 2255.11,
+              "byCommand": {
+                "status": {
+                  "count": 1,
+                  "totalMs": 1055.2
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 365.1
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 368.37
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 466.44
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "samples": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 4938.52,
+                "durationsMs": {
+                  "open": 896.2,
+                  "search": 1204.42,
+                  "relationships": 1269.02,
+                  "impact": 1568.87
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 4940.45,
+                "durationsMs": {
+                  "open": 883.74,
+                  "search": 1239.85,
+                  "relationships": 1261.33,
+                  "impact": 1555.5
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 4952.81,
+                "durationsMs": {
+                  "open": 917.48,
+                  "search": 1235.44,
+                  "relationships": 1273.61,
+                  "impact": 1526.25
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 4967.78,
+                "durationsMs": {
+                  "open": 901.45,
+                  "search": 1224.14,
+                  "relationships": 1270.14,
+                  "impact": 1572.02
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 4971.84,
+                "durationsMs": {
+                  "open": 903.91,
+                  "search": 1215.57,
+                  "relationships": 1286.71,
+                  "impact": 1565.63
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 4938.523364000008,
+              "p50": 4952.807056999998,
+              "p95": 4971.839869000003,
+              "max": 4971.839869000003,
+              "mean": 4954.2800184000025
+            },
+            "wallRange": {
+              "min": 4938.52,
+              "max": 4971.84
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 883.7362109999958,
+                "p50": 901.4496960000106,
+                "p95": 917.4817170000024,
+                "max": 917.4817170000024,
+                "mean": 900.5548806000036
+              },
+              "search": {
+                "count": 5,
+                "min": 1204.4196789999987,
+                "p50": 1224.1436739999917,
+                "p95": 1239.8539780000137,
+                "max": 1239.8539780000137,
+                "mean": 1223.8867028000009
+              },
+              "relationships": {
+                "count": 5,
+                "min": 1261.3331619999954,
+                "p50": 1270.1431879999873,
+                "p95": 1286.709971999997,
+                "max": 1286.709971999997,
+                "mean": 1272.1623381999962
+              },
+              "impact": {
+                "count": 5,
+                "min": 1526.2512409999908,
+                "p50": 1565.6271510000079,
+                "p95": 1572.0229589999944,
+                "max": 1572.0229589999944,
+                "mean": 1557.655368600003
+              }
+            },
+            "spawns": {
+              "total": 35,
+              "totalMs": 23630.25,
+              "byCommand": {
+                "status": {
+                  "count": 20,
+                  "totalMs": 17831.55
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1636.9
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1875.79
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 2286.02
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 2370.78,
+                "durationsMs": {
+                  "open": 936.48,
+                  "search": 347.35,
+                  "relationships": 394.79,
+                  "impact": 692.14
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 2367.82,
+                "durationsMs": {
+                  "open": 917.81,
+                  "search": 347.21,
+                  "relationships": 392.78,
+                  "impact": 710
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 2355.64,
+                "durationsMs": {
+                  "open": 930.19,
+                  "search": 349.08,
+                  "relationships": 400.89,
+                  "impact": 675.47
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 2415.86,
+                "durationsMs": {
+                  "open": 941.09,
+                  "search": 360.69,
+                  "relationships": 430.54,
+                  "impact": 683.52
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 2343.82,
+                "durationsMs": {
+                  "open": 931.6,
+                  "search": 347.6,
+                  "relationships": 391.99,
+                  "impact": 672.61
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "partial",
+                    "items": 5,
+                    "limits": [
+                      "relations-truncated:5"
+                    ]
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 246,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 2343.81902000001,
+              "p50": 2367.8161899999977,
+              "p95": 2415.8559439999954,
+              "max": 2415.8559439999954,
+              "mean": 2370.783010000002
+            },
+            "wallRange": {
+              "min": 2343.82,
+              "max": 2415.86
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 917.8064949999971,
+                "p50": 931.6012879999907,
+                "p95": 941.0878410000005,
+                "max": 941.0878410000005,
+                "mean": 931.4313603999996
+              },
+              "search": {
+                "count": 5,
+                "min": 347.2069909999991,
+                "p50": 347.595662000007,
+                "p95": 360.6917039999971,
+                "max": 360.6917039999971,
+                "mean": 350.3833180000016
+              },
+              "relationships": {
+                "count": 5,
+                "min": 391.9890710000036,
+                "p50": 394.7901689999999,
+                "p95": 430.5362219999952,
+                "max": 430.5362219999952,
+                "mean": 402.1973556000012
+              },
+              "impact": {
+                "count": 5,
+                "min": 672.6116790000087,
+                "p50": 683.5182360000035,
+                "p95": 709.995557000002,
+                "max": 709.995557000002,
+                "mean": 686.7481638000027
+              }
+            },
+            "spawns": {
+              "total": 20,
+              "totalMs": 10364.46,
+              "byCommand": {
+                "status": {
+                  "count": 5,
+                  "totalMs": 4512.69
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1662.67
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1906.61
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 2282.5
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "order": [
+          {
+            "iteration": 0,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 0,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "candidate"
+          }
+        ],
+        "parity": {
+          "comparedIterations": 5,
+          "identicalIterations": 5,
+          "mismatches": [],
+          "baselineResultDigests": [
+            "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178"
+          ],
+          "candidateResultDigests": [
+            "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178"
+          ],
+          "allSamplesIdentical": true
+        },
+        "semantics": {
+          "chosenSymbol": "Hono",
+          "chosenTerms": [
+            "Hono",
+            "test"
+          ],
+          "baselineDigests": [
+            "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178"
+          ],
+          "candidateDigests": [
+            "3aca10c49fccabbfd9702c1071acc5f5432cd44f22e3267b5eee24f4a76e0178"
+          ],
+          "firstSampleSummary": {
+            "baseline": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "partial",
+                "items": 5,
+                "limits": [
+                  "relations-truncated:5"
+                ]
+              },
+              "impact": {
+                "status": "partial",
+                "items": 246,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            },
+            "candidate": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "partial",
+                "items": 5,
+                "limits": [
+                  "relations-truncated:5"
+                ]
+              },
+              "impact": {
+                "status": "partial",
+                "items": 246,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "vitest",
+      "pinnedCommit": "25fee541c9b98a55f5ec622862b87641b4e40d30",
+      "cachePath": "/home/sv-home/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest",
+      "terms": [
+        "main",
+        "packages"
+      ],
+      "symbol": "main",
+      "actualPin": "25fee541c9b98a55f5ec622862b87641b4e40d30",
+      "copy": {
+        "files": 3426,
+        "bytes": 37984499
+      },
+      "indexPreparation": {
+        "ms": 59361,
+        "minimumVersion": "1.6.5",
+        "testedVersion": "1.6.7",
+        "cliVersion": "1.6.7",
+        "builtWithVersion": "1.6.7",
+        "reindexRecommended": false
+      },
+      "status": "measured",
+      "measurement": {
+        "indexBefore": {
+          "digest": "5ac2794130701645165635e106cd1e23fc6db877f7a818d114a0fac85572c0e6",
+          "bytes": 78958821,
+          "files": 4
+        },
+        "indexAfter": {
+          "digest": "5ac2794130701645165635e106cd1e23fc6db877f7a818d114a0fac85572c0e6",
+          "bytes": 78958821,
+          "files": 4
+        },
+        "indexUnchanged": true,
+        "warmup": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 8199.66,
+                "durationsMs": {
+                  "open": 1811.44,
+                  "search": 2108.56,
+                  "relationships": 2108.16,
+                  "impact": 2171.47
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 8199.656599999988,
+              "p50": 8199.656599999988,
+              "p95": 8199.656599999988,
+              "max": 8199.656599999988,
+              "mean": 8199.656599999988
+            },
+            "wallRange": {
+              "min": 8199.66,
+              "max": 8199.66
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 1811.4427010000218,
+                "p50": 1811.4427010000218,
+                "p95": 1811.4427010000218,
+                "max": 1811.4427010000218,
+                "mean": 1811.4427010000218
+              },
+              "search": {
+                "count": 1,
+                "min": 2108.562229000003,
+                "p50": 2108.562229000003,
+                "p95": 2108.562229000003,
+                "max": 2108.562229000003,
+                "mean": 2108.562229000003
+              },
+              "relationships": {
+                "count": 1,
+                "min": 2108.1648969999806,
+                "p50": 2108.1648969999806,
+                "p95": 2108.1648969999806,
+                "max": 2108.1648969999806,
+                "mean": 2108.1648969999806
+              },
+              "impact": {
+                "count": 1,
+                "min": 2171.4665749999986,
+                "p50": 2171.4665749999986,
+                "p95": 2171.4665749999986,
+                "max": 2171.4665749999986,
+                "mean": 2171.4665749999986
+              }
+            },
+            "spawns": {
+              "total": 7,
+              "totalMs": 8182.41,
+              "byCommand": {
+                "status": {
+                  "count": 4,
+                  "totalMs": 7141.33
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 347.87
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 340.43
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 352.78
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 3227.05,
+                "durationsMs": {
+                  "open": 1972.07,
+                  "search": 406.62,
+                  "relationships": 424.27,
+                  "impact": 424.07
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 1,
+              "min": 3227.0532949999906,
+              "p50": 3227.0532949999906,
+              "p95": 3227.0532949999906,
+              "max": 3227.0532949999906,
+              "mean": 3227.0532949999906
+            },
+            "wallRange": {
+              "min": 3227.05,
+              "max": 3227.05
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 1,
+                "min": 1972.0680059999868,
+                "p50": 1972.0680059999868,
+                "p95": 1972.0680059999868,
+                "max": 1972.0680059999868,
+                "mean": 1972.0680059999868
+              },
+              "search": {
+                "count": 1,
+                "min": 406.61707300000126,
+                "p50": 406.61707300000126,
+                "p95": 406.61707300000126,
+                "max": 406.61707300000126,
+                "mean": 406.61707300000126
+              },
+              "relationships": {
+                "count": 1,
+                "min": 424.26794799999334,
+                "p50": 424.26794799999334,
+                "p95": 424.26794799999334,
+                "max": 424.26794799999334,
+                "mean": 424.26794799999334
+              },
+              "impact": {
+                "count": 1,
+                "min": 424.06843999997363,
+                "p50": 424.06843999997363,
+                "p95": 424.06843999997363,
+                "max": 424.06843999997363,
+                "mean": 424.06843999997363
+              }
+            },
+            "spawns": {
+              "total": 4,
+              "totalMs": 2793.1,
+              "byCommand": {
+                "status": {
+                  "count": 1,
+                  "totalMs": 1797.03
+                },
+                "query": {
+                  "count": 1,
+                  "totalMs": 321.68
+                },
+                "callers": {
+                  "count": 1,
+                  "totalMs": 338.89
+                },
+                "impact": {
+                  "count": 1,
+                  "totalMs": 335.5
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "samples": {
+          "baseline": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 8142.37,
+                "durationsMs": {
+                  "open": 1779.18,
+                  "search": 2110.92,
+                  "relationships": 2137.35,
+                  "impact": 2114.9
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 8131.9,
+                "durationsMs": {
+                  "open": 1800.91,
+                  "search": 2083.8,
+                  "relationships": 2119.38,
+                  "impact": 2127.8
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 8175.31,
+                "durationsMs": {
+                  "open": 1759.72,
+                  "search": 2127.18,
+                  "relationships": 2163.93,
+                  "impact": 2124.45
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 8121.25,
+                "durationsMs": {
+                  "open": 1791.32,
+                  "search": 2086.36,
+                  "relationships": 2147.75,
+                  "impact": 2095.8
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 8167.03,
+                "durationsMs": {
+                  "open": 1795.74,
+                  "search": 2135.74,
+                  "relationships": 2121.17,
+                  "impact": 2114.37
+                },
+                "spawnCommands": [
+                  "status",
+                  "status",
+                  "query",
+                  "status",
+                  "callers",
+                  "status",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 4,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 8121.250604000001,
+              "p50": 8142.372313,
+              "p95": 8175.31004099999,
+              "max": 8175.31004099999,
+              "mean": 8147.573144599999
+            },
+            "wallRange": {
+              "min": 8121.25,
+              "max": 8175.31
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 1759.722718999983,
+                "p50": 1791.3155379999953,
+                "p95": 1800.9056770000025,
+                "max": 1800.9056770000025,
+                "mean": 1785.372807199997
+              },
+              "search": {
+                "count": 5,
+                "min": 2083.800668000011,
+                "p50": 2110.916434999992,
+                "p95": 2135.7420850000053,
+                "max": 2135.7420850000053,
+                "mean": 2108.801326400001
+              },
+              "relationships": {
+                "count": 5,
+                "min": 2119.3777300000074,
+                "p50": 2137.3536360000144,
+                "p95": 2163.9339249999903,
+                "max": 2163.9339249999903,
+                "mean": 2137.9165080000007
+              },
+              "impact": {
+                "count": 5,
+                "min": 2095.802318000002,
+                "p50": 2114.9007240000064,
+                "p95": 2127.798571000021,
+                "max": 2127.798571000021,
+                "mean": 2115.464988600009
+              }
+            },
+            "spawns": {
+              "total": 35,
+              "totalMs": 40655.94,
+              "byCommand": {
+                "status": {
+                  "count": 20,
+                  "totalMs": 35611.8
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1628.07
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1716.91
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 1699.17
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          },
+          "candidate": {
+            "samples": [
+              {
+                "index": 0,
+                "wallMs": 3224.06,
+                "durationsMs": {
+                  "open": 1944.59,
+                  "search": 428.94,
+                  "relationships": 426.99,
+                  "impact": 423.49
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 1,
+                "wallMs": 3202.46,
+                "durationsMs": {
+                  "open": 1949.77,
+                  "search": 408.01,
+                  "relationships": 422.39,
+                  "impact": 422.27
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 2,
+                "wallMs": 3240.69,
+                "durationsMs": {
+                  "open": 1955.05,
+                  "search": 421.23,
+                  "relationships": 437.13,
+                  "impact": 427.25
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 3,
+                "wallMs": 3208.6,
+                "durationsMs": {
+                  "open": 1942.22,
+                  "search": 421.05,
+                  "relationships": 427.77,
+                  "impact": 417.53
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              },
+              {
+                "index": 4,
+                "wallMs": 3167.81,
+                "durationsMs": {
+                  "open": 1903.21,
+                  "search": 418.22,
+                  "relationships": 421.3,
+                  "impact": 425.06
+                },
+                "spawnCommands": [
+                  "status",
+                  "query",
+                  "callers",
+                  "impact"
+                ],
+                "spawnCounts": {
+                  "status": 1,
+                  "query": 1,
+                  "callers": 1,
+                  "impact": 1
+                },
+                "digest": "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7",
+                "summary": {
+                  "open": {
+                    "status": "ready",
+                    "items": 0
+                  },
+                  "search": {
+                    "status": "ok",
+                    "items": 5
+                  },
+                  "relationships": {
+                    "status": "ok",
+                    "items": 3
+                  },
+                  "impact": {
+                    "status": "partial",
+                    "items": 6,
+                    "limits": [
+                      "impact-symbol-level",
+                      "impact-depth:2"
+                    ]
+                  }
+                }
+              }
+            ],
+            "wallMs": {
+              "count": 5,
+              "min": 3167.813760000019,
+              "p50": 3208.595072999975,
+              "p95": 3240.6919620000117,
+              "max": 3240.6919620000117,
+              "mean": 3208.7234259999996
+            },
+            "wallRange": {
+              "min": 3167.81,
+              "max": 3240.69
+            },
+            "perOperationMs": {
+              "open": {
+                "count": 5,
+                "min": 1903.206532000011,
+                "p50": 1944.591993000009,
+                "p95": 1955.0528029999987,
+                "max": 1955.0528029999987,
+                "mean": 1938.9689496000065
+              },
+              "search": {
+                "count": 5,
+                "min": 408.00608900000225,
+                "p50": 421.0477360000077,
+                "p95": 428.94471599999815,
+                "max": 428.94471599999815,
+                "mean": 419.48979180000606
+              },
+              "relationships": {
+                "count": 5,
+                "min": 421.3041319999902,
+                "p50": 426.9916889999877,
+                "p95": 437.12768000000506,
+                "max": 437.12768000000506,
+                "mean": 427.11767439999966
+              },
+              "impact": {
+                "count": 5,
+                "min": 417.5289280000143,
+                "p50": 423.48864100000355,
+                "p95": 427.25320500001544,
+                "max": 427.25320500001544,
+                "mean": 423.11945320000524
+              }
+            },
+            "spawns": {
+              "total": 20,
+              "totalMs": 13945.78,
+              "byCommand": {
+                "status": {
+                  "count": 5,
+                  "totalMs": 8873.44
+                },
+                "query": {
+                  "count": 5,
+                  "totalMs": 1677.81
+                },
+                "callers": {
+                  "count": 5,
+                  "totalMs": 1711.7
+                },
+                "impact": {
+                  "count": 5,
+                  "totalMs": 1682.84
+                }
+              },
+              "cliStatus": {
+                "allExitZero": true,
+                "nonZeroExit": 0,
+                "cancelled": 0,
+                "timedOut": 0,
+                "spawnErrors": 0
+              }
+            }
+          }
+        },
+        "order": [
+          {
+            "iteration": 0,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 0,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 1,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 2,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "candidate"
+          },
+          {
+            "iteration": 3,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "baseline"
+          },
+          {
+            "iteration": 4,
+            "variant": "candidate"
+          }
+        ],
+        "parity": {
+          "comparedIterations": 5,
+          "identicalIterations": 5,
+          "mismatches": [],
+          "baselineResultDigests": [
+            "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7"
+          ],
+          "candidateResultDigests": [
+            "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7"
+          ],
+          "allSamplesIdentical": true
+        },
+        "semantics": {
+          "chosenSymbol": "main",
+          "chosenTerms": [
+            "main",
+            "packages"
+          ],
+          "baselineDigests": [
+            "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7"
+          ],
+          "candidateDigests": [
+            "768257161c400e34d3a328df94e4d0b6afd602a61d151753b6500c358b9200e7"
+          ],
+          "firstSampleSummary": {
+            "baseline": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "ok",
+                "items": 3
+              },
+              "impact": {
+                "status": "partial",
+                "items": 6,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            },
+            "candidate": {
+              "open": {
+                "status": "ready",
+                "items": 0
+              },
+              "search": {
+                "status": "ok",
+                "items": 5
+              },
+              "relationships": {
+                "status": "ok",
+                "items": 3
+              },
+              "impact": {
+                "status": "partial",
+                "items": 6,
+                "limits": [
+                  "impact-symbol-level",
+                  "impact-depth:2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "limitations": [
+    "Measurements cover one warm request chain per sample with fresh signals/callIds; they do not measure agent turns, tokens or task pass rates.",
+    "Provider status is reused only within a logical request; each sample is a fresh request, so no cache is shared across repetitions.",
+    "Cached sources are copied to disposable OS temp directories and indexed there; cached/upstream checkouts are never indexed or mutated.",
+    "Baseline source is a git archive of lib/ and contracts/ at the explicit base ref with the existing node_modules symlinked; no install was run.",
+    "Timing is observed wall-clock on one machine and varies per run; result digests and spawn counts are deterministic except timing fields.",
+    "Parity compares public typed outcomes for open, search, relationships and impact; status spawn count is expected to change from four to one per warm chain."
+  ]
+}
