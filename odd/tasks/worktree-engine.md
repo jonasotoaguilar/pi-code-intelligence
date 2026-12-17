@@ -1,0 +1,19 @@
+# Worktree handling, version gate and provider optimizations
+
+Research (explore): pi-codegraph gives each worktree its own DB under a central store keyed by sha256(repo\0worktree\0path) with per-key lock and atomic symlink `.codegraph -> managedIndex`; shared daemon/workers but never one DB across divergent worktrees. Upstream CodeGraph has one mutable `.codegraph` per root, resolves root walking upward, warning-only worktree mismatch. Our provider currently ignores status.projectPath, so nested worktrees inside main can read the main checkout's index (wrong symbols/lines against worktree files). CodeGraph CLI version 1.6.5 is tested/min; 1.6.7 library warm <36ms vs CLI 0.7-1.3s (status spawns 71-83% of warm-loop time). Full native replication is large; decision: hybrid (own layer + CodeGraph provider with optimizations).
+
+## Specs
+S1. Linked worktrees: every worktree (sibling or nested inside the main checkout) uses an index owned by its exact canonical root; never serve an ancestor/other worktree's index. Verify CLI payload projectPath equals workspace root; mismatch/uninitialized initializes or fails at the exact root without using ancestor evidence.
+S2. Central managed index store: per-worktree managed directory under an XDG cache path (env override for tests), keyed by sha256(repo identity + canonical worktree root), per-key lock, identity metadata, atomic symlink `<root>/.codegraph -> managedDir` when index is created; never symlink divergent worktrees to one DB; unmanaged existing `.codegraph` handled safely; GC/orphan cleanup bounded and safe.
+S3. Version gate: MIN_CODEGRAPH_VERSION=1.6.5 (tested contract), preferred/tested 1.6.7; parse status --json `version` (CLI running version) with `--version` fallback only when absent in doctor/open; below min/unparseable: no init/sync mutations, typed unavailable/clear error naming found vs required and upgrade command; degrade to textual fallback. Doctor/open/benchmark prep report CLI version, min/tested, index builtWithVersion/reindexRecommended, missing binary/upgrade hints. Tests for old/equal/new/invalid/missing versions and no extra spawns when status carries version.
+S4. Status memoization/intra-call caching: one status probe per provider request chain within a tool call (explore open -> search/relationships/impact), avoid duplicate spawns; no cross-call stale below explicit invalidation; test spawn counts and timings before/after.
+S5. Validation: linked-worktree integration tests (sibling + nested via real git worktree add), version tests, doctor tests, provider/explore tests green; measure spawn counts/latencies and store/space behavior; gates npm test, tsc, boundaries.
+
+## Tasks
+T1 — Fix worktree ownership and add central per-worktree managed index store with locks/symlink/identity/GC and tests (S1, S2).
+T2 — Version gate, preferred version, doctor/provider/benchmark reporting and upgrade warnings with tests (S3).
+T3 — Status memoization inside provider/tool-call chains + spawn/time measurement tests (S4).
+T4 — Docs/ADR, validation measurements, gates, PR and merge (S5).
+
+## Log
+L1 — Owner: "lo de codegraph igual maneja si se agregó lo de worktrees? varios plugins de ejemplos de plugins pi lo tenían y debería tenerlo el nuestro, para optimizar espacio y codegraph cuando se trabaje con worktrees... revisalo si no lo tenemos y agregalo, revisa varios ejemplos e investiga más si necesitas para optimizar eso"; "igual codegraph va en la 1.6.7 dependiendo de lo que usemos puede que se requiera una versión mínima nuestro plugin de codegraph y debería avisar si es que tiene una antigua que no sirva que actualice"; "ahi hay que ver si seguimos con ese provider o vemos como funciona y replicamos para crear nuestra nativa, lo importante es la velocidad y mantener el mejor manejo de worktrees u otras optimizaciones o ideas que sacaras de los plugins que mejore codegraph en pi y su uso para lo que lo usamos".
