@@ -1,0 +1,117 @@
+{
+  "repo": "ken",
+  "framework": "go test",
+  "language": "go",
+  "runner": "go test -json",
+  "runnerKind": "real",
+  "scope": "Go packages engine and internal/db (full test files; bounded real-repo scope)",
+  "cases": [
+    {
+      "id": "ken-direct",
+      "category": "direct",
+      "description": "Direct behavior change in schema filtering fails internal/db filter unit tests.",
+      "changedFiles": ["internal/db/filter.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "internal/db/filter.go",
+          "from": "if pgSystemSchemas[name] {",
+          "to": "if !pgSystemSchemas[name] {"
+        }
+      ]
+    },
+    {
+      "id": "ken-indirect",
+      "category": "indirect",
+      "description": "Structural enrichment sentinel change reaches engine unit test TestBuildIndexBytes through engine -> internal/search -> internal/structural (depth 2-3).",
+      "changedFiles": ["internal/structural/enrich.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "internal/structural/enrich.go",
+          "from": "const labelSentinel = \"# ken:\"",
+          "to": "const labelSentinel = \"# ken-x:\""
+        }
+      ]
+    },
+    {
+      "id": "ken-test-edit",
+      "category": "test-edit",
+      "description": "Editing filter_test.go case input fails the changed unit test.",
+      "changedFiles": ["internal/db/filter_test.go"],
+      "expected": {
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "internal/db/filter_test.go",
+          "from": "{\"postgres\", \"pg_catalog\"},",
+          "to": "{\"postgres\", \"public\"},"
+        }
+      ]
+    },
+    {
+      "id": "ken-config",
+      "category": "config",
+      "description": "go.mod manifest change widens selection to the whole bounded suite.",
+      "changedFiles": ["go.mod"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["manifest-change"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "go.mod",
+          "from": "go 1.27.5",
+          "to": "go 1.27.5\n// oracle manifest mutation"
+        }
+      ]
+    },
+    {
+      "id": "ken-unsupported",
+      "category": "unsupported",
+      "description": "Adding an unsupported Ruby file widens the whole suite per S7.",
+      "changedFiles": ["scripts/oracle-unsupported.rb"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"]
+      },
+      "patch": [
+        {
+          "op": "write",
+          "file": "scripts/oracle-unsupported.rb",
+          "content": "puts \"unsupported fixture asset\"\n"
+        }
+      ]
+    },
+    {
+      "id": "ken-no-match",
+      "category": "no-match",
+      "description": "Changing a production tool with no dependent tests widens instead of claiming unaffected.",
+      "changedFiles": ["tools/perf-startup-m2/main.go"],
+      "expected": {
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"]
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "file": "tools/perf-startup-m2/main.go",
+          "from": "\tn := 5\n",
+          "to": "\tn := 6\n"
+        }
+      ]
+    }
+  ]
+}

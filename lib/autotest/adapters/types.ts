@@ -69,6 +69,8 @@ export interface TestSelection {
   readonly nodeIds?: readonly string[];
   readonly packages?: readonly string[];
   readonly reportFile?: string;
+  /** Set when selection widened to the complete unfiltered suite for this adapter. */
+  readonly fullSuite?: boolean;
 }
 
 export interface ArgvPlan {

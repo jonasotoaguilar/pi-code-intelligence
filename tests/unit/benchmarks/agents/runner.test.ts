@@ -734,9 +734,16 @@ test("raw transcripts are written beside the cell only with --keep-raw and resul
   const records = raw
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as { type?: string });
-  assert.ok(records.some((record) => record.type === "tool_execution_start"));
-  assert.ok(records.some((record) => record.type === "tool_execution_end"));
+    .map((line) => JSON.parse(line) as { type?: string; atMs?: unknown; at?: unknown; durationMs?: unknown });
+  const start = records.find((record) => record.type === "tool_execution_start");
+  const end = records.find((record) => record.type === "tool_execution_end");
+  assert.ok(start);
+  assert.ok(end);
+  assert.equal(typeof start.atMs, "number", "raw tool starts carry when they occurred");
+  assert.equal(typeof end.atMs, "number", "raw tool ends carry when they occurred");
+  assert.equal(typeof start.at, "string");
+  assert.equal(typeof end.durationMs, "number", "raw tool ends carry their paired duration");
+  assert.ok(records.every((record) => typeof record.atMs === "number" && typeof record.at === "string"));
 });
 
 test("the CLI accepts --keep-raw on a live run and persists one transcript per cell", async (t) => {

@@ -1,6 +1,7 @@
 import {
   ARMS,
   AUTOTEST_ARMS,
+  AUTOTEST_POLICY_ARMS,
   K_ARM_REFUSALS,
   MEASURABLE_K_ARMS,
   PROMPT_ARMS,
@@ -10,6 +11,7 @@ import {
 } from "./arms.ts";
 import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
 import { AUTOTEST_TASKS } from "./corpus/autotest/tasks.ts";
+import { AUTOTEST_TDD_TASKS } from "./corpus/autotest-tdd/tasks.ts";
 import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
@@ -105,12 +107,32 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, the replacement surface with the feature off, and the same surface with autoTest
     // on: the paired on/off comparison the suite exists for.
     arms: [armById("A"), armById("R"), armById("AT")],
+    selectableArms: [...AUTOTEST_POLICY_ARMS],
+  },
+  "autotest-tdd": {
+    name: "autotest-tdd",
+    planLabel: "Autotest TDD paired pilot plan (normal vs TDD prompts, autoTest policies)",
+    tasks: AUTOTEST_TDD_TASKS,
+    // Bare Pi, replacement, replacement plus autoTest and plus no-rerun guidance by default; the
+    // scope=direct and trigger=code-and-tests-only policy arms are selectable with --arms.
+    arms: [armById("A"), armById("R"), armById("AT"), armById("ATG")],
+    selectableArms: [...AUTOTEST_POLICY_ARMS],
   },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
-export const SUITE_NAMES = ["agents", "non-code", "repos", "headroom", "scale", "arch", "hard", "autotest"] as const;
+export const SUITE_NAMES = [
+  "agents",
+  "non-code",
+  "repos",
+  "headroom",
+  "scale",
+  "arch",
+  "hard",
+  "autotest",
+  "autotest-tdd",
+] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
 export function suiteByName(name: string): PilotSuite | undefined {

@@ -160,10 +160,61 @@ function toIndexStatus(payload: StatusPayload, root: string): IndexStatus {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nestedImpactEntries(definitions: unknown): readonly Record<string, unknown>[] {
+  if (!Array.isArray(definitions)) return [];
+  const entries: Record<string, unknown>[] = [];
+  for (const definition of definitions) {
+    if (!isRecord(definition) || !Array.isArray(definition["affected"])) continue;
+    for (const entry of definition["affected"]) {
+      if (isRecord(entry)) entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+function fallbackImpactId(entry: Record<string, unknown>): string {
+  const kind = typeof entry["kind"] === "string" ? entry["kind"] : "symbol";
+  const filePath = typeof entry["filePath"] === "string" ? entry["filePath"] : "?";
+  const startLine = typeof entry["startLine"] === "number" ? String(entry["startLine"]) : "?";
+  const name = typeof entry["name"] === "string" ? entry["name"] : "?";
+  return `${kind}:${filePath}:${startLine}:${name}`;
+}
+
+/**
+ * CodeGraph CLI 1.6.5 prints top-level `impact.affected` entries without the `id` field
+ * that `ImpactPayloadSchema` requires; the nested `definitions[].affected` records carry
+ * it. Normalize only that missing field and let the schema reject everything else.
+ */
+function normalizeImpactPayload(parsed: unknown): unknown {
+  if (!isRecord(parsed) || !Array.isArray(parsed["affected"])) return parsed;
+  const nested = nestedImpactEntries(parsed["definitions"]);
+  let changed = false;
+  const affected = parsed["affected"].map((entry) => {
+    if (!isRecord(entry) || Object.prototype.hasOwnProperty.call(entry, "id")) return entry;
+    changed = true;
+    const match = nested.find(
+      (candidate) =>
+        typeof candidate["id"] === "string" &&
+        candidate["name"] === entry["name"] &&
+        candidate["filePath"] === entry["filePath"] &&
+        candidate["startLine"] === entry["startLine"] &&
+        (candidate["kind"] === undefined || entry["kind"] === undefined || candidate["kind"] === entry["kind"]),
+    );
+    const id = match !== undefined && typeof match["id"] === "string" ? match["id"] : fallbackImpactId(entry);
+    return { ...entry, id };
+  });
+  return changed ? { ...parsed, affected } : parsed;
+}
+
 function parsePayload<Schema extends TSchema>(
   label: string,
   stdout: string,
   schema: Schema,
+  normalize?: (parsed: unknown) => unknown,
 ): { status: "ok"; value: Static<Schema> } | { status: "invalid"; detail: string } {
   let parsed: unknown;
   try {
@@ -171,10 +222,11 @@ function parsePayload<Schema extends TSchema>(
   } catch (error) {
     return { status: "invalid", detail: `${label}: invalid JSON output (${String(error)})` };
   }
-  if (!Value.Check(schema, parsed)) {
+  const candidate = normalize === undefined ? parsed : normalize(parsed);
+  if (!Value.Check(schema, candidate)) {
     return { status: "invalid", detail: `${label}: invalid payload shape` };
   }
-  return { status: "ok", value: parsed as Static<Schema> };
+  return { status: "ok", value: candidate as Static<Schema> };
 }
 
 function evidenceResult(items: readonly Evidence[], gaps: readonly string[], unresolved: readonly string[]): EvidenceResult<Evidence> {
@@ -794,11 +846,8 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         return prepared.outcome;
       }
 
-      const args = ["impact", query.symbol, "-j", "-d", String(query.depth)];
-      if (query.limit !== undefined) {
-        args.push("-l", String(query.limit));
-      }
-      args.push("-p", ctx.workspace.root);
+      // CLI 1.6.5 has no `-l` option on `impact`; the limit is applied to the returned set locally.
+      const args = ["impact", query.symbol, "-j", "-d", String(query.depth), "-p", ctx.workspace.root];
 
       const call = await runCli(ctx, args, queryTimeoutMs);
       if (call.status !== "ok") {
@@ -809,23 +858,26 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         const reason = /not initialized/i.test(call.stderr) ? "missing-index" : "exit-failure";
         return { status: "backend-failure", reason, detail };
       }
-      const parsed = parsePayload("codegraph impact --json", call.stdout, ImpactPayloadSchema);
+      const parsed = parsePayload("codegraph impact --json", call.stdout, ImpactPayloadSchema, normalizeImpactPayload);
       if (parsed.status !== "ok") {
         return { status: "backend-failure", reason: "invalid-response", detail: parsed.detail };
       }
 
       const payload = parsed.value;
+      const affectedEntries =
+        query.limit === undefined ? payload.affected : payload.affected.slice(0, query.limit);
+      const truncated = payload.truncated === true || affectedEntries.length < payload.affected.length;
       const gaps: string[] = [
         ...prepared.limits,
         "impact-symbol-level",
         `impact-depth:${payload.depth}`,
-        ...(payload.truncated === true ? ["impact-truncated"] : []),
+        ...(truncated ? ["impact-truncated"] : []),
       ];
       const unresolved: string[] = [];
       const stale: StaleLocation[] = [];
       const items: Evidence[] = [];
 
-      for (const affected of payload.affected) {
+      for (const affected of affectedEntries) {
         const read = await readSourceRange(ctx, {
           relativePath: affected.filePath,
           startLine: affected.startLine,

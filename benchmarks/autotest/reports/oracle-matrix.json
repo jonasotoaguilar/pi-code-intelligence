@@ -90,7 +90,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 8,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -221,7 +221,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 6,
+      "selectionLatencyMs": 5,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -235,24 +235,20 @@
       "framework": "node-test",
       "language": "javascript",
       "category": "dynamic",
-      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "src/dynamic-gap.mjs",
         "src/math.mjs"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "tests/component/widget.component.test.mjs",
-        "tests/integration/api.integration.test.mjs",
-        "tests/unit/chain.test.mjs",
         "tests/unit/math.test.mjs"
       ],
       "reasonCodes": [
-        "dynamic-import",
-        "map-incomplete"
+        "dynamic-import"
       ],
       "gapCodes": [
         "dynamic-import"
@@ -267,11 +263,11 @@
         "math adds direct"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
-      "selectionLatencyMs": 5,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -319,7 +315,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 6,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -365,7 +361,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -394,9 +390,11 @@
         "tests/unit/math.test.mjs"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -452,7 +450,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 1,
@@ -493,7 +491,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -534,7 +532,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -575,7 +573,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 5,
+      "selectionLatencyMs": 1,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -627,7 +625,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 6,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -641,24 +639,20 @@
       "framework": "vitest",
       "language": "javascript",
       "category": "dynamic",
-      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "src/dynamic-gap.mjs",
         "src/math.mjs"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "tests/component/widget.component.spec.mjs",
-        "tests/integration/api.integration.spec.mjs",
-        "tests/unit/chain.spec.mjs",
         "tests/unit/math.spec.mjs"
       ],
       "reasonCodes": [
-        "dynamic-import",
-        "map-incomplete"
+        "dynamic-import"
       ],
       "gapCodes": [
         "dynamic-import"
@@ -673,10 +667,10 @@
         "math adds direct"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
       "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
@@ -725,7 +719,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -771,7 +765,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -800,9 +794,11 @@
         "tests/unit/math.spec.mjs"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -817,7 +813,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -858,7 +854,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 1,
@@ -899,7 +895,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -940,7 +936,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 1,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -981,7 +977,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1047,24 +1043,20 @@
       "framework": "jest",
       "language": "javascript",
       "category": "dynamic",
-      "description": "A computed dynamic import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "src/dynamic-gap.mjs",
         "src/math.mjs"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "tests/component/widget.component.check.mjs",
-        "tests/integration/api.integration.check.mjs",
-        "tests/unit/chain.check.mjs",
         "tests/unit/math.check.mjs"
       ],
       "reasonCodes": [
-        "dynamic-import",
-        "map-incomplete"
+        "dynamic-import"
       ],
       "gapCodes": [
         "dynamic-import"
@@ -1079,10 +1071,10 @@
         "math adds direct"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
       "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
@@ -1131,7 +1123,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 4,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1177,7 +1169,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1206,9 +1198,11 @@
         "tests/unit/math.check.mjs"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -1264,7 +1258,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 1,
@@ -1305,7 +1299,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 4,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1346,7 +1340,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1387,7 +1381,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1440,7 +1434,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 5,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1454,24 +1448,20 @@
       "framework": "pytest",
       "language": "python",
       "category": "dynamic",
-      "description": "A dynamic __import__ makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "src/dynamic_gap.py",
         "src/math.py"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "tests/component/test_widget_component.py",
-        "tests/integration/test_api_integration.py",
-        "tests/unit/test_chain.py",
         "tests/unit/test_math.py"
       ],
       "reasonCodes": [
-        "dynamic-python-import",
-        "map-incomplete"
+        "dynamic-python-import"
       ],
       "gapCodes": [
         "dynamic-python-import"
@@ -1486,11 +1476,11 @@
         "test_math_direct"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
-      "selectionLatencyMs": 2,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1538,7 +1528,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1584,7 +1574,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 1,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1613,9 +1603,11 @@
         "tests/unit/test_math.py"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -1671,7 +1663,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 4,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 1,
@@ -1753,7 +1745,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1794,7 +1786,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1843,7 +1835,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -1857,23 +1849,19 @@
       "framework": "go",
       "language": "go",
       "category": "dynamic",
-      "description": "An unresolved local import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "pkg/dynamicgap/dynamic.go",
         "pkg/math/math.go"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "integration/api_test.go",
-        "pkg/chaina/chain_test.go",
-        "pkg/component/widget_test.go",
         "pkg/math/math_test.go"
       ],
       "reasonCodes": [
-        "map-incomplete",
         "unresolved-local-package"
       ],
       "gapCodes": [
@@ -1889,10 +1877,10 @@
         "TestMathDirect"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
       "selectionLatencyMs": 2,
       "escapedFailures": 0,
       "escapedTestNames": [],
@@ -1941,7 +1929,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2016,9 +2004,11 @@
         "pkg/math/math_test.go"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -2033,7 +2023,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2156,7 +2146,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2197,7 +2187,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 1,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2249,7 +2239,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2263,23 +2253,19 @@
       "framework": "rust",
       "language": "rust",
       "category": "dynamic",
-      "description": "An unresolved module declaration makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": [
         "src/dynamic_gap.rs",
         "src/math.rs"
       ],
-      "expectedSelectionMode": "wholeSuite",
-      "selectionMode": "wholeSuite",
-      "wholeSuite": true,
-      "filtered": false,
+      "expectedSelectionMode": "filtered",
+      "selectionMode": "filtered",
+      "wholeSuite": false,
+      "filtered": true,
       "selectedFiles": [
-        "src/chain_a.rs",
-        "src/component/widget.rs",
-        "src/integration/api.rs",
         "src/math.rs"
       ],
       "reasonCodes": [
-        "map-incomplete",
         "rust-module-unresolved"
       ],
       "gapCodes": [
@@ -2295,11 +2281,11 @@
         "math::tests::math_direct"
       ],
       "oracleTestCount": 4,
-      "selectedTests": 4,
-      "executedTests": 4,
-      "testsSaved": 0,
-      "overSelection": 3,
-      "selectionLatencyMs": 2,
+      "selectedTests": 1,
+      "executedTests": 1,
+      "testsSaved": 3,
+      "overSelection": 0,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2349,7 +2335,7 @@
       "executedTests": 5,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2395,7 +2381,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 3,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2424,9 +2410,11 @@
         "src/math.rs"
       ],
       "reasonCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "gapCodes": [
+        "no-matched-tests",
         "unsupported-language"
       ],
       "oracleTests": [
@@ -2441,7 +2429,7 @@
       "executedTests": 4,
       "testsSaved": 0,
       "overSelection": 4,
-      "selectionLatencyMs": 2,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 0,
@@ -2482,7 +2470,7 @@
       "executedTests": 1,
       "testsSaved": 3,
       "overSelection": 0,
-      "selectionLatencyMs": 3,
+      "selectionLatencyMs": 4,
       "escapedFailures": 0,
       "escapedTestNames": [],
       "recycleHits": 1,
@@ -2497,13 +2485,13 @@
     "failedCases": 0,
     "totalOracleTests": 222,
     "totalOracleFailingTests": 36,
-    "totalSelectedTests": 150,
-    "totalExecutedTests": 150,
-    "totalTestsSaved": 72,
-    "totalOverSelection": 114,
+    "totalSelectedTests": 132,
+    "totalExecutedTests": 132,
+    "totalTestsSaved": 90,
+    "totalOverSelection": 96,
     "totalEscapedFailures": 0,
-    "maxSelectionLatencyMs": 6,
-    "avgSelectionLatencyMs": 2.6296296296296298,
+    "maxSelectionLatencyMs": 8,
+    "avgSelectionLatencyMs": 2.8518518518518516,
     "recycleHits": 6,
     "recycleMisses": 24,
     "frameworks": [

@@ -3,9 +3,9 @@
 - Zero escaped failures: yes
 - Total cases: 54 (passed 54, failed 0)
 - Oracle failing tests: 36
-- Selected tests: 150; executed tests: 150
-- Tests saved: 72; over-selection: 114
-- Selection latency: max 6.00 ms, avg 2.63 ms
+- Selected tests: 132; executed tests: 132
+- Tests saved: 90; over-selection: 96
+- Selection latency: max 8.00 ms, avg 2.85 ms
 - Recycle hits/misses: 6/24
 - Frameworks: go, jest, node-test, pytest, rust, vitest
 - Languages: go, javascript, python, rust
@@ -25,59 +25,59 @@
 
 | Fixture | Case | Category | Selection | Oracle failing | Selected | Executed | Saved | Over-select | Latency ms | Escaped | Recycle hits/misses | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| node | node-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| node | node-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 8.00 | 0 | 0/0 | pass |
 | node | node-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
 | node | node-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 0/0 | pass |
-| node | node-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 6.00 | 0 | 0/0 | pass |
-| node | node-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 5.00 | 0 | 0/0 | pass |
-| node | node-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 6.00 | 0 | 0/0 | pass |
-| node | node-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| node | node-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 5.00 | 0 | 0/0 | pass |
+| node | node-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 0/0 | pass |
+| node | node-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| node | node-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
 | node | node-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 5.00 | 0 | 0/0 | pass |
-| node | node-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 1/4 | pass |
-| vitest | vitest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
-| vitest | vitest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
-| vitest | vitest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 5.00 | 0 | 0/0 | pass |
-| vitest | vitest-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 6.00 | 0 | 0/0 | pass |
-| vitest | vitest-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 2.00 | 0 | 0/0 | pass |
-| vitest | vitest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 1.00 | 0 | 0/0 | pass |
-| vitest | vitest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| vitest | vitest-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| vitest | vitest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 1/4 | pass |
-| jest | jest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
-| jest | jest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
-| jest | jest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| node | node-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 1/4 | pass |
+| vitest | vitest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| vitest | vitest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 0/0 | pass |
+| vitest | vitest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
+| vitest | vitest-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| vitest | vitest-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| vitest | vitest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
+| vitest | vitest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| vitest | vitest-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| vitest | vitest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 1/4 | pass |
+| jest | jest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| jest | jest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
+| jest | jest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
 | jest | jest-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| jest | jest-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 2.00 | 0 | 0/0 | pass |
-| jest | jest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
-| jest | jest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| jest | jest-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| jest | jest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
+| jest | jest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
 | jest | jest-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 1.00 | 0 | 0/0 | pass |
-| jest | jest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 1/4 | pass |
-| pytest | pytest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 0/0 | pass |
-| pytest | pytest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
-| pytest | pytest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
-| pytest | pytest-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 5.00 | 0 | 0/0 | pass |
-| pytest | pytest-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 2.00 | 0 | 0/0 | pass |
-| pytest | pytest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| pytest | pytest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| jest | jest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 1/4 | pass |
+| pytest | pytest-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| pytest | pytest-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| pytest | pytest-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| pytest | pytest-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| pytest | pytest-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| pytest | pytest-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| pytest | pytest-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 1.00 | 0 | 0/0 | pass |
 | pytest | pytest-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| pytest | pytest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 1/4 | pass |
+| pytest | pytest-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 1/4 | pass |
 | go | go-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
-| go | go-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
-| go | go-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
-| go | go-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| go | go-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 2.00 | 0 | 0/0 | pass |
-| go | go-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
+| go | go-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| go | go-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| go | go-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| go | go-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
+| go | go-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
 | go | go-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
-| go | go-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 1.00 | 0 | 0/0 | pass |
+| go | go-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
 | go | go-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 1/4 | pass |
 | rust | rust-direct | direct | filtered | 1 | 1 | 1 | 3 | 0 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
-| rust | rust-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 1.00 | 0 | 0/0 | pass |
-| rust | rust-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-dynamic | dynamic | wholeSuite | 1 | 4 | 4 | 0 | 3 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 2.00 | 0 | 0/0 | pass |
-| rust | rust-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 1/4 | pass |
+| rust | rust-indirect | indirect | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| rust | rust-test-edit | test-edit | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| rust | rust-config | config | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| rust | rust-dynamic | dynamic | filtered | 1 | 1 | 1 | 3 | 0 | 3.00 | 0 | 0/0 | pass |
+| rust | rust-e2e | e2e | wholeSuite | 1 | 5 | 5 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| rust | rust-no-match | no-match | wholeSuite | 0 | 4 | 4 | 0 | 4 | 3.00 | 0 | 0/0 | pass |
+| rust | rust-unsupported | unsupported | wholeSuite | 0 | 4 | 4 | 0 | 4 | 4.00 | 0 | 0/0 | pass |
+| rust | rust-recycle-safety | recycle | filtered | 1 | 1 | 1 | 3 | 0 | 4.00 | 0 | 1/4 | pass |
 
 Escaped failures total: 0

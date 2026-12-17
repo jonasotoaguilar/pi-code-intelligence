@@ -33,6 +33,109 @@ from ..mod import VALUE as MOD_VALUE
     assert.deepEqual(init.dependencies, ["pkg/sub/helper.py"]);
   });
 
+  it("does not flag import_module/__import__ calls shadowed by local definitions or assignments", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-python-");
+    writeWorkspaceFile(temp.root, "pkg/__init__.py", "");
+    writeWorkspaceFile(temp.root, "pkg/helper.py", "VALUE = 1\n");
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/local_def.py",
+      `import pkg.helper
+
+def import_module(name):
+    return pkg.helper
+
+def load(name):
+    return import_module(name)
+`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/local_assign.py",
+      `import_module = lambda name: name
+
+def load(name):
+    return import_module(name)
+`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/local_dunder.py",
+      `def __import__(name):
+    return name
+
+def load(name):
+    return __import__(name)
+`,
+    );
+
+    const localDef = extractFileDependencies(temp.root, "pkg/local_def.py");
+    assert.ok(!localDef.gaps.some((gap) => gap.code === "dynamic-python-import"));
+    assert.deepEqual(localDef.dependencies, ["pkg/helper.py"]);
+
+    const localAssign = extractFileDependencies(temp.root, "pkg/local_assign.py");
+    assert.deepEqual(localAssign.gaps, []);
+
+    const localDunder = extractFileDependencies(temp.root, "pkg/local_dunder.py");
+    assert.deepEqual(localDunder.gaps, []);
+  });
+
+  it("keeps dynamic gaps for importlib calls, importlib imports and uncertain aliases", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-python-");
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/imported_builtin.py",
+      `from importlib import import_module
+
+def load(name):
+    return import_module(name)
+`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/importlib_attr.py",
+      `import importlib
+
+def import_module(name):
+    return name
+
+def load(name):
+    return importlib.import_module(name)
+`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/alias_assignment.py",
+      `import importlib
+
+import_module = importlib.import_module
+
+def load(name):
+    return import_module(name)
+`,
+    );
+    writeWorkspaceFile(
+      temp.root,
+      "pkg/dunder.py",
+      `def load(name):
+    return __import__(name)
+`,
+    );
+
+    for (const file of [
+      "pkg/imported_builtin.py",
+      "pkg/importlib_attr.py",
+      "pkg/alias_assignment.py",
+      "pkg/dunder.py",
+    ]) {
+      const result = extractFileDependencies(temp.root, file);
+      assert.ok(
+        result.gaps.some((gap) => gap.code === "dynamic-python-import"),
+        `${file} should keep a dynamic-python-import gap`,
+      );
+    }
+  });
+
   it("flags dynamic importlib/__import__ and unresolved relative imports", (t) => {
     const temp = createTestWorkspace(t, "autotest-graph-python-");
     writeWorkspaceFile(temp.root, "pkg/__init__.py", "");

@@ -74,11 +74,11 @@
     {
       "id": "go-dynamic",
       "category": "dynamic",
-      "description": "An unresolved local import makes the map incomplete and widens to the whole suite.",
+      "description": "A local file/closure gap is scoped to its file and dependent tests instead of widening to the whole suite.",
       "changedFiles": ["pkg/dynamicgap/dynamic.go", "pkg/math/math.go"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["map-incomplete"],
+        "selectionMode": "filtered",
+        "reasonCodes": ["unresolved-local-package"],
         "gapCodes": ["unresolved-local-package"],
         "oracleFailing": ["TestMathDirect"]
       },

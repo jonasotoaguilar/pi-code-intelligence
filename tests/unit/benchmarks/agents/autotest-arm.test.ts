@@ -53,7 +53,14 @@ test("arm AT keeps arm R's product surface and turns on autoTest in its own laye
   assert.equal(replacement.trustedWorkspace, undefined);
 
   assert.deepEqual(AUTOTEST_ARMS.map((arm) => arm.id), ["AT"]);
-  const existingArms = [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS, ...SEARCH_WORKFLOW_ARMS];
+  const policyArmIds = new Set(["ATG", "ATD", "ATC"]);
+  const existingArms = [
+    ...ARMS,
+    ...PROMPT_ARMS,
+    ...REPLACEMENT_ARMS,
+    ...K_ARMS,
+    ...SEARCH_WORKFLOW_ARMS.filter((arm) => !policyArmIds.has(arm.id)),
+  ];
   const recorded = new Set(existingArms.map((arm) => arm.id));
   assert.equal(recorded.has("AT"), false, "AT stays outside every recorded arm list");
   for (const arm of existingArms) {

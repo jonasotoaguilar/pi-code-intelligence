@@ -5,13 +5,16 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
+import { extractAutoTestDatabaseMetrics } from "./autotest-metrics.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
+import { AUTOTEST_TDD_FIXTURE_DIR } from "./corpus/autotest-tdd/workspace.ts";
 import { HARD_FIXTURE_DIR } from "./corpus/hard/workspace.ts";
 import { HEADROOM_FIXTURE_DIR } from "./corpus/headroom/workspace.ts";
 import {
   declaredTools,
   extractMetrics,
+  serializeRawTranscript,
   summarizeToolResults,
   withSessionStats,
   zeroArgumentCounts,
@@ -260,6 +263,16 @@ function emptyMetrics(): CellMetrics {
     usageSource: "unreported",
     costSource: "unreported",
     cacheHitRatio: undefined,
+    testCommandsTotal: 0,
+    testCommandsFull: 0,
+    testCommandsFiltered: 0,
+    testCommandsUnknown: 0,
+    testCommandTurns: 0,
+    testCommandWallMs: 0,
+    testCommandsAfterEdit: 0,
+    testCommandsSameTurnAfterEdit: 0,
+    repeatedTestCommands: 0,
+    repeatedTestCommandGroups: 0,
   };
 }
 
@@ -585,6 +598,18 @@ async function runCell(
     metrics = { ...emptyMetrics(), indexPrepMs, wallTimeMs: indexPrepMs };
   } finally {
     evidence = prepared === undefined ? undefined : readAnswerEvidence(prepared.worktree);
+    if (prepared !== undefined) {
+      const databaseMetrics = extractAutoTestDatabaseMetrics(prepared.agentDir);
+      if (databaseMetrics !== undefined) {
+        metrics = {
+          ...metrics,
+          autoTest: {
+            ...databaseMetrics,
+            summaries: metrics.autoTest?.summaries ?? databaseMetrics.summaries,
+          },
+        };
+      }
+    }
     prepared?.cleanup();
   }
 
@@ -719,8 +744,10 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
     results.push(result);
     writeJson(join(cellsDirectory, `${runId}.json`), result);
     if (options.keepRaw === true) {
-      const raw = execution.records.map((observed) => `${JSON.stringify(observed.record)}\n`).join("");
-      writeFileSync(join(cellsDirectory, `${runId}.raw.jsonl`), raw);
+      writeFileSync(
+        join(cellsDirectory, `${runId}.raw.jsonl`),
+        serializeRawTranscript(execution.records),
+      );
     }
     writeAggregate("completed");
 
@@ -923,7 +950,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   const plannedArms =
     parsed.arms === undefined
       ? suite.arms
-      : parsed.arms.flatMap((id) => selectable.filter((arm) => arm.id === id));
+      : parsed.arms.flatMap((id) => selectable.filter((arm) => arm.id === id).slice(0, 1));
 
   // The repetition count is refused before a plan exists: it multiplies the paid cells, so a count
   // outside the guard must never reach `buildPlan` and never print a plan that looks runnable.
@@ -1028,6 +1055,9 @@ export function createLiveDependencies(): PilotDependencies {
       }
       if (task.fixture === "autotest") {
         return await verifyTask({ task, worktree, fixtureDir: AUTOTEST_FIXTURE_DIR });
+      }
+      if (task.fixture === "autotest-tdd") {
+        return await verifyTask({ task, worktree, fixtureDir: AUTOTEST_TDD_FIXTURE_DIR });
       }
       if (task.fixture === "headroom") {
         return await verifyTask({ task, worktree, fixtureDir: HEADROOM_FIXTURE_DIR });

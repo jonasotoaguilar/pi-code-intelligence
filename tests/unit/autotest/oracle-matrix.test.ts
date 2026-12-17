@@ -41,16 +41,16 @@ describe("autotest deterministic mutation oracle matrix", () => {
       }
 
       const widening = report.cases.filter((entry) =>
-        ["config", "dynamic", "e2e", "no-match", "unsupported"].includes(entry.category),
+        ["config", "e2e", "no-match", "unsupported"].includes(entry.category),
       );
-      assert.ok(widening.length >= 30);
+      assert.ok(widening.length >= 24);
       for (const entry of widening) {
         assert.equal(entry.wholeSuite, true, entry.id);
         assert.equal(entry.filtered, false, entry.id);
       }
 
-      const filtered = report.cases.filter((entry) => ["direct", "indirect", "test-edit"].includes(entry.category));
-      assert.ok(filtered.length >= 18);
+      const filtered = report.cases.filter((entry) => ["direct", "indirect", "test-edit", "dynamic"].includes(entry.category));
+      assert.ok(filtered.length >= 24);
       for (const entry of filtered) {
         assert.equal(entry.wholeSuite, false, entry.id);
         assert.equal(entry.filtered, true, entry.id);

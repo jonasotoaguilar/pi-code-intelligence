@@ -1,0 +1,10 @@
+{"type":"session","id":"synthetic-missing"}
+{not json
+{"type":"message","id":"bad-args","message":{"role":"assistant","content":[{"type":"toolCall","id":"bad","name":"bash","arguments":"{not valid json"}]}}
+{"type":"message","id":"start","timestamp":"2026-01-02T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"t-explicit","name":"bash","arguments":{"command":"pytest -k fast"}}]}}
+{"type":"tool_execution_start","timestamp":"2026-01-02T00:00:05.000Z","data":{"toolCallId":"t-explicit","toolName":"bash"}}
+{"type":"tool_execution_end","timestamp":"2026-01-02T00:00:06.500Z","data":{"toolCallId":"t-explicit","toolName":"bash"}}
+{"type":"message","id":"result","timestamp":"2026-01-02T00:00:06.500Z","message":{"role":"toolResult","toolCallId":"t-explicit","toolName":"bash","content":[]}}
+{"type":"message","id":"untimed","message":{"role":"assistant","content":[{"type":"toolCall","id":"t-untimed","name":"bash","arguments":{"command":"bash scripts/test-secret-token.sh"}}]}}
+{"type":"message","id":"untimed-result","message":{"role":"toolResult","toolCallId":"t-untimed","toolName":"bash","content":[]}}
+{"type":"custom","customType":"synthetic-end","timestamp":"2026-01-02T00:00:08.000Z","data":{}}

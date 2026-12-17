@@ -68,6 +68,80 @@ mod tests {
     assert.equal(result.tests.find((ref) => ref.file === "tests/integration.rs")?.granularity, "file");
   });
 
+  it("enumerates nested integration tests and doctests while ignoring string-literal test text", (t) => {
+    const dir = makeTempDir(t);
+    writeWorkspaceFile(dir, "Cargo.toml", "[package]\nname = \"demo\"\n");
+    writeWorkspaceFile(
+      dir,
+      "src/lib.rs",
+      [
+        "//! Demo crate.",
+        "//!",
+        "//! ```no_run",
+        "//! fn main() {}",
+        "//! ```",
+        "",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    #[test]",
+        "    fn adds() { assert_eq!(super::add(1, 2), 3); }",
+        "}",
+        "",
+        "const SNIPPET: &str = r#\"",
+        "#[test]",
+        "fn ghost_unit() {}",
+        "include!(\"missing.rs\");",
+        "\"#;",
+      ].join("\n") + "\n",
+    );
+    writeWorkspaceFile(dir, "tests/integration/main.rs", "mod nested;\nmod helper;\n");
+    writeWorkspaceFile(
+      dir,
+      "tests/integration/nested.rs",
+      `#[test]
+fn nested_works() {}
+
+const SNIPPET: &str = r#"
+#[test]
+fn ghost_nested() {}
+"#;
+`,
+    );
+    writeWorkspaceFile(dir, "tests/integration/helper.rs", "pub fn helper() {}\n");
+    writeWorkspaceFile(dir, "tests/api.rs", "#[test]\nfn it_works() {}\n");
+
+    const result = createRustAdapter().enumerate({ root: dir });
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.unknowns, []);
+    assert.deepEqual(
+      result.tests.map((ref) => ({ file: ref.file, name: ref.name, kind: ref.kind })),
+      [
+        { file: "src/lib.rs", name: "src/lib.rs - (line 3)", kind: "integration" },
+        { file: "src/lib.rs", name: "tests::adds", kind: "unit" },
+        { file: "tests/api.rs", name: "it_works", kind: "integration" },
+        { file: "tests/integration/nested.rs", name: "nested::nested_works", kind: "integration" },
+      ],
+    );
+    assert.ok(!result.tests.some((ref) => ref.name.includes("ghost")));
+  });
+
+  it("reports real include! macros but ignores include! inside string literals", (t) => {
+    const dir = makeTempDir(t);
+    writeWorkspaceFile(dir, "Cargo.toml", "[package]\nname = \"demo\"\n");
+    writeWorkspaceFile(
+      dir,
+      "src/lib.rs",
+      `const TEXT: &str = r#"include!("missing.rs");"#;
+`,
+    );
+    writeWorkspaceFile(dir, "src/macro_user.rs", `include!("generated.rs");\n`);
+    const result = createRustAdapter().enumerate({ root: dir });
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.unknowns, ["macro-generated-tests:src/macro_user.rs"]);
+  });
+
   it("builds cargo test and cargo nextest argv with machine report formats", () => {
     const cargo = createRustAdapter().argv({ root: "/repo", names: ["tests::adds"] });
     assert.equal(cargo.command, "cargo");
@@ -90,6 +164,43 @@ mod tests {
     assert.ok(nextest.args.includes("run"));
     assert.ok(nextest.args.includes("--message-format"));
     assert.equal(nextest.report.format, "libtest-json");
+  });
+
+  it("keeps unit targets in mixed unit+integration cargo argv and adds a doctest plan", (t) => {
+    const dir = makeTempDir(t);
+    writeWorkspaceFile(dir, "Cargo.toml", "[package]\nname = \"pgr-like\"\n");
+    writeWorkspaceFile(dir, "src/main.rs", "mod ranking;\nfn main() {}\n");
+    writeWorkspaceFile(
+      dir,
+      "src/ranking.rs",
+      `pub fn rank() -> i32 { 1 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit_works() {}
+}
+`,
+    );
+    writeWorkspaceFile(dir, "tests/mcp_integration.rs", "#[test]\nfn integration_works() {}\n");
+    const mixed = createRustAdapter().argv({
+      root: dir,
+      files: ["src/ranking.rs", "tests/mcp_integration.rs"],
+      names: ["integration_works", "ranking::tests::unit_works"],
+    });
+    assert.ok(mixed.args.includes("--bins"));
+    assert.ok(!mixed.args.includes("--lib"));
+    assert.ok(mixed.args.includes("--test"));
+    assert.ok(mixed.args.includes("mcp_integration"));
+    assert.deepEqual(mixed.args.slice(mixed.args.indexOf("--") + 1), ["integration_works", "ranking::tests::unit_works"]);
+
+    const doc = createRustAdapter().argv({
+      root: dir,
+      names: ["src/lib.rs - (line 23)"],
+    });
+    assert.ok(doc.args.includes("--doc"));
+    assert.ok(!doc.args.includes("--lib"));
+    assert.deepEqual(doc.args.slice(doc.args.indexOf("--") + 1), ["src/lib.rs - (line 23)"]);
   });
 
   it("parses libtest text and nextest JUnit fixtures with skip/fail/flaky", () => {
@@ -140,6 +251,20 @@ mod tests {
     assert.equal(noTests.complete, true);
     assert.equal(adapter.parseReport({ stdout: "" }).recognized, false);
     assert.equal(adapter.parseReport({ stdout: readFixture("rust-libtest.txt"), timedOut: true }).timedOut, true);
+
+    const doctest = adapter.parseReport({
+      stdout: [
+        "running 1 test",
+        "test src/lib.rs - (line 23) - compile ... ok",
+        "",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      ].join("\n"),
+    });
+    assert.equal(doctest.recognized, true);
+    assert.equal(doctest.complete, true);
+    assert.deepEqual(doctest.tests.map((test) => ({ name: test.name, outcome: test.outcome })), [
+      { name: "src/lib.rs - (line 23)", outcome: "pass" },
+    ]);
   });
 
   it("fingerprints Cargo manifests, lockfiles, toolchain/config and nextest config", (t) => {

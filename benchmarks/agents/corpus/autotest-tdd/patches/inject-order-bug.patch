@@ -1,0 +1,12 @@
+diff --git a/src/order.mjs b/src/order.mjs
+--- a/src/order.mjs
++++ b/src/order.mjs
+@@ -7,7 +7,7 @@ import { cartTotal } from "./cart.mjs";
+ export function orderTotal(items, discountPercent, taxPercent) {
+   const subtotal = cartTotal(items);
+   const discounted = applyDiscount(subtotal, discountPercent);
+-  return totalWithTax(discounted, taxPercent);
++  return discounted + taxFor(subtotal, taxPercent);
+ }
+ 
+ /** Describes an order with subtotal, discount, tax and total in dollars. */

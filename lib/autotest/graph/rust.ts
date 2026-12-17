@@ -2,7 +2,7 @@ import { posix } from "node:path";
 
 import {
   normalizeRelativePath,
-  stripSlashComments,
+  stripRustStringsAndComments,
   uniqueSorted,
   type WorkspaceView,
 } from "./context.ts";
@@ -61,30 +61,37 @@ interface RustModRef {
   readonly path?: string;
 }
 
-function parseModRefs(source: string): RustModRef[] {
+function parseModRefs(rawSource: string, codeSource: string): RustModRef[] {
   const refs: RustModRef[] = [];
   let pendingPath: string | undefined;
-  for (const rawLine of source.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    const combined = /^#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/.exec(line);
-    if (combined !== null) {
-      refs.push({ name: combined[2] as string, path: combined[1] as string });
-      pendingPath = undefined;
-      continue;
+  const rawLines = rawSource.split(/\r?\n/);
+  const codeLines = codeSource.split(/\r?\n/);
+  for (let index = 0; index < codeLines.length; index += 1) {
+    const codeLine = (codeLines[index] as string).trim();
+    const line = (rawLines[index] ?? "").trim();
+    if (codeLine.length === 0) continue;
+    if (/^#\[\s*path\b/.test(codeLine) && /\bmod\s+\w+\s*;/.test(codeLine)) {
+      const combined = /^#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/.exec(line);
+      if (combined !== null) {
+        refs.push({ name: combined[2] as string, path: combined[1] as string });
+        pendingPath = undefined;
+        continue;
+      }
     }
-    const pathOnly = /^#\[\s*path\s*=\s*"([^"]+)"\s*\]$/.exec(line);
-    if (pathOnly !== null) {
-      pendingPath = pathOnly[1] as string;
-      continue;
+    if (/^#\[\s*path\s*=\s*\]$/.test(codeLine) || /^#\[\s*path\s*=\s*\s*\]$/.test(codeLine)) {
+      const pathOnly = /^#\[\s*path\s*=\s*"([^"]+)"\s*\]$/.exec(line);
+      if (pathOnly !== null) {
+        pendingPath = pathOnly[1] as string;
+        continue;
+      }
     }
-    const modMatch = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/.exec(line);
+    const modMatch = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/.exec(codeLine);
     if (modMatch !== null) {
       refs.push(pendingPath === undefined ? { name: modMatch[1] as string } : { name: modMatch[1] as string, path: pendingPath });
       pendingPath = undefined;
       continue;
     }
-    if (!line.startsWith("#[") && !line.startsWith("//")) pendingPath = undefined;
+    if (!codeLine.startsWith("#[") && !codeLine.startsWith("//")) pendingPath = undefined;
   }
   return refs;
 }
@@ -119,7 +126,7 @@ export function extractRustFromView(view: WorkspaceView, file: string): FileDepe
   const crateDir = findCrateDir(view, file);
   const crateRelativePath = crateRelative(crateDir, file) ?? file;
   const isIntegration = crateRelativePath.startsWith("tests/") && crateRelativePath.endsWith(".rs");
-  const source = stripSlashComments(loaded.text);
+  const code = stripRustStringsAndComments(loaded.text);
   const gaps: GraphGap[] = [];
   const dependencies: string[] = [];
 
@@ -130,7 +137,7 @@ export function extractRustFromView(view: WorkspaceView, file: string): FileDepe
 
   if (isIntegration) dependencies.push(...crateSourceFiles);
 
-  const modRefs = parseModRefs(source);
+  const modRefs = parseModRefs(loaded.text, code);
   for (const modRef of modRefs) {
     if (modRef.path !== undefined) {
       const resolved = normalizeRelativePath(
@@ -153,28 +160,35 @@ export function extractRustFromView(view: WorkspaceView, file: string): FileDepe
   }
 
   let includeLiteralCount = 0;
-  const includePattern = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g;
-  for (const match of source.matchAll(includePattern)) {
-    includeLiteralCount += 1;
-    const literal = match[1] as string;
-    const base = posix.dirname(file) === "." ? "" : posix.dirname(file);
-    const resolved = normalizeRelativePath(posix.join(base, literal));
-    if (resolved !== undefined && view.hasFile(resolved)) {
-      dependencies.push(resolved);
-    } else {
-      gaps.push({ code: "rust-include-unresolved", file, detail: literal });
+  const rawLines = loaded.text.split(/\r?\n/);
+  const codeLines = code.split(/\r?\n/);
+  for (let index = 0; index < codeLines.length; index += 1) {
+    const codeLine = codeLines[index] as string;
+    if (!/\binclude_(?:str|bytes)!\s*\(/.test(codeLine)) continue;
+    const rawLine = rawLines[index] as string;
+    const includePattern = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g;
+    for (const match of rawLine.matchAll(includePattern)) {
+      includeLiteralCount += 1;
+      const literal = match[1] as string;
+      const base = posix.dirname(file) === "." ? "" : posix.dirname(file);
+      const resolved = normalizeRelativePath(posix.join(base, literal));
+      if (resolved !== undefined && view.hasFile(resolved)) {
+        dependencies.push(resolved);
+      } else {
+        gaps.push({ code: "rust-include-unresolved", file, detail: literal });
+      }
     }
   }
   const includeCallPattern = /\binclude_(?:str|bytes)!\s*\(/g;
-  const includeCallCount = [...source.matchAll(includeCallPattern)].length;
+  const includeCallCount = [...code.matchAll(includeCallPattern)].length;
   if (includeCallCount > includeLiteralCount) {
     gaps.push({ code: "rust-include-unresolved", file, detail: "non-literal include_str!/include_bytes!" });
   }
-  if (/\binclude!\s*\(/.test(source)) {
+  if (/\binclude!\s*\(/.test(code)) {
     gaps.push({ code: "rust-include-unresolved", file, detail: "include! macro expansion is not statically mapped" });
   }
 
-  for (const match of source.matchAll(/\bcrate::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)/g)) {
+  for (const match of code.matchAll(/\bcrate::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)/g)) {
     const segments = (match[1] as string).split("::");
     const resolved = resolveCrateReference(view, crateDir, segments);
     if (resolved !== undefined && resolved !== file) {

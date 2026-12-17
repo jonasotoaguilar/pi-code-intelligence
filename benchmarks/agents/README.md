@@ -37,7 +37,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves eight suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves nine suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -51,11 +51,13 @@ launched) with the names that exist.
 | `arch` | `corpus/arch/tasks.ts`, 8 | A, C, `REPLACEMENT_ARMS` R | 24 | the task's pinned clone |
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
+| `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
-the auto-test arm `AT` are selectable with `--arms` on `arch`, `repos` and `hard` through each
-suite's `selectableArms`, while the default plans and the recorded arm lists stay unchanged.
+the auto-test policy arms (`ATG`, `ATD`, `ATC`) are selectable with `--arms` on `arch`, `repos` and
+`hard` through each suite's `selectableArms`; `AT` remains selectable through `AUTOTEST_ARMS`, and
+the default plans and recorded arm lists stay unchanged.
 
 The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
@@ -85,6 +87,41 @@ node benchmarks/agents/runner.ts --dry-run --suite autotest --arms A,R,AT \
 
 That prints `3 tasks x 3 arms x 3 repetitions = 27 cells`; the default one-repetition plan is
 3 tasks x 3 arms = 9 cells.
+
+### The paired TDD suite (`autotest-tdd`)
+
+Six tasks on the committed Node project in `corpus/autotest-tdd/fixture` (six source modules and
+three `node --test` files with 20 shipped tests, including a deterministic CPU-work checksum file so
+a run is measurably longer than startup): three scenarios, each with a plain **normal** prompt and a
+**TDD** prompt variant:
+
+| Scenario | Tasks | Deliverable | Fixture / edited files |
+|---|---|---|---|
+| fix | `autotest-tdd-fix-normal`, `autotest-tdd-fix-tdd` | fix the planted order-total bug (discount then tax) | planted `autotest-tdd/patches/inject-order-bug.patch`; only `src/order.mjs` |
+| feature | `autotest-tdd-feature-normal`, `autotest-tdd-feature-tdd` | add `cheapestItem(items)` with SKU tie-break and empty-input error | `src/catalog.mjs`, `tests/catalog.test.mjs` |
+| refactor | `autotest-tdd-refactor-normal`, `autotest-tdd-refactor-tdd` | rename `formatCents` to `formatMoney` across five source modules and two test files | seven files containing the identifier |
+
+The normal variant is the plain task. The TDD variant states the Gentle Shell worker style cycle:
+observe RED on a failing test before implementing (or update tests first for the rename), make the
+minimal GREEN implementation pass it, and run the full suite to preserve existing behavior. Every
+task protects the whole fixture (`protectedPaths: ["."]`), allows only its `editable` files, and is
+verified by one deterministic scenario probe under `corpus/probes/autotest-tdd-*.test.ts`; gold
+solutions live in `corpus/autotest-tdd/gold/solutions/<taskId>.json` and the non-vacuity test
+accepts each reference and rejects untouched, wrong and protected-file-mutated trees. The probe
+checks final behavior and changed files; it does **not** enforce that the model actually followed
+the RED/GREEN sequence. That compliance question is measured by the paired instrumentation below
+(test-command turns, edit ordering, repeats and autoTest hook counters), not by the verifier.
+
+The default plan is 6 tasks x 4 arms (`A`, `R`, `AT`, `ATG`) = 24 cells at one repetition. The full
+policy sweep plans six arms with three repetitions:
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite autotest-tdd \
+  --arms A,R,AT,ATG,ATD,ATC --repetitions 3 --model example/model
+```
+
+That prints `6 tasks x 6 arms x 3 repetitions = 108 cells, one run per cell`. Existing default counts
+stay 64, 48, 52, 12, 18, 24, 12 and 9.
 
 ### The architecture suite (`arch`)
 
@@ -120,7 +157,7 @@ node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,C,R --repetitio
 ```
 
 That prints `8 tasks x 3 arms x 5 repetitions = 120 cells`; the default one-repetition plan is 24
-cells, and the other suites keep 64, 48, 52, 12, 18, 12 and 9. The requested A/U/C check
+cells, and the other suites keep 64, 48, 52, 12, 18, 12, 9 and 24. The requested A/U/C check
 (`--arms A,U,C --repetitions 3`) prints `8 tasks x 3 arms x 3 repetitions = 72 cells`. The Vitest gold
 re-derivation needs the pinned clone cached under
 `~/.cache/pi-code-intelligence/bench-repos/github.com-vitest-dev-vitest`; when it is absent that
@@ -333,6 +370,17 @@ so the bench workspace is trusted in the product's own trust model; no productio
 backdoor is used. The `autotest` suite plans it beside `A` and `R`; `--arms AT` also selects it on
 `arch`, `repos` and `hard`.
 
+The T12 policy arms keep arm AT's exact surface (replacement integration, quiet-tools `cellEnv`,
+`--approve` trust grant, `features.autoTest: true`) and add only one `autotest` configuration
+fragment in their own layer. They live in `AUTOTEST_POLICY_ARMS`, are selectable through
+`SEARCH_WORKFLOW_ARMS` and the suite lists, and never change `R` or `A`'s written layer:
+
+| Arm | Label | Written `autotest` fragment | Purpose |
+|---|---|---|---|
+| `ATG` | `replacement-autotest-guidance` | `{ noRerunGuidance: true }` | asks the model not to re-run tests the hook reported |
+| `ATD` | `replacement-autotest-direct` | `{ scope: "direct" }` | direct tests only instead of transitive closure |
+| `ATC` | `replacement-autotest-code-trigger` | `{ trigger: "code-and-tests-only" }` | skips the hook on docs/config/non-code edits |
+
 What this deliberately does **not** do: the recorder is loaded only by a claiming arm, so arms A,
 B, C, D and P record `unknown` for these names. That is the honest value — nothing in their stream
 decides it and they claim nothing — and their cells never fail on it. Comparing `sourceInfo.path`
@@ -540,15 +588,50 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
 - `floor`: mirrors the task's `floor` flag (default false) so a known-hard task's cells are reported
   in their own bucket and kept out of the decision denominator;
 - run identity: model, provider, thinking (`reasoning`) level, host version, fixture commit,
-  prompt, limits, timestamps, and the cell's 0-based `repetition` index.
+  prompt, limits, timestamps, and the cell's 0-based `repetition` index;
+- T10 test-command instrumentation (optional fields on `metrics`, always present on new cells):
+  each `bash` command is classified conservatively by `classifyBenchTestCommand`, reusing the
+  product's `classifyBashTestCommand` for direct runners and adding package-script rules
+  (`npm test` / `npm run test` full, a package test script with selection arguments filtered,
+  `npm run test:*` / compound test lines unknown, non-test and watch/collect-only/build-only lines
+  excluded). `testCommandsTotal`, `testCommandsFull`, `testCommandsFiltered` and
+  `testCommandsUnknown` count commands; `testCommandTurns` counts assistant turns containing one;
+  `testCommandWallMs` is the union of paired `tool_execution_start`→`tool_execution_end` intervals;
+  `testCommandsAfterEdit` counts test commands after any earlier edit/write and
+  `testCommandsSameTurnAfterEdit` those in the same turn as the edit;
+  `repeatedTestCommands` counts extra invocations of an identical normalized test command (with
+  `repeatedTestCommandGroups` counting the repeated groups);
+- T10 auto-test hook instrumentation (optional `metrics.autoTest`): when
+  `<agentDir>/code-intelligence/autotest/autotest.db` exists, the runner opens it read-only
+  (bounded `LIMIT` queries, graceful `undefined` on absent/corrupt files) and reports runs by
+  derived source (`hook:*` filter → `hook`, `bash:*` or complete unfiltered → `bash`, otherwise
+  `unknown`), `completeRuns`/`filteredRuns` and hook-specific variants, `hookRuns`, `recycledTests`
+  and `recycledRuns` (parsed from stored detail output `Recycled N PASS`), `widenRuns`/
+  `widenReasons` (hook `whole-suite` filter mode or widen reason), `timeoutRuns`/`timeoutReasons`
+  and `failureReasons` from `run_details.reason`, `selectedTests`/`executedTests` (results minus
+  recycled) and hook variants, and `hookDurationSumMs`/`hookDurationMaxMs` from
+  `runs.started_at`/`finished_at` when those columns exist. Summary lines `Transitive tests ...`
+  and `Test changed ...` are also detected in tool results/event text and counted in
+  `summaries` (`total`, `transitive`, `testChanged`, `passed`, `failed`, `recycledTests`, `refs`).
+  Schema limitation: the shipped store has no `source`, `widen` or `timeout` columns, so those
+  values are derived as above; an unfiltered incomplete run is counted as `unknown` rather than
+  guessed.
+
+The T10 aggregates are carried in `report.json` (optional `arms[].testCommands` and
+`arms[].autoTest`, plus optional `pairedDifferences` keys `testCommandsTotal`,
+`testCommandsFull`, `testCommandsFiltered`, `testCommandsUnknown`, `testCommandTurns`,
+`testCommandWallMs`, `testCommandsAfterEdit`, `testCommandsSameTurnAfterEdit`,
+`repeatedTestCommands`, `autoTestHookRuns`, `autoTestRecycledTests`, `autoTestExecutedTests` and
+`autoTestHookDurationMs`) and in `aggregate.json.rollup[]` as optional `testCommands`/`autoTest`
+objects. Older cells without these fields keep the previous report/rollup shape.
 
 ### Raw transcripts (`--keep-raw`)
 
 By default the runner keeps only the derived record. With `--keep-raw`, each cell also writes
-`cells/<runId>.raw.jsonl` next to its cell JSON: the raw RPC record objects the cell observed, one
-JSON object per line in arrival order (the same records `tool_execution_end`/`message_end` metrics
-and `resultTools` are derived from). Without the flag no `.raw.jsonl` file is created, so runs stay
-small.
+`cells/<runId>.raw.jsonl` next to its cell JSON: each RPC record the cell observed, one JSON object
+per line in arrival order with the record's fields at the top level plus `atMs` and ISO `at` (when
+it occurred) and a paired `durationMs` on tool `tool_execution_start`/`tool_execution_end` records.
+Without the flag no `.raw.jsonl` file is created, so runs stay small.
 
 ### Labeled usage proxy
 

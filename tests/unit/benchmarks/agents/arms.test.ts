@@ -228,7 +228,7 @@ test("arms keep the same tool set except for the tools the arm measures", () => 
 test("the new mechanism arms are separate and leave the recorded arm lists unchanged", () => {
   assert.deepEqual(
     SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V"],
+    ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V", "ATG", "ATD", "ATC"],
   );
   const recorded = new Set(
     [...ARMS, ...PROMPT_ARMS, ...REPLACEMENT_ARMS, ...K_ARMS].map((arm) => arm.id),
@@ -433,10 +433,13 @@ test("the new arms write only their own layer differences and resolve cleanly", 
   const replacement = featureLayerForArm(armById("F"));
   assert.deepEqual(replacement.integration, armById("R").integration);
   for (const arm of SEARCH_WORKFLOW_ARMS) {
-    if (arm.id !== "F") {
-      assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+    const layer = featureLayerForArm(arm);
+    if (arm.integration === undefined) {
+      assert.equal(layer.integration, undefined, `${arm.id} keeps the shipped mode`);
+    } else {
+      assert.deepEqual(layer.integration, arm.integration, `${arm.id} writes its own integration claim`);
     }
-    const resolved = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+    const resolved = resolveConfig({ global: layer, projectTrusted: false });
     assert.equal(resolved.diagnostics.length, 0, `${arm.id}: ${JSON.stringify(resolved.diagnostics)}`);
     assert.equal(resolved.config.features.explore, arm.features.explore, `${arm.id} explore`);
     assert.equal(resolved.config.prompts.enabled, false, `${arm.id} leaves the shipped prompt layer off`);

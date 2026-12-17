@@ -161,7 +161,7 @@ describe("precomputed test map store", () => {
     assert.deepEqual(query.tests.map((test) => test.file), ["tests/a.test.ts"]);
   });
 
-  it("bounds closure depth and reports an incomplete map that widens selection", (t) => {
+  it("bounds closure depth as a scoped local gap that marks the test closure uncertain", (t) => {
     const temp = createTestWorkspace(t, "autotest-map-bounds-");
     writeWorkspaceFile(temp.root, "src/a.ts", "export const a = 1;\n");
     writeWorkspaceFile(temp.root, "src/b.ts", 'import { a } from "./a";\nexport const b = a + 1;\n');
@@ -173,12 +173,15 @@ describe("precomputed test map store", () => {
       ensureTestMap(workspace, [adapter], { store: temp.store, maxDepth: 1 }),
       "bounded map",
     );
-    assert.equal(report.metadata.complete, false);
+    assert.equal(report.metadata.complete, true);
     assert.ok(report.gaps.some((gap) => gap.code === "max-depth-exceeded"));
 
     const query = unwrapStore(queryAffectedTests(workspace, ["src/c.ts"], { store: temp.store }), "bounded query");
-    assert.equal(query.wholeSuite, true);
-    assert.ok(query.reasons.some((reason) => reason.code === "map-incomplete"));
+    assert.equal(query.wholeSuite, false);
+    assert.deepEqual(query.tests.map((test) => test.file), ["tests/c.test.ts"]);
+    assert.equal(query.tests[0]?.uncertain, true);
+    assert.equal(query.completeness, "partial");
+    assert.ok(query.reasons.some((reason) => reason.code === "uncertain-closure"));
     assert.ok(query.gaps.some((gap) => gap.code === "max-depth-exceeded"));
   });
 });

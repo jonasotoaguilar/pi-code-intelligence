@@ -23,7 +23,8 @@ export type RecycleReason =
   | "changed-dependencies"
   | "changed-env"
   | "changed-runner"
-  | "changed-config";
+  | "changed-config"
+  | "uncertain-closure";
 
 export interface RecycleRecordedState {
   readonly outcome: TestOutcome;

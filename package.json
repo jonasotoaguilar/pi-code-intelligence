@@ -45,7 +45,8 @@
     "smoke:pack": "node scripts/smoke-pack.ts",
     "bench:agents": "node benchmarks/agents/runner.ts",
     "bench:agents:plan": "node benchmarks/agents/runner.ts --dry-run --model example/model",
-    "autotest:oracle": "node benchmarks/autotest/oracle.ts"
+    "autotest:oracle": "node benchmarks/autotest/oracle.ts",
+    "autotest:perf": "node --max-old-space-size=2048 benchmarks/autotest/perf.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

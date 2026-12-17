@@ -39,7 +39,11 @@ import { readCompatibilityReport, type CompatibilityReport } from "./compat/sess
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
 import { registerBashResultHook } from "./hooks/bash-result.ts";
-import { createAutoTestController, registerWriteAutoTestHook } from "./hooks/auto-test.ts";
+import {
+  createAutoTestController,
+  registerAutoTestGuidanceHook,
+  registerWriteAutoTestHook,
+} from "./hooks/auto-test.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
@@ -591,6 +595,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     trusted: () => box.state.loaded?.projectTrusted === true,
     store: () => box.state.autotest,
     cwd: () => box.state.cwd,
+    policy: () => box.state.config.autotest,
   });
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
@@ -732,6 +737,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let exploreToolRegistered = false;
   let testEvidenceToolRegistered = false;
   let autoTestHookRegistered = false;
+  let autoTestGuidanceRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
   /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
@@ -857,6 +863,16 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       }
       if (box.state.config.features.autoTest === true && !autoTestHookRegistered) {
         autoTestHookRegistered = registerWriteAutoTestHook(pi, autoTestController).registered;
+      }
+      if (
+        box.state.config.features.autoTest === true &&
+        box.state.config.autotest.noRerunGuidance === true &&
+        !autoTestGuidanceRegistered
+      ) {
+        autoTestGuidanceRegistered = registerAutoTestGuidanceHook(pi, {
+          enabled: () =>
+            box.state.config.features.autoTest === true && box.state.config.autotest.noRerunGuidance === true,
+        }).registered;
       }
       if (box.state.features.explore === true && !exploreToolRegistered) {
         exploreToolRegistered = registerExploreTool(pi, {

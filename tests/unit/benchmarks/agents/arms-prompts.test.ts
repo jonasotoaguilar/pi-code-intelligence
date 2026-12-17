@@ -47,7 +47,7 @@ describe("the workflow playbook arms", () => {
     );
     assert.deepEqual(
       SEARCH_WORKFLOW_ARMS.map((arm) => arm.id),
-      ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V"],
+      ["U", "F", "W", "UW", "N", "I", "DS", "EX", "G", "AR", "V", "ATG", "ATD", "ATC"],
     );
     assert.deepEqual(armById("W").cellEnv, { [WORKFLOW_ENV]: "explore" });
     assert.deepEqual(armById("UW").cellEnv, { [WORKFLOW_ENV]: "unified" });

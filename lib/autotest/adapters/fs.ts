@@ -62,17 +62,56 @@ export function workspaceDirExists(root: string, relativePath: string): boolean 
   }
 }
 
-export function walkWorkspaceFiles(root: string, options: WalkOptions = {}): string[] {
+interface WalkCacheEntry {
+  readonly files: readonly string[];
+  readonly version: number;
+  readonly directoryStamps: readonly (readonly [string, string])[];
+}
+
+const WALK_CACHE = new Map<string, WalkCacheEntry>();
+const WALK_CACHE_LIMIT = 64;
+let WALK_VERSION = 0;
+
+export interface WorkspaceWalkSnapshot {
+  readonly files: readonly string[];
+  readonly version: number;
+}
+
+interface WalkReadSnapshot extends WorkspaceWalkSnapshot {
+  readonly directoryStamps: readonly (readonly [string, string])[];
+}
+
+function directoryStamp(absolutePath: string): string | undefined {
+  try {
+    const stat = statSync(absolutePath, { bigint: true });
+    return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function walkCacheKey(root: string, options: WalkOptions): string {
+  const maxFiles = options.maxFiles ?? 5_000;
+  const maxDepth = options.maxDepth ?? 10;
+  const excluded = [...(options.excludedDirs ?? EXCLUDED_DIRS)].sort().join(",");
+  return `${root}\u0000${String(maxFiles)}\u0000${String(maxDepth)}\u0000${excluded}`;
+}
+
+function readWalkSnapshot(root: string, options: WalkOptions): WalkReadSnapshot {
   const maxFiles = options.maxFiles ?? 5_000;
   const maxDepth = options.maxDepth ?? 10;
   const excluded = options.excludedDirs ?? EXCLUDED_DIRS;
   const files: string[] = [];
+  const directoryStamps: Array<readonly [string, string]> = [];
 
   const visit = (relativeDir: string, depth: number): void => {
     if (depth > maxDepth || files.length >= maxFiles) return;
+    const absoluteDir = relativeDir === "" ? root : join(root, relativeDir);
+    const stamp = directoryStamp(absoluteDir);
+    if (stamp !== undefined) directoryStamps.push([absoluteDir, stamp]);
     let entries;
     try {
-      entries = readdirSync(relativeDir === "" ? root : join(root, relativeDir), { withFileTypes: true });
+      entries = readdirSync(absoluteDir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -91,7 +130,57 @@ export function walkWorkspaceFiles(root: string, options: WalkOptions = {}): str
   };
 
   visit("", 0);
-  return files.sort((left, right) => left.localeCompare(right));
+  files.sort((left, right) => left.localeCompare(right));
+  return { files, version: 0, directoryStamps };
+}
+
+/**
+ * Workspace walk with directory-mtime validation. The cached file list is reused only when
+ * every visited directory still has the same mtime/ctime/inode stamp, so adding, removing or
+ * renaming any entry invalidates it while editing an existing file does not force a re-walk.
+ */
+export function walkWorkspaceFilesWithVersion(root: string, options: WalkOptions = {}): WorkspaceWalkSnapshot {
+  const key = walkCacheKey(root, options);
+  const cached = WALK_CACHE.get(key);
+  if (cached !== undefined) {
+    let valid = true;
+    for (const [dir, stamp] of cached.directoryStamps) {
+      if (directoryStamp(dir) !== stamp) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      WALK_CACHE.delete(key);
+      WALK_CACHE.set(key, cached);
+      return { files: [...cached.files], version: cached.version };
+    }
+  }
+  const next = readWalkSnapshot(root, options);
+  let version = WALK_VERSION + 1;
+  if (cached !== undefined && cached.files.length === next.files.length) {
+    let same = true;
+    for (let index = 0; index < cached.files.length; index += 1) {
+      if (cached.files[index] !== next.files[index]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) version = cached.version;
+  }
+  if (version !== cached?.version) WALK_VERSION += 1;
+  const entry: WalkCacheEntry = { files: next.files, version, directoryStamps: next.directoryStamps };
+  WALK_CACHE.delete(key);
+  WALK_CACHE.set(key, entry);
+  if (WALK_CACHE.size > WALK_CACHE_LIMIT) {
+    const oldest = WALK_CACHE.keys().next().value;
+    if (oldest !== undefined) WALK_CACHE.delete(oldest);
+  }
+  return { files: [...entry.files], version: entry.version };
+}
+
+export function walkWorkspaceFiles(root: string, options: WalkOptions = {}): string[] {
+  return [...walkWorkspaceFilesWithVersion(root, options).files];
 }
 
 function isExecutableFile(path: string): boolean {

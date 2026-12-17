@@ -2,29 +2,50 @@ import { posix } from "node:path";
 
 import { walkWorkspaceFiles } from "../adapters/fs.ts";
 import type { Adapter, TestRef } from "../adapters/types.ts";
+import {
+  collectAdapterFingerprintInputs,
+  detectAvailableAdapters,
+  enumerateAdapters,
+} from "../analysis.ts";
 import { digestContent, digestFileSet, type FileDigestEntry } from "../fingerprints.ts";
 import { confineWorkspacePath } from "../paths.ts";
 import type { AutotestStore, StoreResult, WorkspaceRef } from "../store.ts";
 import { languageForFile, normalizeRelativePath, uniqueSorted, WorkspaceView } from "./context.ts";
 import { extractFileFromView } from "./extract.ts";
+import {
+  CLOSURE_GAP_CODES,
+  isGlobalGap,
+  isLocalGap,
+  RESOLUTION_GAP_CODES,
+} from "./gaps.ts";
 import type {
   FileDependencyResult,
   GraphGap,
   MapFingerprintInput,
   TestMapFileRecord,
   TestMapGapRecord,
+  TestMapIncrementalInput,
   TestMapMetadata,
   TestMapTestRecord,
   TestMapTestRef,
-  WriteTestMapInput,
 } from "./types.ts";
 
-export const GRAPH_EXTRACTOR_VERSION = "1.0.0";
+export const GRAPH_EXTRACTOR_VERSION = "1.2.0";
 
 const DEFAULT_MAX_DEPTH = 4;
 const DEFAULT_MAX_DEPENDENCIES_PER_TEST = 200;
 const DEFAULT_MAX_FILES = 5_000;
 const DEFAULT_MAX_FILE_BYTES = 1_000_000;
+
+const GLOBAL_REBUILD_FILES = new Set([
+  "tsconfig.json",
+  "go.mod",
+  "go.sum",
+  "go.work",
+  "go.work.sum",
+  "Cargo.toml",
+  "Cargo.lock",
+]);
 
 export interface EnsureTestMapOptions {
   readonly store: AutotestStore;
@@ -38,6 +59,12 @@ export interface EnsureTestMapOptions {
   readonly maxFileBytes?: number;
   /** Optional bound on the synchronous map build/update; expiry returns unavailable. */
   readonly timeoutMs?: number;
+  /** Already-detected active adapters shared by the hook pass. */
+  readonly detectedAdapters?: readonly Adapter[];
+  /** Already-enumerated tests/gaps shared by the hook pass. */
+  readonly enumerated?: { readonly tests: readonly TestRef[]; readonly gaps: readonly GraphGap[] };
+  /** Already-hashed adapter fingerprint inputs shared by the hook pass. */
+  readonly fingerprintInputs?: readonly MapFingerprintInput[];
 }
 
 export interface TestMapBuildReport {
@@ -48,6 +75,13 @@ export interface TestMapBuildReport {
   readonly tests: number;
   readonly gaps: readonly GraphGap[];
   readonly metadata: TestMapMetadata;
+  readonly rowsTouched?: {
+    readonly files: number;
+    readonly edges: number;
+    readonly gaps: number;
+    readonly tests: number;
+    readonly dependencies: number;
+  };
 }
 
 export interface QueryAffectedTestsOptions {
@@ -62,6 +96,7 @@ export interface QueryAffectedTestsOptions {
 export interface AffectedTestsResult {
   readonly changedFiles: readonly string[];
   readonly tests: readonly TestMapTestRef[];
+  readonly matchedFileCount?: number;
   readonly wholeSuite: boolean;
   readonly filtered: boolean;
   readonly reasons: readonly { readonly code: string; readonly detail: string; readonly files?: readonly string[] }[];
@@ -71,13 +106,14 @@ export interface AffectedTestsResult {
   readonly totalTests: number;
   readonly truncated: boolean;
   readonly queryMs: number;
+  readonly uncertainCount?: number;
 }
 
 interface BuildState {
   readonly files: Map<string, TestMapFileRecord>;
   readonly edges: Map<string, Set<string>>;
   readonly perFileGaps: Map<string, TestMapGapRecord[]>;
-  readonly globalGaps: Map<string, GraphGap>;
+  readonly allGaps: Map<string, GraphGap>;
 }
 
 function emptyState(): BuildState {
@@ -85,13 +121,17 @@ function emptyState(): BuildState {
     files: new Map(),
     edges: new Map(),
     perFileGaps: new Map(),
-    globalGaps: new Map(),
+    allGaps: new Map(),
   };
 }
 
-function addGlobalGap(state: BuildState, gap: GraphGap): void {
-  const key = `${gap.file ?? ""}\u0000${gap.code}\u0000${gap.detail}`;
-  if (!state.globalGaps.has(key)) state.globalGaps.set(key, gap);
+function gapKey(gap: Pick<GraphGap, "code" | "detail" | "file">): string {
+  return `${gap.file ?? ""}\u0000${gap.code}\u0000${gap.detail}`;
+}
+
+function addAllGap(state: BuildState, gap: GraphGap): void {
+  const key = gapKey(gap);
+  if (!state.allGaps.has(key)) state.allGaps.set(key, gap);
 }
 
 function addPerFileGap(state: BuildState, file: string, gap: GraphGap): void {
@@ -99,6 +139,7 @@ function addPerFileGap(state: BuildState, file: string, gap: GraphGap): void {
   const exists = list.some((entry) => entry.code === gap.code && entry.detail === gap.detail);
   if (!exists) list.push({ file, code: gap.code, detail: gap.detail });
   state.perFileGaps.set(file, list);
+  addAllGap(state, { ...gap, file });
 }
 
 function ensureFileRecord(state: BuildState, view: WorkspaceView, path: string): TestMapFileRecord | undefined {
@@ -147,7 +188,6 @@ function addFileDependencies(
   for (const gap of extracted.gaps) {
     const gapFile = gap.file ?? file;
     addPerFileGap(state, gapFile, gap);
-    addGlobalGap(state, gap.file === undefined ? { ...gap, file } : gap);
   }
 }
 
@@ -168,7 +208,6 @@ function finalizeDependencyFiles(state: BuildState, view: WorkspaceView): void {
           file: from,
           detail: `dependency ${target} could not be read`,
         };
-        addGlobalGap(state, gap);
         addPerFileGap(state, from, gap);
       }
     }
@@ -179,6 +218,8 @@ function finalizeDependencyFiles(state: BuildState, view: WorkspaceView): void {
 interface ClosureResult {
   readonly dependencies: readonly FileDigestEntry[];
   readonly dependencyDigest: string;
+  readonly uncertainty: readonly TestMapGapRecord[];
+  readonly closureGaps: readonly TestMapGapRecord[];
 }
 
 function computeTestClosure(
@@ -189,17 +230,23 @@ function computeTestClosure(
   maxDependenciesPerTest: number,
 ): ClosureResult {
   const testFile = testRef.file;
+  const closureGaps: TestMapGapRecord[] = [];
+  const addClosureGap = (gap: GraphGap): void => {
+    const record: TestMapGapRecord = { file: gap.file ?? testFile, code: gap.code, detail: gap.detail };
+    if (!closureGaps.some((entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail)) {
+      closureGaps.push(record);
+    }
+    addAllGap(state, { file: record.file, code: record.code, detail: record.detail });
+  };
   if (!state.files.has(testFile)) {
     ensureFileRecord(state, view, testFile);
   }
   if (!state.files.has(testFile)) {
-    const gap: GraphGap = {
+    addClosureGap({
       code: "test-file-missing",
       file: testFile,
       detail: `${testRef.testId} file is not part of the static map`,
-    };
-    addGlobalGap(state, gap);
-    addPerFileGap(state, testFile, gap);
+    });
   }
   const queue: Array<{ file: string; depth: number }> = [{ file: testFile, depth: 0 }];
   const visited = new Map<string, number>([[testFile, 0]]);
@@ -218,40 +265,40 @@ function computeTestClosure(
     }
   }
   if (depthExceeded) {
-    const gap: GraphGap = {
+    addClosureGap({
       code: "max-depth-exceeded",
       file: testFile,
       detail: `${testRef.testId} dependency closure exceeded depth ${maxDepth}`,
-    };
-    addGlobalGap(state, gap);
-    addPerFileGap(state, testFile, gap);
+    });
   }
   let paths = [...visited.keys()].sort((left, right) => left.localeCompare(right));
   if (paths.length > maxDependenciesPerTest) {
-    const gap: GraphGap = {
+    addClosureGap({
       code: "max-dependencies-exceeded",
       file: testFile,
       detail: `${testRef.testId} dependency closure exceeded ${maxDependenciesPerTest} files`,
-    };
-    addGlobalGap(state, gap);
-    addPerFileGap(state, testFile, gap);
+    });
     const withoutTest = paths.filter((path) => path !== testFile).slice(0, Math.max(0, maxDependenciesPerTest - 1));
     paths = [testFile, ...withoutTest].sort((left, right) => left.localeCompare(right));
   }
   const dependencies: FileDigestEntry[] = [];
+  const uncertainty: TestMapGapRecord[] = [...closureGaps];
   for (const path of paths) {
     const record = state.files.get(path) ?? ensureFileRecord(state, view, path);
     if (record === undefined) {
-      const gap: GraphGap = {
-        code: "missing-dependency",
-        file: testFile,
-        detail: `dependency ${path} could not be hashed`,
-      };
-      addGlobalGap(state, gap);
-      addPerFileGap(state, testFile, gap);
+      const detail = `dependency ${path} could not be hashed`;
+      addClosureGap({ code: "missing-dependency", file: testFile, detail: `${testRef.testId} ${detail}` });
       continue;
     }
     dependencies.push({ path, contentHash: record.contentHash });
+  }
+  for (const path of visited.keys()) {
+    for (const gap of state.perFileGaps.get(path) ?? []) {
+      if (!isLocalGap(gap)) continue;
+      if (!uncertainty.some((entry) => entry.file === gap.file && entry.code === gap.code && entry.detail === gap.detail)) {
+        uncertainty.push(gap);
+      }
+    }
   }
   const unique = new Map<string, string>();
   for (const dependency of dependencies) unique.set(dependency.path, dependency.contentHash);
@@ -261,53 +308,23 @@ function computeTestClosure(
   return {
     dependencies: sortedDependencies,
     dependencyDigest: digestFileSet(sortedDependencies),
+    uncertainty: uncertainty.sort(
+      (left, right) =>
+        left.file.localeCompare(right.file) || left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail),
+    ),
+    closureGaps: closureGaps.sort(
+      (left, right) =>
+        left.file.localeCompare(right.file) || left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail),
+    ),
   };
-}
-
-function activeAdapters(root: string, adapters: readonly Adapter[]): Adapter[] {
-  const active: Adapter[] = [];
-  for (const adapter of adapters) {
-    try {
-      const detected = adapter.detect({ root });
-      if (detected.status === "available") active.push(adapter);
-    } catch {
-      // Unavailable detection is reported through selection, never thrown from map build.
-    }
-  }
-  return active.sort((left, right) => left.id.localeCompare(right.id) || left.version.localeCompare(right.version));
 }
 
 function adapterSetString(adapters: readonly Adapter[]): string {
   if (adapters.length === 0) return "none";
-  return adapters.map((adapter) => `${adapter.id}@${adapter.version}`).join(",");
-}
-
-function collectFingerprintInputs(
-  root: string,
-  adapters: readonly Adapter[],
-  view: WorkspaceView,
-): MapFingerprintInput[] {
-  const roles = new Map<string, MapFingerprintInput["role"]>();
-  for (const adapter of adapters) {
-    let inputs: readonly { readonly path: string; readonly role: MapFingerprintInput["role"] }[] = [];
-    try {
-      inputs = adapter.fingerprintInputs({ root });
-    } catch {
-      inputs = [];
-    }
-    for (const input of inputs) {
-      const path = normalizeRelativePath(input.path);
-      if (path === undefined) continue;
-      if (!roles.has(path)) roles.set(path, input.role);
-    }
-  }
-  const result: MapFingerprintInput[] = [];
-  for (const [path, role] of [...roles.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    const hash = view.digest(path);
-    if (hash === undefined) continue;
-    result.push({ path, role, contentHash: hash });
-  }
-  return result;
+  return adapters
+    .map((adapter) => `${adapter.id}@${adapter.version}`)
+    .sort((left, right) => left.localeCompare(right))
+    .join(",");
 }
 
 function computeMapFingerprint(input: {
@@ -350,28 +367,12 @@ function normalizeChangedPaths(
   };
 }
 
-function enumerateTests(
-  root: string,
-  adapters: readonly Adapter[],
-  state: BuildState,
-): TestRef[] {
+function normalizeTestRefs(rawRefs: readonly TestRef[]): TestRef[] {
   const tests: TestRef[] = [];
-  for (const adapter of adapters) {
-    try {
-      const result = adapter.enumerate({ root });
-      if (!result.complete || result.unknowns.length > 0) {
-        addGlobalGap(state, {
-          code: "adapter-enumeration-incomplete",
-          detail: `${adapter.id}: ${result.unknowns[0] ?? "enumeration is incomplete"}`,
-        });
-      }
-      tests.push(...result.tests);
-    } catch (error) {
-      addGlobalGap(state, {
-        code: "adapter-enumeration-incomplete",
-        detail: `${adapter.id}: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    }
+  for (const ref of rawRefs) {
+    const file = normalizeRelativePath(ref.file);
+    if (file === undefined) continue;
+    tests.push({ ...ref, file });
   }
   return tests.sort(
     (left, right) =>
@@ -393,7 +394,7 @@ function buildTests(
   for (const ref of refs) {
     const file = normalizeRelativePath(ref.file);
     if (file === undefined) {
-      addGlobalGap(state, {
+      addAllGap(state, {
         code: "test-file-missing",
         detail: `${ref.id} has an invalid file path`,
       });
@@ -414,6 +415,8 @@ function buildTests(
       ...testRef,
       dependencyDigest: closure.dependencyDigest,
       dependencies: closure.dependencies,
+      uncertain: closure.uncertainty.length > 0,
+      uncertainty: closure.uncertainty,
     });
   }
   return tests;
@@ -430,8 +433,17 @@ function flattenPerFileGaps(state: BuildState): TestMapGapRecord[] {
   );
 }
 
-function stateGlobalGaps(state: BuildState): GraphGap[] {
-  return [...state.globalGaps.values()].sort(
+function stateAllGaps(state: BuildState): GraphGap[] {
+  return [...state.allGaps.values()].sort(
+    (left, right) =>
+      (left.file ?? "").localeCompare(right.file ?? "") ||
+      left.code.localeCompare(right.code) ||
+      left.detail.localeCompare(right.detail),
+  );
+}
+
+function sortGaps(gaps: Iterable<GraphGap>): GraphGap[] {
+  return [...gaps].sort(
     (left, right) =>
       (left.file ?? "").localeCompare(right.file ?? "") ||
       left.code.localeCompare(right.code) ||
@@ -446,7 +458,7 @@ function writeSnapshot(
   state: BuildState,
   tests: Map<string, TestMapTestRecord>,
 ): StoreResult<null> {
-  const input: WriteTestMapInput = {
+  const written = store.writeTestMap({
     workspace,
     metadata,
     files: [...state.files.values()].sort((left, right) => left.path.localeCompare(right.path)),
@@ -461,16 +473,195 @@ function writeSnapshot(
         left.name.localeCompare(right.name) ||
         left.testId.localeCompare(right.testId),
     ),
-  };
-  const written = store.writeTestMap(input);
+  });
   if (written.status !== "found") return written;
   return { status: "found", value: null };
 }
 
+interface ClosureContext {
+  readonly store: AutotestStore;
+  readonly workspaceId: string;
+  readonly pendingFiles: Map<string, TestMapFileRecord>;
+  readonly deletedFiles: ReadonlySet<string>;
+  readonly pendingEdges: Map<string, readonly string[]>;
+  pendingGaps: Map<string, readonly TestMapGapRecord[]>;
+  readonly fileCache: Map<string, TestMapFileRecord | undefined>;
+  readonly edgesCache: Map<string, readonly string[]>;
+  readonly gapsCache: Map<string, readonly TestMapGapRecord[]>;
+}
+
+function contextFile(context: ClosureContext, path: string): TestMapFileRecord | undefined {
+  if (context.deletedFiles.has(path)) return undefined;
+  const pending = context.pendingFiles.get(path);
+  if (pending !== undefined) return pending;
+  if (context.fileCache.has(path)) return context.fileCache.get(path);
+  const result = context.store.readTestMapFiles({ workspaceId: context.workspaceId, paths: [path] });
+  const record = result.status === "found" ? result.value[0] : undefined;
+  context.fileCache.set(path, record);
+  return record;
+}
+
+function contextEdges(context: ClosureContext, file: string): readonly string[] {
+  if (context.deletedFiles.has(file)) return [];
+  const pending = context.pendingEdges.get(file);
+  if (pending !== undefined) return pending;
+  if (context.edgesCache.has(file)) {
+    return (context.edgesCache.get(file) as readonly string[]).filter((target) => !context.deletedFiles.has(target));
+  }
+  const result = context.store.readTestMapEdges({ workspaceId: context.workspaceId, from: [file] });
+  const targets =
+    result.status === "found"
+      ? result.value
+          .map((edge) => edge.to)
+          .filter((target) => !context.deletedFiles.has(target))
+          .sort((left, right) => left.localeCompare(right))
+      : [];
+  context.edgesCache.set(file, targets);
+  return targets;
+}
+
+function contextGaps(context: ClosureContext, file: string): readonly TestMapGapRecord[] {
+  if (context.deletedFiles.has(file)) return [];
+  const pending = context.pendingGaps.get(file);
+  if (pending !== undefined) return pending;
+  if (context.gapsCache.has(file)) return context.gapsCache.get(file) as readonly TestMapGapRecord[];
+  const result = context.store.readTestMapGaps({ workspaceId: context.workspaceId, files: [file] });
+  const gaps = result.status === "found" ? result.value : [];
+  context.gapsCache.set(file, gaps);
+  return gaps;
+}
+
+function computeOverlayClosure(
+  context: ClosureContext,
+  testRef: TestMapTestRef,
+  maxDepth: number,
+  maxDependenciesPerTest: number,
+): ClosureResult {
+  const testFile = testRef.file;
+  const closureGaps: TestMapGapRecord[] = [];
+  const addClosureGap = (gap: GraphGap): void => {
+    const record: TestMapGapRecord = { file: gap.file ?? testFile, code: gap.code, detail: gap.detail };
+    if (!closureGaps.some((entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail)) {
+      closureGaps.push(record);
+    }
+  };
+  if (contextFile(context, testFile) === undefined) {
+    addClosureGap({
+      code: "test-file-missing",
+      file: testFile,
+      detail: `${testRef.testId} file is not part of the static map`,
+    });
+  }
+  const queue: Array<{ file: string; depth: number }> = [{ file: testFile, depth: 0 }];
+  const visited = new Map<string, number>([[testFile, 0]]);
+  let depthExceeded = false;
+  while (queue.length > 0) {
+    const current = queue.shift() as { file: string; depth: number };
+    const neighbors = [...contextEdges(context, current.file)].sort((left, right) => left.localeCompare(right));
+    if (current.depth >= maxDepth) {
+      if (neighbors.some((neighbor) => !visited.has(neighbor))) depthExceeded = true;
+      continue;
+    }
+    for (const neighbor of neighbors) {
+      if (visited.has(neighbor)) continue;
+      visited.set(neighbor, current.depth + 1);
+      queue.push({ file: neighbor, depth: current.depth + 1 });
+    }
+  }
+  if (depthExceeded) {
+    addClosureGap({
+      code: "max-depth-exceeded",
+      file: testFile,
+      detail: `${testRef.testId} dependency closure exceeded depth ${maxDepth}`,
+    });
+  }
+  let paths = [...visited.keys()].sort((left, right) => left.localeCompare(right));
+  if (paths.length > maxDependenciesPerTest) {
+    addClosureGap({
+      code: "max-dependencies-exceeded",
+      file: testFile,
+      detail: `${testRef.testId} dependency closure exceeded ${maxDependenciesPerTest} files`,
+    });
+    const withoutTest = paths.filter((path) => path !== testFile).slice(0, Math.max(0, maxDependenciesPerTest - 1));
+    paths = [testFile, ...withoutTest].sort((left, right) => left.localeCompare(right));
+  }
+  const dependencies: FileDigestEntry[] = [];
+  const uncertainty: TestMapGapRecord[] = [...closureGaps];
+  for (const path of paths) {
+    const record = contextFile(context, path);
+    if (record === undefined) {
+      addClosureGap({
+        code: "missing-dependency",
+        file: testFile,
+        detail: `${testRef.testId} dependency ${path} could not be hashed`,
+      });
+      continue;
+    }
+    dependencies.push({ path, contentHash: record.contentHash });
+  }
+  for (const path of visited.keys()) {
+    for (const gap of contextGaps(context, path)) {
+      const graphGap = { code: gap.code, detail: gap.detail, file: gap.file };
+      if (!isLocalGap(graphGap)) continue;
+      if (!uncertainty.some((entry) => entry.file === gap.file && entry.code === gap.code && entry.detail === gap.detail)) {
+        uncertainty.push(gap);
+      }
+    }
+  }
+  const unique = new Map<string, string>();
+  for (const dependency of dependencies) unique.set(dependency.path, dependency.contentHash);
+  const sortedDependencies = [...unique.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([path, contentHash]) => ({ path, contentHash }));
+  return {
+    dependencies: sortedDependencies,
+    dependencyDigest: digestFileSet(sortedDependencies),
+    uncertainty: uncertainty.sort(
+      (left, right) =>
+        left.file.localeCompare(right.file) || left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail),
+    ),
+    closureGaps: closureGaps.sort(
+      (left, right) =>
+        left.file.localeCompare(right.file) || left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail),
+    ),
+  };
+}
+
+function activeAdaptersFor(
+  root: string,
+  adapters: readonly Adapter[],
+  options: EnsureTestMapOptions,
+): Adapter[] {
+  if (options.detectedAdapters !== undefined) {
+    return [...options.detectedAdapters].sort(
+      (left, right) => left.id.localeCompare(right.id) || left.version.localeCompare(right.version),
+    );
+  }
+  return detectAvailableAdapters(root, adapters);
+}
+
+function enumerationFor(
+  root: string,
+  active: readonly Adapter[],
+  options: EnsureTestMapOptions,
+): {
+  refs: TestRef[];
+  gaps: GraphGap[];
+} {
+  if (options.enumerated !== undefined) {
+    return {
+      refs: normalizeTestRefs(options.enumerated.tests),
+      gaps: [...options.enumerated.gaps],
+    };
+  }
+  const enumerated = enumerateAdapters(root, active);
+  return { refs: normalizeTestRefs(enumerated.tests), gaps: [...enumerated.gaps] };
+}
+
 /**
  * Builds (or incrementally updates) the precomputed test map in the store.
- * The map records direct file edges, per-test dependency closures and content
- * hashes; selection queries only perform indexed lookups afterwards.
+ * Local file gaps are stored per file/test closure (uncertain tests) and never force a full
+ * rebuild or whole-suite widening by themselves; global workspace gaps still do.
  */
 export function ensureTestMap(
   workspace: WorkspaceRef,
@@ -488,7 +679,8 @@ export function ensureTestMap(
     return { status: "invalid", reason: "workspace id and root are required" };
   }
   const now = options.now ?? (() => Date.now());
-  const timestamp = now();
+  const clockStart = now();
+  const timestamp = Math.trunc(clockStart);
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxDependenciesPerTest = options.maxDependenciesPerTest ?? DEFAULT_MAX_DEPENDENCIES_PER_TEST;
   if (!Number.isInteger(maxDepth) || maxDepth < 0) {
@@ -499,16 +691,19 @@ export function ensureTestMap(
   }
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
-  const deadlineAt = options.timeoutMs === undefined ? undefined : timestamp + Math.max(0, options.timeoutMs);
+  const deadlineAt = options.timeoutMs === undefined ? undefined : clockStart + Math.max(0, options.timeoutMs);
   const timedOut = (): boolean => deadlineAt !== undefined && now() >= deadlineAt;
   const root = workspace.root;
 
   const walked = walkWorkspaceFiles(root, { maxFiles });
   const walkLimitHit = walked.length >= maxFiles;
   const view = new WorkspaceView(root, { files: walked, maxFiles, maxFileBytes });
-  const active = activeAdapters(root, adapters);
+  const active = activeAdaptersFor(root, adapters, options);
   const adapterSet = adapterSetString(active);
-  const fingerprintInputs = collectFingerprintInputs(root, active, view);
+  const fingerprintInputs =
+    options.fingerprintInputs !== undefined
+      ? [...options.fingerprintInputs].sort((left, right) => left.path.localeCompare(right.path))
+      : collectAdapterFingerprintInputs(root, active);
   const mapFingerprint = computeMapFingerprint({
     graphVersion: GRAPH_EXTRACTOR_VERSION,
     adapterSet,
@@ -522,15 +717,10 @@ export function ensureTestMap(
   if (oldResult.status !== "found") return oldResult;
   const oldMetadata = oldResult.value;
   const normalizedChanged = normalizeChangedPaths(root, options.changedFiles);
-  const changedSet = new Set(normalizedChanged.normalized);
-  const deletionDetected = normalizedChanged.normalized.some((file) => !view.hasFile(file));
 
   let mode: "full" | "incremental" = "full";
   let reason = "initial";
-  let oldSnapshot: ReturnType<typeof options.store.readTestMapSnapshot> | undefined;
-
   if (oldMetadata === undefined) {
-    mode = "full";
     reason = "initial";
   } else if (options.forceRebuild === true) {
     reason = "force-rebuild";
@@ -538,8 +728,6 @@ export function ensureTestMap(
     reason = "graph-version-changed";
   } else if (oldMetadata.adapterSet !== adapterSet) {
     reason = "adapter-set-changed";
-  } else if (!oldMetadata.complete) {
-    reason = "incomplete-map";
   } else if (oldMetadata.envFingerprint !== options.envFingerprint) {
     reason = "env-changed";
   } else if (JSON.stringify(oldMetadata.fingerprintInputs) !== JSON.stringify(fingerprintInputs)) {
@@ -550,97 +738,419 @@ export function ensureTestMap(
     reason = "rebuild-requested";
   } else if (normalizedChanged.invalid.length > 0) {
     reason = "invalid-changed-files";
-  } else if (deletionDetected) {
-    reason = "file-deleted";
-  } else if (oldMetadata.fingerprintInputs.some((input) => changedSet.has(input.path))) {
+  } else if (normalizedChanged.normalized.some((file) => GLOBAL_REBUILD_FILES.has(file))) {
     reason = "config-changed";
   } else {
-    const snapshot = options.store.readTestMapSnapshot({ workspaceId: workspace.id });
-    if (snapshot.status !== "found") {
-      reason = "snapshot-unavailable";
-    } else {
-      oldSnapshot = snapshot;
-      mode = "incremental";
-      reason = "changed-files";
-    }
+    mode = "incremental";
+    reason = "changed-files";
   }
 
-  if (mode === "incremental" && oldSnapshot !== undefined && oldSnapshot.status === "found") {
-    const old = oldSnapshot.value;
-    const state = emptyState();
-    for (const file of old.files) state.files.set(file.path, file);
-    for (const edge of old.edges) {
-      const list = state.edges.get(edge.from) ?? new Set<string>();
-      list.add(edge.to);
-      state.edges.set(edge.from, list);
-    }
-    for (const gap of old.gaps) {
-      const list = state.perFileGaps.get(gap.file) ?? [];
-      if (!list.some((entry) => entry.code === gap.code && entry.detail === gap.detail)) {
-        list.push(gap);
+  if (mode === "incremental" && oldMetadata !== undefined) {
+    const changedList = normalizedChanged.normalized;
+    const deletedPathSet = new Set(changedList.filter((file) => !view.hasFile(file)));
+    const oldChangedResult = options.store.readTestMapFiles({
+      workspaceId: workspace.id,
+      paths: changedList,
+    });
+    if (oldChangedResult.status !== "found") return oldChangedResult;
+    const oldChangedByPath = new Map(oldChangedResult.value.map((file) => [file.path, file]));
+    const addedPaths = changedList.filter((file) => view.hasFile(file) && !oldChangedByPath.has(file));
+    if (addedPaths.length > 0) {
+      // An add/rename can leave an old path absent without naming it in changedFiles; detect
+      // deleted map files here (rare add/rename path; steady edits never read all files).
+      const allOldFiles = options.store.readTestMapFiles({ workspaceId: workspace.id });
+      if (allOldFiles.status !== "found") return allOldFiles;
+      for (const file of allOldFiles.value) {
+        if (!view.hasFile(file.path)) deletedPathSet.add(file.path);
       }
-      state.perFileGaps.set(gap.file, list);
     }
-    const extractedFiles: string[] = [];
-    for (const file of normalizedChanged.normalized) {
-      if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
+    const deletedPaths = [...deletedPathSet].sort((left, right) => left.localeCompare(right));
+    const deletedSet = new Set(deletedPaths);
+
+    const reExtract = new Set<string>();
+    for (const file of changedList) {
       if (!view.hasFile(file)) continue;
       const language = languageForFile(file);
-      const previous = state.files.get(file);
+      if (language !== "unknown" || oldChangedByPath.has(file)) reExtract.add(file);
+    }
+    if (deletedPaths.length > 0 || addedPaths.length > 0) {
+      if (deletedPaths.length > 0) {
+        const incoming = options.store.readTestMapEdges({ workspaceId: workspace.id, to: deletedPaths });
+        if (incoming.status !== "found") return incoming;
+        for (const edge of incoming.value) {
+          if (view.hasFile(edge.from) && languageForFile(edge.from) !== "unknown") reExtract.add(edge.from);
+        }
+      }
+      const resolutionGaps = options.store.readTestMapGaps({
+        workspaceId: workspace.id,
+        codes: [...RESOLUTION_GAP_CODES],
+      });
+      if (resolutionGaps.status !== "found") return resolutionGaps;
+      for (const gap of resolutionGaps.value) {
+        if (deletedSet.has(gap.file)) continue;
+        if (view.hasFile(gap.file) && languageForFile(gap.file) !== "unknown") reExtract.add(gap.file);
+      }
+    }
+    if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
+
+    const extractedMap = new Map<string, FileDependencyResult>();
+    const pendingFiles = new Map<string, TestMapFileRecord>();
+    const pendingEdges = new Map<string, readonly string[]>();
+    const pendingGapsBySource = new Map<string, TestMapGapRecord[]>();
+    const upsertGaps: TestMapGapRecord[] = [];
+    const upsertEdges: Array<{ from: string; to: string }> = [];
+    const dirtyFiles = new Set<string>([...reExtract, ...deletedPaths]);
+    const extractedFiles: string[] = [];
+    const serviceContext: ClosureContext = {
+      store: options.store,
+      workspaceId: workspace.id,
+      pendingFiles,
+      deletedFiles: deletedSet,
+      pendingEdges,
+      pendingGaps: new Map(),
+      fileCache: new Map(),
+      edgesCache: new Map(),
+      gapsCache: new Map(),
+    };
+
+    for (const file of [...reExtract].sort((left, right) => left.localeCompare(right))) {
+      if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
+      const language = languageForFile(file);
+      const oldRecord = oldChangedByPath.get(file);
       if (language === "unknown") {
-        if (previous !== undefined) {
+        if (oldRecord !== undefined) {
           const hash = view.digest(file);
-          if (hash !== undefined) {
-            state.files.set(file, { ...previous, contentHash: hash });
-          }
+          if (hash !== undefined) pendingFiles.set(file, { ...oldRecord, contentHash: hash });
         }
         continue;
       }
       const extracted = extractFileFromView(view, file);
-      state.edges.delete(file);
-      state.perFileGaps.delete(file);
-      addFileDependencies(state, view, file, extracted);
+      extractedMap.set(file, extracted);
       extractedFiles.push(file);
+      const hash = view.digest(file) ?? digestContent("");
+      pendingFiles.set(file, {
+        path: file,
+        language,
+        contentHash: hash,
+        supported: extracted.supported,
+        inGraph: true,
+      });
+      const gaps: TestMapGapRecord[] = [];
+      for (const gap of extracted.gaps) {
+        const gapFile = gap.file ?? file;
+        const record: TestMapGapRecord = { file: gapFile, code: gap.code, detail: gap.detail };
+        if (!gaps.some((entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail)) {
+          gaps.push(record);
+        }
+        if (!upsertGaps.some((entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail)) {
+          upsertGaps.push(record);
+        }
+      }
+      pendingGapsBySource.set(file, gaps);
     }
-    finalizeDependencyFiles(state, view);
-    if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
-    const refs = enumerateTests(root, active, state);
-    const tests = buildTests(state, view, refs, maxDepth, maxDependenciesPerTest);
-    const gaps = stateGlobalGaps(state);
-    const complete = gaps.length === 0;
+
+    // Resolve edges and dependency file records against the overlay + store.
+    for (const [file, extracted] of extractedMap) {
+      const edgeSet = new Set<string>();
+      for (const dependency of extracted.dependencies) {
+        if (dependency === file) {
+          edgeSet.add(dependency);
+          continue;
+        }
+        if (!view.hasFile(dependency)) continue;
+        if (contextFile(serviceContext, dependency) === undefined) {
+          const hash = view.digest(dependency);
+          if (hash === undefined) continue;
+          const depLanguage = languageForFile(dependency);
+          pendingFiles.set(dependency, {
+            path: dependency,
+            language: depLanguage === "unknown" ? "asset" : depLanguage,
+            contentHash: hash,
+            supported: true,
+            inGraph: true,
+          });
+        }
+        edgeSet.add(dependency);
+      }
+      const edges = [...edgeSet].sort((left, right) => left.localeCompare(right));
+      pendingEdges.set(file, edges);
+      for (const to of edges) upsertEdges.push({ from: file, to });
+    }
+    serviceContext.pendingGaps = pendingGapsBySource;
+
+    // Determine which tests might be affected by the dirty files/gaps/edges.
+    const dirtyList = [...dirtyFiles].sort((left, right) => left.localeCompare(right));
+    const affectedResult = options.store.listTestMapDependents({
+      workspaceId: workspace.id,
+      files: dirtyList,
+    });
+    if (affectedResult.status !== "found") return affectedResult;
+    const recomputeIds = new Set<string>(affectedResult.value);
+
+    const changedOldTestRecords = options.store.readTestMapTestRecords({
+      workspaceId: workspace.id,
+      files: changedList,
+    });
+    if (changedOldTestRecords.status !== "found") return changedOldTestRecords;
+    const needsEnumerate =
+      changedOldTestRecords.value.length > 0 ||
+      deletedPaths.length > 0 ||
+      addedPaths.length > 0 ||
+      (active.some((adapter) => adapter.id === "rust") && changedList.some((file) => file.endsWith(".rs")));
+
+    let newRefs = new Map<string, TestMapTestRef>();
+    let removedTestIds: string[] = [];
+    let changedTestIds = new Set<string>();
+    let enumerationGaps: GraphGap[] = [];
+    if (needsEnumerate) {
+      const enumerated = enumerationFor(root, active, options);
+      enumerationGaps = enumerated.gaps;
+      for (const gap of enumerationGaps) {
+        if (!isLocalGap(gap) || gap.file === undefined || gap.file.length === 0) continue;
+        const record: TestMapGapRecord = { file: gap.file, code: gap.code, detail: gap.detail };
+        const existing = pendingGapsBySource.get(gap.file) ?? [];
+        if (!existing.some((entry) => entry.code === record.code && entry.detail === record.detail)) {
+          existing.push(record);
+        }
+        pendingGapsBySource.set(gap.file, existing);
+        if (
+          !upsertGaps.some(
+            (entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail,
+          )
+        ) {
+          upsertGaps.push(record);
+        }
+      }
+      const existingRefsResult = options.store.listTestMapTests({ workspaceId: workspace.id, limit: 100_000 });
+      if (existingRefsResult.status !== "found") return existingRefsResult;
+      const existingById = new Map(existingRefsResult.value.map((test) => [test.testId, test]));
+      for (const ref of enumerated.refs) {
+        const testId = ref.id;
+        const adapterId = ref.adapter.length > 0 ? ref.adapter : "unknown";
+        newRefs.set(testId, {
+          testId,
+          adapterId,
+          file: ref.file,
+          name: ref.name,
+          ...(ref.symbol === undefined ? {} : { symbol: ref.symbol }),
+          kind: ref.kind,
+          granularity: ref.granularity,
+        });
+      }
+      removedTestIds = [...existingById.keys()].filter((testId) => !newRefs.has(testId)).sort();
+      for (const [testId, ref] of newRefs) {
+        const existing = existingById.get(testId);
+        if (existing === undefined) {
+          recomputeIds.add(testId);
+          changedTestIds.add(testId);
+          continue;
+        }
+        if (
+          existing.adapterId !== ref.adapterId ||
+          existing.file !== ref.file ||
+          existing.name !== ref.name ||
+          (existing.symbol ?? undefined) !== (ref.symbol ?? undefined) ||
+          existing.kind !== ref.kind ||
+          existing.granularity !== ref.granularity
+        ) {
+          recomputeIds.add(testId);
+          changedTestIds.add(testId);
+        }
+      }
+    } else {
+      const affectedRecords = options.store.readTestMapTestRecords({
+        workspaceId: workspace.id,
+        testIds: [...recomputeIds],
+      });
+      if (affectedRecords.status !== "found") return affectedRecords;
+      for (const record of affectedRecords.value) {
+        newRefs.set(record.testId, {
+          testId: record.testId,
+          adapterId: record.adapterId,
+          file: record.file,
+          name: record.name,
+          ...(record.symbol === undefined ? {} : { symbol: record.symbol }),
+          kind: record.kind,
+          granularity: record.granularity,
+        });
+      }
+    }
+    for (const testId of removedTestIds) recomputeIds.delete(testId);
+    const recomputeIdList = [...recomputeIds].sort();
+    const oldRecordsResult = options.store.readTestMapTestRecords({
+      workspaceId: workspace.id,
+      testIds: [...new Set([...recomputeIdList, ...removedTestIds])],
+    });
+    if (oldRecordsResult.status !== "found") return oldRecordsResult;
+    const oldRecordsById = new Map(oldRecordsResult.value.map((record) => [record.testId, record]));
+
+    const allGaps = new Map<string, GraphGap>();
+    for (const gap of oldMetadata.buildGaps) allGaps.set(gapKey(gap), gap);
+    // Remove workspace-global enumeration/file-walk gaps that are recomputed below.
+    for (const [key, gap] of [...allGaps]) {
+      if (gap.code === "file-walk-limit") allGaps.delete(key);
+      if (needsEnumerate && gap.code === "adapter-enumeration-incomplete") allGaps.delete(key);
+    }
+    for (const file of dirtyList) {
+      for (const [key, gap] of [...allGaps]) {
+        if (gap.file === file) allGaps.delete(key);
+      }
+    }
+    for (const record of oldRecordsById.values()) {
+      for (const gap of [...(record.uncertainty ?? [])]) {
+        if (!CLOSURE_GAP_CODES.has(gap.code)) continue;
+        allGaps.delete(gapKey(gap));
+      }
+    }
+    for (const gap of upsertGaps) {
+      const graphGap: GraphGap = { code: gap.code, file: gap.file, detail: gap.detail };
+      allGaps.set(gapKey(graphGap), graphGap);
+    }
+    if (walkLimitHit) {
+      const gap: GraphGap = {
+        code: "file-walk-limit",
+        detail: `workspace walk reached the ${maxFiles} file bound; the map is incomplete`,
+      };
+      allGaps.set(gapKey(gap), gap);
+    }
+    for (const gap of enumerationGaps) allGaps.set(gapKey(gap), gap);
+
+    // Prefetch the affected tests' previous dependency files/edges/gaps in a few targeted
+    // queries (proportional to affected tests, never the whole map snapshot).
+    const prefetchPaths = new Set<string>(dirtyList);
+    for (const record of oldRecordsById.values()) {
+      prefetchPaths.add(record.file);
+      for (const dependency of record.dependencies) prefetchPaths.add(dependency.path);
+    }
+    const prefetchList = [...prefetchPaths].sort((left, right) => left.localeCompare(right));
+    if (prefetchList.length > 0) {
+      const prefetchFiles = options.store.readTestMapFiles({ workspaceId: workspace.id, paths: prefetchList });
+      if (prefetchFiles.status === "found") {
+        const byPath = new Map(prefetchFiles.value.map((file) => [file.path, file]));
+        for (const path of prefetchList) serviceContext.fileCache.set(path, byPath.get(path));
+      }
+      const prefetchGaps = options.store.readTestMapGaps({ workspaceId: workspace.id, files: prefetchList });
+      if (prefetchGaps.status === "found") {
+        const byFile = new Map<string, TestMapGapRecord[]>();
+        for (const path of prefetchList) byFile.set(path, []);
+        for (const gap of prefetchGaps.value) {
+          const list = byFile.get(gap.file) ?? [];
+          list.push(gap);
+          byFile.set(gap.file, list);
+        }
+        for (const [path, gaps] of byFile) serviceContext.gapsCache.set(path, gaps);
+      }
+      const prefetchEdges = options.store.readTestMapEdges({ workspaceId: workspace.id, from: prefetchList });
+      if (prefetchEdges.status === "found") {
+        const byFrom = new Map<string, string[]>();
+        for (const path of prefetchList) byFrom.set(path, []);
+        for (const edge of prefetchEdges.value) {
+          const list = byFrom.get(edge.from) ?? [];
+          if (!deletedSet.has(edge.to)) list.push(edge.to);
+          byFrom.set(edge.from, list);
+        }
+        for (const [path, targets] of byFrom) {
+          serviceContext.edgesCache.set(path, targets.sort((left, right) => left.localeCompare(right)));
+        }
+      }
+    }
+
+    const newTests = new Map<string, TestMapTestRecord>();
+    for (const testId of recomputeIdList) {
+      if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
+      const testRef = newRefs.get(testId) ?? oldRecordsById.get(testId);
+      if (testRef === undefined) continue;
+      const ref: TestMapTestRef = {
+        testId: testRef.testId,
+        adapterId: testRef.adapterId,
+        file: testRef.file,
+        name: testRef.name,
+        ...(testRef.symbol === undefined ? {} : { symbol: testRef.symbol }),
+        kind: testRef.kind,
+        granularity: testRef.granularity,
+      };
+      const closure = computeOverlayClosure(serviceContext, ref, maxDepth, maxDependenciesPerTest);
+      for (const gap of closure.closureGaps) {
+        if (!CLOSURE_GAP_CODES.has(gap.code)) continue;
+        const graphGap: GraphGap = { code: gap.code, file: gap.file, detail: gap.detail };
+        allGaps.set(gapKey(graphGap), graphGap);
+      }
+      newTests.set(testId, {
+        ...ref,
+        dependencyDigest: closure.dependencyDigest,
+        dependencies: closure.dependencies,
+        uncertain: closure.uncertainty.length > 0,
+        uncertainty: closure.uncertainty,
+      });
+    }
+
+    const buildGaps = sortGaps(allGaps.values());
+    const complete = buildGaps.filter((gap) => isGlobalGap(gap)).length === 0;
     const metadata: Omit<TestMapMetadata, "workspaceId"> = {
       adapterSet,
       mapFingerprint,
       ...(options.envFingerprint === undefined ? {} : { envFingerprint: options.envFingerprint }),
-      builtAt: old.metadata.builtAt,
+      builtAt: oldMetadata.builtAt,
       updatedAt: timestamp,
       complete,
       graphVersion: GRAPH_EXTRACTOR_VERSION,
-      buildGaps: gaps,
+      buildGaps,
       fingerprintInputs,
     };
-    const written = writeSnapshot(options.store, workspace, metadata, state, tests);
-    if (written.status !== "found") return written;
+    const oldFileCountResult = options.store.countTestMapFiles({ workspaceId: workspace.id });
+    const oldFileCount = oldFileCountResult.status === "found" ? oldFileCountResult.value : 0;
+    const existingOldDirtyFiles = dirtyList.filter((file) => oldChangedByPath.has(file)).length;
+    const incrementalInput: TestMapIncrementalInput = {
+      workspace,
+      metadata,
+      upsertFiles: [...pendingFiles.values()].sort((left, right) => left.path.localeCompare(right.path)),
+      deleteFiles: deletedPaths,
+      deleteEdgesFrom: dirtyList,
+      deleteEdgesTo: deletedPaths,
+      upsertEdges: upsertEdges.sort((left, right) => left.from.localeCompare(right.from) || left.to.localeCompare(right.to)),
+      deleteGapsFiles: dirtyList,
+      upsertGaps,
+      deleteTests: removedTestIds,
+      upsertTests: [...newTests.values()].sort(
+        (left, right) =>
+          left.adapterId.localeCompare(right.adapterId) ||
+          left.file.localeCompare(right.file) ||
+          left.name.localeCompare(right.name) ||
+          left.testId.localeCompare(right.testId),
+      ),
+    };
+    const applied = options.store.applyTestMapChanges(incrementalInput);
+    if (applied.status !== "found") return applied;
+    const testCountResult = options.store.countTestMapTests({ workspaceId: workspace.id });
+    const testCount = testCountResult.status === "found" ? testCountResult.value : newTests.size;
     return {
       status: "found",
       value: {
         mode: "incremental",
         reason: "changed-files",
         extractedFiles: uniqueSorted(extractedFiles),
-        reusedFiles: old.files.filter((file) => !changedSet.has(file.path)).length,
-        tests: tests.size,
-        gaps,
+        reusedFiles: Math.max(0, oldFileCount - existingOldDirtyFiles),
+        tests: testCount,
+        gaps: buildGaps,
         metadata: { workspaceId: workspace.id, ...metadata },
+        rowsTouched: {
+          files: applied.value.filesUpserted + applied.value.filesDeleted,
+          edges: applied.value.edgesUpserted + applied.value.edgesDeleted,
+          gaps: applied.value.gapsUpserted + applied.value.gapsDeleted,
+          tests: applied.value.testsUpserted + applied.value.testsDeleted,
+          dependencies: applied.value.dependenciesUpserted,
+        },
       },
     };
   }
 
   const state = emptyState();
   if (walkLimitHit) {
-    addGlobalGap(state, {
+    const gap: GraphGap = {
       code: "file-walk-limit",
       detail: `workspace walk reached the ${maxFiles} file bound; the map is incomplete`,
-    });
+    };
+    addAllGap(state, gap);
   }
   const extractedFiles: string[] = [];
   for (const file of walked) {
@@ -653,10 +1163,17 @@ export function ensureTestMap(
   }
   finalizeDependencyFiles(state, view);
   if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
-  const refs = enumerateTests(root, active, state);
-  const tests = buildTests(state, view, refs, maxDepth, maxDependenciesPerTest);
-  const gaps = stateGlobalGaps(state);
-  const complete = gaps.length === 0;
+  const enumeration = enumerationFor(root, active, options);
+  for (const gap of enumeration.gaps) {
+    if (isLocalGap(gap) && gap.file !== undefined && gap.file.length > 0) {
+      addPerFileGap(state, gap.file, gap);
+    } else {
+      addAllGap(state, gap);
+    }
+  }
+  const tests = buildTests(state, view, enumeration.refs, maxDepth, maxDependenciesPerTest);
+  const gaps = stateAllGaps(state);
+  const complete = gaps.filter((gap) => isGlobalGap(gap)).length === 0;
   const metadata: Omit<TestMapMetadata, "workspaceId"> = {
     adapterSet,
     mapFingerprint,
@@ -680,6 +1197,13 @@ export function ensureTestMap(
       tests: tests.size,
       gaps,
       metadata: { workspaceId: workspace.id, ...metadata },
+      rowsTouched: {
+        files: state.files.size,
+        edges: [...state.edges.values()].reduce((total, targets) => total + targets.size, 0),
+        gaps: flattenPerFileGaps(state).length,
+        tests: tests.size,
+        dependencies: [...tests.values()].reduce((total, test) => total + test.dependencies.length, 0),
+      },
     },
   };
 }
@@ -712,9 +1236,9 @@ function reasonForConfigRole(role: string): string {
 }
 
 /**
- * Fast indexed selection query. It only reads the persisted map (no graph
- * traversal, no adapter enumeration, no process spawn) and returns the tests
- * affected by the changed files together with widening decisions.
+ * Fast indexed selection query. It only reads indexed map rows (no full snapshot reload,
+ * no graph traversal, no adapter enumeration, no process spawn) and returns affected tests
+ * plus local/global gap scoping and widening decisions.
  */
 export function queryAffectedTests(
   workspace: WorkspaceRef,
@@ -805,6 +1329,7 @@ export function queryAffectedTests(
   let wholeSuite = false;
   let completeness: "complete" | "partial" | "unknown" = "complete";
   let truncated = false;
+  let localGapSeen = false;
 
   if (metadata === undefined) {
     wholeSuite = true;
@@ -827,17 +1352,20 @@ export function queryAffectedTests(
     if (!metadata.complete) {
       wholeSuite = true;
       completeness = "partial";
-      reasons.push({ code: "map-incomplete", detail: "precomputed map has build gaps" });
-      gaps.push(...metadata.buildGaps);
+      const globalGaps = metadata.buildGaps.filter((gap) => isGlobalGap(gap));
+      reasons.push({ code: "map-incomplete", detail: "precomputed map has workspace-level build gaps" });
+      gaps.push(...(globalGaps.length > 0 ? globalGaps : metadata.buildGaps));
     }
     for (const changed of normalized.normalized) {
-      if (isGeneratedPath(changed)) {
+      const generated = isGeneratedPath(changed);
+      if (generated) {
         wholeSuite = true;
         reasons.push({ code: "generated-file", detail: `generated file ${changed}`, files: [changed] });
         gaps.push({ code: "generated-file", file: changed, detail: "generated file changed" });
       }
       const input = metadata.fingerprintInputs.find((entry) => entry.path === changed);
-      if (input !== undefined && CONFIG_ROLES.has(input.role)) {
+      const config = input !== undefined && CONFIG_ROLES.has(input.role);
+      if (config) {
         wholeSuite = true;
         reasons.push({
           code: reasonForConfigRole(input.role),
@@ -846,12 +1374,26 @@ export function queryAffectedTests(
         });
         gaps.push({ code: reasonForConfigRole(input.role), file: changed, detail: `${input.role} changed` });
       }
+      if (!generated && !config && languageForFile(changed) === "unknown") {
+        wholeSuite = true;
+        completeness = "partial";
+        const detail = `no static extractor for ${posix.extname(changed) || "extensionless"} files`;
+        reasons.push({ code: "unsupported-language", detail, files: [changed] });
+        gaps.push({ code: "unsupported-language", file: changed, detail });
+      }
     }
     for (const gap of data.changedGaps) {
-      wholeSuite = true;
-      completeness = "partial";
-      reasons.push({ code: gap.code, detail: `${gap.file}: ${gap.detail}`, files: [gap.file] });
-      gaps.push({ code: gap.code, file: gap.file, detail: gap.detail });
+      if (isGlobalGap(gap)) {
+        wholeSuite = true;
+        completeness = "partial";
+        reasons.push({ code: gap.code, detail: `${gap.file}: ${gap.detail}`, files: [gap.file] });
+        gaps.push({ code: gap.code, file: gap.file, detail: gap.detail });
+      } else {
+        localGapSeen = true;
+        completeness = "partial";
+        reasons.push({ code: gap.code, detail: `${gap.file}: ${gap.detail}`, files: [gap.file] });
+        gaps.push({ code: gap.code, file: gap.file, detail: gap.detail });
+      }
     }
     if (data.kindCounts.e2e > 0) {
       wholeSuite = true;
@@ -870,33 +1412,39 @@ export function queryAffectedTests(
     if (!wholeSuite) {
       const knownChanged = new Set(data.changedFiles.map((file) => file.path));
       for (const changed of normalized.normalized) {
+        if (languageForFile(changed) === "unknown") continue;
         if (knownChanged.has(changed)) continue;
-        const language = languageForFile(changed);
-        if (language === "unknown") {
-          wholeSuite = true;
-          completeness = "partial";
-          const gap: GraphGap = {
-            code: "unsupported-language",
-            file: changed,
-            detail: `no static extractor for ${posix.extname(changed) || "extensionless"} files`,
-          };
-          gaps.push(gap);
-          reasons.push({ code: "unsupported-language", detail: gap.detail, files: [changed] });
-        } else {
-          wholeSuite = true;
-          completeness = "partial";
-          const gap: GraphGap = { code: "unmapped-file", file: changed, detail: "changed file is not present in the map" };
-          gaps.push(gap);
-          reasons.push({ code: "unmapped-file", detail: gap.detail, files: [changed] });
+        wholeSuite = true;
+        completeness = "partial";
+        const gap: GraphGap = { code: "unmapped-file", file: changed, detail: "changed file is not present in the map" };
+        gaps.push(gap);
+        reasons.push({ code: "unmapped-file", detail: gap.detail, files: [changed] });
+      }
+    }
+    const uncertaintyGaps: TestMapGapRecord[] = [];
+    for (const test of data.tests) {
+      for (const gap of test.uncertainty ?? []) {
+        if (!gaps.some((entry) => entry.file === gap.file && entry.code === gap.code && entry.detail === gap.detail)) {
+          gaps.push({ code: gap.code, file: gap.file, detail: gap.detail });
+          uncertaintyGaps.push(gap);
         }
       }
     }
-    if (!wholeSuite && data.tests.length === 0) {
+    if ((data.uncertainCount ?? 0) > 0) {
+      localGapSeen = true;
+      if (completeness === "complete") completeness = "partial";
+      reasons.push({
+        code: "uncertain-closure",
+        detail: `${String(data.uncertainCount)} test(s) have uncertain dependency closures and are always selected`,
+      });
+    }
+    if (!wholeSuite && data.matchedFileCount === 0) {
       wholeSuite = true;
       completeness = "unknown";
       reasons.push({ code: "no-matched-tests", detail: "no tests matched the changed files; refusing to claim unaffected" });
       gaps.push({ code: "no-matched-tests", detail: "no tests matched changed files" });
     }
+    if (!wholeSuite && localGapSeen && completeness === "complete") completeness = "partial";
   }
 
   let tests: readonly TestMapTestRef[] = data.tests;
@@ -914,6 +1462,7 @@ export function queryAffectedTests(
     value: {
       changedFiles: normalized.normalized,
       tests,
+      matchedFileCount: data.matchedFileCount,
       wholeSuite,
       filtered: !wholeSuite,
       reasons,
@@ -923,6 +1472,7 @@ export function queryAffectedTests(
       totalTests: data.totalTests,
       truncated,
       queryMs: elapsed(),
+      uncertainCount: data.uncertainCount ?? 0,
     },
   };
 }

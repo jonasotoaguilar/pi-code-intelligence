@@ -486,3 +486,121 @@ test("adds", () => { assert.equal(add(1, 2), 3); });
     assert.equal(await emit(untrustedHost, "tool_result", writeEvent, {}), undefined);
   });
 });
+
+const EXPECTED_NO_RERUN_GUIDANCE =
+  "When the auto-test summary reports the tests for edited files, do not re-run the same tests unless the summary is FAILED or scope changed.";
+
+function guidanceEvent(sections: Record<string, string> = {}): Record<string, unknown> {
+  return {
+    type: "before_agent_start",
+    messageType: "user",
+    prompt: "implement the task",
+    systemPromptOptions: {
+      selectedTools: ["read", "grep", "bash", "edit", "write", "test_evidence"],
+      hiddenTools: [],
+      toolSnippets: {},
+      toolGuidelines: {},
+      promptGuidelines: [],
+      appendSystemPrompt: "",
+      sections,
+      contextFiles: [],
+      skills: [],
+      cwd: "/repo",
+    },
+  };
+}
+
+describe("no-rerun guidance hook", () => {
+  test("emits the exact compact fixed bytes idempotently only when enabled", async () => {
+    const mod = (await import("../../../../lib/pi/hooks/auto-test.ts")) as Record<string, unknown>;
+    const register = mod["registerAutoTestGuidanceHook"] as
+      | ((pi: unknown, options: { enabled(): boolean }) => { registered: boolean })
+      | undefined;
+    assert.equal(typeof register, "function");
+    assert.equal(mod["AUTOTEST_NO_RERUN_GUIDANCE"], EXPECTED_NO_RERUN_GUIDANCE);
+    const sectionId = mod["AUTOTEST_GUIDANCE_SECTION_ID"];
+    assert.equal(typeof sectionId, "string");
+    assert.ok(Buffer.byteLength(EXPECTED_NO_RERUN_GUIDANCE, "utf8") <= 200);
+
+    let enabled = true;
+    const host = createFakeHost();
+    assert.equal(register?.(host.pi as never, { enabled: () => enabled }).registered, true);
+
+    const event = guidanceEvent({ pi_code_intelligence: "existing prompt", other: "keep" });
+    assert.equal(await emit(host, "before_agent_start", event, {}), undefined);
+    const first = JSON.stringify(event);
+    const sections = (event.systemPromptOptions as { sections: Record<string, string> }).sections;
+    assert.equal(sections[sectionId as string], EXPECTED_NO_RERUN_GUIDANCE);
+    assert.equal(sections["pi_code_intelligence"], "existing prompt");
+    assert.equal(sections["other"], "keep");
+    assert.ok(Buffer.byteLength(sections[sectionId as string] ?? "", "utf8") <= 200);
+
+    assert.equal(await emit(host, "before_agent_start", event, {}), undefined);
+    assert.equal(JSON.stringify(event), first, "the second emit is byte-identical");
+
+    const fresh = guidanceEvent();
+    await emit(host, "before_agent_start", fresh, {});
+    const freshSections = (fresh.systemPromptOptions as { sections: Record<string, string> }).sections;
+    assert.equal(freshSections[sectionId as string], EXPECTED_NO_RERUN_GUIDANCE);
+
+    const forced = guidanceEvent();
+    (forced.systemPromptOptions as Record<string, unknown>)["forceSystemPrompt"] = "opaque forced prompt";
+    const forcedBefore = JSON.stringify(forced);
+    await emit(host, "before_agent_start", forced, {});
+    assert.equal(JSON.stringify(forced), forcedBefore, "an opaque forced prompt is never edited");
+
+    enabled = false;
+    const offEvent = guidanceEvent({});
+    const offBefore = JSON.stringify(offEvent);
+    await emit(host, "before_agent_start", offEvent, {});
+    assert.equal(JSON.stringify(offEvent), offBefore, "disabled guidance leaves the event byte-identical");
+  });
+
+  test("controller policy skips excluded triggers and honors maxHookMs", async (t) => {
+    const temp = createTestWorkspace(t, "pi-autotest-policy-");
+    writeNodeFixture(temp.root);
+    writeWorkspaceFile(temp.root, "README.md", "# demo\n");
+    const controller = createAutoTestController({
+      enabled: () => true,
+      trusted: () => true,
+      store: () => temp.store,
+      cwd: () => temp.root,
+      adapters: [createNodeTestAdapter()],
+      runner: createCommandRunner(),
+      policy: () => ({ trigger: "code-and-tests-only" }),
+    });
+    const skipped = await controller.runMutation({
+      changedFiles: ["README.md"],
+      trigger: "edit",
+      toolCallId: "controller-skip",
+    });
+    assert.equal(skipped.summary, undefined);
+    assert.equal(skipped.outcome.status, "unchanged");
+    if (skipped.outcome.status === "unchanged") assert.equal(skipped.outcome.reason, "trigger-skipped");
+
+    const hanging: CommandRunner = {
+      run() {
+        return new Promise(() => {});
+      },
+    };
+    const timed = createAutoTestController({
+      enabled: () => true,
+      trusted: () => true,
+      store: () => temp.store,
+      cwd: () => temp.root,
+      adapters: [createNodeTestAdapter()],
+      runner: hanging,
+      policy: () => ({ maxHookMs: 90 }),
+    });
+    const started = Date.now();
+    const outcome = await timed.runMutation({
+      changedFiles: ["src/math.mjs"],
+      trigger: "edit",
+      toolCallId: "controller-budget",
+    });
+    assert.ok(Date.now() - started < 1_000);
+    assert.equal(outcome.summary, undefined);
+    assert.equal(outcome.outcome.status, "unchanged");
+    if (outcome.outcome.status === "unchanged") assert.equal(outcome.outcome.reason, "timeout");
+  });
+});

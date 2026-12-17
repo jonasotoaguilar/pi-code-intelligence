@@ -8,6 +8,7 @@ import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
 import { materializeAutotestFixture } from "./corpus/autotest/workspace.ts";
+import { materializeAutotestTddFixture } from "./corpus/autotest-tdd/workspace.ts";
 import { materializeHardFixture } from "./corpus/hard/workspace.ts";
 import { materializeHeadroomFixture } from "./corpus/headroom/workspace.ts";
 import { ensureRepository, installDependencies } from "../repos/cache.ts";
@@ -161,6 +162,9 @@ export async function materializeWorkspace(
   }
   if (task?.fixture === "autotest") {
     return await materializeAutotestFixture();
+  }
+  if (task?.fixture === "autotest-tdd") {
+    return await materializeAutotestTddFixture();
   }
   if (task?.fixture === "headroom") {
     return await materializeHeadroomFixture();
