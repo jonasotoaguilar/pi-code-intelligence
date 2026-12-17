@@ -8,7 +8,8 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 
@@ -16,6 +17,7 @@ import type { EvidenceOutcome } from "../../../contracts/evidence.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import { createCommandRunner } from "../../../lib/providers/exec.ts";
 import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import {
   addWorktree,
   commandAvailable,
@@ -33,6 +35,9 @@ import {
 
 const available = await commandAvailable("codegraph");
 const skip = available ? false : SKIP_CODEGRAPH;
+const isolatedCodegraphStore = mkdtempSync(join(tmpdir(), "pi-ci-cg-store-"));
+const previousCodegraphStore = process.env[CODEGRAPH_STORE_ENV];
+process.env[CODEGRAPH_STORE_ENV] = isolatedCodegraphStore;
 
 const FORMAT = `export class Format {
   static Price(cents: number): string {
@@ -87,6 +92,12 @@ before(async () => {
 });
 
 after(() => {
+  if (previousCodegraphStore === undefined) {
+    delete process.env[CODEGRAPH_STORE_ENV];
+  } else {
+    process.env[CODEGRAPH_STORE_ENV] = previousCodegraphStore;
+  }
+  rmSync(isolatedCodegraphStore, { recursive: true, force: true });
   fixture?.cleanup();
   unindexed?.cleanup();
   repo?.cleanup();

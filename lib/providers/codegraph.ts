@@ -26,6 +26,12 @@ import type {
   SyncResult,
   UnsupportedOutcome,
 } from "../../contracts/evidence.ts";
+import {
+  acquireCodegraphIndexLock,
+  canonicalizeCodegraphPath,
+  inspectCodegraphIndexBinding,
+  withManagedCodegraphIndex,
+} from "../workspace/codegraph-store.ts";
 import { readSourceRange, verifySourceRange } from "../workspace/source.ts";
 import { createCommandRunner } from "./exec.ts";
 import {
@@ -57,6 +63,11 @@ type TerminalOutcome = Extract<
   { status: "cancelled" | "timeout" | "denied" | "unsupported" | "backend-failure" }
 >;
 
+function terminalDetail(outcome: TerminalOutcome): string {
+  if ("detail" in outcome) return outcome.detail;
+  return outcome.status === "timeout" ? `timed out after ${String(outcome.deadlineMs)} ms` : outcome.status;
+}
+
 type CliCall =
   | { readonly status: "ok"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
   | TerminalOutcome;
@@ -64,6 +75,15 @@ type CliCall =
 type Preparation =
   | { readonly status: "usable"; readonly index: IndexStatus; readonly limits: readonly string[] }
   | { readonly status: "blocked"; readonly outcome: TerminalOutcome };
+
+interface StatusOwnership {
+  readonly claimedRoot?: string;
+  readonly detail: string;
+}
+
+type StatusRead =
+  | { readonly status: "ok"; readonly value: IndexStatus; readonly ownership?: StatusOwnership }
+  | TerminalOutcome;
 
 /** The outcome of the guarded mutation region: prepared, blocked, or lease-skipped. */
 type Maintained =
@@ -140,6 +160,19 @@ function toIndexState(payload: StatusPayload): IndexState {
   return pending.added + pending.modified + pending.removed > 0 ? "dirty" : "ready";
 }
 
+function uninitializedAt(root: string): IndexStatus {
+  return {
+    initialized: false,
+    state: "missing",
+    pendingChanges: NO_PENDING_CHANGES,
+    rebuildInProgress: false,
+    reindexRecommended: false,
+    parseErrors: 0,
+    languages: [],
+    root,
+  };
+}
+
 function toIndexStatus(payload: StatusPayload, root: string): IndexStatus {
   const counts =
     payload.fileCount !== undefined && payload.nodeCount !== undefined && payload.edgeCount !== undefined
@@ -153,7 +186,7 @@ function toIndexStatus(payload: StatusPayload, root: string): IndexStatus {
     reindexRecommended: payload.index?.reindexRecommended ?? false,
     parseErrors: payload.index?.filesWithParseErrors ?? 0,
     languages: payload.languages ?? [],
-    root: payload.projectPath ?? root,
+    root,
     ...(payload.lastIndexed === undefined || payload.lastIndexed === null ? {} : { lastIndexed: payload.lastIndexed }),
     ...(payload.index?.builtWithVersion === undefined ? {} : { indexVersion: payload.index.builtWithVersion }),
     ...(counts === undefined ? {} : { counts }),
@@ -288,7 +321,10 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     return { status: "ok", exitCode: result.exitCode ?? 0, stdout: result.stdout, stderr: result.stderr };
   }
 
-  async function readStatus(ctx: RequestContext): Promise<{ status: "ok"; value: IndexStatus } | TerminalOutcome> {
+  async function readStatus(
+    ctx: RequestContext,
+    options: { readonly allowAbsentBinding?: boolean } = {},
+  ): Promise<StatusRead> {
     const call = await runCli(ctx, ["status", "--json", ctx.workspace.root], statusTimeoutMs);
     if (call.status !== "ok") {
       return call;
@@ -304,7 +340,42 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     if (parsed.status !== "ok") {
       return { status: "backend-failure", reason: "invalid-response", detail: parsed.detail };
     }
-    const index = toIndexStatus(parsed.value, ctx.workspace.root);
+    const expectedRoot = await canonicalizeCodegraphPath(ctx.workspace.root);
+    const claimedRoot = parsed.value.projectPath;
+    const canonicalClaim =
+      claimedRoot === undefined ? undefined : await canonicalizeCodegraphPath(claimedRoot);
+    if (canonicalClaim !== expectedRoot) {
+      const detail =
+        claimedRoot === undefined
+          ? `codegraph status for ${ctx.workspace.root} omitted projectPath; refusing to use an unverified index`
+          : `codegraph status resolved ${claimedRoot} instead of workspace root ${expectedRoot}; refusing ancestor or foreign index evidence`;
+      return {
+        status: "ok",
+        value: uninitializedAt(expectedRoot),
+        ownership: {
+          ...(claimedRoot === undefined ? {} : { claimedRoot }),
+          detail,
+        },
+      };
+    }
+    if (parsed.value.initialized) {
+      const binding = await inspectCodegraphIndexBinding(ctx.workspace);
+      const acceptedAbsent = options.allowAbsentBinding === true && binding.status === "absent";
+      if (!acceptedAbsent && binding.status !== "local" && binding.status !== "managed") {
+        const detail =
+          binding.status === "refused"
+            ? `refusing index binding (${binding.reason}): ${binding.detail}`
+            : binding.status === "unavailable"
+              ? `cannot verify index binding: ${binding.detail}`
+              : `codegraph status reported initialized for ${ctx.workspace.root}, but ${binding.linkPath} is absent; refusing an unverified index`;
+        return {
+          status: "ok",
+          value: uninitializedAt(expectedRoot),
+          ownership: { detail },
+        };
+      }
+    }
+    const index = toIndexStatus(parsed.value, expectedRoot);
     observed = { ...observed, languages: [...index.languages] };
     return { status: "ok", value: index };
   }
@@ -323,6 +394,30 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       };
     }
     return { status: "ok" };
+  }
+
+  async function acquireIndexMutationLock(
+    ctx: RequestContext,
+    timeoutMs = 0,
+  ): Promise<
+    | { readonly status: "acquired"; release(): Promise<void> }
+    | { readonly status: "held" | "unavailable"; readonly detail: string }
+  > {
+    try {
+      const lock = await acquireCodegraphIndexLock(ctx.workspace, { timeoutMs });
+      if (lock.status === "acquired") {
+        return { status: "acquired", release: lock.release };
+      }
+      return {
+        status: "held",
+        detail: `the codegraph index lock for ${ctx.workspace.root} is held by another owner`,
+      };
+    } catch (error) {
+      return {
+        status: "unavailable",
+        detail: `the codegraph index lock for ${ctx.workspace.root} is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
   }
 
   /**
@@ -415,6 +510,125 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     return limits;
   }
 
+  function missingIndexDetail(ctx: RequestContext, ownership?: StatusOwnership): string {
+    if (ownership !== undefined) {
+      return `CodeGraph index is not initialized at ${ctx.workspace.root}: ${ownership.detail}`;
+    }
+    return `CodeGraph index is not initialized for ${ctx.workspace.root}; run codegraph init or enable lazy indexing`;
+  }
+
+  async function runExactInit(
+    ctx: RequestContext,
+  ): Promise<{ status: "ok"; index: IndexStatus } | { status: "blocked"; outcome: TerminalOutcome }> {
+    const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
+    if (init.status !== "ok") {
+      return { status: "blocked", outcome: init };
+    }
+    if (init.exitCode !== 0) {
+      return {
+        status: "blocked",
+        outcome: {
+          status: "backend-failure",
+          reason: "exit-failure",
+          detail: firstLine(init.stderr) || `codegraph init exited with ${String(init.exitCode)}`,
+        },
+      };
+    }
+    const rechecked = await readStatus(ctx);
+    if (rechecked.status !== "ok") {
+      return { status: "blocked", outcome: rechecked };
+    }
+    if (!rechecked.value.initialized) {
+      return {
+        status: "blocked",
+        outcome: missingIndex(
+          rechecked.ownership === undefined
+            ? `codegraph init did not initialize ${ctx.workspace.root}`
+            : missingIndexDetail(ctx, rechecked.ownership),
+        ),
+      };
+    }
+    return { status: "ok", index: rechecked.value };
+  }
+
+  /**
+   * Initializes the exact workspace root, binding a new index in the managed
+   * per-worktree store when possible. An existing local .codegraph directory is
+   * preserved; a foreign symlink/metadata mismatch is refused; an unavailable
+   * store falls back to a local index with an explicit limit.
+   */
+  function bindingRefusal(detail: string): TerminalOutcome {
+    return { status: "denied", reason: "unresolvable", detail };
+  }
+
+  function inspectionRefusal(
+    inspection: Awaited<ReturnType<typeof inspectCodegraphIndexBinding>>,
+  ): TerminalOutcome | undefined {
+    if (inspection.status === "refused" || inspection.status === "unavailable") {
+      return bindingRefusal(
+        `refusing index binding (${inspection.reason}): ${inspection.detail}`,
+      );
+    }
+    return undefined;
+  }
+
+  async function initializeExactIndex(
+    ctx: RequestContext,
+  ): Promise<
+    | { readonly status: "ok"; readonly index: IndexStatus; readonly limits: readonly string[] }
+    | { readonly status: "blocked"; readonly outcome: TerminalOutcome }
+  > {
+    const initialInspection = await inspectCodegraphIndexBinding(ctx.workspace);
+    const initialRefusal = inspectionRefusal(initialInspection);
+    if (initialRefusal !== undefined) {
+      return { status: "blocked", outcome: initialRefusal };
+    }
+
+    const result = await withManagedCodegraphIndex(ctx.workspace, {}, async () => await runExactInit(ctx));
+    if (result.status === "ok") {
+      if (result.value.status === "blocked") {
+        return result.value;
+      }
+      return { status: "ok", index: result.value.index, limits: [] };
+    }
+    if (result.status === "locked") {
+      return {
+        status: "blocked",
+        outcome: {
+          status: "backend-failure",
+          reason: "lease-held",
+          detail: result.detail,
+        },
+      };
+    }
+    if (result.status === "refused") {
+      return { status: "blocked", outcome: bindingRefusal(result.detail) };
+    }
+
+    const fallbackInspection = await inspectCodegraphIndexBinding(ctx.workspace);
+    const fallbackRefusal = inspectionRefusal(fallbackInspection);
+    if (fallbackRefusal !== undefined) {
+      return { status: "blocked", outcome: fallbackRefusal };
+    }
+    if (fallbackInspection.status === "managed") {
+      return {
+        status: "blocked",
+        outcome: bindingRefusal(
+          "refusing local fallback while a managed index binding exists and the store lock could not be acquired",
+        ),
+      };
+    }
+    const fallback = await runExactInit(ctx);
+    if (fallback.status === "blocked") {
+      return fallback;
+    }
+    return {
+      status: "ok",
+      index: fallback.index,
+      limits: [`managed-store-unavailable:${result.reason}`],
+    };
+  }
+
   /**
    * Creates the index when lazy indexing allows it, then syncs once when the index still
    * cannot answer. Both steps mutate the index, so they run under the workspace lease; a
@@ -432,9 +646,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     if (!initial.value.initialized && !allowLazyIndex) {
       return {
         status: "blocked",
-        outcome: missingIndex(
-          `CodeGraph index is not initialized for ${ctx.workspace.root}; run codegraph init or enable lazy indexing`,
-        ),
+        outcome: missingIndex(missingIndexDetail(ctx, initial.ownership)),
       };
     }
 
@@ -468,32 +680,13 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     const limits: string[] = [];
 
     if (!index.initialized) {
-      const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
-      if (init.status !== "ok") {
-        return { status: "blocked", outcome: init };
+      const initialized = await initializeExactIndex(ctx);
+      if (initialized.status === "blocked") {
+        return { status: "blocked", outcome: initialized.outcome };
       }
-      if (init.exitCode !== 0) {
-        return {
-          status: "blocked",
-          outcome: {
-            status: "backend-failure",
-            reason: "exit-failure",
-            detail: firstLine(init.stderr) || `codegraph init exited with ${String(init.exitCode)}`,
-          },
-        };
-      }
-      const rechecked = await readStatus(ctx);
-      if (rechecked.status !== "ok") {
-        return { status: "blocked", outcome: rechecked };
-      }
-      index = rechecked.value;
+      index = initialized.index;
       created = true;
-      if (!index.initialized) {
-        return {
-          status: "blocked",
-          outcome: missingIndex(`codegraph init did not initialize ${ctx.workspace.root}`),
-        };
-      }
+      limits.push(...initialized.limits);
     }
 
     if (!isUsable(index)) {
@@ -507,15 +700,31 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         if (lost !== undefined) {
           limits.push(`sync-skipped:${lost}`);
         } else {
-          const synced = await runSync(ctx);
-          if (synced.status !== "ok") {
-            limits.push(`sync-failed:${synced.status === "backend-failure" ? synced.reason : synced.status}`);
-          }
-          const rechecked = await readStatus(ctx);
-          if (rechecked.status === "ok") {
-            index = rechecked.value;
+          const locked = await acquireIndexMutationLock(ctx);
+          if (locked.status !== "acquired") {
+            limits.push(
+              `sync-skipped:${locked.status === "held" ? "index-lock-held" : "index-lock-unavailable"}`,
+            );
           } else {
-            limits.push(`status-unavailable:${rechecked.status}`);
+            try {
+              const inspection = await inspectCodegraphIndexBinding(ctx.workspace);
+              if (inspection.status !== "managed" && inspection.status !== "local") {
+                limits.push("sync-skipped:index-binding-refused");
+              } else {
+                const synced = await runSync(ctx);
+                if (synced.status !== "ok") {
+                  limits.push(`sync-failed:${synced.status === "backend-failure" ? synced.reason : synced.status}`);
+                }
+                const rechecked = await readStatus(ctx);
+                if (rechecked.status === "ok") {
+                  index = rechecked.value;
+                } else {
+                  limits.push(`status-unavailable:${rechecked.status}`);
+                }
+              }
+            } finally {
+              await locked.release();
+            }
           }
         }
       }
@@ -539,7 +748,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     },
 
     async open(ctx: RequestContext): Promise<ProviderOpenResult> {
-      const status = await readStatus(ctx);
+      const status = await readStatus(ctx, { allowAbsentBinding: true });
       if (status.status === "backend-failure" && status.reason === "missing-backend") {
         return { status: "unavailable", detail: status.detail };
       }
@@ -552,21 +761,25 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       const index = status.value;
       if (!index.initialized) {
         if (!allowLazyIndex) {
-          return { status: "missing", detail: `CodeGraph index is not initialized for ${ctx.workspace.root}` };
+          return { status: "missing", detail: missingIndexDetail(ctx, status.ownership) };
         }
         const warm = await withIndexLease(ctx, async (): Promise<ProviderOpenResult> => {
-          const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
-          if (init.status !== "ok") {
-            return { status: "failed", detail: `codegraph init: ${init.status}` };
+          const initialized = await initializeExactIndex(ctx);
+          if (initialized.status === "blocked") {
+            const outcome = initialized.outcome;
+            if (outcome.status === "backend-failure" && outcome.reason === "lease-held") {
+              return { status: "degraded", index, detail: outcome.detail };
+            }
+            return {
+              status:
+                outcome.status === "backend-failure" && outcome.reason === "missing-index" ? "missing" : "failed",
+              detail: terminalDetail(outcome),
+            };
           }
-          if (init.exitCode !== 0) {
-            return { status: "failed", detail: firstLine(init.stderr) || `codegraph init exited with ${String(init.exitCode)}` };
+          if (initialized.limits.length > 0) {
+            return { status: "degraded", index: initialized.index, detail: initialized.limits.join("; ") };
           }
-          const rechecked = await readStatus(ctx);
-          if (rechecked.status !== "ok") {
-            return { status: "failed", detail: `codegraph status after init: ${rechecked.status}` };
-          }
-          return { status: "ready", index: rechecked.value };
+          return { status: "ready", index: initialized.index };
         });
         if (warm.status === "skipped") {
           // Another owner is creating this index; report the state instead of racing it.
@@ -916,7 +1129,8 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     },
 
     async status(ctx: RequestContext): Promise<Outcome<IndexStatus>> {
-      return await readStatus(ctx);
+      const result = await readStatus(ctx);
+      return result.status === "ok" ? { status: "ok", value: result.value } : result;
     },
 
     async synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>> {
@@ -925,24 +1139,50 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         return before;
       }
       if (!before.value.initialized) {
-        return missingIndex(`CodeGraph index is not initialized for ${ctx.workspace.root}`);
+        return missingIndex(missingIndexDetail(ctx, before.ownership));
       }
       type SyncStep =
         | { readonly status: "ok"; readonly value: SyncResult }
         | { readonly status: "failed"; readonly outcome: TerminalOutcome };
       const synced = await withIndexLease(ctx, async (): Promise<SyncStep> => {
-        const run = await runSync(ctx);
-        if (run.status !== "ok") {
-          return { status: "failed", outcome: run };
+        const locked = await acquireIndexMutationLock(ctx);
+        if (locked.status !== "acquired") {
+          return {
+            status: "failed",
+            outcome: {
+              status: "backend-failure",
+              reason: "lease-held",
+              detail: locked.detail,
+            },
+          };
         }
-        const after = await readStatus(ctx);
-        if (after.status !== "ok") {
-          return { status: "failed", outcome: after };
+        try {
+          const inspection = await inspectCodegraphIndexBinding(ctx.workspace);
+          if (inspection.status !== "managed" && inspection.status !== "local") {
+            return {
+              status: "failed",
+              outcome: bindingRefusal(
+                inspection.status === "refused" || inspection.status === "unavailable"
+                  ? `refusing index binding (${inspection.reason}): ${inspection.detail}`
+                  : `refusing to sync ${ctx.workspace.root}: its .codegraph binding is absent`,
+              ),
+            };
+          }
+          const run = await runSync(ctx);
+          if (run.status !== "ok") {
+            return { status: "failed", outcome: run };
+          }
+          const after = await readStatus(ctx);
+          if (after.status !== "ok") {
+            return { status: "failed", outcome: after };
+          }
+          return {
+            status: "ok",
+            value: { pendingBefore: before.value.pendingChanges, pendingAfter: after.value.pendingChanges },
+          };
+        } finally {
+          await locked.release();
         }
-        return {
-          status: "ok",
-          value: { pendingBefore: before.value.pendingChanges, pendingAfter: after.value.pendingChanges },
-        };
       });
       if (synced.status === "skipped") {
         return leaseRefusal(ctx, synced.reason, before.value);

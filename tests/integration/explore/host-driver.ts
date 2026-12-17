@@ -44,6 +44,8 @@ export interface HostRunInput {
   config?: unknown;
   /** Replaces `PATH` for the host process and every child it starts. */
   pathOverride?: string;
+  /** Additional environment for the host process (for example an isolated managed store). */
+  env?: Readonly<Record<string, string>>;
 }
 
 export interface HostRun {
@@ -74,6 +76,7 @@ export async function runHost(input: HostRunInput): Promise<HostRun> {
     timeoutMs: HOST_TIMEOUT_MS,
     ...(input.config === undefined ? {} : { config: input.config }),
     env: {
+      ...(input.env ?? {}),
       [WIRING_ENV]: input.wiring ? "1" : "0",
       ...(input.pathOverride === undefined ? {} : { PATH: input.pathOverride }),
     },

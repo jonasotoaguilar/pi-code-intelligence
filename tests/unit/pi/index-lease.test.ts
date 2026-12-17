@@ -18,10 +18,15 @@ import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import { createFakeHost, emit, type FakeHost } from "./support.ts";
 
 const roots: string[] = [];
 const originalPath = process.env.PATH;
+const originalCodegraphStore = process.env[CODEGRAPH_STORE_ENV];
+const isolatedCodegraphStore = mkdtempSync(join(tmpdir(), "pi-ci-lease-store-"));
+roots.push(isolatedCodegraphStore);
+process.env[CODEGRAPH_STORE_ENV] = isolatedCodegraphStore;
 
 interface LeaseHarness {
   agentDir: string;
@@ -223,6 +228,11 @@ function duringInit(files: LeaseHarness): "no-store" | LeaseRow[] {
 
 after(() => {
   process.env.PATH = originalPath;
+  if (originalCodegraphStore === undefined) {
+    delete process.env[CODEGRAPH_STORE_ENV];
+  } else {
+    process.env[CODEGRAPH_STORE_ENV] = originalCodegraphStore;
+  }
   for (const root of roots) {
     rmSync(root, { recursive: true, force: true });
   }
