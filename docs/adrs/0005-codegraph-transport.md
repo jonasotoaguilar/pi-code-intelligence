@@ -2,7 +2,7 @@
 
 **Summary:** the CodeGraph CLI is the primary transport for `StructuralProvider`, JSON subcommands only; MCP and the programmatic API are rejected as primary.
 
-Status: accepted for SPIKE-02. Measured on the installed host: `codegraph` CLI 1.6.5 (global npm install), `@colbymchenry/codegraph` 1.6.7 from npm, `@modelcontextprotocol/sdk` 1.32.2, Node 26.8.1, Linux x64. Date: 2026-12-07.
+Status: accepted for SPIKE-02; updated 2026-12-17 after worktree isolation, CLI version gating and request-local status reuse. Measured on the installed host: `codegraph` CLI 1.6.5 (global npm install), `@colbymchenry/codegraph` 1.6.7 from npm, `@modelcontextprotocol/sdk` 1.32.2, Node 26.8.1, Linux x64. Date: 2026-12-07.
 
 ## Context
 
@@ -59,13 +59,31 @@ Measured 2026-12-16 on temp copies of six cached repositories (express, fastify,
 - **Accuracy.** 23/24 compared query sets matched exactly between CLI and in-process library (all search symbol/path/range matches on the common set, all callers and all impact sets on 6/6 repos); the sole difference was a top-5 ranking boundary in Hono `search2` under the 1.6.5/1.6.7 version skew.
 - **Daemon/MCP limitation.** Even with `CODEGRAPH_MCP_TOOLS` widened, every MCP tool returns prose markdown only: `content[0].type = "text"`, no `structuredContent`, no `isError`, not JSON-parseable. Default surface is one tool (`codegraph_explore`). It is warm-fast (search p50 2.2–27.3 ms after a 661.2–1384.9 ms cold call; attach/initialize 225.1–429.0 ms) but requires a detached daemon with socket/pid/log/watcher lifecycle (default 300 s idle) and left `daemon.log` behind in every repo copy; it still cannot replace structured JSON evidence.
 - **Provider impact defects fixed.** CLI 1.6.5 prints top-level `impact.affected` entries without `id` (the id is in nested `definitions[].affected`), which made `ImpactPayloadSchema` reject every affected payload as `invalid-response`; the provider now normalizes only the missing top-level id (matching the nested id when present, otherwise a deterministic fallback) and keeps strict schema validation for all other fields. CLI 1.6.5 also has no `-l` option on `impact`, so the provider no longer passes it and applies `limit` locally, reporting `impact-truncated` when the cap cuts entries.
-- **Packaging decision remains pending owner review.** The existing decision and CLI fallback stay unchanged; adoption of an optional in-process library worker is a deliberate packaging decision (298 MiB per platform, native/WASM payload, Node floor, CJS default-only interop and version lock-step with the index), not part of this note. The daemon/MCP path remains rejected as primary because it returns prose only.
+- **Packaging decision (updated 2026-12-17): optional worker deferred.** The existing CLI decision and fallback stay unchanged. Adoption of an optional in-process library worker is not part of this change: it would add a 298 MiB per-platform native/WASM bundle, higher process memory, an experimental `node:sqlite` floor, CJS default-only interop and version lock-step with the index. The follow-up below records the status-reuse work already done and the task-level evidence still needed before revisiting the worker. The daemon/MCP path remains rejected as primary because it returns prose only.
+
+## 2026-12-17 implementation update — worktree ownership, version gate and request-local status
+
+The CLI remains the primary/default transport; no new engine or runtime dependency was added. Three provider-layer changes were implemented and independently verified against the support boundaries above:
+
+- **Per-worktree ownership and managed storage (T1).** Every sibling or nested linked worktree is checked against its exact canonical root and live `.codegraph` binding, never an ancestor's index. New lazy-init indexes can live in a central managed store keyed by repository identity plus worktree root, with per-key locks, SQLite-serialized stale-lock claim transitions, identity metadata and conservative manual GC. Existing real local index directories stay local; foreign or replaced links are refused. This is isolation and lifecycle handling, not database deduplication or a measured disk/time saving. The protocol assumes a local POSIX-like filesystem and cooperating current-protocol writers; mixed-version writers and nonlocal filesystems were not tested.
+- **Running-CLI version gate (T2).** `MIN_CODEGRAPH_VERSION=1.6.5`, with `1.6.7` preferred/tested without raising the floor. Compatibility uses `status --json` `version` (running CLI), never `index.builtWithVersion`; `open`/doctor fall back to `--version` only when status omits a version. Old, invalid or unknown running versions cannot authorize `init`/`sync` and produce typed outcomes with found/minimum/upgrade guidance while native text/filesystem fallback remains usable. Doctor, open results and benchmark preparation report CLI/index compatibility diagnostics where available. The installed CLI in this slice was 1.6.7; 1.6.5 floor behavior is fixture/contract-tested, not a second installed binary.
+- **Request-local status reuse (T3).** A warm `open → search → relationships → impact` chain reuses one validated ready, version-bearing status instead of probing before each step. State is scoped to the logical request (signal plus workspace/session/branch/call scope), never shared across fresh requests or stored globally. Reuse rechecks live `.codegraph` binding identity, workspace source-metadata freshness and the provider mutation epoch; init/sync invalidate before and after the operation, and overlapping probes have monotonic publication ordering. Non-ready, failed, unparseable, unversioned and query-only unknown paths still take fresh-probe/S3 behavior. Source/binding freshness scans add cost and are included in the measured `open` times. No graph query/result cache, TTL or daemon was introduced.
+
+Measured provider-chain comparison on pinned Fastify, Hono and Vitest repositories (CLI 1.6.7, same baseline `29f5d6d` vs candidate `1313bdb`, interleaved 5-sample order, parity unchanged 5/5 per repo, index digests unchanged; details in `benchmarks/engine-probe/PROBE.md` §7 and `provider-chain-report.json`):
+
+| Repo | Baseline p50 | Candidate p50 | Status spawns | Total spawns |
+| --- | ---: | ---: | ---: | ---: |
+| fastify | 4491.96 ms | 2080.61 ms | 20 → 5 | 35 → 20 |
+| hono | 4952.81 ms | 2367.82 ms | 20 → 5 | 35 → 20 |
+| vitest | 8142.37 ms | 3208.60 ms | 20 → 5 | 35 → 20 |
+
+These are provider-chain microbenchmark results, not evidence of fewer agent turns, tokens or task passes. An optional persistent in-process CodeGraph library worker would address the remaining per-operation spawn cost (T11 measured warm library queries at sub-40 ms and 23/24 exact compared query sets, vs a 298 MiB per-platform package and up to 1203 MiB max RSS), but it is deferred: the CLI chain already removed repeated status spawns with no new dependency, and no task-level benchmark shows that remaining structural-query latency is decisive. Revisit it only as an explicit opt-in worker with a CLI fallback if such task-level evidence identifies that bottleneck.
 
 ## Freshness
 
 `query` alone cannot be trusted: it serves deleted and renamed symbols and old paths silently. Before a graph query that will produce evidence:
 
-1. `status --json` (one call, ~176 ms). Treat the index as usable only when `initialized` is true, `index.state` is `complete`, `rebuildInProgress` is false and `pendingChanges` is 0/0/0.
+1. `status --json` (one call, ~176 ms). Treat the index as usable only when `initialized` is true, `index.state` is `complete`, `rebuildInProgress` is false and `pendingChanges` is 0/0/0. Within one logical request, a validated ready version-bearing snapshot may be reused only after live binding/source freshness checks and mutation-epoch validation; fresh requests and non-ready/unknown-version paths still make a fresh status call as described above.
 2. If any of those is false, run `sync <root>` within the request deadline, re-read `status --json` once, and use the second answer. A `sync` that fails, times out or leaves pending changes marks the evidence `freshness: "stale"` and adds a limit; it never blocks the answer.
 3. Stale `rebuild.pid`/`writer.pid` from a cancelled `index` look like a rebuild in progress. Since the pid may be dead, treat "rebuild in progress" as staleness, not as an error: `sync`/`index` recovers, and the next index clears the markers.
 4. Independently of the index, verify every returned range against the current bytes on disk (existence, line count, content hash) before it becomes a `SourceRef`; a mismatch downgrades that hit to stale and is re-resolved or dropped.
@@ -78,7 +96,7 @@ Measured 2026-12-16 on temp copies of six cached repositories (express, fastify,
 - Output contracts must be pinned by tests. The JSON shapes we depend on are asserted in `tests/integration/codegraph/` and a shape change fails those tests instead of silently degrading evidence.
 - Versions matter: the CLI writes an index with `builtWithVersion`; `status --json` exposes `reindexRecommended`, so a version skew can be surfaced instead of guessed. `isIndexStale()` from the API layer was observed true even on a clean open, so it is not used for that judgement.
 - No `consistentSnapshot` capability: neither the API reference nor the CLI help documents a snapshot or export, so seeding or sharing an index between worktrees is unsupported; each worktree indexes its own root.
-- Root selection is explicit: we always pass an absolute path (`-p` for query-family commands, positional for `status`/`sync`/`index`/`init`) and set the child cwd to the workspace root, because the two families accept paths differently.
+- Root selection is explicit: we always pass an absolute path (`-p` for query-family commands, positional for `status`/`sync`/`index`/`init`) and set the child cwd to the workspace root, because the two families accept paths differently. Linked worktrees verify both the CLI `projectPath` and live `.codegraph` binding against their exact canonical root; managed storage is configured as described in [TECHNICAL_SPEC §5](../TECHNICAL_SPEC.md).
 
 ## StructuralProvider mapping
 
