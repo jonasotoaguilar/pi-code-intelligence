@@ -8,18 +8,66 @@
  */
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  mkdtempSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
 
 import {
   commandResult,
-  contextFor,
+  contextFor as unitContextFor,
   makeTempTree,
   record,
   scriptedRunner,
   sha256Hex,
+  type ContextOptions,
   type ScriptedRunner,
 } from "../workspace/support.ts";
 import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
+import {
+  CODEGRAPH_STORE_ENV,
+  acquireCodegraphIndexLock,
+  bindManagedCodegraphIndex,
+} from "../../../lib/workspace/codegraph-store.ts";
+
+const providerStoreRoot = mkdtempSync(join(tmpdir(), "pi-cg-provider-store-"));
+const previousProviderStore = process.env[CODEGRAPH_STORE_ENV];
+process.env[CODEGRAPH_STORE_ENV] = providerStoreRoot;
+after(() => {
+  if (previousProviderStore === undefined) {
+    delete process.env[CODEGRAPH_STORE_ENV];
+  } else {
+    process.env[CODEGRAPH_STORE_ENV] = previousProviderStore;
+  }
+  rmSync(providerStoreRoot, { recursive: true, force: true });
+});
+
+let statusProjectPath = "/tmp/project";
+function contextFor(root: string, options: ContextOptions = {}) {
+  statusProjectPath = root;
+  const indexPath = join(root, ".codegraph");
+  let entry;
+  try {
+    entry = lstatSync(indexPath);
+  } catch {
+    entry = undefined;
+  }
+  if (entry === undefined) {
+    mkdirSync(indexPath, { recursive: true });
+  }
+  return unitContextFor(root, options);
+}
 
 const FORMAT = `export class Format {
   static Price(cents: number): string {
@@ -68,11 +116,11 @@ interface StatusInit {
   parseErrors?: number;
 }
 
-function statusPayload(init: StatusInit = {}): string {
+function statusPayload(init: StatusInit = {}, projectPath: string | null = statusProjectPath): string {
   return JSON.stringify({
     initialized: init.initialized ?? true,
     version: "1.6.5",
-    projectPath: "/tmp/project",
+    ...(projectPath === null ? {} : { projectPath }),
     lastIndexed: "2026-01-01T00:00:00.000Z",
     fileCount: 1,
     nodeCount: 2,
@@ -809,6 +857,294 @@ test("a timed-out status call reports the deadline it hit", async () => {
     assert.ok(outcome.status === "timeout");
     assert.equal(outcome.deadlineMs, 400);
     assert.ok(verbOf(runner, 0) === "status");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an ancestor projectPath is rejected as uninitialized at this root and never queries", async () => {
+  const parent = makeTempTree();
+  try {
+    const child = join(parent.root, "nested-worktree");
+    mkdirSync(join(child, "src"), { recursive: true });
+    writeFileSync(join(child, "src/format.ts"), FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: true }, parent.root) }),
+      query: () => {
+        throw new Error("a mismatched ancestor index must never be queried");
+      },
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(child), { term: "report" });
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "missing-index");
+    assert.match(outcome.detail, /not initialized|workspace root|ancestor/i);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+
+    const status = await provider.status(contextFor(child));
+    assert.equal(status.status, "ok");
+    assert.ok(status.status === "ok");
+    assert.equal(status.value.initialized, false);
+    assert.equal(status.value.state, "missing");
+    assert.equal(status.value.root, realpathSync(child));
+
+    const opened = await provider.open(contextFor(child));
+    assert.equal(opened.status, "missing");
+    assert.match(opened.detail, /not initialized|workspace root|ancestor/i);
+  } finally {
+    parent.cleanup();
+  }
+});
+
+test("a status payload without projectPath is rejected instead of trusted", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: true }, null) }),
+      query: () => {
+        throw new Error("an unverified index must never be queried");
+      },
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "missing-index");
+    assert.match(outcome.detail, /projectPath|workspace root|unverified/i);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("lazy initialization rejects ancestor status, initializes the exact root and uses the managed store", async () => {
+  const parent = makeTempTree();
+  try {
+    const child = join(parent.root, "nested-worktree");
+    mkdirSync(join(child, "src"), { recursive: true });
+    writeFileSync(join(child, "src/format.ts"), FORMAT);
+    let initialized = false;
+    let projectPath = parent.root;
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized }, projectPath) }),
+      init: () => {
+        initialized = true;
+        projectPath = child;
+        return commandResult({ stdout: "" });
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true });
+    const outcome = await provider.search(unitContextFor(child), { term: "report" });
+
+    assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "init", "status", "query"]);
+    assert.deepEqual(runner.calls[1]?.request.args, ["init", "-y", child]);
+    const link = join(child, ".codegraph");
+    assert.equal(lstatSync(link).isSymbolicLink(), true, "the nested worktree index is a managed symlink");
+    assert.ok(readlinkSync(link).startsWith(providerStoreRoot), "the symlink targets the temp managed store");
+    assert.equal(existsSync(join(child, ".codegraph")), true);
+  } finally {
+    parent.cleanup();
+  }
+});
+
+test("a refused foreign .codegraph symlink is reported without initializing or replacing it", async () => {
+  const tree = makeTempTree();
+  const foreign = makeTempTree("pi-cg-foreign-provider-");
+  try {
+    tree.write("src/format.ts", FORMAT);
+    mkdirSync(join(foreign.root, "kept"), { recursive: true });
+    writeFileSync(join(foreign.root, "kept", "sentinel"), "keep");
+    symlinkSync(foreign.root, join(tree.root, ".codegraph"), "dir");
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: false }) }),
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "denied");
+    assert.ok(outcome.status === "denied");
+    assert.match(outcome.detail, /refus|symlink/i);
+    assert.equal(readlinkSync(join(tree.root, ".codegraph")), foreign.root);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+  } finally {
+    tree.cleanup();
+    foreign.cleanup();
+  }
+});
+
+test("an unavailable managed store falls back to a local index and reports the limit", async () => {
+  const parent = makeTempTree();
+  const previous = process.env[CODEGRAPH_STORE_ENV];
+  try {
+    const child = join(parent.root, "workspace");
+    mkdirSync(join(child, "src"), { recursive: true });
+    writeFileSync(join(child, "src/format.ts"), FORMAT);
+    const blockedStore = join(parent.root, "store-is-a-file");
+    writeFileSync(blockedStore, "not a directory");
+    process.env[CODEGRAPH_STORE_ENV] = blockedStore;
+    let initialized = false;
+    let projectPath = child;
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized }, projectPath) }),
+      init: () => {
+        initialized = true;
+        mkdirSync(join(child, ".codegraph"), { recursive: true });
+        writeFileSync(join(child, ".codegraph", "codegraph.db"), "");
+        return commandResult({ stdout: "" });
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true });
+    const outcome = await provider.search(contextFor(child), { term: "report" });
+
+    assert.equal(outcome.status, "partial", JSON.stringify(outcome));
+    assert.ok(outcome.status === "partial");
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("managed-store-unavailable:")));
+    assert.equal(lstatSync(join(child, ".codegraph")).isDirectory(), true, "fallback keeps a local .codegraph directory");
+    assert.equal(lstatSync(join(child, ".codegraph")).isSymbolicLink(), false);
+    assert.equal(projectPath, child);
+  } finally {
+    if (previous === undefined) {
+      delete process.env[CODEGRAPH_STORE_ENV];
+    } else {
+      process.env[CODEGRAPH_STORE_ENV] = previous;
+    }
+    parent.cleanup();
+  }
+});
+
+test("exact projectPath cannot hide a foreign managed index binding on read or synchronize", async () => {
+  const parent = makeTempTree("pi-cg-exact-foreign-");
+  try {
+    const a = join(parent.root, "a");
+    const b = join(parent.root, "b");
+    mkdirSync(join(a, "src"), { recursive: true });
+    mkdirSync(join(b, "src"), { recursive: true });
+    writeFileSync(join(a, "src/format.ts"), FORMAT);
+    writeFileSync(join(b, "src/format.ts"), FORMAT.replace("report", "localOnly"));
+    const bound = await bindManagedCodegraphIndex({ root: a }, { storeRoot: providerStoreRoot });
+    assert.equal(bound.status, "managed");
+    symlinkSync(join(a, ".codegraph"), join(b, ".codegraph"), "dir");
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: true }, b) }),
+      query: () => {
+        throw new Error("a foreign index binding must never be queried");
+      },
+      sync: () => {
+        throw new Error("a foreign index binding must never be synced");
+      },
+      init: () => {
+        throw new Error("a foreign index binding must never be initialized");
+      },
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true, syncBeforeQuery: false });
+    const read = await provider.search(contextFor(b), { term: "report" });
+    assert.ok(!["ok", "partial", "stale"].includes(read.status), JSON.stringify(read));
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+
+    const sync = await provider.synchronize(contextFor(b));
+    assert.notEqual(sync.status, "ok");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "status"]);
+  } finally {
+    parent.cleanup();
+  }
+});
+
+test("an unavailable store refuses a dangling .codegraph link before any local fallback init", async () => {
+  const parent = makeTempTree("pi-cg-dangling-fallback-");
+  const previous = process.env[CODEGRAPH_STORE_ENV];
+  try {
+    const root = join(parent.root, "workspace");
+    const blocked = join(parent.root, "blocked");
+    const destination = join(parent.root, "missing-target");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(blocked, "not a directory");
+    symlinkSync(destination, join(root, ".codegraph"), "dir");
+    process.env[CODEGRAPH_STORE_ENV] = blocked;
+    const calls: string[] = [];
+    const runner = scriptedRunner((_command, request) => {
+      const verb = request.args[0] ?? "";
+      calls.push(verb);
+      return commandResult({ stdout: statusPayload({ initialized: false }, root) });
+    });
+    const blockedBefore = readFileSync(blocked, "utf8");
+    const outcome = await createCodegraphProvider({ runner, allowLazyIndex: true }).open(unitContextFor(root));
+    assert.equal(outcome.status, "failed", JSON.stringify(outcome));
+    assert.deepEqual(calls, ["status"]);
+    assert.equal(readlinkSync(join(root, ".codegraph")), destination);
+    assert.equal(readFileSync(blocked, "utf8"), blockedBefore);
+  } finally {
+    if (previous === undefined) {
+      delete process.env[CODEGRAPH_STORE_ENV];
+    } else {
+      process.env[CODEGRAPH_STORE_ENV] = previous;
+    }
+    parent.cleanup();
+  }
+});
+
+test("synchronize refuses to run while the per-key managed store lock is held", async () => {
+  const tree = makeTempTree("pi-cg-sync-lock-");
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const context = unitContextFor(tree.root);
+    const bound = await bindManagedCodegraphIndex(context.workspace, { storeRoot: providerStoreRoot });
+    assert.equal(bound.status, "managed");
+    const lock = await acquireCodegraphIndexLock(context.workspace, { storeRoot: providerStoreRoot });
+    assert.equal(lock.status, "acquired");
+    try {
+      const calls: string[] = [];
+      const runner = scriptedRunner((_command, request) => {
+        const verb = request.args[0] ?? "";
+        calls.push(verb);
+        return commandResult({ stdout: statusPayload({ initialized: true }, tree.root) });
+      });
+      const outcome = await createCodegraphProvider({ runner }).synchronize(context);
+      assert.notEqual(outcome.status, "ok");
+      assert.deepEqual(calls, ["status"]);
+    } finally {
+      if (lock.status === "acquired") await lock.release();
+    }
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("auto-sync skips the sync mutation while the per-key managed store lock is held", async () => {
+  const tree = makeTempTree("pi-cg-auto-sync-lock-");
+  try {
+    tree.write("src/format.ts", FORMAT);
+    mkdirSync(join(tree.root, ".codegraph"), { recursive: true });
+    const context = contextFor(tree.root);
+    const lock = await acquireCodegraphIndexLock(context.workspace, { storeRoot: providerStoreRoot });
+    assert.equal(lock.status, "acquired");
+    try {
+      const calls: string[] = [];
+      const runner = scriptedRunner((_command, request) => {
+        const verb = request.args[0] ?? "";
+        calls.push(verb);
+        if (verb === "status") {
+          return commandResult({
+            stdout: statusPayload(
+              { initialized: true, pending: { added: 0, modified: 1, removed: 0 } },
+              tree.root,
+            ),
+          });
+        }
+        if (verb === "query") return commandResult({ stdout: "[]" });
+        throw new Error(`unexpected mutation while lock is held: ${verb}`);
+      });
+      const outcome = await createCodegraphProvider({ runner }).search(context, { term: "report" });
+      assert.equal(calls.includes("sync"), false, "no sync process may run under a held key lock");
+      assert.ok(
+        outcome.status === "partial" && outcome.limits.some((limit) => limit.startsWith("sync-skipped:")),
+        JSON.stringify(outcome),
+      );
+    } finally {
+      if (lock.status === "acquired") await lock.release();
+    }
   } finally {
     tree.cleanup();
   }

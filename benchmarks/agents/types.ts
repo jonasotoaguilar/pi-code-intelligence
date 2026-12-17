@@ -57,6 +57,16 @@ export interface IndexPreparation {
   readonly ms: number;
   /** Why no usable index was created; absent when preparation succeeded. */
   readonly failure?: string;
+  /** Running CLI version observed from `status --json`; absent when unavailable. */
+  readonly cliVersion?: string;
+  /** Minimum supported CodeGraph CLI version. */
+  readonly minimumVersion?: string;
+  /** Preferred/tested CodeGraph CLI version. */
+  readonly testedVersion?: string;
+  /** Index builder version reported by status, when an index is available. */
+  readonly builtWithVersion?: string;
+  /** Whether status recommends rebuilding the index; informative only. */
+  readonly reindexRecommended?: boolean;
 }
 
 /** The three gate-slice features. Each arm turns on exactly the ones it measures. */

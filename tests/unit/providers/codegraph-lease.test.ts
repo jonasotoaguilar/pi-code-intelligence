@@ -8,7 +8,10 @@
  */
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
 
 import type { StorageScope, WorkspaceLeaseRepository } from "../../../contracts/ports.ts";
 import { createCodegraphProvider, type CodegraphProviderOptions } from "../../../lib/providers/codegraph.ts";
@@ -22,11 +25,41 @@ import {
 } from "../storage/support.ts";
 import {
   commandResult,
-  contextFor,
+  contextFor as unitContextFor,
   makeTempTree,
   scriptedRunner,
+  type ContextOptions,
   type ScriptedRunner,
 } from "../workspace/support.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
+
+const leaseStoreRoot = mkdtempSync(join(tmpdir(), "pi-cg-lease-store-"));
+const previousLeaseStore = process.env[CODEGRAPH_STORE_ENV];
+process.env[CODEGRAPH_STORE_ENV] = leaseStoreRoot;
+after(() => {
+  if (previousLeaseStore === undefined) {
+    delete process.env[CODEGRAPH_STORE_ENV];
+  } else {
+    process.env[CODEGRAPH_STORE_ENV] = previousLeaseStore;
+  }
+  rmSync(leaseStoreRoot, { recursive: true, force: true });
+});
+
+let statusProjectPath = "/tmp/project";
+function contextFor(root: string, options: ContextOptions = {}) {
+  statusProjectPath = root;
+  const indexPath = join(root, ".codegraph");
+  let entry;
+  try {
+    entry = lstatSync(indexPath);
+  } catch {
+    entry = undefined;
+  }
+  if (entry === undefined) {
+    mkdirSync(indexPath, { recursive: true });
+  }
+  return unitContextFor(root, options);
+}
 
 const FORMAT = `export function report(cents: number): string {
   return (cents / 100).toFixed(2);
@@ -48,7 +81,7 @@ function statusPayload(init: StatusInit = {}): string {
   return JSON.stringify({
     initialized: init.initialized ?? true,
     version: "1.6.5",
-    projectPath: "/tmp/project",
+    projectPath: statusProjectPath,
     lastIndexed: "2026-01-01T00:00:00.000Z",
     fileCount: 1,
     nodeCount: 2,

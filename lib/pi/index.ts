@@ -474,19 +474,54 @@ async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
       deadlineMs: DOCTOR_STATUS_TIMEOUT_MS,
       signal: controller.signal,
     });
+    const versionFields = {
+      ...(opened.cliVersion === undefined ? {} : { cliVersion: opened.cliVersion }),
+      ...(opened.minimumVersion === undefined ? {} : { minimumVersion: opened.minimumVersion }),
+      ...(opened.testedVersion === undefined ? {} : { testedVersion: opened.testedVersion }),
+      ...(opened.indexVersion === undefined ? {} : { indexVersion: opened.indexVersion }),
+      ...(opened.reindexRecommended === undefined ? {} : { reindexRecommended: opened.reindexRecommended }),
+    };
     switch (opened.status) {
       case "ready":
-        return { enabled, provider: { status: "ready", indexState: opened.index.state } };
+        return {
+          enabled,
+          provider: {
+            status: "ready",
+            indexState: opened.index.state,
+            ...versionFields,
+            ...(opened.index.indexVersion === undefined ? {} : { indexVersion: opened.index.indexVersion }),
+            reindexRecommended: opened.index.reindexRecommended,
+          },
+        };
       case "dirty":
-        return { enabled, provider: { status: "dirty", indexState: opened.index.state } };
+        return {
+          enabled,
+          provider: {
+            status: "dirty",
+            indexState: opened.index.state,
+            ...versionFields,
+            ...(opened.index.indexVersion === undefined ? {} : { indexVersion: opened.index.indexVersion }),
+            reindexRecommended: opened.index.reindexRecommended,
+          },
+        };
       case "degraded":
-        return { enabled, provider: { status: "degraded", detail: opened.detail, indexState: opened.index.state } };
+        return {
+          enabled,
+          provider: {
+            status: "degraded",
+            detail: opened.detail,
+            indexState: opened.index.state,
+            ...versionFields,
+            ...(opened.index.indexVersion === undefined ? {} : { indexVersion: opened.index.indexVersion }),
+            reindexRecommended: opened.index.reindexRecommended,
+          },
+        };
       case "missing":
-        return { enabled, provider: { status: "missing", indexState: "missing" } };
+        return { enabled, provider: { status: "missing", indexState: "missing", ...versionFields } };
       case "unavailable":
-        return { enabled, provider: { status: "unavailable", detail: opened.detail } };
+        return { enabled, provider: { status: "unavailable", detail: opened.detail, ...versionFields } };
       case "failed":
-        return { enabled, provider: { status: "failed", detail: opened.detail } };
+        return { enabled, provider: { status: "failed", detail: opened.detail, ...versionFields } };
     }
   } finally {
     await provider.close();

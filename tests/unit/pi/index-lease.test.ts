@@ -18,10 +18,15 @@ import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import { createFakeHost, emit, type FakeHost } from "./support.ts";
 
 const roots: string[] = [];
 const originalPath = process.env.PATH;
+const originalCodegraphStore = process.env[CODEGRAPH_STORE_ENV];
+const isolatedCodegraphStore = mkdtempSync(join(tmpdir(), "pi-ci-lease-store-"));
+roots.push(isolatedCodegraphStore);
+process.env[CODEGRAPH_STORE_ENV] = isolatedCodegraphStore;
 
 interface LeaseHarness {
   agentDir: string;
@@ -61,7 +66,7 @@ verb="$1"
 case "$verb" in
   status)
     if [ -f '${files.markerPath}' ]; then initialized=true; else initialized=false; fi
-    printf '{"initialized":%s,"version":"lease-fixture","projectPath":"${files.cwd}","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"lease-fixture","state":"complete","reindexRecommended":false,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$initialized"
+    printf '{"initialized":%s,"version":"1.6.5","projectPath":"${files.cwd}","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":false,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$initialized"
     ;;
   init)
     node --no-warnings '${snapshotPath}' '${files.databasePath}' '${files.duringPath}'
@@ -223,6 +228,11 @@ function duringInit(files: LeaseHarness): "no-store" | LeaseRow[] {
 
 after(() => {
   process.env.PATH = originalPath;
+  if (originalCodegraphStore === undefined) {
+    delete process.env[CODEGRAPH_STORE_ENV];
+  } else {
+    process.env[CODEGRAPH_STORE_ENV] = originalCodegraphStore;
+  }
   for (const root of roots) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -313,6 +323,10 @@ describe("workspace lease wiring", () => {
     await handler("doctor", files.ctx as never);
 
     assert.match(files.notifications.at(-1) ?? "", /explore: on \(codegraph: ready/);
+    assert.match(
+      files.notifications.at(-1) ?? "",
+      /^explore: on \(codegraph: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: no\)$/m,
+    );
     assert.deepEqual(leaseRows(files.databasePath), [], "a read-only probe takes no lease");
   });
 });

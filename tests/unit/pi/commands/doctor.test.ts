@@ -276,6 +276,73 @@ test("an unavailable or uninitialized provider is named with its reason", () => 
   );
 });
 
+test("formatDoctorReport reports running CLI, minimum/tested and index build diagnostics", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: {
+      enabled: true,
+      provider: {
+        status: "ready",
+        indexState: "ready",
+        cliVersion: "1.6.5",
+        minimumVersion: "1.6.5",
+        testedVersion: "1.6.7",
+        indexVersion: "1.6.5",
+        reindexRecommended: true,
+      },
+    },
+  });
+  assert.match(
+    report,
+    /^explore: on \(codegraph: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: yes\)$/m,
+  );
+});
+
+test("an old CLI is reported with found version, minimum and upgrade guidance", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: {
+      enabled: true,
+      provider: {
+        status: "unavailable",
+        detail: "CodeGraph CLI 1.6.4 is below the required minimum 1.6.5; run `codegraph upgrade`",
+        cliVersion: "1.6.4",
+        minimumVersion: "1.6.5",
+        testedVersion: "1.6.7",
+      },
+    },
+  });
+  assert.match(
+    report,
+    /^explore: on \(codegraph: unavailable; cli: 1\.6\.4 \(min 1\.6\.5, tested 1\.6\.7\) — CodeGraph CLI 1\.6\.4 .*codegraph upgrade.*\)$/m,
+  );
+});
+
+test("a missing CLI stays unavailable and still reports minimum/tested hints", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: {
+      enabled: true,
+      provider: {
+        status: "unavailable",
+        detail: "codegraph is not installed on PATH",
+        minimumVersion: "1.6.5",
+        testedVersion: "1.6.7",
+      },
+    },
+  });
+  assert.match(
+    report,
+    /^explore: on \(codegraph: unavailable; cli: unavailable \(min 1\.6\.5, tested 1\.6\.7\) — codegraph is not installed on PATH\)$/m,
+  );
+});
+
 test("the doctor command reports live explore state alongside the store", async () => {
   const { registered, host } = captureHost();
   const { messages, ctx } = captureUi();

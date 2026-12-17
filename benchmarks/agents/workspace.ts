@@ -4,7 +4,16 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import Value from "typebox/value";
+
 import { createCommandRunner, inheritedEnv } from "../../lib/providers/exec.ts";
+import { StatusPayloadSchema } from "../../lib/providers/codegraph-payloads.ts";
+import {
+  checkCodegraphVersion,
+  MIN_CODEGRAPH_VERSION,
+  TESTED_CODEGRAPH_VERSION,
+} from "../../lib/providers/codegraph-version.ts";
+import { canonicalizeCodegraphPathSync } from "../../lib/workspace/codegraph-store.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
 import { materializeNonCodeFixture } from "./corpus/non-code/workspace.ts";
 import { materializeAutotestFixture } from "./corpus/autotest/workspace.ts";
@@ -254,10 +263,13 @@ function reason(result: { readonly stderr: string; readonly stdout: string }): s
 /**
  * Builds the CodeGraph index an arm's tools answer from, inside a fresh cell worktree.
  *
- * One `codegraph init -y` runs with the worktree as cwd, an argument array (never a shell string),
- * a hard timeout, stdin closed and the telemetry opt-out, so an init cannot prompt, hang or write
- * anything home. `HOME` and `TMPDIR` point at a fresh directory inside the OS temp directory that
- * is removed afterwards, so the CLI never reads or writes the user's real home.
+ * Before any mutation, `status --json` verifies both the exact worktree root and the running
+ * CLI version: an ancestor index is never reused, and an old, unparseable or missing running
+ * version fails with the found/required/upgrade guidance instead of initializing. `init -y`
+ * then runs with the worktree as cwd, an argument array (never a shell string), a hard timeout,
+ * stdin closed and the telemetry opt-out, so an init cannot prompt, hang or write anything home.
+ * `HOME` and `TMPDIR` point at a fresh directory inside the OS temp directory that is removed
+ * afterwards, so the CLI never reads or writes the user's real home.
  *
  * The worktree must be a copy this module created: `assertTempPath` refuses any other path, so the
  * committed fixture and every other project's `.codegraph` directory are never indexed. Failure is
@@ -271,6 +283,20 @@ export async function prepareCodegraphIndex(
   assertTempPath(worktree);
   const home = mkdtempSync(join(tmpdir(), INDEX_PREP_HOME_PREFIX));
   assertTempPath(home);
+  const timeoutMs = options.timeoutMs ?? INDEX_PREP_TIMEOUT_MS;
+  let ms = 0;
+  let cliVersion: string | undefined;
+  let builtWithVersion: string | undefined;
+  let reindexRecommended: boolean | undefined;
+  const diagnostics = () => ({
+    minimumVersion: MIN_CODEGRAPH_VERSION,
+    testedVersion: TESTED_CODEGRAPH_VERSION,
+    ...(cliVersion === undefined ? {} : { cliVersion }),
+    ...(builtWithVersion === undefined ? {} : { builtWithVersion }),
+    ...(reindexRecommended === undefined ? {} : { reindexRecommended }),
+  });
+  const failure = (message: string): IndexPreparation => ({ ms, failure: message, ...diagnostics() });
+
   try {
     const env = {
       ...inheritedEnv(),
@@ -280,36 +306,130 @@ export async function prepareCodegraphIndex(
       NO_COLOR: "1",
       LC_ALL: "C",
     };
-    const result = await createCommandRunner({ baseEnv: env }).run(CODEGRAPH_CLI, {
-      args: [...CODEGRAPH_INIT_ARGS],
-      cwd: worktree,
-      timeoutMs: options.timeoutMs ?? INDEX_PREP_TIMEOUT_MS,
-      maxOutputBytes: INDEX_PREP_MAX_OUTPUT_BYTES,
-    });
-    const ms = Math.max(0, Math.round(result.durationMs));
-    if (result.spawnErrorCode === "ENOENT") {
-      return { ms, failure: `\`${CODEGRAPH_CLI}\` is not installed or not on PATH` };
+    const runner = createCommandRunner({ baseEnv: env });
+    type Step =
+      | { readonly ok: true; readonly result: Awaited<ReturnType<typeof runner.run>> }
+      | { readonly ok: false; readonly failure: string };
+    const run = async (args: readonly string[], verb: string): Promise<Step> => {
+      const result = await runner.run(CODEGRAPH_CLI, {
+        args,
+        cwd: worktree,
+        timeoutMs,
+        maxOutputBytes: INDEX_PREP_MAX_OUTPUT_BYTES,
+      });
+      ms += Math.max(0, Math.round(result.durationMs));
+      if (result.spawnErrorCode === "ENOENT") {
+        return { ok: false, failure: `\`${CODEGRAPH_CLI}\` is not installed or not on PATH` };
+      }
+      if (result.spawnErrorCode !== undefined) {
+        return {
+          ok: false,
+          failure: `\`${CODEGRAPH_CLI}\` could not be started (${result.spawnErrorCode})`,
+        };
+      }
+      if (result.timedOut) {
+        return {
+          ok: false,
+          failure: `\`${CODEGRAPH_CLI} ${verb}\` did not finish within ${String(timeoutMs)} ms and was stopped`,
+        };
+      }
+      if (result.exitCode !== 0) {
+        const detail = reason(result);
+        return {
+          ok: false,
+          failure: `\`${CODEGRAPH_CLI} ${verb}\` exited with ${String(result.exitCode)}${detail.length === 0 ? "" : `: ${detail}`}`,
+        };
+      }
+      return { ok: true, result };
+    };
+
+    const statusArgs = ["status", "--json", worktree] as const;
+    const before = await run(statusArgs, "status --json");
+    if (!before.ok) {
+      return failure(before.failure);
     }
-    if (result.spawnErrorCode !== undefined) {
-      return { ms, failure: `\`${CODEGRAPH_CLI}\` could not be started (${result.spawnErrorCode})` };
+    let rawStatus: unknown;
+    try {
+      rawStatus = JSON.parse(before.result.stdout);
+    } catch (error) {
+      return failure(`\`${CODEGRAPH_CLI} status --json\` returned invalid JSON: ${String(error)}`);
     }
-    if (result.timedOut) {
-      return {
-        ms,
-        failure: `\`${CODEGRAPH_CLI} init\` did not finish within ${String(options.timeoutMs ?? INDEX_PREP_TIMEOUT_MS)} ms and was stopped`,
-      };
+    if (!Value.Check(StatusPayloadSchema, rawStatus)) {
+      return failure(`\`${CODEGRAPH_CLI} status --json\` returned an invalid status payload`);
     }
-    if (result.exitCode !== 0) {
-      const detail = reason(result);
-      return {
-        ms,
-        failure: `\`${CODEGRAPH_CLI} init\` exited with ${String(result.exitCode)}${detail.length === 0 ? "" : `: ${detail}`}`,
-      };
+    const status = rawStatus;
+    const expectedRoot = canonicalizeCodegraphPathSync(worktree);
+    const claimedRoot = status.projectPath;
+    if (claimedRoot === undefined) {
+      return failure(
+        `\`${CODEGRAPH_CLI} status --json\` omitted projectPath for ${expectedRoot}; refusing to reuse an ancestor index`,
+      );
+    }
+    if (canonicalizeCodegraphPathSync(claimedRoot) !== expectedRoot) {
+      return failure(
+        `\`${CODEGRAPH_CLI} status --json\` resolved ${claimedRoot} instead of exact worktree root ${expectedRoot}; refusing to reuse an ancestor or foreign index`,
+      );
+    }
+    if (status.index?.builtWithVersion !== undefined) {
+      builtWithVersion = status.index.builtWithVersion;
+    }
+    if (status.index?.reindexRecommended !== undefined) {
+      reindexRecommended = status.index.reindexRecommended;
+    }
+    const versionCheck = checkCodegraphVersion(status.version);
+    if (versionCheck.status === "supported" || versionCheck.status === "too-old") {
+      cliVersion = versionCheck.version;
+    } else if (versionCheck.status === "invalid") {
+      cliVersion = versionCheck.found;
+    }
+    if (versionCheck.status !== "supported") {
+      return failure(versionCheck.detail);
+    }
+    cliVersion = versionCheck.version;
+
+    const init = await run([...CODEGRAPH_INIT_ARGS], "init");
+    if (!init.ok) {
+      return failure(init.failure);
     }
     if (!existsSync(join(worktree, CODEGRAPH_DIRECTORY))) {
-      return { ms, failure: `\`${CODEGRAPH_CLI} init\` reported success but created no ${CODEGRAPH_DIRECTORY} directory in ${worktree}` };
+      return failure(
+        `\`${CODEGRAPH_CLI} init\` reported success but created no ${CODEGRAPH_DIRECTORY} directory in ${worktree}`,
+      );
     }
-    return { ms };
+
+    // Observe index diagnostics after init when the CLI can report them. Unreadable best-effort
+    // status leaves the created index and prior diagnostics intact, but an explicit unsupported
+    // running version is authoritative and must not be reported as success.
+    const after = await run(statusArgs, "status --json");
+    if (after.ok) {
+      try {
+        const parsedAfter: unknown = JSON.parse(after.result.stdout);
+        if (Value.Check(StatusPayloadSchema, parsedAfter)) {
+          const afterStatus = parsedAfter;
+          if (afterStatus.index?.builtWithVersion !== undefined) {
+            builtWithVersion = afterStatus.index.builtWithVersion;
+          }
+          if (afterStatus.index?.reindexRecommended !== undefined) {
+            reindexRecommended = afterStatus.index.reindexRecommended;
+          }
+          if (afterStatus.version !== undefined) {
+            const afterCheck = checkCodegraphVersion(afterStatus.version);
+            if (afterCheck.status === "supported" || afterCheck.status === "too-old") {
+              cliVersion = afterCheck.version;
+            } else if (afterCheck.status === "invalid") {
+              cliVersion = afterCheck.found;
+            }
+            if (afterCheck.status !== "supported") {
+              return failure(afterCheck.detail);
+            }
+            cliVersion = afterCheck.version;
+          }
+        }
+      } catch {
+        // Diagnostics stay absent when the post-init status is unreadable.
+      }
+    }
+    return { ms, ...diagnostics() };
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

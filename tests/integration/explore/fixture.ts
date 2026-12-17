@@ -193,6 +193,18 @@ export async function createGitFixture(prefix = "pi-explore-host-"): Promise<Fix
   };
 }
 
+/** Adds a linked worktree nested inside the main checkout (under `.worktrees/`). */
+export async function addNestedFixtureWorktree(repository: Fixture, name: string): Promise<Fixture> {
+  const parent = join(repository.root, ".worktrees");
+  assertTempPath(parent);
+  mkdirSync(parent, { recursive: true });
+  const path = join(parent, name);
+  assertTempPath(path);
+  const outcome = await run("git", ["worktree", "add", "-q", "-b", `nested-${name}`, path], repository.root);
+  assert.equal(outcome.code, 0, `git worktree add failed: ${outcome.stderr}`);
+  return makeFixtureRootFrom(path);
+}
+
 /** Adds a second checkout of the same repository next to it. */
 export async function addFixtureWorktree(repository: Fixture, name: string): Promise<Fixture> {
   const path = `${repository.root}-${name}`;

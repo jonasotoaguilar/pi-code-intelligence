@@ -10,8 +10,11 @@ import assert from "node:assert/strict";
 import { dirname } from "node:path";
 import { after, before, describe, test } from "node:test";
 
+import { lstatSync, realpathSync } from "node:fs";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import {
   addFixtureWorktree,
+  addNestedFixtureWorktree,
   commandAvailable,
   createGitFixture,
   noProcessesWithin,
@@ -455,6 +458,52 @@ describe("explore on the installed host", () => {
       assert.match(text(record), /^Denied: /m);
       assert.doesNotMatch(text(record), /Empty means no matching evidence/);
     }
+  });
+
+  test("a nested linked worktree explore call initializes and answers at its own root", async (t) => {
+    const pi = requireBackends(t);
+    if (pi === undefined) return;
+    const repository = await createGitFixture("pi-explore-nested-");
+    fixtures.push(repository);
+    await repository.index();
+    const nested = await addNestedFixtureWorktree(repository, "feature");
+    nested.write(
+      "src/nested.ts",
+      [
+        "export function nestedWorktreeOnly(): string {",
+        '  return "nested-worktree";',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const caseRoots = await roots("nested-worktree");
+    const storeRoot = await roots("nested-store");
+
+    const run = await hostRun({
+      binary: pi,
+      agentDir: caseRoots.agentDir,
+      workDir: nested.root,
+      scratchDir: caseRoots.scratch,
+      wiring: true,
+      config: GATE_ARMS,
+      env: { [CODEGRAPH_STORE_ENV]: storeRoot.root },
+      plan: plan([[{ tool: "explore", query: "nestedWorktreeOnly", callId: "nested" }]]),
+    });
+    assert.equal(run.outcome.exitCode, 0, run.outcome.stderr);
+
+    const result = structured(resultOf(run.records, "probe-nested"));
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.ok(primary, JSON.stringify(result.coverage));
+    const item = primary.items.find((entry) => entry.relativePath === "src/nested.ts");
+    assert.ok(item, JSON.stringify(primary.items));
+    assert.equal(item.provenance.provider, "codegraph", "the nested worktree was indexed at its own root");
+    assert.match(item.snippet ?? "", /nested-worktree/);
+    assert.doesNotMatch(text(resultOf(run.records, "probe-nested")), /refreshSession/);
+
+    assert.equal(lstatSync(nested.path(".codegraph")).isSymbolicLink(), true);
+    const target = realpathSync(nested.path(".codegraph"));
+    assert.ok(target.startsWith(realpathSync(storeRoot.root)), `unexpected managed target: ${target}`);
+    assert.equal(lstatSync(repository.path(".codegraph")).isDirectory(), true, "the main checkout keeps its local index");
   });
 
   test("no process started by these runs is left behind", async (t) => {

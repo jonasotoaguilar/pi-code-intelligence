@@ -136,16 +136,33 @@ test("the committed fixture has no answer file and every task id is unique", () 
 interface CliStub {
   /** Directory that holds the stub binary; prepend it to `PATH`. */
   readonly bin: string;
-  /** Absolute path of the file the stub writes its argument vector to. */
+  /** Absolute path of the file the stub writes its latest argument vector to. */
   readonly argv: string;
+  /** Every invocation argument vector, one per line. */
+  readonly calls: string;
   /** Absolute path of the file the stub writes its working directory to. */
   readonly cwdFile: string;
   /** Absolute path of the file the stub writes its `HOME` to. */
   readonly homeFile: string;
 }
 
-/** A `codegraph` shell stub that records its argument vector, cwd and `HOME`, then runs `body`. */
-function makeStub(t: TestContext, body: string): CliStub {
+interface StubOptions {
+  /** Shell body for `status --json`; defaults to an uninitialized-then-ready status at `$PWD`. */
+  readonly status?: string;
+  /** Shell body for `--version`; defaults to `1.6.5`. */
+  readonly version?: string;
+  /** Shell body for `init`; defaults to creating `.codegraph`. */
+  readonly init?: string;
+}
+
+const DEFAULT_STATUS_BODY = `if [ -d .codegraph ]; then
+  printf '{"initialized":true,"version":"1.6.5","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":false,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$PWD"
+else
+  printf '{"initialized":false,"version":"1.6.5","projectPath":"%s","lastIndexed":null}\\n' "$PWD"
+fi`;
+
+/** A `codegraph` shell stub that records each invocation, cwd and `HOME`, then runs its verb body. */
+function makeStub(t: TestContext, options: StubOptions = {}): CliStub {
   const root = mkdtempSync(join(tmpdir(), "cg-init-stub-"));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
@@ -154,19 +171,27 @@ function makeStub(t: TestContext, body: string): CliStub {
   const bin = join(root, "bin");
   mkdirSync(bin);
   const argv = join(root, "argv.txt");
+  const calls = join(root, "calls.txt");
   const cwdFile = join(root, "cwd.txt");
   const homeFile = join(root, "home.txt");
   const script = [
     "#!/bin/sh",
+    'verb="$1"',
     `printf '%s\\n' "$@" > '${argv}'`,
     `pwd > '${cwdFile}'`,
     `printf '%s\\n' "$HOME" > '${homeFile}'`,
-    body,
+    `printf '%s\\n' "$*" >> '${calls}'`,
+    'case "$verb" in',
+    `  status) ${options.status ?? DEFAULT_STATUS_BODY} ;;`,
+    `  --version) ${options.version ?? "printf '1.6.5\\n'"} ;;`,
+    `  init) ${options.init ?? "mkdir -p .codegraph"} ;;`,
+    '  *) echo "unexpected verb: $verb" >&2; exit 2 ;;',
+    "esac",
     "",
   ].join("\n");
   writeFileSync(join(bin, "codegraph"), script);
   chmodSync(join(bin, "codegraph"), 0o755);
-  return { bin, argv, cwdFile, homeFile };
+  return { bin, argv, calls, cwdFile, homeFile };
 }
 
 /** A fresh cell worktree: a temp directory, as the fixture copy is. */
@@ -212,19 +237,33 @@ function readFileOrEmpty(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
 }
 
-test("the index preparation runs one bounded `codegraph init -y` in the cell worktree", async (t) => {
-  const stub = makeStub(t, "mkdir -p .codegraph");
+function callsOf(stub: CliStub): string[] {
+  return readFileOrEmpty(stub.calls).split("\n").filter((line) => line.length > 0);
+}
+
+test("the index preparation checks status, then runs one bounded `codegraph init -y` in the cell worktree", async (t) => {
+  const stub = makeStub(t);
   const worktree = tempWorktree(t);
   const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
 
   assert.equal(preparation.failure, undefined);
   assert.ok(typeof preparation.ms === "number" && preparation.ms >= 0);
-  assert.deepEqual(readFileOrEmpty(stub.argv).split("\n"), ["init", "-y", "."]);
+  assert.deepEqual(callsOf(stub), [
+    `status --json ${worktree}`,
+    "init -y .",
+    `status --json ${worktree}`,
+  ]);
+  assert.equal(callsOf(stub).some((call) => call.includes("--version")), false);
   assert.equal(realpathSync(readFileOrEmpty(stub.cwdFile)), realpathSync(worktree));
+  assert.equal(preparation.cliVersion, "1.6.5");
+  assert.equal(preparation.minimumVersion, "1.6.5");
+  assert.equal(preparation.testedVersion, "1.6.7");
+  assert.equal(preparation.builtWithVersion, "1.6.5");
+  assert.equal(preparation.reindexRecommended, false);
 });
 
 test("the index preparation uses an isolated HOME and removes it afterwards", async (t) => {
-  const stub = makeStub(t, "mkdir -p .codegraph");
+  const stub = makeStub(t);
   const worktree = tempWorktree(t);
   await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
 
@@ -236,7 +275,7 @@ test("the index preparation uses an isolated HOME and removes it afterwards", as
 });
 
 test("a CLI failure is reported as a preparation failure with its reason", async (t) => {
-  const stub = makeStub(t, "echo 'cannot index this' >&2; exit 1");
+  const stub = makeStub(t, { init: "echo 'cannot index this' >&2; exit 1" });
   const worktree = tempWorktree(t);
   const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
 
@@ -255,10 +294,13 @@ test("a CLI that fails to start is a preparation failure naming the binary", asy
   const preparation = await withPathOnly(empty, () => prepareCodegraphIndex(worktree));
   assert.ok(preparation.failure !== undefined);
   assert.match(preparation.failure, /not installed or not on PATH/);
+  assert.equal(preparation.minimumVersion, "1.6.5");
+  assert.equal(preparation.testedVersion, "1.6.7");
+  assert.equal(preparation.cliVersion, undefined);
 });
 
 test("a CLI that never answers is stopped at the preparation timeout", async (t) => {
-  const stub = makeStub(t, "exec sleep 30");
+  const stub = makeStub(t, { init: "exec sleep 30" });
   const worktree = tempWorktree(t);
   const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree, { timeoutMs: 100 }));
   assert.ok(preparation.failure !== undefined);
@@ -266,11 +308,89 @@ test("a CLI that never answers is stopped at the preparation timeout", async (t)
 });
 
 test("a CLI that reports success without an index is a preparation failure", async (t) => {
-  const stub = makeStub(t, "exit 0");
+  const stub = makeStub(t, { init: "exit 0" });
   const worktree = tempWorktree(t);
   const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
   assert.ok(preparation.failure !== undefined);
   assert.match(preparation.failure, /created no \.codegraph directory/);
+});
+
+test("an old running CLI is rejected before init with found, minimum and upgrade diagnostics", async (t) => {
+  const status = `printf '{"initialized":false,"version":"1.6.4","projectPath":"%s","lastIndexed":null}\\n' "$PWD"`;
+  const stub = makeStub(t, { status });
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /1\.6\.4/);
+  assert.match(preparation.failure, /1\.6\.5/);
+  assert.match(preparation.failure, /codegraph upgrade/);
+  assert.equal(preparation.cliVersion, "1.6.4");
+  assert.equal(preparation.minimumVersion, "1.6.5");
+  assert.equal(preparation.testedVersion, "1.6.7");
+  const calls = callsOf(stub);
+  assert.equal(calls.some((call) => call.startsWith("init")), false);
+  assert.equal(calls.some((call) => call.includes("--version")), false);
+  assert.equal(existsSync(join(worktree, ".codegraph")), false);
+});
+
+test("missing and unparseable running CLI versions are rejected before init without a version probe", async (t) => {
+  for (const [status, pattern] of [
+    [
+      `printf '{"initialized":false,"projectPath":"%s","lastIndexed":null}\\n' "$PWD"`,
+      /unknown/i,
+    ],
+    [
+      `printf '{"initialized":false,"version":"banana","projectPath":"%s","lastIndexed":null}\\n' "$PWD"`,
+      /unparseable|invalid/i,
+    ],
+  ] as const) {
+    const stub = makeStub(t, { status });
+    const worktree = tempWorktree(t);
+    const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+    assert.ok(preparation.failure !== undefined);
+    assert.match(preparation.failure, pattern);
+    assert.match(preparation.failure, /1\.6\.5/);
+    assert.match(preparation.failure, /codegraph upgrade/);
+    const calls = callsOf(stub);
+    assert.equal(calls.some((call) => call.startsWith("init")), false);
+    assert.equal(calls.some((call) => call.includes("--version")), false);
+    assert.equal(existsSync(join(worktree, ".codegraph")), false);
+  }
+});
+
+test("an ancestor status projectPath is refused before init instead of reused", async (t) => {
+  const status = `printf '{"initialized":true,"version":"1.6.5","projectPath":"%s","lastIndexed":null}\\n' "/tmp/ancestor-index"`;
+  const stub = makeStub(t, { status });
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  assert.ok(preparation.failure !== undefined);
+  assert.match(preparation.failure, /ancestor|exact|projectPath|workspace root/i);
+  const calls = callsOf(stub);
+  assert.equal(calls.some((call) => call.startsWith("init")), false);
+  assert.equal(existsSync(join(worktree, ".codegraph")), false);
+});
+
+test("a successful preparation reports index builtWithVersion and reindexRecommended", async (t) => {
+  const status = `if [ -d .codegraph ]; then
+    printf '{"initialized":true,"version":"1.6.5","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":true,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$PWD"
+  else
+    printf '{"initialized":false,"version":"1.6.5","projectPath":"%s","lastIndexed":null}\\n' "$PWD"
+  fi`;
+  const stub = makeStub(t, { status });
+  const worktree = tempWorktree(t);
+  const preparation = await withPath(stub.bin, () => prepareCodegraphIndex(worktree));
+
+  assert.equal(preparation.failure, undefined);
+  assert.equal(preparation.cliVersion, "1.6.5");
+  assert.equal(preparation.builtWithVersion, "1.6.5");
+  assert.equal(preparation.reindexRecommended, true);
+  assert.deepEqual(callsOf(stub), [
+    `status --json ${worktree}`,
+    "init -y .",
+    `status --json ${worktree}`,
+  ]);
 });
 
 test("the index preparation refuses a worktree outside the OS temp directory", async () => {
