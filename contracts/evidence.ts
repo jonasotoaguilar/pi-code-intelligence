@@ -533,6 +533,10 @@ export interface IndexStatus {
   readonly parseErrors: number;
   readonly languages: readonly string[];
   readonly lastIndexed?: string;
+  /** Running CLI version from `status --json` `version`, not the index's builder version. */
+  readonly cliVersion?: string;
+  /** Index builder version: `status --json` `index.builtWithVersion`.
+   * Observed for diagnostics; it never decides CLI compatibility. */
   readonly indexVersion?: string;
   readonly counts?: { readonly files: number; readonly nodes: number; readonly edges: number };
   readonly root: string;
@@ -543,18 +547,32 @@ export interface SyncResult {
   readonly pendingAfter: PendingChanges;
 }
 
+/** Additive running-CLI, compatibility and index diagnostics reported by an open probe. */
+export interface ProviderRuntimeVersions {
+  /** Running CLI version when it could be determined. */
+  readonly cliVersion?: string;
+  readonly minimumVersion?: string;
+  readonly testedVersion?: string;
+  /** Index builder version observed even when the running CLI was refused. */
+  readonly indexVersion?: string;
+  /** Index reindex recommendation observed even when the running CLI was refused. */
+  readonly reindexRecommended?: boolean;
+}
+
 /**
  * Provider-level summary after opening a workspace. `missing` means the index is
  * absent (still a supported workspace), `unavailable` means the backend binary
- * is absent.
+ * is absent or its running CLI version is incompatible.
  */
-export type ProviderOpenResult =
+export type ProviderOpenResult = (
   | { readonly status: "ready"; readonly index: IndexStatus }
   | { readonly status: "dirty"; readonly index: IndexStatus }
   | { readonly status: "degraded"; readonly index: IndexStatus; readonly detail: string }
   | { readonly status: "missing"; readonly detail: string }
   | { readonly status: "unavailable"; readonly detail: string }
-  | { readonly status: "failed"; readonly detail: string };
+  | { readonly status: "failed"; readonly detail: string }
+) &
+  ProviderRuntimeVersions;
 
 /* -------------------------------------------------------------------------- */
 /* Knowledge routing, conflicts and counters                                  */

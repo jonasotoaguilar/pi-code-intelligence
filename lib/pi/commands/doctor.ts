@@ -78,6 +78,13 @@ export interface DoctorExploreState {
     status: "ready" | "dirty" | "degraded" | "missing" | "unavailable" | "failed";
     detail?: string;
     indexState?: IndexState;
+    /** Running CLI version from status (`--version` fallback only in open/doctor). */
+    cliVersion?: string;
+    minimumVersion?: string;
+    testedVersion?: string;
+    /** Index builder version, reported for reindex hints without deciding CLI compatibility. */
+    indexVersion?: string;
+    reindexRecommended?: boolean;
   };
 }
 
@@ -195,8 +202,26 @@ function exploreLine(explore: DoctorExploreState | undefined): string {
   }
   const label = provider.status === "missing" ? "not-initialized" : provider.status;
   const index = provider.indexState === undefined ? "" : `; index: ${provider.indexState}`;
+  const versionParts: string[] = [];
+  if (
+    provider.cliVersion !== undefined ||
+    provider.minimumVersion !== undefined ||
+    provider.testedVersion !== undefined
+  ) {
+    const limits: string[] = [];
+    if (provider.minimumVersion !== undefined) limits.push(`min ${provider.minimumVersion}`);
+    if (provider.testedVersion !== undefined) limits.push(`tested ${provider.testedVersion}`);
+    versionParts.push(
+      `cli: ${provider.cliVersion ?? "unavailable"}${limits.length === 0 ? "" : ` (${limits.join(", ")})`}`,
+    );
+  }
+  if (provider.indexVersion !== undefined) versionParts.push(`built with: ${provider.indexVersion}`);
+  if (provider.reindexRecommended !== undefined) {
+    versionParts.push(`reindex recommended: ${provider.reindexRecommended ? "yes" : "no"}`);
+  }
+  const versions = versionParts.length === 0 ? "" : `; ${versionParts.join("; ")}`;
   const detail = provider.detail === undefined ? "" : ` — ${provider.detail}`;
-  return `explore: on (codegraph: ${label}${index}${detail})`;
+  return `explore: on (codegraph: ${label}${index}${versions}${detail})`;
 }
 
 function layerLabel(layer: ConfigLayerName): string {

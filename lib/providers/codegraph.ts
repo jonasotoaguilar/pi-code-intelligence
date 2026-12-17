@@ -41,6 +41,11 @@ import {
   StatusPayloadSchema,
   type StatusPayload,
 } from "./codegraph-payloads.ts";
+import {
+  checkCodegraphVersion,
+  MIN_CODEGRAPH_VERSION,
+  TESTED_CODEGRAPH_VERSION,
+} from "./codegraph-version.ts";
 
 /**
  * Structural provider over the CodeGraph CLI (ADR-0005).
@@ -81,9 +86,40 @@ interface StatusOwnership {
   readonly detail: string;
 }
 
+interface VersionObservations {
+  readonly cliVersion?: string;
+  readonly minimumVersion: string;
+  readonly testedVersion: string;
+  readonly indexVersion?: string;
+  readonly reindexRecommended?: boolean;
+}
+
 type StatusRead =
-  | { readonly status: "ok"; readonly value: IndexStatus; readonly ownership?: StatusOwnership }
-  | TerminalOutcome;
+  | {
+      readonly status: "ok";
+      readonly value: IndexStatus;
+      readonly ownership?: StatusOwnership;
+      readonly version: VersionObservations;
+    }
+  | {
+      readonly status: "failure";
+      readonly outcome: TerminalOutcome;
+      readonly version: VersionObservations;
+    };
+
+function versionObservations(cliVersion?: string, payload?: StatusPayload): VersionObservations {
+  return {
+    minimumVersion: MIN_CODEGRAPH_VERSION,
+    testedVersion: TESTED_CODEGRAPH_VERSION,
+    ...(cliVersion === undefined ? {} : { cliVersion }),
+    ...(payload?.index?.builtWithVersion === undefined
+      ? {}
+      : { indexVersion: payload.index.builtWithVersion }),
+    ...(payload?.index?.reindexRecommended === undefined
+      ? {}
+      : { reindexRecommended: payload.index.reindexRecommended }),
+  };
+}
 
 /** The outcome of the guarded mutation region: prepared, blocked, or lease-skipped. */
 type Maintained =
@@ -160,7 +196,7 @@ function toIndexState(payload: StatusPayload): IndexState {
   return pending.added + pending.modified + pending.removed > 0 ? "dirty" : "ready";
 }
 
-function uninitializedAt(root: string): IndexStatus {
+function uninitializedAt(root: string, cliVersion?: string): IndexStatus {
   return {
     initialized: false,
     state: "missing",
@@ -170,10 +206,11 @@ function uninitializedAt(root: string): IndexStatus {
     parseErrors: 0,
     languages: [],
     root,
+    ...(cliVersion === undefined ? {} : { cliVersion }),
   };
 }
 
-function toIndexStatus(payload: StatusPayload, root: string): IndexStatus {
+function toIndexStatus(payload: StatusPayload, root: string, cliVersion?: string): IndexStatus {
   const counts =
     payload.fileCount !== undefined && payload.nodeCount !== undefined && payload.edgeCount !== undefined
       ? { files: payload.fileCount, nodes: payload.nodeCount, edges: payload.edgeCount }
@@ -187,6 +224,7 @@ function toIndexStatus(payload: StatusPayload, root: string): IndexStatus {
     parseErrors: payload.index?.filesWithParseErrors ?? 0,
     languages: payload.languages ?? [],
     root,
+    ...(cliVersion === undefined ? {} : { cliVersion }),
     ...(payload.lastIndexed === undefined || payload.lastIndexed === null ? {} : { lastIndexed: payload.lastIndexed }),
     ...(payload.index?.builtWithVersion === undefined ? {} : { indexVersion: payload.index.builtWithVersion }),
     ...(counts === undefined ? {} : { counts }),
@@ -293,6 +331,30 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     cancellation: true,
     languages: [],
   };
+  // Compatible running-CLI evidence observed during an open-led logical request. The request
+  // context's AbortSignal is per call and is shared by derived phase contexts, so this never
+  // crosses requests and never caches index status.
+  const requestVersions = new WeakMap<AbortSignal, { readonly scope: string; readonly cliVersion: string }>();
+  function requestVersionScope(ctx: RequestContext): string {
+    return [
+      ctx.workspace.id,
+      ctx.workspace.root,
+      ctx.sessionId,
+      ctx.branchId,
+      ctx.callId,
+      ctx.parentCallId ?? "",
+    ].join("\0");
+  }
+  function knownRequestVersion(ctx: RequestContext): string | undefined {
+    const entry = requestVersions.get(ctx.signal);
+    if (entry === undefined || entry.scope !== requestVersionScope(ctx)) {
+      return undefined;
+    }
+    return entry.cliVersion;
+  }
+  function rememberRequestVersion(ctx: RequestContext, cliVersion: string): void {
+    requestVersions.set(ctx.signal, { scope: requestVersionScope(ctx), cliVersion });
+  }
 
   async function runCli(ctx: RequestContext, args: readonly string[], timeoutMs: number): Promise<CliCall> {
     const result = await runner.run(binary, {
@@ -321,29 +383,100 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     return { status: "ok", exitCode: result.exitCode ?? 0, stdout: result.stdout, stderr: result.stderr };
   }
 
-  async function readStatus(
+  async function probeCliVersion(
     ctx: RequestContext,
-    options: { readonly allowAbsentBinding?: boolean } = {},
-  ): Promise<StatusRead> {
-    const call = await runCli(ctx, ["status", "--json", ctx.workspace.root], statusTimeoutMs);
+  ): Promise<{ status: "ok"; raw: string } | { status: "failure"; outcome: TerminalOutcome }> {
+    const call = await runCli(ctx, ["--version"], statusTimeoutMs);
     if (call.status !== "ok") {
-      return call;
+      return { status: "failure", outcome: call };
     }
     if (call.exitCode !== 0) {
       return {
-        status: "backend-failure",
-        reason: "exit-failure",
-        detail: firstLine(call.stderr) || `codegraph status exited with ${String(call.exitCode)}`,
+        status: "failure",
+        outcome: {
+          status: "backend-failure",
+          reason: "exit-failure",
+          detail: firstLine(call.stderr) || `codegraph --version exited with ${String(call.exitCode)}`,
+        },
+      };
+    }
+    return { status: "ok", raw: call.stdout };
+  }
+
+  async function readStatus(
+    ctx: RequestContext,
+    options: {
+      readonly allowAbsentBinding?: boolean;
+      readonly allowVersionProbe?: boolean;
+      readonly knownVersion?: string;
+    } = {},
+  ): Promise<StatusRead> {
+    const emptyVersion = versionObservations();
+    const call = await runCli(ctx, ["status", "--json", ctx.workspace.root], statusTimeoutMs);
+    if (call.status !== "ok") {
+      return { status: "failure", outcome: call, version: emptyVersion };
+    }
+    if (call.exitCode !== 0) {
+      return {
+        status: "failure",
+        outcome: {
+          status: "backend-failure",
+          reason: "exit-failure",
+          detail: firstLine(call.stderr) || `codegraph status exited with ${String(call.exitCode)}`,
+        },
+        version: emptyVersion,
       };
     }
     const parsed = parsePayload("codegraph status --json", call.stdout, StatusPayloadSchema);
     if (parsed.status !== "ok") {
-      return { status: "backend-failure", reason: "invalid-response", detail: parsed.detail };
+      return {
+        status: "failure",
+        outcome: { status: "backend-failure", reason: "invalid-response", detail: parsed.detail },
+        version: emptyVersion,
+      };
     }
     const expectedRoot = await canonicalizeCodegraphPath(ctx.workspace.root);
     const claimedRoot = parsed.value.projectPath;
     const canonicalClaim =
       claimedRoot === undefined ? undefined : await canonicalizeCodegraphPath(claimedRoot);
+    const claimedExactRoot = canonicalClaim === expectedRoot;
+    let runningVersion = parsed.value.version;
+    if (runningVersion === undefined) {
+      runningVersion = options.knownVersion ?? knownRequestVersion(ctx);
+      if (runningVersion === undefined && options.allowVersionProbe === true) {
+        const probed = await probeCliVersion(ctx);
+        if (probed.status === "failure") {
+          return {
+            status: "failure",
+            outcome: probed.outcome,
+            version: versionObservations(undefined, claimedExactRoot ? parsed.value : undefined),
+          };
+        }
+        runningVersion = probed.raw;
+      }
+    }
+    const versionCheck = checkCodegraphVersion(runningVersion);
+    if (versionCheck.status !== "supported") {
+      const found =
+        versionCheck.status === "invalid"
+          ? versionCheck.found
+          : versionCheck.status === "unknown"
+            ? undefined
+            : versionCheck.version;
+      return {
+        status: "failure",
+        outcome: {
+          status: "unsupported",
+          capability: "codegraph-cli-version",
+          detail: versionCheck.detail,
+        },
+        version: versionObservations(found, claimedExactRoot ? parsed.value : undefined),
+      };
+    }
+    const version = versionObservations(versionCheck.version);
+    if (parsed.value.version === undefined) {
+      rememberRequestVersion(ctx, versionCheck.version);
+    }
     if (canonicalClaim !== expectedRoot) {
       const detail =
         claimedRoot === undefined
@@ -351,11 +484,12 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
           : `codegraph status resolved ${claimedRoot} instead of workspace root ${expectedRoot}; refusing ancestor or foreign index evidence`;
       return {
         status: "ok",
-        value: uninitializedAt(expectedRoot),
+        value: uninitializedAt(expectedRoot, versionCheck.version),
         ownership: {
           ...(claimedRoot === undefined ? {} : { claimedRoot }),
           detail,
         },
+        version,
       };
     }
     if (parsed.value.initialized) {
@@ -370,14 +504,15 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
               : `codegraph status reported initialized for ${ctx.workspace.root}, but ${binding.linkPath} is absent; refusing an unverified index`;
         return {
           status: "ok",
-          value: uninitializedAt(expectedRoot),
+          value: uninitializedAt(expectedRoot, versionCheck.version),
           ownership: { detail },
+          version,
         };
       }
     }
-    const index = toIndexStatus(parsed.value, expectedRoot);
+    const index = toIndexStatus(parsed.value, expectedRoot, versionCheck.version);
     observed = { ...observed, languages: [...index.languages] };
-    return { status: "ok", value: index };
+    return { status: "ok", value: index, version };
   }
 
   /** Runs one bounded sync; the caller decides whether a second status is worth it. */
@@ -519,6 +654,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
 
   async function runExactInit(
     ctx: RequestContext,
+    knownVersion?: string,
   ): Promise<{ status: "ok"; index: IndexStatus } | { status: "blocked"; outcome: TerminalOutcome }> {
     const init = await runCli(ctx, ["init", "-y", ctx.workspace.root], syncTimeoutMs);
     if (init.status !== "ok") {
@@ -534,9 +670,12 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         },
       };
     }
-    const rechecked = await readStatus(ctx);
+    const rechecked = await readStatus(
+      ctx,
+      knownVersion === undefined ? {} : { knownVersion },
+    );
     if (rechecked.status !== "ok") {
-      return { status: "blocked", outcome: rechecked };
+      return { status: "blocked", outcome: rechecked.outcome };
     }
     if (!rechecked.value.initialized) {
       return {
@@ -574,6 +713,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
 
   async function initializeExactIndex(
     ctx: RequestContext,
+    knownVersion?: string,
   ): Promise<
     | { readonly status: "ok"; readonly index: IndexStatus; readonly limits: readonly string[] }
     | { readonly status: "blocked"; readonly outcome: TerminalOutcome }
@@ -584,7 +724,11 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       return { status: "blocked", outcome: initialRefusal };
     }
 
-    const result = await withManagedCodegraphIndex(ctx.workspace, {}, async () => await runExactInit(ctx));
+    const result = await withManagedCodegraphIndex(
+      ctx.workspace,
+      {},
+      async () => await runExactInit(ctx, knownVersion),
+    );
     if (result.status === "ok") {
       if (result.value.status === "blocked") {
         return result.value;
@@ -618,7 +762,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         ),
       };
     }
-    const fallback = await runExactInit(ctx);
+    const fallback = await runExactInit(ctx, knownVersion);
     if (fallback.status === "blocked") {
       return fallback;
     }
@@ -638,7 +782,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
   async function prepare(ctx: RequestContext): Promise<Preparation> {
     const initial = await readStatus(ctx);
     if (initial.status !== "ok") {
-      return { status: "blocked", outcome: initial };
+      return { status: "blocked", outcome: initial.outcome };
     }
     if (isUsable(initial.value)) {
       return { status: "usable", index: initial.value, limits: [] };
@@ -719,7 +863,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
                 if (rechecked.status === "ok") {
                   index = rechecked.value;
                 } else {
-                  limits.push(`status-unavailable:${rechecked.status}`);
+                  limits.push(`status-unavailable:${rechecked.outcome.status}`);
                 }
               }
             } finally {
@@ -748,38 +892,47 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     },
 
     async open(ctx: RequestContext): Promise<ProviderOpenResult> {
-      const status = await readStatus(ctx, { allowAbsentBinding: true });
-      if (status.status === "backend-failure" && status.reason === "missing-backend") {
-        return { status: "unavailable", detail: status.detail };
-      }
-      if (status.status !== "ok") {
-        return {
-          status: "failed",
-          detail: status.status === "backend-failure" ? status.detail : `codegraph status: ${status.status}`,
-        };
+      const status = await readStatus(ctx, { allowAbsentBinding: true, allowVersionProbe: true });
+      const versions = status.version;
+      if (status.status === "failure") {
+        const outcome = status.outcome;
+        if (outcome.status === "backend-failure" && outcome.reason === "missing-backend") {
+          return { status: "unavailable", detail: outcome.detail, ...versions };
+        }
+        if (outcome.status === "unsupported") {
+          return { status: "unavailable", detail: outcome.detail, ...versions };
+        }
+        const detail =
+          outcome.status === "backend-failure"
+            ? outcome.detail
+            : "detail" in outcome
+              ? `codegraph status: ${outcome.status}: ${outcome.detail}`
+              : `codegraph status: ${outcome.status}`;
+        return { status: "failed", detail, ...versions };
       }
       const index = status.value;
       if (!index.initialized) {
         if (!allowLazyIndex) {
-          return { status: "missing", detail: missingIndexDetail(ctx, status.ownership) };
+          return { status: "missing", detail: missingIndexDetail(ctx, status.ownership), ...versions };
         }
         const warm = await withIndexLease(ctx, async (): Promise<ProviderOpenResult> => {
-          const initialized = await initializeExactIndex(ctx);
+          const initialized = await initializeExactIndex(ctx, index.cliVersion);
           if (initialized.status === "blocked") {
             const outcome = initialized.outcome;
             if (outcome.status === "backend-failure" && outcome.reason === "lease-held") {
-              return { status: "degraded", index, detail: outcome.detail };
+              return { status: "degraded", index, detail: outcome.detail, ...versions };
             }
             return {
               status:
                 outcome.status === "backend-failure" && outcome.reason === "missing-index" ? "missing" : "failed",
               detail: terminalDetail(outcome),
+              ...versions,
             };
           }
           if (initialized.limits.length > 0) {
-            return { status: "degraded", index: initialized.index, detail: initialized.limits.join("; ") };
+            return { status: "degraded", index: initialized.index, detail: initialized.limits.join("; "), ...versions };
           }
-          return { status: "ready", index: initialized.index };
+          return { status: "ready", index: initialized.index, ...versions };
         });
         if (warm.status === "skipped") {
           // Another owner is creating this index; report the state instead of racing it.
@@ -787,24 +940,30 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
             status: "degraded",
             index,
             detail: `the workspace lease for ${ctx.workspace.root} is held elsewhere (${warm.reason}); lazy indexing was skipped`,
+            ...versions,
           };
         }
         return warm.value;
       }
       switch (index.state) {
         case "ready":
-          return { status: "ready", index };
+          return { status: "ready", index, ...versions };
         case "dirty":
-          return { status: "dirty", index };
+          return { status: "dirty", index, ...versions };
         case "failed":
-          return { status: "failed", detail: `CodeGraph index is in state ${index.state}` };
+          return { status: "failed", detail: `CodeGraph index is in state ${index.state}`, ...versions };
         case "missing":
-          return { status: "missing", detail: `CodeGraph index is not initialized for ${ctx.workspace.root}` };
+          return {
+            status: "missing",
+            detail: `CodeGraph index is not initialized for ${ctx.workspace.root}`,
+            ...versions,
+          };
         default:
           return {
             status: "degraded",
             index,
             detail: `CodeGraph index reports state "${index.state}" (rebuild in progress: ${String(index.rebuildInProgress)})`,
+            ...versions,
           };
       }
     },
@@ -1130,13 +1289,13 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
 
     async status(ctx: RequestContext): Promise<Outcome<IndexStatus>> {
       const result = await readStatus(ctx);
-      return result.status === "ok" ? { status: "ok", value: result.value } : result;
+      return result.status === "ok" ? { status: "ok", value: result.value } : result.outcome;
     },
 
     async synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>> {
       const before = await readStatus(ctx);
       if (before.status !== "ok") {
-        return before;
+        return before.outcome;
       }
       if (!before.value.initialized) {
         return missingIndex(missingIndexDetail(ctx, before.ownership));
@@ -1174,7 +1333,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
           }
           const after = await readStatus(ctx);
           if (after.status !== "ok") {
-            return { status: "failed", outcome: after };
+            return { status: "failed", outcome: after.outcome };
           }
           return {
             status: "ok",

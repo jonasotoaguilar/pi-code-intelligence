@@ -15,7 +15,7 @@ import { after, before, test } from "node:test";
 
 import type { EvidenceOutcome } from "../../../contracts/evidence.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
-import { createCommandRunner } from "../../../lib/providers/exec.ts";
+import { createCommandRunner, inheritedEnv } from "../../../lib/providers/exec.ts";
 import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
 import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import {
@@ -132,6 +132,51 @@ test("lazy indexing is explicit and then evidence is verified against current by
   assert.equal(item.refs[0]?.relativePath, "src/format.ts");
   assert.equal(item.refs[0]?.contentHash, sha256Text(FORMAT));
   assert.equal(existsSync(join(fixtureRoot(), ".codegraph")), true);
+});
+
+test("a version-bearing status is compatible without a --version spawn", { skip }, async (t) => {
+  const fixtureDir = makeTempDir("pi-ci-cg-version-");
+  const sandbox = makeTempDir("pi-ci-cg-version-env-");
+  t.after(() => {
+    fixtureDir.cleanup();
+    sandbox.cleanup();
+  });
+  const root = fixtureDir.root;
+  fixtureDir.write("src/format.ts", FORMAT);
+  const home = join(sandbox.root, "home");
+  const temp = join(sandbox.root, "tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(temp, { recursive: true });
+  const base = createCommandRunner({
+    baseEnv: {
+      ...inheritedEnv(),
+      HOME: home,
+      TMPDIR: temp,
+      DO_NOT_TRACK: "1",
+      NO_COLOR: "1",
+      LC_ALL: "C",
+    },
+  });
+  const init = await base.run("codegraph", {
+    args: ["init", "-y", root],
+    cwd: root,
+    timeoutMs: 120_000,
+  });
+  assert.equal(init.exitCode, 0, init.stderr);
+
+  const calls: Array<readonly string[]> = [];
+  const runner = {
+    run(command: string, request: Parameters<typeof base.run>[1]) {
+      calls.push([...request.args]);
+      return base.run(command, request);
+    },
+  };
+  const opened = await createCodegraphProvider({ runner }).open(contextFor(root));
+  assert.equal(opened.status, "ready", JSON.stringify(opened));
+  assert.match(opened.cliVersion ?? "", /^\d+\.\d+\.\d+$/);
+  assert.equal(opened.minimumVersion, "1.6.5");
+  assert.equal(opened.testedVersion, "1.6.7");
+  assert.deepEqual(calls, [["status", "--json", root]]);
 });
 
 test("capabilities keep the honest limits of the CLI transport", { skip }, async () => {
