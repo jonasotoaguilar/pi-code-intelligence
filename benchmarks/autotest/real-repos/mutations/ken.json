@@ -12,8 +12,8 @@
       "description": "Direct behavior change in schema filtering fails internal/db filter unit tests.",
       "changedFiles": ["internal/db/filter.go"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
       },
       "patch": [
         {
@@ -30,8 +30,8 @@
       "description": "Structural enrichment sentinel change reaches engine unit test TestBuildIndexBytes through engine -> internal/search -> internal/structural (depth 2-3).",
       "changedFiles": ["internal/structural/enrich.go"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
       },
       "patch": [
         {
@@ -48,8 +48,8 @@
       "description": "Editing filter_test.go case input fails the changed unit test.",
       "changedFiles": ["internal/db/filter_test.go"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered",
+        "reasonCodes": ["uncertain-closure"]
       },
       "patch": [
         {
@@ -81,10 +81,11 @@
     {
       "id": "ken-unsupported",
       "category": "unsupported",
-      "description": "Adding an unsupported Ruby file widens instead of claiming unaffected.",
+      "description": "Adding an unsupported Ruby file widens the whole suite per S7.",
       "changedFiles": ["scripts/oracle-unsupported.rb"],
       "expected": {
-        "selectionMode": "wholeSuite"
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"]
       },
       "patch": [
         {
@@ -100,7 +101,8 @@
       "description": "Changing a production tool with no dependent tests widens instead of claiming unaffected.",
       "changedFiles": ["tools/perf-startup-m2/main.go"],
       "expected": {
-        "selectionMode": "wholeSuite"
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["no-matched-tests"]
       },
       "patch": [
         {

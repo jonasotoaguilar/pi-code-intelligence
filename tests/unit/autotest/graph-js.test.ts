@@ -127,6 +127,71 @@ export const runtimeChain = import("./lazy").then(() => undefined);
     assert.deepEqual(runtime.gaps, []);
   });
 
+  it("resolves relative directory and package entry points and gaps unresolvable directories", (t) => {
+    const temp = createTestWorkspace(t, "autotest-graph-js-dir-");
+    writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "fastify-like", main: "fastify.js" }));
+    writeWorkspaceFile(temp.root, "fastify.js", "module.exports = function fastify() {};\n");
+    writeWorkspaceFile(temp.root, "lib/plain/index.js", "module.exports = { plain: true };\n");
+    writeWorkspaceFile(temp.root, "lib/esm/index.mjs", "export const esm = true;\n");
+    writeWorkspaceFile(temp.root, "lib/pkg-main/package.json", JSON.stringify({ main: "entry.js" }));
+    writeWorkspaceFile(temp.root, "lib/pkg-main/entry.js", "module.exports = 1;\n");
+    writeWorkspaceFile(temp.root, "lib/pkg-module/package.json", JSON.stringify({ module: "entry.mjs" }));
+    writeWorkspaceFile(temp.root, "lib/pkg-module/entry.mjs", "export const value = 1;\n");
+    writeWorkspaceFile(
+      temp.root,
+      "lib/pkg-exports/package.json",
+      JSON.stringify({ exports: { ".": { import: "./esm.mjs", require: "./cjs.cjs" } } }),
+    );
+    writeWorkspaceFile(temp.root, "lib/pkg-exports/esm.mjs", "export const value = 1;\n");
+    writeWorkspaceFile(temp.root, "lib/pkg-exports/cjs.cjs", "module.exports = 1;\n");
+    writeWorkspaceFile(temp.root, "lib/bad-package/package.json", "{not json");
+    writeWorkspaceFile(
+      temp.root,
+      "test/root.test.js",
+      `const Fastify = require('..')
+const plain = require('../lib/plain')
+const esm = import('../lib/esm')
+const pkgMain = require('../lib/pkg-main')
+const pkgModule = import('../lib/pkg-module')
+const pkgExports = import('../lib/pkg-exports')
+export default [Fastify, plain, esm, pkgMain, pkgModule, pkgExports]
+`,
+    );
+    writeWorkspaceFile(temp.root, "self.test.js", "module.exports = require('.')\n");
+    writeWorkspaceFile(
+      temp.root,
+      "test/unresolved.test.js",
+      `require('../missing-dir')
+require('../lib/bad-package')
+`,
+    );
+
+    const rootTest = extractFileDependencies(temp.root, "test/root.test.js");
+    assert.equal(rootTest.language, "js");
+    assert.equal(rootTest.supported, true);
+    assert.deepEqual(rootTest.dependencies, [
+      "fastify.js",
+      "lib/esm/index.mjs",
+      "lib/pkg-exports/cjs.cjs",
+      "lib/pkg-exports/esm.mjs",
+      "lib/pkg-main/entry.js",
+      "lib/pkg-module/entry.mjs",
+      "lib/plain/index.js",
+    ]);
+    assert.deepEqual(rootTest.gaps, []);
+
+    const selfTest = extractFileDependencies(temp.root, "self.test.js");
+    assert.deepEqual(selfTest.dependencies, ["fastify.js"]);
+    assert.deepEqual(selfTest.gaps, []);
+
+    const unresolved = extractFileDependencies(temp.root, "test/unresolved.test.js");
+    const unresolvedGaps = unresolved.gaps.filter((gap) => gap.code === "unresolved-import");
+    assert.deepEqual(
+      unresolvedGaps.map((gap) => gap.detail).sort(),
+      ["../lib/bad-package", "../missing-dir"],
+    );
+  });
+
   it("records parse gaps for dynamic/computed calls and unresolved relative/alias imports", (t) => {
     const temp = createTestWorkspace(t, "autotest-graph-js-");
     writeWorkspaceFile(

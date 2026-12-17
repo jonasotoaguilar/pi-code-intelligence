@@ -171,6 +171,7 @@ export interface TestMapAffectedResult {
   readonly changedGaps: readonly TestMapGapRecord[];
   readonly tests: readonly TestMapTestRef[];
   readonly matchedCount: number;
+  readonly matchedFileCount: number;
   readonly uncertainCount?: number;
   readonly totalTests: number;
   readonly kindCounts: Readonly<Record<TestKind, number>>;

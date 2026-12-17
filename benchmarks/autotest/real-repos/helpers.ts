@@ -108,6 +108,7 @@ export interface RealCaseReport {
   readonly recycleMisses: number;
   readonly recycleEligible?: boolean;
   readonly parseErrors: readonly string[];
+  readonly parseErrorCount: number;
   readonly status: "pass" | "fail";
   readonly violations: readonly string[];
 }
@@ -262,6 +263,19 @@ export function sortedUnique(values: readonly string[]): string[] {
   return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }
 
+export function summarizeParseErrors(
+  errors: readonly string[],
+  limit = 20,
+): { readonly total: number; readonly errors: string[] } {
+  const unique = sortedUnique(errors);
+  if (unique.length <= limit) return { total: unique.length, errors: unique };
+  const omitted = unique.length - limit;
+  return {
+    total: unique.length,
+    errors: [...unique.slice(0, limit), `+${String(omitted)} more parse error(s) omitted`],
+  };
+}
+
 export function summarizeRealReport(cases: readonly RealCaseReport[]): RealReportMetrics {
   const passedCases = cases.filter((entry) => entry.status === "pass").length;
   const latencies = cases.map((entry) => entry.selectionLatencyMs);
@@ -373,6 +387,7 @@ export function validateRealReportShape(input: unknown): string[] {
     for (const key of ["changedFiles", "selectedFiles", "reasonCodes", "gapCodes", "oracleFailingTests", "escapedTestNames", "parseErrors", "violations"]) {
       if (!Array.isArray(entry[key])) violations.push(`cases[${index}].${key} must be an array`);
     }
+    if (typeof entry["parseErrorCount"] !== "number") violations.push(`cases[${index}].parseErrorCount must be a number`);
     if (entry["selectionMode"] === "wholeSuite" && entry["filtered"] === true) {
       violations.push(`cases[${index}] cannot be both wholeSuite and filtered`);
     }

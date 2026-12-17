@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 
-import { resolveRelativeSpecifier, stripSlashComments, uniqueSorted, type WorkspaceView } from "./context.ts";
+import { stripSlashComments, uniqueSorted, type WorkspaceView } from "./context.ts";
 import type { FileDependencyResult, GraphGap } from "./types.ts";
 
 const JS_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;
@@ -105,6 +105,71 @@ function resolveJsFile(view: WorkspaceView, base: string): string | undefined {
 function workspaceJoin(base: string, target: string): string {
   const normalizedTarget = target.replace(/^\.\//, "");
   return posix.normalize(posix.join(base === "." ? "" : base, normalizedTarget));
+}
+
+function collectPackageEntries(value: unknown, result: string[]): void {
+  if (typeof value === "string") {
+    if (value.trim().length > 0) result.push(value.trim());
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) collectPackageEntries(entry, result);
+    return;
+  }
+  if (typeof value !== "object" || value === null) return;
+  const record = value as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(record, ".")) {
+    collectPackageEntries(record["."], result);
+    return;
+  }
+  for (const key of ["import", "require", "default", "node", "module"]) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) collectPackageEntries(record[key], result);
+  }
+}
+
+function readPackageEntries(
+  view: WorkspaceView,
+  baseDir: string,
+): { readonly entries?: readonly string[]; readonly unreadable?: boolean } {
+  const packagePath = baseDir.length === 0 ? "package.json" : `${baseDir}/package.json`;
+  if (!view.hasFile(packagePath)) return {};
+  const loaded = view.readText(packagePath);
+  if (loaded.text === undefined) return { unreadable: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(loaded.text) as unknown;
+  } catch {
+    return { unreadable: true };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { unreadable: true };
+  const pkg = parsed as Record<string, unknown>;
+  const entries: string[] = [];
+  collectPackageEntries(pkg["exports"], entries);
+  collectPackageEntries(pkg["main"], entries);
+  collectPackageEntries(pkg["module"], entries);
+  return { entries: uniqueSorted(entries) };
+}
+
+function resolveRelativeJs(view: WorkspaceView, file: string, specifier: string): string[] {
+  const baseDir = posix.dirname(file);
+  const joined = posix.normalize(posix.join(baseDir === "." ? "" : baseDir, specifier));
+  if (joined.startsWith("../") || joined === ".." || joined.startsWith("/")) return [];
+  const isRoot = joined === "." || joined === "";
+  if (!isRoot) {
+    const direct = resolveJsFile(view, joined);
+    if (direct !== undefined) return [direct];
+  }
+  const directory = isRoot ? "" : joined;
+  const packageEntries = readPackageEntries(view, directory);
+  if (packageEntries.unreadable === true) return [];
+  const entries: string[] = [];
+  for (const entry of packageEntries.entries ?? []) {
+    const resolved = resolveJsFile(view, workspaceJoin(directory, entry));
+    if (resolved !== undefined && !entries.includes(resolved)) entries.push(resolved);
+  }
+  if (entries.length > 0) return uniqueSorted(entries);
+  const index = resolveJsFile(view, directory.length === 0 ? "index" : `${directory}/index`);
+  return index === undefined ? [] : [index];
 }
 
 function resolveAlias(view: WorkspaceView, specifier: string, aliases: TsAliasConfig): { resolved?: string; matched: boolean } {
@@ -459,12 +524,11 @@ export function extractJsFromView(view: WorkspaceView, file: string): FileDepend
 
   for (const specifier of [...specifiers].sort((left, right) => left.localeCompare(right))) {
     if (specifier.startsWith(".")) {
-      const base = resolveRelativeSpecifier(file, specifier);
-      const resolved = base === undefined ? undefined : resolveJsFile(view, base);
-      if (resolved === undefined) {
+      const resolved = resolveRelativeJs(view, file, specifier);
+      if (resolved.length === 0) {
         gaps.push({ code: "unresolved-import", file, detail: specifier });
       } else {
-        dependencies.push(resolved);
+        dependencies.push(...resolved);
       }
       continue;
     }

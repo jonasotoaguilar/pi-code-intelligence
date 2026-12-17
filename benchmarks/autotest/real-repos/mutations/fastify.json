@@ -81,11 +81,12 @@
     {
       "id": "fastify-unsupported",
       "category": "unsupported",
-      "description": "Adding an unsupported Ruby file records unsupported-language; fastify uncertain closures keep the selection filtered instead of widening to the whole suite.",
+      "description": "Adding an unsupported Ruby file records unsupported-language and widens selection to the whole suite per S7.",
       "changedFiles": ["scripts/oracle-unsupported.rb"],
       "expected": {
-        "selectionMode": "filtered",
-        "reasonCodes": ["unsupported-language"]
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"],
+        "gapCodes": ["unsupported-language"]
       },
       "patch": [
         {

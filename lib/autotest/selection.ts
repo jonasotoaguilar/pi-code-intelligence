@@ -3,7 +3,9 @@ import { posix } from "node:path";
 import { createDefaultAdapters } from "./adapters/index.ts";
 import type { Adapter, ArgvPlan, TestRef, TestSelection } from "./adapters/types.ts";
 import { detectAvailableAdapters, enumerateAdapters, type EnumeratedAdapters } from "./analysis.ts";
+import { isRustDoctestName } from "./adapters/rust.ts";
 import { queryAffectedTests, type AffectedTestsResult } from "./graph/map.ts";
+import { isGlobalGap } from "./graph/gaps.ts";
 import type { SelectionCompleteness, SelectionGap, SelectionReason } from "./graph/types.ts";
 import { confineWorkspacePath } from "./paths.ts";
 import type { AutotestStore, StoreResult, WorkspaceRef } from "./store.ts";
@@ -132,6 +134,10 @@ export interface TargetArgvPlan {
   readonly plan: ArgvPlan;
 }
 
+export interface BuildTargetArgvPlansOptions {
+  readonly fullSuite?: boolean;
+}
+
 /**
  * Builds deterministic adapter argv plans for an explicit target list. Shared by the selection
  * engine and the hook executor so both invoke a runner with the same argv and ordering.
@@ -140,6 +146,7 @@ export function buildTargetArgvPlans(
   root: string,
   targets: readonly SelectionTarget[],
   adapters: readonly Adapter[],
+  options: BuildTargetArgvPlansOptions = {},
 ): TargetArgvPlan[] {
   const byAdapter = new Map<string, SelectionTarget[]>();
   for (const target of targets) {
@@ -151,6 +158,33 @@ export function buildTargetArgvPlans(
   for (const [adapterId, list] of [...byAdapter.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     const adapter = adapters.find((candidate) => candidate.id === adapterId);
     if (adapter === undefined) continue;
+    if (adapterId === "rust" && options.fullSuite === true) {
+      const selection: TestSelection = { root, fullSuite: true };
+      try {
+        result.push({ adapterId, adapter, selection, plan: adapter.argv(selection) });
+      } catch {
+        // A runner that cannot build argv is reported by the callback's fallback path.
+      }
+      continue;
+    }
+    if (adapterId === "rust") {
+      const groups = [
+        list.filter((target) => !isRustDoctestName(target.name)),
+        list.filter((target) => isRustDoctestName(target.name)),
+      ];
+      for (const group of groups) {
+        if (group.length === 0) continue;
+        const files = [...new Set(group.map((target) => target.file))].sort((left, right) => left.localeCompare(right));
+        const names = [...new Set(group.map((target) => target.name))].sort((left, right) => left.localeCompare(right));
+        const selection: TestSelection = { root, files, names };
+        try {
+          result.push({ adapterId, adapter, selection, plan: adapter.argv(selection) });
+        } catch {
+          // A runner that cannot build argv is reported by the callback's fallback path.
+        }
+      }
+      continue;
+    }
     const files = [...new Set(list.map((target) => target.file))].sort((left, right) => left.localeCompare(right));
     const names = [...new Set(list.map((target) => target.name))].sort((left, right) => left.localeCompare(right));
     let selection: TestSelection;
@@ -159,8 +193,6 @@ export function buildTargetArgvPlans(
       // `go test -json` reports package import paths, never source file paths; keep file
       // selectors out of the plan selection so they are not misread as unmatched filters.
       selection = { root, packages, names };
-    } else if (adapterId === "rust") {
-      selection = { root, files, names };
     } else {
       selection = { root, files };
     }
@@ -177,8 +209,9 @@ function buildArgvPlans(
   root: string,
   targets: readonly SelectionTarget[],
   adapters: readonly Adapter[],
+  fullSuite = false,
 ): { readonly filters: AdapterSelectionFilter[]; readonly argvPlans: ArgvPlan[] } {
-  const plans = buildTargetArgvPlans(root, targets, adapters);
+  const plans = buildTargetArgvPlans(root, targets, adapters, fullSuite ? { fullSuite: true } : {});
   return {
     filters: plans.map((entry) => ({ adapterId: entry.adapterId, selection: entry.selection })),
     argvPlans: plans.map((entry) => entry.plan),
@@ -228,7 +261,7 @@ function fallbackResult(input: {
   const rawTargets = wholeSuite ? input.allRefs : changedTestRefs;
   const bounded = applyBounds(rawTargets, input.maxTests, [], input.completeness ?? "partial");
   const targets = bounded.refs.map((ref) => toSelectionTarget(ref));
-  const { filters, argvPlans } = buildArgvPlans(input.root, targets, input.adapters);
+  const { filters, argvPlans } = buildArgvPlans(input.root, targets, input.adapters, wholeSuite);
   return {
     adapterId: adapterIdOf(input.adapters),
     targets,
@@ -331,13 +364,14 @@ export function selectTests(
       { code: "explicit-full-suite", detail: "caller requested the explicit full suite" },
     ];
     let completeness: SelectionCompleteness = "complete";
-    if (current.gaps.length > 0) {
+    const globalEnumerationGaps = current.gaps.filter(isGlobalGap);
+    if (globalEnumerationGaps.length > 0) {
       completeness = "partial";
-      reasons.push({ code: "enumerate-incomplete", detail: current.gaps.map((gap) => gap.detail).join("; ") });
+      reasons.push({ code: "enumerate-incomplete", detail: globalEnumerationGaps.map((gap) => gap.detail).join("; ") });
     }
     const bounded = applyBounds(current.refs, maxTests, reasons, completeness);
     const targets = bounded.refs.map((ref) => toSelectionTarget(ref));
-    const plans = buildArgvPlans(root, targets, available);
+    const plans = buildArgvPlans(root, targets, available, true);
     return {
       adapterId: adapterIdOf(available),
       targets,
@@ -412,12 +446,13 @@ export function selectTests(
   let truncated = data.truncated;
   const uncertainById = new Map(data.tests.map((test) => [test.testId, test.uncertain === true]));
 
-  if (current.gaps.length > 0) {
+  const globalEnumerationGaps = current.gaps.filter(isGlobalGap);
+  if (globalEnumerationGaps.length > 0) {
     wholeSuite = true;
     if (completeness === "complete") completeness = "partial";
     reasons.push({
       code: "enumerate-incomplete",
-      detail: "adapter enumeration reported unknowns; widening to the whole suite",
+      detail: "adapter enumeration reported workspace-level unknowns; widening to the whole suite",
     });
     gaps.push(...current.gaps);
   }
@@ -518,7 +553,7 @@ export function selectTests(
   const bounded = applyBounds(selectedRefs, maxTests, dedupeReasons(reasons), completeness);
   const finalRefs = bounded.refs;
   const targets = finalRefs.map((ref) => toSelectionTarget(ref, uncertainById.get(ref.id) === true));
-  const plans = buildArgvPlans(root, targets, available);
+  const plans = buildArgvPlans(root, targets, available, wholeSuite);
   const finalTruncated = truncated || bounded.truncated;
   return {
     adapterId: adapterIdOf(available),

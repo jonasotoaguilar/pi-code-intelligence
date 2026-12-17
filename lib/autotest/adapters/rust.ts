@@ -1,4 +1,7 @@
+import { posix } from "node:path";
+
 import type { TestKind, TestOutcome } from "../types.ts";
+import { stripRustStringsAndComments } from "../graph/context.ts";
 import { existingInputs, findBinary, readWorkspaceText, walkWorkspaceFiles, workspaceFileExists } from "./fs.ts";
 import { parseJUnitXml } from "./junit.ts";
 import {
@@ -75,12 +78,47 @@ function rustKind(file: string, symbol: string, fallback: "unit" | "integration"
   return classified === "unknown" ? "unit" : classified;
 }
 
-function parseIntegrationFile(file: string, source: string): { refs: TestRef[]; unknowns: string[] } {
+export function isRustDoctestName(name: string): boolean {
+  return / - \(line \d+(?:, col \d+)?\)$/.test(name);
+}
+
+function normalizeDoctestOutputName(name: string): string {
+  const match = /^(.* - \(line \d+(?:, col \d+)?\)) - (?:compile|run)$/.exec(name);
+  return match?.[1] ?? name;
+}
+
+function findCrateDir(root: string, file: string): string {
+  let dir = posix.dirname(file);
+  if (dir === ".") dir = "";
+  for (;;) {
+    const manifest = dir.length === 0 ? "Cargo.toml" : `${dir}/Cargo.toml`;
+    if (workspaceFileExists(root, manifest)) return dir;
+    if (dir.length === 0) return "";
+    const parent = posix.dirname(dir);
+    dir = parent === "." ? "" : parent;
+  }
+}
+
+function integrationModulePrefix(file: string): string[] {
+  const parts = file.replaceAll("\\", "/").split("/");
+  if (parts[0] !== "tests" || parts.length <= 2) return [];
+  let rest = parts.slice(2).join("/");
+  if (rest === "main.rs" || rest === "lib.rs" || rest === "mod.rs") return [];
+  rest = rest.replace(/\.rs$/, "");
+  if (rest.endsWith("/mod")) rest = rest.slice(0, -4);
+  return rest.split("/").filter((segment) => segment.length > 0);
+}
+
+function parseIntegrationFile(file: string, rawSource: string): { refs: TestRef[]; unknowns: string[] } {
+  const source = stripRustStringsAndComments(rawSource);
   const refs: TestRef[] = [];
   const unknowns: string[] = [];
   const occurrences = new Map<string, number>();
+  const modulePrefix = integrationModulePrefix(file);
   let pendingTest = false;
-  const add = (name: string, symbol: string): void => {
+  const add = (fn: string): void => {
+    const name = [...modulePrefix, fn].filter((part) => part.length > 0).join("::");
+    const symbol = fn;
     const kind: TestKind = rustKind(file, symbol, "integration");
     const granularity = isSymbolSelectable(kind) ? "symbol" : "file";
     const occurrence = occurrences.get(name) ?? 0;
@@ -104,11 +142,91 @@ function parseIntegrationFile(file: string, source: string): { refs: TestRef[]; 
     if (/^\s*#\[/.test(line)) continue;
     if (pendingTest) {
       const fnMatch = FN_PATTERN.exec(line);
-      if (fnMatch !== null) add(fnMatch[1] as string, fnMatch[1] as string);
+      if (fnMatch !== null) add(fnMatch[1] as string);
       pendingTest = false;
     }
   }
   return { refs, unknowns };
+}
+
+function isRustDoctestInfo(info: string): boolean {
+  const trimmed = info.trim();
+  if (trimmed.length === 0) return true;
+  const tokens = trimmed.split(/[\s,]+/).filter((token) => token.length > 0);
+  const first = (tokens[0] ?? "").toLowerCase();
+  if (first === "rust" || first.startsWith("edition")) return true;
+  return new Set([
+    "no_run",
+    "ignore",
+    "should_panic",
+    "compile_fail",
+    "standalone_crate",
+    "test_harness",
+    "allow_fail",
+    "run",
+    "compile",
+  ]).has(first);
+}
+
+function parseDoctests(file: string, source: string, displayPath: string): TestRef[] {
+  const refs: TestRef[] = [];
+  const lines = source.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLength = 0;
+  let openLine = 0;
+  let blockIsDoctest = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const raw = lines[index] as string;
+    const trimmed = raw.trimStart();
+    const doc = /^\s*\/\/([!/])(.*)$/.exec(raw);
+    if (doc === null || trimmed.startsWith("////")) {
+      inFence = false;
+      blockIsDoctest = false;
+      continue;
+    }
+    let content = doc[2] as string;
+    if (content.startsWith(" ")) content = content.slice(1);
+    const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(content);
+    if (!inFence) {
+      if (fence !== null) {
+        const marker = fence[1] as string;
+        inFence = true;
+        fenceChar = marker[0] as string;
+        fenceLength = marker.length;
+        openLine = index + 1;
+        blockIsDoctest = isRustDoctestInfo(fence[2] as string);
+      }
+      continue;
+    }
+    if (
+      fence !== null &&
+      (fence[1] as string)[0] === fenceChar &&
+      (fence[1] as string).length >= fenceLength &&
+      (fence[2] as string).trim().length === 0
+    ) {
+      if (blockIsDoctest) {
+        const name = `${displayPath} - (line ${String(openLine)})`;
+        refs.push({
+          id: canonicalTestId(RUST_ADAPTER_ID, file, name),
+          file,
+          name,
+          kind: "integration",
+          granularity: "file",
+          adapter: RUST_ADAPTER_ID,
+        });
+      }
+      inFence = false;
+      blockIsDoctest = false;
+    }
+  }
+  return refs;
+}
+
+function hasUnenumerableDoctests(source: string): boolean {
+  const stripped = stripRustStringsAndComments(source);
+  if (/#\[\s*doc\s*=\s*\]/.test(stripped)) return true;
+  return /\/\*\*[\s\S]*?```/.test(source) || /\/\*![\s\S]*?```/.test(source);
 }
 
 function rustModulePrefix(file: string): string[] {
@@ -120,7 +238,8 @@ function rustModulePrefix(file: string): string[] {
   return stem.split("/").filter((segment) => segment.length > 0);
 }
 
-function parseUnitFile(file: string, source: string): { refs: TestRef[]; unknowns: string[] } {
+function parseUnitFile(file: string, rawSource: string): { refs: TestRef[]; unknowns: string[] } {
+  const source = stripRustStringsAndComments(rawSource);
   const refs: TestRef[] = [];
   const unknowns: string[] = [];
   const occurrences = new Map<string, number>();
@@ -227,30 +346,83 @@ export function createRustAdapter(options: RustAdapterOptions = {}): Adapter {
           unknowns.push(`unreadable:${file}`);
           continue;
         }
-        const integration = /^tests\/[^/]+\.rs$/.test(file);
+        const integration = file.startsWith("tests/") && file.endsWith(".rs");
         const parsed = integration ? parseIntegrationFile(file, source) : parseUnitFile(file, source);
         tests.push(...parsed.refs);
         unknowns.push(...parsed.unknowns);
+        if (file.startsWith("src/") && file.endsWith(".rs")) {
+          const crateDir = findCrateDir(workspace.root, file);
+          const displayPath =
+            crateDir.length === 0 ? file : file.startsWith(`${crateDir}/`) ? file.slice(crateDir.length + 1) : file;
+          const doctests = parseDoctests(file, source, displayPath);
+          if (doctests.length > 0) {
+            if (runner === "cargo-test") tests.push(...doctests);
+            else unknowns.push(`doctest-unenumerable:${file}`);
+          }
+          if (hasUnenumerableDoctests(source)) unknowns.push(`doctest-unenumerable:${file}`);
+        }
       }
-      return { adapter: RUST_ADAPTER_ID, tests, complete: unknowns.length === 0, unknowns };
+      tests.sort(
+        (left, right) =>
+          left.file.localeCompare(right.file) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
+      );
+      const uniqueUnknowns = [...new Set(unknowns)].sort((left, right) => left.localeCompare(right));
+      return { adapter: RUST_ADAPTER_ID, tests, complete: uniqueUnknowns.length === 0, unknowns: uniqueUnknowns };
     },
 
     argv(selection: TestSelection): ArgvPlan {
       const files = normalizeSelectionFiles(selection.root, selection.files);
       const names = [...(selection.names ?? [])].sort((left, right) => left.localeCompare(right));
       const packages = [...new Set(selection.packages ?? [])].sort((left, right) => left.localeCompare(right));
+      const unitFlags = new Set<string>();
+      const testTargets = new Set<string>();
+      for (const file of files) {
+        const crateDir = findCrateDir(selection.root, file);
+        const relative =
+          crateDir.length === 0 ? file : file.startsWith(`${crateDir}/`) ? file.slice(crateDir.length + 1) : file;
+        if (relative.startsWith("tests/")) {
+          const rest = relative.slice("tests/".length);
+          const slash = rest.indexOf("/");
+          const target = slash === -1 ? rest.replace(/\.rs$/, "") : rest.slice(0, slash);
+          if (target.length > 0) testTargets.add(target);
+          continue;
+        }
+        if (relative.startsWith("src/")) {
+          const prefix = crateDir.length === 0 ? "" : `${crateDir}/`;
+          if (workspaceFileExists(selection.root, `${prefix}src/lib.rs`)) unitFlags.add("--lib");
+          if (workspaceFileExists(selection.root, `${prefix}src/main.rs`) || relative.startsWith("src/bin/")) {
+            unitFlags.add("--bins");
+          }
+        }
+      }
+      const sortedTargets = [...testTargets].sort((left, right) => left.localeCompare(right));
+      const doctestNames = names.filter(isRustDoctestName);
+      const nonDoctestNames = names.filter((name) => !isRustDoctestName(name));
+      const fullSuiteArgs = (): string[] => {
+        if (runner === "nextest") {
+          return ["nextest", "run", ...packages.flatMap((pkg) => ["-p", pkg]), "--message-format", "libtest-json"];
+        }
+        return ["test", ...packages.flatMap((pkg) => ["-p", pkg])];
+      };
       if (runner === "nextest") {
+        if (selection.fullSuite === true || (doctestNames.length > 0 && nonDoctestNames.length > 0)) {
+          return {
+            command: "cargo",
+            args: fullSuiteArgs(),
+            cwd: selection.root,
+            report: { format: "libtest-json", stdout: true, stderr: true },
+            selection: { files, names, granularity: "symbol" },
+          };
+        }
         const args = ["nextest", "run"];
         for (const pkg of packages) args.push("-p", pkg);
-        if (names.length > 0) {
-          const filterset = names.map((name) => `test(=${escapeRegExpLiteral(name)})`).join(" | ");
+        if (nonDoctestNames.length > 0) {
+          const filterset = nonDoctestNames.map((name) => `test(=${escapeRegExpLiteral(name)})`).join(" | ");
           args.push("-E", filterset);
         }
-        for (const file of files) {
-          if (/^tests\/[^/]+\.rs$/.test(file)) {
-            const target = (file.slice("tests/".length).split("/").pop() ?? file).replace(/\.rs$/, "");
-            args.push("--test", target);
-          }
+        for (const target of sortedTargets) args.push("--test", target);
+        for (const flag of ["--lib", "--bins"]) {
+          if (unitFlags.has(flag)) args.push(flag);
         }
         args.push("--message-format", "libtest-json");
         return {
@@ -261,18 +433,39 @@ export function createRustAdapter(options: RustAdapterOptions = {}): Adapter {
           selection: { files, names, granularity: "symbol" },
         };
       }
-      const args = ["test"];
-      for (const pkg of packages) args.push("-p", pkg);
-      for (const file of files) {
-        if (/^tests\/[^/]+\.rs$/.test(file)) {
-          const target = (file.slice("tests/".length).split("/").pop() ?? file).replace(/\.rs$/, "");
-          args.push("--test", target);
-        } else if (file.endsWith("lib.rs")) {
-          args.push("--lib");
-        } else if (file.endsWith("main.rs")) {
-          args.push("--bin", file.split("/").pop()?.replace(/\.rs$/, "") ?? "main");
-        }
+      if (selection.fullSuite === true || (doctestNames.length > 0 && nonDoctestNames.length > 0)) {
+        return {
+          command: "cargo",
+          args: fullSuiteArgs(),
+          cwd: selection.root,
+          report: { format: "libtest", stdout: true, stderr: true },
+          selection: { files, names, granularity: "symbol" },
+        };
       }
+      if (nonDoctestNames.length === 0 && doctestNames.length > 0) {
+        const args = ["test", ...packages.flatMap((pkg) => ["-p", pkg]), "--doc", "--", ...doctestNames];
+        return {
+          command: "cargo",
+          args,
+          cwd: selection.root,
+          report: { format: "libtest", stdout: true, stderr: true },
+          selection: { files, names, granularity: "symbol" },
+        };
+      }
+      if (names.length === 0 && unitFlags.size > 0 && sortedTargets.length > 0) {
+        return {
+          command: "cargo",
+          args: fullSuiteArgs(),
+          cwd: selection.root,
+          report: { format: "libtest", stdout: true, stderr: true },
+          selection: { files, names, granularity: "symbol" },
+        };
+      }
+      const args = ["test", ...packages.flatMap((pkg) => ["-p", pkg])];
+      for (const flag of ["--lib", "--bins"]) {
+        if (unitFlags.has(flag)) args.push(flag);
+      }
+      for (const target of sortedTargets) args.push("--test", target);
       if (names.length > 0) args.push("--", ...names);
       return {
         command: "cargo",
@@ -526,7 +719,7 @@ function parseLibtestText(input: ReportInput): ParsedReport {
     }
     const row = rowPattern.exec(line);
     if (row !== null) {
-      const name = row[1] as string;
+      const name = normalizeDoctestOutputName(row[1] as string);
       const token = row[2] as string;
       const outcome: TestOutcome = token === "ok" ? "pass" : token === "FAILED" ? "fail" : "skip";
       const key = `${fallbackFile}\u0000${name}`;

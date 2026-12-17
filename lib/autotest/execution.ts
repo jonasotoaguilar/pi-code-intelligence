@@ -549,7 +549,9 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
               .join("; ") || undefined;
     }
 
-    const initialPlans = buildTargetArgvPlans(canonicalRoot, targets, active);
+    const initialPlans = buildTargetArgvPlans(canonicalRoot, targets, active, {
+      fullSuite: filterMode === "whole-suite",
+    });
     if (initialPlans.length === 0) return { status: "unchanged", reason: "no-tests" };
 
     interface RecycledEntry {
@@ -650,7 +652,9 @@ export async function runAffectedAutoTests(input: AutoTestExecutionInput): Promi
               .filter((target) => plannedById.has(target.testId))
               .map((target) => plannedById.get(target.testId) as RecycledEntry);
             remainingTargets = targets.filter((target) => !plannedById.has(target.testId));
-            runPlans = buildTargetArgvPlans(canonicalRoot, remainingTargets, active);
+            runPlans = buildTargetArgvPlans(canonicalRoot, remainingTargets, active, {
+              fullSuite: filterMode === "whole-suite",
+            });
           }
         }
       }

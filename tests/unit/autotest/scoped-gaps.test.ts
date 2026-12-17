@@ -290,11 +290,13 @@ describe("scoped map gaps and incremental updates (T8b)", () => {
     assert.ok(selection.gaps.some((gap) => gap.code === "go-mod-missing"));
   });
 
-  it("scopes an unsupported-language file that is in a test closure and widens on no-match", (t) => {
+  it("widens the whole suite when an unsupported-language file changes or is added", (t) => {
     const temp = createTestWorkspace(t, "autotest-scoped-unsupported-");
     writeWorkspaceFile(temp.root, "package.json", JSON.stringify({ name: "asset-gap", scripts: { test: "node --test" } }));
+    writeWorkspaceFile(temp.root, "src/clean.ts", "export const clean = 1;\n");
     writeWorkspaceFile(temp.root, "data/config.rb", "puts 'asset'\n");
     writeWorkspaceFile(temp.root, "tests/asset.test.ts", 'import data from "../data/config.rb";\n');
+    writeWorkspaceFile(temp.root, "tests/clean.test.ts", 'import { clean } from "../src/clean";\n');
     const adapter = createNodeTestAdapter();
     const workspace = { id: "ws-scoped-unsupported", root: temp.root };
     unwrapStore(ensureTestMap(workspace, [adapter], { store: temp.store, envFingerprint: ENV_FP }), "map");
@@ -315,20 +317,25 @@ describe("scoped map gaps and incremental updates (T8b)", () => {
       adapters: [adapter],
       envFingerprint: ENV_FP,
     });
-    assert.equal(selection.wholeSuite, false);
-    assert.equal(selection.filtered, true);
+    assert.equal(selection.wholeSuite, true);
+    assert.equal(selection.filtered, false);
+    assert.equal(selection.recycleEligible, false);
     assert.ok(selection.reasons.some((reason) => reason.code === "unsupported-language"));
-    assert.deepEqual(selection.targets.map((target) => target.file), ["tests/asset.test.ts"]);
+    assert.ok(selection.gaps.some((gap) => gap.code === "unsupported-language"));
+    assert.deepEqual(selection.targets.map((target) => target.file), ["tests/asset.test.ts", "tests/clean.test.ts"]);
 
     writeWorkspaceFile(temp.root, "scripts/helper.rb", "puts 'unrelated'\n");
-    const unmatched = selectTests(workspace, ["scripts/helper.rb"], {
+    const added = selectTests(workspace, ["scripts/helper.rb"], {
       store: temp.store,
       adapters: [adapter],
       envFingerprint: ENV_FP,
     });
-    assert.equal(unmatched.wholeSuite, true);
-    assert.ok(unmatched.reasons.some((reason) => reason.code === "unsupported-language"));
-    assert.ok(unmatched.reasons.some((reason) => reason.code === "no-matched-tests"));
+    assert.equal(added.wholeSuite, true);
+    assert.equal(added.filtered, false);
+    assert.equal(added.recycleEligible, false);
+    assert.ok(added.reasons.some((reason) => reason.code === "unsupported-language"));
+    assert.ok(added.gaps.some((gap) => gap.code === "unsupported-language"));
+    assert.deepEqual(added.targets.map((target) => target.file), ["tests/asset.test.ts", "tests/clean.test.ts"]);
   });
 
   it("handles incremental edits, additions, deletions, test changes and gap changes matching a full rebuild", async (t) => {

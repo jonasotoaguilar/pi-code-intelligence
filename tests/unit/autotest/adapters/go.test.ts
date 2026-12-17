@@ -61,6 +61,7 @@ import "testing"
 
 func TestDynamic(t *testing.T) {
     t.Run(fmt.Sprintf("case-%d", 1), func(t *testing.T) {})
+    t.Run("prefix-"+t.Name(), func(t *testing.T) {})
 }
 `,
     );

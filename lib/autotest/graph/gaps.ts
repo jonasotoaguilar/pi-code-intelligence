@@ -26,6 +26,7 @@ export const LOCAL_GAP_CODES = new Set<string>([
   "dynamic-python-import",
   "unresolved-module",
   "unresolved-local-package",
+  "dynamic-subtest",
   "parse-error",
   "rust-module-unresolved",
   "rust-include-unresolved",

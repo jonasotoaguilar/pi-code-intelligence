@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -11,11 +11,15 @@ import {
   formatRealReportMarkdown,
   loadRealMutationManifests,
   parseRealMutationManifest,
+  summarizeParseErrors,
   summarizeRealReport,
   validateRealReportShape,
   type RealCaseReport,
   type RealRepoReport,
 } from "../../../benchmarks/autotest/real-repos/helpers.ts";
+import { createNodeTestAdapter } from "../../../lib/autotest/adapters/node.ts";
+import { ensureTestMap } from "../../../lib/autotest/graph/map.ts";
+import { openAutotestStore } from "../../../lib/autotest/store.ts";
 
 function sampleCase(overrides: Partial<RealCaseReport> = {}): RealCaseReport {
   return {
@@ -52,6 +56,7 @@ function sampleCase(overrides: Partial<RealCaseReport> = {}): RealCaseReport {
     recycleHits: 0,
     recycleMisses: 0,
     parseErrors: [],
+    parseErrorCount: 0,
     status: "pass",
     violations: [],
     ...overrides,
@@ -126,6 +131,12 @@ describe("autotest real-repository harness helpers", () => {
       .filter((manifest) => manifest.cases.some((entry) => entry.category === "recycle"))
       .map((manifest) => manifest.repo);
     assert.deepEqual(recyclingRepos, ["fastify"]);
+    const casesById = new Map(manifests.flatMap((manifest) => manifest.cases.map((entry) => [entry.id, entry] as const)));
+    assert.equal(casesById.get("fastify-unsupported")?.expected.selectionMode, "wholeSuite");
+    assert.equal(casesById.get("ken-direct")?.expected.selectionMode, "filtered");
+    assert.equal(casesById.get("ken-no-match")?.expected.selectionMode, "wholeSuite");
+    assert.equal(casesById.get("litmus-direct")?.expected.selectionMode, "filtered");
+    assert.equal(casesById.get("litmus-config")?.expected.selectionMode, "wholeSuite");
   });
 
   it("rejects malformed manifests and unsafe patch files", () => {
@@ -221,5 +232,67 @@ describe("autotest real-repository harness helpers", () => {
     const violations = validateRealReportShape(broken);
     assert.ok(violations.some((entry) => entry.includes("schemaVersion")));
     assert.ok(violations.some((entry) => entry.includes("selectionMode")));
+  });
+
+  it("caps and summarizes parse error details while keeping the total", () => {
+    const errors = Array.from({ length: 25 }, (_, index) => `error ${String(index).padStart(2, "0")}`);
+    const summarized = summarizeParseErrors([...errors, "error 00"], 5);
+    assert.equal(summarized.total, 25);
+    assert.equal(summarized.errors.length, 6);
+    assert.deepEqual(summarized.errors.slice(0, 5), ["error 00", "error 01", "error 02", "error 03", "error 04"]);
+    assert.equal(summarized.errors[5], "+20 more parse error(s) omitted");
+    const small = summarizeParseErrors(["b", "a"], 5);
+    assert.deepEqual(small, { total: 2, errors: ["a", "b"] });
+  });
+
+  it("resolves require('..') test files to fastify.js on a cached fastify copy when available", (t) => {
+    const cacheRoot = join(
+      process.env["HOME"] ?? "",
+      ".cache",
+      "pi-code-intelligence",
+      "bench-repos",
+      "github.com-fastify-fastify",
+    );
+    if (!existsSync(cacheRoot)) {
+      t.skip("cached fastify source is not present");
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), "autotest-fastify-cache-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const root = join(dir, "workspace");
+    cpSync(cacheRoot, root, {
+      recursive: true,
+      filter: (sourcePath) => {
+        const segments = sourcePath.split(/[\\/]/);
+        return !segments.some((segment) => [".git", ".codegraph", "node_modules"].includes(segment));
+      },
+    });
+    const opened = openAutotestStore({ databasePath: join(dir, "autotest.db") });
+    assert.equal(opened.status, "opened");
+    if (opened.status !== "opened") return;
+    t.after(() => opened.store.close());
+    const adapter = createNodeTestAdapter();
+    const workspace = { id: "ws-fastify-cache", root };
+    const report = ensureTestMap(workspace, [adapter], { store: opened.store, maxFiles: 20_000 });
+    assert.equal(report.status, "found");
+    if (report.status !== "found") return;
+    const snapshot = opened.store.readTestMapSnapshot({ workspaceId: workspace.id });
+    assert.equal(snapshot.status, "found");
+    if (snapshot.status !== "found") return;
+    const dependents = new Set(
+      snapshot.value.edges.filter((edge) => edge.to === "fastify.js").map((edge) => edge.from),
+    );
+    assert.ok(dependents.has("test/hooks.test.js"));
+    const rootRequireFiles = readdirSync(join(root, "test"), { recursive: true, encoding: "utf8" })
+      .map((entry) => `test/${entry.replaceAll("\\", "/")}`)
+      .filter((file) => /\.test\.[cm]?[jt]sx?$/.test(file))
+      .filter((file) => /require\(\s*['"]\.\.['"]\s*\)/.test(readFileSync(join(root, file), "utf8")))
+      .sort();
+    assert.ok(rootRequireFiles.length >= 90, `expected many fastify require('..') tests, got ${String(rootRequireFiles.length)}`);
+    const missing = rootRequireFiles.filter((file) => !dependents.has(file));
+    assert.deepEqual(missing, []);
+    assert.ok(
+      !snapshot.value.gaps.some((gap) => gap.code === "unresolved-import" && gap.detail === ".."),
+    );
   });
 });

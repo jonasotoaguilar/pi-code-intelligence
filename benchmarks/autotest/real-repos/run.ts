@@ -47,6 +47,7 @@ import {
   formatRealReportMarkdown,
   loadRealMutationManifests,
   REAL_REPOS_ROOT,
+  summarizeParseErrors,
   summarizeRealReport,
   validateRealReportShape,
   type RealBaselineOracle,
@@ -127,7 +128,7 @@ function repoSpecs(): readonly RepoSpec[] {
       sourcePath: join(upstream, "ken"),
       scope: "Go packages engine and internal/db (full test files; bounded real-repo scope)",
       scopeFilter:
-        "Keep production files of all packages; keep _test.go only under engine/ and internal/db/ (dynamic t.Run files retained, so selection conservatively widens to the whole bounded suite)",
+        "Keep production files of all packages; keep _test.go only under engine/ and internal/db/ (dynamic t.Run files retained as file-scoped uncertain closures)",
       includedTestPackagePrefixes: ["engine/", "internal/db/"],
       oracleConcurrency: 1,
     },
@@ -964,6 +965,7 @@ async function executeRegularCase(
   if (escaped.length > 0) violations.push(`escaped oracle failures: ${escaped.join(", ")}`);
 
   const selectedTests = selectedTestCount(oracle.tests, selection);
+  const parseErrorSummary = summarizeParseErrors([...oracleParseErrors, ...selectedParseErrors]);
   const report: RealCaseReport = {
     id: testCase.id,
     repo: repo.id,
@@ -997,7 +999,8 @@ async function executeRegularCase(
     escapedTestNames: escaped,
     recycleHits: 0,
     recycleMisses: 0,
-    parseErrors: sortUniqueStrings([...oracleParseErrors, ...selectedParseErrors]),
+    parseErrors: parseErrorSummary.errors,
+    parseErrorCount: parseErrorSummary.total,
     ...(oracle.retries > 0 ? { oracleRetries: oracle.retries } : {}),
     status: violations.length === 0 ? "pass" : "fail",
     violations,
@@ -1241,7 +1244,10 @@ async function executeRecycleCase(
     recycleHits,
     recycleMisses,
     recycleEligible: selection.recycleEligible,
-    parseErrors: [...collectParseErrors(mutatedOracle.runs), ...notes].slice(0, 30),
+    ...(() => {
+      const summary = summarizeParseErrors([...collectParseErrors(mutatedOracle.runs), ...notes], 30);
+      return { parseErrors: summary.errors, parseErrorCount: summary.total };
+    })(),
     ...(mutatedOracle.retries > 0 ? { oracleRetries: mutatedOracle.retries } : {}),
     status: violations.length === 0 ? "pass" : "fail",
     violations,
@@ -1492,6 +1498,7 @@ async function main(): Promise<void> {
           recycleHits: 0,
           recycleMisses: 0,
           parseErrors: [],
+          parseErrorCount: 0,
           status: "fail",
           violations: [message],
         });
@@ -1501,42 +1508,11 @@ async function main(): Promise<void> {
   }
 
   const metrics = summarizeRealReport(cases);
-  const productFindings: RealRepoReport["productFindings"] = [
-    {
-      repo: "fastify",
-      title: "JavaScript graph misses directory-root require('..') so package.json main is not a dependency edge",
-      evidence:
-        "In the fastify temp copy, 100 test files use require('..'); the map attributes only 48/199 test files as depending on fastify.js and no unresolved-import gap is emitted for test/hooks.test.js's require('..') (deps: lib/symbols.js, test/helper.js, test/hooks.test.js). Mutation cases avoid the false negative; the gap is recorded for follow-up.",
-    },
-    {
-      repo: "fastify",
-      title: "Unsupported changed file stays filtered when uncertain closures exist instead of widening the whole suite",
-      evidence:
-        "Adding scripts/oracle-unsupported.rb to fastify yields selectionMode=filtered with reason unsupported-language and gap unsupported-language; 1898 oracle tests are covered only because uncertain-closure tests are always selected, not because the unsupported file is proven unaffected. S7 expects explicit whole-suite widening on unsupported-language changes.",
-    },
-    {
-      repo: "cargo-litmus",
-      title: "Rust adapter enumeration misses nested integration tests and marks include! sources as global enumeration gaps",
-      evidence:
-        "Adapter enumeration finds 99 tests (14 src files) while cargo test --list reports 207 tests (97 lib unit, 0 main, 109 tests/integration/main.rs, 1 doctest); unknowns include macro-generated-tests:src/compilation.rs, src/parser.rs, tests/integration/index_cli.rs, forcing whole-suite widening for every litmus case.",
-    },
-    {
-      repo: "ken",
-      title: "Go adapter dynamic-subtest enumeration gaps widen the entire workspace suite",
-      evidence:
-        "ken enumeration reports 37 dynamic-subtest unknowns (e.g. engine/env_test.go, internal/db/db_test.go); any dynamic t.Run test file makes map metadata incomplete and selectTests widen every change to the whole bounded suite (and cap targets at maxTests=200 when the suite exceeds 200).",
-    },
-    {
-      repo: "pgr",
-      title: "Rust adapter mixes unit and integration targets behind a single --test selector",
-      evidence:
-        "Probed pgr (commit from ~/dev/upstream/pgr): adapter argv with files [src/ranking.rs, tests/mcp_integration.rs] emits `cargo test --test mcp_integration ...`, which omits the 50 unit tests in src/main.rs; selecting a ranking.rs change can therefore execute only the 13 integration tests while 50 enumerated unit tests exist. Documented without editing production code.",
-    },
-  ];
+  const productFindings: RealRepoReport["productFindings"] = [];
   const limitations = [
-    "cargo-litmus selection always widens to the whole suite because adapter enumeration reports 4 unknown macro-generated/include gaps; the selected run still filters by the 99 enumerated test names, saving integration/doctest execution.",
-    "cargo-litmus and ken recycle cases are omitted because selectTests returns wholeSuite (recycleEligible=false) for every change due to global enumeration gaps; fastify carries the recycling scenario.",
-    "ken scope is bounded to test packages engine and internal/db (164 statically enumerated tests; dynamic t.Run files retained so selection conservatively widens to the whole bounded suite) to keep full-oracle mutation runs bounded; production files for all packages remain in the copy for graph extraction. The unfiltered repository has 1348 Go test events and ~2 minutes per full run plus toolchain-spawning packages; internal/buildchecks was excluded because its doc/subprocess integrity tests assume the full repository test-file inventory.",
+    "cargo-litmus enumeration now finds 207 tests (97 lib unit, 109 nested integration, 1 doctest) with no false include! gaps; filtered changes run mixed unit+integration targets with --lib/--bins and --test integration, and doctests run as a separate --doc plan.",
+    "cargo-litmus and ken recycle cases are omitted from the frozen mutation manifests even though their changes now select filtered plans; fastify carries the recycling scenario.",
+    "ken scope is bounded to test packages engine and internal/db (dynamic t.Run files retained as file-scoped uncertain closures) to keep full-oracle mutation runs bounded; production files for all packages remain in the copy for graph extraction. The unfiltered repository has 1348 Go test events and ~2 minutes per full run plus toolchain-spawning packages; internal/buildchecks was excluded because its doc/subprocess integrity tests assume the full repository test-file inventory.",
     "fastify full suite has 199 test files/2063 top-level TAP results; the oracle runs one unfiltered process per file (concurrency 6) for exact TAP file attribution, while selected runs use the product multi-file plan.",
     "cargo-litmus oracle adds --no-fail-fast to the full unfiltered cargo test plan so all targets are measured even after a failing unit target; the product selected plan is unchanged.",
     "Python pytest and Java/JDK were unavailable in this environment (no pip/ensurepip/pytest, no java/gradle/mvn); no Python/Java repositories were provisioned.",

@@ -12,8 +12,7 @@
       "description": "Direct behavior change in nextest list parsing fails the nextest unit test; integration stays green.",
       "changedFiles": ["src/nextest.rs"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered"
       },
       "patch": [
         {
@@ -30,8 +29,7 @@
       "description": "Transitive parser behavior change (include_bytes classification) fails caller unit tests in compilation.rs while integration stays green.",
       "changedFiles": ["src/parser.rs"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered"
       },
       "patch": [
         {
@@ -48,8 +46,7 @@
       "description": "Editing a unit-test assertion fails that changed test.",
       "changedFiles": ["src/parser.rs"],
       "expected": {
-        "selectionMode": "wholeSuite",
-        "reasonCodes": ["enumerate-incomplete"]
+        "selectionMode": "filtered"
       },
       "patch": [
         {
@@ -90,7 +87,8 @@
       "description": "Adding an unsupported Ruby file widens selection to the whole suite.",
       "changedFiles": ["scripts/oracle-unsupported.rb"],
       "expected": {
-        "selectionMode": "wholeSuite"
+        "selectionMode": "wholeSuite",
+        "reasonCodes": ["unsupported-language"]
       },
       "patch": [
         {

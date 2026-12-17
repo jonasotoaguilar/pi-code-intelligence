@@ -2159,6 +2159,7 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
             changedGaps: [],
             tests: [],
             matchedCount: 0,
+            matchedFileCount: 0,
             uncertainCount: 0,
             totalTests: 0,
             kindCounts,
@@ -2236,6 +2237,7 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
         const rows = matchStatement.all(query.workspaceId, file, maxTests + 1) as Row[];
         for (const row of rows) addRef(row);
       }
+      const matchedFileCount = matched.size;
       const uncertainRow = db
         .prepare("SELECT COUNT(*) AS count FROM map_tests WHERE workspace_id = ? AND uncertain = 1")
         .get(query.workspaceId) as Row | undefined;
@@ -2268,6 +2270,7 @@ function createStore(db: DatabaseSync, databasePath: string, now: () => number):
           changedGaps,
           tests: truncated ? refs.slice(0, maxTests) : refs,
           matchedCount,
+          matchedFileCount,
           uncertainCount,
           totalTests,
           kindCounts,

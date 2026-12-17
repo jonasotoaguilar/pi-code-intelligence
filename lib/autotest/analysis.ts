@@ -79,10 +79,24 @@ export function enumerateAdapters(root: string, adapters: readonly Adapter[]): E
       const result = adapter.enumerate({ root });
       refs.push(...result.tests);
       if (!result.complete || result.unknowns.length > 0) {
-        gaps.push({
-          code: "adapter-enumeration-incomplete",
-          detail: `${adapter.id}: ${result.unknowns[0] ?? "enumeration is incomplete"}`,
-        });
+        const unknowns = result.unknowns.length > 0 ? result.unknowns : [undefined];
+        let genericRecorded = false;
+        for (const marker of unknowns) {
+          if (marker !== undefined && marker.startsWith("dynamic-subtest:")) {
+            const file = marker.slice("dynamic-subtest:".length);
+            if (file.length > 0) {
+              gaps.push({ code: "dynamic-subtest", file, detail: `${adapter.id}: ${marker}` });
+              continue;
+            }
+          }
+          if (!genericRecorded) {
+            gaps.push({
+              code: "adapter-enumeration-incomplete",
+              detail: `${adapter.id}: ${marker ?? "enumeration is incomplete"}`,
+            });
+            genericRecorded = true;
+          }
+        }
       }
     } catch (error) {
       gaps.push({

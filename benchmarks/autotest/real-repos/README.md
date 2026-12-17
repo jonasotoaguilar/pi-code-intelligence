@@ -31,8 +31,8 @@ node --test tests/unit/autotest/real-repos.test.ts
 
 | Repo | Language / runner | Source and commit | Scope / filter | Provisioning evidence (observed) |
 | --- | --- | --- | --- | --- |
-| `ken` | Go / `go test -json` | `~/dev/upstream/ken` @ `bd0a1127bc82a2cb34e9359ce902dbfadc3d32b8` | Test packages `engine` and `internal/db` (164 statically enumerated tests; all production files retained). `internal/buildchecks` and other package tests excluded to bound runtime and because doc/subprocess integrity tests assume the full test-file inventory. Dynamic `t.Run` tests are retained, so selection conservatively widens to the whole bounded suite. | `go mod download` exit 0, 14.8 s into `~/.cache/pi-code-intelligence/real-repos-deps/ken/gomodcache` (699 MB); warm `go test -run ^$ ./engine ./internal/db` exit 0, 30.9 s using the user `GOCACHE`; `go version go1.27.5 linux/amd64`. |
-| `cargo-litmus` | Rust / `cargo test` | `~/dev/upstream/cargo-litmus` @ `1b43797d4d3e2652880ea5bec166d80afa45794b` | Full crate suite: 97 lib unit tests + 109 integration tests + 1 doctest (207 parsed tests). Oracle adds `--no-fail-fast` so all targets are measured even after a failing unit target. | Initial probe `cargo metadata --offline` failed (`no matching package named git2`); `cargo fetch --locked` exit 0, 4.1 s populated `~/.cargo/registry`; subsequent harness `cargo metadata --offline` exit 0, 0.19 s; warm `cargo test --offline --locked --no-run` exit 0, 54.1 s into `~/.cache/pi-code-intelligence/real-repos-deps/cargo/target` (1.8 GB); `cargo 1.99.0` / `rustc 1.99.0`. |
+| `ken` | Go / `go test -json` | `~/dev/upstream/ken` @ `bd0a1127bc82a2cb34e9359ce902dbfadc3d32b8` | Test packages `engine` and `internal/db` (bounded suite; all production files retained). `internal/buildchecks` and other package tests excluded to bound runtime and because doc/subprocess integrity tests assume the full test-file inventory. Dynamic `t.Run` files are retained as file-scoped `dynamic-subtest` uncertain closures, so unrelated changes stay filtered while those tests are always included. | `go mod download` exit 0, 14.8 s into `~/.cache/pi-code-intelligence/real-repos-deps/ken/gomodcache` (699 MB); warm `go test -run ^$ ./engine ./internal/db` exit 0, 30.9 s using the user `GOCACHE`; `go version go1.27.5 linux/amd64`. |
+| `cargo-litmus` | Rust / `cargo test` | `~/dev/upstream/cargo-litmus` @ `1b43797d4d3e2652880ea5bec166d80afa45794b` | Full crate suite: 97 lib unit tests + 109 nested integration tests + 1 doctest (207 enumerated tests). Oracle adds `--no-fail-fast` so all targets are measured even after a failing unit target. | Initial probe `cargo metadata --offline` failed (`no matching package named git2`); `cargo fetch --locked` exit 0, 4.1 s populated `~/.cargo/registry`; subsequent harness `cargo metadata --offline` exit 0, 0.19 s; warm `cargo test --offline --locked --no-run` exit 0, 54.1 s into `~/.cache/pi-code-intelligence/real-repos-deps/cargo/target` (1.8 GB); `cargo 1.99.0` / `rustc 1.99.0`. |
 | `fastify` | JavaScript / `node --test --test-reporter=tap` | `~/.cache/pi-code-intelligence/bench-repos/github.com-fastify-fastify` @ `979444f67fc5fc206d9c738e2ab6a3c65c36d56a` | Full `test/**/*.test.{js,mjs}` suite: 199 test files, 2483 oracle TAP tests. `.git`/`.codegraph` excluded; `node_modules` provisioned into the dependency cache and symlinked into each temp copy. Upstream has no lockfile (`.npmrc`); only `package.json` manifest hash is recorded. | `npm install --ignore-scripts --prefer-offline --no-audit --no-fund --no-progress` exit 0, 11.3 s into `~/.cache/pi-code-intelligence/real-repos-deps/fastify/workspace` (209 MB); `node v22.23.3`, `npm 10.9.9`. |
 
 The reported provisioning timings above were observed during fresh provisioning; the committed
@@ -74,13 +74,20 @@ must be selected, executed and fail).
   dependency), test-edit (`test/internals/errors.test.js` assertion), config (`package.json`),
   unsupported `.rb`, and recycle-safety (`lib/errors.js`).
 
+The committed report covers 17 cases across `ken` (6), `cargo-litmus` (5) and `fastify` (6):
+`ken` direct/indirect/test-edit select filtered plans with file-scoped `dynamic-subtest`
+uncertain closures, config/unsupported/no-match widen the whole suite; `cargo-litmus`
+direct/indirect/test-edit select filtered unit+integration+doctest plans, config/unsupported widen
+the whole suite; `fastify` direct/indirect/test-edit/recycle filter, while config and unsupported
+widen the whole suite.
+
 Recycling is exercised in `fastify`: a complete unfiltered pass seeds recyclable PASS rows
-(observed 49 clean targets recycled / 196 misses); a dependency change invalidates changed-dep rows
-and the selected run reruns and fails the red test; recorded `fail`, `skip` and `flaky` outcomes never
-offer a stale PASS. On fastify the product hook fails closed with `parse-incomplete` for multi-file
-TAP attribution (it prints no misleading PASS), so the case records the store-level recycle
-decisions plus the direct selected red run. `ken` and `cargo-litmus` omit a recycle case because
-their global enumeration gaps make `selectTests` return `wholeSuite` (`recycleEligible=false`).
+(observed 188 clean targets recycled / 752 misses across recycle queries); a dependency change
+invalidates changed-dep rows and the selected run reruns and fails the red test; recorded `fail`,
+`skip` and `flaky` outcomes never offer a stale PASS. On fastify the product hook fails closed with
+`parse-incomplete` for multi-file TAP attribution (it prints no misleading PASS), so the case records
+the store-level recycle decisions plus the direct selected red run. `ken` and `cargo-litmus` omit a
+recycle case from the frozen manifests; `fastify` carries the recycling scenario.
 
 ## Oracle execution notes
 
@@ -97,28 +104,22 @@ their global enumeration gaps make `selectTests` return `wholeSuite` (`recycleEl
   Tests saved = oracle total - executed total; over-selection = selected covered oracle tests -
   oracle failing tests.
 
-## Product findings from this validation
+## T9b fixes validated on the real repositories
 
-The report records findings without editing production code (parent-owned follow-up):
-
-1. **fastify `require('..')` false negative:** 100 test files use `require('..')`; the JS graph
-   attributes only 48/199 files as depending on `fastify.js` and emits no unresolved-import gap for
-   e.g. `test/hooks.test.js` (`require('..')` has no edge to `fastify.js`), so mutations in root/lib
-   files can miss callers that only load the package root.
-2. **fastify unsupported file stays filtered:** adding `scripts/oracle-unsupported.rb` reports
-   `unsupported-language` but selects a filtered uncertain-closure set instead of widening the whole
-   suite, violating the S7 unsupported-file widening rule when uncertain tests exist.
-3. **cargo-litmus Rust enumeration gaps:** enum finds 99 tests (14 src files) while `cargo test
-   --list` reports 207 (97 lib unit, 0 main, 109 nested `tests/integration/main.rs`, 1 doctest);
-   `include!` sources emit `macro-generated-tests` unknowns, forcing whole-suite widening for every
-   change even though the selected name filter still saves integration/doctest execution.
-4. **ken Go dynamic-subtest gaps:** 37 dynamic `t.Run` files produce an unscoped
-   `adapter-enumeration-incomplete` gap, so every change widens to the whole suite (and selection
-   caps at `maxTests=200` when a real suite exceeds 200).
-5. **pgr Rust mixed-target argv:** probing `~/dev/upstream/pgr` shows adapter argv with files
-   `[src/ranking.rs, tests/mcp_integration.rs]` emits `cargo test --test mcp_integration ...`, which
-   omits the 50 unit tests in `src/main.rs`; a `ranking.rs` change can execute only the 13
-   integration tests while 50 enumerated unit tests exist.
+1. **fastify `require('..')` resolution:** JS relative directory/package entry resolution now maps
+   all 100 `require('..')` test files to `fastify.js` (no unresolved `..` gaps; 124 remaining local
+   gaps vs 251 before). `fastify-test-edit` narrowed from 1999 to 318 selected/executed tests.
+2. **Unsupported-language widening:** changing/adding an unsupported file now widens the whole
+   suite with `unsupported-language` (fastify-unsupported selects/executes 2483/2483 tests).
+3. **cargo-litmus Rust enumeration:** enum finds all 207 tests (97 lib unit, 109 nested
+   integration, 1 doctest) with no false `include!` gaps; filtered cases run mixed targets with
+   `--lib`/`--bins` and `--test integration`, plus a separate `--doc` plan for the doctest.
+4. **ken Go dynamic `t.Run` scoping:** dynamic subtests are file-scoped `dynamic-subtest`
+   uncertainties (`target.uncertain=true`); direct/indirect/test-edit stay filtered (71/110/56
+   selected) while unrelated clean tests stay excluded and no-match still widens.
+5. **Rust mixed unit+integration argv:** a pgr-like fixture proves `cargo test` plans include
+   `--bins` alongside `--test mcp_integration`, and the real pgr enumeration (50 unit + 13
+   integration) maps unit modules to the binary target instead of dropping them.
 
 ## Limitations
 
@@ -127,7 +128,11 @@ The report records findings without editing production code (parent-owned follow
   vary with machine load; counts, selection modes and zero-escaped assertions are deterministic.
 - Python and Java/Kotlin are unprovisioned due absent toolchains (exact errors above).
   `express`, `hono`, `nest`, `vitest` were not provisioned (adapter/install-size reasons).
-- `cargo-litmus` selection always widens with reason `enumerate-incomplete`; `ken` always widens
-  with `enumerate-incomplete`; `fastify` filters but has 251 local map gaps (`dynamic-require`,
-  `unresolved-import`) making many tests uncertain and always selected, so significant over-selection
-  remains on that monorepo.
+- `cargo-litmus` filtered cases still select all 109 integration tests for changes in any crate
+  source file because integration modules conservatively depend on every crate source; `ken` marks
+  every dynamic `t.Run` file uncertain and always selects those tests; `fastify` still has 124 local
+  map gaps (`dynamic-require`, `unresolved-import`) making many tests uncertain and always selected,
+  so significant over-selection remains on that monorepo.
+- `report.json` caps `parseErrors` per case (20-30 unique entries plus an omitted-count marker) and
+  records the full count in `parseErrorCount`, keeping the report under 100 KB while preserving the
+  zero-escaped metrics and evidence.

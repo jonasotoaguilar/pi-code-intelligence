@@ -209,6 +209,147 @@ export function stripSlashComments(source: string): string {
   return output;
 }
 
+/**
+ * Blanks Rust comments, char literals and string/raw-string literals while keeping newlines and
+ * source offsets intact, so static scanners do not mistake literal text for code.
+ */
+export function stripRustStringsAndComments(source: string): string {
+  let output = "";
+  let index = 0;
+  const blank = (character: string): void => {
+    if (character === "\n") output += "\n";
+    else if (character === "\r") output += "\r";
+    else output += " ";
+  };
+  const isIdentPart = (character: string | undefined): boolean =>
+    character !== undefined && /[A-Za-z0-9_]/.test(character);
+  while (index < source.length) {
+    const character = source[index] as string;
+    const next = source[index + 1];
+    if (character === "/" && next === "/") {
+      while (index < source.length && source[index] !== "\n") {
+        blank(source[index] as string);
+        index += 1;
+      }
+      continue;
+    }
+    if (character === "/" && next === "*") {
+      let depth = 1;
+      blank(character);
+      blank(next);
+      index += 2;
+      while (index < source.length && depth > 0) {
+        const current = source[index] as string;
+        const lookahead = source[index + 1];
+        if (current === "/" && lookahead === "*") {
+          depth += 1;
+          blank(current);
+          blank(lookahead);
+          index += 2;
+          continue;
+        }
+        if (current === "*" && lookahead === "/") {
+          depth -= 1;
+          blank(current);
+          blank(lookahead);
+          index += 2;
+          continue;
+        }
+        blank(current);
+        index += 1;
+      }
+      continue;
+    }
+    const rawMatch = /^(?:b|c)?r(#*)"/.exec(source.slice(index));
+    if (rawMatch !== null && !isIdentPart(source[index - 1])) {
+      const hashes = rawMatch[1] as string;
+      const terminator = `"${hashes}`;
+      const prefixLength = rawMatch[0].length;
+      for (let offset = 0; offset < prefixLength; offset += 1) {
+        blank(source[index + offset] as string);
+      }
+      index += prefixLength;
+      while (index < source.length) {
+        if (source.startsWith(terminator, index)) {
+          for (let offset = 0; offset < terminator.length; offset += 1) {
+            blank(source[index + offset] as string);
+          }
+          index += terminator.length;
+          break;
+        }
+        blank(source[index] as string);
+        index += 1;
+      }
+      continue;
+    }
+    if ((character === "b" || character === "c") && next === '"') {
+      blank(character);
+      blank(next);
+      index += 2;
+      while (index < source.length) {
+        const current = source[index] as string;
+        if (current === "\\" && index + 1 < source.length) {
+          blank(current);
+          blank(source[index + 1] as string);
+          index += 2;
+          continue;
+        }
+        blank(current);
+        index += 1;
+        if (current === '"') break;
+      }
+      continue;
+    }
+    if (character === '"') {
+      blank(character);
+      index += 1;
+      while (index < source.length) {
+        const current = source[index] as string;
+        if (current === "\\" && index + 1 < source.length) {
+          blank(current);
+          blank(source[index + 1] as string);
+          index += 2;
+          continue;
+        }
+        blank(current);
+        index += 1;
+        if (current === '"') break;
+      }
+      continue;
+    }
+    const byteChar = (character === "b" || character === "c") && next === "'";
+    const charIndex = byteChar ? index + 1 : index;
+    if (source[charIndex] === "'") {
+      const escaped = source[charIndex + 1] === "\\";
+      const single = !escaped && source[charIndex + 1] !== undefined && source[charIndex + 2] === "'";
+      if (escaped || single) {
+        if (byteChar) {
+          blank(character);
+          index += 1;
+        }
+        blank(source[index] as string);
+        index += 1;
+        while (index < source.length) {
+          const current = source[index] as string;
+          if (current === "\\" && index + 1 < source.length) {
+            blank(current);
+            blank(source[index + 1] as string);
+            index += 2;
+            continue;
+          }
+          blank(current);
+          index += 1;
+          if (current === "'") break;
+        }
+        continue;
+      }
+    }
+    output += character;
+    index += 1;
+  }
+  return output;
+}
+
 /** Removes Python strings and comments while preserving newlines and code shape. */
 export function stripPythonStringsAndComments(source: string): string {
   let output = "";

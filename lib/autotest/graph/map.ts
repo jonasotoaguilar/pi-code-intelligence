@@ -30,7 +30,7 @@ import type {
   TestMapTestRef,
 } from "./types.ts";
 
-export const GRAPH_EXTRACTOR_VERSION = "1.1.0";
+export const GRAPH_EXTRACTOR_VERSION = "1.2.0";
 
 const DEFAULT_MAX_DEPTH = 4;
 const DEFAULT_MAX_DEPENDENCIES_PER_TEST = 200;
@@ -96,6 +96,7 @@ export interface QueryAffectedTestsOptions {
 export interface AffectedTestsResult {
   readonly changedFiles: readonly string[];
   readonly tests: readonly TestMapTestRef[];
+  readonly matchedFileCount?: number;
   readonly wholeSuite: boolean;
   readonly filtered: boolean;
   readonly reasons: readonly { readonly code: string; readonly detail: string; readonly files?: readonly string[] }[];
@@ -904,6 +905,22 @@ export function ensureTestMap(
     if (needsEnumerate) {
       const enumerated = enumerationFor(root, active, options);
       enumerationGaps = enumerated.gaps;
+      for (const gap of enumerationGaps) {
+        if (!isLocalGap(gap) || gap.file === undefined || gap.file.length === 0) continue;
+        const record: TestMapGapRecord = { file: gap.file, code: gap.code, detail: gap.detail };
+        const existing = pendingGapsBySource.get(gap.file) ?? [];
+        if (!existing.some((entry) => entry.code === record.code && entry.detail === record.detail)) {
+          existing.push(record);
+        }
+        pendingGapsBySource.set(gap.file, existing);
+        if (
+          !upsertGaps.some(
+            (entry) => entry.file === record.file && entry.code === record.code && entry.detail === record.detail,
+          )
+        ) {
+          upsertGaps.push(record);
+        }
+      }
       const existingRefsResult = options.store.listTestMapTests({ workspaceId: workspace.id, limit: 100_000 });
       if (existingRefsResult.status !== "found") return existingRefsResult;
       const existingById = new Map(existingRefsResult.value.map((test) => [test.testId, test]));
@@ -1147,7 +1164,13 @@ export function ensureTestMap(
   finalizeDependencyFiles(state, view);
   if (timedOut()) return { status: "unavailable", reason: "map-build-timeout" };
   const enumeration = enumerationFor(root, active, options);
-  for (const gap of enumeration.gaps) addAllGap(state, gap);
+  for (const gap of enumeration.gaps) {
+    if (isLocalGap(gap) && gap.file !== undefined && gap.file.length > 0) {
+      addPerFileGap(state, gap.file, gap);
+    } else {
+      addAllGap(state, gap);
+    }
+  }
   const tests = buildTests(state, view, enumeration.refs, maxDepth, maxDependenciesPerTest);
   const gaps = stateAllGaps(state);
   const complete = gaps.filter((gap) => isGlobalGap(gap)).length === 0;
@@ -1334,13 +1357,15 @@ export function queryAffectedTests(
       gaps.push(...(globalGaps.length > 0 ? globalGaps : metadata.buildGaps));
     }
     for (const changed of normalized.normalized) {
-      if (isGeneratedPath(changed)) {
+      const generated = isGeneratedPath(changed);
+      if (generated) {
         wholeSuite = true;
         reasons.push({ code: "generated-file", detail: `generated file ${changed}`, files: [changed] });
         gaps.push({ code: "generated-file", file: changed, detail: "generated file changed" });
       }
       const input = metadata.fingerprintInputs.find((entry) => entry.path === changed);
-      if (input !== undefined && CONFIG_ROLES.has(input.role)) {
+      const config = input !== undefined && CONFIG_ROLES.has(input.role);
+      if (config) {
         wholeSuite = true;
         reasons.push({
           code: reasonForConfigRole(input.role),
@@ -1348,6 +1373,13 @@ export function queryAffectedTests(
           files: [changed],
         });
         gaps.push({ code: reasonForConfigRole(input.role), file: changed, detail: `${input.role} changed` });
+      }
+      if (!generated && !config && languageForFile(changed) === "unknown") {
+        wholeSuite = true;
+        completeness = "partial";
+        const detail = `no static extractor for ${posix.extname(changed) || "extensionless"} files`;
+        reasons.push({ code: "unsupported-language", detail, files: [changed] });
+        gaps.push({ code: "unsupported-language", file: changed, detail });
       }
     }
     for (const gap of data.changedGaps) {
@@ -1380,19 +1412,7 @@ export function queryAffectedTests(
     if (!wholeSuite) {
       const knownChanged = new Set(data.changedFiles.map((file) => file.path));
       for (const changed of normalized.normalized) {
-        const language = languageForFile(changed);
-        if (language === "unknown") {
-          localGapSeen = true;
-          completeness = "partial";
-          const gap: GraphGap = {
-            code: "unsupported-language",
-            file: changed,
-            detail: `no static extractor for ${posix.extname(changed) || "extensionless"} files`,
-          };
-          gaps.push(gap);
-          reasons.push({ code: "unsupported-language", detail: gap.detail, files: [changed] });
-          continue;
-        }
+        if (languageForFile(changed) === "unknown") continue;
         if (knownChanged.has(changed)) continue;
         wholeSuite = true;
         completeness = "partial";
@@ -1418,7 +1438,7 @@ export function queryAffectedTests(
         detail: `${String(data.uncertainCount)} test(s) have uncertain dependency closures and are always selected`,
       });
     }
-    if (!wholeSuite && data.tests.length === 0) {
+    if (!wholeSuite && data.matchedFileCount === 0) {
       wholeSuite = true;
       completeness = "unknown";
       reasons.push({ code: "no-matched-tests", detail: "no tests matched the changed files; refusing to claim unaffected" });
@@ -1442,6 +1462,7 @@ export function queryAffectedTests(
     value: {
       changedFiles: normalized.normalized,
       tests,
+      matchedFileCount: data.matchedFileCount,
       wholeSuite,
       filtered: !wholeSuite,
       reasons,

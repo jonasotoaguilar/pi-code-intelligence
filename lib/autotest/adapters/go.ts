@@ -82,6 +82,12 @@ function parseGoTestFile(file: string, source: string): { refs: TestRef[]; unkno
   const occurrences = new Map<string, number>();
   let currentTest: string | undefined;
   let dynamicMarked = false;
+  const markDynamic = (): void => {
+    if (!dynamicMarked) {
+      unknowns.push(`dynamic-subtest:${file}`);
+      dynamicMarked = true;
+    }
+  };
 
   const add = (name: string, symbol: string, isSubtest: boolean): void => {
     const kind: TestKind = classifyTestKind({ file, name, adapter: GO_ADAPTER_ID });
@@ -112,13 +118,44 @@ function parseGoTestFile(file: string, source: string): { refs: TestRef[]; unkno
       continue;
     }
     if (currentTest === undefined) continue;
-    for (const runMatch of line.matchAll(/\.Run\(\s*"([^"]+)"/g)) {
-      const sub = runMatch[1] as string;
-      add(`${currentTest}/${sub}`, currentTest, true);
-    }
-    if (/\.Run\(\s*(?!")/.test(line) && !dynamicMarked) {
-      unknowns.push(`dynamic-subtest:${file}`);
-      dynamicMarked = true;
+    let searchIndex = 0;
+    for (;;) {
+      const runIndex = line.indexOf(".Run(", searchIndex);
+      if (runIndex === -1) break;
+      let cursor = runIndex + ".Run(".length;
+      while (cursor < line.length && /\s/.test(line[cursor] as string)) cursor += 1;
+      const quote = line[cursor];
+      if (quote === '"' || quote === "`") {
+        let end = cursor + 1;
+        let value = "";
+        let closed = false;
+        while (end < line.length) {
+          const character = line[end] as string;
+          if (character === "\\" && quote === '"' && end + 1 < line.length) {
+            value += line[end + 1] as string;
+            end += 2;
+            continue;
+          }
+          if (character === quote) {
+            closed = true;
+            break;
+          }
+          value += character;
+          end += 1;
+        }
+        if (closed) {
+          const after = line.slice(end + 1).trimStart();
+          if (after.startsWith(",") || after.startsWith(")")) {
+            add(`${currentTest}/${value}`, currentTest, true);
+          } else {
+            markDynamic();
+          }
+          searchIndex = end + 1;
+          continue;
+        }
+      }
+      markDynamic();
+      searchIndex = runIndex + ".Run(".length;
     }
   }
   return { refs, unknowns };
