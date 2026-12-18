@@ -83,6 +83,15 @@ const ENUMERATION_PATTERN = /\b(which|list|all|every|each|how many)\b/i;
  */
 const RELATION_PATTERN = /\b(who calls|who uses|callers of|what breaks|depends on|references)\b/i;
 
+/** Keep every explicitly named file in a multi-file request inside the lookup window. */
+export function widenForExplicitPaths(explicitPaths: readonly string[], budgets: ExploreBudgets): ExploreBudgets {
+  const required = Math.min(5, new Set(explicitPaths).size);
+  if (required <= budgets.maxTerms) {
+    return budgets;
+  }
+  return { ...budgets, maxTerms: required };
+}
+
 /** Whether the question asks for a set of files rather than the location of one thing. */
 export function asksForASet(query: string): boolean {
   return ENUMERATION_PATTERN.test(query) || RELATION_PATTERN.test(query);

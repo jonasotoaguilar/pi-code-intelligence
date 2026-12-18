@@ -279,15 +279,19 @@ function looksLikeCodeIdentifier(token: string): boolean {
  * construction. A bare ASCII word is the only shape a configuration key can take, so it outranks
  * prose in another script; short Latin words are function-word shaped and rank last.
  */
-const TERM_RANK_CODE = 0;
-const TERM_RANK_WORD = 1;
-const TERM_RANK_ACCENTED = 2;
-const TERM_RANK_OTHER_SCRIPT = 3;
-const TERM_RANK_SHORT = 4;
+const TERM_RANK_PATH = 0;
+const TERM_RANK_CODE = 1;
+const TERM_RANK_WORD = 2;
+const TERM_RANK_ACCENTED = 3;
+const TERM_RANK_OTHER_SCRIPT = 4;
+const TERM_RANK_SHORT = 5;
 
 function termRank(token: string, mixedScript: boolean): number {
   const ascii = ASCII_TOKEN.test(token);
-  if (ascii && (looksLikeCodeIdentifier(token) || isPathLike(token))) {
+  if (ascii && isPathLike(token)) {
+    return TERM_RANK_PATH;
+  }
+  if (ascii && looksLikeCodeIdentifier(token)) {
     return TERM_RANK_CODE;
   }
   if (!isLatinWord(token)) {
@@ -313,6 +317,10 @@ function naturalTerms(text: string): string[] {
  * Terms worth a structural lookup. When the question names a code identifier, only such tokens are
  * looked up; a question with no identifier keeps every term, as it always did.
  */
+export function explicitPathTerms(intent: ResolvedIntent): readonly string[] {
+  return intent.terms.filter((term) => isPathLike(term));
+}
+
 export function structuralLookupTerms(intent: ResolvedIntent): readonly string[] {
   if (intent.shape !== "question" && intent.shape !== "natural-language") {
     return intent.terms;
@@ -372,6 +380,8 @@ const KEY_VALUE = /^\s*[A-Za-z][\w.-]*\s*:\s*\S/;
 const ASSIGNMENT = /^\s*[A-Za-z][\w.-]*\s*=\s*\S/;
 /** `error TS2307`, `HTTP 404`: a diagnostic code that a symbol cannot hold. */
 const DIAGNOSTIC_CODE = /(?:^|\s)[A-Z]{1,6}\d{2,6}(?:\s|$)/;
+/** `GET /api/v1/users`: an HTTP request line is a literal phrase, not prose with punctuation. */
+const LITERAL_REQUEST_LINE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+\/\S+$/i;
 
 /** `application/json`, `Authorization: Bearer`, `max-size=1024`: punctuation a symbol cannot hold. */
 function looksLiteral(value: string): boolean {
@@ -547,9 +557,9 @@ export function resolveIntent(query: string): ResolvedIntent {
   }
 
   if (looksLikeSentence) {
-    const configurationLine = KEY_VALUE.test(value) || ASSIGNMENT.test(value) || DIAGNOSTIC_CODE.test(value);
-    const punctuated = looksLiteral(value) && /[/@="'<>{}[\]|\\]/.test(value);
-    if (configurationLine || punctuated || (looksLiteral(value) && identifierTokens(value).length === 0)) {
+    const configurationLine =
+      KEY_VALUE.test(value) || ASSIGNMENT.test(value) || DIAGNOSTIC_CODE.test(value) || LITERAL_REQUEST_LINE.test(value);
+    if (!/[\r\n]/.test(value) && (configurationLine || (looksLiteral(value) && identifierTokens(value).length === 0))) {
       return {
         shape: "literal",
         mode: "textual",
