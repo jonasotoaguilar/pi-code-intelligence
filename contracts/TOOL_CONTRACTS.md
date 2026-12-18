@@ -39,6 +39,7 @@ Rules that apply to every contract below:
 | Name | Strategy | Default exposure | Semantics |
 |---|---|---|---|
 | explore | new | direct; registered only when `features.explore` is on (default off) | structural/hybrid evidence; read-only. With the content selector enabled: code, documentation and configuration |
+| search | new | direct; registered by default unless disabled or excluded by the host selection | one bounded query interface: literal text, path/glob listing, definitions and relationship questions in a single call; read-only, no shell |
 | recall | new | direct; registered when the session store opens, which needs `features.recall` (default off) | stored result, read-only, no execution |
 | read | native-compatible replacement where authorized | direct | exact source, optional `section`/`key`/`symbol` and a bounded batch |
 | grep | native-compatible replacement where authorized | direct | exact textual search, unchanged, plus a delimited structural block per matched symbol |
@@ -67,6 +68,38 @@ Documentation and configuration — together, non-code evidence — are reached 
 Tool metadata is part of the model-visible prompt prefix, so declaring a parameter that is not honoured, or rewording a description for a disabled feature, would invalidate prompt caching and mislead the caller for no benefit.
 
 ## 2. Tool schemas, descriptions, examples
+
+### search
+
+Strategy: new tool (`lib/pi/tools/search.ts`, `registerSearchTool(pi, deps)` with the same `ExploreToolDeps` — `resolveWorkspace`, the one-snapshot `authorization` closure and providers — as `explore`). The package registers it by default and does not alter Pi's active tool selection.
+
+**One bounded interface.** Exactly three parameters: `query` (required, 1–500 chars), `mode` (optional) and `scope` (optional, workspace-relative). No `pattern`, `path`, `glob`, `limit` or pattern-mode knob is published. Text is literal, not a regex.
+
+| `mode` | Route | Answer |
+|---|---|---|
+| omitted / `auto` | routed from the query shape by the retrieval intent resolver plus the relationship triggers | whichever row below the shape selects |
+| `text` | the host's own grep definition, `literal: true`, limit 100 | matching lines with `path:line` |
+| `path` | the host's own find definition (limit 1000), or its ls definition for a plain directory query | matching file paths, or directory entries |
+| `symbol` | the `explore` retrieval pipeline | the verified definition range |
+| `callers` | the same pipeline with a who-calls query | verified caller relationships with source ranges |
+| `impact` | the same pipeline with a what-breaks query | blast radius: callers, dependents and affected tests |
+| `flow` | the same pipeline with a flow query | how execution reaches the named chain |
+| `related` | one retrieval budget, with caller context for a named symbol | definition and available references, callers or tests in one answer |
+
+**Worked examples, verbatim from the shipped description.**
+
+- `search({query:"application/json"})` — literal text search; never reaches a structural provider.
+- `search({query:"src/**/*.ts"})` — path search; lists matching files.
+- `search({query:"refreshSession"})` — structural symbol search; returns the verified definition range.
+- `search({query:"who calls refreshSession?"})` — structural question; returns the verified caller relationship and ranges.
+
+**Result route is observable without telemetry.** The first line is `[search: mode=<mode>]` (plus `scope=<path>` when scoped, and `fallback=text|path` when a structural call fell back), and `details` is `{ mode, fallback? }`. Adoption (the tool was called) must not be read as relationship evidence: only a structural route carries verified ranges and `Caller:`/`Primary implementation:` lines. Structural results also carry the `explore` result as `structuredContent`.
+
+**Authorization and scope.** The plan is resolved exactly once per call, before the workspace; a denial reaches no provider and no host tool. `scope`, an absolute path query and a glob's literal directory prefix are validated against the canonical authorized read roots: `..`, absolute escapes and symlink escapes are refused (`Denied:`) before anything is searched. Host text/path calls run with the resolved workspace root as cwd, an explicitly validated relative `path` and the limits above; their matching, truncation and notices remain the host's. No shell is used.
+
+**Fallback and empty.** When the structural provider is absent, unavailable or errors with no evidence, a structural call falls back to literal text matching (path matching for a path-like query) and states the fallback in the result and in `details.fallback`. A timeout, cancellation or scope denial is not silently retried as text. An empty text/path answer states that it is empty within scope/coverage; structural empties carry the pipeline's coverage statement. Neither claims exhaustiveness or proof of absence.
+
+**Prompt metadata.** Snippet: `Search with search: literal text, file paths, definitions, callers and impact in one call`. The description shows four routing examples and when to ask one relationship question rather than chaining searches. The guidelines keep `read` for known ranges and require checking any evidence still missing before claiming a complete answer. No additional global playbook is injected.
 
 ### explore
 
