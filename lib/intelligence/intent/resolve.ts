@@ -549,7 +549,7 @@ export function resolveIntent(query: string): ResolvedIntent {
   if (looksLikeSentence) {
     const configurationLine = KEY_VALUE.test(value) || ASSIGNMENT.test(value) || DIAGNOSTIC_CODE.test(value);
     const punctuated = looksLiteral(value) && /[/@="'<>{}[\]|\\]/.test(value);
-    if (configurationLine || punctuated || (looksLiteral(value) && identifierTokens(value).length === 0)) {
+    if (!/[\r\n]/.test(value) && (configurationLine || punctuated || (looksLiteral(value) && identifierTokens(value).length === 0))) {
       return {
         shape: "literal",
         mode: "textual",

@@ -117,6 +117,18 @@ function callersOf(
 }
 
 describe("explore retrieval", () => {
+  test("does not pass multiline implementation prose as one textual search pattern", async () => {
+    const query = 'Add a timeout in `src/session.ts`.\nReject invalid values with new TypeError("invalid timeout").';
+    const patterns: string[] = [];
+    const textual = fakeTextual((request) => {
+      patterns.push(request.pattern);
+      return evidenceResult([]);
+    });
+    await retrieveExploration({ query, ctx: contextFor(fixture.root) }, { textual, now: () => 0 });
+    assert.ok(patterns.length > 0);
+    assert.ok(patterns.every((pattern) => !/[\r\n]/.test(pattern)), JSON.stringify(patterns));
+  });
+
   test("a flow question returns the implementation, a caller and the test candidate with exact snippets", async () => {
     const structural = fakeStructural({
       search: (query) => {

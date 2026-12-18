@@ -78,6 +78,15 @@ const CASES: readonly Case[] = [
 ];
 
 describe("resolveIntent", () => {
+  test("treats multiline implementation prose with embedded literals as natural language", () => {
+    const intent = resolveIntent('Add a timeout in `lib/response.js`.\nReject invalid values with new TypeError("invalid timeout").');
+    assert.equal(intent.shape, "natural-language");
+    assert.equal(intent.mode, "hybrid");
+    assert.equal(intent.literal, undefined);
+    assert.ok(intent.terms.length > 0);
+    assert.ok(intent.terms.every((term) => !/[\r\n]/.test(term)));
+  });
+
   test("classifies every documented query shape deterministically", () => {
     assert.ok(CASES.length >= 40, `the table must cover at least 40 queries, has ${CASES.length}`);
     for (const entry of CASES) {
