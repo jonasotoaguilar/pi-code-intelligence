@@ -52,6 +52,7 @@ import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
+import { registerSearchTool } from "./tools/search.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
@@ -77,7 +78,7 @@ import { createWorkspaceResolutionCache } from "./workspace-cache.ts";
  */
 
 /** Gate arms reported by `doctor`; each one is switched on explicitly. */
-export const REPORTED_FEATURES = ["explore", "recall", "outputShaping"] as const;
+export const REPORTED_FEATURES = ["search", "explore", "recall", "outputShaping"] as const;
 
 /** The one automatic write `explore` may perform: creating its own index, bounded. */
 export const EXPLORE_LAZY_INDEX_MS = DEFAULT_EXPLORE_BUDGETS.lazyInitMs;
@@ -562,8 +563,8 @@ function releaseSession(box: SessionBox): void {
  * can neither widen nor swap them; unknown means denied. Shared by every tool this package
  * registers, so one call cannot be authorized differently from another.
  *
- * `lazyIndex` is the caller's decision and the only one: `explore` owns the single automatic index
- * write, every other caller reads an index that already exists or reports it missing.
+ * Only direct `search` and `explore` calls allow bounded lazy index preparation. Hooks and
+ * replacements read an existing index or report that it is missing.
  */
 function authorizationPlan(
   state: SessionState,
@@ -589,6 +590,25 @@ function authorizationPlan(
     },
     defaults: { role: state.config.roles.default, modelProfile: state.config.modelProfiles.default },
   };
+}
+
+/**
+ * The `search` plan: the same single read authorization as `explore`, including the same bounded
+ * lazy-index preparation, but gated by search's own flag (`features.search`, on by default). A
+ * host that does not report its active tools is denied by `authorizationPlan` exactly as explore
+ * is; the flag check only ever denies.
+ */
+function searchPlan(
+  state: SessionState,
+  host: Pick<ExtensionAPI, "getActiveTools">,
+): ExplorePlan {
+  if (state.config.features.search !== true) {
+    return {
+      status: "denied",
+      denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
+    };
+  }
+  return authorizationPlan(state, host, { lazyIndex: true });
 }
 
 /**
@@ -770,6 +790,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   }
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
+  let searchToolRegistered = false;
   let testEvidenceToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
@@ -915,6 +936,18 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           authorization: () => explorePlan(box.state, pi),
           telemetry: () => box.state.telemetry,
           // The selector is part of this tool's own registration, so it is decided here.
+          knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+          defaultContent: box.state.config.explore.defaultContent,
+        }).registered;
+      }
+      if (box.state.config.features.search === true && !searchToolRegistered) {
+        // The product baseline: `search` registers by default from the same workspace cache and
+        // the same one-read authorization as `explore` (its own flag decided here); the explicit
+        // `features.explore` opt-in above is unchanged.
+        searchToolRegistered = registerSearchTool(pi, {
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          authorization: () => searchPlan(box.state, pi),
+          telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;

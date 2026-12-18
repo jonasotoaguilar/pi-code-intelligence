@@ -106,9 +106,16 @@ async function open(input: {
   return { session };
 }
 
-/** The arm this seam ships behind: `features.augmentation`, nothing else. */
+/**
+ * The arm this seam ships behind: `features.augmentation`, nothing else. Pinned to the historical
+ * `augmented` surface (and `search` off): the shipped baseline requests `bash` replacement by
+ * default, and an owned `bash` would itself carry this seam, changing what the control measures.
+ */
 function augmentation(enabled: boolean): unknown {
-  return { features: { augmentation: enabled } };
+  return {
+    integration: { mode: "augmented", replaceTools: [] },
+    features: { augmentation: enabled, search: false },
+  };
 }
 
 /** The first model request of the run, which is the one the seam has to reach. */

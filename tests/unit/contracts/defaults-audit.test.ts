@@ -43,16 +43,20 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     evidence: "config.ts ConfigSchema accepts literal 1 only; TOOL_CONTRACTS §5 baseline",
   },
   "integration.mode": {
-    value: "augmented",
+    value: "replacement",
     status: "documented",
-    evidence: "TOOL_CONTRACTS §5 baseline; ADR-0009 leaves native read/grep/bash host-owned",
+    evidence:
+      "product baseline (unified-search-baseline S4-S5): replacement mode requested by default for the one " +
+      "compatible tool, `bash`; the pre-registration gate still declines registration beside Gentle Shell " +
+      "quiet tools, and the session then runs augmented with the host's own bash",
   },
   "integration.replaceTools": {
-    value: [],
-    status: "off-until-gate",
+    value: ["bash"],
+    status: "documented",
     evidence:
-      "replacement is unauthorized: ADR-0009 keeps same-name read/grep replacement unsafe on Gentle Shell, " +
-      "plan §11 correction 1 defers it to a bounded probe, and A04 reports mode `augmented` on the real host",
+      "only `bash` is replaced by default: its wrapper delegates execution to the host's own definition " +
+      "and adds `workdir`; read, grep, edit, write, find and ls stay host-owned, and a declined gate " +
+      "leaves bash native as the compatibility fallback",
   },
   "providers.structural": {
     value: "codegraph",
@@ -110,6 +114,15 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     evidence:
       "gate arm, default off since b3705c7; promoted only by the stage B live pilot (B03), which has not " +
       "run (owner decision: pilot off for now)",
+  },
+  "features.search": {
+    value: true,
+    status: "alive",
+    evidence:
+      "product baseline (unified-search-baseline S4-S5, L3): the unified `search` tool ships on by default " +
+      "behind its own flag, so a user or benchmark layer can pin it off explicitly; project layers may " +
+      "only tighten it off. The explicit `features.explore` opt-in is unchanged and stays off",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.search" }],
   },
   "features.recall": {
     value: false,
@@ -319,7 +332,6 @@ describe("shipped defaults (B04 audit)", () => {
       "features.knowledgeRetrieval",
       "features.prefetch",
       "features.recall",
-      "integration.replaceTools",
       "prompts.enabled",
     ]);
 
@@ -341,7 +353,7 @@ describe("shipped defaults (B04 audit)", () => {
     const alive = Object.entries(AUDITED_DEFAULTS)
       .filter(([, entry]) => entry.status === "alive")
       .map(([path]) => path);
-    assert.deepEqual(alive.sort(), ["features.incrementalResults", "features.outputShaping"]);
+    assert.deepEqual(alive.sort(), ["features.incrementalResults", "features.outputShaping", "features.search"]);
 
     for (const path of alive) {
       const readers = AUDITED_DEFAULTS[path]?.readers ?? [];

@@ -23,12 +23,30 @@ interface Harness {
   ctx: Record<string, unknown>;
 }
 
-async function harness(): Promise<Harness> {
+/**
+ * The historical surface these wiring tests were written against, pinned explicitly: the shipped
+ * baseline now defaults `search` on and requests `bash` replacement, so a test that asserts the
+ * old tool lists says so in its configuration instead of depending on the new defaults.
+ */
+const LEGACY_SURFACE_PIN = {
+  integration: { mode: "augmented", replaceTools: [] as string[] },
+  features: { search: false },
+};
+
+async function harness(baseline = false): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "pi-ci-wiring-"));
   roots.push(root);
   const agentDir = join(root, "agent");
   const cwd = join(root, "project");
   await mkdir(cwd, { recursive: true });
+  if (!baseline) {
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(
+      join(agentDir, "code-intelligence", "config.json"),
+      JSON.stringify(LEGACY_SURFACE_PIN),
+      "utf8",
+    );
+  }
   const host = createFakeHost();
   // The host exposes the active tool set; the fake adds it here so prompt tests can read it.
   (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => [
@@ -37,15 +55,37 @@ async function harness(): Promise<Harness> {
     "bash",
     "edit",
     "write",
+    "find",
+    "ls",
     "explore",
+    "search",
     "recall",
   ];
   const notifications: string[] = [];
   const diagnostics: PromptHookDiagnostics[] = [];
-  registerCodeIntelligence(host.pi as never, {
-    agentDir: () => agentDir,
-    onPromptDiagnostics: (value) => diagnostics.push(value),
-  });
+  // The pre-registration gate reads the environment at load, and the shipped default requests
+  // `bash` replacement: settle it the way a user does (quiet tools explicitly disabled) so the
+  // registration this harness observes does not depend on the machine running the suite.
+  const previousEnv = new Map<string, string | undefined>();
+  for (const name of ["PI_PROGRAM_STATUS_APP", "GENTLE_PI_QUIET_TOOLS"]) {
+    previousEnv.set(name, process.env[name]);
+  }
+  delete process.env["PI_PROGRAM_STATUS_APP"];
+  process.env["GENTLE_PI_QUIET_TOOLS"] = "0";
+  try {
+    registerCodeIntelligence(host.pi as never, {
+      agentDir: () => agentDir,
+      onPromptDiagnostics: (value) => diagnostics.push(value),
+    });
+  } finally {
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
   return {
     agentDir,
     cwd,
@@ -65,20 +105,38 @@ async function harness(): Promise<Harness> {
 async function enableGateArms(agentDir: string): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-  await writeFile(path, JSON.stringify({ features: { recall: true, outputShaping: true } }), "utf8");
+  await writeFile(
+    path,
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, recall: true, outputShaping: true } }),
+    "utf8",
+  );
 }
 
 async function enableExplore(agentDir: string): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-  await writeFile(path, JSON.stringify({ features: { explore: true } }), "utf8");
+  await writeFile(
+    path,
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, explore: true } }),
+    "utf8",
+  );
 }
 
-/** Writes one user configuration layer, the way the host would find it under its agent home. */
+/**
+ * Writes one user configuration layer, the way the host would find it under its agent home. The
+ * historical surface stays pinned underneath unless the layer itself names `search` or
+ * `integration` (the search tests below do, through their own unpinned harness).
+ */
 async function configure(agentDir: string, layer: unknown): Promise<void> {
   const path = join(agentDir, "code-intelligence", "config.json");
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-  await writeFile(path, JSON.stringify(layer), "utf8");
+  const record = (layer ?? {}) as Record<string, Record<string, unknown>>;
+  const merged = {
+    integration: { ...LEGACY_SURFACE_PIN.integration, ...(record["integration"] ?? {}) },
+    features: { ...LEGACY_SURFACE_PIN.features, ...(record["features"] ?? {}) },
+    ...Object.fromEntries(Object.entries(record).filter(([key]) => key !== "integration" && key !== "features")),
+  };
+  await writeFile(path, JSON.stringify(merged), "utf8");
 }
 
 /** Provider statuses the answer recorded, in the order the pipeline reports them. */
@@ -289,6 +347,55 @@ describe("extension wiring", () => {
     );
   });
 
+  test("with no configuration the search tool is registered by default, once", async () => {
+    const { host, ctx } = await harness(true);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1);
+    // A second session start must not register the tool twice.
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1);
+  });
+
+  test("with features.search off no search tool appears", async () => {
+    const { agentDir, host, ctx } = await harness(true);
+    await configure(agentDir, { features: { search: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
+  });
+
+  test("an unknown host authorization denies the search backend call", async () => {
+    const { host, ctx } = await harness(true);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(tool, "the search tool was registered");
+    // A host that does not expose the active tool set cannot say what the call may do.
+    delete (host.pi as unknown as Record<string, unknown>)["getActiveTools"];
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    const structured = outcome["structuredContent"] as { outcome: string; coverage: { limits: string[]; providers: unknown[] } };
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
+  });
+
+  test("with features.search off on reload the registered search tool makes no backend call", async () => {
+    const { agentDir, host, ctx } = await harness(true);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(tool, "the search tool was registered");
+
+    await configure(agentDir, { features: { search: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1);
+
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    const structured = outcome["structuredContent"] as { outcome: string; coverage: { limits: string[]; providers: unknown[] } };
+    assert.equal(structured.outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.deepEqual(structured.coverage.providers, []);
+    assert.deepEqual(structured.coverage.limits, ["policy-guard:feature-off"]);
+  });
+
   test("with the explore arm on the explore tool is registered once, read-only and gated", async () => {
     const { agentDir, host, ctx } = await harness();
     await enableExplore(agentDir);
@@ -344,7 +451,7 @@ describe("extension wiring", () => {
 
     assert.match(
       notifications.at(-1) ?? "",
-      /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+      /^tool ownership: augmented \(package adds: search, explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
     );
   });
 
@@ -1106,7 +1213,8 @@ describe("extension wiring", () => {
   });
 
   test("doctor reports the settings a trusted project file supplied", async () => {
-    const { cwd, host, ctx, notifications } = await harness();
+    // Unpinned: this report is about layer sources, and the legacy pin is itself a global layer.
+    const { cwd, host, ctx, notifications } = await harness(true);
     (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await mkdir(join(cwd, ".pi"), { recursive: true });
     await writeFile(

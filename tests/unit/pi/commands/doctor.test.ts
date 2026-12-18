@@ -395,7 +395,7 @@ test("the doctor command reports the live compatibility state", async () => {
 
   assert.match(
     messages[0] ?? "",
-    /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
+    /^tool ownership: augmented \(package adds: search, explore, recall; host keeps: read, grep, bash, edit, write, find, ls\)$/m,
   );
   assert.match(messages[0] ?? "", /^compat: pi host, top-level session, overlay: absent$/m);
 });
@@ -547,7 +547,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "project config: trusted",
       "role mapping: default -> default",
       "model profile mapping: default -> universal",
-      "tool ownership: augmented (package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls)",
+      "tool ownership: augmented (package adds: search, explore, recall; host keeps: read, grep, bash, edit, write, find, ls)",
       "compat: pi host, top-level session, overlay: absent",
       "prefetch: off (prompts.enabled is off; no prompt hook is registered)",
       "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
@@ -640,7 +640,7 @@ test("replacement ownership is reported when the host shows this package owning 
 
   assert.match(
     report,
-    /^tool ownership: replacement \(package adds: explore, recall; package replaces: read, grep; host keeps: bash, edit, write, find, ls\)$/m,
+    /^tool ownership: replacement \(package adds: search, explore, recall; package replaces: read, grep; host keeps: bash, edit, write, find, ls\)$/m,
   );
 });
 
@@ -654,7 +654,7 @@ test("a configured replacement that registered no same-name tool is reported as 
 
   assert.match(
     report,
-    /^tool ownership: augmented \(package adds: explore, recall; host keeps: read, grep, bash, edit, write, find, ls\) — replacement was requested for read, grep but this package registered no same-name tool; the session runs augmented$/m,
+    /^tool ownership: augmented \(package adds: search, explore, recall; host keeps: read, grep, bash, edit, write, find, ls\) — replacement was requested for read, grep but this package registered no same-name tool; the session runs augmented$/m,
   );
   assert.doesNotMatch(report, /package replaces:/);
 });

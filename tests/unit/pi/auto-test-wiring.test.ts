@@ -100,7 +100,7 @@ describe("auto-test composition wiring", () => {
     assert.equal(h.host.handlers.get("tool_result")?.length, 3);
     await emit(h.host, "session_start", { type: "session_start", reason: "startup" }, h.ctx);
     assert.equal(h.host.handlers.get("tool_result")?.length, 3);
-    assert.deepEqual(tools(h.host), []);
+    assert.equal(tools(h.host).some((tool) => tool.name === "test_evidence"), false);
 
     const event = {
       type: "tool_result",
@@ -125,7 +125,7 @@ describe("auto-test composition wiring", () => {
     registerCodeIntelligence(h.host.pi as never, { agentDir: () => h.agentDir });
     await emit(h.host, "session_start", { type: "session_start", reason: "startup" }, h.ctx);
     assert.equal(h.host.handlers.get("tool_result")?.length, 4);
-    assert.deepEqual(tools(h.host).map((tool) => tool.name), ["test_evidence"]);
+    assert.equal(tools(h.host).filter((tool) => tool.name === "test_evidence").length, 1);
 
     const event = {
       type: "tool_result",

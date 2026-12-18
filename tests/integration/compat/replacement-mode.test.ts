@@ -668,7 +668,11 @@ describe("augmented mode is untouched", () => {
 
     const run = await runCase({
       label: "augmented",
-      config: { features: { explore: true, recall: true, outputShaping: true } },
+      // Pinned augmented: the shipped baseline requests `bash` replacement by default.
+      config: {
+        integration: { mode: "augmented", replaceTools: [] },
+        features: { explore: true, recall: true, outputShaping: true, search: false },
+      },
       env: SETTLED_ENV,
       prepare: ({ workDir }) => writeDocs(workDir),
       plan: {

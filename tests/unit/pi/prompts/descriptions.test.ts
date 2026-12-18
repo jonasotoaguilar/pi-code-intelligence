@@ -352,14 +352,14 @@ async function wiring(layer?: unknown): Promise<Wiring> {
   return { host, ctx };
 }
 
-test("a default install registers nothing for the seam: today's declarations, byte for byte", async () => {
+test("a default install registers no separate description carrier", async () => {
   const off = await wiring();
   await emit(off.host, "session_start", {}, off.ctx);
-  assert.deepEqual(off.host.tools, [], "no carrier, no hook, no rewrite");
+  assert.equal(off.host.tools.some((tool) => tool["name"] === TOOL_DESCRIPTION_CARRIER), false);
 });
 
 test("with features.augmentation on, the fallback carrier is registered at session start and rewrites", async () => {
-  const on = await wiring({ features: { augmentation: true } });
+  const on = await wiring({ integration: { mode: "augmented", replaceTools: [] }, features: { augmentation: true } });
   await emit(on.host, "session_start", {}, on.ctx);
   const definition = on.host.tools.find((tool) => tool["name"] === TOOL_DESCRIPTION_CARRIER);
   assert.ok(definition !== undefined, "the arm registers its carrier at session start");

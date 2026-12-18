@@ -15,7 +15,7 @@ describe("DEFAULT_CONFIG", () => {
   it("is the documented safe baseline", () => {
     assert.deepEqual(DEFAULT_CONFIG, {
       schemaVersion: 1,
-      integration: { mode: "augmented", replaceTools: [] },
+      integration: { mode: "replacement", replaceTools: ["bash"] },
       providers: { structural: "codegraph", textual: "ripgrep" },
       features: {
         augmentation: false,
@@ -23,6 +23,7 @@ describe("DEFAULT_CONFIG", () => {
         failureRetrieval: false,
         incrementalResults: false,
         explore: false,
+        search: true,
         recall: false,
         outputShaping: false,
         knowledgeRetrieval: false,
@@ -59,13 +60,22 @@ describe("DEFAULT_CONFIG", () => {
     assert.equal(resolved.sources["features.autoTest"], "default");
   });
 
+  it("ships search on by default, with an explicit layer able to pin it off", () => {
+    assert.equal(DEFAULT_CONFIG.features.search, true);
+    assert.equal(resolve().sources["features.search"], "default");
+    const pinned = resolve({ projectTrusted: true, global: { features: { search: false } } });
+    assert.equal(pinned.config.features.search, false);
+    assert.equal(pinned.sources["features.search"], "global");
+    assert.deepEqual(pinned.diagnostics, []);
+  });
+
   it("is not shared with resolved configurations", () => {
     const first = resolve();
     first.config.features.prefetch = true;
     first.config.integration.replaceTools.push("read");
     first.config.roles.routing["x"] = "worker";
     assert.equal(DEFAULT_CONFIG.features.prefetch, false);
-    assert.deepEqual(DEFAULT_CONFIG.integration.replaceTools, []);
+    assert.deepEqual(DEFAULT_CONFIG.integration.replaceTools, ["bash"]);
     assert.deepEqual(DEFAULT_CONFIG.roles.routing, {});
     assert.equal(resolve().config.features.prefetch, false);
   });
@@ -318,8 +328,8 @@ describe("resolveConfig project layer safety", () => {
         output: { retentionDays: 3 },
       },
     });
-    assert.equal(result.config.integration.mode, "augmented");
-    assert.deepEqual(result.config.integration.replaceTools, []);
+    assert.equal(result.config.integration.mode, "replacement");
+    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
     assert.equal(result.config.output.retentionDays, 3);
     const protectedPaths = result.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort();
     assert.deepEqual(protectedPaths, ["integration.mode", "integration.replaceTools"]);
@@ -400,6 +410,27 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.features.autoTest, false);
     assert.equal(tighten.sources["features.autoTest"], "project");
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project layer turn search off but never widen it", () => {
+    const tighten = resolve({
+      projectTrusted: true,
+      project: { features: { search: false } },
+    });
+    assert.equal(tighten.config.features.search, false);
+    assert.equal(tighten.sources["features.search"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+
+    const widen = resolve({
+      projectTrusted: true,
+      global: { features: { search: false } },
+      project: { features: { search: true } },
+    });
+    assert.equal(widen.config.features.search, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.search"],
+    );
   });
 
   it("lets a project layer only tighten auto-test policy settings", () => {
@@ -546,16 +577,20 @@ describe("resolveConfig invalid and conflicting layers", () => {
   it("rejects a layer whose replaceTools conflict with a non-replacement mode", () => {
     const result = resolve({
       projectTrusted: true,
-      global: { integration: { replaceTools: ["read"] }, output: { retentionDays: 20 } },
+      global: { integration: { mode: "augmented", replaceTools: ["read"] }, output: { retentionDays: 20 } },
     });
-    assert.deepEqual(result.config.integration.replaceTools, []);
+    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
     assert.equal(result.config.output.retentionDays, 7);
     assert.ok(result.diagnostics.some((d) => d.layer === "global" && d.code === "conflict"));
   });
 
   it("rejects replacement mode without any tool to replace", () => {
-    const result = resolve({ projectTrusted: true, session: { integration: { mode: "replacement" } } });
-    assert.equal(result.config.integration.mode, "augmented");
+    const result = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: [] } },
+    });
+    assert.equal(result.config.integration.mode, "replacement");
+    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
     assert.ok(result.diagnostics.some((d) => d.layer === "session" && d.code === "conflict"));
   });
 
@@ -592,7 +627,7 @@ describe("restartRequired", () => {
     const before = resolve().config;
     const after = resolve({
       projectTrusted: true,
-      session: { integration: { mode: "replacement", replaceTools: ["read"] } },
+      session: { integration: { mode: "augmented", replaceTools: [] } },
     }).config;
     assert.deepEqual(restartRequired(before, after), ["integration.mode", "integration.replaceTools"]);
   });

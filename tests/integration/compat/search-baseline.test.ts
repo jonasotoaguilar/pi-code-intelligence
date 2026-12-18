@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+
+import { activeTools, owner, PROBE_EXTENSION, resultOf, runHost } from "./host-driver.ts";
+import { findPi, makeScratch, type Scratch } from "./support.ts";
+
+/**
+ * The shipped product baseline on the real host (unified-search-baseline S4-S5): with no
+ * configuration at all, `search` is registered and — where the pre-registration gate permits —
+ * `bash` is the package's same-name replacement carrying `workdir`, while `read` and `edit`
+ * stay the host's own. No `--tools` list is passed in the default case: registration and the
+ * host's normal load are what put the tools there, not an explicit selection.
+ *
+ * Two fallbacks are proven beside it: beside Gentle Shell quiet tools the gate declines, the
+ * host starts, `bash` stays native (no `workdir`) and `search` still registers; and an explicit
+ * configuration pinning the historical surface (`augmented`, `features.search: false`) is
+ * honoured unchanged.
+ */
+
+const SAMPLE_TEXT = "ALPHA\nBETA_MARKER\nGAMMA\n";
+
+let binary: string | undefined;
+let binarySkip: string | undefined;
+const cases: Scratch[] = [];
+
+before(async () => {
+  binary = await findPi();
+  if (binary === undefined) {
+    binarySkip = "the installed `pi` binary cannot run (pi --version failed); search-baseline cases skipped";
+  }
+});
+
+after(() => {
+  for (const entry of cases) entry.dispose();
+});
+
+function requireHost(t: { skip: (message: string) => void }): string | undefined {
+  if (binary === undefined) {
+    t.skip(binarySkip ?? "pi is unavailable");
+    return undefined;
+  }
+  return binary;
+}
+
+function text(record: { text?: string } | undefined): string {
+  return record?.text ?? "";
+}
+
+interface CaseOptions {
+  readonly label: string;
+  readonly config?: unknown;
+  readonly env?: Record<string, string | undefined>;
+  /** `--tools` value; omitted keeps Pi's default selection. */
+  readonly tools?: string;
+  readonly steps: Array<{ calls: Array<{ tool: string; args: Record<string, unknown>; callId: string }> }>;
+}
+
+async function runCase(options: CaseOptions) {
+  const binaryPath = binary;
+  if (binaryPath === undefined) throw new Error("host run requested without a binary");
+  const root = makeScratch(`pi-search-baseline-${options.label}-`);
+  cases.push(root);
+  const agentDir = root.path("agent");
+  const workDir = root.path("work");
+  const scratchDir = root.path("run");
+  for (const dir of [agentDir, workDir, scratchDir]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(workDir, "seed.txt"), SAMPLE_TEXT, "utf8");
+  mkdirSync(join(workDir, "sub"), { recursive: true });
+
+  const run = await runHost({
+    binary: binaryPath,
+    agentDir,
+    workDir,
+    scratchDir,
+    wiring: true,
+    plan: { steps: options.steps, finalText: "search baseline complete" },
+    ...(options.config === undefined ? {} : { config: options.config }),
+    ...(options.tools === undefined ? {} : { tools: options.tools }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+  });
+  return { run, workDir };
+}
+
+function assertStarted(run: { outcome: { exitCode: number | null; stderr: string; stdout: string } }): void {
+  assert.equal(run.outcome.exitCode, 0, `${run.outcome.stderr}\n${run.outcome.stdout}`);
+}
+
+/** No Gentle Shell marker, quiet tools explicitly disabled: the gate allows replacement. */
+const SETTLED_ENV: Record<string, string | undefined> = {
+  PI_PROGRAM_STATUS_APP: undefined,
+  GENTLE_PI_QUIET_TOOLS: "0",
+};
+
+/** Beside Gentle Shell quiet tools: the gate must decline and the host must still start. */
+const QUIET_TOOLS_ENV: Record<string, string | undefined> = {
+  PI_PROGRAM_STATUS_APP: "gentle-shell",
+  GENTLE_PI_QUIET_TOOLS: undefined,
+};
+
+describe("the shipped search and bash baseline on the real host", () => {
+  test("with no configuration, search registers, bash gains workdir, and read/edit stay native", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const { run, workDir } = await runCase({
+      label: "default",
+      env: SETTLED_ENV,
+      steps: [
+        { calls: [{ tool: "bash", args: { command: "pwd", workdir: "sub" }, callId: "in-sub" }] },
+        { calls: [{ tool: "bash", args: { command: "pwd" }, callId: "in-root" }] },
+        { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "read" }] },
+        { calls: [{ tool: "search", args: { query: "BETA_MARKER", mode: "text" }, callId: "search" }] },
+      ],
+    });
+    assertStarted(run);
+
+    assert.equal(owner(run, "search")?.path, PROBE_EXTENSION, "this package owns search by default");
+    assert.equal(owner(run, "bash")?.path, PROBE_EXTENSION, "this package owns bash by default");
+    assert.deepEqual(owner(run, "bash")?.parameterKeys, ["command", "timeout", "workdir"]);
+    assert.equal(owner(run, "read")?.path, "builtin:read", "read stays the host's own tool");
+    assert.equal(owner(run, "edit")?.path, "builtin:edit", "edit stays the host's own tool");
+
+    // `workdir` applies to its own call only: the next call starts from the session cwd again.
+    assert.match(text(resultOf(run, "probe-in-sub")), new RegExp(`${workDir}/sub\\s*$`, "m"));
+    const rootText = text(resultOf(run, "probe-in-root"));
+    assert.match(rootText, new RegExp(`${workDir}\\s*$`, "m"));
+    assert.doesNotMatch(rootText, /\/sub\s*$/m);
+
+    assert.equal(resultOf(run, "probe-read")?.isError, false);
+    assert.match(text(resultOf(run, "probe-read")), /BETA_MARKER/);
+    assert.equal(resultOf(run, "probe-search")?.isError, false);
+    assert.match(text(resultOf(run, "probe-search")), /seed\.txt:2: BETA_MARKER/);
+  });
+
+  test("beside quiet tools the gate declines bash, the host still starts, and search still registers", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const { run } = await runCase({
+      label: "gate-declined",
+      env: QUIET_TOOLS_ENV,
+      steps: [{ calls: [{ tool: "bash", args: { command: "printf 'ALPHA\\n'" }, callId: "native-bash" }] }],
+    });
+    assertStarted(run);
+
+    assert.equal(owner(run, "bash")?.path, "builtin:bash", "the host keeps its own bash");
+    assert.deepEqual(owner(run, "bash")?.parameterKeys, ["command", "timeout"], "no workdir on the native schema");
+    assert.equal(owner(run, "search")?.path, PROBE_EXTENSION, "search is not a same-name tool and still registers");
+    assert.equal(text(resultOf(run, "probe-native-bash")), "ALPHA\n");
+  });
+
+  test("an explicit historical pin (augmented, search off) is honoured unchanged", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const { run } = await runCase({
+      label: "pinned",
+      env: SETTLED_ENV,
+      config: {
+        integration: { mode: "augmented", replaceTools: [] },
+        features: { search: false },
+      },
+      steps: [{ calls: [{ tool: "bash", args: { command: "printf 'ALPHA\\n'" }, callId: "native-bash" }] }],
+    });
+    assertStarted(run);
+
+    assert.equal(owner(run, "bash")?.path, "builtin:bash");
+    assert.deepEqual(owner(run, "bash")?.parameterKeys, ["command", "timeout"]);
+    assert.equal(owner(run, "search"), undefined, "search is not registered when pinned off");
+    assert.equal(activeTools(run).includes("search"), false);
+    assert.equal(text(resultOf(run, "probe-native-bash")), "ALPHA\n");
+  });
+});

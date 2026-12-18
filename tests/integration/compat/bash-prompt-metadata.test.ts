@@ -270,8 +270,20 @@ test("with bash not requested, the host's own snippet is what the model reads", 
     return;
   }
   // The control: augmented mode registers no same-name tool, so nothing of ours is in that line.
+  // Pinned explicitly: the shipped baseline requests `bash` replacement by default.
   const scratch = makeScratch("pi-bash-prompt-control-");
   scratches.push(scratch);
+  const configDirectory = scratch.path("agent", "code-intelligence");
+  assertTempPath(configDirectory);
+  mkdirSync(configDirectory, { recursive: true });
+  writeFileSync(
+    join(configDirectory, "config.json"),
+    JSON.stringify({
+      integration: { mode: "augmented", replaceTools: [] },
+      features: { search: false },
+    }),
+    "utf8",
+  );
   const session = await startHost<ProbeRecord>({
     host,
     scratch,
