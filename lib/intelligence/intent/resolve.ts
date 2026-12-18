@@ -380,6 +380,8 @@ const KEY_VALUE = /^\s*[A-Za-z][\w.-]*\s*:\s*\S/;
 const ASSIGNMENT = /^\s*[A-Za-z][\w.-]*\s*=\s*\S/;
 /** `error TS2307`, `HTTP 404`: a diagnostic code that a symbol cannot hold. */
 const DIAGNOSTIC_CODE = /(?:^|\s)[A-Z]{1,6}\d{2,6}(?:\s|$)/;
+/** `GET /api/v1/users`: an HTTP request line is a literal phrase, not prose with punctuation. */
+const LITERAL_REQUEST_LINE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+\/\S+$/i;
 
 /** `application/json`, `Authorization: Bearer`, `max-size=1024`: punctuation a symbol cannot hold. */
 function looksLiteral(value: string): boolean {
@@ -555,9 +557,9 @@ export function resolveIntent(query: string): ResolvedIntent {
   }
 
   if (looksLikeSentence) {
-    const configurationLine = KEY_VALUE.test(value) || ASSIGNMENT.test(value) || DIAGNOSTIC_CODE.test(value);
-    const punctuated = looksLiteral(value) && /[/@="'<>{}[\]|\\]/.test(value);
-    if (!/[\r\n]/.test(value) && (configurationLine || punctuated || (looksLiteral(value) && identifierTokens(value).length === 0))) {
+    const configurationLine =
+      KEY_VALUE.test(value) || ASSIGNMENT.test(value) || DIAGNOSTIC_CODE.test(value) || LITERAL_REQUEST_LINE.test(value);
+    if (!/[\r\n]/.test(value) && (configurationLine || (looksLiteral(value) && identifierTokens(value).length === 0))) {
       return {
         shape: "literal",
         mode: "textual",

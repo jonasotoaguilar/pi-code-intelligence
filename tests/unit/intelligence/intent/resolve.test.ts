@@ -78,6 +78,14 @@ const CASES: readonly Case[] = [
 ];
 
 describe("resolveIntent", () => {
+  test("treats single-line implementation prose with embedded code as natural language", () => {
+    const intent = resolveIntent('Add a timeout in `lib/response.js` and reject invalid values with new TypeError("invalid timeout").');
+    assert.equal(intent.shape, "natural-language");
+    assert.equal(intent.mode, "hybrid");
+    assert.equal(intent.literal, undefined);
+    assert.ok(intent.terms.includes("response.js"));
+  });
+
   test("treats multiline implementation prose with embedded literals as natural language", () => {
     const intent = resolveIntent('Add a timeout in `lib/response.js`.\nReject invalid values with new TypeError("invalid timeout").');
     assert.equal(intent.shape, "natural-language");
