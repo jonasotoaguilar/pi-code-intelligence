@@ -14,7 +14,7 @@ retrieval and model-agent evidence; never claim agent improvement from a fixture
 
 - Working tree should be clean on `feat/base-evidence-sufficiency`.
 - Branch is 15 commits (972 authored changed lines) ahead of `origin/main`; published as three
-  stacked PRs to `main` (#96, #97, #98) at commit boundaries `4e946de` and `e6ced61`.
+  stacked PRs to `main` (#96, #97, #99) at commit boundaries `4e946de` and `e6ced61`.
 - Latest gates: `npm test` 2893/2893 pass (302 suites), `npx tsc --noEmit` exit 0,
   `npm run check:boundaries` 494 files / 0 violations.
 - Feature doc and mirror: `odd/tasks/base-evidence-sufficiency.md` (S1–S4, T1–T9 done, L1–L16);
@@ -73,9 +73,10 @@ retrieval and model-agent evidence; never claim agent improvement from a fixture
 ## Pending / next steps
 
 1. Delivery: three stacked PRs to `main` — #96 `feat/base-evidence-retrieval` (base `main`),
-   #97 `feat/bench-interception-rebuild` (base `feat/base-evidence-retrieval`), #98
-   `feat/evidence-sufficiency-close` (base `feat/bench-interception-rebuild`). Merge remains the
-   owner's decision.
+   #97 `feat/bench-interception-rebuild` (base `feat/base-evidence-retrieval`), #99
+   `feat/evidence-sufficiency-close-v2` (base `feat/bench-interception-rebuild`). PR #98 was
+   closed because its head branch could not be updated in place after the S2 test fix; #99 carries
+   the same S3 content on the updated S2 tip. Merge remains the owner's decision.
 2. Model-level evidence for the T4–T6 retrieval fixes is still missing: this run never invoked
    `explore` or reached `retrieveExploration`, and the architecture suite is at ceiling. Any
    future test would need tasks/prompts that actually exercise the retrieval path.
