@@ -129,6 +129,17 @@ describe("explore retrieval", () => {
     assert.ok(patterns.every((pattern) => !/[\r\n]/.test(pattern)), JSON.stringify(patterns));
   });
 
+  test("searches every explicit file named in a multi-file request", async () => {
+    const query = "Where is the timeout handled in lib/utils.js, lib/response.js, and lib/application.js?";
+    const structural = fakeStructural();
+    const textual = fakeTextual();
+    await retrieveExploration({ query, ctx: contextFor(fixture.root) }, { structural, textual, now: () => 0 });
+    const searched = [...structural.searches.map((request) => request.term), ...textual.searches.map((request) => request.pattern)];
+    for (const file of ["utils.js", "response.js", "application.js"]) {
+      assert.ok(searched.includes(file), `${file} was not searched: ${JSON.stringify(searched)}`);
+    }
+  });
+
   test("a flow question returns the implementation, a caller and the test candidate with exact snippets", async () => {
     const structural = fakeStructural({
       search: (query) => {

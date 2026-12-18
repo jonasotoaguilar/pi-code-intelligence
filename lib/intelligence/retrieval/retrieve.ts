@@ -11,7 +11,7 @@ import type {
   ExploreProviderStatus,
   ExploreResult,
 } from "../../../contracts/tools.ts";
-import { resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
+import { explicitPathTerms, resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
 import {
   dedupeCandidates,
@@ -21,7 +21,7 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, mergeBudgets, widenForEnumeration, type ExploreBudgets } from "./budgets.ts";
+import { LOCATION_TOKEN_COST, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -339,7 +339,9 @@ export async function retrieveExploration(
   const state = emptyState();
   const intent = resolveIntent(request.query);
   // A question that asks for a set must not be cut by the caps that bound a lookup's relevance answer.
-  const budgets = widenForEnumeration(request.query, mergeBudgets(deps.budgets));
+  const baseBudgets = widenForEnumeration(request.query, mergeBudgets(deps.budgets));
+  // Explicit file names outrank the default two-term lookup window.
+  const budgets = widenForExplicitPaths(explicitPathTerms(intent), baseBudgets);
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
   let routing = routeContent(intent, request.content, budgets.maxTerms);

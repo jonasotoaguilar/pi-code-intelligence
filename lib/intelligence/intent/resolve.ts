@@ -279,15 +279,19 @@ function looksLikeCodeIdentifier(token: string): boolean {
  * construction. A bare ASCII word is the only shape a configuration key can take, so it outranks
  * prose in another script; short Latin words are function-word shaped and rank last.
  */
-const TERM_RANK_CODE = 0;
-const TERM_RANK_WORD = 1;
-const TERM_RANK_ACCENTED = 2;
-const TERM_RANK_OTHER_SCRIPT = 3;
-const TERM_RANK_SHORT = 4;
+const TERM_RANK_PATH = 0;
+const TERM_RANK_CODE = 1;
+const TERM_RANK_WORD = 2;
+const TERM_RANK_ACCENTED = 3;
+const TERM_RANK_OTHER_SCRIPT = 4;
+const TERM_RANK_SHORT = 5;
 
 function termRank(token: string, mixedScript: boolean): number {
   const ascii = ASCII_TOKEN.test(token);
-  if (ascii && (looksLikeCodeIdentifier(token) || isPathLike(token))) {
+  if (ascii && isPathLike(token)) {
+    return TERM_RANK_PATH;
+  }
+  if (ascii && looksLikeCodeIdentifier(token)) {
     return TERM_RANK_CODE;
   }
   if (!isLatinWord(token)) {
@@ -313,6 +317,10 @@ function naturalTerms(text: string): string[] {
  * Terms worth a structural lookup. When the question names a code identifier, only such tokens are
  * looked up; a question with no identifier keeps every term, as it always did.
  */
+export function explicitPathTerms(intent: ResolvedIntent): readonly string[] {
+  return intent.terms.filter((term) => isPathLike(term));
+}
+
 export function structuralLookupTerms(intent: ResolvedIntent): readonly string[] {
   if (intent.shape !== "question" && intent.shape !== "natural-language") {
     return intent.terms;
