@@ -252,7 +252,7 @@ test("collects the Stage B metrics from the event stream", async (t) => {
   assert.equal(usage.costUsd, 0.4);
 });
 
-test("the replacement arm writes replacement mode and its gate switch, and arm A keeps neither", async (t) => {
+test("the replacement arm writes replacement mode and its gate switch, and arm A stays native", async (t) => {
   const { deps, launches } = harness();
   const replacement = armById("R");
   const plan = buildPlan({ tasks: [task()], arms: [armById("A"), replacement], model: MODEL });
@@ -264,7 +264,8 @@ test("the replacement arm writes replacement mode and its gate switch, and arm A
   const [native, replacementCell] = launches;
   assert.ok(native && replacementCell);
   const nativeConfig = native.agentConfig as Record<string, unknown>;
-  assert.equal(nativeConfig.integration, undefined, "arm A keeps the shipped mode in its layer");
+  assert.deepEqual(nativeConfig.integration, { mode: "augmented", replaceTools: [] });
+  assert.equal(native.launch.args.includes("-e"), false, "arm A loads no extension");
   assert.equal(native.launch.env[QUIET_TOOLS_ENV], undefined, "arm A inherits the runner environment");
 
   const replacementConfig = replacementCell.agentConfig as Record<string, unknown>;

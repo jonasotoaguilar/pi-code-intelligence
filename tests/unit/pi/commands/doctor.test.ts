@@ -385,8 +385,8 @@ test("the doctor command reports the live compatibility state", async () => {
   registerDoctorCommand(host as never, {
     features: () => ({ explore: false, recall: false, outputShaping: false }),
     storage: () => ({ status: "not-opened" }),
-    config: () => configState(),
-    compat: () => compatState(),
+    config: () => configState({ integration: { mode: "augmented", replaceTools: [] } }),
+    compat: () => compatState({ patch: { integration: { mode: "augmented", replaceTools: [] } } }),
   });
   const handler = registered[0]?.handler;
   assert.ok(handler);
@@ -507,8 +507,8 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
     explore: { enabled: true, provider: { status: "ready", indexState: "ready" } },
     features: { explore: true, recall: true, outputShaping: true },
     storage: { status: "opened", schemaVersion: 2, warnings: [] },
-    config: configState(),
-    compat: compatState(),
+    config: configState({ integration: { mode: "augmented", replaceTools: [] } }),
+    compat: compatState({ patch: { integration: { mode: "augmented", replaceTools: [] } } }),
     metrics: {
       events: [
         telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
