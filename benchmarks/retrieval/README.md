@@ -109,6 +109,48 @@ levels are never averaged together.
 ## Not measured
 
 No model is involved: nothing here says which arm an agent would use, whether it would act on the
-evidence, or what it would cost. Tokens are estimated as `bytes/4`, not tokenized. One synthetic
-repository is used, so provider behaviour on other languages and layouts is unmeasured. Latency is
-one host with warm filesystem caches; it is not a throughput benchmark.
+evidence, or what it would cost. Tokens are estimated as `bytes/4`, not tokenized. The Stage A
+corpus uses one synthetic repository. Latency is one host with warm filesystem caches, not a
+throughput benchmark.
+
+## Evidence checkpoints: historical version-gate task
+
+This offline replay compares full `explore`, full native-style textual lookup, and the same
+`explore` limited to unanswered questions. Its control is deliberately given verified, visible
+answers for a specified revision; it does **not** recover model-visible history, recognize
+semantic equivalence, or suppress a tool result. An answer from another revision is not reused.
+The replay reports exact source-anchor coverage, requests, returned bytes, and elapsed time.
+Requests are retrieval invocations, **not** assistant turns or CLI spawn counts.
+
+Run from the project root with CodeGraph and ripgrep already installed. The pinned checkout is
+materialized and indexed only in a disposable directory; no model, network fetch, or dependency
+installation is required.
+
+```bash
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p "$scratch/repo" "$scratch/home" "$scratch/cache"
+git archive b391d153e0ae40e8dc91617bd2be5f02f821507f8e9d687ca62b9339b58a4a1e -- lib contracts benchmarks \
+  | tar -x -C "$scratch/repo"
+HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" XDG_CONFIG_HOME="$scratch/home/config" \
+  TMPDIR="$scratch" PI_CODE_INTELLIGENCE_CODEGRAPH_STORE="$scratch/cache/indexes" CODEGRAPH_DISABLE_TELEMETRY=1 \
+  node benchmarks/retrieval/evidence-checkpoint-replay.ts "$scratch/repo"
+```
+
+Check `missing` and `alreadySupplied` before comparing cost: saving lookups with seeded evidence is
+not a new retrieval success. `avoidableRequestsUnderFixture` counts repeated questions **by
+construction of the fixture**, not measured waste in real sessions. There are no changes to Pi
+prompts, hooks, tool selection, or defaults.
+
+Initial historical replay (two interleaved repetitions; four exact source anchors):
+
+| Starting evidence | Full Explore requests | Checkpoint Explore requests | Anchor coverage, either arm |
+| --- | ---: | ---: | ---: |
+| None | 3 | 3 | 0/4 |
+| Partial, current | 3 | 2 | 1/4 (supplied) |
+| Sufficient, current | 3 | 0 | 4/4 (supplied) |
+| Supplied for a different revision | 3 | 3 | 0/4 |
+
+Full literal-text lookup also found no additional exact anchors in this particular replay. The
+checkpoint demonstrates skipping a known unnecessary lookup under its input contract, but it does
+not improve retrieval quality. Do not adopt it as a runtime stop decision based on this result.
