@@ -168,7 +168,18 @@ async function runHostSmoke(): Promise<HostSmokeResult> {
         "-e",
         join(PACKAGE_ROOT, "extensions", "index.ts"),
       ],
-      { cwd: scratch, stdio: ["pipe", "pipe", "pipe"] },
+      {
+        cwd: scratch,
+        stdio: ["pipe", "pipe", "pipe"],
+        // Test a standalone Pi install, not the launcher or agent home invoking this script.
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          HOME: scratch,
+          USERPROFILE: scratch,
+          PI_OFFLINE: "1",
+        },
+      },
     );
 
     let stdout = "";
