@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Static, type TSchema } from "typebox";
@@ -200,13 +200,26 @@ function keepIndexAside(indexDir: string): { readonly backup?: IndexBackup } | {
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
+  const moved: string[] = [];
   try {
     for (const name of kept) {
-      copyFileSync(join(indexDir, name), join(dir, name));
+      renameSync(join(indexDir, name), join(dir, name));
+      moved.push(name);
     }
   } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    return { error: error instanceof Error ? error.message : String(error) };
+    let restored = true;
+    for (const name of moved) {
+      try {
+        renameSync(join(dir, name), join(indexDir, name));
+      } catch {
+        restored = false;
+      }
+    }
+    if (restored) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    return { error: restored ? reason : `${reason}; the previous index remains at ${dir}` };
   }
   return { backup: { dir, kept } };
 }
@@ -1669,7 +1682,11 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
               status: "failed",
               outcome:
                 run.status === "failed"
-                  ? { status: "backend-failure", reason: "exit-failure", detail: run.detail }
+                  ? {
+                      status: "backend-failure",
+                      reason: "exit-failure",
+                      detail: rebuilding ? `reindex-failed:${run.detail}` : run.detail,
+                    }
                   : run,
             };
           }
