@@ -67,7 +67,10 @@ const REPLACED = ["read", "grep", "edit", "bash"] as const;
 /** The tool selection the benchmark arms pass (`benchmarks/agents/arms.ts`). */
 const FULL_SURFACE = "read,write,edit,bash,find,grep,ls";
 
-const REPLACEMENT_CONFIG = { integration: { mode: "replacement", replaceTools: [...REPLACED] } };
+const REPLACEMENT_CONFIG = {
+  integration: { mode: "replacement", replaceTools: [...REPLACED] },
+  features: { search: false },
+};
 
 /** ADR-0009: the pre-registration gate admits a same-name registration only with this off. */
 const SETTLED_ENV = { GENTLE_PI_QUIET_TOOLS: "0" };

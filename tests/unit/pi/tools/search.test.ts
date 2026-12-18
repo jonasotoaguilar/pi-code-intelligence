@@ -45,6 +45,8 @@ before(async () => {
   fixture = await createFixture();
   await fixture.write("src/http.ts", 'export const CONTENT_TYPE = "application/json";\n');
   await fixture.write("docs/http.md", "The client sends application/json bodies.\n");
+  await fixture.write("@policy/inside.txt", "application/json inside\n");
+  await fixture.write("policy/other.txt", "application/json other\n");
   hashes = {
     "src/session.ts": await fixture.hash("src/session.ts"),
     "src/middleware.ts": await fixture.hash("src/middleware.ts"),
@@ -397,6 +399,39 @@ describe("search tool routing", () => {
     assert.match(outsideText, /not proof of absence/i, "empty within scope is stated, not completeness");
   });
 
+  test("native text delegation preserves a scope beginning with @", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const [query, mode] of [["application/json", "text"], ["*.txt", "path"]] as const) {
+      const outcome = await tool.execute(
+        "call-scope", { query, mode, scope: "@policy" }, undefined, undefined, toolContext(fixture.root),
+      );
+      assert.match(textOf(outcome), /^\[search: mode=(text|path) scope=@policy\]/m);
+      assert.match(textOf(outcome), /\ninside\.txt\b/);
+      assert.doesNotMatch(textOf(outcome), /other\.txt/);
+    }
+  });
+
+  test("an absolute file query inside scope is not prefixed by that scope again", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-path", { query: join(fixture.root, "src/http.ts"), scope: "src" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /^\[search: mode=path scope=src\]\nhttp\.ts\s*$/m);
+  });
+
+  test("structural timeout and cancellation are returned, not retried as literal text", async () => {
+    const structural = fakeStructural({ search: () => ({ status: "timeout", deadlineMs: 1 }) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const input = { query: "refreshSession" };
+    const timed = await tool.execute("call-timeout", input, undefined, undefined, toolContext(fixture.root));
+    const cancelled = await tool.execute("call-cancelled", input, AbortSignal.abort(), undefined, toolContext(fixture.root));
+    assert.match(textOf(timed), /structural-timeout:1/);
+    assert.equal((cancelled["structuredContent"] as ExploreResult | undefined)?.outcome, "cancelled");
+    for (const result of [timed, cancelled]) {
+      assert.doesNotMatch(textOf(result), /fallback=|fell back|src\/session\.ts:/);
+    }
+  });
+
   test("an unavailable structural index falls back to literal text and says so", async () => {
     const structural = fakeStructural({
       open: { status: "unavailable", detail: "codegraph missing" },
@@ -418,6 +453,12 @@ describe("search tool routing", () => {
     assert.equal((outcome["details"] as Details).mode, "symbol");
     assert.equal((outcome["details"] as Details).fallback, "text");
     assert.equal(outcome["isError"], undefined);
+
+    const scoped = await tool.execute(
+      "call-empty", { query: "noSuchItem", scope: "src" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(scoped), /^\[search: mode=symbol scope=src\] fallback=text/m);
+    assert.match(textOf(scoped), /no match within scope\/coverage; empty is not proof of absence/);
   });
 });
 

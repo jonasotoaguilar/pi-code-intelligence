@@ -19,7 +19,7 @@
  */
 
 import { stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative } from "node:path";
 
 import {
   createFindToolDefinition,
@@ -297,7 +297,8 @@ function structuralUnavailable(result: ExploreResult): boolean {
   if (report === undefined) {
     return true;
   }
-  return report.status !== "answered" && report.status !== "no-matches";
+  return report.status === "skipped" || report.status === "unavailable" || report.status === "not-initialized" ||
+    report.status === "unsupported" || report.status === "failed";
 }
 
 /* -------------------------------------------------------------------------- */
@@ -405,6 +406,7 @@ export function createSearchTool(
     // A caller scope is validated against the canonical read roots — `..`, absolute escapes and
     // symlink escapes are refused — and only its workspace-relative form is ever handed on.
     let scopePath: string | undefined;
+    let scopeRoot: string | undefined;
     if (params.scope !== undefined) {
       const guarded = await resolveReadablePath(authorizedScope, workspace, params.scope);
       if (guarded.status === "denied") {
@@ -420,6 +422,7 @@ export function createSearchTool(
         };
       }
       scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
+      scopeRoot = guarded.realPath;
     }
 
     const hostCtx = { ...(ctx as Record<string, unknown>), cwd: workspace.root };
@@ -437,7 +440,8 @@ export function createSearchTool(
           pattern,
           literal: true,
           limit: SEARCH_TEXT_LIMIT,
-          ...(scopePath === undefined ? {} : { path: scopePath }),
+          // Pi interprets a leading @ on relative tool paths. Pass the validated real path.
+          ...(scopeRoot === undefined ? {} : { path: scopeRoot }),
         },
         signal,
         undefined,
@@ -446,14 +450,14 @@ export function createSearchTool(
       return resultText(result);
     };
 
-    const hostFind = async (pattern: string, path: string | undefined): Promise<string> => {
+    const hostFind = async (pattern: string): Promise<string> => {
       const definition = createFindToolDefinition(workspace.root);
       const result = await definition.execute(
         toolCallId,
         {
           pattern,
           limit: SEARCH_PATH_LIMIT,
-          ...(path === undefined ? {} : { path }),
+          ...(scopeRoot === undefined ? {} : { path: scopeRoot }),
         },
         signal,
         undefined,
@@ -488,11 +492,13 @@ export function createSearchTool(
         return { denied: `path query "${query}" escapes the workspace with '..'` };
       }
       if (isAbsolute(query)) {
-        const guarded = await resolveReadablePath(authorizedScope, workspace, query);
+        const anchor = scopeRoot ?? workspace.root;
+        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
         if (guarded.status === "denied") {
-          return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
+          return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
         }
-        return { pattern: guarded.relativePath };
+        // Native find interprets the pattern relative to its search root, not the workspace.
+        return { pattern: relative(anchor, guarded.realPath) || "." };
       }
       // A glob's literal directory prefix must itself resolve inside the workspace, so a
       // symlinked segment cannot smuggle the search outside the scope.
@@ -508,10 +514,11 @@ export function createSearchTool(
       return { pattern: query };
     };
 
+    const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
+
     if (mode === "text") {
       const text = await hostText(params.query);
-      const note = /no matches/i.test(text) ? `\n${EMPTY_NOTE}` : "";
-      return { text: `${scopedHeader} literal\n${text}${note}`, details: { mode } };
+      return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
     }
 
     if (mode === "path") {
@@ -529,13 +536,12 @@ export function createSearchTool(
         const info = await stat(guarded.realPath).catch(() => undefined);
         text =
           info?.isDirectory() === true
-            ? await hostList(guarded.relativePath === "" ? "." : guarded.relativePath)
-            : await hostFind(checked.pattern, undefined);
+            ? await hostList(guarded.realPath)
+            : await hostFind(checked.pattern);
       } else {
-        text = await hostFind(checked.pattern, scopePath);
+        text = await hostFind(checked.pattern);
       }
-      const note = /no matches|no files/i.test(text) ? `\n${EMPTY_NOTE}` : "";
-      return { text: `${scopedHeader}\n${text}${note}`, details: { mode } };
+      return { text: `${scopedHeader}\n${text}${noteIfEmpty(text)}`, details: { mode } };
     }
 
     // Structural modes: the explore pipeline under this call's one authorization snapshot.
@@ -586,16 +592,19 @@ export function createSearchTool(
           structured: result,
         };
       }
-      if (result.groups.length === 0 && (structuralUnavailable(result) || result.outcome === "error")) {
+      if (
+        !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
+        result.groups.length === 0 && structuralUnavailable(result)
+      ) {
         const term = fallbackTermFor(params.query);
         if (isPathLikeOrGlob(params.query)) {
           const checked = await validatePathQuery(params.query);
           if (!("denied" in checked)) {
-            const text = await hostFind(checked.pattern, scopePath);
+            const text = await hostFind(checked.pattern);
             return {
               text:
-                `${header} fallback=path\n` +
-                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${text}`,
+                `${scopedHeader} fallback=path\n` +
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${text}${noteIfEmpty(text)}`,
               details: { mode, fallback: "path" },
               structured: result,
             };
@@ -605,8 +614,8 @@ export function createSearchTool(
         const text = await hostText(term);
         return {
           text:
-            `${header} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}"]\n${text}`,
+            `${scopedHeader} fallback=text\n` +
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}"]\n${text}${noteIfEmpty(text)}`,
           details: { mode, fallback: "text" },
           structured: result,
         };
