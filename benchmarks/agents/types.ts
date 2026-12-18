@@ -42,6 +42,7 @@ export type ArmId =
   | "EX"
   | "G"
   | "AR"
+  | "S"
   | "V"
   | "AT"
   | "ATG"
@@ -140,7 +141,8 @@ export interface ArmDefinition {
   readonly promptsEnabled?: boolean;
   /**
    * Same-name replacement the arm asks for, written through the same configuration layer as every
-   * other arm flag. Absent means the arm replaces nothing and keeps the shipped `augmented` mode.
+   * other arm flag (except the default-surface arm, which leaves config unset). Absent means the
+   * arm replaces nothing.
    */
   readonly integration?: ArmIntegration;
   /**

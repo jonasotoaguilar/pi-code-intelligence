@@ -176,6 +176,16 @@ model, provider, reasoning, prompts and limits are identical in every arm.
 | C | A plus unified `explore`, **listed first** | `extensions/index.ts`, `features.explore` | `explore` |
 | D | C plus Git/test adapters and `recall` | `extensions/index.ts`, `features.explore` + `features.recall` + `features.outputShaping` | `explore`, `recall` |
 
+### Shipped search surface (`S`)
+
+Compare `A,S` on `arch` to measure the extension as shipped, not the old research extension. Arm `S` loads only the production package (plus the passive ownership recorder), leaves package configuration unset, and adds `search` to the same selected tools as arm `A`. It requires the production Bash wrapper to own `bash`; the runner rejects a cell that actually got native Bash. `A` loads no package. Historical arms explicitly pin search off and retain their original tool ownership.
+
+```sh
+npm run bench:agents:plan -- --suite arch --arms A,S --repetitions 3 --max-attempts 48 --budget-usd 5
+```
+
+Use identical task prompts that do not name `search`. Compare verified success, turns and wall time (including cold index work); report tokens and cost separately. A declaration is not adoption: inspect `search` calls and the resulting evidence before attributing any change to retrieval. Report architecture tasks that hit a ceiling separately from composite tasks, with their sample sizes and any failed cells. This plan does not authorize a live run.
+
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,

@@ -124,7 +124,20 @@ test("the replacement arm measures this package's same-name surface, not arm A's
   );
 });
 
-test("only the replacement arm writes integration mode, and it resolves without diagnostics", () => {
+test("the product arm loads the real package defaults and proves ownership of bash", () => {
+  const native = armById("A");
+  const product = armById("S");
+  assert.deepEqual(featureLayerForArm(product), {});
+  assert.deepEqual(product.tools, [...native.tools, "search"]);
+  assert.deepEqual(product.backendTools, ["search"]);
+  assert.deepEqual(product.integration, { mode: "replacement", replaceTools: ["bash"] });
+  assert.deepEqual(armExtensionPaths(product, PACKAGE_ROOT, {}), [
+    `${PACKAGE_ROOT}/extensions/index.ts`,
+    `${PACKAGE_ROOT}/benchmarks/agents/extensions/tool-owner.ts`,
+  ]);
+});
+
+test("historical arms pin ownership and leave product search disabled", () => {
   const replacement = featureLayerForArm(armById("R"));
   assert.deepEqual(replacement.integration, {
     mode: "replacement",
@@ -139,7 +152,9 @@ test("only the replacement arm writes integration mode, and it resolves without 
     if (arm.id === "R") {
       continue;
     }
-    assert.equal(featureLayerForArm(arm).integration, undefined, `${arm.id} keeps the shipped mode`);
+    const layer = featureLayerForArm(arm);
+    assert.deepEqual(layer.integration, { mode: "augmented", replaceTools: [] }, `${arm.id} keeps its historical mode`);
+    assert.equal((layer.features as Record<string, unknown>)["search"], false, `${arm.id} excludes product search`);
   }
 });
 
@@ -439,7 +454,7 @@ test("the new arms write only their own layer differences and resolve cleanly", 
   for (const arm of SEARCH_WORKFLOW_ARMS) {
     const layer = featureLayerForArm(arm);
     if (arm.integration === undefined) {
-      assert.equal(layer.integration, undefined, `${arm.id} keeps the shipped mode`);
+      assert.deepEqual(layer.integration, { mode: "augmented", replaceTools: [] }, `${arm.id} keeps its historical mode`);
     } else {
       assert.deepEqual(layer.integration, arm.integration, `${arm.id} writes its own integration claim`);
     }
