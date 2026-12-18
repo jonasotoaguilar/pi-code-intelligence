@@ -574,6 +574,131 @@ test("explicit synchronize rebuilds a stale extraction instead of syncing it", a
   }
 });
 
+test("a failed reindex restores db/wal/shm and reports the typed limit", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const root = contextFor(tree.root).workspace.root;
+    const dir = join(root, ".codegraph");
+    for (const [name, value] of [
+      ["codegraph.db", "OLD-DB"],
+      ["codegraph.db-wal", "OLD-WAL"],
+      ["codegraph.db-shm", "OLD-SHM"],
+    ] as const) {
+      writeFileSync(join(dir, name), value);
+    }
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+      index: () => {
+        for (const name of ["codegraph.db", "codegraph.db-wal", "codegraph.db-shm"]) {
+          writeFileSync(join(dir, name), "CORRUPT");
+        }
+        return commandResult({ exitCode: 1, stderr: "disk full\nmore" });
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const outcome = await createCodegraphProvider({ runner }).search(contextFor(root), { term: "report" });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.ok(outcome.limits.includes("reindex-failed:disk full"));
+    assert.deepEqual(
+      ["codegraph.db", "codegraph.db-wal", "codegraph.db-shm"].map((name) => readFileSync(join(dir, name), "utf8")),
+      ["OLD-DB", "OLD-WAL", "OLD-SHM"],
+    );
+    assert.equal(readdirSync(dir).some((name) => name.startsWith("rebuild-backup-")), false);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a successful rebuild moves the old files aside during index and answers normally", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const root = contextFor(tree.root).workspace.root;
+    const dir = join(root, ".codegraph");
+    for (const name of ["codegraph.db", "codegraph.db-wal", "codegraph.db-shm"]) {
+      writeFileSync(join(dir, name), "OLD");
+    }
+    let statusCalls = 0;
+    let liveDuringIndex: string[] = [];
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: ++statusCalls === 1 }) }),
+      index: () => {
+        liveDuringIndex = readdirSync(dir).filter((name) => name.startsWith("codegraph.db"));
+        return commandResult();
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const outcome = await createCodegraphProvider({ runner }).search(contextFor(root), { term: "report" });
+
+    assert.equal(outcome.status, "ok");
+    assert.ok(outcome.status === "ok");
+    assert.deepEqual(liveDuringIndex, [], "the stale files are moved aside, not copied");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "index", "status", "query"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("reindex refuses while rebuildInProgress in auto and explicit paths", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const root = contextFor(tree.root).workspace.root;
+    writeFileSync(join(root, ".codegraph", "codegraph.db"), "OLD-DB");
+    const make = (): ScriptedRunner =>
+      cliRunner({
+        status: () =>
+          commandResult({
+            stdout: statusPayload({ reindexRecommended: true, rebuildInProgress: true, state: "indexing" }),
+          }),
+        query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+      });
+    const autoRunner = make();
+    const auto = await createCodegraphProvider({ runner: autoRunner }).search(contextFor(root), { term: "report" });
+    assert.equal(auto.status, "partial");
+    assert.ok(auto.status === "partial");
+    assert.ok(auto.limits.includes("reindex-skipped:rebuild-in-progress"));
+    assert.equal(autoRunner.calls.some((call) => ["index", "sync"].includes(call.request.args[0] ?? "")), false);
+
+    const syncRunner = make();
+    const sync = await createCodegraphProvider({ runner: syncRunner }).synchronize(contextFor(root));
+    assert.equal(sync.status, "backend-failure");
+    assert.equal(syncRunner.calls.some((call) => ["index", "sync"].includes(call.request.args[0] ?? "")), false);
+    assert.equal(readFileSync(join(root, ".codegraph", "codegraph.db"), "utf8"), "OLD-DB");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("an explicit synchronize failure reports the typed reindex limit and restores", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const root = contextFor(tree.root).workspace.root;
+    const dir = join(root, ".codegraph");
+    writeFileSync(join(dir, "codegraph.db"), "OLD-DB");
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+      index: () => {
+        writeFileSync(join(dir, "codegraph.db"), "BAD");
+        return commandResult({ exitCode: 1, stderr: "boom" });
+      },
+    });
+    const outcome = await createCodegraphProvider({ runner }).synchronize(contextFor(root));
+
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.ok(outcome.detail.startsWith("reindex-failed:boom"));
+    assert.equal(readFileSync(join(dir, "codegraph.db"), "utf8"), "OLD-DB");
+    assert.equal(readdirSync(dir).some((name) => name.startsWith("rebuild-backup-")), false);
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("a dirty index is synced before the query and the second status decides", async () => {
   const tree = makeTempTree();
   try {
