@@ -132,6 +132,8 @@ export interface ArmDefinition {
   /** Tools whose calls reach a retrieval backend; used for the backend-call count. */
   readonly backendTools: readonly string[];
   readonly externalProvider?: ExternalToolProvider;
+  /** An extension that queries CodeGraph itself needs the cell index prepared before launch. */
+  readonly requiresCodegraphIndex?: boolean;
   /** Only the non-code suite's K arms carry one; the gate arms measure no content policy. */
   readonly contentPolicy?: ContentPolicy;
   /** Set only by the arm that measures the shipped prompt layer, which ships off. */
