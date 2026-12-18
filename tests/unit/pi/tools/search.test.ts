@@ -417,6 +417,13 @@ describe("search tool routing", () => {
       "call-path", { query: join(fixture.root, "src/http.ts"), scope: "src" }, undefined, undefined, toolContext(fixture.root),
     );
     assert.match(textOf(outcome), /^\[search: mode=path scope=src\]\nhttp\.ts\s*$/m);
+
+    const sibling = await tool.execute(
+      "call-sibling", { query: join(fixture.root, "@policy/inside.txt"), scope: "src" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(sibling["isError"], true);
+    assert.match(textOf(sibling), /Denied: path query .* is outside the search scope/);
   });
 
   test("structural timeout and cancellation are returned, not retried as literal text", async () => {
@@ -459,6 +466,14 @@ describe("search tool routing", () => {
     );
     assert.match(textOf(scoped), /^\[search: mode=symbol scope=src\] fallback=text/m);
     assert.match(textOf(scoped), /no match within scope\/coverage; empty is not proof of absence/);
+
+    const path = await tool.execute(
+      "call-empty-path", { query: "*.missing", mode: "symbol", scope: "src" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(path["isError"], undefined);
+    assert.match(textOf(path), /^\[search: mode=symbol scope=src\] fallback=path/m);
+    assert.match(textOf(path), /no match within scope\/coverage; empty is not proof of absence/);
   });
 });
 

@@ -13,8 +13,8 @@ Branch: `feat/unified-search-baseline`. Start from `9b58f18`. Delivery: local wo
 
 ## Tasks
 
-- T1 — S2–S3, S5–S6. Implemented; pending independent verification. Product tool, tool-level tests and contract. Risk: item 2 (new scoped tool entry point).
-- T2 — S4–S5. Implemented; pending independent verification. Product registration/defaults, host proof and README. Risk: item 3 (default configuration and tool ownership).
+- T1 — S2–S3, S5–S6. Done. Product tool, tool-level tests and contract in `f346e61`; scope/outcome correction `065feba` independently rechecked, focused 19/19. Risk: item 2 (new scoped tool entry point).
+- T2 — S4–S5. Done. Product registration/defaults, host proof and README in `86f9de3`; default host seam and compatibility fallback independently verified. Risk: item 3 (default configuration and tool ownership).
 - T3 — S1, S5–S7. In progress; parent inline. Diagnose prior adoption, contrast open implementations, verify the actual default surface and compare with bare Pi. Separate adoption, evidence, correctness, turns, wall time and secondary token/cost data.
 
 ## Log
@@ -54,3 +54,5 @@ L9 — User clarification:
 The user reiterated learned tool preference, system prompts, skills, wording, examples and anti-patterns. Primary guidance from a skill-slimming project's own report recommends the lowest instruction layer that still reaches the agent in time plus same-task old/new/no-skill comparisons. A provider reports examples improving complex argument accuracy in its own test, not repository-task performance. Here the positive instruction is when to ask one relationship question, the negative instruction is not to infer completeness from a partial result, and existing native Bash remains usable. If adoption is weak despite correct delivery, evaluate a single bounded guidance change against the same candidate; do not bundle new prompts, examples, position and routing in one causal comparison.
 
 L10 — Independent verifier on `39abc19`: S2, S4 and the S5 host seam met; S3/S6 incomplete. Real CodeGraph 1.6.7 returned verified definition/caller ranges (related one open). Four repros: Pi reinterpreted leading `@` in a canonicalized relative scope for text and paths; an absolute file under an explicit scope was prefixed twice; timeout/cancellation could trigger fallback; an empty fallback omitted scope and coverage. Parent regression suite reproduced all four (15 pass, 4 fail); canonical absolute host paths, scope-relative paths for absolute queries, terminal outcome checks and explicit empty fallback coverage corrected them (19/19). Full unit pass on prior candidate: 2916/2916. Full integration exit 1 (262/264): two historical replacement-surface cells inherited search default and had not pinned their old tool list; explicitly pinned that fixture's old feature configuration. No paid calls before recheck.
+
+L11 — Independent recheck passed on `065feba`: 19/19 committed unit tests, eight formerly failing verifier cases now pass, scoped companion with real CodeGraph 1.6.7 now passes, and fixture hashes unchanged. Committed follow-up assertions cover the verifier's sibling-scope refusal and empty path fallback through the same public test cases (19/19 after adding the assertions). Full corrected gates still pending.
