@@ -54,7 +54,10 @@ describe("the workflow playbook arms", () => {
     assert.equal(armById("U").cellEnv, undefined, "U runs without the playbook env");
     assert.equal(armById("F").cellEnv?.[WORKFLOW_ENV], undefined, "F selects no playbook");
     assert.equal(armById("N").cellEnv, undefined, "N nudges without a playbook prompt file");
-    assert.equal(armById("I").cellEnv, undefined, "I augments results without a playbook prompt file");
+    assert.deepEqual(armById("I").cellEnv, {
+      PI_BENCH_INTERCEPT_SYMBOLS: "1",
+      PI_BENCH_INTERCEPT_TIMEOUT_MS: "8000",
+    }, "I bounds its augmentation without a playbook prompt file");
     assert.equal(armById("DS").cellEnv, undefined, "DS mutates prompt metadata without a prompt file");
     assert.equal(armById("EX").cellEnv, undefined, "EX emits a conditional section without a prompt file");
     assert.equal(armById("G").cellEnv, undefined, "G guards context without a prompt file or env");

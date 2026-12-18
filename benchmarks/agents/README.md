@@ -227,11 +227,15 @@ single `tool_result` handler fires only for simple discovery calls — the nativ
 `ls` tools, or one simple shell command whose first word is `grep`/`rg`/`find`/`cat`/`sed`/`ls`
 (compound pipelines, builds, tests and git stay untouched). It extracts at most two identifier
 candidates from the arguments and matched lines, runs this package's structural retrieval for
-definition/callers/tests under a 2 s hard timeout, and appends one compact delimited
+definition/callers/tests under a 2 s hard timeout (`PI_BENCH_INTERCEPT_SYMBOLS` and
+`PI_BENCH_INTERCEPT_TIMEOUT_MS` override the candidate cap and timeout), and appends one compact delimited
 `[structural context for <symbol>] ... [end structural context]` block (at most 1200 bytes) after
 the host's bytes. The original content blocks, details, error flag and structured content are
 preserved; no identifier, unavailable retrieval, failure or timeout leaves the host result
-byte-identical and never turns into a tool error.
+byte-identical and never turns into a tool error. The measured arm sets one candidate and an 8 s
+timeout and prepares its CodeGraph index (`requiresCodegraphIndex`), so a block can actually be
+delivered; production defaults remain two candidates and 2 s. The paid A-vs-I result is recorded in
+`benchmarks/reports/native-interception-arch.md`.
 
 **DeepSeek controls (`DS`)** loads arm U's exact tools, features and extensions plus
 `benchmarks/agents/extensions/deepseek-controls.ts`, with no prompt file and no custom section. In
