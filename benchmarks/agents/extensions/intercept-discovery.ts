@@ -34,6 +34,13 @@ export const INTERCEPT_TIMEOUT_MS = 2_000;
 export const MAX_INTERCEPT_SYMBOLS = 2;
 export const MAX_INTERCEPT_BLOCK_BYTES = 1_200;
 
+function positiveEnvInt(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 const NATIVE_DISCOVERY_TOOLS: ReadonlySet<string> = new Set(["grep", "find", "ls"]);
 const SHELL_DISCOVERY_COMMANDS: ReadonlySet<string> = new Set([
   "grep",
@@ -903,9 +910,9 @@ export function interceptDiscoveryExtension(
 ): void {
   const resolveWorkspace = deps.resolveWorkspace ?? defaultResolveWorkspace;
   const retrieve = deps.retrieve;
-  const timeoutMs = deps.timeoutMs ?? INTERCEPT_TIMEOUT_MS;
+  const timeoutMs = deps.timeoutMs ?? positiveEnvInt("PI_BENCH_INTERCEPT_TIMEOUT_MS") ?? INTERCEPT_TIMEOUT_MS;
   const maxBlockBytes = deps.maxBlockBytes ?? MAX_INTERCEPT_BLOCK_BYTES;
-  const maxSymbols = deps.maxSymbols ?? MAX_INTERCEPT_SYMBOLS;
+  const maxSymbols = deps.maxSymbols ?? positiveEnvInt("PI_BENCH_INTERCEPT_SYMBOLS") ?? MAX_INTERCEPT_SYMBOLS;
 
   pi.on("tool_result", async (event, ctx) => {
     try {

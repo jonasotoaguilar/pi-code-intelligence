@@ -333,7 +333,7 @@ interface CellExecution {
  * inside the host and is already counted in that cell's wall time.
  */
 function needsCodegraphIndex(arm: ArmDefinition): boolean {
-  return arm.externalProvider !== undefined;
+  return arm.externalProvider !== undefined || arm.requiresCodegraphIndex === true;
 }
 
 /**

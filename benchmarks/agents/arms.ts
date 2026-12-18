@@ -408,6 +408,11 @@ const NATIVE_INTERCEPTION: ArmDefinition = {
   extensions: [INTERCEPT_DISCOVERY_EXTENSION],
   tools: NATIVE_TOOLS,
   backendTools: [],
+  requiresCodegraphIndex: true,
+  cellEnv: {
+    PI_BENCH_INTERCEPT_SYMBOLS: "1",
+    PI_BENCH_INTERCEPT_TIMEOUT_MS: "8000",
+  },
 };
 
 /**

@@ -326,7 +326,11 @@ test("arm I is the bare native surface plus transparent discovery interception",
   assert.equal(arm.extensions.includes("extensions/index.ts"), false, "the package extension is not loaded");
   assert.deepEqual(arm.backendTools, []);
   assert.equal(arm.integration, undefined);
-  assert.equal(arm.cellEnv, undefined, "I selects no env, prompt file or replacement mode");
+  assert.equal(arm.requiresCodegraphIndex, true, "the benchmark prepares the index the interception queries");
+  assert.deepEqual(arm.cellEnv, {
+    PI_BENCH_INTERCEPT_SYMBOLS: "1",
+    PI_BENCH_INTERCEPT_TIMEOUT_MS: "8000",
+  });
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/intercept-discovery.ts")));
 });
 

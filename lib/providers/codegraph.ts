@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readlinkSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Static, type TSchema } from "typebox";
@@ -176,7 +176,59 @@ function firstLine(text: string): string {
 
 function isUsable(index: IndexStatus): boolean {
   const pending = index.pendingChanges.added + index.pendingChanges.modified + index.pendingChanges.removed;
-  return index.initialized && index.state === "ready" && !index.rebuildInProgress && pending === 0;
+  return (
+    index.initialized &&
+    index.state === "ready" &&
+    !index.rebuildInProgress &&
+    !index.reindexRecommended &&
+    pending === 0
+  );
+}
+
+const INDEX_FILES = ["codegraph.db", "codegraph.db-wal", "codegraph.db-shm"] as const;
+interface IndexBackup {
+  readonly dir: string;
+  readonly kept: readonly string[];
+}
+
+function keepIndexAside(indexDir: string): { readonly backup?: IndexBackup } | { readonly error: string } {
+  const kept = INDEX_FILES.filter((name) => existsSync(join(indexDir, name)));
+  if (kept.length === 0) return {};
+  let dir: string;
+  try {
+    dir = mkdtempSync(join(indexDir, "rebuild-backup-"));
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    for (const name of kept) {
+      copyFileSync(join(indexDir, name), join(dir, name));
+    }
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  return { backup: { dir, kept } };
+}
+
+function discardIndexBackup(backup: IndexBackup | undefined): void {
+  if (backup !== undefined) rmSync(backup.dir, { recursive: true, force: true });
+}
+
+function restoreIndexBackup(indexDir: string, backup: IndexBackup | undefined): boolean {
+  if (backup === undefined) return true;
+  try {
+    for (const name of INDEX_FILES) {
+      if (!backup.kept.includes(name)) rmSync(join(indexDir, name), { force: true });
+    }
+    for (const name of backup.kept) {
+      copyFileSync(join(backup.dir, name), join(indexDir, name));
+    }
+  } catch {
+    return false;
+  }
+  discardIndexBackup(backup);
+  return true;
 }
 
 const NO_PENDING_CHANGES = { added: 0, modified: 0, removed: 0 } as const;
@@ -719,6 +771,44 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     return { status: "ok", value: index, version };
   }
 
+  /** Rebuilds a stale extraction index, restoring the previous database when the rebuild fails. */
+  async function runReindex(
+    ctx: RequestContext,
+    indexDir: string,
+  ): Promise<{ status: "ok" } | { status: "failed"; detail: string }> {
+    invalidateRequestStatus(ctx);
+    const protectedIndex = keepIndexAside(indexDir);
+    if ("error" in protectedIndex) {
+      invalidateRequestStatus(ctx);
+      return { status: "failed", detail: `could not back up the existing index: ${protectedIndex.error}` };
+    }
+    const backup = protectedIndex.backup;
+    let call: CliCall;
+    try {
+      call = await runCli(ctx, ["index", "-q"], syncTimeoutMs);
+    } catch (error) {
+      invalidateRequestStatus(ctx);
+      restoreIndexBackup(indexDir, backup);
+      throw error;
+    }
+    invalidateRequestStatus(ctx);
+    const failure =
+      call.status !== "ok"
+        ? terminalDetail(call)
+        : call.exitCode === 0
+          ? undefined
+          : firstLine(call.stderr) || `codegraph index exited with ${String(call.exitCode)}`;
+    if (failure !== undefined) {
+      const restored = restoreIndexBackup(indexDir, backup);
+      return {
+        status: "failed",
+        detail: restored ? failure : `${failure}; restoring the previous index failed, backup remains at ${backup?.dir ?? "unknown"}`,
+      };
+    }
+    discardIndexBackup(backup);
+    return { status: "ok" };
+  }
+
   /** Runs one bounded sync; the caller decides whether a second status is worth it. */
   async function runSync(ctx: RequestContext): Promise<{ status: "ok" } | TerminalOutcome> {
     invalidateRequestStatus(ctx);
@@ -853,6 +943,9 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     }
     if (index.rebuildInProgress) {
       limits.push(`rebuild-in-progress:${ctx.workspace.root}`);
+    }
+    if (index.reindexRecommended) {
+      limits.push("reindex-recommended");
     }
     return limits;
   }
@@ -1082,10 +1175,14 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
               const inspection = await inspectCodegraphIndexBinding(ctx.workspace);
               if (inspection.status !== "managed" && inspection.status !== "local") {
                 limits.push("sync-skipped:index-binding-refused");
+              } else if (index.reindexRecommended && index.rebuildInProgress) {
+                limits.push("reindex-skipped:rebuild-in-progress");
               } else {
-                const synced = await runSync(ctx);
-                if (synced.status !== "ok") {
-                  limits.push(`sync-failed:${synced.status === "backend-failure" ? synced.reason : synced.status}`);
+                const rebuilding = index.reindexRecommended === true;
+                const run = rebuilding ? await runReindex(ctx, inspection.indexPath) : await runSync(ctx);
+                if (run.status !== "ok") {
+                  const detail = run.status === "failed" ? run.detail : terminalDetail(run);
+                  limits.push(`${rebuilding ? "reindex" : "sync"}-failed:${detail}`);
                 }
                 const rechecked = await readStatus(ctx);
                 if (rechecked.status === "ok") {
@@ -1555,9 +1652,26 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
               ),
             };
           }
-          const run = await runSync(ctx);
+          const rebuilding = before.value.reindexRecommended === true;
+          if (rebuilding && before.value.rebuildInProgress) {
+            return {
+              status: "failed",
+              outcome: {
+                status: "backend-failure",
+                reason: "exit-failure",
+                detail: "the index rebuild is already in progress; not starting another one",
+              },
+            };
+          }
+          const run = rebuilding ? await runReindex(ctx, inspection.indexPath) : await runSync(ctx);
           if (run.status !== "ok") {
-            return { status: "failed", outcome: run };
+            return {
+              status: "failed",
+              outcome:
+                run.status === "failed"
+                  ? { status: "backend-failure", reason: "exit-failure", detail: run.detail }
+                  : run,
+            };
           }
           const after = await readStatus(ctx);
           if (after.status !== "ok") {

@@ -12,6 +12,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   mkdtempSync,
   readlinkSync,
@@ -208,7 +209,7 @@ function impactPayload(): string {
   });
 }
 
-type Verb = "status" | "query" | "callers" | "callees" | "impact" | "sync" | "init";
+type Verb = "status" | "query" | "callers" | "callees" | "impact" | "sync" | "init" | "index";
 
 /** Answers each CLI verb from a mutable table and records the exact calls. */
 function cliRunner(answers: Partial<Record<Verb, () => ReturnType<typeof commandResult>>>): ScriptedRunner {
@@ -479,6 +480,95 @@ test("an uninitialized index is a typed missing-index, not an empty result", asy
     assert.equal(outcome.reason, "missing-index");
     assert.match(outcome.detail, /not initialized/);
     assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a reindex-recommended index is rebuilt before the query without leaving a backup", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    contextFor(tree.root);
+    writeFileSync(join(tree.root, ".codegraph", "codegraph.db"), "old-index");
+    let statusCalls = 0;
+    const runner = cliRunner({
+      status: () => {
+        statusCalls += 1;
+        return commandResult({ stdout: statusPayload({ reindexRecommended: statusCalls === 1 }) });
+      },
+      index: () => commandResult({ stdout: "" }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "ok");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "index", "status", "query"]);
+    assert.deepEqual(runner.calls[1]?.request.args, ["index", "-q"]);
+    assert.equal(
+      readdirSync(join(tree.root, ".codegraph")).some((name) => name.startsWith("rebuild-backup-")),
+      false,
+      "a successful rebuild removes its backup",
+    );
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a failed reindex restores the previous database and reports the failure", async () => {
+  const tree = makeTempTree();
+  try {
+    contextFor(tree.root);
+    const dbPath = join(tree.root, ".codegraph", "codegraph.db");
+    writeFileSync(dbPath, "old-index");
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+      index: () => {
+        writeFileSync(dbPath, "corrupted-index");
+        writeFileSync(`${dbPath}-wal`, "failed-wal");
+        return commandResult({ exitCode: 1, stderr: "disk full" });
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("reindex-failed:")));
+    assert.ok(outcome.limits.includes("reindex-recommended"));
+    assert.equal(readFileSync(dbPath, "utf8"), "old-index");
+    assert.equal(existsSync(`${dbPath}-wal`), false);
+    assert.equal(
+      readdirSync(join(tree.root, ".codegraph")).some((name) => name.startsWith("rebuild-backup-")),
+      false,
+      "a restored failed rebuild removes its backup",
+    );
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("explicit synchronize rebuilds a stale extraction instead of syncing it", async () => {
+  const tree = makeTempTree();
+  try {
+    contextFor(tree.root);
+    writeFileSync(join(tree.root, ".codegraph", "codegraph.db"), "old-index");
+    let statusCalls = 0;
+    const runner = cliRunner({
+      status: () => {
+        statusCalls += 1;
+        return commandResult({ stdout: statusPayload({ reindexRecommended: statusCalls === 1 }) });
+      },
+      index: () => commandResult({ stdout: "" }),
+      sync: () => commandResult({ stdout: "" }),
+    });
+    const provider = createCodegraphProvider({ runner });
+    const result = await provider.synchronize(contextFor(tree.root));
+
+    assert.equal(result.status, "ok");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "index", "status"]);
   } finally {
     tree.cleanup();
   }
