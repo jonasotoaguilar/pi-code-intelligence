@@ -24,11 +24,13 @@
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
  */
 
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access as fsAccess, readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve as resolvePath } from "node:path";
 
 import {
   createReadToolDefinition,
+  detectSupportedImageMimeTypeFromFile,
   type ExtensionAPI,
   type ReadToolDetails,
   type ToolDefinition,
@@ -59,6 +61,15 @@ import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { validatedToolList } from "../host/capabilities.ts";
 import type { ExplorePlan } from "./explore.ts";
+import {
+  buildReadOutlineFooter,
+  capturedBytes,
+  createReadCapture,
+  langForReadPath,
+  readLocalFileChunks,
+  teeReadChunks,
+  type ReadCapture,
+} from "./read-outline.ts";
 import { cwdOf, sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
 
 export const READ_REPLACEMENT_TOOL_NAME = "read";
@@ -1306,7 +1317,38 @@ export function createReadReplacementTool(
       throw new Error(selector.message);
     }
     if (selector.status === "none") {
-      const definition = createReadToolDefinition(cwdOf(ctx) ?? process.cwd());
+      const cwd = cwdOf(ctx) ?? process.cwd();
+      // T1: a plain direct full-file read of a supported TS/JS file runs the host definition with
+      // a tee over its own stream, capturing the exact bytes it shows and counts — never a second
+      // read of disk. Every other shape (paged, batch item, nested codemode call, unsupported
+      // extension) takes the host definition exactly as before. `annotate` marks the direct
+      // single-file form; a batch item passes false.
+      const parentMarker = (ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+      const nested = typeof parentMarker === "string" && parentMarker.length > 0;
+      const outlineEligible =
+        annotate === true &&
+        !nested &&
+        params.offset === undefined &&
+        params.limit === undefined &&
+        langForReadPath(params.path) !== undefined;
+      let capture: ReadCapture | undefined;
+      let definition;
+      if (outlineEligible) {
+        capture = createReadCapture();
+        const tee = capture;
+        definition = createReadToolDefinition(cwd, {
+          operations: {
+            // The host's own local fallbacks, stated so unusual reads (images, a non-streamable
+            // range) keep the native semantics while the stream path is teed.
+            access: (path) => fsAccess(path, fsConstants.R_OK),
+            readFile: (path) => readFile(path),
+            detectImageMimeType: detectSupportedImageMimeTypeFromFile,
+            createReadStream: (path) => teeReadChunks(tee, readLocalFileChunks(path)),
+          },
+        });
+      } else {
+        definition = createReadToolDefinition(cwd);
+      }
       const native = await definition.execute(
         toolCallId,
         {
@@ -1332,6 +1374,36 @@ export function createReadReplacementTool(
       if (text === undefined) {
         return untouched;
       }
+      // T1: the continuation map, computed from the bytes the host just streamed (never a re-read)
+      // and only when the host itself truncated this plain full read. It is held apart from the
+      // text below and appended after the host's notice — and after any delivered-block elision,
+      // whose line accounting reads the host text — while `details` and `structuredContent` stay
+      // the host's own. No truncation, an incomplete or over-cap capture, undecodable bytes or a
+      // failed parse all leave the result byte-for-byte native.
+      let outlineFooter: string | undefined;
+      if (outlineEligible && capture !== undefined && capture.complete && !capture.overCap) {
+        const truncation = (details as ReadToolDetails | undefined)?.truncation;
+        if (truncation?.truncated === true) {
+          let nextOffset = truncation.outputLines + 1;
+          for (const match of text.matchAll(/Use offset=(\d+) to continue\./g)) {
+            const parsed = Number(match[1]);
+            if (Number.isInteger(parsed) && parsed >= 1) {
+              nextOffset = parsed;
+            }
+          }
+          try {
+            outlineFooter = await buildReadOutlineFooter({
+              path: params.path,
+              bytes: capturedBytes(capture),
+              complete: capture.complete,
+              shownLines: truncation.outputLines,
+              nextOffset,
+            });
+          } catch {
+            outlineFooter = undefined;
+          }
+        }
+      }
       // S9–S10 reuse applies to a direct single-file read only (`annotate` marks that form; a
       // batch item answers `false` and keeps its current behaviour). When nothing may be elided
       // the text below is the host's own, so the result stays byte-identical to a native read.
@@ -1340,15 +1412,16 @@ export function createReadReplacementTool(
           ? await elidedDeliveredText(deps, { path: params.path, offset: params.offset, ctx }, text)
           : undefined;
       const visibleText = elided ?? text;
+      const composedText = outlineFooter === undefined ? visibleText : `${visibleText}\n\n${outlineFooter}`;
       if (!annotate || deps.augmentation?.() !== true) {
-        if (elided === undefined) {
+        if (elided === undefined && outlineFooter === undefined) {
           return untouched;
         }
         return {
-          text: visibleText,
+          text: composedText,
           label,
           details,
-          native: { ...native, content: [{ type: "text" as const, text: visibleText }] },
+          native: { ...native, content: [{ type: "text" as const, text: composedText }] },
           structuredContent: native.structuredContent,
         };
       }
@@ -1361,20 +1434,21 @@ export function createReadReplacementTool(
         text,
       });
       if (annotation === undefined) {
-        if (elided === undefined) {
+        if (elided === undefined && outlineFooter === undefined) {
           return untouched;
         }
         return {
-          text: visibleText,
+          text: composedText,
           label,
           details,
-          native: { ...native, content: [{ type: "text" as const, text: visibleText }] },
+          native: { ...native, content: [{ type: "text" as const, text: composedText }] },
           structuredContent: native.structuredContent,
         };
       }
       // The model-facing text gains one block; `structuredContent` and `details` stay native, so a
-      // programmatic caller sees exactly the bytes it saw before this arm existed.
-      const annotated = appendAnnotation(visibleText, annotation);
+      // programmatic caller sees exactly the bytes it saw before this arm existed. The outline
+      // footer sits with the host bytes it continues; the annotation block stays at the tail.
+      const annotated = appendAnnotation(composedText, annotation);
       return {
         text: annotated,
         label,
