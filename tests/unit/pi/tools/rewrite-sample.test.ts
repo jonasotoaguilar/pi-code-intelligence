@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { buildChangeSample } from "../../../../lib/pi/tools/rewrite-sample.ts";
+import { buildChangeSample, buildSpansChangeSample } from "../../../../lib/pi/tools/rewrite-sample.ts";
 
 /**
  * Direct parity tests for the pure bounded change-sample builder isolated from the
@@ -56,5 +56,34 @@ describe("rewrite change sample: bounded before/after around the first change", 
     assert.equal(sample.transformedLengthChars, 1_603);
     assert.equal(sample.omittedBeforeChars, 800 - 384);
     assert.equal(sample.omittedBeforeChars + sample.afterPreview.length + sample.omittedAfterChars, 1_603);
+  });
+
+  test("generic AST spans anchor at the first span with the same arithmetic as the literal deep match", () => {
+    const content = `${"x".repeat(500)}log(1)${"y".repeat(1_000)}\n`;
+    const start = 500;
+    const sample = buildSpansChangeSample(content, "", [
+      { start, end: start + "log(1)".length, replacement: "warn(1)" },
+    ]);
+
+    assert.equal(sample.omittedBeforeChars, 500 - 384);
+    assert.ok(sample.beforePreview.includes("log(1)"), sample.beforePreview.slice(0, 80));
+    assert.ok(sample.afterPreview.includes("warn(1)"), sample.afterPreview.slice(0, 80));
+    assert.equal(sample.afterPreview.indexOf("warn(1)"), 384);
+    // Full transform: 1507 - 6 + 7 = 1508 chars.
+    assert.equal(sample.transformedLengthChars, 1_508);
+    assert.equal(sample.omittedBeforeChars + sample.afterPreview.length + sample.omittedAfterChars, 1_508);
+    assert.equal(sample.outputExceedsBound, false);
+  });
+
+  test("generic spans measure CRLF originals in original characters", () => {
+    const content = `${"x\r\n".repeat(300)}log(1)\r\n${"y\r\n".repeat(300)}`;
+    const start = 600; // 300 repeats of `x` + LF in normalized coordinates
+    const sample = buildSpansChangeSample(content, "", [
+      { start, end: start + "log(1)".length, replacement: "warn(1)" },
+    ]);
+    assert.ok(sample.afterPreview.includes("warn(1)"), sample.afterPreview.slice(0, 80));
+    // Original span of the match is 6 chars and the replacement is 7: 1808 - 6 + 7.
+    assert.equal(sample.transformedLengthChars, 1_809);
+    assert.equal(sample.omittedBeforeChars + sample.afterPreview.length + sample.omittedAfterChars, 1_809);
   });
 });

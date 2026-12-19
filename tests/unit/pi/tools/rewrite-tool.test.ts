@@ -599,6 +599,266 @@ describe("rewrite tool: declarations", () => {
     assert.equal(handle.definition.outputSchema, RewriteToolOutputSchema);
     assert.equal(typeof handle.clearPendingPlan, "function");
     const properties = (handle.definition.parameters as { properties?: Record<string, unknown> }).properties ?? {};
-    assert.deepEqual(Object.keys(properties).sort(), ["newText", "oldText", "planRef", "scope"]);
+    assert.deepEqual(Object.keys(properties).sort(), ["newText", "oldText", "pattern", "planRef", "replacement", "scope"]);
+  });
+});
+
+describe("rewrite tool: syntax-aware preview and apply (T3, S2-S3)", () => {
+  test("matches real calls only, ignores comments and strings, writes nothing on preview, applies exact bytes", async () => {
+    const root = scratchRoot();
+    const source = "log(foo);\n// log(bar)\nconst s = \"log(baz)\";\nlog(42);\n";
+    write(root, "src/a.ts", source);
+    const handle = harness(root);
+
+    const previewResult = await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root);
+    const preview = structured(previewResult);
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected a preview outcome");
+    assert.equal(preview.mode, "ast");
+    assert.ok(preview.planRef !== undefined);
+    assert.equal(preview.complete, true);
+    assert.deepEqual(preview.targets.map((t) => [t.path, t.occurrences]), [["src/a.ts", 2]]);
+    assert.equal(preview.targets[0]?.afterPreview, "warn(foo);\n// log(bar)\nconst s = \"log(baz)\";\nwarn(42);\n");
+    assert.equal(textOf(root, "src/a.ts"), source);
+
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/a.ts"), "warn(foo);\n// log(bar)\nconst s = \"log(baz)\";\nwarn(42);\n");
+    assertNoLeaks(previewResult, root);
+  });
+
+  test("unicode before a match keeps exact offsets and bytes through preview and apply", async () => {
+    const root = scratchRoot();
+    write(root, "src/u.ts", "const e = \"\u{1F600}\";\nlog(1);\n");
+    write(root, "src/u.tsx", "// \u{1F600}\u{1F600}\nlog(2);\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.deepEqual(preview.targets.map((t) => t.afterPreview), [
+      "const e = \"\u{1F600}\";\nwarn(1);\n",
+      "// \u{1F600}\u{1F600}\nwarn(2);\n",
+    ]);
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/u.ts"), "const e = \"\u{1F600}\";\nwarn(1);\n");
+    assert.equal(textOf(root, "src/u.tsx"), "// \u{1F600}\u{1F600}\nwarn(2);\n");
+  });
+
+  test("nested matches keep the outermost, report the skipped count, and $$$ preserves separators", async () => {
+    const root = scratchRoot();
+    write(root, "src/n.ts", "log(log(x));\nlog(1, 2, 3);\n");
+    const handle = harness(root);
+    const nested = structured(await execute(handle, { scope: "src/n.ts", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (nested.outcome !== "preview") assert.fail("expected a preview");
+    assert.equal(nested.targets[0]?.occurrences, 1);
+    assert.equal(nested.targets[0]?.skippedNestedMatches, 1);
+    assert.equal(nested.targets[0]?.afterPreview, "warn(log(x));\nlog(1, 2, 3);\n");
+
+    const multi = structured(await execute(handle, { scope: "src/n.ts", pattern: "log($A, $$$REST)", replacement: "wrap($A, $$$REST)" }, root));
+    if (multi.outcome !== "preview" || multi.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(multi.targets[0]?.afterPreview, "log(log(x));\nwrap(1, 2, 3);\n");
+    const applied = structured(await execute(handle, { planRef: multi.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/n.ts"), "log(log(x));\nwrap(1, 2, 3);\n");
+  });
+
+  test("BOM and CRLF are preserved exactly; untouched lines keep their endings", async () => {
+    const root = scratchRoot();
+    write(root, "src/c.ts", "\uFEFFlog(1);\r\nkeep();\r\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "\uFEFFwarn(1);\r\nkeep();\r\n");
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(readFileSync(join(root, "src/c.ts"), "utf8"), "\uFEFFwarn(1);\r\nkeep();\r\n");
+  });
+
+  test("a deep first match anchors the preview sample at the AST change and writes nothing", async () => {
+    const root = scratchRoot();
+    const content = `const pad = "${"x".repeat(500)}";\nlog(1);\n`;
+    write(root, "src/deep.ts", content);
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview") assert.fail("expected a preview");
+    const target = preview.targets[0];
+    assert.ok(target !== undefined);
+    const matchAt = content.indexOf("log(1)");
+    assert.equal(target.omittedBeforeChars, matchAt - 384);
+    assert.equal(target.beforePreview.indexOf("log(1)"), 384);
+    assert.equal(target.afterPreview.indexOf("warn(1)"), 384);
+    assert.equal(textOf(root, "src/deep.ts"), content);
+  });
+
+  test("an empty replacement deletes the matched node; an empty or identical pattern/replacement refuses", async () => {
+    const root = scratchRoot();
+    write(root, "src/d.ts", "log(1);\nkeep();\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A);", replacement: "" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "\nkeep();\n");
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/d.ts"), "\nkeep();\n");
+
+    for (const params of [
+      { scope: "src", pattern: "", replacement: "warn($A)" },
+      { scope: "src", pattern: "  \n ", replacement: "warn($A)" },
+      { scope: "src", pattern: "log($A)", replacement: "log($A)" },
+    ]) {
+      const refused = structured(await execute(handle, params, root));
+      assert.equal(refused.outcome, "error", JSON.stringify(params));
+      assert.equal(textOf(root, "src/d.ts"), "\nkeep();\n");
+    }
+  });
+
+  test("unsupported extensions are surfaced ineligible, never silently skipped, and never written", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    write(root, "src/b.py", "log(2)\n");
+    write(root, "src/c.md", "log(3)\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.deepEqual(preview.ineligible, [
+      { path: "src/b.py", reason: "unsupported-language" },
+      { path: "src/c.md", reason: "unsupported-language" },
+    ]);
+    assert.equal(preview.complete, true);
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/a.ts"), "warn(1);\n");
+    assert.equal(textOf(root, "src/b.py"), "log(2)\n");
+    assert.equal(textOf(root, "src/c.md"), "log(3)\n");
+  });
+
+  test("a scope file with no AST match previews complete with no targets and no plan", async () => {
+    const root = scratchRoot();
+    write(root, "src/none.ts", "foo(1);\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected a preview");
+    assert.equal(preview.complete, true);
+    assert.deepEqual(preview.targets, []);
+    assert.equal(preview.planRef, undefined);
+  });
+});
+
+describe("rewrite tool: syntax-aware refusals change nothing (T3)", () => {
+  test("malformed pattern, unbound and kind-mismatched replacement refs refuse before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const handle = harness(root);
+    for (const [params, pattern] of [
+      [{ scope: "src", pattern: "log($A", replacement: "warn($A)" }, /pattern/i],
+      [{ scope: "src", pattern: "log($A)", replacement: "warn($B)" }, /bind|unbound/i],
+      [{ scope: "src", pattern: "log($A)", replacement: "warn($$$A)" }, /bind|unbound|multi/i],
+      [{ scope: "src", pattern: "log($$$A)", replacement: "warn($A)" }, /bind|unbound|multi|single/i],
+      [{ scope: "src", pattern: "log($A, $$$A)", replacement: "warn($A)" }, /ambiguous|conflict|both/i],
+    ] as const) {
+      const result = await execute(handle, params, root);
+      const outcome = structured(result);
+      assert.equal(outcome.outcome, "error", JSON.stringify(params));
+      assert.equal(result["isError"], true, JSON.stringify(params));
+      if (outcome.outcome === "error") assert.match(outcome.message, pattern, JSON.stringify(params));
+      assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+    }
+  });
+
+  test("a source file with a parse ERROR refuses the preview and writes nothing", async () => {
+    const root = scratchRoot();
+    write(root, "src/bad.ts", "const x = ;\nlog(1);\n");
+    write(root, "src/good.ts", "log(2);\n");
+    const handle = harness(root);
+    const result = await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root);
+    const outcome = structured(result);
+    assert.equal(outcome.outcome, "error");
+    assert.equal(result["isError"], true);
+    assert.equal(textOf(root, "src/bad.ts"), "const x = ;\nlog(1);\n");
+    assert.equal(textOf(root, "src/good.ts"), "log(2);\n");
+    assertNoLeaks(result, root);
+  });
+
+  test("a missing backend refuses the AST form by name while literal preview and apply still work", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    write(root, "src/b.txt", "foo\n");
+    const handle = harness(root, { loadAstBackend: async () => null });
+    const refused = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    assert.equal(refused.outcome, "error");
+    if (refused.outcome === "error") assert.match(refused.message, /unsupported-backend/i);
+    assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+
+    const literal = structured(await execute(handle, { scope: "src", oldText: "foo", newText: "bar" }, root));
+    if (literal.outcome !== "preview" || literal.planRef === undefined) assert.fail("expected a literal planRef");
+    const applied = structured(await execute(handle, { planRef: literal.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/b.txt"), "bar\n");
+  });
+
+  test("a backend that cannot compile the grammar refuses by name and writes nothing", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const real = (await import("@ast-grep/napi")) as unknown as {
+      parse: (lang: string, src: string) => unknown;
+    };
+    const handle = harness(root, {
+      loadAstBackend: async () => ({
+        parse: (lang: string, src: string) => real.parse(lang, src) as never,
+        pattern: () => {
+          throw new Error("grammar Tsx unavailable in fake backend");
+        },
+      }),
+    });
+    const refused = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    assert.equal(refused.outcome, "error");
+    if (refused.outcome === "error") assert.match(refused.message, /unsupported-grammar|pattern|backend/i);
+    assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+  });
+
+  test("mixed forms are typed errors and a pending literal plan survives them", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    write(root, "src/a.ts", "log(1);\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src/a.txt", oldText: "foo", newText: "bar" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    const planRef = preview.planRef;
+    for (const params of [
+      { scope: "src", pattern: "log($A)", replacement: "warn($A)", oldText: "foo" },
+      { scope: "src", pattern: "log($A)" },
+      { scope: "src", replacement: "warn($A)" },
+      { pattern: "log($A)", replacement: "warn($A)" },
+      { planRef, pattern: "log($A)", replacement: "warn($A)" },
+      { planRef, replacement: "warn($A)" },
+    ]) {
+      const result = await execute(handle, params, root);
+      assert.equal(structured(result).outcome, "error", JSON.stringify(params));
+      assert.equal(textOf(root, "src/a.txt"), "foo\n");
+      assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+    }
+    const applied = structured(await execute(handle, { planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/a.txt"), "bar\n");
+  });
+
+  test("a stale AST target after preview refuses the whole apply before any write; late matches stay untouched", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    write(root, "src/b.ts", "log(2);\n");
+    write(root, "src/late.ts", "keep();\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    write(root, "src/late.ts", "log(99);\n");
+    write(root, "src/b.ts", "log(2); // changed\n");
+    const result = await execute(handle, { planRef: preview.planRef }, root);
+    const outcome = structured(result);
+    assert.equal(outcome.outcome, "error");
+    assert.equal(result["isError"], true);
+    assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+    assert.equal(textOf(root, "src/b.ts"), "log(2); // changed\n");
+    assert.equal(textOf(root, "src/late.ts"), "log(99);\n");
   });
 });

@@ -9,6 +9,7 @@ import {
   applyRewriteFrozenPlan,
   createRewriteFrozenPlan,
   type RewriteApplyAuthorization,
+  type RewriteFrozenLiteralPlan,
   type RewriteFrozenPlan,
   type RewriteFrozenTarget,
 } from "../../../../lib/pi/tools/rewrite-apply.ts";
@@ -196,8 +197,8 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
       { ...good, targets: [targetOf(root, "src/.env.synthetic", 1)] },
       { ...good, targets: [{ ...first, occurrences: 99 }] },
       { ...good, targets: [{ ...first, contentHash: "not-a-hash" }] },
-      { ...good, oldText: "" },
-      { ...good, oldText: "foo", newText: "foo" },
+      { ...(good as RewriteFrozenLiteralPlan), oldText: "" },
+      { ...(good as RewriteFrozenLiteralPlan), oldText: "foo", newText: "foo" },
     ];
     for (const plan of variants) {
       const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
@@ -286,6 +287,86 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
     const message = await rejection(applyRewriteFrozenPlan(overPlan, authorityFor(root)));
     assert.match(message, /would exceed.*output bound/i, message);
     assert.equal(bytesOf(root, "src/over.txt").toString("utf8"), "a\r\n".repeat(32_769));
+  });
+
+  test("a syntax-aware frozen plan re-parses its snapshot, verifies spans, and applies exact bytes", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(log(x));\nlog(1, 2);\n");
+    write(root, "src/b.tsx", "\uFEFFlog(9);\r\n");
+    const astPreview = (async (): Promise<RewritePreviewDetails> => {
+      const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+        status: "resolved",
+        workspace: { id: "ws-apply-ast", root: realpathSync(cwd) },
+      });
+      const tool = createRewritePreviewTool({ resolveWorkspace }) as unknown as {
+        execute: (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: unknown) => Promise<Record<string, unknown>>;
+      };
+      const result = await tool.execute("call-1", { scope: "src/a.ts", pattern: "log($A)", replacement: "warn($A)" }, undefined, undefined, { cwd: root });
+      return result["details"] as RewritePreviewDetails;
+    })();
+    const details = await astPreview;
+    const target = details.targets[0];
+    assert.ok(target !== undefined && target.spanSignature !== undefined);
+    const plan = createRewriteFrozenPlan({
+      workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+      targets: [
+        {
+          path: target.path,
+          contentHash: target.snapshot.contentHash,
+          byteLength: target.snapshot.byteLength,
+          occurrences: target.occurrences,
+          spanSignature: target.spanSignature,
+        },
+      ],
+      form: "ast",
+      pattern: "log($A)",
+      replacement: "warn($A)",
+    });
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root));
+    assert.equal(result.edited, 1);
+    assert.equal(bytesOf(root, "src/a.ts").toString("utf8"), "warn(log(x));\nlog(1, 2);\n");
+
+    // A tampered occurrence count no longer matches the recomputed span signature.
+    write(root, "src/a.ts", "log(log(x));\nlog(1, 2);\n");
+    const tampered = createRewriteFrozenPlan({
+      ...plan,
+      targets: [{ ...(plan.targets[0] as RewriteFrozenTarget), occurrences: 2 }],
+    });
+    const message = await rejection(applyRewriteFrozenPlan(tampered, authorityFor(root)));
+    assert.match(message, /changed since the preview|stale/i, message);
+    assert.equal(bytesOf(root, "src/a.ts").toString("utf8"), "log(log(x));\nlog(1, 2);\n");
+  });
+
+  test("a syntax-aware plan with a missing backend, or mixed literal fields, refuses before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const bytes = bytesOf(root, "src/a.ts");
+    const plan = createRewriteFrozenPlan({
+      workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+      targets: [
+        {
+          path: "src/a.ts",
+          contentHash: createHash("sha256").update(bytes).digest("hex"),
+          byteLength: bytes.length,
+          occurrences: 1,
+          spanSignature: "0".repeat(64),
+        },
+      ],
+      form: "ast",
+      pattern: "log($A)",
+      replacement: "warn($A)",
+    });
+    const backendMessage = await rejection(
+      applyRewriteFrozenPlan(plan, authorityFor(root), { loadAstBackend: async () => null }),
+    );
+    assert.match(backendMessage, /unsupported-backend/i, backendMessage);
+    assert.equal(bytesOf(root, "src/a.ts").toString("utf8"), "log(1);\n");
+
+    const mixed = await rejection(
+      applyRewriteFrozenPlan({ ...plan, oldText: "log", newText: "warn" } as unknown as RewriteFrozenPlan, authorityFor(root)),
+    );
+    assert.match(mixed, /rewrite apply:/, mixed);
+    assert.equal(bytesOf(root, "src/a.ts").toString("utf8"), "log(1);\n");
   });
 
   test("an already-aborted signal refuses before any write", async () => {

@@ -1,6 +1,9 @@
 /**
- * The `rewrite` preview factory (T2 first slice, S1-S2): a bounded, preview-only literal
- * replacement across an explicitly scoped set of files in the current workspace.
+ * The `rewrite` preview factory (T2, S1-S2; syntax-aware form T3, S2-S3): a bounded,
+ * preview-only literal replacement across an explicitly scoped set of files in the current
+ * workspace, plus a mutually exclusive syntax-aware form (`pattern`/`replacement`) that
+ * matches one AST node per match in TypeScript/TSX/JavaScript files only, through the lazy
+ * optional backend in `rewrite-ast.ts` (literal preview never loads it).
  *
  * This factory is deliberately unregistered: no composition wires it to a host, there is no
  * apply mode, and `execute` never writes. A preview names deterministic targets (repo-relative
@@ -54,10 +57,24 @@ import {
 } from "../../providers/knowledge/policy.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
+import {
+  astGrammarForPath,
+  compileAstPatternForGrammar,
+  findAstSpans,
+  loadDefaultAstGrepBackend,
+  replacementRefsForGrammar,
+  spanSignatureForSpans,
+  validateAstPattern,
+  REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE,
+  type AstBackendLoader,
+  type AstCaptureRef,
+  type AstGrepBackend,
+  type AstGrammarId,
+} from "./rewrite-ast.ts";
 import { findLiteralOccurrences, normalizeToLF } from "./literal-replacements.ts";
 import { createBoundedReadBudget, readRegularFileBounded } from "./rewrite-file.ts";
 import type { BoundedReadBudget } from "./rewrite-file.ts";
-import { buildChangeSample, REWRITE_PREVIEW_MAX_PREVIEW_CHARS } from "./rewrite-sample.ts";
+import { buildChangeSample, buildSpansChangeSample, REWRITE_PREVIEW_MAX_PREVIEW_CHARS } from "./rewrite-sample.ts";
 import { cwdOf } from "./session-context.ts";
 
 export const REWRITE_TOOL_NAME = "rewrite";
@@ -102,6 +119,29 @@ export const REWRITE_IDENTICAL_MESSAGE =
 export const REWRITE_UNPAIRED_SURROGATE_MESSAGE =
   "rewrite: oldText and newText must not contain unpaired UTF-16 surrogates; nothing was scanned.";
 
+export const REWRITE_AST_PATTERN_EMPTY_MESSAGE =
+  "rewrite: pattern must not be empty (empty or whitespace-only); nothing was scanned.";
+
+export const REWRITE_AST_IDENTICAL_MESSAGE =
+  "rewrite: pattern and replacement are identical after line-ending normalization (a no-op); nothing was scanned.";
+
+export const REWRITE_AST_TEXT_TYPE_MESSAGE = "rewrite: pattern and replacement must be strings.";
+
+export const REWRITE_AST_SURROGATE_MESSAGE =
+  "rewrite: pattern and replacement must not contain unpaired UTF-16 surrogates; nothing was scanned.";
+
+export const REWRITE_AST_FORM_MESSAGE =
+  "rewrite: the only preview forms are {scope, oldText, newText} (literal) or {scope, pattern, replacement} " +
+  "(syntax-aware); the literal and syntax-aware fields are mutually exclusive; nothing was scanned.";
+
+/** The oversized refusal for the syntax-aware pair, mirroring the literal pair's bound and wording. */
+export function rewriteAstPairTooLargeMessage(bytes: number): string {
+  return (
+    `rewrite: pattern plus replacement carry ${String(bytes)} bytes, over the ` +
+    `${String(REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES)}-byte bound; nothing was scanned.`
+  );
+}
+
 /**
  * True when a repo-relative path (or one of its names) has no single portable canonical
  * spelling: a `\\` that is a separator on Windows, or a `:` that introduces a Windows drive
@@ -133,11 +173,17 @@ export function rewriteScanCapMessage(detail: string): string {
   return `rewrite preview capped: ${detail}; the preview is incomplete.`;
 }
 
-/** The flat preview input: one explicit scope and one literal pair. */
+/**
+ * The flat preview input: one explicit scope and exactly one form — the literal pair
+ * (`oldText`/`newText`) or the syntax-aware pair (`pattern`/`replacement`). The façade
+ * enforces the same exclusivity for the registered tool.
+ */
 export interface RewritePreviewInput {
   readonly scope?: string;
   readonly oldText?: string;
   readonly newText?: string;
+  readonly pattern?: string;
+  readonly replacement?: string;
 }
 
 export const RewritePreviewInputSchema = Type.Object({
@@ -146,8 +192,26 @@ export const RewritePreviewInputSchema = Type.Object({
     description:
       "Workspace-relative directory or file to preview in. Required; there is no default whole-workspace search.",
   }),
-  oldText: Type.String({ description: "Literal text to find, case-sensitive; every occurrence is counted." }),
-  newText: Type.String({ description: "Literal replacement text for each occurrence in the preview." }),
+  oldText: Type.Optional(
+    Type.String({ description: "Literal text to find, case-sensitive; every occurrence is counted." }),
+  ),
+  newText: Type.Optional(
+    Type.String({ description: "Literal replacement text for each occurrence in the preview." }),
+  ),
+  pattern: Type.Optional(
+    Type.String({
+      description:
+        "Syntax-aware AST pattern matching one code node, with $NAME/$$$NAME captures " +
+        "(syntax-aware form; mutually exclusive with oldText/newText).",
+    }),
+  ),
+  replacement: Type.Optional(
+    Type.String({
+      description:
+        "Replacement template for matched AST nodes; $NAME/$$$NAME refer to pattern captures " +
+        "(an empty string deletes the matched node).",
+    }),
+  ),
 });
 
 /** Snapshot of the exact bytes one target was previewed from, for a later apply to revalidate. */
@@ -176,6 +240,10 @@ export interface RewritePreviewTarget {
   /** True when the worst-case output guard exceeded its bound; only the sample was rendered. */
   readonly outputExceedsBound: boolean;
   readonly snapshot: RewritePreviewSnapshot;
+  /** AST form only: nested/overlapping matches skipped because an outer match claimed their span. */
+  readonly skippedNestedMatches?: number;
+  /** AST form only: deterministic signature of the kept spans, frozen into the apply plan. */
+  readonly spanSignature?: string;
 }
 
 export type RewriteIneligibleReason =
@@ -187,6 +255,7 @@ export type RewriteIneligibleReason =
   | "invalid-utf8"
   | "unsupported-entry"
   | "unsupported-path"
+  | "unsupported-language"
   | "unreadable";
 
 /** Reasons that are deliberate policy (`complete` may stay true) versus failed inspection. */
@@ -207,6 +276,8 @@ export interface RewriteIneligibleEntry {
 
 export interface RewritePreviewDetails {
   readonly preview: true;
+  /** Present (`"ast"`) only for the syntax-aware form; literal previews omit it. */
+  readonly mode?: "ast";
   /** True only when coverage is complete: no cap hit and no eligible entry left uninspected. */
   readonly complete: boolean;
   /** True when a bound (entries, files, bytes, targets) stopped the preview early. */
@@ -227,6 +298,8 @@ export interface RewritePreviewDetails {
 export interface RewritePreviewDeps {
   /** Canonical workspace of the call cwd; the composition reuses its own resolver cache. */
   resolveWorkspace(cwd: string): Promise<WorkspaceResolution>;
+  /** Test seam for the optional AST backend; production uses the lazy `@ast-grep/napi` loader. */
+  loadAstBackend?: AstBackendLoader;
 }
 
 type RewriteExecute = NonNullable<
@@ -271,11 +344,22 @@ function fileIneligibleReason(name: string): RewriteIneligibleReason | undefined
   return undefined;
 }
 
+/** Per-preview syntax-aware state: the loaded backend plus per-grammar compile caches. */
+interface AstPreviewState {
+  readonly backend: AstGrepBackend;
+  readonly pattern: string;
+  readonly replacement: string;
+  readonly compiledByGrammar: Map<AstGrammarId, unknown>;
+  readonly refsByGrammar: Map<AstGrammarId, readonly AstCaptureRef[]>;
+}
+
 interface PreviewState {
   /** Canonical workspace root the opened files must stay confined to. */
   readonly canonicalRoot: string;
+  /** Literal pair (empty strings in AST form, where `ast` carries the pair instead). */
   readonly normalizedOld: string;
   readonly normalizedNew: string;
+  readonly ast?: AstPreviewState;
   readonly signal: AbortSignal | undefined;
   readonly targets: RewritePreviewTarget[];
   readonly ineligible: RewriteIneligibleEntry[];
@@ -310,6 +394,12 @@ function markIneligible(state: PreviewState, path: string, reason: RewriteInelig
  */
 async function scanFile(state: PreviewState, absolutePath: string, repoPath: string): Promise<void> {
   throwIfAborted(state.signal);
+  // AST form: an extension outside the grammar allowlist is surfaced by name before the
+  // file is opened or charged to the scan budget — never silently skipped.
+  if (state.ast !== undefined && astGrammarForPath(repoPath) === undefined) {
+    markIneligible(state, repoPath, "unsupported-language");
+    return;
+  }
   const canonicalPath = join(state.canonicalRoot, ...repoPath.split("/"));
   const result = await readRegularFileBounded({
     absolutePath,
@@ -343,6 +433,63 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
   const raw = rawBytes.toString("utf-8");
   const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
   const content = bom === "" ? raw : raw.slice(1);
+  if (state.ast !== undefined) {
+    const grammar = astGrammarForPath(repoPath) as AstGrammarId;
+    const ast = state.ast;
+    let config = ast.compiledByGrammar.get(grammar);
+    if (config === undefined) {
+      config = compileAstPatternForGrammar(ast.backend, grammar, ast.pattern);
+      ast.compiledByGrammar.set(grammar, config);
+    }
+    let refs = ast.refsByGrammar.get(grammar);
+    if (refs === undefined) {
+      refs = replacementRefsForGrammar(ast.backend, grammar, ast.replacement);
+      ast.refsByGrammar.set(grammar, refs);
+    }
+    // Parse/grammar refusals from the matcher propagate: the preview refuses whole rather
+    // than reporting a broken tree as "no match".
+    const { spans, skippedNestedMatches } = findAstSpans({
+      backend: ast.backend,
+      grammar,
+      patternConfig: config,
+      replacement: ast.replacement,
+      replacementRefs: refs,
+      normalizedSource: normalizeToLF(content),
+      pathLabel: repoPath,
+    });
+    if (spans.length === 0) {
+      return;
+    }
+    if (spans.length > REWRITE_PREVIEW_MAX_PER_FILE_BYTES) {
+      cap(state, rewriteScanCapMessage(`more than ${String(REWRITE_PREVIEW_MAX_PER_FILE_BYTES)} match(es) in ${repoPath}`));
+      return;
+    }
+    if (state.targets.length >= REWRITE_PREVIEW_MAX_TARGETS) {
+      cap(state, rewriteTargetCapMessage(REWRITE_PREVIEW_MAX_TARGETS));
+      return;
+    }
+    const sample = buildSpansChangeSample(content, bom, spans);
+    state.targets.push({
+      path: repoPath,
+      occurrences: spans.length,
+      beforePreview: sample.beforePreview,
+      afterPreview: sample.afterPreview,
+      previewTruncated:
+        sample.omittedBeforeChars > 0 || sample.omittedOriginalAfterChars > 0 || sample.omittedAfterChars > 0,
+      omittedBeforeChars: sample.omittedBeforeChars,
+      omittedOriginalAfterChars: sample.omittedOriginalAfterChars,
+      omittedAfterChars: sample.omittedAfterChars,
+      transformedLengthChars: sample.transformedLengthChars,
+      outputExceedsBound: sample.outputExceedsBound,
+      snapshot: {
+        contentHash: createHash("sha256").update(rawBytes).digest("hex"),
+        byteLength: rawBytes.length,
+      },
+      skippedNestedMatches,
+      spanSignature: spanSignatureForSpans(spans),
+    });
+    return;
+  }
   const matches = findLiteralOccurrences(normalizeToLF(content), state.normalizedOld);
   if (matches.length === 0) {
     return;
@@ -458,7 +605,7 @@ async function walk(state: PreviewState, absoluteDir: string, repoDir: string): 
 function previewText(details: RewritePreviewDetails): string {
   const totalOccurrences = details.targets.reduce((sum, target) => sum + target.occurrences, 0);
   const lines: string[] = [
-    `[rewrite preview: scope "${details.scope}" — ${String(details.targets.length)} target(s), ` +
+    `[rewrite preview${details.mode === "ast" ? " (syntax-aware)" : ""}: scope "${details.scope}" — ${String(details.targets.length)} target(s), ` +
       `${String(totalOccurrences)} occurrence(s); no files were changed]`,
   ];
   for (const [position, target] of details.targets.entries()) {
@@ -470,6 +617,11 @@ function previewText(details: RewritePreviewDetails): string {
     lines.push(target.beforePreview);
     lines.push(`[after: ${target.path}]`);
     lines.push(target.afterPreview);
+    if ((target.skippedNestedMatches ?? 0) > 0) {
+      lines.push(
+        `[rewrite preview: ${String(target.skippedNestedMatches)} nested/overlapping match(es) skipped in ${target.path}; the outermost match wins]`,
+      );
+    }
     if (target.previewTruncated) {
       lines.push(
         `[preview truncated for ${target.path}: bound ${String(REWRITE_PREVIEW_MAX_PREVIEW_CHARS)} characters ` +
@@ -504,25 +656,71 @@ export function createRewritePreviewTool(
     if (typeof scope !== "string" || scope.trim() === "") {
       throw new Error(REWRITE_SCOPE_REQUIRED_MESSAGE);
     }
-    if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
-      throw new Error(REWRITE_OLD_TEXT_TYPE_MESSAGE);
-    }
-    if (!params.oldText.isWellFormed() || !params.newText.isWellFormed()) {
-      throw new Error(REWRITE_UNPAIRED_SURROGATE_MESSAGE);
+    const hasLiteralField = params.oldText !== undefined || params.newText !== undefined;
+    const hasAstField = params.pattern !== undefined || params.replacement !== undefined;
+    if (hasLiteralField && hasAstField) {
+      throw new Error(REWRITE_AST_FORM_MESSAGE);
     }
     const segments = scopeSegments(scope);
     if (segments === undefined) {
       throw new Error(rewriteScopeDeniedMessage(scope));
     }
-    if (normalizeToLF(params.oldText).length === 0) {
-      throw new Error(REWRITE_OLD_EMPTY_MESSAGE);
-    }
-    if (normalizeToLF(params.oldText) === normalizeToLF(params.newText)) {
-      throw new Error(REWRITE_IDENTICAL_MESSAGE);
-    }
-    const replacementBytes = Buffer.byteLength(params.oldText, "utf8") + Buffer.byteLength(params.newText, "utf8");
-    if (replacementBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
-      throw new Error(rewriteReplacementTooLargeMessage(replacementBytes));
+    // Form validation happens here, before any workspace resolution or file scan: text
+    // rules first, then (AST form only) the lazy backend load and pattern/template
+    // validation, so a malformed pattern or a missing backend refuses without scanning.
+    let ast: AstPreviewState | undefined;
+    let normalizedOld = "";
+    let normalizedNew = "";
+    if (hasAstField) {
+      if (typeof params.pattern !== "string" || typeof params.replacement !== "string") {
+        throw new Error(REWRITE_AST_TEXT_TYPE_MESSAGE);
+      }
+      if (!params.pattern.isWellFormed() || !params.replacement.isWellFormed()) {
+        throw new Error(REWRITE_AST_SURROGATE_MESSAGE);
+      }
+      const normalizedPattern = normalizeToLF(params.pattern);
+      const normalizedReplacement = normalizeToLF(params.replacement);
+      if (normalizedPattern.trim() === "") {
+        throw new Error(REWRITE_AST_PATTERN_EMPTY_MESSAGE);
+      }
+      if (normalizedPattern === normalizedReplacement) {
+        throw new Error(REWRITE_AST_IDENTICAL_MESSAGE);
+      }
+      const pairBytes = Buffer.byteLength(params.pattern, "utf8") + Buffer.byteLength(params.replacement, "utf8");
+      if (pairBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
+        throw new Error(rewriteAstPairTooLargeMessage(pairBytes));
+      }
+      const backend = await (deps.loadAstBackend ?? loadDefaultAstGrepBackend)().catch(() => null);
+      if (backend === null) {
+        throw new Error(REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE);
+      }
+      validateAstPattern(backend, normalizedPattern, normalizedReplacement);
+      ast = {
+        backend,
+        pattern: normalizedPattern,
+        replacement: normalizedReplacement,
+        compiledByGrammar: new Map(),
+        refsByGrammar: new Map(),
+      };
+    } else {
+      if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
+        throw new Error(REWRITE_OLD_TEXT_TYPE_MESSAGE);
+      }
+      if (!params.oldText.isWellFormed() || !params.newText.isWellFormed()) {
+        throw new Error(REWRITE_UNPAIRED_SURROGATE_MESSAGE);
+      }
+      if (normalizeToLF(params.oldText).length === 0) {
+        throw new Error(REWRITE_OLD_EMPTY_MESSAGE);
+      }
+      if (normalizeToLF(params.oldText) === normalizeToLF(params.newText)) {
+        throw new Error(REWRITE_IDENTICAL_MESSAGE);
+      }
+      const replacementBytes = Buffer.byteLength(params.oldText, "utf8") + Buffer.byteLength(params.newText, "utf8");
+      if (replacementBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
+        throw new Error(rewriteReplacementTooLargeMessage(replacementBytes));
+      }
+      normalizedOld = normalizeToLF(params.oldText);
+      normalizedNew = normalizeToLF(params.newText);
     }
     // One normalized spelling, used for confinement, policy and every scan path below.
     const normalizedScope = segments.join("/") === "" ? "." : segments.join("/");
@@ -561,8 +759,9 @@ export function createRewritePreviewTool(
 
     const state: PreviewState = {
       canonicalRoot: guarded.readRoot,
-      normalizedOld: normalizeToLF(params.oldText),
-      normalizedNew: normalizeToLF(params.newText),
+      normalizedOld,
+      normalizedNew,
+      ...(ast === undefined ? {} : { ast }),
       signal,
       targets: [],
       ineligible: [],
@@ -607,6 +806,7 @@ export function createRewritePreviewTool(
     const coverageIncomplete = state.capped || state.eligibleIncomplete;
     const details: RewritePreviewDetails = {
       preview: true,
+      ...(ast === undefined ? {} : { mode: "ast" as const }),
       complete: !coverageIncomplete,
       capped: state.capped,
       ...(state.capReason === undefined ? {} : { capReason: state.capReason }),
@@ -631,9 +831,10 @@ export function createRewritePreviewTool(
     name: REWRITE_TOOL_NAME,
     label: "Rewrite (preview)",
     description:
-      "Preview a bounded literal replacement across an explicitly scoped set of files in the " +
+      "Preview a bounded replacement across an explicitly scoped set of files in the " +
       "current workspace: names the matching files, their occurrence counts and bounded " +
-      "before/after change snippets. Writes nothing.",
+      "before/after change snippets. Literal form: {scope, oldText, newText}. Syntax-aware " +
+      "form: {scope, pattern, replacement} for TypeScript/TSX/JavaScript files. Writes nothing.",
     parameters: RewritePreviewInputSchema,
     execute,
   } as unknown as ToolDefinition<typeof RewritePreviewInputSchema, RewritePreviewDetails>;

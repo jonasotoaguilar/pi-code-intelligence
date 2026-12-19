@@ -47,6 +47,17 @@ export interface RewriteMatchLayout {
 }
 
 /**
+ * One matched span in LF-normalized coordinates with its own rendered replacement: the
+ * generic form literal matches (uniform length and replacement) and AST matches (variable
+ * spans and rendered templates) both reduce to.
+ */
+export interface RewriteSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
+}
+
+/**
  * Lays matches out in original coordinates exactly once. Occurrence offsets are in
  * LF-normalized coordinates; the original span and the line-ending-adapted replacement length
  * of each match follow the same rules as the shared splice in `literal-replacements.ts`
@@ -61,11 +72,27 @@ export function layoutRewriteMatches(
   normalizedOldLength: number,
   normalizedNew: string,
 ): RewriteMatchLayout {
+  return layoutRewriteSpans(
+    content,
+    matches.map((match) => ({ start: match, end: match + normalizedOldLength, replacement: normalizedNew })),
+  );
+}
+
+/**
+ * The generic-span layout: `originalStart`/`originalEnd` index spans, and each span's own
+ * replacement drives the transformed-length and worst-case output arithmetic.
+ */
+export function layoutRewriteSpans(content: string, spans: readonly RewriteSpan[]): RewriteMatchLayout {
   const hasCr = content.includes("\r");
   const offsets = hasCr ? normalizedToOriginalOffsets(content) : undefined;
-  const originalStart = (match: number): number => (offsets === undefined ? match : (offsets[match] ?? content.length));
+  const originalStart = (match: number): number =>
+    offsets === undefined
+      ? (spans[match]?.start ?? content.length)
+      : (offsets[spans[match]?.start ?? content.length] ?? content.length);
   const originalEnd = (match: number): number =>
-    offsets === undefined ? match + normalizedOldLength : (offsets[match + normalizedOldLength] ?? content.length);
+    offsets === undefined
+      ? (spans[match]?.end ?? content.length)
+      : (offsets[spans[match]?.end ?? content.length] ?? content.length);
 
   // Line-ending lookup over precomputed newline positions (bounded by the per-file byte cap),
   // so the per-match length arithmetic stays linear even with matches at nearly every offset.
@@ -94,27 +121,36 @@ export function layoutRewriteMatches(
     }
     return "\r";
   };
-  let newLineFeedCount = 0;
-  for (let at = normalizedNew.indexOf("\n"); at !== -1; at = normalizedNew.indexOf("\n", at + 1)) {
-    newLineFeedCount += 1;
-  }
-  // Only a CRLF ending grows the replacement (each `\n` becomes two characters); a lone-CR
+  const lineFeedCountOf = (text: string): number => {
+    let count = 0;
+    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) count += 1;
+    return count;
+  };
+  // Only a CRLF ending grows a replacement (each `\n` becomes two characters); a lone-CR
   // ending replaces `\n` with `\r` at equal length, exactly as the shared splice builds it.
-  const effectiveNewLengthAt = (originalOffset: number): number =>
-    lineEndingAt(originalOffset) === "\r\n" ? normalizedNew.length + newLineFeedCount : normalizedNew.length;
+  // The worst case assumes every replacement lands on a CRLF line and grows by its full
+  // line-feed count, so the bound never depends on where matches happen to sit.
+  const effectiveNewLengthAt = (spanIndex: number): number => {
+    const replacement = spans[spanIndex]?.replacement ?? "";
+    return lineEndingAt(originalStart(spanIndex)) === "\r\n"
+      ? replacement.length + lineFeedCountOf(replacement)
+      : replacement.length;
+  };
 
   // The removed span is measured in original characters: a match containing CRLF pairs is
   // longer in the original than its normalized length.
   let effectiveTotal = 0;
   let removedSpanTotal = 0;
-  for (const match of matches) {
-    const start = originalStart(match);
-    effectiveTotal += effectiveNewLengthAt(start);
-    removedSpanTotal += originalEnd(match) - start;
+  let worstCaseReplacementTotal = 0;
+  for (let index = 0; index < spans.length; index += 1) {
+    const start = originalStart(index);
+    effectiveTotal += effectiveNewLengthAt(index);
+    const replacement = spans[index]?.replacement ?? "";
+    worstCaseReplacementTotal += replacement.length + lineFeedCountOf(replacement);
+    removedSpanTotal += originalEnd(index) - start;
   }
   const transformedLengthChars = content.length - removedSpanTotal + effectiveTotal;
-  const worstCaseOutputChars =
-    content.length - removedSpanTotal + matches.length * (normalizedNew.length + newLineFeedCount);
+  const worstCaseOutputChars = content.length - removedSpanTotal + worstCaseReplacementTotal;
   const outputExceedsBound = worstCaseOutputChars > REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE;
   return { transformedLengthChars, outputExceedsBound, originalStart, originalEnd, lineEndingAt };
 }
@@ -131,20 +167,37 @@ export function buildChangeSample(
   normalizedOldLength: number,
   normalizedNew: string,
 ): ChangeSample {
-  const layout = layoutRewriteMatches(content, matches, normalizedOldLength, normalizedNew);
+  return buildSpansChangeSample(
+    content,
+    bom,
+    matches.map((match) => ({ start: match, end: match + normalizedOldLength, replacement: normalizedNew })),
+  );
+}
+
+/**
+ * The generic-span form of `buildChangeSample`: spans are in LF-normalized coordinates,
+ * sorted and non-overlapping, and the sample anchors at the first span's start (the first
+ * AST change) with the same bounded-window and omitted-count arithmetic.
+ */
+export function buildSpansChangeSample(
+  content: string,
+  bom: string,
+  spans: readonly RewriteSpan[],
+): ChangeSample {
+  const layout = layoutRewriteSpans(content, spans);
   const { originalStart, originalEnd, lineEndingAt, transformedLengthChars, outputExceedsBound } = layout;
 
-  const firstOriginalStart = originalStart(matches[0] as number);
+  const firstOriginalStart = originalStart(0);
   const startOriginal = Math.max(0, firstOriginalStart - REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS);
   const bomPrefix = bom !== "" && startOriginal === 0 ? bom : "";
   const budget = REWRITE_PREVIEW_MAX_PREVIEW_CHARS - bomPrefix.length;
 
   let sample = "";
   let position = startOriginal;
-  for (const match of matches) {
+  for (let index = 0; index < spans.length; index += 1) {
     if (sample.length >= budget) break;
-    const matchStart = originalStart(match);
-    const matchEnd = originalEnd(match);
+    const matchStart = originalStart(index);
+    const matchEnd = originalEnd(index);
     if (matchStart > position) {
       const take = Math.min(matchStart - position, budget - sample.length);
       sample += content.slice(position, position + take);
@@ -152,7 +205,8 @@ export function buildChangeSample(
       if (position < matchStart) break;
     }
     const ending = lineEndingAt(matchStart);
-    const replacement = ending === "\n" ? normalizedNew : normalizedNew.replaceAll("\n", ending);
+    const spanReplacement = spans[index]?.replacement ?? "";
+    const replacement = ending === "\n" ? spanReplacement : spanReplacement.replaceAll("\n", ending);
     const takeReplacement = Math.min(replacement.length, budget - sample.length);
     sample += replacement.slice(0, takeReplacement);
     position = matchEnd;

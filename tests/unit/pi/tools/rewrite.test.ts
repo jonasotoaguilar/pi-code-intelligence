@@ -527,3 +527,67 @@ describe("rewrite preview: an explicit scope names its targets and writes nothin
     assert.equal(details.coverageIncomplete, true);
   });
 });
+
+describe("rewrite preview: syntax-aware form (T3, S2-S3)", () => {
+  test("AST preview reports mode, span signature, nested skips and unsupported-language ineligible entries", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(log(x));\n");
+    write(root, "src/b.py", "log(y)\n");
+    const details = detailsOf(
+      await call(harness(root), { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root),
+    );
+    assert.equal(details.mode, "ast");
+    assert.equal(details.complete, true);
+    assert.equal(details.targets.length, 1);
+    assert.equal(details.targets[0]?.occurrences, 1);
+    assert.equal(details.targets[0]?.skippedNestedMatches, 1);
+    assert.match(details.targets[0]?.spanSignature ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(details.targets[0]?.afterPreview, "warn(log(x));\n");
+    assert.deepEqual(details.ineligible, [{ path: "src/b.py", reason: "unsupported-language" }]);
+    assert.equal(readFileSync(join(root, "src/a.ts"), "utf8"), "log(log(x));\n");
+  });
+
+  test("malformed pattern and parse-error sources reject the preview factory; literal preview is unaffected", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const tool = harness(root);
+    assert.match(
+      await rejection(tool, { scope: "src", pattern: "log($A", replacement: "warn($A)" }, root),
+      /pattern/i,
+    );
+    write(root, "src/bad.ts", "const x = ;\n");
+    assert.match(
+      await rejection(tool, { scope: "src/bad.ts", pattern: "log($A)", replacement: "warn($A)" }, root),
+      /parse/i,
+    );
+    const literal = detailsOf(await call(tool, { scope: "src/a.ts", oldText: "log", newText: "warn" }, root));
+    assert.equal(literal.mode, undefined);
+    assert.equal(literal.targets[0]?.occurrences, 1);
+  });
+
+  test("a null backend seam refuses the AST form by name and never blocks a literal preview on the same factory", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+      status: "resolved",
+      workspace: { id: "ws-rewrite-preview", root: realpathSync(cwd) },
+    });
+    const tool = createRewritePreviewTool({ resolveWorkspace, loadAstBackend: async () => null }) as unknown as Registered;
+    assert.match(
+      await rejection(tool, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root),
+      /unsupported-backend/i,
+    );
+    const literal = detailsOf(await call(tool, { scope: "src/a.ts", oldText: "log", newText: "warn" }, root));
+    assert.equal(literal.targets.length, 1);
+  });
+
+  test("mixing literal and AST fields in one preview rejects", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const tool = harness(root);
+    assert.match(
+      await rejection(tool, { scope: "src", pattern: "log($A)", replacement: "warn($A)", oldText: "log" } as RewritePreviewInput, root),
+      /only forms|mutually exclusive/i,
+    );
+  });
+});

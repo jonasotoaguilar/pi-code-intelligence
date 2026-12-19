@@ -28,9 +28,16 @@
  *   Abort observed before a write refuses/returns without claiming that file was edited;
  *   a write that completed reports `edited` even if abort is observed right after.
  *
+ * Syntax-aware (AST) plans (T3) freeze the pattern/replacement pair instead of the literal
+ * pair, plus each target's span signature: preflight reloads the lazy optional backend
+ * (`rewrite-ast.ts`), revalidates the pair, re-parses the same snapshot bytes and recomputes
+ * the exact spans/replacements, refusing on any signature or count drift before the first
+ * write. Literal plans involve no parser and never load the backend. No shell or Python is
+ * involved in either form, and ast-grep filesystem traversal is never used.
+ *
  * Residual: the queue serialises host tool calls per path, but an external writer can still
  * race the namespace between checks; the descriptor binding narrows but does not close that
- * window (see `rewrite-file.ts`). No shell, Python, AST or dependency is involved.
+ * window (see `rewrite-file.ts`).
  */
 
 import { isUtf8 } from "node:buffer";
@@ -42,7 +49,26 @@ import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 import type { WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import { isIgnoredDirectory, isIgnoredFile, isSensitiveFile } from "../../providers/knowledge/policy.ts";
-import { applyNormalizedReplacements, findLiteralOccurrences, normalizeToLF } from "./literal-replacements.ts";
+import {
+  applyNormalizedReplacements,
+  findLiteralOccurrences,
+  normalizeToLF,
+} from "./literal-replacements.ts";
+import {
+  astGrammarForPath,
+  compileAstPatternForGrammar,
+  findAstSpans,
+  loadDefaultAstGrepBackend,
+  replacementRefsForGrammar,
+  spanSignatureForSpans,
+  validateAstPattern,
+  REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE,
+  type AstBackendLoader,
+  type AstCaptureRef,
+  type AstGrepBackend,
+  type AstGrammarId,
+  type AstSpanMatch,
+} from "./rewrite-ast.ts";
 import {
   hasUnsupportedPathSpelling,
   REWRITE_PREVIEW_MAX_PER_FILE_BYTES,
@@ -56,7 +82,7 @@ import {
   readRegularFileBounded,
   writeRegularFileBounded,
 } from "./rewrite-file.ts";
-import { layoutRewriteMatches, REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE } from "./rewrite-sample.ts";
+import { layoutRewriteSpans, REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE } from "./rewrite-sample.ts";
 
 const OPERATION_ABORTED = "Operation aborted";
 
@@ -73,15 +99,34 @@ export interface RewriteFrozenTarget {
   readonly contentHash: string;
   readonly byteLength: number;
   readonly occurrences: number;
+  /** AST plans only: signature of the previewed spans, recomputed and compared at apply. */
+  readonly spanSignature?: string;
 }
 
 /** The frozen literal plan: workspace identity, exact target set and the literal pair. */
-export interface RewriteFrozenPlan {
+export interface RewriteFrozenLiteralPlan {
   readonly workspace: RewriteFrozenWorkspace;
   readonly targets: readonly RewriteFrozenTarget[];
+  readonly form?: "literal";
   readonly oldText: string;
   readonly newText: string;
 }
+
+/**
+ * The frozen syntax-aware plan: workspace identity, exact target set, the pattern/replacement
+ * pair, and (per target) the span signature of the previewed matches. Apply re-parses the
+ * frozen byte snapshots and must recompute identical spans before writing anything.
+ */
+export interface RewriteFrozenAstPlan {
+  readonly workspace: RewriteFrozenWorkspace;
+  readonly targets: readonly RewriteFrozenTarget[];
+  readonly form: "ast";
+  readonly pattern: string;
+  readonly replacement: string;
+}
+
+/** A frozen plan of either form; a missing `form` is the literal form (pre-T3 plans). */
+export type RewriteFrozenPlan = RewriteFrozenLiteralPlan | RewriteFrozenAstPlan;
 
 /** Current trusted workspace authorization, supplied by the calling host — never by a model. */
 export interface RewriteApplyAuthorization {
@@ -95,6 +140,8 @@ export interface RewriteApplyOptions {
    * revalidation and before the first written byte. Throwing fails only that file's write.
    */
   readonly beforeWrite?: (target: RewriteFrozenTarget) => void | Promise<void>;
+  /** Test seam for the optional AST backend; only AST plans load it. */
+  readonly loadAstBackend?: AstBackendLoader;
 }
 
 export interface RewriteApplyEntry {
@@ -189,18 +236,13 @@ export function validateRewriteFrozenPlan(value: unknown): RewriteFrozenPlan {
   if (!isAbsolute(canonicalRoot) || resolve(canonicalRoot) !== canonicalRoot || canonicalRoot.includes("\0")) {
     throw malformed("plan.workspace.canonicalRoot must be an absolute canonical path");
   }
-  const oldText = stringOf(plan["oldText"], "plan.oldText");
-  const newText = stringOf(plan["newText"], "plan.newText");
-  if (!oldText.isWellFormed() || !newText.isWellFormed()) {
-    throw malformed("oldText and newText must not contain unpaired UTF-16 surrogates");
+  const formRaw = plan["form"];
+  if (formRaw !== undefined && formRaw !== "literal" && formRaw !== "ast") {
+    throw malformed('plan.form must be "literal" or "ast" when present');
   }
-  const normalizedOld = normalizeToLF(oldText);
-  if (normalizedOld.length === 0) throw malformed("oldText must not be empty");
-  if (normalizedOld === normalizeToLF(newText)) throw malformed("oldText and newText must differ");
-  const pairBytes = Buffer.byteLength(oldText, "utf8") + Buffer.byteLength(newText, "utf8");
-  if (pairBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
-    throw malformed(`oldText plus newText carry ${String(pairBytes)} bytes, over the ${String(REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES)}-byte bound`);
-  }
+  const hasAstPair = plan["pattern"] !== undefined || plan["replacement"] !== undefined;
+  const isAst = formRaw === "ast" || hasAstPair;
+  if (isAst && formRaw === "literal") throw malformed("a literal plan must not carry pattern/replacement");
   const rawTargets = plan["targets"];
   if (!Array.isArray(rawTargets) || rawTargets.length === 0) throw malformed("targets must be a non-empty array");
   if (rawTargets.length > REWRITE_PREVIEW_MAX_TARGETS) {
@@ -229,11 +271,69 @@ export function validateRewriteFrozenPlan(value: unknown): RewriteFrozenPlan {
     if (typeof occurrences !== "number" || !Number.isInteger(occurrences) || occurrences < 1 || occurrences > REWRITE_PREVIEW_MAX_PER_FILE_BYTES) {
       throw malformed(`target "${path}" occurrences must be a positive integer within the preview bounds`);
     }
-    targets.push(Object.freeze({ path, contentHash, byteLength, occurrences }));
+    const spanSignature = target["spanSignature"];
+    if (spanSignature !== undefined && (typeof spanSignature !== "string" || !/^[0-9a-f]{64}$/.test(spanSignature))) {
+      throw malformed(`target "${path}" spanSignature must be a lowercase SHA-256 hex digest`);
+    }
+    targets.push(
+      Object.freeze({
+        path,
+        contentHash,
+        byteLength,
+        occurrences,
+        ...(spanSignature === undefined ? {} : { spanSignature: spanSignature as string }),
+      }),
+    );
+  }
+  const frozenWorkspace = Object.freeze({ id, canonicalRoot });
+  const frozenTargets = Object.freeze(targets);
+  if (isAst) {
+    if (plan["oldText"] !== undefined || plan["newText"] !== undefined) {
+      throw malformed("a syntax-aware plan must not carry oldText/newText");
+    }
+    const pattern = stringOf(plan["pattern"], "plan.pattern");
+    const replacement = stringOf(plan["replacement"], "plan.replacement");
+    if (!pattern.isWellFormed() || !replacement.isWellFormed()) {
+      throw malformed("pattern and replacement must not contain unpaired UTF-16 surrogates");
+    }
+    if (normalizeToLF(pattern).trim() === "") throw malformed("pattern must not be empty");
+    if (normalizeToLF(pattern) === normalizeToLF(replacement)) {
+      throw malformed("pattern and replacement must differ");
+    }
+    const astPairBytes = Buffer.byteLength(pattern, "utf8") + Buffer.byteLength(replacement, "utf8");
+    if (astPairBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
+      throw malformed(`pattern plus replacement carry ${String(astPairBytes)} bytes, over the ${String(REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES)}-byte bound`);
+    }
+    for (const target of targets) {
+      if (target.spanSignature === undefined) {
+        throw malformed(`target "${target.path}" must carry the frozen spanSignature of its previewed AST matches`);
+      }
+      if (astGrammarForPath(target.path) === undefined) {
+        throw malformed(`target "${target.path}" has an unsupported extension for syntax-aware rewrite`);
+      }
+    }
+    return Object.freeze({ workspace: frozenWorkspace, targets: frozenTargets, form: "ast" as const, pattern, replacement });
+  }
+  for (const target of targets) {
+    if (target.spanSignature !== undefined) {
+      throw malformed(`target "${target.path}" spanSignature belongs only to a syntax-aware plan`);
+    }
+  }
+  const oldText = stringOf(plan["oldText"], "plan.oldText");
+  const newText = stringOf(plan["newText"], "plan.newText");
+  if (!oldText.isWellFormed() || !newText.isWellFormed()) {
+    throw malformed("oldText and newText must not contain unpaired UTF-16 surrogates");
+  }
+  const normalizedOld = normalizeToLF(oldText);
+  if (normalizedOld.length === 0) throw malformed("oldText must not be empty");
+  if (normalizedOld === normalizeToLF(newText)) throw malformed("oldText and newText must differ");
+  const pairBytes = Buffer.byteLength(oldText, "utf8") + Buffer.byteLength(newText, "utf8");
+  if (pairBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
+    throw malformed(`oldText plus newText carry ${String(pairBytes)} bytes, over the ${String(REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES)}-byte bound`);
   }
   return Object.freeze({
-    workspace: Object.freeze({ id, canonicalRoot }),
-    targets: Object.freeze(targets),
+    workspace: frozenWorkspace,
+    targets: frozenTargets,
     oldText,
     newText,
   });
@@ -266,22 +366,18 @@ interface PreparedTarget {
   readonly absolutePath: string;
   /** Already scan-capped original bytes; the only file-sized state preflight retains. */
   readonly expectedBytes: Buffer;
-  /** Bounded auxiliary preflight state: LF-normalized match offsets and the BOM marker. */
-  readonly matches: readonly number[];
+  /** Bounded auxiliary preflight state: kept spans in LF-normalized coordinates, plus the BOM marker. */
+  readonly spans: readonly AstSpanMatch[];
   readonly bom: string;
 }
 
 /** Materializes one target's transformed bytes from its retained snapshot; caller drops it after the write. */
-function materializeTransformedBytes(
-  item: PreparedTarget,
-  normalizedOld: string,
-  normalizedNew: string,
-): Buffer {
+function materializeTransformedBytes(item: PreparedTarget): Buffer {
   const raw = item.expectedBytes.toString("utf-8");
   const content = item.bom === "" ? raw : raw.slice(1);
   const transformed = applyNormalizedReplacements(
     content,
-    item.matches.map((matchIndex) => ({ matchIndex, matchLength: normalizedOld.length, newText: normalizedNew })),
+    item.spans.map((span) => ({ matchIndex: span.start, matchLength: span.end - span.start, newText: span.replacement })),
   );
   return Buffer.from(item.bom + transformed, "utf-8");
 }
@@ -295,9 +391,14 @@ async function preflightPlan(
   plan: RewriteFrozenPlan,
   canonicalRoot: string,
   signal: AbortSignal | undefined,
+  astBackend: AstGrepBackend | undefined,
 ): Promise<PreparedTarget[]> {
-  const normalizedOld = normalizeToLF(plan.oldText);
-  const normalizedNew = normalizeToLF(plan.newText);
+  const normalizedOld = plan.form === "ast" ? "" : normalizeToLF(plan.oldText);
+  const normalizedNew = plan.form === "ast" ? "" : normalizeToLF(plan.newText);
+  const normalizedPattern = plan.form === "ast" ? normalizeToLF(plan.pattern) : "";
+  const normalizedReplacement = plan.form === "ast" ? normalizeToLF(plan.replacement) : "";
+  const compiledByGrammar = new Map<AstGrammarId, unknown>();
+  const refsByGrammar = new Map<AstGrammarId, readonly AstCaptureRef[]>();
   const budget = createBoundedReadBudget({
     maxFiles: REWRITE_PREVIEW_MAX_SCANNED_FILES,
     maxBytes: REWRITE_PREVIEW_MAX_SCAN_BYTES,
@@ -325,14 +426,50 @@ async function preflightPlan(
     const raw = rawBytes.toString("utf-8");
     const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
     const content = bom === "" ? raw : raw.slice(1);
-    const matches = findLiteralOccurrences(normalizeToLF(content), normalizedOld);
-    if (matches.length !== target.occurrences) {
-      throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(matches.length)}`);
+    // Recompute the exact kept spans from the frozen snapshot: literal occurrences, or —
+    // AST form — a re-parse whose spans and rendered replacements must reproduce the
+    // previewed occurrence count and span signature exactly. No rediscovery beyond the
+    // frozen targets happens in either form.
+    let spans: readonly AstSpanMatch[];
+    if (plan.form === "ast") {
+      const backend = astBackend as AstGrepBackend;
+      const grammar = astGrammarForPath(target.path) as AstGrammarId;
+      let config = compiledByGrammar.get(grammar);
+      if (config === undefined) {
+        config = compileAstPatternForGrammar(backend, grammar, normalizedPattern);
+        compiledByGrammar.set(grammar, config);
+      }
+      let refs = refsByGrammar.get(grammar);
+      if (refs === undefined) {
+        refs = replacementRefsForGrammar(backend, grammar, normalizedReplacement);
+        refsByGrammar.set(grammar, refs);
+      }
+      spans = findAstSpans({
+        backend,
+        grammar,
+        patternConfig: config,
+        replacement: normalizedReplacement,
+        replacementRefs: refs,
+        normalizedSource: normalizeToLF(content),
+        pathLabel: target.path,
+      }).spans;
+      if (spans.length !== target.occurrences) {
+        throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(spans.length)}`);
+      }
+      if (spanSignatureForSpans(spans) !== target.spanSignature) {
+        throw stale("span signature differs from the frozen snapshot");
+      }
+    } else {
+      const matches = findLiteralOccurrences(normalizeToLF(content), normalizedOld);
+      if (matches.length !== target.occurrences) {
+        throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(matches.length)}`);
+      }
+      spans = matches.map((match) => ({ start: match, end: match + normalizedOld.length, replacement: normalizedNew }));
     }
     // Same shared bound as preview: removed spans are true original spans (a CRLF-spanning
-    // match removes more than its normalized length); every match's `\n`s may each grow by
+    // match removes more than its normalized length); every replacement's `\n`s may each grow by
     // one CR character in the worst case. Computed arithmetically, before materializing.
-    const layout = layoutRewriteMatches(content, matches, normalizedOld.length, normalizedNew);
+    const layout = layoutRewriteSpans(content, spans);
     if (layout.outputExceedsBound) {
       throw new Error(
         `rewrite apply: target "${target.path}" would exceed the ${String(REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE)}-character output bound; nothing was applied.`,
@@ -342,7 +479,7 @@ async function preflightPlan(
       target,
       absolutePath: canonicalPath,
       expectedBytes: rawBytes,
-      matches,
+      spans,
       bom,
     });
   }
@@ -395,10 +532,18 @@ export async function applyRewriteFrozenPlan(
   const plan = validateRewriteFrozenPlan(planInput as unknown);
   const canonicalRoot = await authorizedCanonicalRoot(authorization, plan);
   throwIfAborted(signal);
-  const prepared = await preflightPlan(plan, canonicalRoot, signal);
+  // AST plans reload the lazy backend and revalidate the frozen pair before preflight
+  // opens any target; a missing backend refuses by name (never a literal fallback).
+  let astBackend: AstGrepBackend | undefined;
+  if (plan.form === "ast") {
+    const backend = await (options.loadAstBackend ?? loadDefaultAstGrepBackend)().catch(() => null);
+    if (backend === null) throw new Error(REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE);
+    validateAstPattern(backend, normalizeToLF(plan.pattern), normalizeToLF(plan.replacement));
+    astBackend = backend;
+  }
+  throwIfAborted(signal);
+  const prepared = await preflightPlan(plan, canonicalRoot, signal, astBackend);
 
-  const normalizedOld = normalizeToLF(plan.oldText);
-  const normalizedNew = normalizeToLF(plan.newText);
   const entries: RewriteApplyEntry[] = [];
   for (const [index, item] of prepared.entries()) {
     const { target } = item;
@@ -409,7 +554,7 @@ export async function applyRewriteFrozenPlan(
     }
     try {
       // One transformed output at a time, materialized just before its queued write.
-      const newBytes = materializeTransformedBytes(item, normalizedOld, normalizedNew);
+      const newBytes = materializeTransformedBytes(item);
       // Exactly one queue entry per file; the descriptor write inside revalidates the file.
       const written = await withFileMutationQueue(item.absolutePath, async () => {
         throwIfAborted(signal);

@@ -4,9 +4,11 @@
  * engine (`rewrite-apply.ts`) into one flat lifecycle without owning either engine's rules.
  *
  * Forms are mutually exclusive and enforced here, not by a root schema union: `{scope, oldText,
- * newText}` previews, `{planRef}` applies the one pending frozen plan that preview issued. A
- * caller never supplies the frozen plan itself — a raw plan, an unknown field, or literal/scope
- * fields beside `planRef` are a typed error that changes nothing, pending plan included.
+ * newText}` previews a literal replacement, `{scope, pattern, replacement}` previews a
+ * syntax-aware (AST) replacement in TypeScript/TSX/JavaScript files, and `{planRef}` applies
+ * the one pending frozen plan a preview issued. A caller never supplies the frozen plan
+ * itself — a raw plan, an unknown field, or preview fields beside `planRef` are a typed error
+ * that changes nothing, pending plan included.
  *
  * Plan lifecycle: one pending plan per tool instance, bound to the workspace resolved for its
  * preview. A matching `planRef` is consumed synchronously, before any awaited revalidation or
@@ -49,9 +51,11 @@ import {
   type RewriteApplyOptions,
   type RewriteFrozenPlan,
 } from "./rewrite-apply.ts";
+import type { AstBackendLoader } from "./rewrite-ast.ts";
 import { cwdOf } from "./session-context.ts";
 import {
   createRewritePreviewTool,
+  REWRITE_AST_TEXT_TYPE_MESSAGE,
   REWRITE_OLD_TEXT_TYPE_MESSAGE,
   REWRITE_SCOPE_REQUIRED_MESSAGE,
   REWRITE_TOOL_NAME,
@@ -76,6 +80,20 @@ export const RewriteToolInputSchema = Type.Object(
     ),
     newText: Type.Optional(
       Type.String({ description: "Literal replacement text for each occurrence (preview form)." }),
+    ),
+    pattern: Type.Optional(
+      Type.String({
+        description:
+          "Syntax-aware AST pattern matching one code node, with $NAME/$$$NAME captures (preview form; " +
+          "TypeScript/TSX/JavaScript files only; mutually exclusive with oldText/newText).",
+      }),
+    ),
+    replacement: Type.Optional(
+      Type.String({
+        description:
+          "Replacement template for matched AST nodes; $NAME/$$$NAME refer to pattern captures " +
+          "(an empty string deletes the matched node; preview form).",
+      }),
     ),
     planRef: Type.Optional(
       Type.String({
@@ -102,6 +120,8 @@ export const RewriteToolPreviewTargetSchema = Type.Object(
     omittedAfterChars: Type.Integer({ minimum: 0 }),
     transformedLengthChars: Type.Integer({ minimum: 0 }),
     outputExceedsBound: Type.Boolean(),
+    /** AST form only: nested/overlapping matches skipped in favor of the outermost match. */
+    skippedNestedMatches: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   strict,
 );
@@ -124,6 +144,8 @@ export const RewriteToolFileSchema = Type.Object(
 export type RewriteToolFile = Static<typeof RewriteToolFileSchema>;
 
 const rewritePreviewFields = {
+  /** Present only for the syntax-aware preview form. */
+  mode: Type.Optional(Type.Union([Type.Literal("literal"), Type.Literal("ast")])),
   scope: nonEmpty,
   complete: Type.Boolean(),
   capped: Type.Boolean(),
@@ -190,8 +212,9 @@ export const REWRITE_TOOL_SESSION_CLEARED_MESSAGE =
   "preview again in the current session.";
 
 export const REWRITE_TOOL_FORM_MESSAGE =
-  'rewrite: the only forms are {scope, oldText, newText} to preview or {planRef} to apply; ' +
-  '"planRef" is mutually exclusive with "scope", "oldText" and "newText"; nothing was changed.';
+  'rewrite: the only forms are {scope, oldText, newText} or {scope, pattern, replacement} to preview, ' +
+  'or {planRef} to apply; "planRef" is mutually exclusive with "scope", "oldText", "newText", "pattern" ' +
+  'and "replacement", and the literal and syntax-aware pairs are mutually exclusive; nothing was changed.';
 
 /** The one admission refusal, worded for the form that was denied and leaking no resolved path. */
 export function rewriteToolAdmissionDeniedMessage(action: "previewed" | "applied"): string {
@@ -212,6 +235,8 @@ export interface RewriteToolDeps {
   activeWorkspace(cwd: string | undefined): Promise<WorkspaceIdentity | undefined>;
   /** Test seam only, passed to the apply engine; the composition never supplies it. */
   beforeWrite?: RewriteApplyOptions["beforeWrite"];
+  /** Test seam only, passed to both engines; the composition never supplies it. */
+  loadAstBackend?: AstBackendLoader;
 }
 
 /**
@@ -229,10 +254,11 @@ interface PendingPlan {
   readonly plan: RewriteFrozenPlan;
 }
 
-const INPUT_FIELDS: ReadonlySet<string> = new Set(["scope", "oldText", "newText", "planRef"]);
+const INPUT_FIELDS: ReadonlySet<string> = new Set(["scope", "oldText", "newText", "pattern", "replacement", "planRef"]);
 
 type FormCheck =
   | { readonly kind: "preview"; readonly scope: string; readonly oldText: string; readonly newText: string }
+  | { readonly kind: "previewAst"; readonly scope: string; readonly pattern: string; readonly replacement: string }
   | { readonly kind: "apply"; readonly planRef: string }
   | { readonly kind: "invalid"; readonly message: string };
 
@@ -253,20 +279,37 @@ function checkForm(params: unknown): FormCheck {
   for (const key of Object.keys(record)) {
     if (!INPUT_FIELDS.has(key)) {
       return invalid(
-        `rewrite: unknown field "${key}"; the only forms are {scope, oldText, newText} to preview ` +
-          'or {planRef} to apply, and a raw plan is never accepted; nothing was changed.',
+        `rewrite: unknown field "${key}"; the only forms are {scope, oldText, newText} or ` +
+          '{scope, pattern, replacement} to preview or {planRef} to apply, and a raw plan is never accepted; nothing was changed.',
       );
     }
   }
   const present = (field: string): boolean => record[field] !== undefined;
   if (present("planRef")) {
-    if (present("scope") || present("oldText") || present("newText")) return invalid(REWRITE_TOOL_FORM_MESSAGE);
+    if (
+      present("scope") ||
+      present("oldText") ||
+      present("newText") ||
+      present("pattern") ||
+      present("replacement")
+    ) {
+      return invalid(REWRITE_TOOL_FORM_MESSAGE);
+    }
     const planRef = record["planRef"];
     if (typeof planRef !== "string" || planRef.trim() === "") return invalid(REWRITE_TOOL_PLAN_REF_TYPE_MESSAGE);
     return { kind: "apply", planRef };
   }
   const scope = record["scope"];
   if (typeof scope !== "string" || scope.trim() === "") return invalid(REWRITE_SCOPE_REQUIRED_MESSAGE);
+  const hasLiteral = present("oldText") || present("newText");
+  const hasAst = present("pattern") || present("replacement");
+  if (hasLiteral && hasAst) return invalid(REWRITE_TOOL_FORM_MESSAGE);
+  if (hasAst) {
+    const pattern = record["pattern"];
+    const replacement = record["replacement"];
+    if (typeof pattern !== "string" || typeof replacement !== "string") return invalid(REWRITE_AST_TEXT_TYPE_MESSAGE);
+    return { kind: "previewAst", scope, pattern, replacement };
+  }
   const oldText = record["oldText"];
   const newText = record["newText"];
   if (typeof oldText !== "string" || typeof newText !== "string") return invalid(REWRITE_OLD_TEXT_TYPE_MESSAGE);
@@ -310,6 +353,7 @@ function previewOutput(
   const ineligible = details.ineligible.slice(0, REWRITE_TOOL_MAX_INELIGIBLE);
   return {
     outcome: "preview",
+    ...(details.mode === undefined ? {} : { mode: details.mode }),
     scope: details.scope,
     complete: details.complete,
     capped: details.capped,
@@ -327,6 +371,9 @@ function previewOutput(
       omittedAfterChars: target.omittedAfterChars,
       transformedLengthChars: target.transformedLengthChars,
       outputExceedsBound: target.outputExceedsBound,
+      ...(target.skippedNestedMatches === undefined
+        ? {}
+        : { skippedNestedMatches: target.skippedNestedMatches }),
     })),
     ineligible: ineligible.map((entry) => ({ path: entry.path, reason: entry.reason })),
     omittedIneligible: details.ineligible.length - ineligible.length,
@@ -406,7 +453,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
   };
 
   const runPreview = async (
-    form: Extract<FormCheck, { kind: "preview" }>,
+    form: Extract<FormCheck, { kind: "preview" | "previewAst" }>,
     toolCallId: string,
     signal: AbortSignal | undefined,
     cwd: string | undefined,
@@ -422,13 +469,16 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     // Factory injection: the preview reads only through this call's one fresh root.
     const previewTool = createRewritePreviewTool({
       resolveWorkspace: async () => ({ status: "resolved", workspace }),
+      ...(deps.loadAstBackend === undefined ? {} : { loadAstBackend: deps.loadAstBackend }),
     });
     let details: RewritePreviewDetails;
     let engineText: string;
     try {
       const previewResult = await previewTool.execute(
         toolCallId,
-        { scope: form.scope, oldText: form.oldText, newText: form.newText },
+        form.kind === "previewAst"
+          ? { scope: form.scope, pattern: form.pattern, replacement: form.replacement }
+          : { scope: form.scope, oldText: form.oldText, newText: form.newText },
         signal,
         undefined,
         { cwd: workspace.root } as never,
@@ -456,17 +506,32 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
         try {
           const canonicalRoot = await realpath(workspace.root);
           if (ownGeneration === generation) {
-            const plan = createRewriteFrozenPlan({
-              workspace: { id: workspace.id, canonicalRoot },
-              targets: details.targets.map((target) => ({
-                path: target.path,
-                contentHash: target.snapshot.contentHash,
-                byteLength: target.snapshot.byteLength,
-                occurrences: target.occurrences,
-              })),
-              oldText: form.oldText,
-              newText: form.newText,
-            });
+            const plan =
+              form.kind === "previewAst"
+                ? createRewriteFrozenPlan({
+                    workspace: { id: workspace.id, canonicalRoot },
+                    targets: details.targets.map((target) => ({
+                      path: target.path,
+                      contentHash: target.snapshot.contentHash,
+                      byteLength: target.snapshot.byteLength,
+                      occurrences: target.occurrences,
+                      ...(target.spanSignature === undefined ? {} : { spanSignature: target.spanSignature }),
+                    })),
+                    form: "ast",
+                    pattern: form.pattern,
+                    replacement: form.replacement,
+                  })
+                : createRewriteFrozenPlan({
+                    workspace: { id: workspace.id, canonicalRoot },
+                    targets: details.targets.map((target) => ({
+                      path: target.path,
+                      contentHash: target.snapshot.contentHash,
+                      byteLength: target.snapshot.byteLength,
+                      occurrences: target.occurrences,
+                    })),
+                    oldText: form.oldText,
+                    newText: form.newText,
+                  });
             planRef = randomUUID();
             pending = { planRef, plan };
           } else {
@@ -521,7 +586,11 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
       applyResult = await applyRewriteFrozenPlan(
         plan,
         { workspace },
-        { signal: applySignal, ...(deps.beforeWrite === undefined ? {} : { beforeWrite: deps.beforeWrite }) },
+        {
+          signal: applySignal,
+          ...(deps.beforeWrite === undefined ? {} : { beforeWrite: deps.beforeWrite }),
+          ...(deps.loadAstBackend === undefined ? {} : { loadAstBackend: deps.loadAstBackend }),
+        },
       );
     } catch (error) {
       const message = errorMessageOf(error);
@@ -577,19 +646,22 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     // The second branch is reached only after the synchronous consumption inside runApply's
     // opening step — runApply runs synchronously up to its first await, so no duplicate
     // apply call can interleave before the pending plan is gone.
-    return form.kind === "preview" ? runPreview(form, toolCallId, signal, cwd) : runApply(form, signal, cwd);
+    return form.kind === "apply" ? runApply(form, signal, cwd) : runPreview(form, toolCallId, signal, cwd);
   };
 
   const definition = {
     name: REWRITE_TOOL_NAME,
     label: "Rewrite",
     description:
-      "Preview a bounded literal replacement across an explicitly scoped set of files in the current " +
-      "workspace, then apply exactly that previewed set with its planRef. Preview form: {scope, oldText, " +
-      "newText} names matching files, occurrence counts and bounded before/after snippets and writes " +
-      "nothing. Apply form: {planRef} alone, using the planRef a preview returned. The two forms are " +
-      "mutually exclusive and a raw plan is never accepted. Applying revalidates every previewed file " +
-      "and is not atomic: a partial apply reports each file edited, failed or not attempted.",
+      "Preview a bounded replacement across an explicitly scoped set of files in the current " +
+      "workspace, then apply exactly that previewed set with its planRef. Literal preview form: " +
+      "{scope, oldText, newText}. Syntax-aware preview form: {scope, pattern, replacement} matches " +
+      "one AST node per match (with $NAME/$$$NAME captures) in TypeScript/TSX/JavaScript files only; " +
+      "other files are reported ineligible. A preview names matching files, occurrence counts and " +
+      "bounded before/after snippets and writes nothing. Apply form: {planRef} alone, using the planRef " +
+      "a preview returned. The forms are mutually exclusive and a raw plan is never accepted. Applying " +
+      "revalidates every previewed file and is not atomic: a partial apply reports each file edited, " +
+      "failed or not attempted.",
     parameters: RewriteToolInputSchema,
     outputSchema: RewriteToolOutputSchema,
     execute,
