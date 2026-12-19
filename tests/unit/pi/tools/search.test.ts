@@ -140,6 +140,7 @@ interface DepsOptions {
   resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
   authorization?: SearchToolDeps["authorization"];
   delivered?: SearchToolDeps["delivered"];
+  resolveWorkspaceFresh?: SearchToolDeps["resolveWorkspaceFresh"];
 }
 
 function deps(options: DepsOptions = {}): SearchToolDeps {
@@ -164,6 +165,9 @@ function deps(options: DepsOptions = {}): SearchToolDeps {
     now: () => 0,
     ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
     ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
+    ...(options.resolveWorkspaceFresh === undefined
+      ? {}
+      : { resolveWorkspaceFresh: options.resolveWorkspaceFresh }),
   };
 }
 
@@ -494,6 +498,37 @@ describe("search tool routing", () => {
     );
     assert.equal(escaped["isError"], true, "scope cannot escape the target workdir workspace");
     assert.match(textOf(escaped), /Denied:/);
+  });
+
+  test("workdir resolves fresh, not from a stale cached alias", async () => {
+    // A cached alias resolution would keep pointing at the sibling after the alias is removed.
+    const textResult = fakeTextual(() => evidenceResult([]));
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    let freshCalls = 0;
+    const tool = createSearchTool(deps({
+      structural,
+      textual: textResult,
+      resolveWorkspace: async (_cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: workspaceId(), root: join(fixture.root, "other-worktrees", "sibling") },
+      }),
+      resolveWorkspaceFresh: async () => {
+        freshCalls += 1;
+        return { status: "unresolved" as const, reason: "cwd-unresolvable", detail: "symlink alias was removed" };
+      },
+    })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-stale-alias",
+      { query: "SHARED_TOKEN", mode: "text", workdir: "alias-link" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(freshCalls, 1, "explicit workdir takes the fresh resolver");
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /Error: the workspace of alias-link cannot be resolved \(cwd-unresolvable\)/);
+    assert.equal(textResult.searches.length, 0, "stale target is never searched");
+    assert.equal(structural.opens.length, 0);
   });
 
   test("an unresolvable workdir reports an explicit error without touching a provider or host search", async () => {

@@ -36,6 +36,7 @@ import {
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
+import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
 import { mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
@@ -77,6 +78,13 @@ export interface SearchToolDeps extends ExploreToolDeps {
    * The composition wires this from `tool_execution_start` events carrying `parentToolCallId`.
    */
   isNestedCall?: (toolCallId: string) => boolean;
+  /**
+   * Fresh workspace resolution for an explicit `workdir` target. The session cache keys by cwd
+   * string and can outlive a symlink alias moved or removed between calls, so an explicit workdir
+   * must resolve the current path rather than a cached answer for the alias. Absent, the ordinary
+   * resolver is used (tests and uncomposed callers).
+   */
+  resolveWorkspaceFresh?: (cwd: string) => Promise<WorkspaceResolution>;
 }
 
 export const SEARCH_TOOL_LABEL = "Search";
@@ -463,7 +471,10 @@ export function createSearchTool(
     }
     const workdir = params.workdir;
     const searchDirectory = workdir === undefined ? cwd : isAbsolute(workdir) ? workdir : resolve(cwd, workdir);
-    const resolution = await deps.resolveWorkspace(searchDirectory);
+    const resolveTarget = workdir === undefined
+      ? deps.resolveWorkspace
+      : (deps.resolveWorkspaceFresh ?? deps.resolveWorkspace);
+    const resolution = await resolveTarget(searchDirectory);
     if (resolution.status !== "resolved") {
       return {
         text: `${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,

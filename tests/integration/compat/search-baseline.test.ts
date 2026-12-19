@@ -146,6 +146,29 @@ describe("the shipped search and bash baseline on the real host", () => {
     assert.match(text(resultOf(run, "probe-search-sibling")), /other\.txt:1: OTHER_MARKER/);
   });
 
+  test("a removed workdir alias does not search its cached target", async (t) => {
+    if (requireHost(t) === undefined) return;
+    const args = { query: "NESTED_MARKER", mode: "text", workdir: "alias" };
+    const { run } = await runCase({
+      label: "removed-workdir",
+      env: SETTLED_ENV,
+      steps: [
+        { calls: [{ tool: "bash", args: { command: "ln -s sub alias" }, callId: "link" }] },
+        { calls: [{ tool: "search", args, callId: "prime" }] },
+        { calls: [{ tool: "bash", args: { command: "unlink alias" }, callId: "unlink" }] },
+        { calls: [{ tool: "search", args, callId: "after" }] },
+      ],
+    });
+    assertStarted(run);
+    assert.equal(resultOf(run, "probe-link")?.isError, false);
+    assert.match(text(resultOf(run, "probe-prime")), /nested\.txt:1: NESTED_MARKER/);
+    assert.equal(resultOf(run, "probe-unlink")?.isError, false);
+    const after = resultOf(run, "probe-after");
+    assert.equal(after?.isError, true);
+    assert.match(text(after), /^Error: .*alias/m);
+    assert.doesNotMatch(text(after), /nested\.txt:1: NESTED_MARKER/);
+  });
+
   test("beside quiet tools the gate declines bash, the host still starts, and search still registers", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;

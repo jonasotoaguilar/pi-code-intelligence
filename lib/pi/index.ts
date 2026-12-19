@@ -674,8 +674,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }
     return undefined;
   });
+  const resolveWorkspaceFresh = (cwd: string) =>
+    resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
   const workspaceCache = createWorkspaceResolutionCache({
-    resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
+    resolve: resolveWorkspaceFresh,
     invalidated: () => mutations.take(),
   });
 
@@ -974,6 +976,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         // `features.explore` opt-in above is unchanged.
         searchToolRegistered = registerSearchTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          resolveWorkspaceFresh,
           delivered: deliveredFunctions,
           isNestedCall: (id) => nestedToolCallIds.has(id),
           authorization: () => searchPlan(box.state, pi),
