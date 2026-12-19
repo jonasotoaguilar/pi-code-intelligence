@@ -20,22 +20,15 @@
  *   `bash` snippet is therefore unchanged; what changes is the declaration the model reads beside
  *   it. `contracts/TOOL_CONTRACTS.md` states that limit instead of implying otherwise.
  *
- * The `bash`, `find` and `ls` lines are unmeasured text and ship behind `features.augmentation`,
- * the arm that already annotates the native tools. With it off the arm registers no carrier of its
- * own and every hook it does reach returns none of those three, so every description they would
- * rewrite is byte-identical to the host's. The guarantee stops there, because it cannot reach a
- * tool this package owns: an owned replacement carries its own `<tools>` metadata in either arm,
- * since the arm gates a line and the registration of the fallback carrier, never a same-name
- * replacement. The `bash` line is the seam's and names no tool, so it is added whenever the arm is
- * on and `bash` is declared — there is no set it could be wrong about.
- *
- * The `edit`/`write` codemode line (S2) is not behind that arm: its only condition is that
- * `codemode` is declared in the loadout the hook sees, which is also what a late hide removes.
- * It ships under the shipped defaults because the owned `read`/`edit`/`bash` replacements already
- * carry this hook in either arm, so no fallback-carrier registration changes to deliver it. In
- * `augmented` mode with the arm off no carrier is registered at all, so no hook runs and the line
- * is simply absent there, exactly as the three lines are. No global prompt carries either line.
- * `contracts/TOOL_CONTRACTS.md` §"the loadout seam's three lines" states that split.
+ * Unmeasured text ships behind `features.augmentation`, the arm that already annotates the native
+ * tools. With it off the arm registers no carrier of its own and every hook it does reach returns no
+ * `descriptions` map, so every description this seam would rewrite is byte-identical to the host's,
+ * and a default install gains no byte from the seam. The guarantee stops there, because it cannot
+ * reach a tool this package owns: an owned replacement carries its own `<tools>` metadata in either
+ * arm, since the arm gates a line and the registration of the fallback carrier, never a same-name replacement. The `bash` line is the seam's
+ * and names no tool, so it is added whenever the arm is on and `bash` is declared — there is no set
+ * it could be wrong about. `contracts/TOOL_CONTRACTS.md` §"the loadout seam's three lines" states
+ * that split.
  *
  * The carrier is also the *last* resort. In `integration.mode: "replacement"` this package already
  * declares tools it owns (`read`, `grep`, `edit`, `bash`), and one of those carries the same hook
@@ -73,10 +66,8 @@ export interface DescriptionLoadoutCarrier {
  * `hidden` is non-empty only for the fallback carrier: a tool with a name of its own exists for this
  * hook alone, so every request leaves it out, while a tool this package actually owns (`read`,
  * `grep`, `edit`, `bash` in replacement mode) is a real declaration and stays declared. The arm is
- * read on every call, so turning `features.augmentation` off mid-session stops the three
- * augmentation lines without unregistering anything, and it hides the fallback carrier in both
- * arms. The `edit`/`write` codemode lines are not the arm's: they appear whenever `codemode` is
- * declared (see the module note), so an arm-off hook keeps exactly those and drops the other three.
+ * read on every call, so turning `features.augmentation` off mid-session stops the rewrite without
+ * unregistering anything, and it hides the fallback carrier in both arms.
  */
 function descriptionLoadoutHook(
   deps: ToolDescriptionLoadoutDeps,
@@ -84,10 +75,10 @@ function descriptionLoadoutHook(
 ): (loadout: ToolLoadout) => ToolLoadoutChanges {
   return (loadout) => {
     const carrier: ToolLoadoutChanges = hidden.length === 0 ? {} : { hiddenDeclarations: [...hidden] };
-    const all = loadoutDescriptionChanges(declaredOf(loadout));
-    const descriptions = deps.enabled()
-      ? all
-      : Object.fromEntries(Object.entries(all).filter(([name]) => name === "edit" || name === "write"));
+    if (!deps.enabled()) {
+      return carrier;
+    }
+    const descriptions = loadoutDescriptionChanges(declaredOf(loadout));
     return Object.keys(descriptions).length === 0 ? carrier : { ...carrier, descriptions };
   };
 }

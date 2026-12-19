@@ -29,13 +29,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
+import { DEFAULT_CONFIG } from "../../../contracts/config.ts";
 import {
   BASH_DESCRIPTION_LINE,
-  CODEMODE_MUTATION_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
 } from "../../../contracts/tools.ts";
-import { DEFAULT_CONFIG } from "../../../contracts/config.ts";
 import { TOOL_DESCRIPTION_CARRIER } from "../../../lib/pi/prompts/descriptions.ts";
 import { BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
 
@@ -49,7 +48,9 @@ import {
   type HostSession,
   type Scratch,
 } from "../support/host-harness.ts";
+import { META_HIDE_ENV, META_TOOL_NAME } from "../visibility/loadout-neighbor.ts";
 import type { DeclaredTool, ProbeRecord } from "../visibility/probe-extension.ts";
+import { LOADOUT_NEIGHBOR_EXTENSION } from "../visibility/support.ts";
 
 const PACKAGE_EXTENSION = fileURLToPath(new URL("../../../extensions/index.ts", import.meta.url));
 const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts", import.meta.url));
@@ -59,11 +60,6 @@ const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "search"] as cons
 
 /** The same surface with the loadout carrier admitted, which is what lets the hook run at all. */
 const SURFACE_WITH_CARRIER = [...SURFACE, TOOL_DESCRIPTION_CARRIER].join(", ");
-
-/** The surface plus native `write` and the built-in `codemode`, declared (not merely registered). */
-const SURFACE_WITH_CODEMODE = [...SURFACE, "write", "codemode"] as const;
-const CODEMODE_TOOLS = SURFACE_WITH_CODEMODE.join(", ");
-const CODEMODE_TOOLS_HIDDEN = SURFACE_WITH_CODEMODE.filter((name) => name !== "codemode").join(", ");
 
 const SKIP_HOST =
   "the pinned Pi host cannot run (`PI_SPIKE_PI_BIN` or the CLI bundle failed): the description-seam request cases skipped";
@@ -90,6 +86,7 @@ async function open(input: {
   readonly config: unknown;
   readonly tools: string;
   readonly env?: Record<string, string | undefined>;
+  readonly neighbors?: readonly string[];
 }): Promise<Run> {
   if (host === undefined) throw new Error("host case started without a host");
   const scratch = makeScratch("pi-descriptions-request-");
@@ -101,7 +98,7 @@ async function open(input: {
     host,
     scratch,
     probe: VISIBILITY_PROBE,
-    neighbors: [PACKAGE_EXTENSION],
+    neighbors: [PACKAGE_EXTENSION, ...(input.neighbors ?? [])],
     plan: { responses: [{ text: "done" }], finalText: "done" },
     planEnv: "PI_VIS_PLAN",
     outEnv: "PI_VIS_OUT",
@@ -203,6 +200,40 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
     );
   } finally {
     await run.session.close();
+  }
+});
+
+test("another loadout hook hiding codemode does not leave guidance for it on edit or write", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  const tools = `read,edit,write,${META_TOOL_NAME}`;
+  async function capture(selected: string, hide?: string): Promise<ProbeRecord> {
+    const { session } = await open({
+      config: DEFAULT_CONFIG,
+      tools: selected,
+      neighbors: [LOADOUT_NEIGHBOR_EXTENSION],
+      env: { GENTLE_PI_QUIET_TOOLS: "0", [META_HIDE_ENV]: hide },
+    });
+    try {
+      await session.prompt("say done");
+      return firstRequest(session);
+    } finally {
+      await session.close();
+    }
+  }
+
+  const omitted = await capture(tools);
+  const hidden = await capture(`${tools},codemode`, "codemode");
+  for (const request of [omitted, hidden]) {
+    assert.ok(named(request, META_TOOL_NAME), "the neighbor's loadout hook was admitted");
+    assert.equal(named(request, "codemode"), undefined, "the provider receives no codemode declaration");
+  }
+  for (const name of ["edit", "write"] as const) {
+    const control = named(omitted, name);
+    assert.ok(control, `${name} is declared in the control`);
+    assert.deepEqual(named(hidden, name), control, `${name} must not advertise hidden codemode`);
   }
 });
 
@@ -384,168 +415,5 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     }
   } finally {
     await run.session.close();
-  }
-});
-
-/* -------------------------------------------------------------------------- */
-/* the codemode line on edit/write (S2): shipped defaults, declared vs hidden */
-/* -------------------------------------------------------------------------- */
-
-test("under shipped defaults the first request carries the codemode line on edit and write only when codemode is declared", async (t) => {
-  if (host === undefined) {
-    t.skip(SKIP_HOST);
-    return;
-  }
-  // Shipped defaults verbatim: replacement read/edit/bash (owned carriers present, no fallback
-  // carrier admitted or needed) and features.augmentation false. `--tools` names codemode, so it
-  // is declared to the model, not merely registered in the host.
-  const settled = { GENTLE_PI_QUIET_TOOLS: "0" };
-  const declared = await open({ config: DEFAULT_CONFIG, tools: CODEMODE_TOOLS, env: settled });
-  let declaredRequest: ProbeRecord;
-  try {
-    await declared.session.prompt("say done");
-    declaredRequest = firstRequest(declared.session);
-  } finally {
-    await declared.session.close();
-  }
-  // Same defaults, codemode not named by the selection: hidden/absent from the declared set.
-  const hidden = await open({ config: DEFAULT_CONFIG, tools: CODEMODE_TOOLS_HIDDEN, env: settled });
-  let hiddenRequest: ProbeRecord;
-  try {
-    await hidden.session.prompt("say done");
-    hiddenRequest = firstRequest(hidden.session);
-  } finally {
-    await hidden.session.close();
-  }
-
-  assert.deepEqual(
-    [...declarations(declaredRequest).map((tool) => tool.name)].sort(),
-    [...SURFACE_WITH_CODEMODE].sort(),
-    "the defaults request declares exactly the selected surface, codemode included",
-  );
-  assert.equal(named(declaredRequest, TOOL_DESCRIPTION_CARRIER), undefined, "no fallback carrier is declared under defaults");
-  assert.equal(named(hiddenRequest, "codemode"), undefined, "codemode is absent from the hidden request");
-
-  for (const name of ["edit", "write"] as const) {
-    const hiddenDescription = named(hiddenRequest, name)?.description ?? "";
-    const declaredDescription = named(declaredRequest, name)?.description ?? "";
-    assert.ok(declaredDescription.startsWith(hiddenDescription), `${name}: the host/owned words stay an exact prefix`);
-    assert.equal(
-      declaredDescription,
-      `${hiddenDescription} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`,
-      `${name} gains exactly the codemode line when codemode is declared`,
-    );
-    assert.equal(
-      hiddenDescription.includes(CODEMODE_MUTATION_DESCRIPTION_LINE),
-      false,
-      `${name} carries no codemode line while codemode is hidden`,
-    );
-    assert.deepEqual(
-      named(declaredRequest, name)?.parameterKeys,
-      named(hiddenRequest, name)?.parameterKeys,
-      `${name} parameter schema is unchanged by the line`,
-    );
-  }
-
-  // Old augmentation-only behavior is preserved under defaults: no bash/find/ls line in either run.
-  // `bash` is the one declaration the host itself changes when codemode is declared: the built-in
-  // codemode extension's own prepareLoadout appends its script-call sentence to bash's pre-seam
-  // words (measured on 1.10.0), so the declared words grow by that host sentence — by nothing of
-  // this seam's, in either arm. `find` and `ls` are byte-identical across the two runs.
-  const bashDeclared = named(declaredRequest, "bash")?.description ?? "";
-  const bashHiddenWords = named(hiddenRequest, "bash")?.description ?? "";
-  assert.ok(bashDeclared.startsWith(bashHiddenWords), "bash keeps its arm-off words as a prefix");
-  assert.match(
-    bashDeclared.slice(bashHiddenWords.length),
-    /^\n\nCodemode: `tools\.bash\(args\)` resolves to /,
-    "the only growth is the host codemode extension's own script-call sentence",
-  );
-  for (const name of ["find", "ls"] as const) {
-    assert.equal(named(declaredRequest, name)?.description, named(hiddenRequest, name)?.description, `${name} untouched by codemode's presence`);
-  }
-  assert.equal(
-    (named(declaredRequest, "bash")?.description ?? "").includes(BASH_DESCRIPTION_LINE),
-    false,
-    "bash line stays behind the augmentation arm",
-  );
-  // Same host mechanism,tools that resolve to a structured value (`read`, and `bash` above):
-  // codemode declared grows their words by the host's script-call sentence and by nothing of
-  // this seam's. Text-resolving declarations (`grep`, `search`) stay byte-identical.
-  for (const name of ["read", "grep", "search"] as const) {
-    const declaredWords = named(declaredRequest, name)?.description ?? "";
-    const hiddenWords = named(hiddenRequest, name)?.description ?? "";
-    assert.ok(declaredWords.startsWith(hiddenWords), `${name}: arm-off words stay an exact prefix`);
-    const growth = declaredWords.slice(hiddenWords.length);
-    assert.ok(
-      growth === "" || /^\n\nCodemode: `tools\.[A-Za-z]+\(args\)` resolves to /.test(growth),
-      `${name} grows only by the host codemode sentence, never by a seam line: ${JSON.stringify(growth)}`,
-    );
-    assert.equal(declaredWords.includes(CODEMODE_MUTATION_DESCRIPTION_LINE), false, `${name} never carries the codemode line`);
-  }
-  assert.equal(
-    (declaredRequest.systemPrompt ?? "").includes(CODEMODE_MUTATION_DESCRIPTION_LINE),
-    false,
-    "the guidance lives in the declarations, never as a global prompt",
-  );
-});
-
-test("with the arm on and codemode declared, edit/write and find/ls carry their lines, codemode's own declaration is unchanged, and the host's codemode rewrite takes bash's description", async (t) => {
-  if (host === undefined) {
-    t.skip(SKIP_HOST);
-    return;
-  }
-  const settled = { GENTLE_PI_QUIET_TOOLS: "0" };
-  const armOnConfig = { ...DEFAULT_CONFIG, features: { ...DEFAULT_CONFIG.features, augmentation: true } };
-  const armOn = await open({ config: armOnConfig, tools: CODEMODE_TOOLS, env: settled });
-  let armOnRequest: ProbeRecord;
-  try {
-    await armOn.session.prompt("say done");
-    armOnRequest = firstRequest(armOn.session);
-  } finally {
-    await armOn.session.close();
-  }
-  const defaults = await open({ config: DEFAULT_CONFIG, tools: CODEMODE_TOOLS, env: settled });
-  let defaultsRequest: ProbeRecord;
-  try {
-    await defaults.session.prompt("say done");
-    defaultsRequest = firstRequest(defaults.session);
-  } finally {
-    await defaults.session.close();
-  }
-
-  // Codemode's own declaration — description and parameter schema — is the host's in both arms:
-  // this seam rewrites edit/write about codemode, never codemode itself.
-  assert.equal(named(armOnRequest, "codemode")?.description, named(defaultsRequest, "codemode")?.description, "codemode description unchanged");
-  assert.deepEqual(named(armOnRequest, "codemode")?.parameterKeys, named(defaultsRequest, "codemode")?.parameterKeys, "codemode schema unchanged");
-  assert.equal((named(armOnRequest, "codemode")?.description ?? "").includes(CODEMODE_MUTATION_DESCRIPTION_LINE), false, "codemode never carries the line");
-
-  for (const name of ["edit", "write"] as const) {
-    assert.equal(
-      named(armOnRequest, name)?.description,
-      named(defaultsRequest, name)?.description,
-      `${name} carries the same codemode line in either arm`,
-    );
-  }
-  // `bash` is the measured exception: with codemode declared, the built-in codemode extension's
-  // own prepareLoadout rewrites bash's description from its pre-seam words plus its script-call
-  // sentence, and that map entry wins over this seam's — so the augmentation line does not
-  // survive alongside codemode, in either arm (both requests above carry the host's sentence and
-  // neither carries the line). `find` and `ls` resolve to text, so no codemode entry replaces
-  // theirs and they gain their lines as before.
-  assert.equal(
-    named(armOnRequest, "bash")?.description,
-    named(defaultsRequest, "bash")?.description,
-    "bash carries the host codemode sentence in either arm, never the seam's line beside it",
-  );
-  assert.equal((named(armOnRequest, "bash")?.description ?? "").includes(BASH_DESCRIPTION_LINE), false);
-  for (const [name, line] of [
-    ["find", FIND_DESCRIPTION_LINE],
-    ["ls", LS_DESCRIPTION_LINE],
-  ] as const) {
-    assert.equal(
-      named(armOnRequest, name)?.description,
-      `${named(defaultsRequest, name)?.description ?? ""} ${line}`,
-      `${name} gains its augmentation line on top of the defaults words`,
-    );
   }
 });
