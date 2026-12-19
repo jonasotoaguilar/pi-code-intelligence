@@ -416,6 +416,23 @@ describe("search tool routing", () => {
     assert.deepEqual(hits, ["literal-spaces.txt:2:   application/json  "]);
   });
 
+  for (const [name, query, hit] of [
+    ["empty quote pair", '\"\"', 'quote-boundary.txt:2: const empty = \"\";'],
+    ["padded quoted word", '  \"refreshSession\"  ', "quote-boundary.txt:1: refreshSession"],
+    ["backtick-quoted word", "`refreshSession`", "quote-boundary.txt:1: refreshSession"],
+    ["padded backtick-quoted word", "  `refreshSession`  ", "quote-boundary.txt:1: refreshSession"],
+  ] as const) {
+    test(`${name} matches the intended literal`, async () => {
+      await fixture.write("quote-boundary.txt", 'refreshSession\nconst empty = \"\";\n');
+      const tool = createSearchTool(deps()) as unknown as Registered;
+      const out = await tool.execute(
+        "quoted-boundary", { query, scope: "quote-boundary.txt" },
+        undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(textOf(out), `[search: mode=text scope=quote-boundary.txt] literal\n${hit}`);
+    });
+  }
+
   test("an explicit scope restricts the search and is preserved in the result", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
 

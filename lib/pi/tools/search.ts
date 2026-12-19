@@ -511,14 +511,20 @@ export function createSearchTool(
     const scopedHeader =
       scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
 
-    // Strip quotes only when the input itself carries matching surrounding single or double
-    // quotes; never trim an unquoted input, whose surrounding spaces are part of the term.
+    // Strip matching surrounding single, double or backtick quotes from a trimmed copy used
+    // only for detection; never trim an unquoted input, whose surrounding spaces are part of
+    // the term. An empty inner (e.g. `""`) keeps the original value, so it searches the raw
+    // two-character literal instead of matching every line.
     const literalTerm = (value: string): string => {
+      const trimmed = value.trim();
       if (
-        value.length >= 2 &&
-        ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+        trimmed.length >= 2 &&
+        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+          (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+          (trimmed.startsWith("`") && trimmed.endsWith("`")))
       ) {
-        return value.slice(1, -1);
+        const inner = trimmed.slice(1, -1);
+        return inner.length > 0 ? inner : value;
       }
       return value;
     };
