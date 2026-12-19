@@ -25,6 +25,7 @@ import {
 } from "../intelligence/prefetch/index.ts";
 import type { RecallService } from "../context/recall/service.ts";
 import { createDeliveredFunctions } from "../context/delivered-functions.ts";
+import { createReadSnapshots } from "../context/read-snapshots.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
@@ -749,6 +750,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     policy: () => box.state.config.autotest,
   });
   const deliveredFunctions = createDeliveredFunctions();
+  const readSnapshots = createReadSnapshots();
   /** Tool call ids a nested call (codemode script) issued, tracked from the host's own events. */
   const nestedToolCallIds = new Set<string>();
   pi.on("tool_execution_start", (event: unknown) => {
@@ -885,6 +887,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         return undefined;
       }
     },
+    snapshots: readSnapshots,
   });
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: resolveAndTouch,
@@ -956,6 +959,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
+          snapshots: readSnapshots,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -998,6 +1002,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       withDescriptionLoadout(
         createEditReplacementTool({
           autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
+          snapshots: readSnapshots,
         }),
         descriptionLoadout,
       ),
@@ -1126,6 +1131,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_compact", () => {
     deliveredFunctions.clearAll();
+    readSnapshots.clearAll();
   });
 
   // A pending rewrite plan belongs to the transcript position that issued it: navigating the
@@ -1139,6 +1145,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       bashResult?.resetGuidance();
       verificationNudge.reset();
       deliveredFunctions.clearAll();
+      readSnapshots.clearAll();
       rewriteTool.clearPendingPlan();
       await releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
@@ -1302,13 +1309,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_shutdown", () =>
     serialized(async () => {
+      readSnapshots.clearAll();
       rewriteTool.clearPendingPlan();
       await releaseSession(box);
     }),
   );
 
   // An observer, not a rewriter: it records the pending invalidation and never changes a result.
-  registerMutationResultHook(pi, mutations);
+  registerMutationResultHook(pi, mutations, { snapshots: readSnapshots });
   bashResult = registerBashResultHook(pi, {
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,
