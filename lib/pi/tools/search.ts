@@ -1,11 +1,10 @@
 /**
  * The `search` tool: one bounded query interface for discovery (S2–S3, S5).
  *
- * One call routes by the query's shape when `mode` is omitted (`auto`): a bare literal is a
- * literal text search, a path or glob lists matching files, a bare identifier finds its
- * definition, and a relationship question returns verified structural evidence with source
- * ranges. An explicit `mode` exists only to disambiguate those shapes; no other argument is
- * published.
+ * One call routes by the query's shape: a quoted literal is a literal text search, a path or glob
+ * lists matching files, a bare identifier finds its definition, and a relationship question
+ * returns verified structural evidence with source ranges. No mode knob is published: scope and
+ * workdir only restrict or target the search.
  *
  * Every route first takes the composition's authorization plan exactly once — the same snapshot
  * `explore` uses — and a denial reaches neither a provider nor a host tool. Structural modes
@@ -50,19 +49,16 @@ import { sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
 /** The one name this adapter registers; the composition decides whether the arm is on. */
 export const SEARCH_TOOL_NAME = "search";
 
-/** The declared modes. `auto` is the default and the only value a caller normally omits. */
-export const SEARCH_MODES = [
-  "auto",
-  "text",
-  "path",
-  "symbol",
-  "callers",
-  "impact",
-  "flow",
-  "related",
-] as const;
-export type SearchMode = (typeof SEARCH_MODES)[number];
-export type ConcreteSearchMode = Exclude<SearchMode, "auto"> | "question";
+/** The resolved routes; `question` is only reachable from a free-form query. */
+export type ConcreteSearchMode =
+  | "text"
+  | "path"
+  | "symbol"
+  | "callers"
+  | "impact"
+  | "flow"
+  | "related"
+  | "question";
 export type StructuralSearchMode = Exclude<ConcreteSearchMode, "text" | "path">;
 
 /** The composition's deps, unchanged: the same authorization, workspace and providers `explore` takes. */
@@ -90,24 +86,24 @@ export interface SearchToolDeps extends ExploreToolDeps {
 export const SEARCH_TOOL_LABEL = "Search";
 
 /**
- * One purposeful interface (S2): the query carries the intent, `mode` only disambiguates, and
- * `scope` only restricts. The four worked examples are the routing contract, stated once here
- * where a caller decides which form to write.
+ * One purposeful interface (S2): the query carries the intent, and `scope`/`workdir` only restrict
+ * or target. The worked examples are the routing contract, stated once where a caller decides
+ * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Before chaining grep and read across files to trace callers or execution, ask search the whole question once. " +
-  "Omit `mode` (auto) and let the query shape route it: " +
+  "Ask search first with the whole question, or with the exact term, file or path, instead of chaining bash grep, rg, sed or cat. " +
+  "The query shape routes automatically: " +
   'search({query:"application/json"}) is a literal text search inside file contents; ' +
   'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
   'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
   'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end). ' +
-  "Set `mode` only when the shape is ambiguous: text (literal contents), path (files by glob or path), " +
-  "symbol (definition), callers (who calls X), impact (references to inspect for a change), flow (how execution " +
-  "reaches Y), related (definition and nearby evidence such as callers or tests). Text is literal, " +
-  "not a pattern. Results are bounded and state coverage and limits; empty means no match within " +
-  "scope/coverage, not proof of absence. Optional `workdir` targets another path or linked worktree " +
-  "(the workspace containing it is searched). When the structural index cannot answer, a structural call " +
-  "falls back to literal text or path matching and says so.";
+  "Wrap exact text in quotes when a word must match literal contents. " +
+  "One call answers one question: do not split it into many term searches; after the answer, use `read` for missing ranges only. " +
+  "If the result reports partial or missing evidence, query the named gap before claiming a complete answer. " +
+  "Results are bounded and state coverage and limits; empty means no match within scope/coverage, not proof of absence. " +
+  "Optional `scope` limits the workspace-relative search; optional `workdir` targets another path or linked worktree " +
+  "(the workspace containing it is searched). When the structural index is missing or cannot answer, a structural " +
+  "query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -115,14 +111,8 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Literal text, path/glob, identifier or relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
+        'Literal text (quote to search a word literally), path/glob, identifier or relationship question, e.g. "application/json", "\\"refreshSession\\"", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
     }),
-    mode: Type.Optional(
-      Type.Enum(SEARCH_MODES, {
-        description:
-          'Omit or "auto" to route from the query shape. text=literal contents, path=files by glob/path, symbol=definition, callers/impact/flow/related=relationship questions. Set only to disambiguate.',
-      }),
-    ),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
@@ -157,8 +147,8 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use search with a bare literal, path/glob, identifier or question; omit mode unless the shape is ambiguous.",
-  "Use read for a known range; source lines search already showed count as read. If search reports partial coverage, inspect the missing evidence before claiming a complete answer.",
+  "Ask search first with the whole question or a bare literal, path/glob or identifier; do not use bash grep, rg, sed or cat to find or read code.",
+  "After search, use read only for ranges or blocks it did not show; lines search showed in full count as read. If search reports partial coverage, query or inspect the named gap before claiming a complete answer.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -268,7 +258,7 @@ function isPathLikeOrGlob(value: string): boolean {
   return GLOB_CHARS.test(value) && !/\s/.test(value);
 }
 
-/** The route an omitted or `auto` mode takes for this query; the same rules explicit modes bypass. */
+/** The route a query's shape selects. */
 function resolveAutoMode(query: string): ConcreteSearchMode {
   if (isPathLikeOrGlob(query)) {
     return "path";
@@ -518,6 +508,11 @@ export function createSearchTool(
     const scopedHeader =
       scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
 
+    const literalTerm = (value: string): string => {
+      const literal = resolveIntent(value).literal;
+      return literal !== undefined && literal.length > 0 ? literal : value;
+    };
+
     const hostText = async (pattern: string): Promise<string> => {
       const definition = createGrepToolDefinition(workspace.root);
       const result = await definition.execute(
@@ -603,7 +598,7 @@ export function createSearchTool(
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 
     if (mode === "text") {
-      const text = await hostText(params.query);
+      const text = await hostText(literalTerm(params.query));
       return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
     }
 
@@ -727,13 +722,10 @@ export function createSearchTool(
     parameters: SearchInputSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const toolContext = ctx as ToolSessionContext | undefined;
-      const requested = params.mode;
       const mode: ConcreteSearchMode =
-        requested === undefined || requested === "auto"
-          ? params.query === undefined || params.query.trim().length === 0
-            ? "symbol"
-            : resolveAutoMode(params.query)
-          : requested;
+        params.query === undefined || params.query.trim().length === 0
+          ? "symbol"
+          : resolveAutoMode(params.query);
       if (params.query === undefined || params.query.trim().length === 0) {
         return {
           content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required` }],

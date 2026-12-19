@@ -73,19 +73,15 @@ Tool metadata is part of the model-visible prompt prefix, so declaring a paramet
 
 Strategy: new tool (`lib/pi/tools/search.ts`, `registerSearchTool(pi, deps)` with the same `ExploreToolDeps` — `resolveWorkspace`, the one-snapshot `authorization` closure and providers — as `explore`). The package registers it by default and does not alter Pi's active tool selection.
 
-**One bounded interface.** Exactly four parameters: `query` (required, 1–500 chars), `mode` (optional), `scope` (optional, workspace-relative) and `workdir` (optional, 1–500 chars). No `pattern`, `path`, `glob`, `limit` or pattern-mode knob is published. Text is literal, not a regex. `workdir` is an optional working directory resolved against the call cwd (absolute paths used as given): the workspace containing it is resolved and searched — a linked worktree resolves to its own canonical root and its own `.codegraph` binding/index, a plain directory resolves to itself — and `scope` is then validated against that resolved workspace's read root; without `workdir` the session cwd is used exactly as before.
+**One bounded interface.** Exactly three parameters: `query` (required, 1–500 chars), `scope` (optional, workspace-relative) and `workdir` (optional, 1–500 chars). No `mode`, `pattern`, `path`, `glob`, `limit` or pattern-mode knob is published: the query shape selects the route. Text is literal, not a regex; wrapping a word in matching quotes routes it to literal text matching with the quotes stripped (`"refreshSession"` searches the word literally while `refreshSession` finds its definition). `workdir` is an optional working directory resolved against the call cwd (absolute paths used as given): the workspace containing it is resolved and searched — a linked worktree resolves to its own canonical root and its own `.codegraph` binding/index, a plain directory resolves to itself — and `scope` is then validated against that resolved workspace's read root; without `workdir` the session cwd is used exactly as before.
 
-| `mode` | Route | Answer |
+| Query shape | Route | Answer |
 |---|---|---|
-| omitted / `auto` | routed from the query shape by the retrieval intent resolver plus the relationship triggers | whichever row below the shape selects |
-| `text` | the host's own grep definition, `literal: true`, limit 100 | matching lines with `path:line` |
-| `path` | the host's own find definition (limit 1000), or its ls definition for a plain directory query | matching file paths, or directory entries |
-| `symbol` | the `explore` retrieval pipeline | the verified definition range |
-| `callers` | the same pipeline with a who-calls query | verified caller relationships with source ranges |
-| `impact` | the same pipeline with a what-breaks query | blast radius: callers, dependents and affected tests |
-| `flow` | the same pipeline with a flow query | how execution reaches the named chain |
-| `related` | one retrieval budget, with caller context for a named symbol | definition and available references, callers or tests in one answer |
-| `question` (auto only) | the `explore` retrieval pipeline over the raw natural-language question | bounded hybrid evidence with coverage and limits; the header says `mode=question`, not `symbol` |
+| quoted literal, stack trace or literal-shaped text | `text` via the host's own grep definition, `literal: true`, limit 100 | matching lines with `path:line` |
+| path or glob | `path` via the host's own find definition (limit 1000), or its ls definition for a plain directory query | matching file paths, or directory entries |
+| bare identifier | `symbol` via the `explore` retrieval pipeline | the verified definition range |
+| relationship question (who calls / what breaks / flow / related triggers) | the same pipeline with the matching relationship route | verified callers, impact, flow or definition-plus-context evidence with source ranges |
+| free-form natural-language question | the `explore` retrieval pipeline over the raw question | bounded hybrid evidence with coverage and limits; the header says `mode=question`, not `symbol` |
 
 **Worked examples, verbatim from the shipped description.**
 
@@ -96,11 +92,11 @@ Strategy: new tool (`lib/pi/tools/search.ts`, `registerSearchTool(pi, deps)` wit
 
 **Result route is observable without telemetry.** The first line is `[search: mode=<mode>]` (plus `scope=<path>` when scoped, and `fallback=text|path` when a structural call fell back), and `details` is `{ mode, fallback? }`. Adoption (the tool was called) must not be read as relationship evidence: only a structural route carries verified ranges and `Caller:`/`Primary implementation:` lines. Structural results also carry the `explore` result as `structuredContent`.
 
-**Authorization and scope.** The plan is resolved exactly once per call, before the workspace; a denial reaches no provider and no host tool. `scope`, an absolute path query and a glob's literal directory prefix are validated against the canonical authorized read roots: `..`, absolute escapes and symlink escapes are refused (`Denied:`) before anything is searched. Host text/path calls run with the resolved workspace root as cwd, an explicitly validated relative `path` and the limits above; their matching, truncation and notices remain the host's. No shell is used.
+**Authorization and scope.** The plan is resolved exactly once per call, before the workspace; a denial reaches no provider and no host tool. `search` never creates a missing index: a structural call on an unindexed workspace reports a missing structural provider and falls back to literal text or path matching immediately, without paying an index build inside the tool call (unlike `explore`, whose own lazy initialization stays bounded). `scope`, an absolute path query and a glob's literal directory prefix are validated against the canonical authorized read roots: `..`, absolute escapes and symlink escapes are refused (`Denied:`) before anything is searched. Host text/path calls run with the resolved workspace root as cwd, an explicitly validated relative `path` and the limits above; their matching, truncation and notices remain the host's. No shell is used.
 
 **Fallback and empty.** When the structural provider is absent, unavailable or errors with no evidence, a structural call falls back to literal text matching (path matching for a path-like query) and states the fallback in the result and in `details.fallback`. A timeout, cancellation or scope denial is not silently retried as text. An empty text/path answer states that it is empty within scope/coverage; structural empties carry the pipeline's coverage statement. Neither claims exhaustiveness or proof of absence.
 
-**Prompt metadata.** Snippet: `Search with search: literal text, file paths, definitions, callers and impact in one call`. The description shows four routing examples and when to ask one relationship question rather than chaining searches. Guidelines: use search with a literal, path/glob, identifier or question and omit `mode` unless ambiguous; use `read` for a known range, treat source lines search already showed as read, and inspect missing evidence before claiming a complete answer when coverage is partial. No additional global playbook is injected.
+**Prompt metadata.** Snippet: `Search with search: literal text, file paths, definitions, callers and impact in one call`. The description asks for the whole question first, shows the four routing examples, states the quoted-literal rule, forbids splitting one question into many term searches and redirects bash file discovery, and requires querying missing or partial evidence before claiming completeness. Guidelines: ask search first with the whole question or a bare literal, path/glob or identifier instead of bash grep/rg/sed/cat; use `read` only for ranges or blocks search did not show, treat source lines search showed in full as read, and query or inspect named gaps when coverage is partial. No additional global playbook is injected.
 
 ### explore
 

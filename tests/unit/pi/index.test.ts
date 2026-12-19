@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
@@ -361,6 +361,37 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
+  });
+
+  test("search never spends a tool call creating a missing structural index", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-search-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const binary = join(random, "codegraph");
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nif [ "$1" = "status" ]; then\n  printf '{"initialized":false,"version":"1.6.7","projectPath":"%s","lastIndexed":null}\\n' "$3"\n  exit 0\nfi\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, "missing index falls back instead of failing the call");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^status /m, "the provider inspected the unindexed workspace");
+      assert.doesNotMatch(log, /^init /m, "search must not initialize a missing index inside the call");
+      const entries = await readdir(cwd);
+      assert.ok(!entries.includes(".codegraph"), "no index binding was created by the search call");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
   });
 
   test("an unknown host authorization denies the search backend call", async () => {

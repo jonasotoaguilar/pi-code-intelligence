@@ -564,8 +564,10 @@ function releaseSession(box: SessionBox): void {
  * can neither widen nor swap them; unknown means denied. Shared by every tool this package
  * registers, so one call cannot be authorized differently from another.
  *
- * Only direct `search` and `explore` calls allow bounded lazy index preparation. Hooks and
- * replacements read an existing index or report that it is missing.
+ * Only direct `explore` calls allow bounded lazy index preparation. `search` stays read-only: a
+ * structural query on an unindexed workspace reports a missing index and falls back to literal
+ * text/path matching instead of paying a hidden index build. Hooks and replacements read an
+ * existing index or report that it is missing.
  */
 function authorizationPlan(
   state: SessionState,
@@ -594,10 +596,10 @@ function authorizationPlan(
 }
 
 /**
- * The `search` plan: the same single read authorization as `explore`, including the same bounded
- * lazy-index preparation, but gated by search's own flag (`features.search`, on by default). A
- * host that does not report its active tools is denied by `authorizationPlan` exactly as explore
- * is; the flag check only ever denies.
+ * The `search` plan: the same single read authorization as `explore`, without lazy-index
+ * preparation, gated by search's own flag (`features.search`, on by default). A host that does
+ * not report its active tools is denied by `authorizationPlan` exactly as explore is; the flag
+ * check only ever denies.
  */
 function searchPlan(
   state: SessionState,
@@ -609,7 +611,7 @@ function searchPlan(
       denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: true });
+  return authorizationPlan(state, host, { lazyIndex: false });
 }
 
 /**

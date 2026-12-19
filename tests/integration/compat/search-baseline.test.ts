@@ -115,9 +115,9 @@ describe("the shipped search and bash baseline on the real host", () => {
         { calls: [{ tool: "bash", args: { command: "pwd", workdir: "sub" }, callId: "in-sub" }] },
         { calls: [{ tool: "bash", args: { command: "pwd" }, callId: "in-root" }] },
         { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "read" }] },
-        { calls: [{ tool: "search", args: { query: "BETA_MARKER", mode: "text" }, callId: "search" }] },
-        { calls: [{ tool: "search", args: { query: "NESTED_MARKER", mode: "text", workdir: "sub" }, callId: "search-sub" }] },
-        { calls: [{ tool: "search", args: { query: "OTHER_MARKER", mode: "text", workdir: "../other" }, callId: "search-sibling" }] },
+        { calls: [{ tool: "search", args: { query: '"BETA_MARKER"' }, callId: "search" }] },
+        { calls: [{ tool: "search", args: { query: '"NESTED_MARKER"', workdir: "sub" }, callId: "search-sub" }] },
+        { calls: [{ tool: "search", args: { query: '"OTHER_MARKER"', workdir: "../other" }, callId: "search-sibling" }] },
       ],
     });
     assertStarted(run);
@@ -148,7 +148,7 @@ describe("the shipped search and bash baseline on the real host", () => {
 
   test("a removed workdir alias does not search its cached target", async (t) => {
     if (requireHost(t) === undefined) return;
-    const args = { query: "NESTED_MARKER", mode: "text", workdir: "alias" };
+    const args = { query: '"NESTED_MARKER"', workdir: "alias" };
     const { run } = await runCase({
       label: "removed-workdir",
       env: SETTLED_ENV,

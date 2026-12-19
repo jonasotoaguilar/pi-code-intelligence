@@ -8,7 +8,6 @@ import { Value } from "typebox/value";
 
 import { ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
 import {
-  SEARCH_MODES,
   SEARCH_TOOL_NAME,
   SearchInputSchema,
   createSearchTool,
@@ -182,7 +181,7 @@ interface Details {
 }
 
 describe("search tool surface", () => {
-  test("registers one tool named search with auto as the default mode contract", () => {
+  test("registers one tool named search with a query-only routing contract", () => {
     const pi = host();
     const registered = registerSearchTool(pi as never, deps());
     assert.equal(registered.registered, true);
@@ -190,28 +189,15 @@ describe("search tool surface", () => {
     const tool = pi.tools[0];
     assert.equal(tool?.name, "search");
     assert.equal(SEARCH_TOOL_NAME, "search");
-    assert.deepEqual([...SEARCH_MODES], [
-      "auto",
-      "text",
-      "path",
-      "symbol",
-      "callers",
-      "impact",
-      "flow",
-      "related",
-    ]);
-    // One bounded query interface: query is required, mode/scope/workdir optional, nothing else.
+    // One bounded query interface: query is required, scope/workdir optional, no mode knob.
     assert.equal(Value.Check(SearchInputSchema, { query: "application/json" }), true);
-    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", mode: "auto" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", scope: "src" }), true);
     assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "../other-worktree" }), true);
     assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
     assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
-    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "bogus" }), false);
-    for (const mode of SEARCH_MODES) {
-      assert.equal(Value.Check(SearchInputSchema, { query: "x", mode }), true, `${mode} validates`);
-    }
-    for (const extra of ["pattern", "path", "glob", "limit", "depth", "literal"]) {
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode is not published");
+    for (const extra of ["mode", "pattern", "path", "glob", "limit", "depth", "literal"]) {
       assert.equal(
         Value.Check(SearchInputSchema, { query: "x", [extra]: "y" }),
         false,
@@ -234,7 +220,9 @@ describe("search tool surface", () => {
     assert.match(description, /literal/i, "the literal example is named literal");
     assert.match(description, /definition/i, "the identifier example is named a definition");
     assert.match(description, /callers/i, "the question example is named callers");
-    assert.match(description, /auto/i, "omitted mode defaults to auto");
+    assert.match(description, /routes automatically/i, "the query shape selects the route");
+    assert.match(description, /whole question/i, "the workflow asks the whole question first");
+    assert.match(description, /quotes/i, "exact word text is quoted");
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
 
     const snippet = tool.promptSnippet ?? "";
@@ -353,14 +341,14 @@ describe("search tool routing", () => {
     assert.equal(outcome["isError"], undefined);
   });
 
-  test("related mode returns definition and callers under one retrieval budget", async () => {
+  test("a related query returns definition and callers under one retrieval budget", async () => {
     const structural = fakeStructural({
       search: () => evidenceResult([refreshDefinition()]),
       relationships: () => evidenceResult([refreshCaller()]),
     });
     const tool = createSearchTool(deps({ structural })) as unknown as Registered;
     const outcome = await tool.execute(
-      "call-related", { query: "refreshSession", mode: "related" }, undefined, undefined, toolContext(fixture.root),
+      "call-related", { query: "related context for refreshSession" }, undefined, undefined, toolContext(fixture.root),
     );
     assert.match(textOf(outcome), /^\[search: mode=related\]/m);
     assert.match(textOf(outcome), /src\/session\.ts:10-12/);
@@ -385,21 +373,22 @@ describe("search tool routing", () => {
     assert.notEqual(outcome["isError"], true);
   });
 
-  test("an explicit mode disambiguates a query whose shape routes elsewhere", async () => {
+  test("a quoted word routes to literal text and strips the quotes", async () => {
     const structural = fakeStructural({ search: () => evidenceResult([]) });
     const tool = createSearchTool(deps({ structural })) as unknown as Registered;
 
     const asText = await tool.execute(
       "call-1",
-      { query: "refreshSession", mode: "text" },
+      { query: '"refreshSession"' },
       undefined,
       undefined,
       toolContext(fixture.root),
     );
-    assert.match(textOf(asText), /^\[search: mode=text\b/m);
-    assert.match(textOf(asText), /refreshSession/, "literal text matches are returned");
+    const text = textOf(asText);
+    assert.match(text, /^\[search: mode=text\b/m);
+    assert.match(text, /src\/session\.ts:\d+:.*refreshSession/, "literal text matches are returned for the unquoted word");
     assert.equal((asText["details"] as Details).mode, "text");
-    assert.equal(structural.searches.length, 0, "explicit text never reaches the structural provider");
+    assert.equal(structural.searches.length, 0, "quoted literal text never reaches the structural provider");
   });
 
   test("an explicit scope restricts the search and is preserved in the result", async () => {
@@ -430,9 +419,9 @@ describe("search tool routing", () => {
 
   test("native text delegation preserves a scope beginning with @", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
-    for (const [query, mode] of [["application/json", "text"], ["*.txt", "path"]] as const) {
+    for (const query of ["application/json", "*.txt"] as const) {
       const outcome = await tool.execute(
-        "call-scope", { query, mode, scope: "@policy" }, undefined, undefined, toolContext(fixture.root),
+        "call-scope", { query, scope: "@policy" }, undefined, undefined, toolContext(fixture.root),
       );
       assert.match(textOf(outcome), /^\[search: mode=(text|path) scope=@policy\]/m);
       assert.match(textOf(outcome), /\ninside\.txt\b/);
@@ -468,7 +457,7 @@ describe("search tool routing", () => {
 
     const relative = await tool.execute(
       "call-relative-workdir",
-      { query: "WORKDIR_MARKER", mode: "text", workdir: "worktrees/wt" },
+      { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt" },
       undefined,
       undefined,
       toolContext(fixture.root),
@@ -480,7 +469,7 @@ describe("search tool routing", () => {
 
     const absolute = await tool.execute(
       "call-absolute-workdir",
-      { query: "WORKDIR_MARKER", mode: "text", workdir: targetRoot },
+      { query: '"WORKDIR_MARKER"', workdir: targetRoot },
       undefined,
       undefined,
       toolContext(fixture.root),
@@ -491,7 +480,7 @@ describe("search tool routing", () => {
 
     const escaped = await tool.execute(
       "call-workdir-escaped-scope",
-      { query: "WORKDIR_MARKER", mode: "text", workdir: "worktrees/wt", scope: "../.." },
+      { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt", scope: "../.." },
       undefined,
       undefined,
       toolContext(fixture.root),
@@ -519,7 +508,7 @@ describe("search tool routing", () => {
     })) as unknown as Registered;
     const outcome = await tool.execute(
       "call-stale-alias",
-      { query: "SHARED_TOKEN", mode: "text", workdir: "alias-link" },
+      { query: '"SHARED_TOKEN"', workdir: "alias-link" },
       undefined,
       undefined,
       toolContext(fixture.root),
@@ -598,14 +587,6 @@ describe("search tool routing", () => {
     );
     assert.match(textOf(scoped), /^\[search: mode=symbol scope=src\] fallback=text/m);
     assert.match(textOf(scoped), /no match within scope\/coverage; empty is not proof of absence/);
-
-    const path = await tool.execute(
-      "call-empty-path", { query: "*.missing", mode: "symbol", scope: "src" },
-      undefined, undefined, toolContext(fixture.root),
-    );
-    assert.equal(path["isError"], undefined);
-    assert.match(textOf(path), /^\[search: mode=symbol scope=src\] fallback=path/m);
-    assert.match(textOf(path), /no match within scope\/coverage; empty is not proof of absence/);
   });
 });
 
@@ -786,7 +767,7 @@ describe("search tool authorization and scope safety", () => {
     for (const query of ["../*.txt", join(outsideDir, "*.txt")]) {
       const outcome = await tool.execute(
         "call-1",
-        { query, mode: "path" },
+        { query },
         undefined,
         undefined,
         toolContext(fixture.root),
