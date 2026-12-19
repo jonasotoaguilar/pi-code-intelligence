@@ -1,0 +1,9 @@
+{"type":"session","id":"synthetic-batch-boundary","timestamp":"2026-01-04T01:00:00.000Z","cwd":"/home/example/batch-repo"}
+{"type":"message","id":"u1","timestamp":"2026-01-04T01:00:01.000Z","message":{"role":"user","content":"[SYNTHETIC PROMPT]"}}
+{"type":"message","id":"a1","timestamp":"2026-01-04T01:00:02.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"b-edit-1","name":"edit","arguments":{"path":"src/a.ts","edits":[]}}]}}
+{"type":"message","id":"r1","timestamp":"2026-01-04T01:00:02.100Z","message":{"role":"toolResult","toolCallId":"b-edit-1","toolName":"edit","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"u2","timestamp":"2026-01-04T01:00:03.000Z","message":{"role":"user","content":"[SYNTHETIC FOLLOWUP]"}}
+{"type":"message","id":"a2","timestamp":"2026-01-04T01:00:04.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"b-edit-2","name":"edit","arguments":{"path":"src/b.ts","edits":[]}}]}}
+{"type":"message","id":"r2","timestamp":"2026-01-04T01:00:04.100Z","message":{"role":"toolResult","toolCallId":"b-edit-2","toolName":"edit","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"a3","timestamp":"2026-01-04T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"b-edit-3","name":"write","arguments":{"path":"src/c.ts","content":"x"}}]}}
+{"type":"message","id":"r3","timestamp":"2026-01-04T01:00:05.100Z","message":{"role":"toolResult","toolCallId":"b-edit-3","toolName":"write","content":[{"type":"text","text":"ok"}]}}

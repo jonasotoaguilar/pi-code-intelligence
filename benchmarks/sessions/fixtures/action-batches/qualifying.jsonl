@@ -1,0 +1,8 @@
+{"type":"session","id":"synthetic-batch-qualifying","timestamp":"2026-01-04T00:00:00.000Z","cwd":"/home/example/batch-repo"}
+{"type":"message","id":"u1","timestamp":"2026-01-04T00:00:01.000Z","message":{"role":"user","content":"[SYNTHETIC PROMPT]","timestamp":1767312001000}}
+{"type":"message","id":"a1","timestamp":"2026-01-04T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"q-edit-1","name":"edit","arguments":{"path":"src/a.ts","edits":[]}}]}}
+{"type":"message","id":"r1","timestamp":"2026-01-04T00:00:02.100Z","message":{"role":"toolResult","toolCallId":"q-edit-1","toolName":"edit","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"a2","timestamp":"2026-01-04T00:00:03.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"q-edit-2","name":"write","arguments":{"path":"src/b.ts","content":"x"}}]}}
+{"type":"message","id":"r2","timestamp":"2026-01-04T00:00:03.100Z","message":{"role":"toolResult","toolCallId":"q-edit-2","toolName":"write","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"a3","timestamp":"2026-01-04T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"q-edit-3","name":"edit","arguments":{"path":"src/c.ts","edits":[]}}]}}
+{"type":"message","id":"r3","timestamp":"2026-01-04T00:00:04.100Z","message":{"role":"toolResult","toolCallId":"q-edit-3","toolName":"edit","content":[{"type":"text","text":"ok"}]}}
