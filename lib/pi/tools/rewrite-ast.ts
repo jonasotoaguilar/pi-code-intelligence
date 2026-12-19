@@ -1100,52 +1100,169 @@ function expressionStatementEndsByStart(root: AstNodeLike): Map<number, number[]
   return byStart;
 }
 
+/** End index just past a quoted literal starting at `start`, or -1 when unterminated. */
+function skipQuotedLiteral(text: string, start: number, quote: string): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index] as string;
+    if (char === "\\") {
+      index += 2;
+      continue;
+    }
+    if (char === quote) return index + 1;
+    if (char === "\n") return -1;
+    index += 1;
+  }
+  return -1;
+}
+
+/** End index just past a C++ raw string at `start` (`R"delim(...)delim"`), or -1. */
+function skipRawStringLiteral(text: string, start: number): number {
+  const open = text.indexOf("(", start + 2);
+  if (open === -1 || open - (start + 2) > 16) return -1;
+  const delim = text.slice(start + 2, open);
+  if (/[\s)"\\]/.test(delim)) return -1;
+  const close = `)${delim}"`;
+  const end = text.indexOf(close, open + 1);
+  return end === -1 ? -1 : end + close.length;
+}
+
 /**
- * The last significant character a replacement renders for one match, computed from
- * template literal segments and capture ranges alone (no rendered string is built):
- * literal segments are scanned from the end, and a trailing segment that is only
- * whitespace falls back to the capture before it. `undefined` when the render is empty.
+ * The last real code token of one template literal segment: forward-lexes the segment
+ * (whitespace and line/block comments are trivia, quoted and raw-string literals are
+ * single tokens, an apostrophe between digits is a digit separator) and reports the offset just
+ * past that token plus its final character. `undefined` when the segment is all trivia.
+ * An unterminated quote/comment ends the scan — within one segment that means the rest is
+ * literal/comment text, not code this segment can claim.
  */
-function renderedLastChar(
+function scanLiteralTail(text: string): { readonly codeEnd: number; readonly codeChar: string } | undefined {
+  const isDigit = (char: string | undefined): boolean => char !== undefined && char >= "0" && char <= "9";
+  let codeEnd = -1;
+  let codeChar = "";
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index] as string;
+    if (char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f" || char === "\v") {
+      index += 1;
+      continue;
+    }
+    if (char === "/" && text[index + 1] === "/") {
+      const newline = text.indexOf("\n", index + 2);
+      index = newline === -1 ? text.length : newline;
+      continue;
+    }
+    if (char === "/" && text[index + 1] === "*") {
+      const end = text.indexOf("*/", index + 2);
+      if (end === -1) break;
+      index = end + 2;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      if (char === "'" && isDigit(text[index - 1]) && isDigit(text[index + 1])) {
+        codeEnd = index + 1;
+        codeChar = char;
+        index += 1;
+        continue;
+      }
+      const end = skipQuotedLiteral(text, index, char);
+      if (end === -1) break;
+      codeEnd = end;
+      codeChar = char;
+      index = end;
+      continue;
+    }
+    if (char === "R" && text[index + 1] === '"' && !/[A-Za-z0-9_$µ_]/.test(text[index - 1] ?? "")) {
+      const end = skipRawStringLiteral(text, index);
+      if (end !== -1) {
+        codeEnd = end;
+        codeChar = '"';
+        index = end;
+        continue;
+      }
+    }
+    codeEnd = index + 1;
+    codeChar = char;
+    index += 1;
+  }
+  return codeEnd === -1 ? undefined : { codeEnd, codeChar };
+}
+
+/**
+ * Statement-mode terminator decision for one match, computed from template literal
+ * segments and capture ranges alone (no rendered string is built): walk the rendered
+ * segments from the end, skipping trailing whitespace/comments (and segments that are
+ * only those), until the last real code token — a `;` there means the render is already
+ * terminated. Reports whether a terminator is owed and the rendered offset just past
+ * that token, where it belongs: immediately after the token, before any trailing
+ * comments or newlines. `undefined` when the render has no code token at all (empty /
+ * deletion), which owes nothing.
+ */
+function renderedTerminatorInfo(
   match: AstNodeLike,
   normalizedSource: string,
   replacement: string,
   refs: readonly AstCaptureRef[],
-): string | undefined {
-  const literalEnding = (text: string): string | undefined => {
-    const trimmed = text.trimEnd();
-    return trimmed === "" ? undefined : (trimmed[trimmed.length - 1] as string);
+): { readonly needsTerminator: boolean; readonly insertOffset: number } | undefined {
+  type Segment =
+    | { readonly kind: "literal"; readonly start: number; readonly text: string }
+    | { readonly kind: "capture"; readonly start: number; readonly length: number; readonly codeChar: string | undefined };
+  const segments: Segment[] = [];
+  let offset = 0;
+  let position = 0;
+  const pushLiteral = (text: string): void => {
+    segments.push({ kind: "literal", start: offset, text });
+    offset += text.length;
   };
-  const suffix = literalEnding(replacement.slice(refs.length === 0 ? 0 : (refs[refs.length - 1] as AstCaptureRef).end));
-  if (suffix !== undefined) return suffix;
-  for (let index = refs.length - 1; index >= 0; index -= 1) {
-    const ref = refs[index] as AstCaptureRef;
+  for (const ref of refs) {
+    pushLiteral(replacement.slice(position, ref.start));
     if (ref.kind === "single") {
       const capture = match.getMatch(ref.name);
-      if (capture !== null) {
-        const range = capture.range();
-        if (range.end.index > range.start.index) return normalizedSource[range.end.index - 1];
-      }
+      const range = capture?.range();
+      const length = range === undefined ? 0 : range.end.index - range.start.index;
+      segments.push({
+        kind: "capture",
+        start: offset,
+        length,
+        codeChar: range === undefined || length === 0 ? undefined : normalizedSource[range.end.index - 1],
+      });
+      offset += length;
     } else {
       const captures = match.getMultipleMatches(ref.name);
+      const first = captures[0];
       const last = captures[captures.length - 1];
-      if (last !== undefined) {
-        const range = last.range();
-        if (range.end.index > range.start.index) return normalizedSource[range.end.index - 1];
-      }
+      const length =
+        first === undefined || last === undefined ? 0 : last.range().end.index - first.range().start.index;
+      segments.push({
+        kind: "capture",
+        start: offset,
+        length,
+        codeChar: length === 0 ? undefined : normalizedSource[(last as AstNodeLike).range().end.index - 1],
+      });
+      offset += length;
     }
-    const beforeStart = index === 0 ? 0 : (refs[index - 1] as AstCaptureRef).end;
-    const before = literalEnding(replacement.slice(beforeStart, ref.start));
-    if (before !== undefined) return before;
+    position = ref.end;
+  }
+  pushLiteral(replacement.slice(position));
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index] as Segment;
+    let found: { readonly codeChar: string; readonly insertOffset: number } | undefined;
+    if (segment.kind === "literal") {
+      const tail = scanLiteralTail(segment.text);
+      if (tail !== undefined) found = { codeChar: tail.codeChar, insertOffset: segment.start + tail.codeEnd };
+    } else if (segment.codeChar !== undefined) {
+      found = { codeChar: segment.codeChar, insertOffset: segment.start + segment.length };
+    }
+    if (found !== undefined) {
+      return { needsTerminator: found.codeChar !== ";", insertOffset: found.insertOffset };
+    }
   }
   return undefined;
 }
 
-/** Inserts the owned statement terminator before any trailing whitespace of a render. */
-function withStatementTerminator(rendered: string): string {
-  const cut = rendered.trimEnd().length;
-  if (cut === 0) return rendered;
-  return rendered.slice(0, cut) + ";" + rendered.slice(cut);
+/** Inserts the owned statement terminator at `offset` in a rendered replacement. */
+function insertStatementTerminator(rendered: string, offset: number): string {
+  const at = Math.max(0, Math.min(offset, rendered.length));
+  return rendered.slice(0, at) + ";" + rendered.slice(at);
 }
 
 /**
@@ -1241,17 +1358,20 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
     );
     // Statement mode (B4): the span owns the source `;`, so a replacement rendered
     // without its own terminator regains exactly one (an empty render — deletion —
-    // stays empty, and a render already ending in `;` keeps its single terminator).
-    // The decision is arithmetic (last rendered character), so bound accounting below
+    // stays empty, and a render whose last code token is already `;` — trailing
+    // comments do not count — keeps its single terminator). The decision and insertion
+    // offset are arithmetic (last code token of the segments), so bound accounting below
     // stays exact without building the string.
-    const lastChar = statementScoped
-      ? renderedLastChar(entry.node, normalizedSource, replacement, replacementRefs)
+    const terminatorInfo = statementScoped
+      ? renderedTerminatorInfo(entry.node, normalizedSource, replacement, replacementRefs)
       : undefined;
-    const needsTerminator = lastChar !== undefined && lastChar !== ";";
+    const needsTerminator = terminatorInfo?.needsTerminator ?? false;
     const effectiveLength = metrics.length + (needsTerminator ? 1 : 0);
     const buildRendered = (): string => {
       const text = renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
-      return needsTerminator ? withStatementTerminator(text) : text;
+      return needsTerminator
+        ? insertStatementTerminator(text, terminatorInfo?.insertOffset ?? text.length)
+        : text;
     };
     // Built only when retained below, or now for the equal-length no-op comparison.
     let rendered: string | undefined;
@@ -1297,7 +1417,10 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       // A prefix render that reached the whole (unterminated) render still owes the
       // owned terminator; a truncated prefix does not reach it.
       if (rendered === undefined && needsTerminator && effectiveLength <= REWRITE_PREVIEW_MAX_PREVIEW_CHARS) {
-        sampleReplacement = withStatementTerminator(sampleReplacement);
+        sampleReplacement = insertStatementTerminator(
+          sampleReplacement,
+          terminatorInfo?.insertOffset ?? sampleReplacement.length,
+        );
       }
       sampleSpans.push({ start: entry.start, end: entry.end, replacement: sampleReplacement });
       sampleLowerBound += gap + effectiveLength;

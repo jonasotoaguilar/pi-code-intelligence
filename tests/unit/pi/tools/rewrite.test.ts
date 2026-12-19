@@ -1123,4 +1123,49 @@ describe("rewrite preview: verifier regressions B1-B4 (literal $, MISSING recove
     assert.equal(bare.targets[0]?.afterPreview, 'auto &f() { return std::cerr << "nested"; }\n');
     assert.equal(readFileSync(join(root, "src/mixed.cpp"), "utf8"), mixed);
   });
+
+  test("B4-comments: statement terminator placement is comment/trivia-aware (verifier cases)", async () => {
+    const root = scratchRoot();
+    const single = 'int main() { std::cout << "hi"; }\n';
+    const multi = 'int main() {\n  std::cout << "hi";\n}\n';
+    // Verifier case 1: replacement already terminated before a trailing block comment —
+    // no extra `;` may be appended after the comment.
+    write(root, "src/case1.cpp", single);
+    const case1 = await previewOf(root, "src/case1.cpp", "std::cout << $A;", "std::cerr << $A; /* note */");
+    assert.equal(case1.targets[0]?.occurrences, 1);
+    assert.equal(case1.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; /* note */ }\n');
+    // Verifier case 2: unterminated replacement ending in a line comment — the owned `;`
+    // goes immediately after the last code token, before the comment, and the template's
+    // trailing newline is preserved exactly (hence the blank line before `}`).
+    write(root, "src/case2.cpp", multi);
+    const case2 = await previewOf(root, "src/case2.cpp", "std::cout << $A;", "std::cerr << $A // note\n");
+    assert.equal(case2.targets[0]?.occurrences, 1);
+    assert.equal(case2.targets[0]?.afterPreview, 'int main() {\n  std::cerr << "hi"; // note\n\n}\n');
+  });
+
+  test("B4-comments: trailing trivia variants place (or omit) exactly one terminator", async () => {
+    const root = scratchRoot();
+    const single = 'int main() { std::cout << "hi"; }\n';
+    const multi = 'int main() {\n  std::cout << "hi";\n}\n';
+    const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+      // label, source, replacement, expected afterPreview
+      ["block comment, no semi", single, "std::cerr << $A /* note */", 'int main() { std::cerr << "hi"; /* note */ }\n'],
+      ["line comment with semi", multi, "std::cerr << $A; // note\n", 'int main() {\n  std::cerr << "hi"; // note\n\n}\n'],
+      ["trailing whitespace with semi", single, "std::cerr << $A;   ", 'int main() { std::cerr << "hi";    }\n'],
+      ["trailing whitespace, no semi", single, "std::cerr << $A  ", 'int main() { std::cerr << "hi";   }\n'],
+      ["multiple block comments with semi", single, "std::cerr << $A; /* one */ /* two */", 'int main() { std::cerr << "hi"; /* one */ /* two */ }\n'],
+      ["multiple trailing comments, no semi", multi, "std::cerr << $A /* one */ // two\n", 'int main() {\n  std::cerr << "hi"; /* one */ // two\n\n}\n'],
+      ["semicolon inside block comment is not a terminator", single, "std::cerr << $A /* ; */", 'int main() { std::cerr << "hi"; /* ; */ }\n'],
+      ["multi-line replacement, semi on its own line", single, "std::cerr << $A\n; /* note */", 'int main() { std::cerr << "hi"\n; /* note */ }\n'],
+      ["multi-line replacement, line comment, no semi", multi, "std::cerr\n  << $A // note\n", 'int main() {\n  std::cerr\n  << "hi"; // note\n\n}\n'],
+      ["comment markers inside a string are code", single, 'std::cerr << $A << "// x"', 'int main() { std::cerr << "hi" << "// x"; }\n'],
+    ];
+    for (const [label, source, replacement, expected] of cases) {
+      write(root, "src/case.cpp", source);
+      const details = await previewOf(root, "src/case.cpp", "std::cout << $A;", replacement);
+      assert.equal(details.targets[0]?.occurrences, 1, label);
+      assert.equal(details.targets[0]?.afterPreview, expected, label);
+      assert.equal(readFileSync(join(root, "src/case.cpp"), "utf8"), source, label);
+    }
+  });
 });
