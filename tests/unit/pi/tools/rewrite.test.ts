@@ -929,14 +929,65 @@ describe("rewrite preview: verifier regressions B1-B4 (literal $, MISSING recove
     assert.equal(mixed.targets[0]?.occurrences, 1);
   });
 
-  test("B4: cpp std::cout << $A; pattern matches (never a complete zero-match preview)", async () => {
+  test("B4: cpp std::cout pattern spans include/exclude the semicolon exactly as written", async () => {
     const root = scratchRoot();
     const source = 'int main() { std::cout << "hi"; }\n';
     write(root, "src/main.cpp", source);
-    const details = await previewOf(root, "src/main.cpp", "std::cout << $A;", "std::cerr << $A");
-    assert.equal(details.targets[0]?.occurrences, 1);
-    assert.equal(details.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    // Pattern WITH semicolon: span includes it, replacement WITH semicolon -> exactly one.
+    const semi = await previewOf(root, "src/main.cpp", "std::cout << $A;", "std::cerr << $A;");
+    assert.equal(semi.targets[0]?.occurrences, 1);
+    assert.equal(semi.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    // Pattern WITHOUT semicolon: expression span, source semicolon preserved exactly.
+    const bare = await previewOf(root, "src/main.cpp", "std::cout << $A", "std::cerr << $A");
+    assert.equal(bare.targets[0]?.occurrences, 1);
+    assert.equal(bare.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
     assert.equal(readFileSync(join(root, "src/main.cpp"), "utf8"), source);
+  });
+
+  test("B1-residual: python cost $HOME and go fmt.Println($5) literal patterns match exactly", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.py", 'print("cost $HOME")\nprint("other")\n');
+    const py = await previewOf(root, "src/a.py", 'print("cost $HOME")', 'write("cost $HOME")');
+    assert.equal(py.targets[0]?.occurrences, 1);
+    assert.equal(py.targets[0]?.afterPreview, 'write("cost $HOME")\nprint("other")\n');
+    write(root, "src/b.go", 'package main\nfunc main() { fmt.Println("$5") }\n');
+    const go = await previewOf(root, "src/b.go", 'fmt.Println("$5")', 'logCall("$5")');
+    assert.equal(go.targets[0]?.occurrences, 1);
+    assert.equal(go.targets[0]?.afterPreview, 'package main\nfunc main() { logCall("$5") }\n');
+    write(root, "src/c.go", 'package main\nfunc main() { fmt.Println("hi") }\n');
+    const goCapture = await previewOf(root, "src/c.go", "fmt.Println($A)", "logCall($A)");
+    assert.equal(goCapture.targets[0]?.occurrences, 1);
+    assert.equal(goCapture.targets[0]?.afterPreview, 'package main\nfunc main() { logCall("hi") }\n');
+  });
+
+  test("B2-residual: incomplete ruby def pattern and replacement refuse as malformed; valid ruby method still matches", async () => {
+    const root = scratchRoot();
+    const source = 'def greet()\n  puts "hi"\nend\n';
+    write(root, "src/a.rb", source);
+    assert.match(
+      await rejection(harness(root), { scope: "src/a.rb", pattern: "def $F()", replacement: "def $F()" }, root),
+      /malformed|pattern|replacement/i,
+    );
+    assert.match(
+      await rejection(harness(root), { scope: "src/a.rb", pattern: "def $F()\n  puts $A\nend", replacement: "def $F()" }, root),
+      /malformed|replacement/i,
+    );
+    const valid = await previewOf(root, "src/a.rb", "def $F()\n  puts $A\nend", "def $F()\n  warn $A\nend");
+    assert.equal(valid.targets[0]?.occurrences, 1);
+    assert.equal(valid.targets[0]?.afterPreview, 'def greet()\n  warn "hi"\nend\n');
+    assert.equal(readFileSync(join(root, "src/a.rb"), "utf8"), source);
+  });
+
+  test("B2-residual: empty source files are valid no-match siblings, never a MISSING-root abort", async () => {
+    const root = scratchRoot();
+    for (const name of ["empty.py", "empty.ts", "empty.cpp", "empty.rs", "empty.go", "empty.sh", "empty.lua", "empty.rb", "empty.yaml", "empty.json"]) {
+      write(root, `src/${name}`, "");
+    }
+    write(root, "src/ws.py", "  \n\n");
+    write(root, "src/entry.py", "print(1)\n");
+    const details = await previewOf(root, "src", "print($A)", "write($A)");
+    assert.equal(details.complete, true);
+    assert.deepEqual(details.targets.map((t) => t.path), ["src/entry.py"]);
   });
 
   test("B2: malformed JSON/C/C++/Rust/Ruby/Lua/Java/Python patterns and replacements refuse, bytes unchanged", async () => {

@@ -63,7 +63,7 @@ import {
   ALL_AST_GRAMMARS,
   astGrammarForPath,
   availableAstGrammars,
-  compileAstPatternForGrammar,
+  compileAstPattern,
   ensureAstLanguage,
   findAstSpans,
   loadDefaultAstGrepBackend,
@@ -73,6 +73,7 @@ import {
   REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE,
   type AstBackendLoader,
   type AstCaptureRef,
+  type AstCompiledPattern,
   type AstGrepBackend,
   type AstGrammarId,
 } from "./rewrite-ast.ts";
@@ -359,7 +360,7 @@ interface AstPreviewState {
   readonly backend: AstGrepBackend;
   readonly pattern: string;
   readonly replacement: string;
-  readonly compiledByGrammar: Map<AstGrammarId, unknown>;
+  readonly compiledByGrammar: Map<AstGrammarId, AstCompiledPattern>;
   readonly refsByGrammar: Map<AstGrammarId, readonly AstCaptureRef[]>;
   /** Grammars already confirmed available through the backend's capability hook this preview. */
   readonly ensuredGrammars: Set<AstGrammarId>;
@@ -448,6 +449,10 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
   const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
   const content = bom === "" ? raw : raw.slice(1);
   if (state.ast !== undefined) {
+    // An empty/whitespace-only file contains no code node in any grammar, so it can neither
+    // match nor meaningfully validate the pair; skipping it here keeps an empty sibling
+    // (e.g. an empty .json beside python targets) from aborting the whole preview.
+    if (content.trim() === "") return;
     const grammar = astGrammarForPath(repoPath) as AstGrammarId;
     const ast = state.ast;
     // A grammar that is registered by extension but whose package/backend is unavailable
@@ -464,10 +469,10 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
       validateAstPattern(ast.backend, ast.pattern, ast.replacement, [grammar]);
       ast.validatedGrammars.add(grammar);
     }
-    let config = ast.compiledByGrammar.get(grammar);
-    if (config === undefined) {
-      config = compileAstPatternForGrammar(ast.backend, grammar, ast.pattern);
-      ast.compiledByGrammar.set(grammar, config);
+    let compiled = ast.compiledByGrammar.get(grammar);
+    if (compiled === undefined) {
+      compiled = compileAstPattern(ast.backend, grammar, ast.pattern);
+      ast.compiledByGrammar.set(grammar, compiled);
     }
     let refs = ast.refsByGrammar.get(grammar);
     if (refs === undefined) {
@@ -482,7 +487,9 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
     const scan = findAstSpans({
       backend: ast.backend,
       grammar,
-      patternConfig: config,
+      patternConfig: compiled.config,
+      literalGuards: compiled.literalGuards,
+      extendMatchEndToSemicolon: compiled.extendMatchToSemicolon,
       replacement: ast.replacement,
       replacementRefs: refs,
       normalizedSource: normalizeToLF(content),

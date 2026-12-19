@@ -56,7 +56,7 @@ import {
 } from "./literal-replacements.ts";
 import {
   astGrammarForPath,
-  compileAstPatternForGrammar,
+  compileAstPattern,
   ensureAstLanguage,
   findAstSpans,
   loadDefaultAstGrepBackend,
@@ -66,6 +66,7 @@ import {
   REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE,
   type AstBackendLoader,
   type AstCaptureRef,
+  type AstCompiledPattern,
   type AstGrepBackend,
   type AstGrammarId,
   type AstSpanMatch,
@@ -403,7 +404,7 @@ async function preflightPlan(
   const normalizedNew = plan.form === "ast" ? "" : normalizeToLF(plan.newText);
   const normalizedPattern = plan.form === "ast" ? normalizeToLF(plan.pattern) : "";
   const normalizedReplacement = plan.form === "ast" ? normalizeToLF(plan.replacement) : "";
-  const compiledByGrammar = new Map<AstGrammarId, unknown>();
+  const compiledByGrammar = new Map<AstGrammarId, AstCompiledPattern>();
   const refsByGrammar = new Map<AstGrammarId, readonly AstCaptureRef[]>();
   const budget = createBoundedReadBudget({
     maxFiles: REWRITE_PREVIEW_MAX_SCANNED_FILES,
@@ -444,10 +445,10 @@ async function preflightPlan(
     if (plan.form === "ast") {
       const backend = astBackend as AstGrepBackend;
       const grammar = astGrammarForPath(target.path) as AstGrammarId;
-      let config = compiledByGrammar.get(grammar);
-      if (config === undefined) {
-        config = compileAstPatternForGrammar(backend, grammar, normalizedPattern);
-        compiledByGrammar.set(grammar, config);
+      let compiled = compiledByGrammar.get(grammar);
+      if (compiled === undefined) {
+        compiled = compileAstPattern(backend, grammar, normalizedPattern);
+        compiledByGrammar.set(grammar, compiled);
       }
       let refs = refsByGrammar.get(grammar);
       if (refs === undefined) {
@@ -457,7 +458,9 @@ async function preflightPlan(
       const scan = findAstSpans({
         backend,
         grammar,
-        patternConfig: config,
+        patternConfig: compiled.config,
+        literalGuards: compiled.literalGuards,
+        extendMatchEndToSemicolon: compiled.extendMatchToSemicolon,
         replacement: normalizedReplacement,
         replacementRefs: refs,
         normalizedSource: normalizeToLF(content),

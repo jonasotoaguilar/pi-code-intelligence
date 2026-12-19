@@ -272,23 +272,47 @@ export function astSourceForGrammar(grammar: AstGrammarId, source: string): stri
   return applyTokenRewrite(source, expando, scanMetaTokens(source, []));
 }
 
+/**
+ * One literal string-content guard: a pattern string fragment containing literal `$NAME`
+ * text (e.g. python `"cost $HOME"`) is compiled as a whole-fragment capture `capture`, and
+ * a match is kept only when that capture's text equals `expected` exactly. ast-grep treats
+ * `$NAME` inside a partial string fragment as a (broken) meta reference in the dynamic
+ * grammars — probed: python `print("cost $HOME")` matches nothing even against itself —
+ * while `$5`/`$home` partial fragments already match literally and need no guard.
+ */
+export interface AstLiteralGuard {
+  readonly capture: string;
+  readonly expected: string;
+}
+
 /** A prepared pattern/template source plus the start offsets of its rewritten capture tokens. */
 interface PreparedAstSource {
   readonly source: string;
-  /** Token starts in the rewritten source (= original offsets), or undefined for `$` grammars. */
+  /** Token starts in the rewritten source, or undefined for `$` grammars (legacy collection). */
   readonly captureTokenStarts: ReadonlySet<number> | undefined;
+  /** Literal string-content guards (patterns only; always empty for templates). */
+  readonly literalGuards: readonly AstLiteralGuard[];
 }
 
 const EXACT_META_TOKEN = /^\${1,3}[A-Z][A-Z0-9_]*$/;
+const META_LIKE_IN_CONTENT = /\$+[A-Z][A-Z0-9_]*/;
+
+interface LiteralScan {
+  readonly excluded: Array<readonly [number, number]>;
+  readonly guardSpots: Array<{ readonly start: number; readonly end: number; readonly text: string }>;
+}
 
 /**
  * Ranges of literal interiors in a parsed original source: comment leaves and string/char
  * content leaves (and template fragments), EXCEPT a content leaf whose whole text is one
  * capture token (`"$A"` — a whole-fragment capture, which stays a genuine token). Partial
  * fragments (`"cost $A"`, `"$5"`, `"$$"`) stay excluded, so their `$` text is never rewritten.
+ * For patterns, a content leaf containing meta-like `$NAME` text additionally becomes a
+ * literal guard spot (see `AstLiteralGuard`).
  */
-function excludedLiteralRanges(root: AstNodeLike): Array<readonly [number, number]> {
-  const ranges: Array<readonly [number, number]> = [];
+function scanLiteralRanges(root: AstNodeLike, purpose: "pattern" | "replacement"): LiteralScan {
+  const excluded: Array<readonly [number, number]> = [];
+  const guardSpots: LiteralScan["guardSpots"] = [];
   const walk = (node: AstNodeLike): void => {
     if (node.isLeaf()) {
       const kind = node.kind();
@@ -299,14 +323,17 @@ function excludedLiteralRanges(root: AstNodeLike): Array<readonly [number, numbe
         (kind.includes("char") && kind.includes("content"));
       if ((kind === "comment" || isContent) && !EXACT_META_TOKEN.test(text)) {
         const range = node.range();
-        ranges.push([range.start.index, range.end.index] as const);
+        excluded.push([range.start.index, range.end.index] as const);
+        if (purpose === "pattern" && isContent && META_LIKE_IN_CONTENT.test(text)) {
+          guardSpots.push({ start: range.start.index, end: range.end.index, text });
+        }
       }
       return;
     }
     for (const child of node.children()) walk(child);
   };
   walk(root);
-  return ranges;
+  return { excluded, guardSpots };
 }
 
 /**
@@ -314,24 +341,59 @@ function excludedLiteralRanges(root: AstNodeLike): Array<readonly [number, numbe
  * source once to exclude string/comment interiors, rewrites only genuine capture tokens to
  * the expando character, and reports their starts so capture collection accepts exactly
  * those tokens — a literal expando-spelled identifier in the original (`_GNU_SOURCE` under
- * the `_` grammars, `µA` under the `µ` grammars) is never misread as a capture. If the
- * original does not parse at all, the source passes through unchanged and the caller's own
- * parse/validation refuses it by name.
+ * the `_` grammars, `µA` under the `µ` grammars) is never misread as a capture. Literal
+ * meta-like string contents in patterns become whole-fragment guard captures (above). If
+ * the original does not parse at all, the source passes through unchanged and the caller's
+ * own parse/validation refuses it by name.
  */
-function prepareAstSource(backend: AstGrepBackend, grammar: AstGrammarId, source: string): PreparedAstSource {
+function prepareAstSource(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  source: string,
+  purpose: "pattern" | "replacement",
+): PreparedAstSource {
   const expando = expandoCharForGrammar(grammar);
-  if (expando === "$") return { source, captureTokenStarts: undefined };
+  if (expando === "$") return { source, captureTokenStarts: undefined, literalGuards: [] };
   let root: AstNodeLike;
   try {
     root = backend.parse(grammar, source).root();
   } catch {
-    return { source, captureTokenStarts: undefined };
+    return { source, captureTokenStarts: undefined, literalGuards: [] };
   }
-  const tokens = scanMetaTokens(source, excludedLiteralRanges(root));
-  return {
-    source: applyTokenRewrite(source, expando, tokens),
-    captureTokenStarts: new Set(tokens.map((token) => token.start)),
-  };
+  const scan = scanLiteralRanges(root, purpose);
+  const tokens = scanMetaTokens(source, scan.excluded);
+  if (scan.guardSpots.length === 0) {
+    return {
+      source: applyTokenRewrite(source, expando, tokens),
+      captureTokenStarts: new Set(tokens.map((token) => token.start)),
+      literalGuards: [],
+    };
+  }
+  type Event =
+    | { readonly kind: "guard"; readonly start: number; readonly end: number; readonly text: string }
+    | { readonly kind: "token"; readonly start: number; readonly end: number; readonly run: number };
+  const events: Event[] = [
+    ...scan.guardSpots.map((spot): Event => ({ kind: "guard", start: spot.start, end: spot.end, text: spot.text })),
+    ...tokens.map((token): Event => ({ kind: "token", start: token.start, end: token.start + token.run, run: token.run })),
+  ].sort((left, right) => left.start - right.start);
+  let out = "";
+  let position = 0;
+  const captureTokenStarts = new Set<number>();
+  const literalGuards: AstLiteralGuard[] = [];
+  for (const event of events) {
+    out += source.slice(position, event.start);
+    if (event.kind === "guard") {
+      const capture = `LITGUARD${String(literalGuards.length)}`;
+      literalGuards.push({ capture, expected: event.text });
+      out += expando + capture;
+    } else {
+      captureTokenStarts.add(out.length);
+      out += expando.repeat(event.run);
+    }
+    position = event.end;
+  }
+  out += source.slice(position);
+  return { source: out, captureTokenStarts, literalGuards };
 }
 
 export type AstCaptureKind = "single" | "multi";
@@ -477,7 +539,13 @@ function errorNodesOf(root: AstNodeLike): readonly AstNodeLike[] {
  * (java's synthetic `;`, cpp's `...` pack marker), so those two shapes stay clean. napi
  * exposes no `isMissing()`, so this walk is the detection.
  */
-const ZERO_WIDTH_CLOSING_KINDS: ReadonlySet<string> = new Set([")", "]", "}", ">", '"', "'", "`"]);
+const ZERO_WIDTH_CLOSING_KINDS: ReadonlySet<string> = new Set([
+  ")", "]", "}", ">", '"', "'", "`",
+  // Block-closing keywords tree-sitter inserts zero-width when the closer is missing
+  // (ruby/lua `end`, bash `fi`/`done`/`esac` — probed: ruby `def µF()` gains a zero-width
+  // anonymous `end` leaf at EOF with no ERROR node, so kind-only ERROR checks accept it).
+  "end", "fi", "done", "esac",
+]);
 
 /** Depth-first search with early exit; `visit` returning true stops the walk. */
 function walkTree(root: AstNodeLike, visit: (node: AstNodeLike) => boolean): boolean {
@@ -491,10 +559,17 @@ function walkTree(root: AstNodeLike, visit: (node: AstNodeLike) => boolean): boo
   return false;
 }
 
-/** True when the tree carries an ERROR node or a zero-width MISSING/recovery insertion. */
+/**
+ * True when the tree carries an ERROR node or a zero-width MISSING/recovery insertion. The
+ * root itself is exempt from the zero-width rule: an empty (or whitespace-only) source parses
+ * to a zero-width named root (`module`, `source_file`, `program`, …) with no children, which
+ * is a valid empty file, not recovery damage — its emptiness is decided by having no code,
+ * and matching simply finds nothing there.
+ */
 function hasBadRecoveryNode(root: AstNodeLike): boolean {
   if (errorNodesOf(root).length > 0) return true;
   return walkTree(root, (node) => {
+    if (node === root) return false;
     const range = node.range();
     if (range.start.index !== range.end.index) return false;
     return ZERO_WIDTH_CLOSING_KINDS.has(node.kind()) || node.isNamed?.() === true;
@@ -645,6 +720,13 @@ function compilePatternSource(
   if (grammar === "cpp" && patternSource.trimEnd().endsWith(";") && hasZeroWidthKind(patternRoot, "...")) {
     return compileOrRefuse(backend, grammar, patternSource.trimEnd().slice(0, -1));
   }
+  // Go (probed): a selector call pattern parses as a type_conversion_expression at top level
+  // and matches nothing; appending a newline triggers Go's semicolon insertion and the same
+  // source parses as a call_expression statement, which is the matcher users mean. Other Go
+  // pattern shapes (captured callee, function wrappers) parse identically with it.
+  if (grammar === "go" && !patternSource.endsWith("\n")) {
+    return compileOrRefuse(backend, grammar, `${patternSource}\n`);
+  }
   return compileOrRefuse(backend, grammar, patternSource);
 }
 
@@ -659,7 +741,7 @@ function validateAstPatternForGrammar(
   pattern: string,
   replacement: string,
 ): ReadonlyMap<string, AstCaptureKind> {
-  const preparedPattern = prepareAstSource(backend, grammar, pattern);
+  const preparedPattern = prepareAstSource(backend, grammar, pattern, "pattern");
   const patternSource = preparedPattern.source;
   const patternRoot = parseOrRefuse(backend, grammar, patternSource, "pattern");
   checkPatternTree(backend, grammar, patternSource, patternRoot);
@@ -678,7 +760,7 @@ function validateAstPatternForGrammar(
   }
 
   if (replacement !== "") {
-    const preparedReplacement = prepareAstSource(backend, grammar, replacement);
+    const preparedReplacement = prepareAstSource(backend, grammar, replacement, "replacement");
     const replacementSource = preparedReplacement.source;
     const replacementRoot = parseOrRefuse(backend, grammar, replacementSource, "replacement");
     refuseOnRealErrors(
@@ -749,10 +831,38 @@ export function compileAstPatternForGrammar(
   grammar: AstGrammarId,
   pattern: string,
 ): unknown {
-  const patternSource = prepareAstSource(backend, grammar, pattern).source;
+  return compileAstPattern(backend, grammar, pattern).config;
+}
+
+/** Everything one compiled pattern needs at match time, beyond the opaque matcher config. */
+export interface AstCompiledPattern {
+  readonly config: unknown;
+  /** Literal string-content guards a match must satisfy exactly (see `AstLiteralGuard`). */
+  readonly literalGuards: readonly AstLiteralGuard[];
+  /**
+   * True when compilation used the semicolon-stripped cpp form (B4): match spans must be
+   * extended over the statement's trailing `;` so a replacement written with its own `;`
+   * yields exactly one semicolon instead of duplicating the source's.
+   */
+  readonly extendMatchToSemicolon: boolean;
+}
+
+/** Validates and compiles one pattern for one grammar, reporting its match-time extras. */
+export function compileAstPattern(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  pattern: string,
+): AstCompiledPattern {
+  const prepared = prepareAstSource(backend, grammar, pattern, "pattern");
+  const patternSource = prepared.source;
   const root = parseOrRefuse(backend, grammar, patternSource, "pattern");
   checkPatternTree(backend, grammar, patternSource, root);
-  return compilePatternSource(backend, grammar, patternSource, root);
+  return {
+    config: compilePatternSource(backend, grammar, patternSource, root),
+    literalGuards: prepared.literalGuards,
+    extendMatchToSemicolon:
+      grammar === "cpp" && patternSource.trimEnd().endsWith(";") && hasZeroWidthKind(root, "..."),
+  };
 }
 
 /**
@@ -765,7 +875,7 @@ export function replacementRefsForGrammar(
   replacement: string,
 ): readonly AstCaptureRef[] {
   if (replacement === "") return [];
-  const preparedReplacement = prepareAstSource(backend, grammar, replacement);
+  const preparedReplacement = prepareAstSource(backend, grammar, replacement, "replacement");
   const replacementSource = preparedReplacement.source;
   const root = parseOrRefuse(backend, grammar, replacementSource, "replacement");
   refuseOnRealErrors(
@@ -869,6 +979,10 @@ export interface AstSpanFindInput {
   readonly backend: AstGrepBackend;
   readonly grammar: AstGrammarId;
   readonly patternConfig: unknown;
+  /** Matches are kept only when every literal guard capture equals its expected text exactly. */
+  readonly literalGuards?: readonly AstLiteralGuard[];
+  /** Extend each match end over a directly following `;` (cpp semicolon-stripped compile, B4). */
+  readonly extendMatchEndToSemicolon?: boolean;
   readonly replacement: string;
   readonly replacementRefs: readonly AstCaptureRef[];
   /** LF-normalized source the ranges index into. */
@@ -968,8 +1082,24 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       `rewrite: pattern matching failed for grammar "${grammar}" (unsupported-grammar/backend): ${detail}; nothing was scanned.`,
     );
   }
+  const guards = input.literalGuards ?? [];
   const located = matches
-    .map((node) => ({ node, start: node.range().start.index, end: node.range().end.index }))
+    .map((node) => {
+      let end = node.range().end.index;
+      if (input.extendMatchEndToSemicolon === true) {
+        const semicolon = /^[ \t]*;/.exec(normalizedSource.slice(end));
+        if (semicolon !== null) end += semicolon[0].length;
+      }
+      return { node, start: node.range().start.index, end };
+    })
+    .filter((entry) =>
+      guards.every((guard) => {
+        const capture = entry.node.getMatch(guard.capture);
+        if (capture === null) return false;
+        const range = capture.range();
+        return normalizedSource.slice(range.start.index, range.end.index) === guard.expected;
+      }),
+    )
     .sort((left, right) => left.start - right.start || right.end - left.end);
   for (const entry of located) {
     if (entry.start < 0 || entry.end < entry.start || entry.end > normalizedSource.length) {

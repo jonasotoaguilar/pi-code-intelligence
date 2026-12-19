@@ -747,6 +747,23 @@ describe("rewrite tool: syntax-aware preview and apply (T3, S2-S3)", () => {
     assert.equal(textOf(root, "src/main.py"), 'write("hi")\n# print("comment")\n');
   });
 
+  test("B1-residual: python cost $HOME and go fmt.Println($5) preview then apply exact bytes", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.py", 'print("cost $HOME")\n');
+    const pyHandle = harness(root);
+    const pyPreview = structured(await execute(pyHandle, { scope: "src/a.py", pattern: 'print("cost $HOME")', replacement: 'write("cost $HOME")' }, root));
+    if (pyPreview.outcome !== "preview" || pyPreview.planRef === undefined) assert.fail("expected a python planRef");
+    assert.equal(structured(await execute(pyHandle, { planRef: pyPreview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/a.py"), 'write("cost $HOME")\n');
+
+    write(root, "src/b.go", 'package main\nfunc main() { fmt.Println("$5") }\n');
+    const goHandle = harness(root);
+    const goPreview = structured(await execute(goHandle, { scope: "src/b.go", pattern: 'fmt.Println("$5")', replacement: 'logCall("$5")' }, root));
+    if (goPreview.outcome !== "preview" || goPreview.planRef === undefined) assert.fail("expected a go planRef");
+    assert.equal(structured(await execute(goHandle, { planRef: goPreview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/b.go"), 'package main\nfunc main() { logCall("$5") }\n');
+  });
+
   test("a scope file with no AST match previews complete with no targets and no plan", async () => {
     const root = scratchRoot();
     write(root, "src/none.ts", "foo(1);\n");
