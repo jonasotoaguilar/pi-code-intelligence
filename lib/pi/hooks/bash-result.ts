@@ -1125,6 +1125,14 @@ const MAX_TRACKED_CALLS = 1_000;
 export interface BashResultRegistration {
   /** Kept for `doctor`: how many results the hook has processed this session. */
   processed(): number;
+  /** Clears every guidance lane. Called by the composition's own `session_start` handler. */
+  resetGuidance(): void;
+  /**
+   * Lazily registers the one `before_agent_start` turn-reset handler, only when the
+   * composition enables the augmentation arm. Registration itself adds no reset handler:
+   * factory load stays hook-neutral for this arm, and a second call registers nothing.
+   */
+  enableTurnReset(): { registered: boolean };
 }
 
 /** Registers the `tool_result` handler. Registers a handler only; no I/O here. */
@@ -1133,20 +1141,11 @@ export function registerBashResultHook(
   deps: BashResultDeps,
 ): BashResultRegistration {
   const processed = new Set<string>();
-  // One guidance latch per registration: a new user prompt (`before_agent_start`, the host
-  // event that opens a turn) or a `session_start` reset clears every lane, and a successful
-  // direct result of a lane's own tool re-arms that lane (handled in `processBashResult`).
+  // One guidance latch per registration. A successful direct result of a lane's own tool
+  // re-arms that lane (handled in `processBashResult`); the turn/session resets are exposed
+  // on the handle instead of registered here, so loading the hook adds no lifecycle handler.
   const guidance = deps.guidanceLatch ?? createGuidanceLatch();
-  pi.on("before_agent_start", (event: unknown) => {
-    void event;
-    guidance.reset();
-    return undefined;
-  });
-  pi.on("session_start", (event: unknown) => {
-    void event;
-    guidance.reset();
-    return undefined;
-  });
+  let turnResetRegistered = false;
   // One record per registration, so the session's own renders are the only baseline it compares.
   const incremental =
     deps.incremental ??
@@ -1167,5 +1166,28 @@ export function registerBashResultHook(
     }
     return processBashResult(event, deps, processed, incremental, guidance);
   });
-  return { processed: () => processed.size };
+  return {
+    processed: () => processed.size,
+    resetGuidance: () => {
+      guidance.reset();
+    },
+    enableTurnReset: () => {
+      if (turnResetRegistered) {
+        return { registered: false };
+      }
+      turnResetRegistered = true;
+      pi.on("before_agent_start", (event: unknown) => {
+        void event;
+        try {
+          if (deps.features().augmentation === true) {
+            guidance.reset();
+          }
+        } catch {
+          // A failed feature read resets nothing; the result stream is unaffected.
+        }
+        return undefined;
+      });
+      return { registered: true };
+    },
+  };
 }

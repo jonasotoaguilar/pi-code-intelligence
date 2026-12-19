@@ -6,6 +6,7 @@ import {
   processBashResult,
   readBashFacts,
   registerBashResultHook,
+  type BashResultRegistration,
 } from "../../../../lib/pi/hooks/bash-result.ts";
 import {
   createGuidanceLatch,
@@ -25,6 +26,7 @@ interface HookSetup {
   features: { outputShaping: boolean; recall: boolean; augmentation?: boolean };
   /** Set to undefined to simulate a store that could not be opened. */
   service?: ReturnType<typeof createRecordingRecallService>;
+  registration: BashResultRegistration;
 }
 
 function setup(
@@ -44,11 +46,11 @@ function setup(
     recall: options.recall ?? true,
     ...(options.augmentation === undefined ? {} : { augmentation: options.augmentation }),
   };
-  const state: HookSetup = { host, recall, features };
+  const state = { host, recall, features } as HookSetup;
   if (options.storeUnavailable !== true) {
     state.service = recall;
   }
-  registerBashResultHook(host.pi as never, {
+  state.registration = registerBashResultHook(host.pi as never, {
     features: () => state.features,
     recallService: () => state.service,
     scope: () => ({ workspaceId: "ws-alpha", sessionId: "session-a", branchId: "branch-1" }),
@@ -502,20 +504,32 @@ describe("the literal-capture annotation is one-shot per lane", () => {
     assert.equal(annotated(await bashCapture(state, "find src -name a.ts")), true, "ls re-arms path-search");
   });
 
-  test("a new user prompt (before_agent_start) clears every latch", async () => {
+  test("a new user prompt (before_agent_start) clears every latch once the turn reset is enabled", async () => {
     const state = guidanceSetup();
     assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true);
     assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined);
+    state.registration.enableTurnReset();
     await emit(state.host, "before_agent_start", {});
     assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true, "the new prompt re-arms");
   });
 
-  test("session_start clears every latch", async () => {
+  test("resetGuidance() clears every latch (the composition calls it from session_start)", async () => {
     const state = guidanceSetup();
     assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true);
     assert.equal(await bashCapture(state, "cat src/a.ts"), undefined);
-    await emit(state.host, "session_start", {});
-    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true, "session_start re-arms");
+    state.registration.resetGuidance();
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true, "the reset re-arms");
+  });
+
+  test("registration adds no lifecycle handler and the turn reset enables lazily, exactly once", async () => {
+    const state = guidanceSetup();
+    assert.equal(state.host.handlers.get("session_start"), undefined, "no session_start handler at load");
+    assert.equal(state.host.handlers.get("before_agent_start"), undefined, "no before_agent_start handler at load");
+    assert.deepEqual(state.registration.enableTurnReset(), { registered: true });
+    assert.equal(state.host.handlers.get("before_agent_start")?.length, 1);
+    assert.deepEqual(state.registration.enableTurnReset(), { registered: false });
+    assert.equal(state.host.handlers.get("before_agent_start")?.length, 1, "a second enable registers nothing");
+    assert.equal(state.host.handlers.get("session_start"), undefined, "still no session_start handler");
   });
 
   test("no latch is set unless an annotation is actually appended", async () => {

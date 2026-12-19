@@ -39,7 +39,7 @@ import {
 import { readCompatibilityReport, type CompatibilityReport } from "./compat/session.ts";
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
-import { registerBashResultHook } from "./hooks/bash-result.ts";
+import { registerBashResultHook, type BashResultRegistration } from "./hooks/bash-result.ts";
 import {
   createAutoTestController,
   registerAutoTestGuidanceHook,
@@ -888,6 +888,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let autoTestGuidanceRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
+  let bashResult: BashResultRegistration | undefined;
   /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
   let lifecycle: Promise<void> = Promise.resolve();
 
@@ -985,6 +986,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
+      bashResult?.resetGuidance();
       deliveredFunctions.clearAll();
       rewriteTool.clearPendingPlan();
       releaseSession(box);
@@ -1093,6 +1095,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // with it off nothing registers and every declaration stays the host's own. In replacement
       // mode an owned tool already carries the hook (`withDescriptionLoadout`), so this fallback
       // carrier exists only for the session that owns nothing.
+      // The Bash annotation's turn reset belongs to the augmentation arm too: enabled lazily
+      // here, once, so factory load and an augmentation-off session register no handler.
+      if (box.state.config.features.augmentation === true) {
+        bashResult?.enableTurnReset();
+      }
       if (box.state.config.features.augmentation === true && !descriptionLoadoutRegistered && loadoutCarriers.length === 0) {
         descriptionLoadoutRegistered = registerToolDescriptionLoadout(pi, {
           enabled: () => box.state.config.features.augmentation,
@@ -1124,7 +1131,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   // An observer, not a rewriter: it records the pending invalidation and never changes a result.
   registerMutationResultHook(pi, mutations);
-  registerBashResultHook(pi, {
+  bashResult = registerBashResultHook(pi, {
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,
       recall: box.state.config.features.recall,

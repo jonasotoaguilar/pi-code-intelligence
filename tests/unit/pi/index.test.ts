@@ -1484,6 +1484,18 @@ describe("extension wiring", () => {
     assert.deepEqual(diagnostics, []);
   });
 
+  test("with augmentation on the Bash turn reset registers lazily once and adds no session_start handler", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    assert.equal(host.handlers.get("before_agent_start"), undefined, "nothing at factory load");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1, "the guidance turn reset, prompts still off");
+    assert.equal(host.handlers.get("session_start")?.length, 2, "the composition handler is the only new step");
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 1, "a reload registers no second handler");
+    assert.equal(host.handlers.get("session_start")?.length, 2);
+  });
+
   test("with prompts enabled the hook is registered once and appends one namespaced section", async () => {
     const { agentDir, host, ctx, diagnostics } = await harness();
     await configure(agentDir, {
