@@ -410,7 +410,10 @@ async function doctorNotice(
 }
 
 test("doctor reports the seam inert when the host's selection admits no carrier, naming both invocations", async () => {
-  const report = await doctorNotice(["read", "grep", "bash", "find", "ls"], { features: { augmentation: true } });
+  const report = await doctorNotice(["read", "grep", "bash", "find", "ls"], {
+    integration: { mode: "augmented", replaceTools: [] },
+    features: { augmentation: true },
+  });
   assert.match(
     report,
     /^loadout descriptions: inert \(the host's tool selection does not admit surface_descriptions; add it with --tools "…,surface_descriptions" or -t "\+surface_descriptions"\)$/m,
@@ -419,6 +422,7 @@ test("doctor reports the seam inert when the host's selection admits no carrier,
 
 test("doctor reports the carrier once the host's selection admits it and the session declares it", async () => {
   const report = await doctorNotice(["read", "grep", "bash", "surface_descriptions"], {
+    integration: { mode: "augmented", replaceTools: [] },
     features: { augmentation: true },
   });
   assert.match(report, /^loadout descriptions: on \(carried by surface_descriptions\)$/m);
@@ -430,7 +434,7 @@ test("doctor reports a carrier the session deactivated as inactive, not on", asy
   // registry alone answers `on`, which is the state this case exists to keep out of the report.
   const report = await doctorNotice(
     ["read", "grep", "bash", "surface_descriptions"],
-    { features: { augmentation: true } },
+    { integration: { mode: "augmented", replaceTools: [] }, features: { augmentation: true } },
     ["read", "grep", "bash"],
   );
   assert.match(report, /^loadout descriptions: inactive \(surface_descriptions is registered and admitted, /m);
