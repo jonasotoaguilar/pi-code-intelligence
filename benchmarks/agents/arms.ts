@@ -224,6 +224,32 @@ const REPLACEMENT: ArmDefinition = {
 
 export const REPLACEMENT_ARMS: readonly ArmDefinition[] = [REPLACEMENT];
 
+/** The product defaults against the same native tools and the same task prompts as arm A. */
+export const PRODUCT_SEARCH: ArmDefinition = {
+  id: "S",
+  label: "product-search",
+  summary: "Package defaults: unified search and Bash with per-call workdir; no prompt playbook.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/** Same as S, with native grep/find hidden from the selected tool set: one discovery entry point. */
+export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
+  id: "Q",
+  label: "product-search-only",
+  summary: "Package defaults with `search` as the only file-discovery tool: native grep/find not selected.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS.filter((name) => name !== "grep" && name !== "find"), "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
 /**
  * Arm AT: arm R's exact product surface (same-name replacement for grep/read/edit/bash, native
  * write/codemode, quiet-tools switch) with `features.autoTest` on. It exists to measure the
@@ -544,6 +570,8 @@ export function armById(id: ArmId): ArmDefinition {
     ...REPLACEMENT_ARMS,
     ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
+    PRODUCT_SEARCH,
+    PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
   ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
@@ -554,12 +582,15 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
+  if (arm.id === PRODUCT_SEARCH.id || arm.id === PRODUCT_SEARCH_ONLY.id) return {};
+
   return {
     // The shipped layer has prompts off; the arm that measures it writes the layer explicitly.
     ...(arm.promptsEnabled === true
       ? { prompts: { enabled: true, globalGuidelines: true, roleGuidelines: true } }
       : {}),
     features: {
+      search: false,
       explore: arm.features.explore,
       recall: arm.features.recall,
       outputShaping: arm.features.outputShaping,
@@ -574,10 +605,10 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     ...(arm.contentPolicy?.appliedBy === "config-key"
       ? { explore: { defaultContent: arm.contentPolicy.selector } }
       : {}),
-    // Only the replacement arm writes a mode: every other arm keeps the shipped `augmented`.
-    ...(arm.integration === undefined
-      ? {}
-      : { integration: { mode: arm.integration.mode, replaceTools: [...arm.integration.replaceTools] } }),
+    // Pin the historical tool ownership even when the product defaults change.
+    integration: arm.integration === undefined
+      ? { mode: "augmented", replaceTools: [] }
+      : { mode: arm.integration.mode, replaceTools: [...arm.integration.replaceTools] },
   };
 }
 

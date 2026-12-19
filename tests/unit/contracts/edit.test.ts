@@ -53,7 +53,7 @@ describe("edit contract", () => {
 
   test("the description is the host's own and the capabilities ride in prompt metadata", () => {
     const section = editSection();
-    assert.match(section, /the host's own description, byte for byte/);
+    assert.match(section, /the host's own description with one appended sentence advertising `replace_all`/);
     assert.equal(section.includes("Also edits several files in one call"), false, "the description sentence is gone");
     assert.match(EDIT_PROMPT_SNIPPET, /`files`/);
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);

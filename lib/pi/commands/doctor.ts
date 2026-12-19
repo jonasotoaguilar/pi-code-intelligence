@@ -35,7 +35,7 @@ const COMMAND_DESCRIPTION =
 const PACKAGE_MANIFEST_URL = new URL("../../../package.json", import.meta.url);
 
 /** Tools this package adds to the host's set, whatever the integration mode. */
-const PACKAGE_TOOLS = ["explore", "recall"] as const;
+const PACKAGE_TOOLS = ["search", "explore", "recall"] as const;
 
 let cachedVersion: string | undefined;
 

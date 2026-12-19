@@ -79,7 +79,7 @@ export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
  * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git; use read, grep, edit for files, not cat, sed, rg, python.",
+  "Use bash for builds, tests, Git; use read, search, edit for files, not cat, sed, rg, python.",
   "Use bash to inspect PI_* variables.",
   "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
 ];

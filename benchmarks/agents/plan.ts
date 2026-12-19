@@ -91,7 +91,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
     // replacement surface: the three cells an architecture discovery task compares.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, armById("S"), armById("Q")],
   },
   hard: {
     name: "hard",

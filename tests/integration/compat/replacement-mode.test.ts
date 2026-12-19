@@ -48,7 +48,7 @@ const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', " 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
 const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
 const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "reads", "section", "symbol"];
-const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "path"];
+const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "path", "replace_all"];
 
 let binary: string | undefined;
 let binarySkip: string | undefined;
@@ -668,7 +668,11 @@ describe("augmented mode is untouched", () => {
 
     const run = await runCase({
       label: "augmented",
-      config: { features: { explore: true, recall: true, outputShaping: true } },
+      // Pinned augmented: the shipped baseline requests `bash` replacement by default.
+      config: {
+        integration: { mode: "augmented", replaceTools: [] },
+        features: { explore: true, recall: true, outputShaping: true, search: false },
+      },
       env: SETTLED_ENV,
       prepare: ({ workDir }) => writeDocs(workDir),
       plan: {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -19,6 +19,8 @@ function localOrigin(): { path: string; commit: string } {
     execFileSync("git", args, { cwd: path, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   git(["init", "--quiet", "--initial-branch=main"]);
   writeFileSync(join(path, "app.js"), "module.exports = 1;\n");
+  mkdirSync(join(path, "packages", "example", ".codegraph"), { recursive: true });
+  writeFileSync(join(path, "packages", "example", ".codegraph", "settings.json"), "{}\n");
   git(["add", "--all"]);
   git(["-c", "user.email=b@example.com", "-c", "user.name=Bench", "commit", "--quiet", "-m", "first"]);
   return { path, commit: git(["rev-parse", "HEAD"]).trim() };
@@ -45,6 +47,11 @@ test("a repository-backed task materializes at its pinned commit", async () => {
       assert.equal(readFileSync(join(workspace.root, "app.js"), "utf8"), "module.exports = 1;\n");
       assert.equal(workspace.fixtureCommit, origin.commit, "the record carries the pinned commit");
       assert.equal(existsSync(join(workspace.root, ".git")), true, "tasks about history still have it");
+      assert.equal(
+        existsSync(join(workspace.root, "packages", "example", ".codegraph", "settings.json")),
+        true,
+        "a tracked nested .codegraph stays part of the cell tree",
+      );
     } finally {
       workspace.cleanup();
     }
@@ -79,4 +86,40 @@ test("a task that names both a fixture and a repository is refused", async () =>
     /names both a fixture/,
     "a cell copies exactly one source",
   );
+});
+
+test("a stale .codegraph directory in the cache is not copied into the cell", async () => {
+  const origin = localOrigin();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const spec = { repo: { url: origin.path, commit: origin.commit } };
+    const warm = await materializeWorkspace(spec);
+    warm.cleanup();
+    const cached = join(cacheRoot, readdirSync(cacheRoot)[0] ?? "");
+    mkdirSync(join(cached, ".codegraph"), { recursive: true });
+    writeFileSync(join(cached, ".codegraph", "codegraph.db"), "stale-index");
+    const cell = await materializeWorkspace(spec);
+    try {
+      assert.equal(existsSync(join(cell.root, ".codegraph")), false, "a cell starts like a fresh clone");
+      assert.equal(existsSync(join(cached, ".codegraph", "codegraph.db")), true, "and never deletes the cache");
+    } finally {
+      cell.cleanup();
+    }
+  });
+});
+
+test("a cell preserves committed nested .codegraph files with a clean git status", async () => {
+  const origin = localOrigin();
+  const tracked = "packages/example/.codegraph/settings.json";
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const cell = await materializeWorkspace({ repo: { url: origin.path, commit: origin.commit } });
+    try {
+      assert.equal(readFileSync(join(cell.root, tracked), "utf8"), "{}\n");
+      const status = execFileSync("git", ["status", "--porcelain"], { cwd: cell.root, encoding: "utf8" }).trim();
+      assert.equal(status, "", "a fresh cell starts with no tracked modification or deletion");
+    } finally {
+      cell.cleanup();
+    }
+  });
 });

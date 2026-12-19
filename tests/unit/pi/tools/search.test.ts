@@ -1,0 +1,848 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+
+import { Value } from "typebox/value";
+
+import { ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
+import {
+  SEARCH_TOOL_NAME,
+  SearchInputSchema,
+  createSearchTool,
+  registerSearchTool,
+  type SearchToolDeps,
+} from "../../../../lib/pi/tools/search.ts";
+import {
+  createDeliveredFunctions,
+  fingerprintDeliveredLines,
+} from "../../../../lib/context/delivered-functions.ts";
+import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
+import {
+  createFixture,
+  evidenceResult,
+  fakeStructural,
+  fakeTextual,
+  refTo,
+  sha256,
+  type Fixture,
+  type RecordingStructural,
+  type RecordingTextual,
+} from "../../intelligence/support.ts";
+import type { Evidence } from "../../../../contracts/evidence.ts";
+
+/**
+ * The production `search` tool (S2–S3, S5): one bounded query interface whose omitted `mode`
+ * defaults to auto. A bare literal routes to literal text, a path/glob to file paths, a bare
+ * identifier to its definition and a relationship question to verified structural evidence.
+ * Every route runs under the one authorization snapshot the composition supplies; an escaping
+ * scope or query is refused before any provider or host tool is reached, and no shell is used.
+ */
+
+let fixture: Fixture;
+let hashes: Record<string, string>;
+let outsideDir: string;
+
+before(async () => {
+  fixture = await createFixture();
+  await fixture.write("src/http.ts", 'export const CONTENT_TYPE = "application/json";\n');
+  await fixture.write("docs/http.md", "The client sends application/json bodies.\n");
+  await fixture.write("@policy/inside.txt", "application/json inside\n");
+  await fixture.write("policy/other.txt", "application/json other\n");
+  hashes = {
+    "src/session.ts": await fixture.hash("src/session.ts"),
+    "src/middleware.ts": await fixture.hash("src/middleware.ts"),
+    "src/http.ts": await fixture.hash("src/http.ts"),
+  };
+  outsideDir = await mkdtemp(join(tmpdir(), "search-outside-"));
+  await writeFile(join(outsideDir, "secret.txt"), "application/json secret\n", "utf8");
+  await symlink(outsideDir, join(fixture.root, "escape-link"));
+});
+
+after(async () => {
+  await fixture.cleanup();
+  await rm(outsideDir, { recursive: true, force: true });
+});
+
+interface Registered {
+  name: string;
+  label?: string;
+  description: string;
+  promptSnippet?: string;
+  promptGuidelines?: readonly string[];
+  parameters: unknown;
+  execute: (
+    id: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<Record<string, unknown>>;
+}
+
+function host(): { tools: Registered[]; registerTool: (tool: Registered) => void } {
+  const tools: Registered[] = [];
+  return {
+    tools,
+    registerTool(tool: Registered) {
+      tools.push(tool);
+    },
+  };
+}
+
+function toolContext(cwd: string): unknown {
+  return {
+    cwd,
+    sessionManager: { getSessionId: () => "session-search", getLeafId: () => "leaf-search" },
+    isProjectTrusted: () => false,
+    signal: undefined,
+  };
+}
+
+function workspaceId(): string {
+  return sha256(`workspace:${fixture.root}`);
+}
+
+/** The definition of `refreshSession` at src/session.ts:10-12 of the shared fixture. */
+function refreshDefinition(): Evidence {
+  return {
+    id: "codegraph:src/session.ts:refreshSession",
+    kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified",
+    freshness: "current",
+    refs: [refTo(workspaceId(), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 12, "refreshSession")],
+    name: "refreshSession",
+    symbolKind: "function",
+  };
+}
+
+/** `requireSession` calling `refreshSession` at src/middleware.ts:3-5 of the shared fixture. */
+function refreshCaller(): Evidence {
+  return {
+    id: "codegraph:callers:src/middleware.ts:requireSession",
+    kind: "relation",
+    provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+    confidence: "inferred",
+    freshness: "current",
+    refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 3, 5, "requireSession")],
+    relation: "calls",
+    from: "requireSession",
+    to: "refreshSession",
+  };
+}
+
+interface DepsOptions {
+  structural?: RecordingStructural;
+  textual?: RecordingTextual;
+  resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
+  authorization?: SearchToolDeps["authorization"];
+  delivered?: SearchToolDeps["delivered"];
+  resolveWorkspaceFresh?: SearchToolDeps["resolveWorkspaceFresh"];
+}
+
+function deps(options: DepsOptions = {}): SearchToolDeps {
+  const structural =
+    options.structural ??
+    fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) =>
+        evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+  const textual = options.textual ?? fakeTextual(() => evidenceResult([]));
+  return {
+    providers: () => ({ structural, textual }),
+    resolveWorkspace:
+      options.resolveWorkspace ??
+      (async (cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: workspaceId(), root: cwd },
+      })),
+    allowedTools: () => ["read", "grep", "search"],
+    defaults: () => ({ role: "worker", modelProfile: "universal" }),
+    now: () => 0,
+    ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
+    ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
+    ...(options.resolveWorkspaceFresh === undefined
+      ? {}
+      : { resolveWorkspaceFresh: options.resolveWorkspaceFresh }),
+  };
+}
+
+function textOf(outcome: Record<string, unknown>): string {
+  const content = outcome["content"] as Array<{ text?: unknown }> | undefined;
+  return (content ?? []).map((block) => (typeof block.text === "string" ? block.text : "")).join("");
+}
+
+interface Details {
+  readonly mode?: string;
+  readonly fallback?: string;
+}
+
+describe("search tool surface", () => {
+  test("registers one tool named search with a query-only routing contract", () => {
+    const pi = host();
+    const registered = registerSearchTool(pi as never, deps());
+    assert.equal(registered.registered, true);
+    assert.equal(pi.tools.length, 1);
+    const tool = pi.tools[0];
+    assert.equal(tool?.name, "search");
+    assert.equal(SEARCH_TOOL_NAME, "search");
+    // One bounded query interface: query is required, scope/workdir optional, no mode knob.
+    assert.equal(Value.Check(SearchInputSchema, { query: "application/json" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", scope: "src" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "../other-worktree" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "" }), false);
+    assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
+    assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode is not published");
+    for (const extra of ["mode", "pattern", "path", "glob", "limit", "depth", "literal"]) {
+      assert.equal(
+        Value.Check(SearchInputSchema, { query: "x", [extra]: "y" }),
+        false,
+        `no ${extra} knob is published`,
+      );
+    }
+  });
+
+  test("the description carries the four worked examples and stays concise", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const description = tool.description;
+    for (const call of [
+      'search({query:"application/json"})',
+      'search({query:"src/**/*.ts"})',
+      'search({query:"refreshSession"})',
+      'search({query:"who calls refreshSession?"})',
+    ]) {
+      assert.ok(description.includes(call), `description carries ${call}`);
+    }
+    assert.match(description, /literal/i, "the literal example is named literal");
+    assert.match(description, /definition/i, "the identifier example is named a definition");
+    assert.match(description, /callers/i, "the question example is named callers");
+    assert.match(description, /routes automatically/i, "the query shape selects the route");
+    assert.match(description, /whole question/i, "the workflow asks the whole question first");
+    assert.match(description, /quotes/i, "exact word text is quoted");
+    assert.match(description, /not proof of absence/i, "empty is not proof of absence");
+
+    const snippet = tool.promptSnippet ?? "";
+    assert.match(snippet, /\bsearch\b/);
+    assert.equal(snippet.includes("\n"), false, "one line");
+    assert.ok(Buffer.byteLength(snippet, "utf8") <= 160, "snippet within budget");
+    const guidelines = tool.promptGuidelines ?? [];
+    assert.ok(guidelines.length >= 1 && guidelines.length <= 3, "at most three guidelines");
+    for (const guideline of guidelines) {
+      assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
+    }
+    const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
+    const properties = (
+      JSON.parse(JSON.stringify(tool.parameters)) as {
+        properties: Record<string, { description?: string }>;
+      }
+    ).properties;
+    for (const [name, property] of Object.entries(properties)) {
+      assert.ok((property.description ?? "").trim().length > 0, `${name} carries a description`);
+    }
+    const parameterBytes = Object.values(properties)
+      .map((property) => property.description ?? "")
+      .join("\n");
+    assert.ok(bytes(description) <= 1600, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 512, "guidelines within budget");
+    assert.ok(bytes(parameterBytes) <= 700, "parameter descriptions within budget");
+    const total =
+      bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
+    assert.ok(total <= 2400, `total model-facing text is ${String(total)} bytes`);
+  });
+});
+
+describe("search tool routing", () => {
+  test('{query:"application/json"} is a literal text search that never reaches a provider', async () => {
+    const structural = fakeStructural({
+      search: () => {
+        assert.fail("text route reached the structural provider");
+      },
+    });
+    const textual = fakeTextual(() => {
+      assert.fail("text route reached the textual provider");
+    });
+    const tool = createSearchTool(deps({ structural, textual })) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "application/json" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=text\b/m, "the resolved route is visible in the result");
+    assert.match(text, /src\/http\.ts:\d+:.*application\/json/, "the literal match is returned");
+    assert.equal((outcome["details"] as Details).mode, "text");
+    assert.equal(outcome["isError"], undefined);
+    assert.equal(structural.searches.length, 0);
+    assert.equal(textual.searches.length, 0);
+  });
+
+  test('{query:"src/**/*.ts"} is a path search that lists files and never reaches a provider', async () => {
+    const structural = fakeStructural({
+      search: () => {
+        assert.fail("path route reached the structural provider");
+      },
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "src/**/*.ts" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=path\b/m);
+    assert.match(text, /src\/session\.ts/, "matching files are listed");
+    assert.match(text, /src\/middleware\.ts/);
+    assert.equal((outcome["details"] as Details).mode, "path");
+    assert.equal(structural.searches.length, 0);
+    assert.equal(outcome["isError"], undefined);
+  });
+
+  test('{query:"refreshSession"} is a structural symbol search with a verified range', async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "refreshSession" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=symbol\b/m);
+    assert.match(text, /src\/session\.ts:10-12/, "the verified definition range is returned");
+    assert.equal((outcome["details"] as Details).mode, "symbol");
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
+    assert.equal(structured.outcome, "found");
+  });
+
+  test('{query:"who calls refreshSession?"} returns the verified caller relationship', async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "who calls refreshSession?" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=callers\b/m, "the route is visible, distinct from adoption");
+    assert.match(text, /Caller: src\/middleware\.ts:3-5 — .*→ refreshSession/, "relationship evidence");
+    assert.equal((outcome["details"] as Details).mode, "callers");
+    assert.equal(outcome["isError"], undefined);
+  });
+
+  test("a related query returns definition and callers under one retrieval budget", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([refreshDefinition()]),
+      relationships: () => evidenceResult([refreshCaller()]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-related", { query: "related context for refreshSession" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /^\[search: mode=related\]/m);
+    assert.match(textOf(outcome), /src\/session\.ts:10-12/);
+    assert.match(textOf(outcome), /Caller: src\/middleware\.ts:3-5/);
+    assert.equal(structural.opens.length, 1, "do not start a fresh retrieval budget per relation");
+  });
+
+  test("a free-form question routes to question mode and keeps the raw query", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([refreshDefinition()]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-question",
+      { query: "which middleware index.ts re-export a factory from a sibling ts file?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=question\]/m, "a natural-language question is not labelled symbol");
+    assert.equal((outcome["details"] as Details).mode, "question");
+    assert.notEqual(outcome["isError"], true);
+  });
+
+  test("a quoted word routes to literal text and strips the quotes", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const asText = await tool.execute(
+      "call-1",
+      { query: '"refreshSession"' },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(asText);
+    assert.match(text, /^\[search: mode=text\b/m);
+    assert.match(text, /src\/session\.ts:\d+:.*refreshSession/, "literal text matches are returned for the unquoted word");
+    assert.equal((asText["details"] as Details).mode, "text");
+    assert.equal(structural.searches.length, 0, "quoted literal text never reaches the structural provider");
+  });
+
+  test("quoted glob punctuation is matched literally", async () => {
+    await fixture.write("literal-glob.txt", "feature*flag\nrefreshSession?\n");
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const [query, hit] of [
+      ['"feature*flag"', "literal-glob.txt:1: feature*flag"],
+      ['"refreshSession?"', "literal-glob.txt:2: refreshSession?"],
+    ]) {
+      const out = await tool.execute(
+        "quoted", { query }, undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(textOf(out), `[search: mode=text] literal\n${hit}`);
+    }
+  });
+
+  test("unquoted literal matching preserves surrounding spaces", async () => {
+    await fixture.write("literal-spaces.txt", "application/json\n  application/json  \n");
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const out = await tool.execute(
+      "padded", { query: "  application/json  ", scope: "literal-spaces.txt" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const hits = textOf(out).split("\n").filter((line) => line.startsWith("literal-spaces.txt:"));
+    assert.deepEqual(hits, ["literal-spaces.txt:2:   application/json  "]);
+  });
+
+  for (const [name, query, hit] of [
+    ["empty quote pair", '\"\"', 'quote-boundary.txt:2: const empty = \"\";'],
+    ["padded quoted word", '  \"refreshSession\"  ', "quote-boundary.txt:1: refreshSession"],
+    ["backtick-quoted word", "`refreshSession`", "quote-boundary.txt:1: refreshSession"],
+    ["padded backtick-quoted word", "  `refreshSession`  ", "quote-boundary.txt:1: refreshSession"],
+  ] as const) {
+    test(`${name} matches the intended literal`, async () => {
+      await fixture.write("quote-boundary.txt", 'refreshSession\nconst empty = \"\";\n');
+      const tool = createSearchTool(deps()) as unknown as Registered;
+      const out = await tool.execute(
+        "quoted-boundary", { query, scope: "quote-boundary.txt" },
+        undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(textOf(out), `[search: mode=text scope=quote-boundary.txt] literal\n${hit}`);
+    });
+  }
+
+  test("an explicit scope restricts the search and is preserved in the result", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+
+    const scoped = await tool.execute(
+      "call-1",
+      { query: "application/json", scope: "src" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    // Host matches under a scope are relative to that scope; the header states the scope.
+    assert.match(textOf(scoped), /^\[search: mode=text scope=src\]/m, "the scope is stated in the route line");
+    assert.match(textOf(scoped), /http\.ts:\d+:.*application\/json/, "the match inside the scope is returned");
+
+    const outside = await tool.execute(
+      "call-2",
+      { query: "application/json", scope: "config" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const outsideText = textOf(outside);
+    assert.doesNotMatch(outsideText, /src\/http\.ts:/, "a match outside the scope is not returned");
+    assert.match(outsideText, /not proof of absence/i, "empty within scope is stated, not completeness");
+  });
+
+  test("native text delegation preserves a scope beginning with @", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["application/json", "*.txt"] as const) {
+      const outcome = await tool.execute(
+        "call-scope", { query, scope: "@policy" }, undefined, undefined, toolContext(fixture.root),
+      );
+      assert.match(textOf(outcome), /^\[search: mode=(text|path) scope=@policy\]/m);
+      assert.match(textOf(outcome), /\ninside\.txt\b/);
+      assert.doesNotMatch(textOf(outcome), /other\.txt/);
+    }
+  });
+
+  test("an absolute file query inside scope is not prefixed by that scope again", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-path", { query: join(fixture.root, "src/http.ts"), scope: "src" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /^\[search: mode=path scope=src\]\nhttp\.ts\s*$/m);
+
+    const sibling = await tool.execute(
+      "call-sibling", { query: join(fixture.root, "@policy/inside.txt"), scope: "src" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(sibling["isError"], true);
+    assert.match(textOf(sibling), /Denied: path query .* is outside the search scope/);
+  });
+
+  test("workdir targets another directory or linked worktree and scope stays inside its workspace", async () => {
+    await fixture.write("worktrees/wt/only.txt", "WORKDIR_MARKER only here\n");
+    const targetRoot = join(fixture.root, "worktrees", "wt");
+    const seen: string[] = [];
+    const tool = createSearchTool(deps({
+      resolveWorkspace: async (cwd: string) => {
+        seen.push(cwd);
+        return { status: "resolved" as const, workspace: { id: sha256(`workspace:${targetRoot}`), root: targetRoot } };
+      },
+    })) as unknown as Registered;
+
+    const relative = await tool.execute(
+      "call-relative-workdir",
+      { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(relative["isError"], undefined);
+    assert.match(textOf(relative), /^\[search: mode=text\] literal/m);
+    assert.match(textOf(relative), /only\.txt:1:.*WORKDIR_MARKER/);
+    assert.equal(seen.at(-1), targetRoot, "a relative workdir resolves against the call cwd before workspace resolution");
+
+    const absolute = await tool.execute(
+      "call-absolute-workdir",
+      { query: '"WORKDIR_MARKER"', workdir: targetRoot },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(absolute["isError"], undefined);
+    assert.match(textOf(absolute), /only\.txt:1:.*WORKDIR_MARKER/);
+    assert.equal(seen.at(-1), targetRoot);
+
+    const escaped = await tool.execute(
+      "call-workdir-escaped-scope",
+      { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt", scope: "../.." },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(escaped["isError"], true, "scope cannot escape the target workdir workspace");
+    assert.match(textOf(escaped), /Denied:/);
+  });
+
+  test("workdir resolves fresh, not from a stale cached alias", async () => {
+    // A cached alias resolution would keep pointing at the sibling after the alias is removed.
+    const textResult = fakeTextual(() => evidenceResult([]));
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    let freshCalls = 0;
+    const tool = createSearchTool(deps({
+      structural,
+      textual: textResult,
+      resolveWorkspace: async (_cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: workspaceId(), root: join(fixture.root, "other-worktrees", "sibling") },
+      }),
+      resolveWorkspaceFresh: async () => {
+        freshCalls += 1;
+        return { status: "unresolved" as const, reason: "cwd-unresolvable", detail: "symlink alias was removed" };
+      },
+    })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-stale-alias",
+      { query: '"SHARED_TOKEN"', workdir: "alias-link" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(freshCalls, 1, "explicit workdir takes the fresh resolver");
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /Error: the workspace of alias-link cannot be resolved \(cwd-unresolvable\)/);
+    assert.equal(textResult.searches.length, 0, "stale target is never searched");
+    assert.equal(structural.opens.length, 0);
+  });
+
+  test("an unresolvable workdir reports an explicit error without touching a provider or host search", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({
+      structural,
+      textual,
+      resolveWorkspace: async (cwd: string) => {
+        if (cwd.endsWith("missing-worktree")) {
+          return { status: "unresolved" as const, reason: "cwd-unresolvable", detail: "cannot resolve path" };
+        }
+        return { status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } };
+      },
+    })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-bad-workdir",
+      { query: "refreshSession", workdir: "missing-worktree" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /Error: the workspace of missing-worktree cannot be resolved \(cwd-unresolvable\)/);
+    assert.equal(structural.opens.length, 0);
+    assert.equal(structural.searches.length, 0);
+    assert.equal(textual.searches.length, 0);
+  });
+
+  test("structural timeout and cancellation are returned, not retried as literal text", async () => {
+    const structural = fakeStructural({ search: () => ({ status: "timeout", deadlineMs: 1 }) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const input = { query: "refreshSession" };
+    const timed = await tool.execute("call-timeout", input, undefined, undefined, toolContext(fixture.root));
+    const cancelled = await tool.execute("call-cancelled", input, AbortSignal.abort(), undefined, toolContext(fixture.root));
+    assert.match(textOf(timed), /structural-timeout:1/);
+    assert.equal((cancelled["structuredContent"] as ExploreResult | undefined)?.outcome, "cancelled");
+    for (const result of [timed, cancelled]) {
+      assert.doesNotMatch(textOf(result), /fallback=|fell back|src\/session\.ts:/);
+    }
+  });
+
+  test("an unavailable structural index falls back to literal text and says so", async () => {
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "refreshSession" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=symbol\b/m);
+    assert.match(text, /fell back to literal text/i, "the fallback is explicit in the result");
+    assert.match(text, /src\/session\.ts:\d+:.*refreshSession/, "the fallback returns real matches");
+    assert.equal((outcome["details"] as Details).mode, "symbol");
+    assert.equal((outcome["details"] as Details).fallback, "text");
+    assert.equal(outcome["isError"], undefined);
+
+    const scoped = await tool.execute(
+      "call-empty", { query: "noSuchItem", scope: "src" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(scoped), /^\[search: mode=symbol scope=src\] fallback=text/m);
+    assert.match(textOf(scoped), /no match within scope\/coverage; empty is not proof of absence/);
+  });
+});
+
+describe("search delivery recording (S9-S10)", () => {
+  test("a structural result showing a complete block records it with its exact-lines fingerprint", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-record", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /src\/session\.ts:10-12/);
+    const sourceLines = (await fixture.read("src/session.ts")).split("\n");
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), [
+      {
+        startLine: 10,
+        endLine: 12,
+        symbol: "refreshSession",
+        fingerprint: fingerprintDeliveredLines(sourceLines.slice(9, 12)),
+      },
+    ]);
+  });
+
+  test("a truncated snippet records nothing", async () => {
+    const lines = ["export function longThing(): number {"];
+    for (let index = 2; index <= 44; index += 1) {
+      lines.push(`  const step${String(index)} = ${String(index)};`);
+    }
+    lines.push("  return step44;", "}");
+    await fixture.write("src/long.ts", `${lines.join("\n")}\n`);
+    const longDefinition: Evidence = {
+      id: "codegraph:src/long.ts:longThing",
+      kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), await fixture.hash("src/long.ts"), "src/long.ts", 1, 46, "longThing")],
+      name: "longThing",
+      symbolKind: "function",
+    };
+    const structural = fakeStructural({ search: () => evidenceResult([longDefinition]) });
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ structural, delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-truncated", { query: "longThing" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /snippet truncated/);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/long.ts"), []);
+  });
+
+  test("an item without a snippet records nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-caller", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /Caller: src\/middleware\.ts:3-5/);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/middleware.ts"), []);
+  });
+
+  test("text and path routes record nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    await tool.execute("call-text", { query: "application/json" }, undefined, undefined, toolContext(fixture.root));
+    await tool.execute("call-path", { query: "src/**/*.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.deepEqual(delivered.lookup(fixture.root, "src/http.ts"), []);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), []);
+  });
+
+  test("a call nested inside a codemode script records nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const nested = { ...(toolContext(fixture.root) as Record<string, unknown>), parentToolCallId: "parent-call" };
+    await tool.execute("call-nested", { query: "refreshSession" }, undefined, undefined, nested);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), [], "a script result is not agent-visible delivery");
+  });
+});
+
+describe("search tool authorization and scope safety", () => {
+  test("a denied authorization stops a text call before workspace, provider and host search", async () => {
+    let resolved = 0;
+    let decisions = 0;
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool({
+      ...deps({
+        structural,
+        textual,
+        resolveWorkspace: async (cwd: string) => {
+          resolved += 1;
+          return { status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } };
+        },
+      }),
+      authorization: () => {
+        decisions += 1;
+        return {
+          status: "denied" as const,
+          denial: { code: "authorization-unknown", reason: "the host reported no authorization for this call" },
+        };
+      },
+    }) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "application/json" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.equal(outcome["isError"], true);
+    assert.match(text, /Denied: the host reported no authorization/m);
+    assert.doesNotMatch(text, /src\/http\.ts:/, "no host text search ran for the denied call");
+    assert.equal(decisions, 1, "the authorization is decided once per call");
+    assert.equal(resolved, 0, "denial precedes workspace resolution");
+    assert.equal(structural.opens.length, 0);
+    assert.equal(structural.searches.length, 0);
+    assert.equal(textual.searches.length, 0);
+  });
+
+  test("an active-tool snapshot that omits search denies before touching the workspace", async () => {
+    let resolved = 0;
+    const tool = createSearchTool({
+      ...deps(),
+      allowedTools: () => ["read", "grep"],
+      resolveWorkspace: async (cwd) => {
+        resolved += 1;
+        return { status: "resolved", workspace: { id: workspaceId(), root: cwd } };
+      },
+    }) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-inactive", { query: "application/json" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /^Denied: search is not active/m);
+    assert.equal(resolved, 0);
+  });
+
+  test("a scope escaping the workspace is refused before any provider is reached", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({ structural, textual })) as unknown as Registered;
+
+    for (const scope of ["../outside", join(outsideDir, "secret.txt")]) {
+      const outcome = await tool.execute(
+        "call-1",
+        { query: "refreshSession", scope },
+        undefined,
+        undefined,
+        toolContext(fixture.root),
+      );
+      assert.equal(outcome["isError"], true, `scope ${scope} is refused as an error`);
+      assert.match(textOf(outcome), /Denied:/, `scope ${scope} is refused as denied`);
+    }
+    assert.equal(structural.searches.length, 0);
+    assert.equal(textual.searches.length, 0);
+  });
+
+  test("a scope that is a symlink escaping the workspace is refused", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "application/json", scope: "escape-link" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /Denied:/);
+    assert.doesNotMatch(textOf(outcome), /secret\.txt/, "nothing outside the workspace was searched");
+    assert.equal(structural.searches.length, 0);
+  });
+
+  test("a path query escaping the workspace is refused before any file search runs", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+
+    for (const query of ["../*.txt", join(outsideDir, "*.txt")]) {
+      const outcome = await tool.execute(
+        "call-1",
+        { query },
+        undefined,
+        undefined,
+        toolContext(fixture.root),
+      );
+      assert.equal(outcome["isError"], true, `query ${query} is refused as an error`);
+      assert.match(textOf(outcome), /Denied:/, `query ${query} is refused as denied`);
+      assert.doesNotMatch(textOf(outcome), /secret\.txt/, "nothing outside the workspace was listed");
+    }
+  });
+
+  test("an unresolvable workspace is an explicit error and reaches no provider or host search", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const tool = createSearchTool(
+      deps({
+        structural,
+        resolveWorkspace: async () => ({
+          status: "unresolved" as const,
+          reason: "cwd-unresolvable",
+          detail: "gone",
+        }),
+      }),
+    ) as unknown as Registered;
+
+    const outcome = await tool.execute(
+      "call-1",
+      { query: "application/json" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /cannot be resolved/);
+    assert.doesNotMatch(textOf(outcome), /src\/http\.ts:/, "no host text search ran");
+    assert.equal(structural.searches.length, 0);
+  });
+});

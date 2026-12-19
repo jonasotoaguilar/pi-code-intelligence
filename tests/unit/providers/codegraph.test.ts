@@ -612,7 +612,33 @@ test("a failed reindex restores db/wal/shm and reports the typed limit", async (
   }
 });
 
-test("a successful rebuild moves the old files aside during index and answers normally", async () => {
+
+test("a backup-copy failure refuses reindex without changing the original database", async () => {
+  const tree = makeTempTree();
+  try {
+    const ctx = contextFor(tree.root);
+    const dir = join(ctx.workspace.root, ".codegraph");
+    const db = join(dir, "codegraph.db");
+    writeFileSync(db, "original database");
+    const before = readFileSync(db);
+    mkdirSync(join(dir, "codegraph.db-wal"));
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+    });
+    const outcome = await createCodegraphProvider({ runner }).synchronize(ctx);
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "exit-failure");
+    assert.match(outcome.detail, /^reindex-failed:could not back up the existing index: EISDIR:/);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+    assert.deepEqual(readFileSync(db), before);
+    assert.deepEqual(readdirSync(dir).sort(), ["codegraph.db", "codegraph.db-wal"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a successful rebuild keeps the original files in place with a backup copy during index", async () => {
   const tree = makeTempTree();
   try {
     tree.write("src/format.ts", FORMAT);
@@ -623,10 +649,14 @@ test("a successful rebuild moves the old files aside during index and answers no
     }
     let statusCalls = 0;
     let liveDuringIndex: string[] = [];
+    let backupDuringIndex: string[] = [];
     const runner = cliRunner({
       status: () => commandResult({ stdout: statusPayload({ reindexRecommended: ++statusCalls === 1 }) }),
       index: () => {
-        liveDuringIndex = readdirSync(dir).filter((name) => name.startsWith("codegraph.db"));
+        // codegraph index updates the database in place and refuses when it has been moved out.
+        liveDuringIndex = readdirSync(dir).filter((name) => name.startsWith("codegraph.db")).sort();
+        const backupDir = readdirSync(dir).find((name) => name.startsWith("rebuild-backup-"));
+        backupDuringIndex = backupDir === undefined ? [] : readdirSync(join(dir, backupDir)).sort();
         return commandResult();
       },
       query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
@@ -635,7 +665,9 @@ test("a successful rebuild moves the old files aside during index and answers no
 
     assert.equal(outcome.status, "ok");
     assert.ok(outcome.status === "ok");
-    assert.deepEqual(liveDuringIndex, [], "the stale files are moved aside, not copied");
+    assert.deepEqual(liveDuringIndex, ["codegraph.db", "codegraph.db-shm", "codegraph.db-wal"], "originals stay in place for in-place index");
+    assert.deepEqual(backupDuringIndex, ["codegraph.db", "codegraph.db-shm", "codegraph.db-wal"], "the backup holds copies during index");
+    assert.equal(readdirSync(dir).some((name) => name.startsWith("rebuild-backup-")), false, "success discards the backup");
     assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "index", "status", "query"]);
   } finally {
     tree.cleanup();

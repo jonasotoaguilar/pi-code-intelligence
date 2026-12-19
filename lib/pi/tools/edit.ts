@@ -27,8 +27,14 @@
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
  */
 
+import { constants } from "node:fs";
+import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve as nodeResolve } from "node:path";
+
 import {
   createEditToolDefinition,
+  withFileMutationQueue,
   type EditToolDetails,
   type EditToolInput,
   type ExtensionAPI,
@@ -66,7 +72,8 @@ export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files 
 
 /** One short bullet naming the tool (S7); the host's rules and the batch form are kept. */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).",
+  "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
+    "For known literal repeats use edit (not python/sed) with `replace_all: true` for every occurrence in the named file.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
@@ -95,6 +102,61 @@ export function editBatchBudgetMessage(bytes: number): string {
 /** One file's own outcome line, so a batch cannot be read as one file's result. */
 export function editBatchFileLine(index: number, total: number, path: string, replaced: number): string {
   return `[edit ${String(index)}/${String(total)}: ${path} — edited ${String(replaced)} block(s)]`;
+}
+
+export const EDIT_REPLACE_ALL_AND_FILES_MESSAGE =
+  'edit: top-level "replace_all" and "files" are mutually exclusive; set "replace_all" on each file item instead.';
+
+export const EDIT_REPLACE_ALL_EDITS_MESSAGE = 'edit: "replace_all" requires a non-empty "edits" array.';
+
+export const EDIT_REPLACE_ALL_TYPE_MESSAGE = 'edit: "replace_all" must be a boolean.';
+
+export function editBatchItemReplaceAllMessage(index: number): string {
+  return `edit: "files" item ${String(index)} "replace_all" must be a boolean.`;
+}
+
+export function editReplaceAllEntryMessage(editIndex: number): string {
+  return (
+    `edit: replace_all edits[${String(editIndex)}] must be an object with string "oldText" and "newText".`
+  );
+}
+
+export function editReplaceAllEmptyMessage(path: string, editIndex: number): string {
+  return `edit: replace_all edits[${String(editIndex)}].oldText must not be empty in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllIdenticalMessage(path: string, editIndex: number): string {
+  return `edit: replace_all edits[${String(editIndex)}] in ${path} has identical oldText and newText; nothing was changed.`;
+}
+
+export function editReplaceAllNotFoundMessage(path: string, editIndex: number): string {
+  return `edit: replace_all found 0 occurrences of edits[${String(editIndex)}] in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllNoChangeMessage(path: string): string {
+  return `edit: replace_all produced no change in ${path}; nothing was changed.`;
+}
+
+/** The success text of one replace_all file: the total, and the count of each edit. */
+export function editReplaceAllSuccessText(path: string, counts: readonly number[]): string {
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  if (counts.length === 1) {
+    return `Successfully replaced ${String(total)} occurrence(s) in ${path}.`;
+  }
+  const perEdit = counts.map((count, index) => `edits[${String(index)}]: ${String(count)}`).join(", ");
+  return `Successfully replaced ${String(total)} occurrence(s) in ${path} (${perEdit}).`;
+}
+
+/** One batch file's replace_all line: its occurrences, per edit, so the count cannot be misread. */
+export function editBatchReplaceAllFileLine(
+  index: number,
+  total: number,
+  path: string,
+  counts: readonly number[],
+): string {
+  const occurrences = counts.reduce((sum, count) => sum + count, 0);
+  const perEdit = counts.map((count, at) => `edits[${String(at)}]=${String(count)}`).join(", ");
+  return `[edit ${String(index)}/${String(total)}: ${path} — edited ${String(occurrences)} occurrence(s): ${perEdit}]`;
 }
 
 /**
@@ -160,6 +222,7 @@ export type EditReplacementEdits = readonly { readonly oldText: string; readonly
 export interface EditBatchFile {
   readonly path: string;
   readonly edits: EditReplacementEdits;
+  readonly replace_all?: boolean;
 }
 
 /**
@@ -172,6 +235,13 @@ export const EditBatchFileSchema = Type.Any();
 const editParameters = {
   path: Type.Optional(editPathProperty),
   edits: Type.Optional(editEditsProperty),
+  replace_all: Type.Optional(
+    Type.Boolean({
+      description:
+        "Replace every literal occurrence of each edits[].oldText in the named file instead of requiring a unique match. " +
+        "In a batch, set it on each files[] item. Default false keeps the unique-match rule.",
+    }),
+  ),
   files: Type.Optional(
     Type.Array(EditBatchFileSchema, { minItems: 1, description: EDIT_MULTIFILE_PARAMETER_DESCRIPTION }),
   ),
@@ -198,6 +268,7 @@ export const EditReplacementInputSchema = Type.Unsafe<EditReplacementInput>({
 export interface EditReplacementInput {
   readonly path?: string;
   readonly edits?: EditReplacementEdits;
+  readonly replace_all?: boolean;
   readonly files?: readonly EditBatchFile[];
 }
 
@@ -205,8 +276,22 @@ export interface EditReplacementInput {
 export interface EditBatchFileDetails {
   readonly path: string;
   readonly status: "edited" | "error";
+  /** Blocks edited; for a replace_all file, the total number of occurrences replaced. */
   readonly replaced?: number;
+  /** Per-edit occurrence counts, present only for a replace_all file. */
+  readonly replacements?: readonly number[];
+  readonly occurrences?: number;
   readonly error?: string;
+}
+
+/** Details of a single-file replace_all: the per-edit counts the host's diff details have no slot for. */
+export interface EditReplaceAllDetails {
+  readonly replaceAll: true;
+  readonly replacements: readonly number[];
+  readonly occurrences: number;
+  readonly diff?: string;
+  readonly patch?: string;
+  readonly firstChangedLine?: number;
 }
 
 /** The batch result: one entry per requested file, and how the call as a whole came out. */
@@ -216,7 +301,7 @@ export interface EditBatchDetails {
   readonly failed: number;
 }
 
-export type EditReplacementDetails = EditToolDetails | EditBatchDetails | undefined;
+export type EditReplacementDetails = EditToolDetails | EditReplaceAllDetails | EditBatchDetails | undefined;
 
 /** What the owned edit reports to the auto-test hook after a successful change. */
 export interface EditAutoTestRequest {
@@ -351,7 +436,182 @@ function validateBatchFiles(files: readonly unknown[]): void {
         throw new Error(editBatchItemEntryMessage(index, editPosition + 1));
       }
     }
+    if ("replace_all" in record && typeof record["replace_all"] !== "boolean") {
+      throw new Error(editBatchItemReplaceAllMessage(index));
+    }
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* replace_all: literal replacement inside the host's per-file queue          */
+/* -------------------------------------------------------------------------- */
+
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/** The host's `resolveToCwd`, replicated for the queue key: unicode spaces, `@` prefix, `~`. */
+function resolveEditPath(filePath: string, cwd: string): string {
+  let normalized = filePath.replace(UNICODE_SPACES, " ");
+  if (normalized.startsWith("@")) normalized = normalized.slice(1);
+  if (normalized === "~") return homedir();
+  if (normalized.startsWith("~/") || normalized.startsWith("~\\")) {
+    return join(homedir(), normalized.slice(2));
+  }
+  return isAbsolute(normalized) ? nodeResolve(normalized) : nodeResolve(cwd, normalized);
+}
+
+function normalizeToLF(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+/** Line ending of the line containing `offset`, as the host's splice chooses it. */
+function lineEndingAt(content: string, offset: number): string {
+  let lineFeed = content.indexOf("\n", offset);
+  if (lineFeed === -1) lineFeed = content.lastIndexOf("\n", offset);
+  if (lineFeed === -1) return content.includes("\r") ? "\r" : "\n";
+  return content[lineFeed - 1] === "\r" ? "\r\n" : "\n";
+}
+
+interface NormalizedReplacement {
+  readonly matchIndex: number;
+  readonly matchLength: number;
+  readonly newText: string;
+}
+
+/**
+ * Splices replacements matched in the LF-normalized text into the original text, so untouched
+ * lines keep their bytes (BOM excluded by the caller, CRLF included). The normalized offset map
+ * is built by scanning the original once: a CRLF or a lone CR is one normalized character.
+ */
+function applyNormalizedReplacements(original: string, replacements: readonly NormalizedReplacement[]): string {
+  if (!original.includes("\r")) {
+    let result = original;
+    for (let at = replacements.length - 1; at >= 0; at--) {
+      const replacement = replacements[at] as NormalizedReplacement;
+      result =
+        result.slice(0, replacement.matchIndex) +
+        replacement.newText +
+        result.slice(replacement.matchIndex + replacement.matchLength);
+    }
+    return result;
+  }
+  const offsets: number[] = [];
+  let originalOffset = 0;
+  let normalizedOffset = 0;
+  while (originalOffset < original.length) {
+    offsets[normalizedOffset] = originalOffset;
+    if (original.startsWith("\r\n", originalOffset)) originalOffset += 2;
+    else originalOffset += 1;
+    normalizedOffset += 1;
+  }
+  offsets[normalizedOffset] = original.length;
+  const parts: string[] = [];
+  let position = 0;
+  for (const replacement of replacements) {
+    const start = offsets[replacement.matchIndex] ?? original.length;
+    const end = offsets[replacement.matchIndex + replacement.matchLength] ?? original.length;
+    parts.push(original.slice(position, start));
+    const ending = lineEndingAt(original, start);
+    parts.push(ending === "\n" ? replacement.newText : replacement.newText.replaceAll("\n", ending));
+    position = end;
+  }
+  parts.push(original.slice(position));
+  return parts.join("");
+}
+
+/** Non-overlapping occurrence offsets of a literal needle. */
+function findOccurrences(text: string, needle: string): number[] {
+  const found: number[] = [];
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) {
+    found.push(at);
+  }
+  return found;
+}
+
+/**
+ * The whole replace_all computation, before any byte is written: each edit in order against the
+ * evolving text. A refusal here (empty, identical, or zero occurrences) throws before the write,
+ * so the file is left exactly as it was — including when a later edit is the one that refuses.
+ */
+function computeReplaceAll(
+  original: string,
+  edits: EditReplacementEdits,
+  path: string,
+): { readonly text: string; readonly counts: readonly number[] } {
+  let current = original;
+  const counts: number[] = [];
+  for (const [index, edit] of edits.entries()) {
+    const oldText = normalizeToLF(edit.oldText);
+    const newText = normalizeToLF(edit.newText);
+    if (oldText.length === 0) throw new Error(editReplaceAllEmptyMessage(path, index));
+    if (oldText === newText) throw new Error(editReplaceAllIdenticalMessage(path, index));
+    const occurrences = findOccurrences(normalizeToLF(current), oldText);
+    if (occurrences.length === 0) throw new Error(editReplaceAllNotFoundMessage(path, index));
+    counts.push(occurrences.length);
+    current = applyNormalizedReplacements(
+      current,
+      occurrences.map((matchIndex) => ({ matchIndex, matchLength: oldText.length, newText })),
+    );
+  }
+  return { text: current, counts };
+}
+
+/** A single-file replace_all list, validated before the queue is entered. */
+function validateReplaceAllEdits(edits: unknown): EditReplacementEdits {
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw new Error(EDIT_REPLACE_ALL_EDITS_MESSAGE);
+  }
+  for (const [index, edit] of edits.entries()) {
+    if (
+      typeof edit !== "object" ||
+      edit === null ||
+      Array.isArray(edit) ||
+      typeof (edit as { readonly oldText?: unknown }).oldText !== "string" ||
+      typeof (edit as { readonly newText?: unknown }).newText !== "string"
+    ) {
+      throw new Error(editReplaceAllEntryMessage(index));
+    }
+  }
+  return edits as EditReplacementEdits;
+}
+
+/**
+ * One file under replace_all: read fresh inside the host's queue (the same queue the host's own
+ * edit/write use for this path, so the two serialise), compute the whole new text, then write
+ * once. This path never delegates to the host `execute`, so it never takes a second queue.
+ */
+async function executeReplaceAllFile(
+  path: string,
+  edits: EditReplacementEdits,
+  cwd: string,
+  signal: AbortSignal | undefined,
+): Promise<{ readonly counts: readonly number[]; readonly occurrences: number }> {
+  const absolutePath = resolveEditPath(path, cwd);
+  return withFileMutationQueue(absolutePath, async () => {
+    const throwIfAborted = (): void => {
+      if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
+    };
+    throwIfAborted();
+    try {
+      await fsAccess(absolutePath, constants.R_OK | constants.W_OK);
+    } catch (error) {
+      throwIfAborted();
+      const errorMessage =
+        error instanceof Error && "code" in error ? `Error code: ${String((error as { readonly code?: unknown }).code)}` : String(error);
+      throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+    }
+    throwIfAborted();
+    const raw = (await fsReadFile(absolutePath)).toString("utf-8");
+    throwIfAborted();
+    const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const content = bom === "" ? raw : raw.slice(1);
+    const { text, counts } = computeReplaceAll(content, edits, path);
+    const finalContent = bom + text;
+    if (finalContent === raw) throw new Error(editReplaceAllNoChangeMessage(path));
+    throwIfAborted();
+    await fsWriteFile(absolutePath, finalContent, "utf-8");
+    // A write already committed must report success; a late abort cannot un-write the bytes.
+    return { counts, occurrences: counts.reduce((sum, count) => sum + count, 0) };
+  });
 }
 
 /** Bytes of the payload the call carries, which is what the budget bounds. */
@@ -378,9 +638,17 @@ async function editOneFile(
   signal: AbortSignal | undefined,
   onUpdate: Parameters<EditExecute>[3],
   ctx: Parameters<EditExecute>[4],
+  cwd: string,
 ): Promise<{ readonly block: string; readonly details: EditBatchFileDetails }> {
   const { index, total } = position;
   try {
+    if (file.replace_all === true) {
+      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal);
+      return {
+        block: editBatchReplaceAllFileLine(index, total, file.path, counts),
+        details: { path: file.path, status: "edited", replaced: occurrences, replacements: counts, occurrences },
+      };
+    }
     // The host's own execution, which is also what carries the per-file mutation queue.
     await definition.execute(toolCallId, nativeInput(file.path, file.edits), signal, onUpdate, ctx);
     const replaced = editsOf(file).length;
@@ -412,17 +680,39 @@ export function createEditReplacementTool(
   const execute: EditExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
     const batch = params.files;
     const path = params.path;
+    if (params.replace_all !== undefined && typeof params.replace_all !== "boolean") {
+      throw new Error(EDIT_REPLACE_ALL_TYPE_MESSAGE);
+    }
     if (batch === undefined && path === undefined) {
       throw new Error(EDIT_BATCH_REQUIRED_MESSAGE);
     }
     if (batch !== undefined && path !== undefined) {
       throw new Error(EDIT_BATCH_AND_PATH_MESSAGE);
     }
+    if (batch !== undefined && params.replace_all !== undefined) {
+      throw new Error(EDIT_REPLACE_ALL_AND_FILES_MESSAGE);
+    }
     if (batch !== undefined && params.edits !== undefined) {
       throw new Error(EDIT_BATCH_AND_EDITS_MESSAGE);
     }
     const definition = definitionFor(deps, ctx);
     if (batch === undefined) {
+      if (params.replace_all === true) {
+        const edits = validateReplaceAllEdits(params.edits);
+        const filePath = path ?? "";
+        const { counts, occurrences } = await executeReplaceAllFile(
+          filePath,
+          edits,
+          cwdOf(ctx) ?? process.cwd(),
+          signal,
+        );
+        const result: Record<string, unknown> = {
+          content: [{ type: "text" as const, text: editReplaceAllSuccessText(filePath, counts) }],
+          details: { replaceAll: true, replacements: counts, occurrences },
+        };
+        const summary = await autoTestSummaryFor(deps, [filePath], cwdOf(ctx), toolCallId, signal);
+        return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
+      }
       // The host's own call: its validation, its queue, its errors and its result object.
       const result = (await definition.execute(
         toolCallId,
@@ -468,6 +758,7 @@ export function createEditReplacementTool(
         signal,
         onUpdate,
         ctx,
+        cwdOf(ctx) ?? process.cwd(),
       );
       blocks.push(outcome.block);
       files.push(outcome.details);
@@ -496,7 +787,10 @@ export function createEditReplacementTool(
 
   const definition = {
     ...nativeEdit,
-    description: nativeEdit.description,
+    description:
+      `${nativeEdit.description} Set "replace_all": true to replace every literal occurrence of each ` +
+      "edits[].oldText in the named file instead of requiring a unique match; in a batch, each files[] item " +
+      "may set its own replace_all.",
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     parameters: EditReplacementInputSchema,

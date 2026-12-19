@@ -158,7 +158,7 @@ test("the <tools> section carries our bash snippet in replacement mode, not the 
   // The session that can honour the full line: the six native tools the guidance is about are
   // declared, so the host's own line is replaced by ours. The description sentence belongs to the
   // loadout seam, so this arm-off run states the host's words only; the arm-on case is the next one.
-  const session = await open(replacement(["bash"]), "read, grep, edit, bash, find, ls");
+  const session = await open(replacement(["bash"]), "read, grep, edit, bash, find, ls, search");
   try {
     await session.prompt("run the seed command");
     const records = session.observations();
@@ -227,9 +227,9 @@ test("with the arm on, the loadout seam states the sentence once on the owned ba
     t.skip(SKIP_HOST);
     return;
   }
-  // The sentence is the loadout seam's and names no tool, so the arm being on is the whole condition:
-  // it appears once, on the host's own words, in every session that declares `bash`.
-  const session = await open(replacement(["bash"], true), "read, grep, edit, bash, find, ls");
+  // The sentence is the loadout seam's; it is appended when the tools it names (read, search, edit)
+  // and `bash` are declared, which this session's selection includes.
+  const session = await open(replacement(["bash"], true), "read, grep, edit, bash, find, ls, search");
   try {
     await session.prompt("run the seed command");
     const bash = declared(firstRequest(session.observations()), "bash");
@@ -270,8 +270,20 @@ test("with bash not requested, the host's own snippet is what the model reads", 
     return;
   }
   // The control: augmented mode registers no same-name tool, so nothing of ours is in that line.
+  // Pinned explicitly: the shipped baseline requests `bash` replacement by default.
   const scratch = makeScratch("pi-bash-prompt-control-");
   scratches.push(scratch);
+  const configDirectory = scratch.path("agent", "code-intelligence");
+  assertTempPath(configDirectory);
+  mkdirSync(configDirectory, { recursive: true });
+  writeFileSync(
+    join(configDirectory, "config.json"),
+    JSON.stringify({
+      integration: { mode: "augmented", replaceTools: [] },
+      features: { search: false },
+    }),
+    "utf8",
+  );
   const session = await startHost<ProbeRecord>({
     host,
     scratch,
@@ -301,11 +313,11 @@ test("with bash not requested, the host's own snippet is what the model reads", 
 });
 
 /**
- * The tool names the `bash` guidance must not mention. `read`, `grep` and `edit` are allowed there
+ * The tool names the `bash` guidance must not mention. `read`, `search` and `edit` are allowed there
  * now (the named-file-tools rule), and so are the shell commands the guidance replaces: only the
  * other tools stay absent, since naming a tool the guidance never points at is the stale case.
  */
-const FORBIDDEN = ["find", "ls", "write", "explore", "recall"] as const;
+const FORBIDDEN = ["find", "ls", "write", "explore", "recall", "grep"] as const;
 
 function forbiddenIn(text: string): string[] {
   const found: string[] = FORBIDDEN.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
@@ -326,7 +338,7 @@ interface Scenario {
   readonly fixture?: keyof typeof FIXTURES;
   /** The names the first request declares, in the host's own order. */
   readonly declared: readonly string[];
-  /** Whether the seam appends the bash sentence: it names read, grep and edit, so it needs all three. */
+  /** Whether the seam appends the bash sentence: it names read, search and edit, so it needs all three. */
   readonly bashLine: boolean;
 }
 
@@ -340,8 +352,8 @@ interface Scenario {
 const SCENARIOS: readonly Scenario[] = [
   {
     label: "the full native surface",
-    tools: "read, grep, edit, bash, find, ls",
-    declared: ["read", "grep", "edit", "bash", "find", "ls"],
+    tools: "read, grep, edit, bash, find, ls, search",
+    declared: ["read", "grep", "edit", "bash", "find", "ls", "search"],
     bashLine: true,
   },
   {
@@ -367,9 +379,9 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     label: "a loadout that hides one declaration from the request",
-    tools: "bash,read,grep,edit,find,hide_edit",
+    tools: "bash,read,grep,edit,find,search,hide_edit",
     fixture: "hideEditDeclaration",
-    declared: ["read", "grep", "bash", "find"],
+    declared: ["read", "grep", "search", "bash", "find"],
     bashLine: true,
   },
 ];
@@ -407,7 +419,7 @@ for (const scenario of SCENARIOS) {
       }
 
       // The declaration carries the seam's sentence only when every tool it names is declared:
-      // bash names read, grep and edit, so a scenario that narrowed them away must not see it.
+      // bash names read, search and edit, so a scenario that narrowed them away must not see it.
       const bash = declared(request, "bash");
       assert.ok(bash, `${scenario.label}: bash is declared`);
       assert.equal(

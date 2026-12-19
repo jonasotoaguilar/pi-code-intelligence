@@ -18,6 +18,7 @@ import {
   type PrefetchOutcome,
 } from "../intelligence/prefetch/index.ts";
 import type { RecallService } from "../context/recall/service.ts";
+import { createDeliveredFunctions } from "../context/delivered-functions.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
@@ -52,6 +53,7 @@ import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
+import { registerSearchTool } from "./tools/search.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
@@ -77,7 +79,7 @@ import { createWorkspaceResolutionCache } from "./workspace-cache.ts";
  */
 
 /** Gate arms reported by `doctor`; each one is switched on explicitly. */
-export const REPORTED_FEATURES = ["explore", "recall", "outputShaping"] as const;
+export const REPORTED_FEATURES = ["search", "explore", "recall", "outputShaping"] as const;
 
 /** The one automatic write `explore` may perform: creating its own index, bounded. */
 export const EXPLORE_LAZY_INDEX_MS = DEFAULT_EXPLORE_BUDGETS.lazyInitMs;
@@ -562,8 +564,10 @@ function releaseSession(box: SessionBox): void {
  * can neither widen nor swap them; unknown means denied. Shared by every tool this package
  * registers, so one call cannot be authorized differently from another.
  *
- * `lazyIndex` is the caller's decision and the only one: `explore` owns the single automatic index
- * write, every other caller reads an index that already exists or reports it missing.
+ * Only direct `explore` calls allow bounded lazy index preparation. `search` stays read-only: a
+ * structural query on an unindexed workspace reports a missing index and falls back to literal
+ * text/path matching instead of paying a hidden index build. Hooks and replacements read an
+ * existing index or report that it is missing.
  */
 function authorizationPlan(
   state: SessionState,
@@ -589,6 +593,25 @@ function authorizationPlan(
     },
     defaults: { role: state.config.roles.default, modelProfile: state.config.modelProfiles.default },
   };
+}
+
+/**
+ * The `search` plan: the same single read authorization as `explore`, without lazy-index
+ * preparation, gated by search's own flag (`features.search`, on by default). A host that does
+ * not report its active tools is denied by `authorizationPlan` exactly as explore is; the flag
+ * check only ever denies.
+ */
+function searchPlan(
+  state: SessionState,
+  host: Pick<ExtensionAPI, "getActiveTools">,
+): ExplorePlan {
+  if (state.config.features.search !== true) {
+    return {
+      status: "denied",
+      denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
+    };
+  }
+  return authorizationPlan(state, host, { lazyIndex: false });
 }
 
 /**
@@ -632,8 +655,31 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     cwd: () => box.state.cwd,
     policy: () => box.state.config.autotest,
   });
+  const deliveredFunctions = createDeliveredFunctions();
+  /** Tool call ids a nested call (codemode script) issued, tracked from the host's own events. */
+  const nestedToolCallIds = new Set<string>();
+  pi.on("tool_execution_start", (event: unknown) => {
+    const fields = event as { toolCallId?: unknown; parentToolCallId?: unknown } | undefined;
+    if (
+      typeof fields?.toolCallId === "string" &&
+      typeof fields?.parentToolCallId === "string" &&
+      fields.parentToolCallId.length > 0
+    ) {
+      nestedToolCallIds.add(fields.toolCallId);
+    }
+    return undefined;
+  });
+  pi.on("tool_execution_end", (event: unknown) => {
+    const fields = event as { toolCallId?: unknown; parentToolCallId?: unknown } | undefined;
+    if (typeof fields?.toolCallId === "string" && typeof fields?.parentToolCallId === "string") {
+      nestedToolCallIds.delete(fields.toolCallId);
+    }
+    return undefined;
+  });
+  const resolveWorkspaceFresh = (cwd: string) =>
+    resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
   const workspaceCache = createWorkspaceResolutionCache({
-    resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
+    resolve: resolveWorkspaceFresh,
     invalidated: () => mutations.take(),
   });
 
@@ -701,6 +747,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       withDescriptionLoadout(
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          delivered: deliveredFunctions,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -770,6 +817,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   }
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
+  let searchToolRegistered = false;
   let testEvidenceToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
@@ -860,8 +908,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     },
   });
 
+  pi.on("session_compact", () => {
+    deliveredFunctions.clearAll();
+  });
+
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
+      deliveredFunctions.clearAll();
       releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
       workspaceCache.invalidate();
@@ -915,6 +968,21 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           authorization: () => explorePlan(box.state, pi),
           telemetry: () => box.state.telemetry,
           // The selector is part of this tool's own registration, so it is decided here.
+          knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+          defaultContent: box.state.config.explore.defaultContent,
+        }).registered;
+      }
+      if (box.state.config.features.search === true && !searchToolRegistered) {
+        // The product baseline: `search` registers by default from the same workspace cache and
+        // the same one-read authorization as `explore` (its own flag decided here); the explicit
+        // `features.explore` opt-in above is unchanged.
+        searchToolRegistered = registerSearchTool(pi, {
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          resolveWorkspaceFresh,
+          delivered: deliveredFunctions,
+          isNestedCall: (id) => nestedToolCallIds.has(id),
+          authorization: () => searchPlan(box.state, pi),
+          telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;

@@ -40,6 +40,8 @@ const features = Type.Object(
     incrementalResults: Type.Boolean(),
     // Gate arms: each one is turned on explicitly, never inherited from another feature.
     explore: Type.Boolean(),
+    /** Product baseline (unified-search-baseline S4-S5): the unified `search` tool ships on; an explicit layer may pin it off. */
+    search: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
@@ -144,7 +146,11 @@ export type ConfigLayer = Static<typeof ConfigLayerSchema>;
 
 export const DEFAULT_CONFIG: Config = Object.freeze({
   schemaVersion: 1,
-  integration: { mode: "augmented", replaceTools: [] },
+  // Product baseline (S4-S5, T6): same-name replacements for `read` (batch/selector read and
+  // delivered-block reuse), `edit` (multi-file `files` and explicit `replace_all`) and `bash`
+  // (per-call `workdir`). Every one delegates to the host's own execution when its added form is
+  // not used; the pre-registration gate still declines beside Gentle Shell quiet tools.
+  integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
   providers: { structural: "codegraph", textual: "ripgrep" },
   features: {
     // E02 delivered behind this key: with it on, the owned `read` and the Bash hook add one
@@ -154,6 +160,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     failureRetrieval: false,
     incrementalResults: false,
     explore: false,
+    search: true,
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,
@@ -201,6 +208,7 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "telemetry.includeSource",
   "telemetry.includePrompts",
   "features.explore",
+  "features.search",
   "features.recall",
   "features.outputShaping",
   "features.knowledgeRetrieval",

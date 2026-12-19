@@ -30,7 +30,12 @@ import {
  */
 
 const SAMPLE_TEXT = "NATIVE_READ_CONTENT";
-const GATE_ARMS = { features: { explore: true, recall: true, outputShaping: true } };
+// Pinned to the historical surface: the shipped baseline now defaults `search` on and requests
+// `bash` replacement, which beside quiet tools would be a second same-name registrar.
+const GATE_ARMS = {
+  integration: { mode: "augmented", replaceTools: [] },
+  features: { explore: true, recall: true, outputShaping: true, search: false },
+};
 
 let binary: string | undefined;
 let quietTools: string | undefined;

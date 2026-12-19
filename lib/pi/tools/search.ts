@@ -1,0 +1,779 @@
+/**
+ * The `search` tool: one bounded query interface for discovery (S2–S3, S5).
+ *
+ * One call routes by the query's shape: a quoted literal is a literal text search, a path or glob
+ * lists matching files, a bare identifier finds its definition, and a relationship question
+ * returns verified structural evidence with source ranges. No mode knob is published: scope and
+ * workdir only restrict or target the search.
+ *
+ * Every route first takes the composition's authorization plan exactly once — the same snapshot
+ * `explore` uses — and a denial reaches neither a provider nor a host tool. Structural modes
+ * reuse the `explore` retrieval pipeline under that plan; text and path modes delegate to the
+ * host's own grep/find/ls definitions with the workspace root as cwd and an explicit limit, so
+ * their matching, truncation and notices stay the host's. Scope and path queries are validated
+ * against the authorized read roots before anything runs: an escaping or symlink-escaping path
+ * is refused, never searched. No shell is used anywhere. When the structural index cannot
+ * answer, the call falls back to a literal text (or path) search and says so in the result;
+ * an empty result states its scope/coverage and never claims completeness or proof of absence.
+ */
+
+import { stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
+
+import {
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  type ExtensionAPI,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import Type, { type Static } from "typebox";
+
+import {
+  fingerprintDeliveredLines,
+  splitDeliveredLines,
+  type DeliveredFunctions,
+} from "../../context/delivered-functions.ts";
+import type { RequestContext } from "../../../contracts/workspace.ts";
+import type { WorkspaceResolution } from "../../workspace/identity.ts";
+import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
+import { resolveIntent } from "../../intelligence/intent/resolve.ts";
+import { mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
+import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
+import { resolveReadablePath } from "../../workspace/scope.ts";
+import { validatedToolList } from "../host/capabilities.ts";
+import type { ExploreDenial, ExplorePlan, ExploreToolDeps } from "./explore.ts";
+import { sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
+
+/** The one name this adapter registers; the composition decides whether the arm is on. */
+export const SEARCH_TOOL_NAME = "search";
+
+/** The resolved routes; `question` is only reachable from a free-form query. */
+export type ConcreteSearchMode =
+  | "text"
+  | "path"
+  | "symbol"
+  | "callers"
+  | "impact"
+  | "flow"
+  | "related"
+  | "question";
+export type StructuralSearchMode = Exclude<ConcreteSearchMode, "text" | "path">;
+
+/** The composition's deps, unchanged: the same authorization, workspace and providers `explore` takes. */
+export interface SearchToolDeps extends ExploreToolDeps {
+  /**
+   * The session registry of blocks this tool delivered in full (S9–S10), injected by the
+   * composition; absent, nothing is recorded and `read` re-delivers everything as before.
+   */
+  delivered?: DeliveredFunctions;
+  /**
+   * Whether this call is nested inside another tool (a `codemode` script): nested output goes to
+   * the script, not the transcript, so nothing delivered there is recorded as visible to the model.
+   * The composition wires this from `tool_execution_start` events carrying `parentToolCallId`.
+   */
+  isNestedCall?: (toolCallId: string) => boolean;
+  /**
+   * Fresh workspace resolution for an explicit `workdir` target. The session cache keys by cwd
+   * string and can outlive a symlink alias moved or removed between calls, so an explicit workdir
+   * must resolve the current path rather than a cached answer for the alias. Absent, the ordinary
+   * resolver is used (tests and uncomposed callers).
+   */
+  resolveWorkspaceFresh?: (cwd: string) => Promise<WorkspaceResolution>;
+}
+
+export const SEARCH_TOOL_LABEL = "Search";
+
+/**
+ * One purposeful interface (S2): the query carries the intent, and `scope`/`workdir` only restrict
+ * or target. The worked examples are the routing contract, stated once where a caller decides
+ * which form to write.
+ */
+export const SEARCH_TOOL_DESCRIPTION =
+  "Ask search first with the whole question, or with the exact term, file or path, instead of chaining bash grep, rg, sed or cat. " +
+  "The query shape routes automatically: " +
+  'search({query:"application/json"}) is a literal text search inside file contents; ' +
+  'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
+  'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
+  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end). ' +
+  "Wrap exact text in quotes when a word must match literal contents. " +
+  "One call answers one question: do not split it into many term searches; after the answer, use `read` for missing ranges only. " +
+  "If the result reports partial or missing evidence, query the named gap before claiming a complete answer. " +
+  "Results are bounded and state coverage and limits; empty means no match within scope/coverage, not proof of absence. " +
+  "Optional `scope` limits the workspace-relative search; optional `workdir` targets another path or linked worktree " +
+  "(the workspace containing it is searched). When the structural index is missing or cannot answer, a structural " +
+  "query falls back to literal text or path matching and says so.";
+
+export const SearchInputSchema = Type.Object(
+  {
+    query: Type.String({
+      minLength: 1,
+      maxLength: 500,
+      description:
+        'Literal text (quote to search a word literally), path/glob, identifier or relationship question, e.g. "application/json", "\\"refreshSession\\"", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
+    }),
+    scope: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 500,
+        description:
+          'Workspace-relative file or directory that limits the search, e.g. "src"; omit for the whole workspace. A scope escaping the workspace is refused.',
+      }),
+    ),
+    workdir: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 500,
+        description:
+          'Optional working directory for this search, such as another linked worktree or path; a relative path resolves against the call cwd. Defaults to the call cwd.',
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type SearchInput = Static<typeof SearchInputSchema>;
+
+export interface SearchToolDetails {
+  /** The route actually taken, visible without telemetry: adoption is not evidence. */
+  readonly mode: ConcreteSearchMode;
+  /** Set only when a structural call fell back, naming the matching that answered instead. */
+  readonly fallback?: "text" | "path";
+}
+
+/** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
+export const SEARCH_PROMPT_SNIPPET =
+  "Search with search: literal text, file paths, definitions, callers and impact in one call";
+
+/** At most three bullets, each naming the tool and the form it takes. */
+export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
+  "Ask search first with the whole question or a bare literal, path/glob or identifier; do not use bash grep, rg, sed or cat to find or read code.",
+  "After search, use read only for ranges or blocks it did not show; lines search showed in full count as read. If search reports partial coverage, query or inspect the named gap before claiming a complete answer.",
+];
+
+/** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
+const SEARCH_TEXT_LIMIT = 100;
+const SEARCH_PATH_LIMIT = 1_000;
+
+/* -------------------------------------------------------------------------- */
+/* Authorization: the same one-snapshot plan `explore` takes                   */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_DEFAULTS = Object.freeze({ role: "default", modelProfile: "universal" } as const);
+
+const UNRESOLVED_AUTHORIZATION: ExploreDenial = {
+  code: "authorization-unknown",
+  reason: "this call has no authorization; an unknown authorization is denied",
+};
+
+const FAILED_AUTHORIZATION: ExploreDenial = {
+  code: "guard-failed",
+  reason: "the policy guard could not resolve an authorization for this call",
+};
+
+function deniedPlan(denial: ExploreDenial): ExplorePlan {
+  return { status: "denied", denial };
+}
+
+function planDefaults(value: unknown): { readonly role: string; readonly modelProfile: string } {
+  const candidate = value as { role?: unknown; modelProfile?: unknown } | undefined;
+  const role = candidate?.role;
+  const modelProfile = candidate?.modelProfile;
+  if (typeof role !== "string" || role.length === 0 || typeof modelProfile !== "string" || modelProfile.length === 0) {
+    return DEFAULT_DEFAULTS;
+  }
+  return Object.freeze({ role, modelProfile });
+}
+
+function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
+  if (verdict?.status === "denied") {
+    const denial = verdict.denial;
+    if (typeof denial?.code === "string" && typeof denial.reason === "string") {
+      return deniedPlan({ code: denial.code, reason: denial.reason });
+    }
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  if (verdict?.status !== "authorized") {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  const tools = validatedToolList(verdict.tools);
+  if (tools === undefined) {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  return {
+    status: "authorized",
+    tools,
+    providers: Object.freeze({ ...(verdict.providers ?? {}) }),
+    defaults: planDefaults(verdict.defaults),
+  };
+}
+
+/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. */
+function resolvePlan(deps: SearchToolDeps): ExplorePlan {
+  const decide = deps.authorization;
+  if (decide !== undefined) {
+    try {
+      return planFromDecision(decide());
+    } catch {
+      return deniedPlan(FAILED_AUTHORIZATION);
+    }
+  }
+  const fallback = deps.allowedTools;
+  if (fallback === undefined) {
+    return deniedPlan(UNRESOLVED_AUTHORIZATION);
+  }
+  try {
+    const tools = validatedToolList(fallback());
+    if (tools === undefined) {
+      return deniedPlan(UNRESOLVED_AUTHORIZATION);
+    }
+    return {
+      status: "authorized",
+      tools,
+      providers: Object.freeze({ ...(deps.providers === undefined ? {} : deps.providers()) }),
+      defaults: planDefaults(deps.defaults?.()),
+    };
+  } catch {
+    return deniedPlan(FAILED_AUTHORIZATION);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mode routing: the query shape decides, an explicit mode only disambiguates  */
+/* -------------------------------------------------------------------------- */
+
+const CALLERS_QUERY = /\b(who calls|who uses|who invokes|callers? of|list (?:the )?callers?|find (?:the )?callers?|all callers?)\b/i;
+const IMPACT_QUERY = /\b(what breaks|breaks if|impact(?:ed)?(?: of| by)?|affected by|what is affected|what's affected)\b/i;
+const RELATED_QUERY =
+  /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|list (?:every|all)|complete set)\b/i;
+const FLOW_QUERY = /\b(flows?|flowing|reaches?|reach(?:es|ing)?|chains?|pipeline|execution through|trace(?:s)? through)\b/i;
+const GLOB_CHARS = /[*?[]/;
+
+/** A path or glob shape, read with the retrieval pipeline's own intent resolver. */
+function isPathLikeOrGlob(value: string): boolean {
+  const shape = resolveIntent(value).shape;
+  if (shape === "file-path" || shape === "glob") {
+    return true;
+  }
+  return GLOB_CHARS.test(value) && !/\s/.test(value);
+}
+
+/** The route a query's shape selects. */
+function resolveAutoMode(query: string): ConcreteSearchMode {
+  const intent = resolveIntent(query);
+  // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
+  // resolver already classifies a quoted shape as literal, so it wins over the path/glob check.
+  // An unquoted glob still resolves to shape "glob" here and falls through to path below.
+  if (intent.shape === "literal" || intent.shape === "stack-trace") {
+    return "text";
+  }
+  if (isPathLikeOrGlob(query)) {
+    return "path";
+  }
+  if (intent.task === "flow" || FLOW_QUERY.test(query)) {
+    return "flow";
+  }
+  if (CALLERS_QUERY.test(query)) {
+    return "callers";
+  }
+  if (IMPACT_QUERY.test(query)) {
+    return "impact";
+  }
+  if (RELATED_QUERY.test(query)) {
+    return "related";
+  }
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return "symbol";
+  }
+  if (intent.mode === "textual") {
+    return "text";
+  }
+  // A free-form question ("which files re-export ...?") is hybrid retrieval over the raw query,
+  // not a symbol lookup: pass it through unchanged so the intent resolver decides the mode.
+  return "question";
+}
+
+/** The query text each structural mode sends through the explore intent resolver. */
+function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
+  switch (mode) {
+    case "question":
+    case "symbol":
+      return raw;
+    case "callers":
+      return /\b(who calls|who uses|callers of)\b/i.test(raw) ? raw : `who calls ${raw}`;
+    case "impact":
+      return /\b(what breaks|impact|affected)\b/i.test(raw) ? raw : `what breaks if I change ${raw}`;
+    case "flow":
+      return /\b(flows?|reaches?|chains?|pipeline|through)\b/i.test(raw)
+        ? raw
+        : `how does execution flow through ${raw}`;
+    case "related": {
+      const { shape } = resolveIntent(raw);
+      return shape === "identifier" || shape === "qualified-identifier" ? `who calls ${raw}` : raw;
+    }
+  }
+}
+
+/** The identifier-like term a question names, for the literal fallback search. */
+function fallbackTermFor(value: string): string {
+  const intent = resolveIntent(value);
+  const term = intent.terms.find((candidate) => /^[A-Za-z_$][A-Za-z0-9_$.-]*$/.test(candidate));
+  return term ?? value.trim();
+}
+
+/** True when the structural provider was not composed or could not answer this call. */
+function structuralUnavailable(result: ExploreResult): boolean {
+  const report = result.coverage.providers.find((provider) => provider.role === "structural");
+  if (report === undefined) {
+    return true;
+  }
+  return report.status === "skipped" || report.status === "unavailable" || report.status === "not-initialized" ||
+    report.status === "unsupported" || report.status === "failed";
+}
+
+/* -------------------------------------------------------------------------- */
+/* Result shapes                                                               */
+/* -------------------------------------------------------------------------- */
+
+interface SearchOutcome {
+  readonly text: string;
+  readonly details: SearchToolDetails;
+  readonly isError?: boolean;
+  readonly structured?: ExploreResult;
+}
+
+function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
+  return {
+    outcome: "denied",
+    query,
+    ...(scope === undefined ? {} : { scope }),
+    intent: { shape: "unknown", mode: "hybrid" },
+    groups: [],
+    coverage: {
+      completeness: "unknown",
+      unresolved: [],
+      limits: [`policy-guard:${denial.code}`],
+      providers: [],
+      estimatedTokens: 0,
+      truncated: false,
+      deadlineMs,
+    },
+    message: denial.reason,
+  };
+}
+
+function resultText(value: { readonly content?: unknown }): string {
+  const content = value.content;
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .map((block) => {
+      const text = (block as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("");
+}
+
+const EMPTY_NOTE = "[search: no match within scope/coverage; empty is not proof of absence]";
+
+/* -------------------------------------------------------------------------- */
+/* The tool                                                                    */
+/* -------------------------------------------------------------------------- */
+
+export function createSearchTool(
+  deps: SearchToolDeps,
+): ToolDefinition<typeof SearchInputSchema, SearchToolDetails> {
+  const budgets = mergeBudgets(deps.budgets);
+
+  /**
+   * Records every block this result is about to show the agent in full (S9–S10): a snippet is
+   * complete only when it is present, not truncated, and carries exactly the item's line count —
+   * a partial snippet proves only those lines were seen, so it records nothing. A call nested
+   * inside a codemode script delivers to the script, not the transcript; `ToolSessionContext`
+   * exposes no marker for that today, and a `parentToolCallId` on the context is honoured if one
+   * is ever added.
+   */
+  const recordDelivered = (
+    result: ExploreResult,
+    workspaceRoot: string,
+    ctx: unknown,
+    toolCallId: string,
+  ): void => {
+    const delivered = deps.delivered;
+    if (delivered === undefined) {
+      return;
+    }
+    const parent = (ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+    if (typeof parent === "string" && parent.length > 0) {
+      return;
+    }
+    if (deps.isNestedCall?.(toolCallId) === true) {
+      return;
+    }
+    for (const group of result.groups) {
+      for (const item of group.items) {
+        if (item.snippet === undefined || item.snippetTruncated === true) {
+          continue;
+        }
+        const lines = splitDeliveredLines(item.snippet);
+        if (lines.length !== item.endLine - item.startLine + 1) {
+          continue;
+        }
+        delivered.record(workspaceRoot, item.relativePath, {
+          startLine: item.startLine,
+          endLine: item.endLine,
+          ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
+          fingerprint: fingerprintDeliveredLines(lines),
+        });
+      }
+    }
+  };
+
+  async function run(
+    toolCallId: string,
+    params: SearchInput,
+    mode: ConcreteSearchMode,
+    signal: AbortSignal | undefined,
+    ctx: unknown,
+  ): Promise<SearchOutcome> {
+    const header = `[search: mode=${mode}]`;
+    // The authorization snapshot is taken exactly once, before the workspace and before every
+    // provider or host tool, so a session change during the call cannot widen what it uses.
+    const plan = resolvePlan(deps);
+    if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
+      const denial = plan.status === "denied" ? plan.denial : {
+        code: "tool-inactive",
+        reason: "search is not active in the host's tool selection",
+      };
+      return {
+        text: `${header}\nDenied: ${denial.reason}`,
+        details: { mode },
+        isError: true,
+        structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+      };
+    }
+    const toolContext = ctx as ToolSessionContext | undefined;
+    const cwd = toolContext?.cwd;
+    if (cwd === undefined || cwd.length === 0) {
+      return {
+        text: `${header}\nError: the host did not provide a working directory`,
+        details: { mode },
+        isError: true,
+      };
+    }
+    const workdir = params.workdir;
+    const searchDirectory = workdir === undefined ? cwd : isAbsolute(workdir) ? workdir : resolve(cwd, workdir);
+    const resolveTarget = workdir === undefined
+      ? deps.resolveWorkspace
+      : (deps.resolveWorkspaceFresh ?? deps.resolveWorkspace);
+    const resolution = await resolveTarget(searchDirectory);
+    if (resolution.status !== "resolved") {
+      return {
+        text: `${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        details: { mode },
+        isError: true,
+      };
+    }
+    const workspace = resolution.workspace;
+    const authorizedScope = {
+      readRoots: [workspace.root],
+      allowedTools: [...plan.tools],
+      policyVersion: `search:${SEARCH_TOOL_NAME}`,
+    };
+
+    // A caller scope is validated against the canonical read roots — `..`, absolute escapes and
+    // symlink escapes are refused — and only its workspace-relative form is ever handed on.
+    let scopePath: string | undefined;
+    let scopeRoot: string | undefined;
+    if (params.scope !== undefined) {
+      const guarded = await resolveReadablePath(authorizedScope, workspace, params.scope);
+      if (guarded.status === "denied") {
+        const denial: ExploreDenial = {
+          code: guarded.reason,
+          reason: `scope "${params.scope}" is not readable (${guarded.detail})`,
+        };
+        return {
+          text: `${header}\nDenied: ${denial.reason}`,
+          details: { mode },
+          isError: true,
+          structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+        };
+      }
+      scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
+      scopeRoot = guarded.realPath;
+    }
+
+    const hostCtx = { ...(ctx as Record<string, unknown>), cwd: workspace.root };
+
+    // Host text/path results are relative to their search root, so the validated scope is
+    // stated in the route line wherever one was given.
+    const scopedHeader =
+      scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
+
+    // Strip matching surrounding single, double or backtick quotes from a trimmed copy used
+    // only for detection; never trim an unquoted input, whose surrounding spaces are part of
+    // the term. An empty inner (e.g. `""`) keeps the original value, so it searches the raw
+    // two-character literal instead of matching every line.
+    const literalTerm = (value: string): string => {
+      const trimmed = value.trim();
+      if (
+        trimmed.length >= 2 &&
+        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+          (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+          (trimmed.startsWith("`") && trimmed.endsWith("`")))
+      ) {
+        const inner = trimmed.slice(1, -1);
+        return inner.length > 0 ? inner : value;
+      }
+      return value;
+    };
+
+    const hostText = async (pattern: string): Promise<string> => {
+      const definition = createGrepToolDefinition(workspace.root);
+      const result = await definition.execute(
+        toolCallId,
+        {
+          pattern,
+          literal: true,
+          limit: SEARCH_TEXT_LIMIT,
+          // Pi interprets a leading @ on relative tool paths. Pass the validated real path.
+          ...(scopeRoot === undefined ? {} : { path: scopeRoot }),
+        },
+        signal,
+        undefined,
+        hostCtx as never,
+      );
+      return resultText(result);
+    };
+
+    const hostFind = async (pattern: string): Promise<string> => {
+      const definition = createFindToolDefinition(workspace.root);
+      const result = await definition.execute(
+        toolCallId,
+        {
+          pattern,
+          limit: SEARCH_PATH_LIMIT,
+          ...(scopeRoot === undefined ? {} : { path: scopeRoot }),
+        },
+        signal,
+        undefined,
+        hostCtx as never,
+      );
+      return resultText(result);
+    };
+
+    const hostList = async (path: string): Promise<string> => {
+      const definition = createLsToolDefinition(workspace.root);
+      const result = await definition.execute(
+        toolCallId,
+        { path, limit: SEARCH_PATH_LIMIT },
+        signal,
+        undefined,
+        hostCtx as never,
+      );
+      return resultText(result);
+    };
+
+    const deniedPath = (reason: string): SearchOutcome => ({
+      text: `${header}\nDenied: ${reason}`,
+      details: { mode: "path" },
+      isError: true,
+    });
+
+    /** A path query may not escape: no `..` segment, no absolute outside path, literal prefix inside. */
+    const validatePathQuery = async (
+      query: string,
+    ): Promise<{ readonly pattern: string } | { readonly denied: string }> => {
+      if (query.split(/[\\/]+/).includes("..")) {
+        return { denied: `path query "${query}" escapes the workspace with '..'` };
+      }
+      if (isAbsolute(query)) {
+        const anchor = scopeRoot ?? workspace.root;
+        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
+        if (guarded.status === "denied") {
+          return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
+        }
+        // Native find interprets the pattern relative to its search root, not the workspace.
+        return { pattern: relative(anchor, guarded.realPath) || "." };
+      }
+      // A glob's literal directory prefix must itself resolve inside the workspace, so a
+      // symlinked segment cannot smuggle the search outside the scope.
+      const literalPrefix = query.split(/[*?[]/)[0] ?? "";
+      const prefixDir = literalPrefix.slice(0, Math.max(literalPrefix.lastIndexOf("/"), literalPrefix.lastIndexOf("\\")) + 1);
+      const prefixPath = prefixDir.replace(/\\/g, "/").replace(/\/$/, "");
+      if (prefixPath.length > 0) {
+        const guarded = await resolveReadablePath(authorizedScope, workspace, prefixPath);
+        if (guarded.status === "denied") {
+          return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
+        }
+      }
+      return { pattern: query };
+    };
+
+    const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
+
+    if (mode === "text") {
+      const text = await hostText(literalTerm(params.query));
+      return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
+    }
+
+    if (mode === "path") {
+      const checked = await validatePathQuery(params.query);
+      if ("denied" in checked) {
+        return deniedPath(checked.denied);
+      }
+      let text: string;
+      if (!GLOB_CHARS.test(checked.pattern) && scopePath === undefined) {
+        // A plain path names one place: a directory is listed, a file is found by its path.
+        const guarded = await resolveReadablePath(authorizedScope, workspace, checked.pattern);
+        if (guarded.status === "denied") {
+          return deniedPath(`path query "${params.query}" is not readable (${guarded.detail})`);
+        }
+        const info = await stat(guarded.realPath).catch(() => undefined);
+        text =
+          info?.isDirectory() === true
+            ? await hostList(guarded.realPath)
+            : await hostFind(checked.pattern);
+      } else {
+        text = await hostFind(checked.pattern);
+      }
+      return { text: `${scopedHeader}\n${text}${noteIfEmpty(text)}`, details: { mode } };
+    }
+
+    // Structural modes: the explore pipeline under this call's one authorization snapshot.
+    const { sessionId, branchId } = sessionIdsOf(toolContext);
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    if (signal?.aborted === true) {
+      controller.abort();
+    } else {
+      signal?.addEventListener("abort", abort, { once: true });
+    }
+    const requestContext: RequestContext = {
+      workspace,
+      sessionId,
+      branchId,
+      callId: toolCallId,
+      role: plan.defaults.role,
+      modelProfile: plan.defaults.modelProfile,
+      authorizedScope,
+      deadlineMs: budgets.deadlineMs,
+      signal: controller.signal,
+    };
+    // Search publishes no content selector of its own; while knowledge retrieval is on it uses
+    // the composition's default, exactly as an omitted `explore` selector does.
+    const content: ExploreContent | undefined =
+      deps.knowledgeRetrieval === true ? deps.defaultContent : undefined;
+    const retrieveDeps = {
+      ...plan.providers,
+      budgets,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    };
+    try {
+      const result = await retrieveExploration(
+        {
+          query: structuralQueryFor(mode, params.query),
+          ...(scopePath === undefined ? {} : { scope: scopePath }),
+          ...(content === undefined ? {} : { content }),
+          ctx: requestContext,
+        },
+        retrieveDeps,
+      );
+
+      if (result.outcome === "denied") {
+        return {
+          text: `${header}\n${formatExploreResult(result)}`,
+          details: { mode },
+          isError: true,
+          structured: result,
+        };
+      }
+      if (
+        !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
+        result.groups.length === 0 && structuralUnavailable(result)
+      ) {
+        const term = fallbackTermFor(params.query);
+        if (isPathLikeOrGlob(params.query)) {
+          const checked = await validatePathQuery(params.query);
+          if (!("denied" in checked)) {
+            const text = await hostFind(checked.pattern);
+            return {
+              text:
+                `${scopedHeader} fallback=path\n` +
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${text}${noteIfEmpty(text)}`,
+              details: { mode, fallback: "path" },
+              structured: result,
+            };
+          }
+          return deniedPath(checked.denied);
+        }
+        const text = await hostText(term);
+        return {
+          text:
+            `${scopedHeader} fallback=text\n` +
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}"]\n${text}${noteIfEmpty(text)}`,
+          details: { mode, fallback: "text" },
+          structured: result,
+        };
+      }
+      recordDelivered(result, workspace.root, ctx, toolCallId);
+      return {
+        text: `${header}\n${formatExploreResult(result)}`,
+        details: { mode },
+        ...(result.outcome === "error" ? { isError: true } : {}),
+        structured: result,
+      };
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  return {
+    name: SEARCH_TOOL_NAME,
+    label: SEARCH_TOOL_LABEL,
+    description: SEARCH_TOOL_DESCRIPTION,
+    promptSnippet: SEARCH_PROMPT_SNIPPET,
+    promptGuidelines: [...SEARCH_PROMPT_GUIDELINES],
+    parameters: SearchInputSchema,
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      const toolContext = ctx as ToolSessionContext | undefined;
+      const mode: ConcreteSearchMode =
+        params.query === undefined || params.query.trim().length === 0
+          ? "symbol"
+          : resolveAutoMode(params.query);
+      if (params.query === undefined || params.query.trim().length === 0) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+      try {
+        const outcome = await run(toolCallId, params, mode, signal ?? toolContext?.signal, ctx);
+        return {
+          content: [{ type: "text", text: outcome.text }],
+          details: outcome.details,
+          ...(outcome.structured === undefined ? {} : { structuredContent: outcome.structured }),
+          ...(outcome.isError === true ? { isError: true } : {}),
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${detail}` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+    },
+  };
+}
+
+/** Registers the tool; the caller decides whether the search arm is on. */
+export function registerSearchTool(
+  pi: Pick<ExtensionAPI, "registerTool">,
+  deps: SearchToolDeps,
+): { registered: boolean } {
+  pi.registerTool(createSearchTool(deps));
+  return { registered: true };
+}

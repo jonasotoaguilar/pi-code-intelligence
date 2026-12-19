@@ -26,7 +26,12 @@ import { findPi, makeScratch, type Scratch } from "./support.ts";
 const NATIVE_TOOLS = ["read", "grep", "write", "edit", "find", "ls"] as const;
 /** The host's own `find` message when `fd` is absent and the offline harness cannot download it. */
 const FIND_FD_UNAVAILABLE = "fd is not available and could not be downloaded";
-const GATE_ARMS = { features: { explore: true, recall: true, outputShaping: true } };
+// Pinned to the historical surface: the shipped baseline now defaults `search` on and requests
+// `bash` replacement, so the augmented-mode cases state the old mode explicitly (search-baseline.test.ts proves the new default).
+const GATE_ARMS = {
+  integration: { mode: "augmented", replaceTools: [] },
+  features: { explore: true, recall: true, outputShaping: true, search: false },
+};
 const SAMPLE_TEXT = "ALPHA\nBETA_MARKER\n";
 
 let binary: string | undefined;

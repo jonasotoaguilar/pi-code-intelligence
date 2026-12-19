@@ -508,9 +508,9 @@ describe("the shell path reaches the command the way the host's own normalizatio
  * package about `bash`. Plain English verbs are allowed, and so are the shell commands the guidance
  * replaces.
  */
-const FORBIDDEN_GUIDANCE_WORDS = ["find", "ls", "write", "explore", "recall"] as const;
+const FORBIDDEN_GUIDANCE_WORDS = ["find", "ls", "write", "explore", "recall", "grep"] as const;
 
-const NAMED_FILE_TOOLS = ["read", "grep", "edit"] as const;
+const NAMED_FILE_TOOLS = ["read", "search", "edit"] as const;
 
 function namedFileToolsIn(text: string): string[] {
   return NAMED_FILE_TOOLS.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
@@ -526,7 +526,7 @@ function forbiddenIn(text: string): string[] {
   return found;
 }
 
-describe("the shipped bash guidance names read, grep and edit and no other tool", () => {
+describe("the shipped bash guidance names read, search and edit and no other tool", () => {
   const shippedTexts = (): Array<[string, string]> => [
     ["the snippet", BASH_PROMPT_SNIPPET],
     ...[...BASH_PROMPT_GUIDELINES].map(
@@ -535,13 +535,13 @@ describe("the shipped bash guidance names read, grep and edit and no other tool"
     ["the description sentence", BASH_DESCRIPTION_LINE],
   ];
 
-  test("no shipped text names a tool outside read, grep and edit", () => {
+  test("no shipped text names a tool outside read, search and edit", () => {
     for (const [label, text] of shippedTexts()) {
       assert.deepEqual(forbiddenIn(text), [], `${label} names no other tool: ${text}`);
     }
   });
 
-  test("the guidelines name read, grep and edit exactly, and the snippet names only bash", () => {
+  test("the guidelines name read, search and edit exactly, and the snippet names only bash", () => {
     const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
     assert.deepEqual(
       namedFileToolsIn(guidelines).sort(),
