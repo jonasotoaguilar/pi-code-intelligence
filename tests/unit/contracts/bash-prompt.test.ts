@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import { BASH_DESCRIPTION_LINE } from "../../../contracts/tools.ts";
-import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
+import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET, BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
 
 /**
  * The owned `bash` prompt metadata (T18, S12): the line the host's `<tools>` section carried —
@@ -123,15 +123,18 @@ describe("the contract quotes the shipped bash text", () => {
     }
   });
 
-  test("the description sentence is the loadout seam's own constant, and is stated once", () => {
+  test("the owned purpose clause and the optional loadout line are stated from their constants", () => {
     const section = bashSection();
-    assert.ok(section.includes(BASH_DESCRIPTION_LINE), "the contract states the description line");
-    assert.match(section, /single constant/, "the contract says the sentence comes from one constant");
+    assert.ok(section.includes(BASH_PURPOSE_CLAUSE), "the contract states the owned purpose clause");
+    assert.ok(section.includes(BASH_DESCRIPTION_LINE), "the contract states the optional description line");
+    assert.match(section, /Owned description/, "the contract names the owned description");
+    assert.match(section, /BASH_PURPOSE_CLAUSE/, "the contract names the authoritative clause constant");
     assert.equal(
       section.split(BASH_DESCRIPTION_LINE).length - 1,
       1,
-      "the contract quotes the line once, not once per seam",
+      "the contract quotes the optional line once, not once per seam",
     );
+    assert.equal(section.split(BASH_PURPOSE_CLAUSE).length - 1, 1, "the contract quotes the purpose clause once");
   });
 
   test("the classification rule and its mechanical check are stated", () => {

@@ -251,7 +251,7 @@ describe("the declared surface is the host's own definition", () => {
     // transient line, so a later hook that rewrites a description from the initial definition
     // cannot drop it. The host's own words stay an exact prefix; the seam's sentence stays absent here.
     const expectedClause =
-      "Use the shell for builds, tests, Git and other programs; prefer the session's dedicated file tools, where available, for file-only discovery, range reads and mutation.";
+      "Use bash for builds, tests, Git, programs; use available file tools.";
     assert.equal(BASH_PURPOSE_CLAUSE, expectedClause);
     assert.equal(tool.description, `${native.description} ${expectedClause}`);
     assert.ok(tool.description.startsWith(native.description), "the native description is an exact prefix");

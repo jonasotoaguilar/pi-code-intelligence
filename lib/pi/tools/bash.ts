@@ -38,9 +38,8 @@
  * used at the root (T34/L46/L56), and `Type.Unsafe` keeps the optional marker out of the wire schema.
  *
  * The description keeps the host's words as an exact prefix and adds one owned purpose clause
- * (`BASH_PURPOSE_CLAUSE`, T8): the shell runs builds, tests, Git and other programs, and the
- * session's dedicated file tools are preferred, where available, for file-only discovery, range
- * reads and mutation. The clause names no neighbouring tool, so it cannot point at one a narrowed
+ * (`BASH_PURPOSE_CLAUSE`, T8): the shell runs builds, tests, Git and programs, and available
+ * file tools are preferred for files. The clause names no neighbouring tool, so it cannot point at one a narrowed
  * session hides, and living in the definition means a later hook that rewrites a declaration from
  * the initial definition — the host's own codemode hook does — cannot drop it. The seam's named
  * anti-pattern sentence (`BASH_DESCRIPTION_LINE`) is unchanged and still appended behind
@@ -82,7 +81,7 @@ export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
  * neighbouring tool, so it is correct in a session that declares none of them.
  */
 export const BASH_PURPOSE_CLAUSE =
-  "Use the shell for builds, tests, Git and other programs; prefer the session's dedicated file tools, where available, for file-only discovery, range reads and mutation.";
+  "Use bash for builds, tests, Git, programs; use available file tools.";
 
 /**
  * Three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`

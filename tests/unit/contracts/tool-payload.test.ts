@@ -43,17 +43,18 @@ function payloadBytes(surface: Surface): number {
 
 /**
  * The documented budget arithmetic after the product-baseline additions (delivered-block reuse
- * guidance in `read`, `replace_all` in `edit`): read 406 + grep 54 + edit 635 + bash 327
- * (including the 54-byte loadout line and its joining space) = 1,422 bytes, under the 1,500-byte
- * budget. The earlier surface measured 767 bytes (run 14) before these guidance/capability lines.
+ * guidance in `read`, `replace_all` in `edit`, owned bash purpose clause): read 406 + grep 54 +
+ * edit 635 + bash 396 (including the 54-byte loadout line and joined 68-byte purpose clause) =
+ * 1,491 bytes, under the 1,500-byte budget. The earlier surface measured 767 bytes (run 14)
+ * before these guidance/capability lines.
  */
 const TOTAL_BUDGET_BYTES = 1500;
-const EXPECTED_TOTAL_BYTES = 1422;
+const EXPECTED_TOTAL_BYTES = 1491;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 406, grep: 54, edit: 635, bash: 327 } as const;
+const EXPECTED_DELTAS = { read: 406, grep: 54, edit: 635, bash: 396 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
-  test("the four replaced tools pin their per-tool deltas and stay within 800 bytes over native", () => {
+  test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
     const cwd = process.cwd();
     const native: Record<string, Surface> = {
       read: createReadToolDefinition(cwd) as unknown as Surface,
@@ -97,7 +98,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "406 + 54 + 635 + 325 = 1420");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "406 + 54 + 635 + 396 = 1491");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,
