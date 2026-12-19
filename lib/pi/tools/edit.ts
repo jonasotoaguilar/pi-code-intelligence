@@ -133,6 +133,14 @@ export function editReplaceAllNotFoundMessage(path: string, editIndex: number): 
   return `edit: replace_all found 0 occurrences of edits[${String(editIndex)}] in ${path}; nothing was changed.`;
 }
 
+export function editReplaceAllOverlapMessage(path: string, editIndex: number): string {
+  return `edit: replace_all edits[${String(editIndex)}] overlaps another replacement range in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllChangedMessage(path: string): string {
+  return `edit: replace_all file changed after it was read in ${path}; nothing was changed.`;
+}
+
 export function editReplaceAllNoChangeMessage(path: string): string {
   return `edit: replace_all produced no change in ${path}; nothing was changed.`;
 }
@@ -312,7 +320,15 @@ export interface EditAutoTestRequest {
   readonly signal?: AbortSignal;
 }
 
+export interface EditReplaceAllFileIo {
+  /** Test seam; absent means the real `fs/promises` read and write. */
+  readFile?(absolutePath: string): Promise<Buffer>;
+  writeFile?(absolutePath: string, content: string, encoding: "utf-8"): Promise<void>;
+}
+
 export interface EditReplacementDeps {
+  /** Test seam for the two checks inside the replace_all mutation queue; absent means real FS IO. */
+  replaceAllFileIo?: EditReplaceAllFileIo;
   /**
    * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
    * ships; the seam exists so a test can observe the operations the host's own execution performs,
@@ -528,31 +544,39 @@ function findOccurrences(text: string, needle: string): number[] {
 }
 
 /**
- * The whole replace_all computation, before any byte is written: each edit in order against the
- * evolving text. A refusal here (empty, identical, or zero occurrences) throws before the write,
- * so the file is left exactly as it was — including when a later edit is the one that refuses.
+ * The whole replace_all computation against one original snapshot, before any byte is written. Every
+ * edit matches the original text, so a later edit cannot consume text created by an earlier one;
+ * overlapping ranges across edits refuse. A refusal throws before the write, leaving the file as is.
  */
 function computeReplaceAll(
   original: string,
   edits: EditReplacementEdits,
   path: string,
 ): { readonly text: string; readonly counts: readonly number[] } {
-  let current = original;
+  const normalizedOriginal = normalizeToLF(original);
+  const replacements: Array<{ matchIndex: number; matchLength: number; newText: string; editIndex: number }> = [];
   const counts: number[] = [];
   for (const [index, edit] of edits.entries()) {
     const oldText = normalizeToLF(edit.oldText);
     const newText = normalizeToLF(edit.newText);
     if (oldText.length === 0) throw new Error(editReplaceAllEmptyMessage(path, index));
     if (oldText === newText) throw new Error(editReplaceAllIdenticalMessage(path, index));
-    const occurrences = findOccurrences(normalizeToLF(current), oldText);
+    const occurrences = findOccurrences(normalizedOriginal, oldText);
     if (occurrences.length === 0) throw new Error(editReplaceAllNotFoundMessage(path, index));
     counts.push(occurrences.length);
-    current = applyNormalizedReplacements(
-      current,
-      occurrences.map((matchIndex) => ({ matchIndex, matchLength: oldText.length, newText })),
-    );
+    for (const matchIndex of occurrences) {
+      replacements.push({ matchIndex, matchLength: oldText.length, newText, editIndex: index });
+    }
   }
-  return { text: current, counts };
+  replacements.sort((left, right) => left.matchIndex - right.matchIndex || left.editIndex - right.editIndex);
+  for (let index = 1; index < replacements.length; index += 1) {
+    const previous = replacements[index - 1] as (typeof replacements)[number];
+    const current = replacements[index] as (typeof replacements)[number];
+    if (current.matchIndex < previous.matchIndex + previous.matchLength) {
+      throw new Error(editReplaceAllOverlapMessage(path, current.editIndex));
+    }
+  }
+  return { text: applyNormalizedReplacements(original, replacements), counts };
 }
 
 /** A single-file replace_all list, validated before the queue is entered. */
@@ -584,8 +608,11 @@ async function executeReplaceAllFile(
   edits: EditReplacementEdits,
   cwd: string,
   signal: AbortSignal | undefined,
+  io?: EditReplaceAllFileIo,
 ): Promise<{ readonly counts: readonly number[]; readonly occurrences: number }> {
   const absolutePath = resolveEditPath(path, cwd);
+  const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
+  const writeFile = io?.writeFile ?? ((file: string, content: string, encoding: "utf-8") => fsWriteFile(file, content, encoding));
   return withFileMutationQueue(absolutePath, async () => {
     const throwIfAborted = (): void => {
       if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
@@ -600,15 +627,21 @@ async function executeReplaceAllFile(
       throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
     }
     throwIfAborted();
-    const raw = (await fsReadFile(absolutePath)).toString("utf-8");
+    const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    const raw = rawBytes.toString("utf-8");
     const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
     const content = bom === "" ? raw : raw.slice(1);
     const { text, counts } = computeReplaceAll(content, edits, path);
     const finalContent = bom + text;
     if (finalContent === raw) throw new Error(editReplaceAllNoChangeMessage(path));
     throwIfAborted();
-    await fsWriteFile(absolutePath, finalContent, "utf-8");
+    // Narrow an external writer's window: the queue serialises host tool calls, but bytes can
+    // still change between our read and write. Compare what is on disk right before writing.
+    const freshBytes = await readFile(absolutePath);
+    if (!freshBytes.equals(rawBytes)) throw new Error(editReplaceAllChangedMessage(path));
+    throwIfAborted();
+    await writeFile(absolutePath, finalContent, "utf-8");
     // A write already committed must report success; a late abort cannot un-write the bytes.
     return { counts, occurrences: counts.reduce((sum, count) => sum + count, 0) };
   });
@@ -639,11 +672,12 @@ async function editOneFile(
   onUpdate: Parameters<EditExecute>[3],
   ctx: Parameters<EditExecute>[4],
   cwd: string,
+  replaceAllIo?: EditReplaceAllFileIo,
 ): Promise<{ readonly block: string; readonly details: EditBatchFileDetails }> {
   const { index, total } = position;
   try {
     if (file.replace_all === true) {
-      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal);
+      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal, replaceAllIo);
       return {
         block: editBatchReplaceAllFileLine(index, total, file.path, counts),
         details: { path: file.path, status: "edited", replaced: occurrences, replacements: counts, occurrences },
@@ -705,6 +739,7 @@ export function createEditReplacementTool(
           edits,
           cwdOf(ctx) ?? process.cwd(),
           signal,
+          deps.replaceAllFileIo,
         );
         const result: Record<string, unknown> = {
           content: [{ type: "text" as const, text: editReplaceAllSuccessText(filePath, counts) }],
@@ -759,6 +794,7 @@ export function createEditReplacementTool(
         onUpdate,
         ctx,
         cwdOf(ctx) ?? process.cwd(),
+        deps.replaceAllFileIo,
       );
       blocks.push(outcome.block);
       files.push(outcome.details);

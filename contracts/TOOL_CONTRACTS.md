@@ -334,6 +334,8 @@ type EditCall =
 
 Description (shipped): the host's own description with one appended sentence advertising `replace_all` for every literal occurrence of each edit in the named file. The non-atomic contract and the `files` form are advertised by the prompt metadata and the result notice below.
 
+**`replace_all` matches one original snapshot and rechecks bytes before writing.** Every literal `oldText` in `edits[]` is matched against the original file, not against text created by an earlier edit in the same call; a later edit with no original occurrence refuses with the zero-occurrence message, and overlapping replacement ranges across edits refuse with `edit: replace_all edits[i] overlaps another replacement range in <path>; nothing was changed.` The file is read and written inside the host's per-file mutation queue. Immediately before writing, this path reads the file again and compares those bytes with the bytes it computed from; if another writer changed them, it refuses with `edit: replace_all file changed after it was read in <path>; nothing was changed.` This narrows but cannot atomically eliminate an external writer racing between the final read and the host's in-place write.
+
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit with edit: `files` edits several files in one call". Guideline, one short bullet naming `edit`, with the host's own rules and the batch form kept:
 
 - Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).

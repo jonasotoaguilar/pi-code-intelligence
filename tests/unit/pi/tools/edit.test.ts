@@ -764,7 +764,7 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.equal(details.occurrences, 3);
   });
 
-  test("edits apply sequentially on the evolving text, non-overlapping", async () => {
+  test("replace_all edits match the original snapshot, not text created by an earlier edit", async () => {
     const root = scratchRoot();
     write(root, "sample.txt", "foo bar foo\naaaa\naaa\n");
     const result = await call(
@@ -780,10 +780,74 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
       },
       root,
     );
-    // foo->bar (2), then every bar->baz (3 incl. the pre-existing one), then aa non-overlapping.
-    assert.equal(read(root, "sample.txt"), "baz baz baz\nbb\nba\n");
+    // foo->bar (2), the pre-existing bar only (1), and aa non-overlapping (3) on the same original.
+    assert.equal(read(root, "sample.txt"), "bar baz bar\nbb\nba\n");
     const details = result["details"] as { readonly replacements?: readonly number[] };
-    assert.deepEqual(details.replacements, [2, 3, 3]);
+    assert.deepEqual(details.replacements, [2, 1, 3]);
+  });
+
+  test("a later replace_all edit cannot match text introduced by an earlier edit", async () => {
+    const root = scratchRoot();
+    write(root, "created.txt", "foo\n");
+    const before = bytesOf(root, "created.txt");
+    const message = await rejection(
+      harness(),
+      {
+        path: "created.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "bar", newText: "baz" },
+        ],
+      },
+      root,
+    );
+    assert.equal(message, editReplaceAllNotFoundMessage("created.txt", 1));
+    assert.equal(bytesOf(root, "created.txt").equals(before), true, "a refused second edit leaves the first unwritten");
+  });
+
+  test("overlapping replace_all edits refuse before writing", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo foo\n");
+    const before = bytesOf(root, "sample.txt");
+    const message = await rejection(
+      harness(),
+      {
+        path: "sample.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "foo foo", newText: "baz" },
+        ],
+      },
+      root,
+    );
+    assert.match(message, /overlaps another replacement range/i);
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("replace_all rechecks the bytes inside the queue before writing", async () => {
+    const root = scratchRoot();
+    write(root, "changed.txt", "foo foo\n");
+    const before = bytesOf(root, "changed.txt");
+    const reads = [Buffer.from("foo foo\n", "utf8"), Buffer.from("external writer\n", "utf8")];
+    let writeCalls = 0;
+    const tool = harness({
+      replaceAllFileIo: {
+        readFile: async () => reads.shift() ?? Buffer.from("unexpected third read", "utf8"),
+        writeFile: async () => {
+          writeCalls += 1;
+        },
+      },
+    } as EditReplacementDeps);
+    const message = await rejection(
+      tool,
+      { path: "changed.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+      root,
+    );
+    assert.match(message, /changed.*nothing was changed/i);
+    assert.equal(writeCalls, 0, "the external change was not overwritten");
+    assert.equal(bytesOf(root, "changed.txt").equals(before), true);
   });
 
   test("zero occurrences refuses, names it, and leaves the bytes unchanged", async () => {
