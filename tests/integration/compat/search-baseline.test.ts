@@ -68,6 +68,10 @@ async function runCase(options: CaseOptions) {
   for (const dir of [agentDir, workDir, scratchDir]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(workDir, "seed.txt"), SAMPLE_TEXT, "utf8");
   mkdirSync(join(workDir, "sub"), { recursive: true });
+  writeFileSync(join(workDir, "sub", "nested.txt"), "NESTED_MARKER\n", "utf8");
+  const siblingDir = root.path("other");
+  mkdirSync(siblingDir, { recursive: true });
+  writeFileSync(join(siblingDir, "other.txt"), "OTHER_MARKER\n", "utf8");
 
   const run = await runHost({
     binary: binaryPath,
@@ -112,6 +116,8 @@ describe("the shipped search and bash baseline on the real host", () => {
         { calls: [{ tool: "bash", args: { command: "pwd" }, callId: "in-root" }] },
         { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "read" }] },
         { calls: [{ tool: "search", args: { query: "BETA_MARKER", mode: "text" }, callId: "search" }] },
+        { calls: [{ tool: "search", args: { query: "NESTED_MARKER", mode: "text", workdir: "sub" }, callId: "search-sub" }] },
+        { calls: [{ tool: "search", args: { query: "OTHER_MARKER", mode: "text", workdir: "../other" }, callId: "search-sibling" }] },
       ],
     });
     assertStarted(run);
@@ -134,6 +140,10 @@ describe("the shipped search and bash baseline on the real host", () => {
     assert.match(text(resultOf(run, "probe-read")), /BETA_MARKER/);
     assert.equal(resultOf(run, "probe-search")?.isError, false);
     assert.match(text(resultOf(run, "probe-search")), /seed\.txt:2: BETA_MARKER/);
+    assert.equal(resultOf(run, "probe-search-sub")?.isError, false, "a relative workdir targets a subdirectory");
+    assert.match(text(resultOf(run, "probe-search-sub")), /nested\.txt:1: NESTED_MARKER/);
+    assert.equal(resultOf(run, "probe-search-sibling")?.isError, false, "a workdir outside the call cwd resolves its own workspace");
+    assert.match(text(resultOf(run, "probe-search-sibling")), /other\.txt:1: OTHER_MARKER/);
   });
 
   test("beside quiet tools the gate declines bash, the host still starts, and search still registers", async (t) => {

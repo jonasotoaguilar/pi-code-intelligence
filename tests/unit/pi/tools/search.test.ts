@@ -196,9 +196,11 @@ describe("search tool surface", () => {
       "flow",
       "related",
     ]);
-    // One bounded query interface: query is required, mode/scope optional, nothing else.
+    // One bounded query interface: query is required, mode/scope/workdir optional, nothing else.
     assert.equal(Value.Check(SearchInputSchema, { query: "application/json" }), true);
     assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", mode: "auto" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "../other-worktree" }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", workdir: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
     assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "bogus" }), false);
@@ -254,7 +256,7 @@ describe("search tool surface", () => {
       .join("\n");
     assert.ok(bytes(description) <= 1600, `description is ${String(bytes(description))} bytes`);
     assert.ok(bytes(guidelines.join("\n")) <= 512, "guidelines within budget");
-    assert.ok(bytes(parameterBytes) <= 512, "parameter descriptions within budget");
+    assert.ok(bytes(parameterBytes) <= 700, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
     assert.ok(total <= 2400, `total model-facing text is ${String(total)} bytes`);
@@ -447,6 +449,78 @@ describe("search tool routing", () => {
     );
     assert.equal(sibling["isError"], true);
     assert.match(textOf(sibling), /Denied: path query .* is outside the search scope/);
+  });
+
+  test("workdir targets another directory or linked worktree and scope stays inside its workspace", async () => {
+    await fixture.write("worktrees/wt/only.txt", "WORKDIR_MARKER only here\n");
+    const targetRoot = join(fixture.root, "worktrees", "wt");
+    const seen: string[] = [];
+    const tool = createSearchTool(deps({
+      resolveWorkspace: async (cwd: string) => {
+        seen.push(cwd);
+        return { status: "resolved" as const, workspace: { id: sha256(`workspace:${targetRoot}`), root: targetRoot } };
+      },
+    })) as unknown as Registered;
+
+    const relative = await tool.execute(
+      "call-relative-workdir",
+      { query: "WORKDIR_MARKER", mode: "text", workdir: "worktrees/wt" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(relative["isError"], undefined);
+    assert.match(textOf(relative), /^\[search: mode=text\] literal/m);
+    assert.match(textOf(relative), /only\.txt:1:.*WORKDIR_MARKER/);
+    assert.equal(seen.at(-1), targetRoot, "a relative workdir resolves against the call cwd before workspace resolution");
+
+    const absolute = await tool.execute(
+      "call-absolute-workdir",
+      { query: "WORKDIR_MARKER", mode: "text", workdir: targetRoot },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(absolute["isError"], undefined);
+    assert.match(textOf(absolute), /only\.txt:1:.*WORKDIR_MARKER/);
+    assert.equal(seen.at(-1), targetRoot);
+
+    const escaped = await tool.execute(
+      "call-workdir-escaped-scope",
+      { query: "WORKDIR_MARKER", mode: "text", workdir: "worktrees/wt", scope: "../.." },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(escaped["isError"], true, "scope cannot escape the target workdir workspace");
+    assert.match(textOf(escaped), /Denied:/);
+  });
+
+  test("an unresolvable workdir reports an explicit error without touching a provider or host search", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({
+      structural,
+      textual,
+      resolveWorkspace: async (cwd: string) => {
+        if (cwd.endsWith("missing-worktree")) {
+          return { status: "unresolved" as const, reason: "cwd-unresolvable", detail: "cannot resolve path" };
+        }
+        return { status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } };
+      },
+    })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-bad-workdir",
+      { query: "refreshSession", workdir: "missing-worktree" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /Error: the workspace of missing-worktree cannot be resolved \(cwd-unresolvable\)/);
+    assert.equal(structural.opens.length, 0);
+    assert.equal(structural.searches.length, 0);
+    assert.equal(textual.searches.length, 0);
   });
 
   test("structural timeout and cancellation are returned, not retried as literal text", async () => {

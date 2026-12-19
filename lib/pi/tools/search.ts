@@ -19,7 +19,7 @@
  */
 
 import { stat } from "node:fs/promises";
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 
 import {
   createFindToolDefinition,
@@ -97,7 +97,8 @@ export const SEARCH_TOOL_DESCRIPTION =
   "symbol (definition), callers (who calls X), impact (references to inspect for a change), flow (how execution " +
   "reaches Y), related (definition and nearby evidence such as callers or tests). Text is literal, " +
   "not a pattern. Results are bounded and state coverage and limits; empty means no match within " +
-  "scope/coverage, not proof of absence. When the structural index cannot answer, a structural call " +
+  "scope/coverage, not proof of absence. Optional `workdir` targets another path or linked worktree " +
+  "(the workspace containing it is searched). When the structural index cannot answer, a structural call " +
   "falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
@@ -120,6 +121,14 @@ export const SearchInputSchema = Type.Object(
         maxLength: 500,
         description:
           'Workspace-relative file or directory that limits the search, e.g. "src"; omit for the whole workspace. A scope escaping the workspace is refused.',
+      }),
+    ),
+    workdir: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 500,
+        description:
+          'Optional working directory for this search, such as another linked worktree or path; a relative path resolves against the call cwd. Defaults to the call cwd.',
       }),
     ),
   },
@@ -452,10 +461,12 @@ export function createSearchTool(
         isError: true,
       };
     }
-    const resolution = await deps.resolveWorkspace(cwd);
+    const workdir = params.workdir;
+    const searchDirectory = workdir === undefined ? cwd : isAbsolute(workdir) ? workdir : resolve(cwd, workdir);
+    const resolution = await deps.resolveWorkspace(searchDirectory);
     if (resolution.status !== "resolved") {
       return {
-        text: `${header}\nError: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        text: `${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
         details: { mode },
         isError: true,
       };

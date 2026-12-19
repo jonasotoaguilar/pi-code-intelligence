@@ -73,7 +73,7 @@ Tool metadata is part of the model-visible prompt prefix, so declaring a paramet
 
 Strategy: new tool (`lib/pi/tools/search.ts`, `registerSearchTool(pi, deps)` with the same `ExploreToolDeps` — `resolveWorkspace`, the one-snapshot `authorization` closure and providers — as `explore`). The package registers it by default and does not alter Pi's active tool selection.
 
-**One bounded interface.** Exactly three parameters: `query` (required, 1–500 chars), `mode` (optional) and `scope` (optional, workspace-relative). No `pattern`, `path`, `glob`, `limit` or pattern-mode knob is published. Text is literal, not a regex.
+**One bounded interface.** Exactly four parameters: `query` (required, 1–500 chars), `mode` (optional), `scope` (optional, workspace-relative) and `workdir` (optional, 1–500 chars). No `pattern`, `path`, `glob`, `limit` or pattern-mode knob is published. Text is literal, not a regex. `workdir` is an optional working directory resolved against the call cwd (absolute paths used as given): the workspace containing it is resolved and searched — a linked worktree resolves to its own canonical root and its own `.codegraph` binding/index, a plain directory resolves to itself — and `scope` is then validated against that resolved workspace's read root; without `workdir` the session cwd is used exactly as before.
 
 | `mode` | Route | Answer |
 |---|---|---|
