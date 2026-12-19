@@ -270,6 +270,12 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   if (isPathLikeOrGlob(query)) {
     return "path";
   }
+  // A bare identifier is an exact definition lookup even when the name is also a routing word
+  // (`flow`, `impact`, `pipeline`): relation routes need phrasing around the anchor, not the
+  // anchor alone. Quoted literals and paths/globs above keep their precedence.
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return "symbol";
+  }
   if (intent.task === "flow" || FLOW_QUERY.test(query)) {
     return "flow";
   }
@@ -281,9 +287,6 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   }
   if (RELATED_QUERY.test(query)) {
     return "related";
-  }
-  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
-    return "symbol";
   }
   if (intent.mode === "textual") {
     return "text";
@@ -314,11 +317,53 @@ function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   }
 }
 
-/** The identifier-like term a question names, for the literal fallback search. */
-function fallbackTermFor(value: string): string {
+const ANCHOR_TOKEN = String.raw`[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*`;
+/** Words that fill the object slot of a relation but name nothing to look up (`who calls it?`). */
+const NON_ANCHOR_WORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "it", "its", "this", "that", "these", "those", "them", "they", "he", "she", "him", "her",
+  "changing", "modifying", "updating", "renaming",
+]);
+/** The object a relation question explicitly names: its syntactic anchor, never a guessed term. */
+const RELATION_ANCHOR_PATTERNS: readonly RegExp[] = [
+  new RegExp(String.raw`\b(?:who calls|who uses|who invokes)\s+(${ANCHOR_TOKEN})`, "i"),
+  new RegExp(String.raw`\bcallers?\s+of\s+(${ANCHOR_TOKEN})`, "i"),
+  new RegExp(String.raw`\b(?:list|find|all)\s+(?:the\s+)?callers?(?:\s+of)?\s+(${ANCHOR_TOKEN})`, "i"),
+  new RegExp(String.raw`\b(?:what breaks if(?:\s+i\s+change)?|breaks if(?:\s+i\s+change)?|impact(?:ed)?(?:\s+(?:of|by))?|affected\s+by)\s+(${ANCHOR_TOKEN})`, "i"),
+  new RegExp(String.raw`\b(?:how does execution flow through|execution\s+(?:flow\s+)?through|flows?\s+through|flowing\s+through|trace(?:s)?\s+through|reach(?:es)?\s+through)\s+(${ANCHOR_TOKEN})`, "i"),
+  new RegExp(String.raw`\b(?:related\s+(?:context\s+)?(?:to|for)|context\s+(?:of|for))\s+(${ANCHOR_TOKEN})`, "i"),
+];
+
+function isPathTerm(token: string): boolean {
+  return resolveIntent(token).shape === "file-path";
+}
+
+/** A token shaped like code (camelCase, snake_case, digit-bearing or qualified), not prose. */
+function isStrongCodeToken(token: string): boolean {
+  if (isPathTerm(token)) {
+    return false;
+  }
+  const qualified = new RegExp(`^${ANCHOR_TOKEN}$`).test(token) && /(?:\.|::)/.test(token);
+  return qualified || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(token) && (token.includes("_") || /\d/.test(token) || /[a-z][A-Z]/.test(token));
+}
+
+/**
+ * The one exact term the literal fallback may grep, or `undefined` when the query names no usable
+ * code anchor. A bare or qualified identifier and the explicit object of a relation question
+ * (`who calls stringify?`) are anchors; a filename (`index.ts` in a generic question), ordinary
+ * prose and pronouns are not, so they never become a guessed search term.
+ */
+function fallbackAnchorFor(value: string): string | undefined {
   const intent = resolveIntent(value);
-  const term = intent.terms.find((candidate) => /^[A-Za-z_$][A-Za-z0-9_$.-]*$/.test(candidate));
-  return term ?? value.trim();
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return intent.terms[0];
+  }
+  for (const pattern of RELATION_ANCHOR_PATTERNS) {
+    const token = pattern.exec(value)?.[1];
+    if (token !== undefined && !NON_ANCHOR_WORDS.has(token.toLowerCase()) && !isPathTerm(token)) {
+      return token;
+    }
+  }
+  return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
 }
 
 /** True when the structural provider was not composed or could not answer this call. */
@@ -693,7 +738,7 @@ export function createSearchTool(
         !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
         result.groups.length === 0 && structuralUnavailable(result)
       ) {
-        const term = fallbackTermFor(params.query);
+        const term = fallbackAnchorFor(params.query);
         if (isPathLikeOrGlob(params.query)) {
           const checked = await validatePathQuery(params.query);
           if (!("denied" in checked)) {
@@ -708,11 +753,23 @@ export function createSearchTool(
           }
           return deniedPath(checked.denied);
         }
+        if (term === undefined) {
+          // No usable code anchor: say so and name the next action instead of grepping a
+          // filename or the whole sentence and presenting generic hits as an answer.
+          return {
+            text:
+              `${scopedHeader}\n` +
+              `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
+              `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
+            details: { mode },
+            structured: result,
+          };
+        }
         const text = await hostText(term);
         return {
           text:
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}"]\n${text}${noteIfEmpty(text)}`,
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${text}${noteIfEmpty(text)}`,
           details: { mode, fallback: "text" },
           structured: result,
         };
