@@ -97,13 +97,15 @@ export const SEARCH_TOOL_DESCRIPTION =
   'search({query:"application/json"}) is a literal text search inside file contents; ' +
   'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
   'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
-  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end). ' +
+  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end); ' +
+  'search({query:"which tests cover refreshSession?"}) requests test candidates (static matches, not proof of coverage). ' +
   "Wrap exact text in quotes when a word must match literal contents. " +
   "One call answers one question: do not split it into many term searches; after the answer, use `read` for missing ranges only. " +
   "If the result reports partial or missing evidence, query the named gap before claiming a complete answer. " +
   "Results are bounded and state coverage and limits; empty means no match within scope/coverage, not proof of absence. " +
-  "Optional `scope` limits the workspace-relative search; optional `workdir` targets another path or linked worktree " +
-  "(the workspace containing it is searched). When the structural index is missing or cannot answer, a structural " +
+  "`scope` limits inside the current workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
+  "another workspace or linked worktree (its containing workspace is searched, then `scope` applies inside it: " +
+  "`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). When the structural index is missing or cannot answer, a structural " +
   "query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(

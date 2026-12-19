@@ -67,9 +67,9 @@ describe("bash prompt metadata: guidelines name bash and the three file tools", 
     }
     assert.ok(
       BASH_PROMPT_GUIDELINES.includes(
-        "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+        'Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:"npm test",workdir:"app"})`.',
       ),
-      "the workdir rule is stated as a bullet",
+      "the workdir rule is stated as a bullet with a concrete call form",
     );
     // The host's own PI_* rule is restated, not dropped, and it names the tool like every other.
     const host = BASH_PROMPT_GUIDELINES.find((guideline) => guideline.includes("PI_*"));

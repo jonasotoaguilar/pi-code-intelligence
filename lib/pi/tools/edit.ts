@@ -80,10 +80,16 @@ export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: 
  */
 export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files in one call";
 
-/** One short bullet naming the tool (S7); the host's rules and the batch form are kept. */
+/**
+ * One short bullet naming the tool (S7); the host's rules and the batch form are kept, with the
+ * concrete single and `files` call forms and the stale-read retry (T2): a refusal because the file
+ * changed since it was read is answered by reading again, never by retrying the stale `oldText`.
+ */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
   "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
-    "For known literal repeats use edit (not python/sed) with `replace_all: true` for every occurrence in the named file.",
+    "For literal repeats use edit (not python/sed) with `replace_all:true` for every occurrence. " +
+    "E.g. `edit({path,edits:[{oldText,newText}]})`, `edit({files:[{path,edits:[…]}]})`. " +
+    "Stale refusal (changed since read): re-read the file and retry fresh.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =

@@ -718,6 +718,19 @@ describe("edit prompt metadata", () => {
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 
+  test("the guideline carries concrete single, batch and stale-retry forms (T2)", () => {
+    const joined = EDIT_PROMPT_GUIDELINES.join("\n");
+    for (const example of [
+      "`edit({path,edits:[{oldText,newText}]})`",
+      "`edit({files:[{path,edits:[…]}]})`",
+      "Stale refusal (changed since read)",
+      "re-read the file and retry fresh",
+    ]) {
+      assert.ok(joined.includes(example), `guideline carries: ${example}`);
+    }
+    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+  });
+
   test("the guidelines state that the files are not applied atomically", () => {
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /`files`/);

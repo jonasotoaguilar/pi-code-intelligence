@@ -572,9 +572,13 @@ describe("the shipped bash guidance names read, search and edit and no other too
     assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "at most three short bullets");
     assert.ok(
       BASH_PROMPT_GUIDELINES.includes(
-        "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+        'Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:"npm test",workdir:"app"})`.',
       ),
-      "the workdir guideline is declared",
+      "the workdir guideline carries a concrete call form",
+    );
+    assert.ok(
+      Buffer.byteLength(BASH_PROMPT_GUIDELINES.join("\n"), "utf8") <= 512,
+      "guidelines stay inside the 512-byte budget",
     );
     const all = BASH_PROMPT_GUIDELINES.join("\n");
     for (const command of ["cat", "sed", "rg", "python"]) {

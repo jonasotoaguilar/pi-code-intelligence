@@ -603,6 +603,20 @@ describe("rewrite tool: declarations", () => {
     const properties = (handle.definition.parameters as { properties?: Record<string, unknown> }).properties ?? {};
     assert.deepEqual(Object.keys(properties).sort(), ["newText", "oldText", "pattern", "planRef", "replacement", "scope"]);
   });
+
+  test("the description carries literal, syntax-aware and apply-only examples (T2)", () => {
+    const handle = harness(scratchRoot());
+    const description = handle.definition.description;
+    for (const example of [
+      'rewrite({scope:"src",oldText:"foo",newText:"bar"})',
+      'rewrite({scope:"src",pattern:"console.log($A)",replacement:"logger.log($A)"})',
+      "rewrite({planRef})",
+      "PHP/Vue syntax-aware is unsupported",
+    ]) {
+      assert.ok(description.includes(example), `description carries: ${example}`);
+    }
+    assert.ok(Buffer.byteLength(description, "utf8") <= 1600, "description stays inside the 1600-byte budget");
+  });
 });
 
 describe("rewrite tool: syntax-aware preview and apply (T3, S2-S3)", () => {

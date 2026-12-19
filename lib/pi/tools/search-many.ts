@@ -55,7 +55,8 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "question = callers/impact/flow/related/tests/question) and returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "Literal text, path and glob queries return `unsupported` here — use direct `search` for those. " +
-  "An unavailable structural index returns `unavailable`, never an empty proof.";
+  "An unavailable structural index returns `unavailable`, never an empty proof. " +
+  "Example in a Codemode script: `search_many({queries:[{query:\"refreshSession\"},{query:\"who calls refreshSession?\",scope:\"src\"}]})`.";
 
 export const SEARCH_MANY_PROMPT_SNIPPET =
   "Batch structural searches with search_many in Codemode scripts";

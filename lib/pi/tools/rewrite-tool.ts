@@ -661,7 +661,11 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
       "{scope, oldText, newText}. Syntax-aware preview form: {scope, pattern, replacement} matches " +
       "one AST node per match (with $NAME/$$$NAME captures) in files of the registered AST grammars " +
       "(JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); " +
-      "other files are reported ineligible. A preview names matching files, occurrence counts and " +
+      "other files are reported ineligible. Examples: literal " +
+      '`rewrite({scope:"src",oldText:"foo",newText:"bar"})`; syntax-aware ' +
+      '`rewrite({scope:"src",pattern:"console.log($A)",replacement:"logger.log($A)"})`; apply only ' +
+      "`rewrite({planRef})` with a planRef from a preview. PHP/Vue syntax-aware is unsupported. " +
+      "A preview names matching files, occurrence counts and " +
       "bounded before/after snippets and writes nothing. Apply form: {planRef} alone, using the planRef " +
       "a preview returned. The forms are mutually exclusive and a raw plan is never accepted. Applying " +
       "revalidates every previewed file and is not atomic: a partial apply reports each file edited, " +

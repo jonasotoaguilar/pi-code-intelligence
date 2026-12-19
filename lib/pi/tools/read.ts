@@ -96,10 +96,18 @@ export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each
  */
 export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `symbol`";
 
-/** One short bullet naming the tool (S7); the host's own rule is restated, not dropped. */
+/**
+ * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
+ * bullet carries the concrete forms (T2): a direct range, the `reads` batch, one selector per item,
+ * and the automatic tail-outline footer — with no `outline` parameter to name. This text ships only
+ * with the owned replacement, so the selector forms it names exist exactly where it is declared.
+ */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Lines search already showed in full count as read; read only the missing ranges or blocks.",
+  "Lines already shown in full count as read; read only missing ranges. " +
+    "Range: `read({path,offset:10,limit:20})`; batch: `read({reads:[{path},{path,symbol:\"f\"}]})`; " +
+    "selectors `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item. " +
+    "A truncated plain read may add an automatic tail-outline footer; no `outline` parameter exists.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */

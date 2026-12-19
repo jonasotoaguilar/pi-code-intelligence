@@ -214,6 +214,9 @@ describe("search tool surface", () => {
       'search({query:"src/**/*.ts"})',
       'search({query:"refreshSession"})',
       'search({query:"who calls refreshSession?"})',
+      'search({query:"refreshSession",scope:"src"})',
+      'search({query:"refreshSession",workdir:"../wt",scope:"src"})',
+      'search({query:"which tests cover refreshSession?"})',
     ]) {
       assert.ok(description.includes(call), `description carries ${call}`);
     }
@@ -224,12 +227,15 @@ describe("search tool surface", () => {
     assert.match(description, /whole question/i, "the workflow asks the whole question first");
     assert.match(description, /quotes/i, "exact word text is quoted");
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
+    assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
+    assert.equal(description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
 
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /\bsearch\b/);
     assert.equal(snippet.includes("\n"), false, "one line");
     assert.ok(Buffer.byteLength(snippet, "utf8") <= 160, "snippet within budget");
     const guidelines = tool.promptGuidelines ?? [];
+    assert.equal((snippet + guidelines.join("\n")).includes("search_many"), false, "no direct prompt surface names the Codemode-only tool");
     assert.ok(guidelines.length >= 1 && guidelines.length <= 3, "at most three guidelines");
     for (const guideline of guidelines) {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);

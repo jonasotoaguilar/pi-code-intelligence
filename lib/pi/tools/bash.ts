@@ -92,7 +92,7 @@ export const BASH_PURPOSE_CLAUSE =
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
   "Use bash for builds, tests, Git; use read, search, edit for files, not cat, sed, rg, python.",
   "Use bash to inspect PI_* variables.",
-  "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+  "Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:\"npm test\",workdir:\"app\"})`.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */

@@ -86,6 +86,19 @@ describe("the loadout description text", () => {
     );
   });
 
+  test("T2 examples live in tool-owned surfaces, never in the loadout seam", () => {
+    const lines = Object.values(LOADOUT_DESCRIPTION_LINES).join("\n");
+    for (const marker of ["search_many", "tail-outline", "planRef", "{oldText", "which tests cover"]) {
+      assert.equal(lines.includes(marker), false, `the loadout seam names no T2 example: ${marker}`);
+    }
+    const added = Object.values(LOADOUT_DESCRIPTION_LINES).reduce(
+      (total, line) => total + Buffer.byteLength(` ${line}`),
+      0,
+    );
+    assert.equal(added, 224, "the seam still adds exactly the three shipped lines");
+    assert.ok(added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "inside the 512-byte loadout budget");
+  });
+
   test("the contract quotes the shipping text verbatim, and calls the effect unmeasured", () => {
     const section = descriptionSection();
     for (const line of Object.values(LOADOUT_DESCRIPTION_LINES)) {

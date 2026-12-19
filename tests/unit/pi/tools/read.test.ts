@@ -300,6 +300,28 @@ describe("the plain read is the host's own contract", () => {
     assert.ok(guidelines.includes("Use read instead of cat or sed."));
   });
 
+  test("the guidelines carry concrete range, batch, selector and automatic-outline forms (T2)", () => {
+    const tool = harness();
+    const guidelines = tool.promptGuidelines ?? [];
+    const joined = guidelines.join("\n");
+    for (const example of [
+      "`read({path,offset:10,limit:20})`",
+      '`read({reads:[{path},{path,symbol:"f"}]})`',
+      "`section` (heading)",
+      "`key` (JSON Pointer)",
+      "`symbol` (definition), one per item",
+      "automatic tail-outline footer",
+      "no `outline` parameter exists",
+    ]) {
+      assert.ok(joined.includes(example), `guideline carries: ${example}`);
+    }
+    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+    const properties = (
+      JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
+    ).properties;
+    assert.equal("outline" in properties, false, "there is no outline parameter to name");
+  });
+
   test("a whole-file read returns the native bytes and shape", async () => {
     const tool = harness();
     const native = createReadToolDefinition(root);

@@ -101,6 +101,18 @@ describe("search_many surface", () => {
     assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x" }], workdir: "sub" }), false);
   });
 
+  test("the Codemode-only description carries a concrete batch example (T2)", () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    assert.equal(tool.exposure, "codemode", "the example surfaces only through Codemode exposure");
+    assert.ok(
+      tool.description.includes(
+        'search_many({queries:[{query:"refreshSession"},{query:"who calls refreshSession?",scope:"src"}]})',
+      ),
+      "description carries the structural batch example",
+    );
+    assert.match(tool.description, /Codemode script/, "the example is framed for scripts, not direct calls");
+  });
+
   test("fails closed without registering when host tools expose no exposure field", () => {
     const registered: Tool[] = [];
     const piOld = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search" }] };
