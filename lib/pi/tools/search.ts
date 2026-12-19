@@ -260,12 +260,15 @@ function isPathLikeOrGlob(value: string): boolean {
 
 /** The route a query's shape selects. */
 function resolveAutoMode(query: string): ConcreteSearchMode {
-  if (isPathLikeOrGlob(query)) {
-    return "path";
-  }
   const intent = resolveIntent(query);
+  // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
+  // resolver already classifies a quoted shape as literal, so it wins over the path/glob check.
+  // An unquoted glob still resolves to shape "glob" here and falls through to path below.
   if (intent.shape === "literal" || intent.shape === "stack-trace") {
     return "text";
+  }
+  if (isPathLikeOrGlob(query)) {
+    return "path";
   }
   if (intent.task === "flow" || FLOW_QUERY.test(query)) {
     return "flow";
@@ -508,9 +511,16 @@ export function createSearchTool(
     const scopedHeader =
       scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
 
+    // Strip quotes only when the input itself carries matching surrounding single or double
+    // quotes; never trim an unquoted input, whose surrounding spaces are part of the term.
     const literalTerm = (value: string): string => {
-      const literal = resolveIntent(value).literal;
-      return literal !== undefined && literal.length > 0 ? literal : value;
+      if (
+        value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+      ) {
+        return value.slice(1, -1);
+      }
+      return value;
     };
 
     const hostText = async (pattern: string): Promise<string> => {

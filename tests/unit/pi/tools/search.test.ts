@@ -391,6 +391,31 @@ describe("search tool routing", () => {
     assert.equal(structural.searches.length, 0, "quoted literal text never reaches the structural provider");
   });
 
+  test("quoted glob punctuation is matched literally", async () => {
+    await fixture.write("literal-glob.txt", "feature*flag\nrefreshSession?\n");
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const [query, hit] of [
+      ['"feature*flag"', "literal-glob.txt:1: feature*flag"],
+      ['"refreshSession?"', "literal-glob.txt:2: refreshSession?"],
+    ]) {
+      const out = await tool.execute(
+        "quoted", { query }, undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(textOf(out), `[search: mode=text] literal\n${hit}`);
+    }
+  });
+
+  test("unquoted literal matching preserves surrounding spaces", async () => {
+    await fixture.write("literal-spaces.txt", "application/json\n  application/json  \n");
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const out = await tool.execute(
+      "padded", { query: "  application/json  ", scope: "literal-spaces.txt" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const hits = textOf(out).split("\n").filter((line) => line.startsWith("literal-spaces.txt:"));
+    assert.deepEqual(hits, ["literal-spaces.txt:2:   application/json  "]);
+  });
+
   test("an explicit scope restricts the search and is preserved in the result", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
 
