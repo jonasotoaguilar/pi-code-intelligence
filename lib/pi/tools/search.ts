@@ -71,6 +71,12 @@ export interface SearchToolDeps extends ExploreToolDeps {
    * composition; absent, nothing is recorded and `read` re-delivers everything as before.
    */
   delivered?: DeliveredFunctions;
+  /**
+   * Whether this call is nested inside another tool (a `codemode` script): nested output goes to
+   * the script, not the transcript, so nothing delivered there is recorded as visible to the model.
+   * The composition wires this from `tool_execution_start` events carrying `parentToolCallId`.
+   */
+  isNestedCall?: (toolCallId: string) => boolean;
 }
 
 export const SEARCH_TOOL_LABEL = "Search";
@@ -378,13 +384,21 @@ export function createSearchTool(
    * exposes no marker for that today, and a `parentToolCallId` on the context is honoured if one
    * is ever added.
    */
-  const recordDelivered = (result: ExploreResult, workspaceRoot: string, ctx: unknown): void => {
+  const recordDelivered = (
+    result: ExploreResult,
+    workspaceRoot: string,
+    ctx: unknown,
+    toolCallId: string,
+  ): void => {
     const delivered = deps.delivered;
     if (delivered === undefined) {
       return;
     }
     const parent = (ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
     if (typeof parent === "string" && parent.length > 0) {
+      return;
+    }
+    if (deps.isNestedCall?.(toolCallId) === true) {
       return;
     }
     for (const group of result.groups) {
@@ -670,7 +684,7 @@ export function createSearchTool(
           structured: result,
         };
       }
-      recordDelivered(result, workspace.root, ctx);
+      recordDelivered(result, workspace.root, ctx, toolCallId);
       return {
         text: `${header}\n${formatExploreResult(result)}`,
         details: { mode },

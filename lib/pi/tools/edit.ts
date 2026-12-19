@@ -609,7 +609,7 @@ async function executeReplaceAllFile(
     if (finalContent === raw) throw new Error(editReplaceAllNoChangeMessage(path));
     throwIfAborted();
     await fsWriteFile(absolutePath, finalContent, "utf-8");
-    throwIfAborted();
+    // A write already committed must report success; a late abort cannot un-write the bytes.
     return { counts, occurrences: counts.reduce((sum, count) => sum + count, 0) };
   });
 }
@@ -689,7 +689,7 @@ export function createEditReplacementTool(
     if (batch !== undefined && path !== undefined) {
       throw new Error(EDIT_BATCH_AND_PATH_MESSAGE);
     }
-    if (batch !== undefined && params.replace_all === true) {
+    if (batch !== undefined && params.replace_all !== undefined) {
       throw new Error(EDIT_REPLACE_ALL_AND_FILES_MESSAGE);
     }
     if (batch !== undefined && params.edits !== undefined) {

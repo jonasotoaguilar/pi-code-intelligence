@@ -14,7 +14,7 @@ import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET } from "../../../lib/pi/too
  * would read.
  *
  * **Reversal of L53 for measurement** (`odd/tasks/tool-surface.md`). The guidelines now name
- * `read`, `grep` and `edit` explicitly because the class-only wording did not move model behaviour.
+ * `read`, `search` and `edit` explicitly because the class-only wording did not move model behaviour.
  * The rule is mechanical and pinned here: those three tool names appear in the guidelines, and no
  * other tool name appears in anything the model reads from this package about `bash`. The shell
  * commands the guidance replaces are not tools, and plain English verbs are not names.
@@ -31,10 +31,10 @@ function bashSection(): string {
 }
 
 /** The three tool names the guidance names, whole word, in any case. */
-const NAMED_FILE_TOOLS = ["read", "grep", "edit"] as const;
+const NAMED_FILE_TOOLS = ["read", "search", "edit"] as const;
 
 /** Tool names that may not appear beyond those three, whole word, in any case. */
-const FORBIDDEN = ["find", "ls", "write", "explore", "recall"] as const;
+const FORBIDDEN = ["find", "ls", "write", "explore", "recall", "grep"] as const;
 
 function namedFileTools(text: string): string[] {
   return NAMED_FILE_TOOLS.filter((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
@@ -77,7 +77,7 @@ describe("bash prompt metadata: guidelines name bash and the three file tools", 
     assert.match(host, /\bbash\b/, host);
   });
 
-  test("the guidance names read, grep and edit and the shell commands they replace", () => {
+  test("the guidance names read, search and edit and the shell commands they replace", () => {
     const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
     assert.deepEqual(
       namedFileTools(guidelines).sort(),
@@ -92,7 +92,7 @@ describe("bash prompt metadata: guidelines name bash and the three file tools", 
 });
 
 describe("shipped bash text names only the three file tools", () => {
-  test("the guidelines and the description name read, grep and edit; the snippet names only bash", () => {
+  test("the guidelines and the description name read, search and edit; the snippet names only bash", () => {
     const guidelines = [...BASH_PROMPT_GUIDELINES].join("\n");
     assert.deepEqual(namedFileTools(guidelines).sort(), [...NAMED_FILE_TOOLS].sort());
     assert.deepEqual(namedFileTools(BASH_PROMPT_SNIPPET), [], "the snippet names only bash");
@@ -104,11 +104,11 @@ describe("shipped bash text names only the three file tools", () => {
   test("the checker can fail: the host's own snippet is caught and the new names are allowed", () => {
     // Sensitivity, so a clean result means the rule was applied and not skipped.
     const host = "Execute bash commands (ls, grep, find, etc.)";
-    assert.deepEqual(forbiddenIn(host), ["find", "ls"], "the host's own snippet names forbidden tools");
-    assert.deepEqual(namedFileTools(host), ["grep"], "and grep is the only named file tool in it");
-    const named = "Run shell commands with bash; read, grep and edit handle files instead";
-    assert.deepEqual(forbiddenIn(named), [], "read, grep and edit are the allowed names");
-    assert.deepEqual(namedFileTools(named), ["read", "grep", "edit"]);
+    assert.deepEqual(forbiddenIn(host), ["find", "ls", "grep"], "the host's own snippet names forbidden tools");
+    assert.deepEqual(namedFileTools(host), [], "host names are caught by the forbidden list");
+    const named = "Run shell commands with bash; read, search and edit handle files instead";
+    assert.deepEqual(forbiddenIn(named), [], "read, search and edit are the allowed names");
+    assert.deepEqual(namedFileTools(named), ["read", "search", "edit"]);
     assert.deepEqual(forbiddenIn("prefer the declared search tool"), ["search tool"]);
     assert.deepEqual(forbiddenIn("Use bash for reading, searching and changing files"), [], "verbs are allowed");
   });
@@ -136,7 +136,7 @@ describe("the contract quotes the shipped bash text", () => {
 
   test("the classification rule and its mechanical check are stated", () => {
     const section = bashSection();
-    assert.match(section, /guidelines name `read`, `grep` and `edit`/, "the named-list rule is stated");
+    assert.match(section, /guidelines name `read`, `search` and `edit`/, "the named-list rule is stated");
     assert.match(section, /reverses L53/, "and that it reverses L53 for measurement");
     assert.match(section, /deliberate/i, "and that it is a choice, with its reason");
     assert.match(section, /whole word/i, "the check is stated as the rule it is");

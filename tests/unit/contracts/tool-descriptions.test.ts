@@ -46,12 +46,12 @@ describe("the loadout description text", () => {
     }
   });
 
-  test("the bash line is imperative, names read, grep and edit, and the shell commands it discourages", () => {
+  test("the bash line is imperative, names read, search and edit, and the shell commands it discourages", () => {
     for (const command of ["cat", "sed", "rg"]) {
       assert.ok(new RegExp(`\\b${command}\\b`).test(BASH_DESCRIPTION_LINE), `the shell command ${command} is named`);
     }
     assert.match(BASH_DESCRIPTION_LINE, /^Use /, "the line stays an imperative, not a preference");
-    for (const tool of ["read", "grep", "edit"]) {
+    for (const tool of ["read", "search", "edit"]) {
       assert.ok(new RegExp(`\\b${tool}\\b`, "i").test(BASH_DESCRIPTION_LINE), `the replacement tool ${tool} is named`);
     }
     for (const tool of ["find", "ls", "write", "explore", "recall"]) {
@@ -99,7 +99,7 @@ describe("the loadout description text", () => {
 
 describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
   test("the host's description stays an exact prefix and one line is appended", () => {
-    const declared = ["bash", "read", "grep", "edit", "find", "ls"].map(hostDeclaration);
+    const declared = ["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration);
     const changes = loadoutDescriptionChanges(declared);
 
     for (const name of ["bash", "find", "ls"]) {
@@ -113,19 +113,19 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
   });
 
   test("read, grep and edit are never rewritten: they already carry their own metadata", () => {
-    const changes = loadoutDescriptionChanges(["bash", "read", "grep", "edit", "find", "ls"].map(hostDeclaration));
+    const changes = loadoutDescriptionChanges(["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration));
     for (const name of ["read", "grep", "edit"]) {
       assert.equal(changes[name], undefined, `${name} keeps the host's own description`);
     }
     assert.deepEqual(Object.keys(changes).sort(), ["bash", "find", "ls"]);
   });
 
-  test("every line waits for the tools it names: find and ls for grep, bash for read, grep and edit", () => {
+  test("every line waits for the tools it names: find and ls for grep, bash for read, search and edit", () => {
     const bashLine = `HOST WORDS for bash. Output is truncated. ${BASH_DESCRIPTION_LINE}`;
-    const all = ["bash", "read", "grep", "edit", "find", "ls"].map(hostDeclaration);
+    const all = ["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration);
     assert.equal(loadoutDescriptionChanges(all)["bash"], bashLine, "all three declared: the line appears");
     // Missing any one of the three: the guidance would name a tool the session does not have.
-    for (const missing of ["read", "grep", "edit"]) {
+    for (const missing of ["read", "search", "edit"]) {
       const declared = all.filter((entry) => entry.name !== missing);
       const changes = loadoutDescriptionChanges(declared);
       assert.equal(changes["bash"], undefined, `no bash line without ${missing}`);
@@ -135,7 +135,7 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
   });
 
   test("the dependency map is the reason a line is withheld, and a line already present is the other", () => {
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["bash"] ?? [])], ["read", "grep", "edit"]);
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["bash"] ?? [])], ["read", "search", "edit"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["find"] ?? [])], ["grep"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["ls"] ?? [])], ["grep"]);
   });
@@ -150,7 +150,7 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
       name: "bash",
       description: `HOST WORDS for bash. ${BASH_DESCRIPTION_LINE}`,
     };
-    const declared = [owned, hostDeclaration("read"), hostDeclaration("grep"), hostDeclaration("edit")];
+    const declared = [owned, hostDeclaration("read"), hostDeclaration("search"), hostDeclaration("edit")];
     const changes = loadoutDescriptionChanges(declared);
     assert.equal(changes["bash"], undefined, "an owned bash already states its line");
     // The other two are unaffected: their descriptions never carry their own line.
@@ -160,7 +160,7 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     const native = loadoutDescriptionChanges([
       hostDeclaration("bash"),
       hostDeclaration("read"),
-      hostDeclaration("grep"),
+      hostDeclaration("search"),
       hostDeclaration("edit"),
     ]);
     assert.equal(native["bash"], `HOST WORDS for bash. Output is truncated. ${BASH_DESCRIPTION_LINE}`);

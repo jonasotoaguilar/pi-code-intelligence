@@ -43,12 +43,14 @@ const HOST_BASH = "Execute a bash command in the current working directory. Retu
 const HOST_READ = "Read the contents of a file. Supports text files and images.";
 const HOST_GREP = "Search file contents for a pattern. Returns matching lines with file paths.";
 const HOST_EDIT = "Edit a single file using exact text replacement.";
+const HOST_SEARCH = "Search the workspace with one query.";
 
 function hostDeclarations(): Declaration[] {
   return [
     { name: "read", description: HOST_READ },
     { name: "bash", description: HOST_BASH },
     { name: "edit", description: HOST_EDIT },
+    { name: "search", description: HOST_SEARCH },
     { name: "grep", description: HOST_GREP },
     { name: "find", description: HOST_FIND },
     { name: "ls", description: HOST_LS },
@@ -108,7 +110,7 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   for (const pattern of ["cat", "sed", "rg"]) {
     assert.ok(bash.description.includes(pattern), `the shipped text reaches the model: ${pattern}`);
   }
-  for (const tool of ["read", "grep", "edit"]) {
+  for (const tool of ["read", "search", "edit"]) {
     assert.equal(
       new RegExp(`\\b${tool}\\b`).test(bash.description),
       true,
@@ -165,19 +167,19 @@ test("a configuration that turns the arm off mid-session stops rewriting", () =>
 });
 
 test("a session without the neighbouring tools gets no line that names one, bash included", () => {
-  const declared = hostDeclarations().filter((tool) => tool.name !== "grep");
+  const declared = hostDeclarations().filter((tool) => tool.name !== "grep" && tool.name !== "search");
   const changes = carrier({ enabled: true }).changes(declared);
   assert.equal(changes.descriptions?.["find"], undefined, "find's line names grep, which is absent");
   assert.equal(changes.descriptions?.["ls"], undefined);
-  // Every line now names the tools it points at: bash names read, grep and edit, so without grep
-  // it would name a tool the session cannot call. The condition withholds it instead.
+  // Every line now names the tools it points at: bash names read, search and edit, so without
+  // search it would name a tool the session cannot call. The condition withholds it instead.
   assert.equal(changes.descriptions?.["bash"], undefined, "bash's line names grep, which is absent");
   const withAll = carrier({ enabled: true }).changes(hostDeclarations());
   const bash = hostDeclarations().find((tool) => tool.name === "bash");
   assert.ok(bash !== undefined);
   assert.equal(withAll.descriptions?.["bash"], `${bash.description} ${BASH_DESCRIPTION_LINE}`);
   const described = declaredAfter(declared, changes);
-  for (const name of ["read", "edit", "find", "ls"]) {
+  for (const name of ["read", "edit", "find", "ls", "grep"]) {
     assert.equal(
       described.find((tool) => tool.name === name)?.description,
       declared.find((tool) => tool.name === name)?.description,

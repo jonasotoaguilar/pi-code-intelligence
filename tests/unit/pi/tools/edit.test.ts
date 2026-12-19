@@ -858,6 +858,7 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
       replace_all: true,
     } as EditReplacementInput;
     assert.equal(await rejection(harness(), params, root), EDIT_REPLACE_ALL_AND_FILES_MESSAGE);
+    assert.equal(await rejection(harness(), { ...params, replace_all: false }, root), EDIT_REPLACE_ALL_AND_FILES_MESSAGE);
     assert.equal(bytesOf(root, "a.txt").equals(before), true);
     assert.equal(await rejection(harness(), { replace_all: true } as EditReplacementInput, root), EDIT_BATCH_REQUIRED_MESSAGE);
   });

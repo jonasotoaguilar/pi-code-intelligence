@@ -604,6 +604,8 @@ describe("extension wiring", () => {
       "session_compact",
       "session_shutdown",
       "session_start",
+      "tool_execution_end",
+      "tool_execution_start",
       "tool_result",
     ]);
     assert.deepEqual(second.tools, []);

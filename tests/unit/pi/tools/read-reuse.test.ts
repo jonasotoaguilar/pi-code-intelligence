@@ -172,6 +172,31 @@ describe("read reuse of blocks search delivered in full (S9-S10)", () => {
     });
   });
 
+  test("(a3) a nested codemode search records nothing, so read returns the full block", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const definition = await refreshDefinition(fixture);
+      const structural = fakeStructural({
+        search: (query) => evidenceResult(query.term === "refreshSession" ? [definition] : []),
+      });
+      const tool = createSearchTool({
+        providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+        resolveWorkspace: async (cwd: string) => workspaceOf(cwd),
+        allowedTools: () => ["read", "search"],
+        defaults: () => ({ role: "worker", modelProfile: "universal" }),
+        now: () => 0,
+        delivered,
+        isNestedCall: () => true,
+      }) as unknown as Registered;
+      await tool.execute("call_nested/1", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+      assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), [], "a nested script call never records");
+      const outcome = await readTool(delivered).execute(
+        "call-read", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root),
+      );
+      assert.match(textOf(outcome), /60_000/, "read still delivers the body the model never saw");
+    });
+  });
+
   test("(b) a block search only showed truncated is delivered in full by read", async () => {
     await inFixture(async (fixture) => {
       const lines = ["export function longThing(): number {"];

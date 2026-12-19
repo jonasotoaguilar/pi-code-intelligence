@@ -654,6 +654,26 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     policy: () => box.state.config.autotest,
   });
   const deliveredFunctions = createDeliveredFunctions();
+  /** Tool call ids a nested call (codemode script) issued, tracked from the host's own events. */
+  const nestedToolCallIds = new Set<string>();
+  pi.on("tool_execution_start", (event: unknown) => {
+    const fields = event as { toolCallId?: unknown; parentToolCallId?: unknown } | undefined;
+    if (
+      typeof fields?.toolCallId === "string" &&
+      typeof fields?.parentToolCallId === "string" &&
+      fields.parentToolCallId.length > 0
+    ) {
+      nestedToolCallIds.add(fields.toolCallId);
+    }
+    return undefined;
+  });
+  pi.on("tool_execution_end", (event: unknown) => {
+    const fields = event as { toolCallId?: unknown; parentToolCallId?: unknown } | undefined;
+    if (typeof fields?.toolCallId === "string" && typeof fields?.parentToolCallId === "string") {
+      nestedToolCallIds.delete(fields.toolCallId);
+    }
+    return undefined;
+  });
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
     invalidated: () => mutations.take(),
@@ -955,6 +975,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         searchToolRegistered = registerSearchTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
+          isNestedCall: (id) => nestedToolCallIds.has(id),
           authorization: () => searchPlan(box.state, pi),
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,

@@ -53,7 +53,7 @@ const PACKAGE_EXTENSION = fileURLToPath(new URL("../../../extensions/index.ts", 
 const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts", import.meta.url));
 
 /** The native tools this seam addresses, plus every tool the three lines name. */
-const SURFACE = ["read", "grep", "edit", "bash", "find", "ls"] as const;
+const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "search"] as const;
 
 /** The same surface with the loadout carrier admitted, which is what lets the hook run at all. */
 const SURFACE_WITH_CARRIER = [...SURFACE, TOOL_DESCRIPTION_CARRIER].join(", ");
@@ -108,13 +108,14 @@ async function open(input: {
 
 /**
  * The arm this seam ships behind: `features.augmentation`, nothing else. Pinned to the historical
- * `augmented` surface (and `search` off): the shipped baseline requests `bash` replacement by
- * default, and an owned `bash` would itself carry this seam, changing what the control measures.
+ * `augmented` surface (native read/grep/edit/bash, no replacements) while keeping `search` on, so
+ * the bash loadout line's declared neighbors (`read`, `search`, `edit`) are present; an owned
+ * `bash` would itself carry this seam, changing what the control measures.
  */
 function augmentation(enabled: boolean): unknown {
   return {
     integration: { mode: "augmented", replaceTools: [] },
-    features: { augmentation: enabled, search: false },
+    features: { augmentation: enabled, search: true },
   };
 }
 
@@ -182,7 +183,7 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
     }
 
     // The tools this seam does not address keep the host's own words, byte for byte.
-    for (const name of ["read", "grep", "edit"]) {
+    for (const name of ["read", "grep", "edit", "search"]) {
       assert.equal(named(request, name)?.description, native.find((tool) => tool.name === name)?.description);
     }
 
@@ -303,7 +304,7 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
     );
 
     // Everything else is the arm-off request, byte for byte: the seam adds lines, not words.
-    for (const name of ["read", "grep", "edit"]) {
+    for (const name of ["read", "grep", "edit", "search"]) {
       assert.equal(
         named(request, name)?.description,
         offDeclarations.find((tool) => tool.name === name)?.description,
@@ -338,7 +339,7 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     await run.session.prompt("say done");
     const request = firstRequest(run.session);
 
-    for (const name of ["read", "grep"]) {
+    for (const name of ["read", "grep", "search"]) {
       // The description is the host's own words; ownership shows in the parameters and the snippet.
       assert.equal(
         named(request, name)?.description,
