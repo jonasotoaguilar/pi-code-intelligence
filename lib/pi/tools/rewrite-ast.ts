@@ -380,10 +380,21 @@ function prepareAstSource(
   let position = 0;
   const captureTokenStarts = new Set<number>();
   const literalGuards: AstLiteralGuard[] = [];
+  // Guard names share the matcher's meta-variable namespace with genuine user captures, so
+  // a generated name that repeats a user name (the reported `$LITGUARD0` collision) would
+  // bind the guarded string and the user's own node to ONE meta-variable and silently
+  // match nothing. Start from every capture name the pattern actually binds, and lengthen
+  // deterministically (`X` appends keep the name grammar-valid) until the guard name is
+  // free; near misses (`$LITGUARD`, `$LITGUARD00`, `$XLITGUARD0`) are different names and
+  // never lengthen anything. The choice depends only on this pattern source, so preview
+  // and apply compile the identical guard name.
+  const usedCaptureNames = new Set(tokens.map((token) => token.name));
   for (const event of events) {
     out += source.slice(position, event.start);
     if (event.kind === "guard") {
-      const capture = `LITGUARD${String(literalGuards.length)}`;
+      let capture = `LITGUARD${String(literalGuards.length)}`;
+      while (usedCaptureNames.has(capture)) capture += "X";
+      usedCaptureNames.add(capture);
       literalGuards.push({ capture, expected: event.text });
       out += expando + capture;
     } else {
@@ -840,9 +851,11 @@ export interface AstCompiledPattern {
   /** Literal string-content guards a match must satisfy exactly (see `AstLiteralGuard`). */
   readonly literalGuards: readonly AstLiteralGuard[];
   /**
-   * True when compilation used the semicolon-stripped cpp form (B4): match spans must be
-   * extended over the statement's trailing `;` so a replacement written with its own `;`
-   * yields exactly one semicolon instead of duplicating the source's.
+   * True when compilation used the semicolon-stripped cpp form (B4) for a pattern written
+   * WITH its `;`: the pattern is a statement pattern, so a match counts only when it is
+   * the whole expression statement, its span owns the statement terminator (whitespace or
+   * comments before the `;` included), and a replacement rendered without a terminator
+   * regains exactly one. Bare patterns (no `;`) keep bare-expression semantics.
    */
   readonly extendMatchToSemicolon: boolean;
 }
@@ -981,7 +994,11 @@ export interface AstSpanFindInput {
   readonly patternConfig: unknown;
   /** Matches are kept only when every literal guard capture equals its expected text exactly. */
   readonly literalGuards?: readonly AstLiteralGuard[];
-  /** Extend each match end over a directly following `;` (cpp semicolon-stripped compile, B4). */
+  /**
+   * Statement mode (cpp semicolon-stripped compile, B4): keep only matches that are a
+   * whole expression statement, extend the span over the statement terminator, and
+   * re-emit one terminator when the rendered replacement lacks one.
+   */
   readonly extendMatchEndToSemicolon?: boolean;
   readonly replacement: string;
   readonly replacementRefs: readonly AstCaptureRef[];
@@ -1056,6 +1073,82 @@ function renderedMetrics(
 }
 
 /**
+ * What may sit between a statement's expression and its `;`: whitespace (the terminator
+ * may be on the next line) and comments, then exactly the terminator.
+ */
+const CPP_STATEMENT_TAIL = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*;$/;
+
+/**
+ * Statement-mode (B4) ownership: start offset -> end offsets of the source's
+ * `expression_statement` nodes. A stripped-form match is a statement only when an
+ * expression statement starts exactly at the match and nothing but tail trivia and its
+ * `;` follows the match inside that statement — so `return std::cout << x;`, assignments,
+ * call arguments and conditions never count, while a standalone statement does, wherever
+ * its `;` sits. Range-based, so it needs no parent pointer the node interface lacks.
+ */
+function expressionStatementEndsByStart(root: AstNodeLike): Map<number, number[]> {
+  const byStart = new Map<number, number[]>();
+  walkTree(root, (node) => {
+    if (node.kind() === "expression_statement") {
+      const range = node.range();
+      const ends = byStart.get(range.start.index);
+      if (ends === undefined) byStart.set(range.start.index, [range.end.index]);
+      else ends.push(range.end.index);
+    }
+    return false;
+  });
+  return byStart;
+}
+
+/**
+ * The last significant character a replacement renders for one match, computed from
+ * template literal segments and capture ranges alone (no rendered string is built):
+ * literal segments are scanned from the end, and a trailing segment that is only
+ * whitespace falls back to the capture before it. `undefined` when the render is empty.
+ */
+function renderedLastChar(
+  match: AstNodeLike,
+  normalizedSource: string,
+  replacement: string,
+  refs: readonly AstCaptureRef[],
+): string | undefined {
+  const literalEnding = (text: string): string | undefined => {
+    const trimmed = text.trimEnd();
+    return trimmed === "" ? undefined : (trimmed[trimmed.length - 1] as string);
+  };
+  const suffix = literalEnding(replacement.slice(refs.length === 0 ? 0 : (refs[refs.length - 1] as AstCaptureRef).end));
+  if (suffix !== undefined) return suffix;
+  for (let index = refs.length - 1; index >= 0; index -= 1) {
+    const ref = refs[index] as AstCaptureRef;
+    if (ref.kind === "single") {
+      const capture = match.getMatch(ref.name);
+      if (capture !== null) {
+        const range = capture.range();
+        if (range.end.index > range.start.index) return normalizedSource[range.end.index - 1];
+      }
+    } else {
+      const captures = match.getMultipleMatches(ref.name);
+      const last = captures[captures.length - 1];
+      if (last !== undefined) {
+        const range = last.range();
+        if (range.end.index > range.start.index) return normalizedSource[range.end.index - 1];
+      }
+    }
+    const beforeStart = index === 0 ? 0 : (refs[index - 1] as AstCaptureRef).end;
+    const before = literalEnding(replacement.slice(beforeStart, ref.start));
+    if (before !== undefined) return before;
+  }
+  return undefined;
+}
+
+/** Inserts the owned statement terminator before any trailing whitespace of a render. */
+function withStatementTerminator(rendered: string): string {
+  const cut = rendered.trimEnd().length;
+  if (cut === 0) return rendered;
+  return rendered.slice(0, cut) + ";" + rendered.slice(cut);
+}
+
+/**
  * Streams the kept spans of one parsed source one match at a time: matches sorted
  * outermost-first, nested or overlapping matches skipped (and counted), and matches whose
  * rendered replacement equals the matched text claimed but not counted as occurrences (a
@@ -1083,14 +1176,20 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
     );
   }
   const guards = input.literalGuards ?? [];
+  // Statement mode (B4): a match counts only as a whole expression statement, and its
+  // span extends to that statement's end — over whitespace/comments and the `;` itself,
+  // wherever the terminator sits. Non-statement matches are dropped here, before claims,
+  // so they neither count as occurrences nor skip nested matches.
+  const statementScoped = input.extendMatchEndToSemicolon === true;
+  const statementEndsByStart = statementScoped ? expressionStatementEndsByStart(root) : undefined;
   const located = matches
-    .map((node) => {
-      let end = node.range().end.index;
-      if (input.extendMatchEndToSemicolon === true) {
-        const semicolon = /^[ \t]*;/.exec(normalizedSource.slice(end));
-        if (semicolon !== null) end += semicolon[0].length;
-      }
-      return { node, start: node.range().start.index, end };
+    .flatMap((node) => {
+      const start = node.range().start.index;
+      const nodeEnd = node.range().end.index;
+      if (!statementScoped) return [{ node, start, end: nodeEnd }];
+      const ends = statementEndsByStart?.get(start) ?? [];
+      const end = ends.find((statementEnd) => CPP_STATEMENT_TAIL.test(normalizedSource.slice(nodeEnd, statementEnd)));
+      return end === undefined ? [] : [{ node, start, end }];
     })
     .filter((entry) =>
       guards.every((guard) => {
@@ -1140,10 +1239,24 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       replacementRefs,
       pathLabel,
     );
+    // Statement mode (B4): the span owns the source `;`, so a replacement rendered
+    // without its own terminator regains exactly one (an empty render — deletion —
+    // stays empty, and a render already ending in `;` keeps its single terminator).
+    // The decision is arithmetic (last rendered character), so bound accounting below
+    // stays exact without building the string.
+    const lastChar = statementScoped
+      ? renderedLastChar(entry.node, normalizedSource, replacement, replacementRefs)
+      : undefined;
+    const needsTerminator = lastChar !== undefined && lastChar !== ";";
+    const effectiveLength = metrics.length + (needsTerminator ? 1 : 0);
+    const buildRendered = (): string => {
+      const text = renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+      return needsTerminator ? withStatementTerminator(text) : text;
+    };
     // Built only when retained below, or now for the equal-length no-op comparison.
     let rendered: string | undefined;
-    if (metrics.length === entry.end - entry.start) {
-      rendered = renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+    if (effectiveLength === entry.end - entry.start) {
+      rendered = buildRendered();
       if (rendered === normalizedSource.slice(entry.start, entry.end)) {
         // Coincidental no-op: the span stays claimed so nested matches remain skipped,
         // but it is not an occurrence.
@@ -1151,14 +1264,14 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       }
     }
     occurrences += 1;
-    spanShapes.push({ start: entry.start, end: entry.end, renderedLength: metrics.length, lfCount: metrics.lfCount });
+    spanShapes.push({ start: entry.start, end: entry.end, renderedLength: effectiveLength, lfCount: metrics.lfCount });
     const gap = previousOccurrenceEnd < 0 ? 0 : entry.start - previousOccurrenceEnd;
     previousOccurrenceEnd = entry.end;
     if (planSpans !== undefined) {
-      if (planRenderedChars + metrics.length <= REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE) {
-        rendered ??= renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+      if (planRenderedChars + effectiveLength <= REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE) {
+        rendered ??= buildRendered();
         planSpans.push({ start: entry.start, end: entry.end, replacement: rendered });
-        planRenderedChars += metrics.length;
+        planRenderedChars += effectiveLength;
       } else {
         // Over the output bound: drop every retained rendered string and build no more.
         planSpans = undefined;
@@ -1170,7 +1283,7 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       // huge full replacement (one capture repeated by a long template) just to slice it
       // in the sample builder. An already-built string (equal-length comparison, or a
       // within-bound plan span) is likewise cut to the same prefix.
-      const sampleReplacement =
+      let sampleReplacement =
         rendered !== undefined
           ? rendered.slice(0, REWRITE_PREVIEW_MAX_PREVIEW_CHARS)
           : renderReplacementPrefix(
@@ -1181,8 +1294,13 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
               pathLabel,
               REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
             );
+      // A prefix render that reached the whole (unterminated) render still owes the
+      // owned terminator; a truncated prefix does not reach it.
+      if (rendered === undefined && needsTerminator && effectiveLength <= REWRITE_PREVIEW_MAX_PREVIEW_CHARS) {
+        sampleReplacement = withStatementTerminator(sampleReplacement);
+      }
       sampleSpans.push({ start: entry.start, end: entry.end, replacement: sampleReplacement });
-      sampleLowerBound += gap + metrics.length;
+      sampleLowerBound += gap + effectiveLength;
     }
   }
   return { planSpans, sampleSpans, spanShapes, occurrences, skippedNestedMatches };

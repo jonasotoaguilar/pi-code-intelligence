@@ -1027,4 +1027,100 @@ describe("rewrite preview: verifier regressions B1-B4 (literal $, MISSING recove
     );
     assert.equal(readFileSync(join(root, "src/broken.lua"), "utf8"), 'print("x"\n');
   });
+
+  test("B1-collision: a user capture named like a generated literal guard still binds; the guard stays exact", async () => {
+    const root = scratchRoot();
+    // The reported collision: the generated guard for `"cost $HOME"` must not reuse the
+    // user's $LITGUARD0 capture name (that silently bound both nodes to one meta-variable
+    // and matched nothing). The real capture must render the argument, in swapped order.
+    write(root, "src/a.py", 'print("cost $HOME", 1)\n');
+    const main = await previewOf(root, "src/a.py", 'print("cost $HOME", $LITGUARD0)', "write($LITGUARD0)");
+    assert.equal(main.complete, true);
+    assert.equal(main.targets[0]?.occurrences, 1);
+    assert.equal(main.targets[0]?.afterPreview, "write(1)\n");
+    // Near misses: generated-like names that differ from the guard base in one character
+    // are ordinary user captures and bind their own arguments.
+    const nearMisses: ReadonlyArray<readonly [string, string, string]> = [
+      ["$LITGUARD0X", "write(1)\n", 'print("cost $HOME", 1)\n'],
+      ["$LITGUARD00", "write(1)\n", 'print("cost $HOME", 1)\n'],
+      ["$LITGUARD", "write(1)\n", 'print("cost $HOME", 1)\n'],
+      ["$XLITGUARD0", "write(1)\n", 'print("cost $HOME", 1)\n'],
+    ];
+    for (const [capture, expected, source] of nearMisses) {
+      write(root, "src/near.py", source);
+      const details = await previewOf(root, "src/near.py", `print("cost $HOME", ${capture})`, `write(${capture})`);
+      assert.equal(details.targets[0]?.occurrences, 1, capture);
+      assert.equal(details.targets[0]?.afterPreview, expected, capture);
+    }
+    // Both generated-like names taken at once, plus two literal guards: each real capture
+    // binds distinctly (swapped in the replacement) and each guard checks its own string.
+    write(root, "src/b.py", 'print("cost $HOME", 1, "tip $PATH", 2)\n');
+    const both = await previewOf(
+      root,
+      "src/b.py",
+      'print("cost $HOME", $LITGUARD0, "tip $PATH", $LITGUARD1)',
+      "write($LITGUARD1, $LITGUARD0)",
+    );
+    assert.equal(both.targets[0]?.occurrences, 1);
+    assert.equal(both.targets[0]?.afterPreview, "write(2, 1)\n");
+    // Guard exactness: a different literal in the guarded string is not a match...
+    write(root, "src/c.py", 'print("cost $OTHER", 1)\n');
+    const miss = await previewOf(root, "src/c.py", 'print("cost $HOME", $LITGUARD0)', "write($LITGUARD0)");
+    assert.equal(miss.complete, true);
+    assert.equal(miss.targets.length, 0);
+    assert.equal(readFileSync(join(root, "src/c.py"), "utf8"), 'print("cost $OTHER", 1)\n');
+    // ...and the internal guard name is never bindable from the replacement side.
+    write(root, "src/d.py", 'print("cost $HOME", 1)\n');
+    assert.match(
+      await rejection(harness(root), { scope: "src/d.py", pattern: 'print("cost $HOME", $A)', replacement: "write($LITGUARD0)" }, root),
+      /unbound/i,
+    );
+    assert.equal(readFileSync(join(root, "src/d.py"), "utf8"), 'print("cost $HOME", 1)\n');
+  });
+
+  test("B4-terminator: cpp statement pattern owns its terminator (replacement with or without ';', next-line ';')", async () => {
+    const root = scratchRoot();
+    write(root, "src/main.cpp", 'int main() { std::cout << "hi"; }\n');
+    // Replacement without ';' must not drop the source terminator (invalid C++).
+    const noSemi = await previewOf(root, "src/main.cpp", "std::cout << $A;", "std::cerr << $A");
+    assert.equal(noSemi.targets[0]?.occurrences, 1);
+    assert.equal(noSemi.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    // Replacement with ';' keeps exactly one.
+    const semi = await previewOf(root, "src/main.cpp", "std::cout << $A;", "std::cerr << $A;");
+    assert.equal(semi.targets[0]?.occurrences, 1);
+    assert.equal(semi.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    // Terminator on the next line is owned by the statement span, not left behind.
+    write(root, "src/next.cpp", 'int main() { std::cout << "hi"\n; }\n');
+    const nextLine = await previewOf(root, "src/next.cpp", "std::cout << $A;", "std::cerr << $A;");
+    assert.equal(nextLine.targets[0]?.occurrences, 1);
+    assert.equal(nextLine.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    const nextLineBare = await previewOf(root, "src/next.cpp", "std::cout << $A;", "std::cerr << $A");
+    assert.equal(nextLineBare.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    assert.equal(readFileSync(join(root, "src/next.cpp"), "utf8"), 'int main() { std::cout << "hi"\n; }\n');
+  });
+
+  test("B4-context: a cpp statement pattern does not match a nested expression; bare patterns still do", async () => {
+    const root = scratchRoot();
+    const nestedOnly = 'auto &f() { return std::cout << "nested"; }\n';
+    write(root, "src/nested.cpp", nestedOnly);
+    const nested = await previewOf(root, "src/nested.cpp", "std::cout << $A;", "std::cerr << $A;");
+    assert.equal(nested.complete, true);
+    assert.equal(nested.targets.length, 0);
+    // Mixed file: only the standalone statement matches, with exactly one terminator,
+    // for a replacement written with or without its own ';'.
+    const mixed = nestedOnly + 'int main() { std::cout << "hi"; }\n';
+    write(root, "src/mixed.cpp", mixed);
+    const expected = nestedOnly + 'int main() { std::cerr << "hi"; }\n';
+    for (const replacement of ["std::cerr << $A;", "std::cerr << $A"]) {
+      const details = await previewOf(root, "src/mixed.cpp", "std::cout << $A;", replacement);
+      assert.equal(details.targets[0]?.occurrences, 1, replacement);
+      assert.equal(details.targets[0]?.afterPreview, expected, replacement);
+    }
+    // Preserve bare-pattern semantics: without ';' the pattern is a bare expression and
+    // still matches inside the return statement, leaving the source ';' in place.
+    const bare = await previewOf(root, "src/nested.cpp", "std::cout << $A", "std::cerr << $A");
+    assert.equal(bare.targets[0]?.occurrences, 1);
+    assert.equal(bare.targets[0]?.afterPreview, 'auto &f() { return std::cerr << "nested"; }\n');
+    assert.equal(readFileSync(join(root, "src/mixed.cpp"), "utf8"), mixed);
+  });
 });
