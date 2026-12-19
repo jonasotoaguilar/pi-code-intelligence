@@ -15,6 +15,10 @@ import {
   registerSearchTool,
   type SearchToolDeps,
 } from "../../../../lib/pi/tools/search.ts";
+import {
+  createDeliveredFunctions,
+  fingerprintDeliveredLines,
+} from "../../../../lib/context/delivered-functions.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 import {
   createFixture,
@@ -135,6 +139,7 @@ interface DepsOptions {
   textual?: RecordingTextual;
   resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
   authorization?: SearchToolDeps["authorization"];
+  delivered?: SearchToolDeps["delivered"];
 }
 
 function deps(options: DepsOptions = {}): SearchToolDeps {
@@ -158,6 +163,7 @@ function deps(options: DepsOptions = {}): SearchToolDeps {
     defaults: () => ({ role: "worker", modelProfile: "universal" }),
     now: () => 0,
     ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
+    ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
   };
 }
 
@@ -356,6 +362,23 @@ describe("search tool routing", () => {
     assert.equal(structural.opens.length, 1, "do not start a fresh retrieval budget per relation");
   });
 
+  test("a free-form question routes to question mode and keeps the raw query", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([refreshDefinition()]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-question",
+      { query: "which middleware index.ts re-export a factory from a sibling ts file?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=question\]/m, "a natural-language question is not labelled symbol");
+    assert.equal((outcome["details"] as Details).mode, "question");
+    assert.notEqual(outcome["isError"], true);
+  });
+
   test("an explicit mode disambiguates a query whose shape routes elsewhere", async () => {
     const structural = fakeStructural({ search: () => evidenceResult([]) });
     const tool = createSearchTool(deps({ structural })) as unknown as Registered;
@@ -474,6 +497,80 @@ describe("search tool routing", () => {
     assert.equal(path["isError"], undefined);
     assert.match(textOf(path), /^\[search: mode=symbol scope=src\] fallback=path/m);
     assert.match(textOf(path), /no match within scope\/coverage; empty is not proof of absence/);
+  });
+});
+
+describe("search delivery recording (S9-S10)", () => {
+  test("a structural result showing a complete block records it with its exact-lines fingerprint", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-record", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /src\/session\.ts:10-12/);
+    const sourceLines = (await fixture.read("src/session.ts")).split("\n");
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), [
+      {
+        startLine: 10,
+        endLine: 12,
+        symbol: "refreshSession",
+        fingerprint: fingerprintDeliveredLines(sourceLines.slice(9, 12)),
+      },
+    ]);
+  });
+
+  test("a truncated snippet records nothing", async () => {
+    const lines = ["export function longThing(): number {"];
+    for (let index = 2; index <= 44; index += 1) {
+      lines.push(`  const step${String(index)} = ${String(index)};`);
+    }
+    lines.push("  return step44;", "}");
+    await fixture.write("src/long.ts", `${lines.join("\n")}\n`);
+    const longDefinition: Evidence = {
+      id: "codegraph:src/long.ts:longThing",
+      kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), await fixture.hash("src/long.ts"), "src/long.ts", 1, 46, "longThing")],
+      name: "longThing",
+      symbolKind: "function",
+    };
+    const structural = fakeStructural({ search: () => evidenceResult([longDefinition]) });
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ structural, delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-truncated", { query: "longThing" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /snippet truncated/);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/long.ts"), []);
+  });
+
+  test("an item without a snippet records nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-caller", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.match(textOf(outcome), /Caller: src\/middleware\.ts:3-5/);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/middleware.ts"), []);
+  });
+
+  test("text and path routes record nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    await tool.execute("call-text", { query: "application/json" }, undefined, undefined, toolContext(fixture.root));
+    await tool.execute("call-path", { query: "src/**/*.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.deepEqual(delivered.lookup(fixture.root, "src/http.ts"), []);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), []);
+  });
+
+  test("a call nested inside a codemode script records nothing", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchTool(deps({ delivered })) as unknown as Registered;
+    const nested = { ...(toolContext(fixture.root) as Record<string, unknown>), parentToolCallId: "parent-call" };
+    await tool.execute("call-nested", { query: "refreshSession" }, undefined, undefined, nested);
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), [], "a script result is not agent-visible delivery");
   });
 });
 

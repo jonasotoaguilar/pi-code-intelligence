@@ -24,6 +24,7 @@
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
  */
 
+import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve as resolvePath } from "node:path";
 
 import {
@@ -47,6 +48,12 @@ import {
   spanUnitLine,
   type ReadCandidate,
 } from "../../intelligence/augmentation/index.ts";
+import {
+  fingerprintDeliveredLines,
+  splitDeliveredLines,
+  type DeliveredBlock,
+  type DeliveredFunctions,
+} from "../../context/delivered-functions.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
@@ -79,6 +86,7 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `
 /** One short bullet naming the tool (S7); the host's own rule is restated, not dropped. */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
+  "Lines search already showed in full count as read; read only the missing ranges or blocks.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -315,6 +323,12 @@ export interface ReadReplacementDeps {
    * that does not wire the arm keeps the native contract byte for byte.
    */
   augmentation?(): boolean;
+  /**
+   * The session registry of blocks `search` delivered in full (S9–S10). The composition injects
+   * the same instance it gives `search` and calls `clearAll()` on compaction/session restart;
+   * absent, every plain read returns the host's bytes exactly as before.
+   */
+  delivered?: DeliveredFunctions;
 }
 
 type Rejected = { readonly status: "rejected"; readonly message: string };
@@ -989,6 +1003,117 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
   }
 }
 
+/** The trailing notice the host appends to a cut read; never a file line, so it is kept apart. */
+const HOST_READ_NOTICE_SUFFIX =
+  /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^)]* limit\))?\. Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\]$/;
+
+/** One marker line standing in for a whole block the agent already has (S10). */
+function deliveredBlockMarker(block: DeliveredBlock): string {
+  const name = block.symbol === undefined ? "" : `${block.symbol} `;
+  return `[lines ${String(block.startLine)}-${String(block.endLine)}: ${name}unchanged since delivered by search]`;
+}
+
+/**
+ * The plain-read text with whole already-delivered blocks elided (S9–S10), or `undefined` when
+ * nothing may be elided — in which case the caller returns the host result untouched, byte for
+ * byte. A block is elided only when it lies wholly inside the window the host actually delivered
+ * (never cutting a partially-seen or partially-windowed block), its delivered lines are the ones
+ * in the text, and the file's current lines at that range still hash to the recorded fingerprint.
+ * Any doubt — no registry, no workspace, a file that cannot be re-read, a nested script call —
+ * delivers the full text.
+ */
+async function elidedDeliveredText(
+  deps: ReadReplacementDeps,
+  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown },
+  text: string,
+): Promise<string | undefined> {
+  const delivered = deps.delivered;
+  if (delivered === undefined) {
+    return undefined;
+  }
+  const parent = (call.ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+  if (typeof parent === "string" && parent.length > 0) {
+    return undefined;
+  }
+  // The host's lone-line notice for a first line over its byte bound carries no file lines.
+  if (/^\[Line \d+ is /.test(text)) {
+    return undefined;
+  }
+  const cwd = cwdOf(call.ctx);
+  if (cwd === undefined) {
+    return undefined;
+  }
+  let workspaceRoot: string;
+  try {
+    const resolution = await deps.resolveWorkspace(cwd);
+    if (resolution.status !== "resolved") {
+      return undefined;
+    }
+    workspaceRoot = resolution.workspace.root;
+  } catch {
+    return undefined;
+  }
+  const absolute = isAbsolute(call.path) ? resolvePath(call.path) : resolvePath(cwd, call.path);
+  const relativePath = relative(workspaceRoot, absolute);
+  if (relativePath.length === 0 || relativePath.startsWith("..") || isAbsolute(relativePath)) {
+    return undefined;
+  }
+  const recorded = delivered.lookup(workspaceRoot, relativePath);
+  if (recorded.length === 0) {
+    return undefined;
+  }
+  let currentText: string;
+  try {
+    currentText = await readFile(absolute, "utf8");
+  } catch {
+    return undefined;
+  }
+  const fileLines = splitDeliveredLines(currentText);
+  const notice = HOST_READ_NOTICE_SUFFIX.exec(text);
+  const suffix = notice === null ? "" : notice[0];
+  const body = suffix.length === 0 ? text : text.slice(0, text.length - suffix.length);
+  const trailingNewline = body.endsWith("\n");
+  const bodyLines = splitDeliveredLines(body);
+  if (bodyLines.length === 0) {
+    return undefined;
+  }
+  const windowStart = Math.max(1, Math.floor(call.offset ?? 1));
+  const windowEnd = windowStart + bodyLines.length - 1;
+  const eligible = recorded
+    .filter(
+      (block) =>
+        block.startLine >= windowStart &&
+        block.endLine <= windowEnd &&
+        block.endLine <= fileLines.length &&
+        fingerprintDeliveredLines(fileLines.slice(block.startLine - 1, block.endLine)) === block.fingerprint &&
+        fingerprintDeliveredLines(bodyLines.slice(block.startLine - windowStart, block.endLine - windowStart + 1)) ===
+          block.fingerprint,
+    )
+    .sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  if (eligible.length === 0) {
+    return undefined;
+  }
+  const kept: DeliveredBlock[] = [];
+  for (const block of eligible) {
+    const last = kept[kept.length - 1];
+    if (last !== undefined && block.startLine <= last.endLine) {
+      continue;
+    }
+    kept.push(block);
+  }
+  const output: string[] = [];
+  let cursor = 0;
+  for (const block of kept) {
+    const from = block.startLine - windowStart;
+    const to = block.endLine - windowStart;
+    output.push(...bodyLines.slice(cursor, from), deliveredBlockMarker(block));
+    cursor = to + 1;
+  }
+  output.push(...bodyLines.slice(cursor));
+  const elided = `${output.join("\n")}${trailingNewline ? "\n" : ""}${suffix}`;
+  return elided === text ? undefined : elided;
+}
+
 /** The text of a native result, or `undefined` when it is not exactly one text block. */
 function nativeText(result: { readonly content?: unknown }): string | undefined {
   const content = result.content;
@@ -1204,8 +1329,28 @@ export function createReadReplacementTool(
         structuredContent: native.structuredContent,
       };
       // Not exactly one text block — an image, or a result this arm has nothing to say about.
-      if (text === undefined || !annotate || deps.augmentation?.() !== true) {
+      if (text === undefined) {
         return untouched;
+      }
+      // S9–S10 reuse applies to a direct single-file read only (`annotate` marks that form; a
+      // batch item answers `false` and keeps its current behaviour). When nothing may be elided
+      // the text below is the host's own, so the result stays byte-identical to a native read.
+      const elided =
+        annotate === true
+          ? await elidedDeliveredText(deps, { path: params.path, offset: params.offset, ctx }, text)
+          : undefined;
+      const visibleText = elided ?? text;
+      if (!annotate || deps.augmentation?.() !== true) {
+        if (elided === undefined) {
+          return untouched;
+        }
+        return {
+          text: visibleText,
+          label,
+          details,
+          native: { ...native, content: [{ type: "text" as const, text: visibleText }] },
+          structuredContent: native.structuredContent,
+        };
       }
       const annotation = await plainReadAnnotation(deps, {
         toolCallId,
@@ -1216,11 +1361,20 @@ export function createReadReplacementTool(
         text,
       });
       if (annotation === undefined) {
-        return untouched;
+        if (elided === undefined) {
+          return untouched;
+        }
+        return {
+          text: visibleText,
+          label,
+          details,
+          native: { ...native, content: [{ type: "text" as const, text: visibleText }] },
+          structuredContent: native.structuredContent,
+        };
       }
       // The model-facing text gains one block; `structuredContent` and `details` stay native, so a
       // programmatic caller sees exactly the bytes it saw before this arm existed.
-      const annotated = appendAnnotation(text, annotation);
+      const annotated = appendAnnotation(visibleText, annotation);
       return {
         text: annotated,
         label,

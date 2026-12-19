@@ -18,6 +18,7 @@ import {
   type PrefetchOutcome,
 } from "../intelligence/prefetch/index.ts";
 import type { RecallService } from "../context/recall/service.ts";
+import { createDeliveredFunctions } from "../context/delivered-functions.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
@@ -652,6 +653,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     cwd: () => box.state.cwd,
     policy: () => box.state.config.autotest,
   });
+  const deliveredFunctions = createDeliveredFunctions();
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: (cwd) => resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() }),
     invalidated: () => mutations.take(),
@@ -721,6 +723,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       withDescriptionLoadout(
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          delivered: deliveredFunctions,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -881,8 +884,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     },
   });
 
+  pi.on("session_compact", () => {
+    deliveredFunctions.clearAll();
+  });
+
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
+      deliveredFunctions.clearAll();
       releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
       workspaceCache.invalidate();
@@ -946,6 +954,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         // `features.explore` opt-in above is unchanged.
         searchToolRegistered = registerSearchTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          delivered: deliveredFunctions,
           authorization: () => searchPlan(box.state, pi),
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,

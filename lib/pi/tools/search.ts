@@ -30,6 +30,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import Type, { type Static } from "typebox";
 
+import {
+  fingerprintDeliveredLines,
+  splitDeliveredLines,
+  type DeliveredFunctions,
+} from "../../context/delivered-functions.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
@@ -56,11 +61,17 @@ export const SEARCH_MODES = [
   "related",
 ] as const;
 export type SearchMode = (typeof SEARCH_MODES)[number];
-export type ConcreteSearchMode = Exclude<SearchMode, "auto">;
+export type ConcreteSearchMode = Exclude<SearchMode, "auto"> | "question";
 export type StructuralSearchMode = Exclude<ConcreteSearchMode, "text" | "path">;
 
 /** The composition's deps, unchanged: the same authorization, workspace and providers `explore` takes. */
-export type SearchToolDeps = ExploreToolDeps;
+export interface SearchToolDeps extends ExploreToolDeps {
+  /**
+   * The session registry of blocks this tool delivered in full (S9–S10), injected by the
+   * composition; absent, nothing is recorded and `read` re-delivers everything as before.
+   */
+  delivered?: DeliveredFunctions;
+}
 
 export const SEARCH_TOOL_LABEL = "Search";
 
@@ -124,7 +135,7 @@ export const SEARCH_PROMPT_SNIPPET =
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
   "Use search with a bare literal, path/glob, identifier or question; omit mode unless the shape is ambiguous.",
-  "Use read for a known range. If search reports partial coverage, inspect the missing evidence before claiming a complete answer.",
+  "Use read for a known range; source lines search already showed count as read. If search reports partial coverage, inspect the missing evidence before claiming a complete answer.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -261,12 +272,15 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   if (intent.mode === "textual") {
     return "text";
   }
-  return "symbol";
+  // A free-form question ("which files re-export ...?") is hybrid retrieval over the raw query,
+  // not a symbol lookup: pass it through unchanged so the intent resolver decides the mode.
+  return "question";
 }
 
 /** The query text each structural mode sends through the explore intent resolver. */
 function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
+    case "question":
     case "symbol":
       return raw;
     case "callers":
@@ -355,6 +369,42 @@ export function createSearchTool(
   deps: SearchToolDeps,
 ): ToolDefinition<typeof SearchInputSchema, SearchToolDetails> {
   const budgets = mergeBudgets(deps.budgets);
+
+  /**
+   * Records every block this result is about to show the agent in full (S9–S10): a snippet is
+   * complete only when it is present, not truncated, and carries exactly the item's line count —
+   * a partial snippet proves only those lines were seen, so it records nothing. A call nested
+   * inside a codemode script delivers to the script, not the transcript; `ToolSessionContext`
+   * exposes no marker for that today, and a `parentToolCallId` on the context is honoured if one
+   * is ever added.
+   */
+  const recordDelivered = (result: ExploreResult, workspaceRoot: string, ctx: unknown): void => {
+    const delivered = deps.delivered;
+    if (delivered === undefined) {
+      return;
+    }
+    const parent = (ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+    if (typeof parent === "string" && parent.length > 0) {
+      return;
+    }
+    for (const group of result.groups) {
+      for (const item of group.items) {
+        if (item.snippet === undefined || item.snippetTruncated === true) {
+          continue;
+        }
+        const lines = splitDeliveredLines(item.snippet);
+        if (lines.length !== item.endLine - item.startLine + 1) {
+          continue;
+        }
+        delivered.record(workspaceRoot, item.relativePath, {
+          startLine: item.startLine,
+          endLine: item.endLine,
+          ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
+          fingerprint: fingerprintDeliveredLines(lines),
+        });
+      }
+    }
+  };
 
   async function run(
     toolCallId: string,
@@ -620,6 +670,7 @@ export function createSearchTool(
           structured: result,
         };
       }
+      recordDelivered(result, workspace.root, ctx);
       return {
         text: `${header}\n${formatExploreResult(result)}`,
         details: { mode },
@@ -677,7 +728,7 @@ export function createSearchTool(
 /** Registers the tool; the caller decides whether the search arm is on. */
 export function registerSearchTool(
   pi: Pick<ExtensionAPI, "registerTool">,
-  deps: ExploreToolDeps,
+  deps: SearchToolDeps,
 ): { registered: boolean } {
   pi.registerTool(createSearchTool(deps));
   return { registered: true };
