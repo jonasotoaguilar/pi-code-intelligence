@@ -107,8 +107,8 @@ describe("mutation facts", () => {
     }
   });
 
-  test("only edit and write are observed; find and ls read the tree", () => {
-    assert.deepEqual([...OBSERVED_MUTATION_TOOLS], ["edit", "write"]);
+  test("only edit, write and rewrite are observed; find and ls read the tree", () => {
+    assert.deepEqual([...OBSERVED_MUTATION_TOOLS], ["edit", "write", "rewrite"]);
   });
 });
 
@@ -172,6 +172,74 @@ describe("mutation invalidation", () => {
       readMutationFacts(batch([{ path: "kept.txt", status: "error", error: "Could not edit file: kept.txt." }])),
       undefined,
     );
+  });
+
+  test("a rewrite apply names the edited entries, even when the aggregate failed", () => {
+    const rewriteEvent = (details: Record<string, unknown>, isError: boolean): Record<string, unknown> => ({
+      type: "tool_result",
+      toolName: "rewrite",
+      toolCallId: "rewrite-1",
+      input: { planRef: "plan-1" },
+      content: [{ type: "text", text: "rewrite apply partially failed" }],
+      isError,
+      details,
+    });
+    const files = [
+      { path: "a.txt", status: "edited", occurrences: 2 },
+      { path: "b.txt", status: "failed", error: "changed since preview" },
+      { path: "c.txt", status: "notAttempted" },
+    ];
+    // Aggregate error (partial): the edited entry still invalidates.
+    assert.deepEqual(
+      readMutationFacts(rewriteEvent({ outcome: "error", message: "partial", files, edited: 1, failed: 1, notAttempted: 1 }, true)),
+      { toolName: "rewrite", path: "a.txt" },
+    );
+    // Clean apply: edited entries invalidate.
+    assert.deepEqual(
+      readMutationFacts(rewriteEvent({ outcome: "applied", files: [files[0]], edited: 1, failed: 0, notAttempted: 0 }, false)),
+      { toolName: "rewrite", path: "a.txt" },
+    );
+    // No edited entry: failed/notAttempted never invalidate on their own.
+    assert.equal(
+      readMutationFacts(rewriteEvent({ outcome: "error", message: "none applied", files: [files[1], files[2]], edited: 0, failed: 1, notAttempted: 1 }, true)),
+      undefined,
+    );
+    // Preview and denied outcomes carry no `files` and never invalidate.
+    assert.equal(
+      readMutationFacts(rewriteEvent({ outcome: "preview", targets: [{ path: "a.txt", occurrences: 2 }] }, false)),
+      undefined,
+    );
+    assert.equal(
+      readMutationFacts(rewriteEvent({ outcome: "denied", message: "no trusted workspace" }, true)),
+      undefined,
+    );
+  });
+
+  test("a partial rewrite apply invalidates through the registered hook and passes the result through", async () => {
+    const { host, tracker } = setup();
+    const event = {
+      type: "tool_result",
+      toolName: "rewrite",
+      toolCallId: "rewrite-1",
+      input: { planRef: "plan-1" },
+      content: [{ type: "text", text: "partial" }],
+      isError: true,
+      details: {
+        outcome: "error",
+        message: "partial",
+        files: [
+          { path: "a.txt", status: "edited" },
+          { path: "b.txt", status: "notAttempted" },
+        ],
+        edited: 1,
+        failed: 0,
+        notAttempted: 1,
+      },
+    };
+    const before = JSON.stringify(event);
+    assert.equal(await emit(host, "tool_result", event), undefined);
+    assert.equal(JSON.stringify(event), before);
+    assert.equal(tracker.take(), true);
   });
 
   test("two mutations coalesce into one pending invalidation instead of growing", async () => {

@@ -60,6 +60,8 @@ import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/g
 import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
+import { createRewriteTool } from "./tools/rewrite-tool.ts";
+import { REWRITE_TOOL_NAME } from "./tools/rewrite.ts";
 import { registerTestEvidenceTool } from "./tools/test-evidence.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
 import {
@@ -691,6 +693,53 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   });
   const resolveWorkspaceFresh = (cwd: string) =>
     resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
+  /**
+   * The `rewrite` tool's one admission dependency (T2): the current active workspace, resolved
+   * fresh on every call through the same canonical resolver the other tools use. It fails
+   * closed — feature off, no live session, a host active-tool set that is unknown or does not
+   * name `rewrite`, or a call cwd that resolves to any workspace other than this session's all
+   * deny before a file is touched. Host project trust is not a condition here: Pi trust gates
+   * loading project-local settings and extensions, never tool access, and the feature flag
+   * (default on, tighten-only in project layers) is this package's own switch. Execute
+   * requires the active membership; registration deliberately does not, because a host can
+   * only list a tool after it exists. The captured session state is rechecked after the
+   * resolver returns (identity, feature, release and active membership), so a session that
+   * ends or reloads while resolution is in flight cannot authorize the call it captured. There
+   * is no `process.cwd()` fallback: the session cwd comes from the host's session context at
+   * `session_start`, and an idle or released session has none.
+   */
+  const rewriteTool = createRewriteTool({
+    activeWorkspace: async (cwd?: string) => {
+      const state = box.state;
+      const admitted = (): boolean => {
+        if (state.config.features.rewrite !== true) return false;
+        if (state.released === true) return false;
+        const active = readActiveTools(pi);
+        return active.status === "known" && active.tools.includes(REWRITE_TOOL_NAME);
+      };
+      if (!admitted()) return undefined;
+      const sessionCwd = state.cwd;
+      if (sessionCwd === "") return undefined;
+      const requestedCwd = cwd ?? sessionCwd;
+      try {
+        const [sessionResolution, requestedResolution] =
+          requestedCwd === sessionCwd
+            ? await Promise.all([resolveWorkspaceFresh(sessionCwd)])
+            : await Promise.all([resolveWorkspaceFresh(sessionCwd), resolveWorkspaceFresh(requestedCwd)]);
+        // The resolver awaited: a session that ended or reloaded replaced `box.state`, and its
+        // captured authority ends with it; re-reading the same state object rechecks the rest.
+        if (box.state !== state || !admitted()) return undefined;
+        if (sessionResolution.status !== "resolved") return undefined;
+        const requested = requestedResolution ?? sessionResolution;
+        if (requested.status !== "resolved") return undefined;
+        if (requested.workspace.root !== sessionResolution.workspace.root) return undefined;
+        if (requested.workspace.id !== sessionResolution.workspace.id) return undefined;
+        return requested.workspace;
+      } catch {
+        return undefined;
+      }
+    },
+  });
   const workspaceCache = createWorkspaceResolutionCache({
     resolve: resolveWorkspaceFresh,
     invalidated: () => mutations.take(),
@@ -832,6 +881,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let exploreToolRegistered = false;
   let searchToolRegistered = false;
   let testEvidenceToolRegistered = false;
+  let rewriteToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
   let promptHookRegistered = false;
@@ -925,9 +975,16 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     deliveredFunctions.clearAll();
   });
 
+  // A pending rewrite plan belongs to the transcript position that issued it: navigating the
+  // tree abandons it, exactly like a session start or shutdown below.
+  pi.on("session_tree", () => {
+    rewriteTool.clearPendingPlan();
+  });
+
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
       deliveredFunctions.clearAll();
+      rewriteTool.clearPendingPlan();
       releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
       workspaceCache.invalidate();
@@ -1000,6 +1057,19 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }
+      if (
+        box.state.config.features.rewrite === true &&
+        readActiveTools(pi).status === "known" &&
+        !rewriteToolRegistered
+      ) {
+        // T2: registration follows the feature flag (`features.rewrite`, on by default) behind
+        // a host that reports its active tools; every execute re-checks the flag, the active
+        // membership and the live session through the handle's `activeWorkspace`, so a reload
+        // that turns the flag off (or a host that stops reporting, or stops listing `rewrite`)
+        // denies the already-registered tool without unregistering it.
+        pi.registerTool(rewriteTool.definition as never);
+        rewriteToolRegistered = true;
+      }
       // T4: `bash`, `find` and `ls` get one line each, carried by a tool of this package because a
       // loadout hook only runs for a declared tool. The arm is `features.augmentation`, read live:
       // with it off nothing registers and every declaration stays the host's own. In replacement
@@ -1027,7 +1097,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }),
   );
 
-  pi.on("session_shutdown", () => serialized(async () => releaseSession(box)));
+  pi.on("session_shutdown", () =>
+    serialized(async () => {
+      rewriteTool.clearPendingPlan();
+      releaseSession(box);
+    }),
+  );
 
   // An observer, not a rewriter: it records the pending invalidation and never changes a result.
   registerMutationResultHook(pi, mutations);

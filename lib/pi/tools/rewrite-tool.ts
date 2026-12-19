@@ -21,7 +21,7 @@
  * matches, or a target whose transformed size exceeds the preview bound.
  *
  * Admission is explicit and fails closed: the composition supplies `activeWorkspace`, which
- * resolves only the current trusted active workspace (no caller-named workdir). Each call
+ * resolves only the current active workspace (no caller-named workdir). Each call
  * resolves it fresh, exactly once; that one root is injected into the preview factory and handed
  * to the apply engine as its authorization, so preview and apply cannot name different roots.
  *
@@ -196,14 +196,14 @@ export const REWRITE_TOOL_FORM_MESSAGE =
 /** The one admission refusal, worded for the form that was denied and leaking no resolved path. */
 export function rewriteToolAdmissionDeniedMessage(action: "previewed" | "applied"): string {
   return (
-    `rewrite: no current trusted active workspace is available, so nothing was ${action}; ` +
+    `rewrite: no current active workspace is available, so nothing was ${action}; ` +
     "the call was denied before any file was touched."
   );
 }
 
 export interface RewriteToolDeps {
   /**
-   * The current trusted active workspace, resolved fresh by the host composition on every call.
+   * The current active workspace, resolved fresh by the host composition on every call.
    * `cwd` is the host-reported call working directory (`undefined` when the host reported none),
    * passed through so the composition resolves that exact cwd instead of falling back to
    * `process.cwd()`; it is never model-controlled, and a caller still cannot name an arbitrary

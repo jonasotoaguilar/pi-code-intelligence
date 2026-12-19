@@ -24,6 +24,7 @@ import { createExploreTool } from "../../../../lib/pi/tools/explore.ts";
 import { createGrepReplacementTool } from "../../../../lib/pi/tools/grep.ts";
 import { createReadReplacementTool } from "../../../../lib/pi/tools/read.ts";
 import { createRecallTool } from "../../../../lib/pi/tools/recall.ts";
+import { createRewriteTool } from "../../../../lib/pi/tools/rewrite-tool.ts";
 import { createTestEvidenceTool } from "../../../../lib/pi/tools/test-evidence.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
@@ -66,6 +67,7 @@ function registeredSchemas(): RegisteredSchema[] {
     schemaOf(createExploreTool({ resolveWorkspace: unresolvedWorkspace, knowledgeRetrieval: true })),
     schemaOf(createRecallTool({ recallService: () => undefined })),
     schemaOf(createTestEvidenceTool({ enabled: () => false, store: () => undefined, workspaceId: () => undefined })),
+    schemaOf(createRewriteTool({ activeWorkspace: async () => undefined }).definition),
   ];
 }
 
@@ -93,7 +95,7 @@ describe("every registered tool input schema is a plain object at its root", () 
 
   test("the walk covers every registered tool", () => {
     const names = schemas.map((schema) => schema.name).sort();
-    for (const name of ["bash", "edit", "explore", "grep", "read", "recall", "test_evidence"]) {
+    for (const name of ["bash", "edit", "explore", "grep", "read", "recall", "rewrite", "test_evidence"]) {
       assert.ok(names.includes(name), `${name} is registered by this package and must be walked`);
     }
   });

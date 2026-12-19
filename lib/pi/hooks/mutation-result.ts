@@ -12,18 +12,20 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * `isError` or usage is touched, no file is read and nothing is executed. A failed, cancelled or
  * error result, and a result that reports no actual change, invalidates nothing.
  *
- * One exception, because the `edit` replacement reports per file: a batch result carries
- * `details.files` and aggregates `isError` (true when any file failed), so a *partial* batch is an
- * error result that still wrote bytes. Every file the batch reports as `edited` is a change; a file
- * it reports as `error` is treated as unchanged: the host's refusals (missing or ambiguous text,
- * bounds, form) all happen before its write, so a failed file contributes no fact instead of an
- * invalidation this observer cannot prove. A failure during the host's own in-place write can leave
- * changed bytes behind an error status; this observer does not see that case (T38 documents it).
+ * One exception, because the `edit` replacement and the `rewrite` tool report per file: a batch
+ * result carries `details.files` and aggregates `isError` (true when any file failed), so a
+ * *partial* batch is an error result that still wrote bytes. Every file the batch reports as
+ * `edited` is a change; a file it reports as `error`/`failed`/`notAttempted` is treated as
+ * unchanged: the host's refusals (missing or ambiguous text, bounds, form) all happen before its
+ * write, so a failed file contributes no fact instead of an invalidation this observer cannot
+ * prove. A failure during the host's own in-place write can leave changed bytes behind an error
+ * status; this observer does not see that case (T38 documents it). A `rewrite` preview or denial
+ * carries no `files` entries, so it never invalidates.
  *
  * `find` and `ls` only read the tree, so they need no observer and are left untouched.
  */
 
-export const OBSERVED_MUTATION_TOOLS = ["edit", "write"] as const;
+export const OBSERVED_MUTATION_TOOLS = ["edit", "write", "rewrite"] as const;
 
 export type ObservedMutationTool = (typeof OBSERVED_MUTATION_TOOLS)[number];
 
@@ -32,7 +34,7 @@ export type ObservedMutationTool = (typeof OBSERVED_MUTATION_TOOLS)[number];
  * an unreadable shape is ignored instead of being guessed at.
  */
 const MutationEventSchema = Type.Object({
-  toolName: Type.Union([Type.Literal("edit"), Type.Literal("write")]),
+  toolName: Type.Union([Type.Literal("edit"), Type.Literal("write"), Type.Literal("rewrite")]),
   toolCallId: Type.String({ minLength: 1 }),
   input: Type.Object({ path: Type.Optional(Type.String()) }),
   isError: Type.Boolean(),
@@ -53,7 +55,12 @@ const DetailsSchema = Type.Object({
 /** One file of an `edit` batch result, read only as far as "did this file change". */
 const BatchFileSchema = Type.Object({
   path: Type.String({ minLength: 1 }),
-  status: Type.Union([Type.Literal("edited"), Type.Literal("error")]),
+  status: Type.Union([
+    Type.Literal("edited"),
+    Type.Literal("error"),
+    Type.Literal("failed"),
+    Type.Literal("notAttempted"),
+  ]),
   replaced: Type.Optional(Type.Number()),
   error: Type.Optional(Type.String()),
 });
@@ -67,7 +74,7 @@ const BatchDetailsSchema = Type.Object({
 
 interface BatchFile {
   path: string;
-  status: "edited" | "error";
+  status: "edited" | "error" | "failed" | "notAttempted";
 }
 
 interface BatchDetails {

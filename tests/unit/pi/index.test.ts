@@ -25,12 +25,13 @@ interface Harness {
 
 /**
  * The historical surface these wiring tests were written against, pinned explicitly: the shipped
- * baseline now defaults `search` on and requests `bash` replacement, so a test that asserts the
- * old tool lists says so in its configuration instead of depending on the new defaults.
+ * baseline now defaults `search` and `rewrite` on and requests `bash` replacement, so a test that
+ * asserts the old tool lists says so in its configuration instead of depending on the new defaults.
+ * The rewrite tests that prove the shipped default use the unpinned harness instead.
  */
 const LEGACY_SURFACE_PIN = {
   integration: { mode: "augmented", replaceTools: [] as string[] },
-  features: { search: false },
+  features: { search: false, rewrite: false },
 };
 
 async function harness(baseline = false): Promise<Harness> {
@@ -60,6 +61,9 @@ async function harness(baseline = false): Promise<Harness> {
     "explore",
     "search",
     "recall",
+    // The rewrite routes below execute on a session whose host lists it active; tests that pin
+    // the membership gate replace this fixture for their own call instead of weakening it.
+    "rewrite",
   ];
   const notifications: string[] = [];
   const diagnostics: PromptHookDiagnostics[] = [];
@@ -107,7 +111,7 @@ async function enableGateArms(agentDir: string): Promise<void> {
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(
     path,
-    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, recall: true, outputShaping: true } }),
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, rewrite: false, recall: true, outputShaping: true } }),
     "utf8",
   );
 }
@@ -117,7 +121,7 @@ async function enableExplore(agentDir: string): Promise<void> {
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(
     path,
-    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, explore: true } }),
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, rewrite: false, explore: true } }),
     "utf8",
   );
 }
@@ -361,6 +365,183 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
+  });
+
+  test("rewrite is registered by default, once, with no configuration and no project trust", async () => {
+    // The unpinned harness: no config layer at all, and the host reports the project untrusted.
+    // Pi trust gates project-local settings/extensions, never tool access, so neither matters.
+    const { host, ctx } = await harness(true);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1);
+  });
+
+  test("with features.rewrite explicitly off no rewrite tool appears", async () => {
+    const { agentDir, host, ctx } = await harness(true);
+    await configure(agentDir, { features: { rewrite: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 0);
+  });
+
+  test("by default rewrite registers once and previews then applies exactly", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    await writeFile(join(cwd, "a.txt"), "OLD here\nOLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planned = preview["structuredContent"] as { outcome: string; planRef?: string };
+    assert.equal(planned.outcome, "preview");
+    assert.equal(typeof planned.planRef, "string");
+    assert.equal(preview["isError"], undefined);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD here\nOLD\n", "preview writes nothing");
+    const applied = await tool.execute("call-2", { planRef: planned.planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "applied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "NEW here\nNEW\n");
+  });
+
+  test("tree navigation clears a pending rewrite plan", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    await emit(host, "session_tree", { type: "session_tree" }, ctx);
+    const applied = await tool.execute("call-2", { planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(applied["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("session shutdown clears a pending rewrite plan", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    const applied = await tool.execute("call-2", { planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite denies a call cwd outside the current workspace", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    const other = await mkdtemp(join(tmpdir(), "pi-ci-rewrite-other-"));
+    roots.push(other);
+    await writeFile(join(other, "a.txt"), "OLD\n", "utf8");
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const outcome = await tool.execute(
+      "call-1",
+      { scope: ".", oldText: "OLD", newText: "NEW" },
+      undefined,
+      undefined,
+      { ...ctx, cwd: other },
+    );
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(other, "a.txt"), "utf8"), "OLD\n");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite denies execute when the host active tool set is unknown", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    delete (host.pi as unknown as Record<string, unknown>)["getActiveTools"];
+    const outcome = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite registers before it is listed, but execute requires it to be an active tool", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    // Registration happens while the host's known active set does not name rewrite yet: listing
+    // is the host's answer to a registration, never a precondition for making one.
+    const withoutRewrite = ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall"];
+    const setActive = (names: string[]) => {
+      (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => names;
+    };
+    setActive(withoutRewrite);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1, "registration must not require listing");
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+
+    // Known-but-not-listed denies execute before any file is touched.
+    const deniedPreview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((deniedPreview["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(deniedPreview["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+
+    // Listed, the same call previews and issues its plan.
+    setActive([...withoutRewrite, "rewrite"]);
+    const preview = await tool.execute("call-2", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n", "preview writes nothing");
+
+    // Unlisted again, apply is denied before any write, and the consumed ref stays consumed.
+    setActive(withoutRewrite);
+    const deniedApply = await tool.execute("call-3", { planRef }, undefined, undefined, ctx);
+    assert.equal((deniedApply["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(deniedApply["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+    setActive([...withoutRewrite, "rewrite"]);
+    const retry = await tool.execute("call-4", { planRef }, undefined, undefined, ctx);
+    assert.equal((retry["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("a rewrite preview that resolves after its session ended is denied, not authorized by the captured state", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    // The call's admission awaits the canonical resolver; ending the session while it is in
+    // flight replaces the session state, so the captured authority must not survive it.
+    const inFlight = tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    const outcome = await inFlight;
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("with features.rewrite off on reload the registered tool denies every call", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    await configure(agentDir, { features: { rewrite: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    const outcome = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
   });
 
   test("search never spends a tool call creating a missing structural index", async () => {
@@ -772,6 +953,7 @@ describe("extension wiring", () => {
       "session_compact",
       "session_shutdown",
       "session_start",
+      "session_tree",
       "tool_execution_end",
       "tool_execution_start",
       "tool_result",
