@@ -61,9 +61,12 @@ export const TEXTUAL_PROVIDER_NAME = "ripgrep";
  */
 const RE_EXPORT_DEMAND = /\b(?:re-?export(?:s|ed|ing)?|transitive(?:ly)?|barrel(?:s)?(?:\s+files?)?|indirect(?:ly)?)\b/i;
 const CALLER_DEMAND = /\b(?:callers?|calls?|called|calling|imports?|importers?|invokes?|uses?|using|used)\b/i;
+const EXCLUSION_CONNECTORS =
+  String.raw`(?:(?:via|through|across|by|using|going\s+through|counting|including|with|any|the|all|of|from|or|and|just|only|callers?|calls?|transitive|indirect)\s+){0,4}`;
+const EXCLUSIVE_CLAUSE = String.raw`re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?|indirect(?:\s+callers?)?`;
 const EXPLICIT_NON_TRANSITIVE = new RegExp(
-  String.raw`\b(?:not|no|without|exclude|excluding|except|omitting|omit|ignore|ignoring|rather\s+than|instead\s+of)\s+(?:via\s+|through\s+|across\s+)?(?:re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?|indirect(?:\s+callers?)?)\b` +
-    String.raw`|\b(?:re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?)\b[^?.]{0,24}\b(?:excluded|omitted|not\s+(?:included|required|wanted))\b`,
+  String.raw`\b(?:not|no|without|exclude|excluding|except|omitting|omit|ignore|ignoring|rather\s+than|instead\s+of)\s+${EXCLUSION_CONNECTORS}(?:${EXCLUSIVE_CLAUSE})\b` +
+    String.raw`|\b(?:${EXCLUSIVE_CLAUSE})\b[^?.]{0,24}\b(?:excluded|omitted|not\s+(?:included|required|wanted))\b`,
   "i",
 );
 

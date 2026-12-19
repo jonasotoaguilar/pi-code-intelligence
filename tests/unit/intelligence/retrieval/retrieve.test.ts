@@ -338,9 +338,22 @@ describe("explore retrieval", () => {
         `${query}: ${result.coverage.limits.join(" | ")}`,
       );
     }
-    const direct = await run("Who calls refreshSession directly, not via re-exports?");
-    assert.equal(direct.coverage.completeness, "complete-within-scope", JSON.stringify(direct.coverage));
-    assert.equal(direct.coverage.limits.some((limit) => limit.startsWith("direct-callers-only")), false);
+    for (const query of [
+      "Who calls refreshSession directly, not via re-exports?",
+      "Who calls refreshSession without using re-exports?",
+      "Who calls refreshSession, not including re-exports?",
+      "Who calls refreshSession directly, not by re-exports?",
+      "Who calls refreshSession without going through barrel files?",
+      "Who are the only direct callers of refreshSession, not counting re-exports?",
+    ]) {
+      const direct = await run(query);
+      assert.equal(direct.coverage.completeness, "complete-within-scope", query);
+      assert.equal(
+        direct.coverage.limits.some((limit) => limit.startsWith("direct-callers-only")),
+        false,
+        query,
+      );
+    }
   });
 
   test("an ordinary direct-caller question and a related-context question keep complete coverage", async () => {
