@@ -288,6 +288,20 @@ describe("the rewrite registration and admission boundary on the pinned host", (
     assertRewriteAbsent(run, "excluded by the host selection");
   });
 
+  test("without listing rewrite explicitly, the default host selection activates it", async (t) => {
+    if (requireHost(t) === undefined) return;
+    const { run } = await runCase({
+      label: "default-selection",
+      tools: "+codemode",
+      script: PREVIEW_ONLY_SCRIPT,
+      files: { "a.txt": A_SOURCE },
+    });
+    assertStarted(run);
+    assert.equal(owner(run, "rewrite")?.path, PROBE_EXTENSION, "rewrite is not owned by default");
+    assert.equal(activeTools(run).includes("rewrite"), true, "rewrite is not active by default");
+    assert.match(text(resultOf(run, "probe-probe")), /PREVIEWED>>>preview/u);
+  });
+
   test("by default: codemode previews typed, applies by planRef only, consumed ref denies", async (t) => {
     if (requireHost(t) === undefined) return;
     const { run, workDir } = await runCase({

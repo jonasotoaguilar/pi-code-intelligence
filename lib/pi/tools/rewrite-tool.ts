@@ -1,7 +1,7 @@
 /**
- * The `rewrite` façade (T2, S1-S2/S4): the typed, still-unregistered tool definition that binds
- * the committed preview factory (`rewrite.ts`) and frozen-plan apply engine (`rewrite-apply.ts`)
- * into one flat lifecycle without owning either engine's rules.
+ * The `rewrite` façade (T2, S1-S2/S4): the typed tool definition the composition registers when
+ * `features.rewrite` is on, binding the preview factory (`rewrite.ts`) and frozen-plan apply
+ * engine (`rewrite-apply.ts`) into one flat lifecycle without owning either engine's rules.
  *
  * Forms are mutually exclusive and enforced here, not by a root schema union: `{scope, oldText,
  * newText}` previews, `{planRef}` applies the one pending frozen plan that preview issued. A
@@ -30,8 +30,8 @@
  * text from the engines. Snapshot hashes, the frozen plan and canonical absolute roots never
  * enter the typed output; a partial apply is an `error` whose files say edited/failed/
  * notAttempted honestly (the later mutation observer consumes the same per-file list).
- * Registration, feature flags and host events are the next integration unit: nothing here is
- * registered.
+ * The composition owns registration, the feature flag and session-boundary clearing; this
+ * factory itself registers nothing.
  */
 
 import { randomUUID } from "node:crypto";
@@ -215,9 +215,9 @@ export interface RewriteToolDeps {
 }
 
 /**
- * What the next integration unit wires up: `definition` is the (still unregistered) tool to
- * register behind its flag and host permissions, and `clearPendingPlan()` is called on session
- * start, shutdown and tree navigation so no plan outlives the transcript position that issued it.
+ * What the composition wires: `definition` is the tool registered behind the feature flag and
+ * host permissions, and `clearPendingPlan()` is called on session start, shutdown and tree
+ * navigation so no plan outlives the transcript position that issued it.
  */
 export interface RewriteToolHandle {
   readonly definition: ToolDefinition<typeof RewriteToolInputSchema, RewriteToolOutput>;
@@ -349,9 +349,9 @@ function applyFiles(
 }
 
 /**
- * The façade factory. Unregistered by design in this slice: the next integration unit registers
- * `definition` behind its default-off flag and host permissions and calls `clearPendingPlan()`
- * on session start/shutdown/tree navigation.
+ * The façade factory. It registers nothing itself: the composition registers `definition` behind
+ * the default-on feature flag and host permissions and calls `clearPendingPlan()` on session
+ * start, shutdown and tree navigation.
  */
 export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
   let pending: PendingPlan | undefined;
