@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 
 import {
   BASH_DESCRIPTION_LINE,
+  CODEMODE_MUTATION_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LOADOUT_DESCRIPTION_LINES,
   LOADOUT_DESCRIPTION_MAX_ADDED_BYTES,
@@ -37,8 +38,8 @@ function hostDeclaration(name: string): { name: string; description: string } {
 }
 
 describe("the loadout description text", () => {
-  test("exactly one line per tool, and only the three tools that stay native", () => {
-    assert.deepEqual(Object.keys(LOADOUT_DESCRIPTION_LINES).sort(), ["bash", "find", "ls"]);
+  test("exactly one line per tool: the three augmentation lines plus edit and write for codemode", () => {
+    assert.deepEqual(Object.keys(LOADOUT_DESCRIPTION_LINES).sort(), ["bash", "edit", "find", "ls", "write"]);
     for (const [name, line] of Object.entries(LOADOUT_DESCRIPTION_LINES)) {
       assert.equal(line, line.trim(), `${name}: no surrounding whitespace`);
       assert.ok(!line.includes("\n"), `${name}: one line, not a paragraph`);
@@ -70,7 +71,15 @@ describe("the loadout description text", () => {
     }
   });
 
-  test("the three lines stay inside the stated byte budget", () => {
+  test("the codemode line groups known changes without deferring prerequisite evidence", () => {
+    assert.match(CODEMODE_MUTATION_DESCRIPTION_LINE, /^Known edit\/write changes can share one `codemode` call/);
+    assert.match(CODEMODE_MUTATION_DESCRIPTION_LINE, /order same-file steps/);
+    assert.match(CODEMODE_MUTATION_DESCRIPTION_LINE, /await read\/test results before dependent changes/);
+    assert.equal(LOADOUT_DESCRIPTION_LINES["edit"], CODEMODE_MUTATION_DESCRIPTION_LINE, "edit carries the codemode line");
+    assert.equal(LOADOUT_DESCRIPTION_LINES["write"], CODEMODE_MUTATION_DESCRIPTION_LINE, "write carries the same line");
+  });
+
+  test("every line together stays inside the stated byte budget", () => {
     const added = Object.values(LOADOUT_DESCRIPTION_LINES).reduce(
       (total, line) => total + Buffer.byteLength(` ${line}`),
       0,
@@ -79,7 +88,7 @@ describe("the loadout description text", () => {
       added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES,
       `${String(added)} bytes added, budget is ${String(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES)}`,
     );
-    assert.ok(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES <= 512, "three lines, not a rewritten tool");
+    assert.ok(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES <= 512, "the budget is the shipped ceiling, not a target");
     assert.ok(
       descriptionSection().includes(String(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES)),
       "the contract states the budget the suite enforces",
@@ -112,12 +121,40 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     }
   });
 
-  test("read, grep and edit are never rewritten: they already carry their own metadata", () => {
-    const changes = loadoutDescriptionChanges(["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration));
-    for (const name of ["read", "grep", "edit"]) {
+  test("without codemode declared, read, grep, edit and write keep the host's own description", () => {
+    const changes = loadoutDescriptionChanges(
+      ["bash", "read", "search", "edit", "grep", "find", "ls", "write"].map(hostDeclaration),
+    );
+    for (const name of ["read", "grep", "edit", "write"]) {
       assert.equal(changes[name], undefined, `${name} keeps the host's own description`);
     }
     assert.deepEqual(Object.keys(changes).sort(), ["bash", "find", "ls"]);
+  });
+
+  test("with codemode declared, edit and write — and only they, besides the three — gain the codemode line", () => {
+    const declared = ["bash", "read", "search", "edit", "grep", "find", "ls", "write", "codemode"].map(hostDeclaration);
+    const changes = loadoutDescriptionChanges(declared);
+    for (const name of ["edit", "write"]) {
+      const original = `HOST WORDS for ${name}. Output is truncated.`;
+      assert.equal(changes[name], `${original} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`, `${name}: host bytes are an exact prefix`);
+    }
+    for (const name of ["read", "grep", "search", "codemode"]) {
+      assert.equal(changes[name], undefined, `${name} is never rewritten by this seam`);
+    }
+    assert.deepEqual(Object.keys(changes).sort(), ["bash", "edit", "find", "ls", "write"]);
+  });
+
+  test("the codemode line waits for codemode itself, for each of edit and write separately", () => {
+    const withCodemode = ["edit", "write", "codemode"].map(hostDeclaration);
+    const changes = loadoutDescriptionChanges(withCodemode);
+    assert.ok(changes["edit"] !== undefined && changes["write"] !== undefined, "both declared with codemode: both gain the line");
+    for (const missing of ["edit", "write"]) {
+      const declared = withCodemode.filter((entry) => entry.name !== missing);
+      const partial = loadoutDescriptionChanges(declared);
+      assert.equal(partial[missing], undefined, `${missing} absent: no declaration to rewrite`);
+    }
+    const without = loadoutDescriptionChanges(["edit", "write"].map(hostDeclaration));
+    assert.deepEqual(without, {}, "registered or not, undeclared codemode means no line");
   });
 
   test("every line waits for the tools it names: find and ls for grep, bash for read, search and edit", () => {
@@ -138,6 +175,8 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["bash"] ?? [])], ["read", "search", "edit"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["find"] ?? [])], ["grep"]);
     assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["ls"] ?? [])], ["grep"]);
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["edit"] ?? [])], ["codemode"]);
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["write"] ?? [])], ["codemode"]);
   });
 
   /**

@@ -329,10 +329,10 @@ export function bashDefinitionLine(input: {
 /* -------------------------------------------------------------------------- */
 
 /**
- * What this seam may add, in bytes, over the three descriptions it rewrites. Arm P measured a
- * global prompt block as zero calls plus the only lost cell, so the addition is counted: the three
- * lines plus the space that joins each to the host's own words are {@link
- * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most, and a test enforces the number.
+ * What this seam may add, in bytes, over the descriptions it rewrites. Arm P measured a
+ * global prompt block as zero calls plus the only lost cell, so the addition is counted: every
+ * shipped line plus the space that joins it to the host's own words is {@link
+ * LOADOUT_DESCRIPTION_MAX_ADDED_BYTES} at most in total, and a test enforces the number.
  */
 export const LOADOUT_DESCRIPTION_MAX_ADDED_BYTES = 512;
 
@@ -357,23 +357,46 @@ export const FIND_DESCRIPTION_LINE =
 export const LS_DESCRIPTION_LINE =
   "Use it for directory entries; use `grep` for content with file paths and line numbers.";
 
-/** The three tools, and the one line each gains. No other tool is rewritten by this seam. */
+/**
+ * The one line `edit` and `write` gain, but only while `codemode` is declared (S2): mutations
+ * already known can share one codemode call in one round, with same-file steps ordered inside
+ * the script — never auto-parallelised. Dependent changes wait for fresh evidence, such as an
+ * inspected read or an observed RED result.
+ * "Can share" does not claim every edit belongs in codemode, nor that native
+ * sibling calls already issued in one response cost extra turns. It promises no automatic guard:
+ * the text is advice in the declaration the model already reads, and codemode's own description,
+ * schema and execution are the host's, untouched. The same constant serves both tools so the two
+ * wordings cannot drift.
+ */
+export const CODEMODE_MUTATION_DESCRIPTION_LINE =
+  "Known edit/write changes can share one `codemode` call; order same-file steps and await read/test results before dependent changes.";
+
+/**
+ * The tools, and the one line each gains. No other tool is rewritten by this seam: `bash`,
+ * `find` and `ls` are the augmentation arm's three (see `lib/pi/prompts/descriptions.ts` for the
+ * arm split), and `edit`/`write` gain the codemode line only when `codemode` is declared.
+ */
 export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({
   bash: BASH_DESCRIPTION_LINE,
   find: FIND_DESCRIPTION_LINE,
   ls: LS_DESCRIPTION_LINE,
+  edit: CODEMODE_MUTATION_DESCRIPTION_LINE,
+  write: CODEMODE_MUTATION_DESCRIPTION_LINE,
 });
 
 /**
  * The tools each line names. A line is added only when all of them are declared: guidance that names
  * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
- * is absent is withheld rather than half-true. `bash` names `read`, `grep` and `edit`; `find` and
- * `ls` name `grep`.
+ * is absent is withheld rather than half-true. `bash` names `read`, `search` and `edit`; `find` and
+ * `ls` name `grep`; `edit` and `write` name `codemode` — declared in the loadout the hook sees,
+ * which is what keeps a late hide of codemode from leaving half-true text behind.
  */
 export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   bash: Object.freeze(["read", "search", "edit"]),
   find: Object.freeze(["grep"]),
   ls: Object.freeze(["grep"]),
+  edit: Object.freeze(["codemode"]),
+  write: Object.freeze(["codemode"]),
 });
 
 /** One declaration as a `prepareLoadout` hook sees it: the name, and the host's own words. */

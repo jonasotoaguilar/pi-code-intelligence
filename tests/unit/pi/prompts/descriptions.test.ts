@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 
 import {
   BASH_DESCRIPTION_LINE,
+  CODEMODE_MUTATION_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
 } from "../../../../contracts/tools.ts";
@@ -44,6 +45,17 @@ const HOST_READ = "Read the contents of a file. Supports text files and images."
 const HOST_GREP = "Search file contents for a pattern. Returns matching lines with file paths.";
 const HOST_EDIT = "Edit a single file using exact text replacement.";
 const HOST_SEARCH = "Search the workspace with one query.";
+const HOST_WRITE = "Write a file to disk, overwriting the existing file if any.";
+const HOST_CODEMODE = "Run a JavaScript script that can call the other tools.";
+
+/** The surface plus `write` and a declared `codemode`: the shape the codemode line is proved on. */
+function hostDeclarationsWithCodemode(): Declaration[] {
+  return [
+    ...hostDeclarations(),
+    { name: "write", description: HOST_WRITE },
+    { name: "codemode", description: HOST_CODEMODE },
+  ];
+}
 
 function hostDeclarations(): Declaration[] {
   return [
@@ -166,6 +178,88 @@ test("a configuration that turns the arm off mid-session stops rewriting", () =>
   assert.deepEqual([...(off.hiddenDeclarations ?? [])], [TOOL_DESCRIPTION_CARRIER], "the carrier stays hidden");
 });
 
+/* -------------------------------------------------------------------------- */
+/* the codemode line on edit/write: declared codemode only, arm-independent   */
+/* -------------------------------------------------------------------------- */
+
+test("(d) with codemode declared, edit and write gain the codemode line exactly once; codemode itself is untouched", () => {
+  const declared = hostDeclarationsWithCodemode();
+  const seam = carrier({ enabled: true });
+  const changes = seam.changes(declared);
+  const described = declaredAfter(declared, changes);
+  for (const [name, host] of [
+    ["edit", HOST_EDIT],
+    ["write", HOST_WRITE],
+  ] as const) {
+    const tool = described.find((entry) => entry.name === name);
+    assert.equal(tool?.description, `${host} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`, `${name}: host words plus the line`);
+    assert.equal(tool?.description.split(CODEMODE_MUTATION_DESCRIPTION_LINE).length - 1, 1, `${name}: stated once`);
+  }
+  assert.equal(
+    described.find((tool) => tool.name === "codemode")?.description,
+    HOST_CODEMODE,
+    "codemode's own description is byte-identical",
+  );
+  for (const name of ["read", "grep", "search"]) {
+    assert.equal(
+      described.find((tool) => tool.name === name)?.description,
+      declared.find((tool) => tool.name === name)?.description,
+      `${name} is untouched even with codemode declared`,
+    );
+  }
+  assert.equal(changes.descriptions?.["bash"], `${HOST_BASH} ${BASH_DESCRIPTION_LINE}`);
+  assert.equal(changes.descriptions?.["find"], `${HOST_FIND} ${FIND_DESCRIPTION_LINE}`);
+  assert.equal(changes.descriptions?.["ls"], `${HOST_LS} ${LS_DESCRIPTION_LINE}`);
+});
+
+test("(e) with codemode hidden or absent, edit and write keep the host's words byte for byte", () => {
+  const seam = carrier({ enabled: true });
+  const withoutCodemode = hostDeclarationsWithCodemode().filter((tool) => tool.name !== "codemode");
+  const described = declaredAfter(withoutCodemode, seam.changes(withoutCodemode));
+  assert.equal(described.find((tool) => tool.name === "edit")?.description, HOST_EDIT);
+  assert.equal(described.find((tool) => tool.name === "write")?.description, HOST_WRITE);
+});
+
+test("(f) late hide: a session that declared codemode and then loses it loses the line on the next hook call", () => {
+  const seam = carrier({ enabled: true });
+  const declared = hostDeclarationsWithCodemode();
+  const first = declaredAfter(declared, seam.changes(declared));
+  assert.equal(first.find((tool) => tool.name === "edit")?.description, `${HOST_EDIT} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`);
+  const lateHidden = declared.filter((tool) => tool.name !== "codemode");
+  const second = declaredAfter(lateHidden, seam.changes(lateHidden));
+  assert.equal(second.find((tool) => tool.name === "edit")?.description, HOST_EDIT, "edit reverts byte for byte");
+  assert.equal(second.find((tool) => tool.name === "write")?.description, HOST_WRITE, "write reverts byte for byte");
+});
+
+test("(g) arm off on an owned carrier: the codemode line still ships, the three augmentation lines do not", () => {
+  const carried = withDescriptionLoadout(ownedDefinition("read"), { enabled: () => false });
+  const hook = carried["prepareLoadout"] as (value: unknown) => LoadoutChanges;
+  const declared = hostDeclarationsWithCodemode();
+  const changes = hook(loadout(declared)) ?? {};
+  assert.deepEqual(Object.keys(changes.descriptions ?? {}).sort(), ["edit", "write"], "only the codemode lines, nothing else moved");
+  assert.equal(changes.descriptions?.["bash"], undefined, "bash keeps the augmentation-only gate");
+  assert.equal(changes.descriptions?.["find"], undefined);
+  assert.equal(changes.descriptions?.["ls"], undefined);
+  const described = declaredAfter(declared, changes);
+  assert.equal(described.find((tool) => tool.name === "edit")?.description, `${HOST_EDIT} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`);
+  assert.equal(described.find((tool) => tool.name === "write")?.description, `${HOST_WRITE} ${CODEMODE_MUTATION_DESCRIPTION_LINE}`);
+  const source = ownedDefinition("read");
+  const wrapped = withDescriptionLoadout(source, { enabled: () => false });
+  assert.equal(wrapped.parameters, source.parameters, "parameters unchanged");
+  assert.equal(wrapped.execute, source.execute, "execute unchanged");
+});
+
+test("(h) turning the arm off mid-session drops the three lines but keeps the codemode line", () => {
+  const flag = { enabled: true };
+  const seam = carrier(flag);
+  const declared = hostDeclarationsWithCodemode();
+  assert.ok(seam.changes(declared).descriptions?.["bash"] !== undefined, "arm on: bash line present");
+  flag.enabled = false;
+  const off = seam.changes(declared);
+  assert.deepEqual(Object.keys(off.descriptions ?? {}).sort(), ["edit", "write"], "arm off: only the codemode lines remain");
+  assert.deepEqual([...(off.hiddenDeclarations ?? [])], [TOOL_DESCRIPTION_CARRIER], "the carrier stays hidden");
+});
+
 test("a session without the neighbouring tools gets no line that names one, bash included", () => {
   const declared = hostDeclarations().filter((tool) => tool.name !== "grep" && tool.name !== "search");
   const changes = carrier({ enabled: true }).changes(declared);
@@ -237,12 +331,12 @@ test("an owned tool carries the hook and hides nothing: it is a real declaration
   assert.equal(wrapped.execute, source.execute);
 });
 
-test("an owned carrier with the arm off returns no change at all", () => {
+test("an owned carrier with the arm off returns no change at all while codemode is undeclared", () => {
   const carried = withDescriptionLoadout(ownedDefinition("read"), { enabled: () => false });
   const hook = carried["prepareLoadout"] as (value: unknown) => LoadoutChanges;
   const declared = hostDeclarations();
   const changes = hook(loadout(declared)) ?? {};
-  assert.equal(changes.descriptions, undefined, "the arm is off");
+  assert.equal(changes.descriptions, undefined, "the arm is off and no codemode is declared");
   assert.deepEqual([...(changes.hiddenDeclarations ?? [])], []);
   assert.equal(JSON.stringify(declaredAfter(declared, changes)), JSON.stringify(declared), "not one byte moved");
 });
