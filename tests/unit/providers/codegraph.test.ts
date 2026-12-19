@@ -35,6 +35,7 @@ import {
   type ContextOptions,
   type ScriptedRunner,
 } from "../workspace/support.ts";
+import type { WorkspaceLeaseRepository } from "../../../contracts/ports.ts";
 import { createCodegraphProvider } from "../../../lib/providers/codegraph.ts";
 import {
   CODEGRAPH_STORE_ENV,
@@ -510,6 +511,58 @@ test("a reindex-recommended index is rebuilt before the query without leaving a 
       readdirSync(join(tree.root, ".codegraph")).some((name) => name.startsWith("rebuild-backup-")),
       false,
       "a successful rebuild removes its backup",
+    );
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a read-only provider serves a reindex-recommended index as partial without acquiring the workspace lease", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const root = contextFor(tree.root).workspace.root;
+    const dbPath = join(root, ".codegraph", "codegraph.db");
+    writeFileSync(dbPath, "old-index");
+    let acquires = 0;
+    const leaseValue = (request: { workspaceId: string; owner: { sessionId: string; processId: string } }) => ({
+      workspaceId: request.workspaceId,
+      owner: request.owner,
+      acquiredAt: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2026-01-01T00:02:00.000Z",
+    });
+    const leases: WorkspaceLeaseRepository = {
+      acquire: (_scope, request) => {
+        acquires += 1;
+        return { status: "found", value: leaseValue(request) };
+      },
+      renew: (_scope, request) => ({ status: "found", value: leaseValue(request) }),
+      release: (_scope, request) => ({ status: "found", value: leaseValue(request) }),
+      byWorkspace: () => ({ status: "not-found" }),
+      sweep: () => ({ status: "found", value: { deletedLeases: 0 } }),
+    };
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({
+      runner,
+      allowLazyIndex: false,
+      syncBeforeQuery: false,
+      lease: { repository: leases, processId: "pid-test" },
+    });
+    const outcome = await provider.search(contextFor(root), { term: "report" });
+
+    assert.equal(outcome.status, "partial", JSON.stringify(outcome));
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.limits.includes("reindex-recommended"));
+    assert.equal(acquires, 0, "a read-only query never acquires the write lease");
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status", "query"]);
+    assert.equal(readFileSync(dbPath, "utf8"), "old-index");
+    assert.equal(
+      readdirSync(join(root, ".codegraph")).some((name) => name.startsWith("rebuild-backup-")),
+      false,
     );
   } finally {
     tree.cleanup();

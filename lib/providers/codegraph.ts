@@ -1120,6 +1120,13 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         outcome: missingIndex(missingIndexDetail(ctx, initial.ownership)),
       };
     }
+    if (!allowLazyIndex && !syncBeforeQuery) {
+      // Read-only request: neither create nor maintain the index, and never take the write
+      // lease to find out. An initialized but unusable index (dirty, rebuilding, or one the
+      // CLI says to reindex) still answers as limited evidence, exactly as a sync this call
+      // was not allowed to run would have left it; the limits name why it is limited.
+      return { status: "usable", index: initial.value, limits: unusableLimits(ctx, initial.value) };
+    }
 
     const maintained = await withIndexLease(ctx, (guard) => maintain(ctx, initial.value, guard));
     if (maintained.status === "skipped") {

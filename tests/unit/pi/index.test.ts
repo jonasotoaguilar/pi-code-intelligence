@@ -394,6 +394,143 @@ describe("extension wiring", () => {
     }
   });
 
+  test("search on an initialized reindex-recommended index performs no maintenance and answers with a truthful limit", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-search-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":true,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  init|sync|index) printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-wal"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-shm" ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const indexFiles = {
+        db: join(cwd, ".codegraph", "codegraph.db"),
+        wal: join(cwd, ".codegraph", "codegraph.db-wal"),
+        shm: join(cwd, ".codegraph", "codegraph.db-shm"),
+      };
+      await writeFile(indexFiles.db, "OLD-DB", "utf8");
+      await writeFile(indexFiles.wal, "OLD-WAL", "utf8");
+      await writeFile(indexFiles.shm, "OLD-SHM", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, "a stale index degrades the answer instead of failing the call");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^status /m, "the provider inspected the initialized workspace");
+      assert.doesNotMatch(log, /^(init|sync|index) /m, "search must not maintain an existing index inside the call");
+      assert.equal(await readFile(indexFiles.db, "utf8"), "OLD-DB", "the database bytes are unchanged");
+      assert.equal(await readFile(indexFiles.wal, "utf8"), "OLD-WAL", "the WAL bytes are unchanged");
+      assert.equal(await readFile(indexFiles.shm, "utf8"), "OLD-SHM", "the SHM bytes are unchanged");
+      const indexEntries = await readdir(join(cwd, ".codegraph"));
+      assert.ok(
+        !indexEntries.some((name) => name.startsWith("rebuild-backup-")),
+        "no rebuild backup was created",
+      );
+      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
+      assert.ok(
+        structured.coverage.limits.includes("reindex-recommended"),
+        `the truthful limit is reported: ${JSON.stringify(structured.coverage.limits)}`,
+      );
+      const text = (outcome["content"] as Array<{ text?: unknown }>).map((block) => String(block.text ?? "")).join("\n");
+      assert.match(text, /refreshSession/, "the limited structural evidence still answers");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  test("explore on an initialized reindex-recommended index still rebuilds it", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-explore-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const rebuilt = join(random, "rebuilt");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const db = join(cwd, ".codegraph", "codegraph.db");
+      await writeFile(db, "OLD-DB", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "explore");
+      assert.ok(tool, "the explore tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, "explore answers after rebuilding");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^index /m, "explore keeps its bounded maintenance rebuild");
+      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
+      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
+      assert.ok(
+        !structured.coverage.limits.includes("reindex-recommended"),
+        `a rebuilt index no longer reports the limit: ${JSON.stringify(structured.coverage.limits)}`,
+      );
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  test("a read symbol on an initialized reindex-recommended index keeps its previous maintenance", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-read-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const rebuilt = join(random, "rebuilt");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const db = join(cwd, ".codegraph", "codegraph.db");
+      await writeFile(db, "OLD-DB", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "read");
+      assert.ok(tool, "the read replacement was registered");
+      const outcome = await tool.execute(
+        "call-1",
+        { path: "seed.txt", symbol: "refreshSession" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.notEqual(outcome["isError"], true, "the symbol read resolves after the previous maintenance");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^index /m, "only search is read-only; the read symbol keeps rebuilding a stale index");
+      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
   test("an unknown host authorization denies the search backend call", async () => {
     const { host, ctx } = await harness(true);
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);

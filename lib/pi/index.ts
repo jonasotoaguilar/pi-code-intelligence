@@ -320,18 +320,28 @@ function leaseOptions(state: SessionState): CodegraphLeaseOptions | undefined {
 
 /**
  * The structural provider is configured for the one automatic index write a caller may accept.
- * `explore` may create its index lazily inside its own bound; every other caller passes `false`, so
- * a familiar tool never pays a hidden build. `syncMs` bounds creation and later syncs. When a
- * session store is open the creation and every later sync run under the workspace lease, so a second
- * owner is refused through the reportable outcome instead of writing concurrently.
+ * `explore` may create its index lazily inside its own bound and sync or rebuild a stale one;
+ * every other caller passes `false` for lazy creation, so a familiar tool never pays a hidden
+ * build. Only `search` additionally passes `syncBeforeQuery: false`: its provider is read-only
+ * and never maintains an existing index, serving a dirty or reindex-recommended index as limited
+ * evidence instead of mutating it. Every other caller keeps the provider default and its previous
+ * sync/rebuild behavior. `syncMs` bounds creation and later syncs. When a session store is open
+ * the creation and every later sync run under the workspace lease, so a second owner is refused
+ * through the reportable outcome instead of writing concurrently; the read-only `search`
+ * provider never takes that lease.
  */
-function structuralProviders(state: SessionState, allowLazyIndex = true): StructuralProvider | undefined {
+function structuralProviders(
+  state: SessionState,
+  allowLazyIndex = true,
+  syncBeforeQuery?: boolean,
+): StructuralProvider | undefined {
   if (state.config.providers.structural !== "codegraph") {
     return undefined;
   }
   const lease = leaseOptions(state);
   return createCodegraphProvider({
     allowLazyIndex,
+    ...(syncBeforeQuery === undefined ? {} : { syncBeforeQuery }),
     syncTimeoutMs: EXPLORE_LAZY_INDEX_MS,
     statusTimeoutMs: 5_000,
     queryTimeoutMs: 10_000,
@@ -566,13 +576,15 @@ function releaseSession(box: SessionBox): void {
  *
  * Only direct `explore` calls allow bounded lazy index preparation. `search` stays read-only: a
  * structural query on an unindexed workspace reports a missing index and falls back to literal
- * text/path matching instead of paying a hidden index build. Hooks and replacements read an
- * existing index or report that it is missing.
+ * text/path matching instead of paying a hidden index build, and `searchPlan` is the one caller
+ * that also disables sync-before-query so an existing index is never maintained either. Hooks
+ * and replacements keep their previous behavior: no lazy creation, but the provider's default
+ * sync/rebuild of an existing stale index.
  */
 function authorizationPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
-  options: { readonly lazyIndex: boolean },
+  options: { readonly lazyIndex: boolean; readonly syncBeforeQuery?: boolean },
 ): ExplorePlan {
   const read = readActiveTools(host);
   if (read.status === "unknown") {
@@ -585,7 +597,7 @@ function authorizationPlan(
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
-      structural: structuralProviders(state, options.lazyIndex),
+      structural: structuralProviders(state, options.lazyIndex, options.syncBeforeQuery),
       textual: textualProviders(state.config),
       ...(knowledge === undefined ? {} : { knowledge }),
       lazyIndex: options.lazyIndex,
@@ -597,7 +609,8 @@ function authorizationPlan(
 
 /**
  * The `search` plan: the same single read authorization as `explore`, without lazy-index
- * preparation, gated by search's own flag (`features.search`, on by default). A host that does
+ * preparation and without sync-before-query (read-only against an existing index too), gated by
+ * search's own flag (`features.search`, on by default). A host that does
  * not report its active tools is denied by `authorizationPlan` exactly as explore is; the flag
  * check only ever denies.
  */
@@ -611,7 +624,7 @@ function searchPlan(
       denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: false });
+  return authorizationPlan(state, host, { lazyIndex: false, syncBeforeQuery: false });
 }
 
 /**
