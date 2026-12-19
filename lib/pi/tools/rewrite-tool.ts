@@ -5,7 +5,7 @@
  *
  * Forms are mutually exclusive and enforced here, not by a root schema union: `{scope, oldText,
  * newText}` previews a literal replacement, `{scope, pattern, replacement}` previews a
- * syntax-aware (AST) replacement in TypeScript/TSX/JavaScript files, and `{planRef}` applies
+ * syntax-aware (AST) replacement in the registered grammars' files (see `ast-languages.ts`), and `{planRef}` applies
  * the one pending frozen plan a preview issued. A caller never supplies the frozen plan
  * itself — a raw plan, an unknown field, or preview fields beside `planRef` are a typed error
  * that changes nothing, pending plan included.
@@ -85,7 +85,7 @@ export const RewriteToolInputSchema = Type.Object(
       Type.String({
         description:
           "Syntax-aware AST pattern matching one code node, with $NAME/$$$NAME captures (preview form; " +
-          "TypeScript/TSX/JavaScript files only; mutually exclusive with oldText/newText).",
+          "Registered AST grammar files only (JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); mutually exclusive with oldText/newText).",
       }),
     ),
     replacement: Type.Optional(
@@ -656,7 +656,8 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
       "Preview a bounded replacement across an explicitly scoped set of files in the current " +
       "workspace, then apply exactly that previewed set with its planRef. Literal preview form: " +
       "{scope, oldText, newText}. Syntax-aware preview form: {scope, pattern, replacement} matches " +
-      "one AST node per match (with $NAME/$$$NAME captures) in TypeScript/TSX/JavaScript files only; " +
+      "one AST node per match (with $NAME/$$$NAME captures) in files of the registered AST grammars " +
+      "(JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); " +
       "other files are reported ineligible. A preview names matching files, occurrence counts and " +
       "bounded before/after snippets and writes nothing. Apply form: {planRef} alone, using the planRef " +
       "a preview returned. The forms are mutually exclusive and a raw plan is never accepted. Applying " +

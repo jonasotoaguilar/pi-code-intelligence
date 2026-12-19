@@ -57,6 +57,7 @@ import {
 import {
   astGrammarForPath,
   compileAstPatternForGrammar,
+  ensureAstLanguage,
   findAstSpans,
   loadDefaultAstGrepBackend,
   replacementRefsForGrammar,
@@ -559,9 +560,18 @@ export async function applyRewriteFrozenPlan(
     const backend = await (options.loadAstBackend ?? loadDefaultAstGrepBackend)().catch(() => null);
     if (backend === null) throw new Error(REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE);
     // Validate the frozen pair against the target grammar(s) — never a fixed grammar:
-    // a plan for `.ts` targets may use angle-bracket assertions, `.tsx` targets JSX.
+    // a plan for `.ts` targets may use angle-bracket assertions, `.tsx` targets JSX, and a
+    // plan for dynamic-grammar targets (`.py`, `.rs`, ...) validates under its own grammar
+    // only after that grammar's package is confirmed loadable — a missing/broken grammar
+    // refuses by name (unsupported-language) before any target is opened.
     const targetGrammars = [...new Set(plan.targets.map((target) => astGrammarForPath(target.path) as AstGrammarId))];
-    validateAstPattern(backend, normalizeToLF(plan.pattern), normalizeToLF(plan.replacement), targetGrammars);
+    for (const grammar of targetGrammars) {
+      await ensureAstLanguage(backend, grammar);
+      // Exact per-grammar validation (not any-of): every planned target's grammar must
+      // bind the frozen replacement's references, so a vacuous parse under one grammar
+      // cannot smuggle an unbound template into another target's apply.
+      validateAstPattern(backend, normalizeToLF(plan.pattern), normalizeToLF(plan.replacement), [grammar]);
+    }
     astBackend = backend;
   }
   throwIfAborted(signal);

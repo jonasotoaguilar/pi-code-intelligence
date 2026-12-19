@@ -532,7 +532,8 @@ describe("rewrite preview: syntax-aware form (T3, S2-S3)", () => {
   test("AST preview reports mode, span signature, nested skips and unsupported-language ineligible entries", async () => {
     const root = scratchRoot();
     write(root, "src/a.ts", "log(log(x));\n");
-    write(root, "src/b.py", "log(y)\n");
+    // T4: .py is supported now; .vue is the explicit unsupported-language example (no Vue SFC grammar is claimed).
+    write(root, "src/b.vue", "log(y)\n");
     const details = detailsOf(
       await call(harness(root), { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root),
     );
@@ -543,7 +544,7 @@ describe("rewrite preview: syntax-aware form (T3, S2-S3)", () => {
     assert.equal(details.targets[0]?.skippedNestedMatches, 1);
     assert.match(details.targets[0]?.spanSignature ?? "", /^[0-9a-f]{64}$/);
     assert.equal(details.targets[0]?.afterPreview, "warn(log(x));\n");
-    assert.deepEqual(details.ineligible, [{ path: "src/b.py", reason: "unsupported-language" }]);
+    assert.deepEqual(details.ineligible, [{ path: "src/b.vue", reason: "unsupported-language" }]);
     assert.equal(readFileSync(join(root, "src/a.ts"), "utf8"), "log(log(x));\n");
   });
 
@@ -647,5 +648,221 @@ describe("rewrite AST matcher: sample retention stays bounded for one huge span 
     const sampleReplacement = scan.sampleSpans[0]?.replacement ?? "";
     assert.ok(sampleReplacement.length <= 1_024, `sample prefix bounded, got ${String(sampleReplacement.length)}`);
     assert.equal(sampleReplacement, `"${"a".repeat(1_023)}`);
+  });
+});
+
+describe("rewrite preview: multi-language AST grammars (T4, S2-S6)", () => {
+  async function previewOf(
+    root: string,
+    scope: string,
+    pattern: string,
+    replacement: string,
+  ): Promise<RewritePreviewDetails> {
+    return detailsOf(await call(harness(root), { scope, pattern, replacement }, root));
+  }
+
+  test("the shared registry maps every installed grammar's extensions and leaves .vue/.php/.md unmapped", async () => {
+    const { ALL_AST_GRAMMARS, AST_GRAMMAR_BY_EXTENSION, astGrammarForPath } = await import(
+      "../../../../lib/pi/tools/ast-languages.ts"
+    );
+    const expected: Record<string, string> = {
+      "a.py": "python", "a.pyi": "python", "a.rs": "rust", "a.go": "go", "a.java": "java",
+      "a.c": "c", "a.h": "c", "a.cc": "cpp", "a.cpp": "cpp", "a.cxx": "cpp", "a.hpp": "cpp",
+      "a.hh": "cpp", "a.hxx": "cpp", "a.cs": "csharp", "a.rb": "ruby", "a.lua": "lua",
+      "a.sh": "bash", "a.bash": "bash", "a.json": "json", "a.yaml": "yaml", "a.yml": "yaml",
+      "a.js": "JavaScript", "a.mjs": "JavaScript", "a.cjs": "JavaScript", "a.jsx": "JavaScript",
+      "a.ts": "TypeScript", "a.mts": "TypeScript", "a.cts": "TypeScript", "a.tsx": "Tsx",
+    };
+    for (const [path, grammar] of Object.entries(expected)) {
+      assert.equal(astGrammarForPath(path), grammar, path);
+      assert.equal(ALL_AST_GRAMMARS.includes(grammar as never), true, grammar);
+    }
+    // No Vue SFC grammar is installed or claimed; PHP pattern compilation through the napi
+    // pattern() API is not usable (see ast-languages.ts), so .php is not silently mapped either.
+    for (const path of ["a.vue", "a.php", "a.md", "a.txt", "noext", ".py"]) {
+      assert.equal(astGrammarForPath(path), undefined, path);
+    }
+    assert.equal(AST_GRAMMAR_BY_EXTENSION[".vue"], undefined);
+    assert.equal(AST_GRAMMAR_BY_EXTENSION[".php"], undefined);
+  });
+
+  test("python: real call matches, comments/strings untouched, nested outermost wins, lambda captures", async () => {
+    const root = scratchRoot();
+    const main = 'def add(x):\n    return x + 1\n\nprint(add(2))\n# print(99)\nnote = "print(100)"\n';
+    write(root, "src/main.py", main);
+    write(root, "src/nested.py", "print(print(1))\n");
+    const details = await previewOf(root, "src", "print($A)", "write($A)");
+    assert.equal(details.mode, "ast");
+    assert.equal(details.complete, true);
+    assert.deepEqual(details.targets.map((t) => [t.path, t.occurrences]), [["src/main.py", 1], ["src/nested.py", 1]]);
+    assert.equal(details.targets[0]?.beforePreview, main);
+    assert.equal(details.targets[0]?.afterPreview, main.replace("print(add(2))", "write(add(2))"));
+    assert.equal(details.targets[1]?.skippedNestedMatches, 1);
+    assert.equal(details.targets[1]?.afterPreview, "write(print(1))\n");
+    assert.equal(readFileSync(join(root, "src/main.py"), "utf8"), main);
+
+    write(root, "src/lambda.py", "f = lambda x: x + 1\n");
+    const lambda = await previewOf(root, "src/lambda.py", "lambda $A: $B", "lambda $A: ($B)");
+    assert.equal(lambda.targets[0]?.afterPreview, "f = lambda x: (x + 1)\n");
+  });
+
+  test("rust: macro call matches, comments/strings untouched, pub fn captures", async () => {
+    const root = scratchRoot();
+    const main = 'pub fn add(x: i32) -> i32 { x + 1 }\nfn main() {\n    println!("{}", add(2));\n    // println!("commented");\n    let s = "println!(9)";\n}\n';
+    write(root, "src/main.rs", main);
+    const details = await previewOf(root, "src/main.rs", "println!($$$A)", "eprintln!($$$A)");
+    assert.equal(details.targets[0]?.occurrences, 1);
+    assert.equal(details.targets[0]?.afterPreview, main.replace('println!("{}", add(2))', 'eprintln!("{}", add(2))'));
+    const fn = await previewOf(root, "src/main.rs", "pub fn $F($A: $T) -> $R { $$$B }", "pub fn $F($A: $T) -> $R { ($$$B) }");
+    assert.equal(fn.targets[0]?.occurrences, 1);
+    assert.ok((fn.targets[0]?.afterPreview ?? "").includes("pub fn add(x: i32) -> i32 { (x + 1) }"));
+  });
+
+  test("go: call captures with unicode preserved, comments untouched, exported func wrapper", async () => {
+    const root = scratchRoot();
+    const main = 'package main\n\nimport "fmt"\n\nfunc Main() {\n\tfmt.Println("é😀")\n\t// fmt.Println("comment")\n}\n';
+    write(root, "src/main.go", main);
+    const details = await previewOf(root, "src/main.go", "$F($A)", "logCall($A)");
+    assert.equal(details.targets[0]?.occurrences, 1);
+    assert.equal(details.targets[0]?.afterPreview, main.replace('fmt.Println("é😀")', 'logCall("é😀")'));
+    const wrapped = await previewOf(root, "src/main.go", "func $F() { fmt.Println($A) }", "func $F() { logCall($A) }");
+    assert.equal(wrapped.targets[0]?.occurrences, 1);
+    // The replacement template's own single-line shape replaces the whole function span.
+    assert.ok((wrapped.targets[0]?.afterPreview ?? "").includes('func Main() { logCall("é😀") }'));
+  });
+
+  test("java and csharp: call matches render in their own grammar", async () => {
+    const root = scratchRoot();
+    const java = 'class Main {\n    public static void main(String[] args) {\n        System.out.println("hi");\n        // System.out.println("comment");\n    }\n}\n';
+    write(root, "src/Main.java", java);
+    const javaDetails = await previewOf(root, "src/Main.java", "System.out.println($A)", "System.err.println($A)");
+    assert.equal(javaDetails.targets[0]?.afterPreview, java.replace('System.out.println("hi")', 'System.err.println("hi")'));
+
+    const csharp = 'using System;\nclass Program {\n    static void Main() {\n        Console.WriteLine("hi");\n    }\n}\n';
+    write(root, "src/Program.cs", csharp);
+    const csDetails = await previewOf(root, "src/Program.cs", "Console.WriteLine($A)", "Console.Error.WriteLine($A)");
+    assert.equal(csDetails.targets[0]?.afterPreview, csharp.replace('Console.WriteLine("hi")', 'Console.Error.WriteLine("hi")'));
+  });
+
+  test("c and cpp: statement/call patterns match in their own grammars", async () => {
+    const root = scratchRoot();
+    const c = '#include <stdio.h>\nint main(void) {\n    printf("hi");\n    // printf("comment");\n    return 0;\n}\n';
+    write(root, "src/main.c", c);
+    const cDetails = await previewOf(root, "src/main.c", "printf($A);", "puts($A);");
+    assert.equal(cDetails.targets[0]?.afterPreview, c.replace('printf("hi");', 'puts("hi");'));
+
+    // NOTE (probed): a bare `std::cout << $A` pattern parses as a declaration with ERROR
+    // nodes at top level and `std::cout << $A;` compiles to a declaration matcher that
+    // matches nothing in a function body, so the statement-shaped call pattern is the
+    // honest C++ shape here, exactly as in C.
+    const cpp = '#include <cstdio>\nint main() {\n    printf("hi");\n    return 0;\n}\n';
+    write(root, "src/main.cpp", cpp);
+    const cppDetails = await previewOf(root, "src/main.cpp", "printf($A);", "puts($A);");
+    assert.equal(cppDetails.targets[0]?.afterPreview, cpp.replace('printf("hi");', 'puts("hi");'));
+  });
+
+  test("ruby and lua: calls and named function definitions match", async () => {
+    const root = scratchRoot();
+    const ruby = 'def greet(name)\n  puts "hello"\nend\n# puts "comment"\nputs "hi"\n';
+    write(root, "src/main.rb", ruby);
+    const rubyDetails = await previewOf(root, "src/main.rb", "puts $A", "warn $A");
+    assert.equal(rubyDetails.targets[0]?.occurrences, 2);
+    assert.equal(rubyDetails.targets[0]?.afterPreview, ruby.replaceAll("puts \"", "warn \"").replace('# warn', '# puts'));
+
+    const lua = 'local function add(x)\n  return x + 1\nend\nprint(add(2))\n-- print("comment")\nlocal note = "print(9)"\n';
+    write(root, "src/main.lua", lua);
+    const luaDetails = await previewOf(root, "src/main.lua", "print($A)", "warn($A)");
+    assert.equal(luaDetails.targets[0]?.afterPreview, lua.replace("print(add(2))", "warn(add(2))"));
+    const luaFn = await previewOf(root, "src/main.lua", "local function $F($A) return $B end", "local function $F($A) return ($B) end");
+    // The replacement template's own single-line shape replaces the whole function span.
+    assert.ok((luaFn.targets[0]?.afterPreview ?? "").includes("local function add(x) return (x + 1) end"));
+  });
+
+  test("bash, json and yaml: command, document and mapping patterns match", async () => {
+    const root = scratchRoot();
+    const bash = 'echo start\n# echo comment\nname="echo not-a-command"\necho done\n';
+    write(root, "src/run.sh", bash);
+    const bashDetails = await previewOf(root, "src/run.sh", "echo $A", "printf $A");
+    assert.equal(bashDetails.targets[0]?.occurrences, 2);
+    assert.equal(bashDetails.targets[0]?.afterPreview, 'printf start\n# echo comment\nname="echo not-a-command"\nprintf done\n');
+
+    write(root, "src/data.json", '{"a": 1}\n');
+    const jsonDetails = await previewOf(root, "src/data.json", '{"a": $$A}', '{"a": $$A, "b": 2}');
+    assert.equal(jsonDetails.targets[0]?.occurrences, 1);
+    assert.equal(jsonDetails.targets[0]?.afterPreview, '{"a": 1, "b": 2}\n');
+
+    write(root, "src/config.yaml", 'a: 1\nb: x\n');
+    const yamlDetails = await previewOf(root, "src/config.yaml", "a: $A", "a: [$A]");
+    assert.equal(yamlDetails.targets[0]?.occurrences, 1);
+    assert.equal(yamlDetails.targets[0]?.afterPreview, 'a: [1]\nb: x\n');
+  });
+
+  test("python CRLF/BOM/unicode preview preserves exact line endings and the BOM", async () => {
+    const root = scratchRoot();
+    const content = '\uFEFFprint("é😀")\r\n# print(2)\r\n';
+    write(root, "src/crlf.py", Buffer.from(content, "utf8"));
+    const details = await previewOf(root, "src/crlf.py", "print($A)", "write($A)");
+    assert.equal(details.targets[0]?.beforePreview, content);
+    assert.equal(details.targets[0]?.afterPreview, content.replace('print("é😀")', 'write("é😀")'));
+    assert.equal(bytesOf(root, "src/crlf.py").toString("utf8"), content);
+  });
+
+  test("JS/TS regression: exported arrow in .js and angle assertion in .ts still match", async () => {
+    const root = scratchRoot();
+    write(root, "src/app.js", "export const add = (x) => x + 1;\n");
+    const arrow = await previewOf(root, "src/app.js", "const $F = ($A) => $B;", "const $F = ($A) => ($B);");
+    assert.equal(arrow.targets[0]?.afterPreview, "export const add = (x) => (x + 1);\n");
+    write(root, "src/check.ts", "const ok = <string>value;\nlog(1);\n");
+    const ts = await previewOf(root, "src/check.ts", "log($A)", "warn($A)");
+    assert.equal(ts.targets[0]?.occurrences, 1);
+  });
+
+  test("dynamic-grammar malformed/unbound/parse-error inputs refuse by name and change nothing", async () => {
+    const root = scratchRoot();
+    write(root, "src/main.py", "print(1)\n");
+    assert.match(
+      await rejection(harness(root), { scope: "src/main.py", pattern: "print($A)", replacement: "write($B)" }, root),
+      /bind|unbound/i,
+    );
+    // Probed: `def broken(:` recovers without an ERROR node in tree-sitter-python; an
+    // unclosed paren is the python shape that reliably yields one.
+    write(root, "src/broken.py", "print(1)\nx = (\n");
+    assert.match(
+      await rejection(harness(root), { scope: "src/broken.py", pattern: "print($A)", replacement: "write($A)" }, root),
+      /parse/i,
+    );
+    write(root, "src/main.go", "package main\nfunc main() { println(1) }\n");
+    assert.match(
+      await rejection(harness(root), { scope: "src/main.go", pattern: "$F($A", replacement: "g($A)" }, root),
+      /pattern/i,
+    );
+    assert.equal(readFileSync(join(root, "src/main.py"), "utf8"), "print(1)\n");
+  });
+
+  test("an injected backend that reports a dynamic grammar missing refuses unsupported-language; literal is unaffected", async () => {
+    const root = scratchRoot();
+    write(root, "src/main.py", "print(1)\n");
+    const { loadDefaultAstGrepBackend } = await import("../../../../lib/pi/tools/rewrite-ast.ts");
+    const real = await loadDefaultAstGrepBackend();
+    assert.ok(real !== null);
+    const loadAstBackend = async () => ({
+      ...real,
+      ensureLanguage: async (grammar: string) => grammar !== "python",
+    });
+    const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+      status: "resolved",
+      workspace: { id: "ws-rewrite-preview", root: realpathSync(cwd) },
+    });
+    const tool = createRewritePreviewTool({ resolveWorkspace, loadAstBackend: loadAstBackend as never }) as unknown as Registered;
+    let message = "";
+    try {
+      await call(tool, { scope: "src/main.py", pattern: "print($A)", replacement: "write($A)" }, root);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    assert.match(message, /unsupported-language/i, "expected an explicit unsupported-language refusal");
+    assert.equal(readFileSync(join(root, "src/main.py"), "utf8"), "print(1)\n");
+    const literal = detailsOf(await call(tool, { scope: "src/main.py", oldText: "print", newText: "write" }, root));
+    assert.equal(literal.targets.length, 1);
   });
 });

@@ -715,21 +715,36 @@ describe("rewrite tool: syntax-aware preview and apply (T3, S2-S3)", () => {
   test("unsupported extensions are surfaced ineligible, never silently skipped, and never written", async () => {
     const root = scratchRoot();
     write(root, "src/a.ts", "log(1);\n");
-    write(root, "src/b.py", "log(2)\n");
+    // T4: .py is supported now; .vue has no claimed SFC grammar and stays explicitly unsupported.
+    write(root, "src/b.vue", "log(2)\n");
     write(root, "src/c.md", "log(3)\n");
     const handle = harness(root);
     const preview = structured(await execute(handle, { scope: "src", pattern: "log($A)", replacement: "warn($A)" }, root));
     if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
     assert.deepEqual(preview.ineligible, [
-      { path: "src/b.py", reason: "unsupported-language" },
+      { path: "src/b.vue", reason: "unsupported-language" },
       { path: "src/c.md", reason: "unsupported-language" },
     ]);
     assert.equal(preview.complete, true);
     const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
     assert.equal(applied.outcome, "applied");
     assert.equal(textOf(root, "src/a.ts"), "warn(1);\n");
-    assert.equal(textOf(root, "src/b.py"), "log(2)\n");
+    assert.equal(textOf(root, "src/b.vue"), "log(2)\n");
     assert.equal(textOf(root, "src/c.md"), "log(3)\n");
+  });
+
+  test("a dynamic-grammar (python) AST preview applies exactly the previewed bytes through the facade", async () => {
+    const root = scratchRoot();
+    const content = 'print("hi")\n# print("comment")\n';
+    write(root, "src/main.py", content);
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src/main.py", pattern: "print($A)", replacement: "write($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.mode, "ast");
+    assert.equal(textOf(root, "src/main.py"), content);
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/main.py"), 'write("hi")\n# print("comment")\n');
   });
 
   test("a scope file with no AST match previews complete with no targets and no plan", async () => {

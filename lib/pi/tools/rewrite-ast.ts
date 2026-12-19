@@ -35,36 +35,27 @@
 import { createHash } from "node:crypto";
 
 import {
+  ALL_AST_GRAMMARS,
+  DYNAMIC_AST_GRAMMARS,
+  astLanguageSpecForGrammar,
+  expandoCharForGrammar,
+  isBuiltinAstGrammar,
+  type AstGrammarId,
+} from "./ast-languages.ts";
+import {
   REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE,
   REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
   type RewriteSpanShape,
 } from "./rewrite-sample.ts";
 
-/** Grammars of the first syntax slice: the exact extension allowlist of the AST form. */
-export type AstGrammarId = "TypeScript" | "Tsx" | "JavaScript";
-
-/** Extension (lowercase, with dot) to grammar. Every other extension is unsupported-language. */
-export const AST_GRAMMAR_BY_EXTENSION: Readonly<Record<string, AstGrammarId>> = Object.freeze({
-  ".ts": "TypeScript",
-  ".mts": "TypeScript",
-  ".cts": "TypeScript",
-  ".tsx": "Tsx",
-  ".js": "JavaScript",
-  ".jsx": "JavaScript",
-  ".mjs": "JavaScript",
-  ".cjs": "JavaScript",
-});
-
-/** Every grammar of the first slice, in validation order for mixed scopes. */
-export const ALL_AST_GRAMMARS: readonly AstGrammarId[] = Object.freeze(["TypeScript", "Tsx", "JavaScript"]);
-
-/** The grammar for one repo-relative path, or `undefined` when the extension is not allowlisted. */
-export function astGrammarForPath(path: string): AstGrammarId | undefined {
-  const basename = path.slice(path.lastIndexOf("/") + 1);
-  const dot = basename.lastIndexOf(".");
-  if (dot <= 0) return undefined;
-  return AST_GRAMMAR_BY_EXTENSION[basename.slice(dot).toLowerCase()];
-}
+/** The grammar registry, re-exported so existing imports from this module keep working. */
+export {
+  ALL_AST_GRAMMARS,
+  AST_GRAMMAR_BY_EXTENSION,
+  DYNAMIC_AST_GRAMMARS,
+  astGrammarForPath,
+  type AstGrammarId,
+} from "./ast-languages.ts";
 
 /** The slice of an ast-grep node this module uses. Ranges are JS UTF-16 indices into the parsed source. */
 export interface AstNodeLike {
@@ -88,6 +79,13 @@ export interface AstRootLike {
 export interface AstGrepBackend {
   parse(grammar: AstGrammarId, source: string): AstRootLike;
   pattern(grammar: AstGrammarId, source: string): unknown;
+  /**
+   * Optional capability hook: resolves true when `grammar` can actually be parsed/matched by
+   * this backend (builtin grammars always; dynamic grammars once their package is loaded and
+   * registered). Backends without the hook (injected test seams) are trusted as before, and a
+   * `false`/throw here becomes an explicit `unsupported-language` refusal via `ensureAstLanguage`.
+   */
+  ensureLanguage?(grammar: AstGrammarId): Promise<boolean>;
 }
 
 /** Loads the backend for one AST operation, or resolves `null` when it is unavailable. */
@@ -111,18 +109,110 @@ export function loadDefaultAstGrepBackend(): Promise<AstGrepBackend | null> {
       const mod = (await import("@ast-grep/napi")) as unknown as {
         readonly parse?: unknown;
         readonly pattern?: unknown;
+        readonly registerDynamicLanguage?: unknown;
       };
       if (typeof mod.parse !== "function" || typeof mod.pattern !== "function") return null;
+      // `@ast-grep/napi` honours only the first `registerDynamicLanguage` call in a process: a
+      // later call naming a NEW language silently leaves it unregistered (probed), while one
+      // batched call registering every loadable dynamic grammar makes all of them usable. So
+      // the first dynamic `ensureLanguage` loads every `@ast-grep/lang-*` package, registers
+      // them in that single call, and caches the registered set; a package that fails to load
+      // (or whose lazy `libraryPath` getter throws for want of a prebuild) is simply absent
+      // from the set and refuses by name. Registration is cached process-wide with the backend.
+      let dynamicBatch: Promise<ReadonlySet<string>> | undefined;
+      const registerAllDynamic = (): Promise<ReadonlySet<string>> => {
+        dynamicBatch ??= (async (): Promise<ReadonlySet<string>> => {
+          if (typeof mod.registerDynamicLanguage !== "function") return new Set<string>();
+          const registrations: Record<string, unknown> = {};
+          for (const grammar of DYNAMIC_AST_GRAMMARS) {
+            const packageName = astLanguageSpecForGrammar(grammar).packageName;
+            if (packageName === undefined) continue;
+            try {
+              const langMod = (await import(packageName)) as { readonly default?: unknown };
+              const registration = langMod.default ?? langMod;
+              if (registration === null || typeof registration !== "object") continue;
+              // Accessing `libraryPath` here is deliberate: the getter resolves (and may throw
+              // for) the parser prebuild, so a broken package fails now, by name, not at parse.
+              const libraryPath = (registration as { readonly libraryPath?: unknown }).libraryPath;
+              if (typeof libraryPath !== "string" || libraryPath === "") continue;
+              registrations[grammar] = registration;
+            } catch {
+              // This grammar stays unavailable; the batch registers the rest.
+            }
+          }
+          if (Object.keys(registrations).length === 0) return new Set<string>();
+          try {
+            (mod.registerDynamicLanguage as (langs: Record<string, unknown>) => void)(registrations);
+          } catch {
+            return new Set<string>();
+          }
+          return new Set(Object.keys(registrations));
+        })();
+        return dynamicBatch;
+      };
       return {
         parse: (grammar, source) => (mod.parse as (lang: AstGrammarId, src: string) => AstRootLike)(grammar, source),
         pattern: (grammar, source) =>
           (mod.pattern as (lang: AstGrammarId, src: string) => unknown)(grammar, source),
+        ensureLanguage: async (grammar) =>
+          isBuiltinAstGrammar(grammar) ? true : (await registerAllDynamic()).has(grammar),
       };
     } catch {
       return null;
     }
   })();
   return defaultBackendPromise;
+}
+
+/**
+ * Refuses (by name, `unsupported-language`) when the backend reports `grammar` unavailable.
+ * A backend without the `ensureLanguage` hook is trusted as before — injected fakes keep their
+ * existing parse/pattern refusal behaviour. Awaiting this is the async gate preview/apply run
+ * before the synchronous validate/compile/match functions for any grammar they touch.
+ */
+export async function ensureAstLanguage(backend: AstGrepBackend, grammar: AstGrammarId): Promise<void> {
+  if (backend.ensureLanguage === undefined) return;
+  let available = false;
+  try {
+    available = await backend.ensureLanguage(grammar);
+  } catch {
+    available = false;
+  }
+  if (!available) {
+    throw new Error(
+      `rewrite: grammar "${grammar}" is unsupported-language (unsupported-backend): its optional grammar ` +
+        `package could not be loaded or registered, so the AST form refuses rather than falling back to ` +
+        "literal matching or silently matching nothing; nothing was scanned.",
+    );
+  }
+}
+
+/** The subset of `grammars` the backend reports available (all of them when it has no capability hook). */
+export async function availableAstGrammars(
+  backend: AstGrepBackend,
+  grammars: readonly AstGrammarId[],
+): Promise<AstGrammarId[]> {
+  if (backend.ensureLanguage === undefined) return [...grammars];
+  const available: AstGrammarId[] = [];
+  for (const grammar of grammars) {
+    try {
+      if (await backend.ensureLanguage(grammar)) available.push(grammar);
+    } catch {
+      // Unavailable: excluded from validation candidates, refused by name if a file needs it.
+    }
+  }
+  return available;
+}
+
+/**
+ * The pattern/template source to parse and compile for one grammar: `$`-runs rewritten 1:1 to
+ * the grammar's expando character when that character is not `$` (lengths and therefore every
+ * capture offset are preserved). Identity for `$` grammars, so JS/TS behaviour is unchanged.
+ */
+export function astSourceForGrammar(grammar: AstGrammarId, source: string): string {
+  const expando = expandoCharForGrammar(grammar);
+  if (expando === "$") return source;
+  return source.replace(/\$+/g, (run) => expando.repeat(run.length));
 }
 
 export type AstCaptureKind = "single" | "multi";
@@ -142,9 +232,6 @@ export interface AstSpanMatch {
   readonly replacement: string;
 }
 
-const MULTI_CAPTURE = /^\$\$\$([A-Z][A-Z0-9_]*)$/;
-const SINGLE_CAPTURE = /^\$(?:\$)?([A-Z][A-Z0-9_]*)$/;
-
 /**
  * Classifies one leaf's text as a capture reference, literal text, or a malformed reference
  * this slice refuses explicitly. A lone `$` and lowercase-led `$abc` are ordinary JS
@@ -156,18 +243,23 @@ const SINGLE_CAPTURE = /^\$(?:\$)?([A-Z][A-Z0-9_]*)$/;
 function classifyCaptureText(
   text: string,
   inFragment: boolean,
+  prefixes: readonly string[] = ["$"],
 ): { readonly name: string; readonly kind: AstCaptureKind } | undefined {
-  if (!text.startsWith("$")) return undefined;
-  const multi = MULTI_CAPTURE.exec(text);
-  if (multi !== null) return { name: multi[1] as string, kind: "multi" };
-  const single = SINGLE_CAPTURE.exec(text);
-  if (single !== null) return { name: single[1] as string, kind: "single" };
-  if (inFragment) return undefined;
-  if (text.startsWith("$$") || /^\$_/.test(text)) {
-    throw new Error(
-      `rewrite: capture reference "${text}" is malformed or names an unsupported capture ` +
-        '(names must match [A-Z][A-Z0-9_]* as $NAME, $$NAME or $$$NAME); nothing was scanned.',
-    );
+  for (const prefix of prefixes) {
+    if (!text.startsWith(prefix)) continue;
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const multi = new RegExp(`^${escaped}{3}([A-Z][A-Z0-9_]*)$`).exec(text);
+    if (multi !== null) return { name: multi[1] as string, kind: "multi" };
+    const single = new RegExp(`^${escaped}(?:${escaped})?([A-Z][A-Z0-9_]*)$`).exec(text);
+    if (single !== null) return { name: single[1] as string, kind: "single" };
+    if (inFragment) return undefined;
+    if (text.startsWith(prefix.repeat(2)) || text.startsWith(`${prefix}_`)) {
+      throw new Error(
+        `rewrite: capture reference "${text}" is malformed or names an unsupported capture ` +
+          "(names must match [A-Z][A-Z0-9_]* with one to three leading meta characters); nothing was scanned.",
+      );
+    }
+    return undefined;
   }
   return undefined;
 }
@@ -178,14 +270,16 @@ function classifyCaptureText(
  * only when its entire text is a capture reference (`"$A"`/`$A` as an identifier render and
  * bind alike); partial or non-capture fragments remain literal text.
  */
-export function collectAstCaptureRefs(root: AstNodeLike): AstCaptureRef[] {
+export function collectAstCaptureRefs(
+  root: AstNodeLike,
+  metaPrefixes: readonly string[] = ["$"],
+): AstCaptureRef[] {
   const refs: AstCaptureRef[] = [];
   const walk = (node: AstNodeLike): void => {
+    const kind = node.kind();
+    if (kind === "comment") return;
     if (node.isLeaf()) {
-      const kind = node.kind();
-      if (kind === "comment") return;
-      const text = node.text();
-      const classified = classifyCaptureText(text, kind.endsWith("_fragment"));
+      const classified = classifyCaptureText(node.text(), kind.endsWith("_fragment"), metaPrefixes);
       if (classified !== undefined) {
         refs.push({
           name: classified.name,
@@ -196,11 +290,50 @@ export function collectAstCaptureRefs(root: AstNodeLike): AstCaptureRef[] {
       }
       return;
     }
+    // Some grammars spell a capture as a non-leaf node whose whole text is the reference
+    // (bash `simple_expansion` `$A` over `$` + `variable_name` children). Such a node counts
+    // exactly like a leaf capture; its children are then not visited, so nothing double-counts.
+    // Ordinary parents never have reference-shaped whole text (their text carries operators,
+    // delimiters or quotes), so this cannot invent captures in the JS/TS grammars. This check
+    // is exact-match only and never throws: a non-leaf whose text merely STARTS with a meta
+    // prefix (a JSON ERROR node holding `$$A, "b": 2`) is not a capture — descend into it.
+    if (!kind.endsWith("_fragment")) {
+      const classified = exactCaptureRef(node.text(), metaPrefixes);
+      if (classified !== undefined) {
+        refs.push({
+          name: classified.name,
+          kind: classified.kind,
+          start: node.range().start.index,
+          end: node.range().end.index,
+        });
+        return;
+      }
+    }
     for (const child of node.children()) walk(child);
   };
   walk(root);
   refs.sort((left, right) => left.start - right.start || left.end - right.end);
   return refs;
+}
+
+/** Exact whole-text capture reference (prefix runs + NAME), or undefined; never throws. */
+function exactCaptureRef(
+  text: string,
+  prefixes: readonly string[],
+): { readonly name: string; readonly kind: AstCaptureKind } | undefined {
+  for (const prefix of prefixes) {
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const multi = new RegExp(`^${escaped}{3}([A-Z][A-Z0-9_]*)$`).exec(text);
+    if (multi !== null) return { name: multi[1] as string, kind: "multi" };
+    const single = new RegExp(`^${escaped}(?:${escaped})?([A-Z][A-Z0-9_]*)$`).exec(text);
+    if (single !== null) return { name: single[1] as string, kind: "single" };
+  }
+  return undefined;
+}
+
+/** The meta prefix a grammar's (possibly rewritten) capture references are spelled with. */
+function metaPrefixesForGrammar(grammar: AstGrammarId): readonly string[] {
+  return [expandoCharForGrammar(grammar)];
 }
 
 function errorNodesOf(root: AstNodeLike): readonly AstNodeLike[] {
@@ -228,13 +361,61 @@ function patternCodeNodes(root: AstNodeLike): readonly AstNodeLike[] {
   return root.namedChildren().filter((node) => node.kind() !== "comment");
 }
 
-function checkPatternTree(root: AstNodeLike, grammar: AstGrammarId): void {
-  if (errorNodesOf(root).length > 0) {
-    throw new Error(
-      `rewrite: pattern is malformed for grammar "${grammar}" (parse ERROR node(s) in the pattern source); ` +
-        "a malformed non-empty pattern can otherwise match nothing silently — nothing was scanned.",
-    );
+/**
+ * The source with every capture reference replaced by a grammar-valid placeholder literal.
+ * Some grammars have no valid spelling for a meta token at all (JSON `$A`/`$$A` is an ERROR
+ * node in the raw parse even though `pattern()` compiles it), so the raw ERROR check alone
+ * would false-refuse valid patterns; re-parsing with placeholders separates meta-token ERRORs
+ * from genuine syntax errors, which remain ERRORs after substitution.
+ */
+function metaRefPlaceholderSource(grammar: AstGrammarId, source: string): string {
+  const prefix = expandoCharForGrammar(grammar);
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const placeholder = grammar === "json" ? "0" : "x";
+  return source.replace(new RegExp(`${escaped}{1,3}[A-Z][A-Z0-9_]*`, "g"), placeholder);
+}
+
+/** True when every ERROR node in `root` vanishes once capture references are placeholders. */
+function errorsAreOnlyMetaTokens(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  sourceForParse: string,
+  root: AstNodeLike,
+): boolean {
+  if (errorNodesOf(root).length === 0) return true;
+  try {
+    const reparsed = parseOrRefuse(backend, grammar, metaRefPlaceholderSource(grammar, sourceForParse), "pattern");
+    return errorNodesOf(reparsed).length === 0;
+  } catch {
+    return false;
   }
+}
+
+/** Throws `message` when a parse tree carries ERROR nodes beyond meta-reference tokens. */
+function refuseOnRealErrors(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  sourceForParse: string,
+  root: AstNodeLike,
+  message: string,
+): void {
+  if (!errorsAreOnlyMetaTokens(backend, grammar, sourceForParse, root)) throw new Error(message);
+}
+
+function checkPatternTree(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  sourceForParse: string,
+  root: AstNodeLike,
+): void {
+  refuseOnRealErrors(
+    backend,
+    grammar,
+    sourceForParse,
+    root,
+    `rewrite: pattern is malformed for grammar "${grammar}" (parse ERROR node(s) in the pattern source); ` +
+      "a malformed non-empty pattern can otherwise match nothing silently — nothing was scanned.",
+  );
   const codeNodes = patternCodeNodes(root);
   if (codeNodes.length === 0) {
     throw new Error(
@@ -271,12 +452,13 @@ function validateAstPatternForGrammar(
   pattern: string,
   replacement: string,
 ): ReadonlyMap<string, AstCaptureKind> {
-  const patternRoot = parseOrRefuse(backend, grammar, pattern, "pattern");
-  checkPatternTree(patternRoot, grammar);
-  compileOrRefuse(backend, grammar, pattern);
+  const patternSource = astSourceForGrammar(grammar, pattern);
+  const patternRoot = parseOrRefuse(backend, grammar, patternSource, "pattern");
+  checkPatternTree(backend, grammar, patternSource, patternRoot);
+  compileOrRefuse(backend, grammar, patternSource);
 
   const captures = new Map<string, AstCaptureKind>();
-  for (const ref of collectAstCaptureRefs(patternRoot)) {
+  for (const ref of collectAstCaptureRefs(patternRoot, metaPrefixesForGrammar(grammar))) {
     const existing = captures.get(ref.name);
     if (existing !== undefined && existing !== ref.kind) {
       throw new Error(
@@ -288,14 +470,17 @@ function validateAstPatternForGrammar(
   }
 
   if (replacement !== "") {
-    const replacementRoot = parseOrRefuse(backend, grammar, replacement, "replacement");
-    if (errorNodesOf(replacementRoot).length > 0) {
-      throw new Error(
-        `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) ` +
-          "in the replacement template); nothing was scanned.",
-      );
-    }
-    for (const ref of collectAstCaptureRefs(replacementRoot)) {
+    const replacementSource = astSourceForGrammar(grammar, replacement);
+    const replacementRoot = parseOrRefuse(backend, grammar, replacementSource, "replacement");
+    refuseOnRealErrors(
+      backend,
+      grammar,
+      replacementSource,
+      replacementRoot,
+      `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) ` +
+        "in the replacement template); nothing was scanned.",
+    );
+    for (const ref of collectAstCaptureRefs(replacementRoot, metaPrefixesForGrammar(grammar))) {
       const bound = captures.get(ref.name);
       const spelling = ref.kind === "multi" ? `$$$${ref.name}` : `$${ref.name}`;
       if (bound === undefined) {
@@ -355,9 +540,10 @@ export function compileAstPatternForGrammar(
   grammar: AstGrammarId,
   pattern: string,
 ): unknown {
-  const root = parseOrRefuse(backend, grammar, pattern, "pattern");
-  checkPatternTree(root, grammar);
-  return compileOrRefuse(backend, grammar, pattern);
+  const patternSource = astSourceForGrammar(grammar, pattern);
+  const root = parseOrRefuse(backend, grammar, patternSource, "pattern");
+  checkPatternTree(backend, grammar, patternSource, root);
+  return compileOrRefuse(backend, grammar, patternSource);
 }
 
 /**
@@ -370,14 +556,19 @@ export function replacementRefsForGrammar(
   replacement: string,
 ): readonly AstCaptureRef[] {
   if (replacement === "") return [];
-  const root = parseOrRefuse(backend, grammar, replacement, "replacement");
-  if (errorNodesOf(root).length > 0) {
-    throw new Error(
-      `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) in the ` +
-        "replacement template); nothing was scanned.",
-    );
-  }
-  return collectAstCaptureRefs(root);
+  const replacementSource = astSourceForGrammar(grammar, replacement);
+  const root = parseOrRefuse(backend, grammar, replacementSource, "replacement");
+  refuseOnRealErrors(
+    backend,
+    grammar,
+    replacementSource,
+    root,
+    `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) in the ` +
+      "replacement template); nothing was scanned.",
+  );
+  // Ref ranges index the rewritten source; the 1:1 rewrite keeps lengths/offsets identical
+  // in the caller's original replacement string, which rendering slices.
+  return collectAstCaptureRefs(root, metaPrefixesForGrammar(grammar));
 }
 
 /** Renders one template against one match's captures, splicing capture source slices in place. */

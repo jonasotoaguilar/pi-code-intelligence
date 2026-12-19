@@ -2,7 +2,9 @@
  * The `rewrite` preview factory (T2, S1-S2; syntax-aware form T3, S2-S3): a bounded,
  * preview-only literal replacement across an explicitly scoped set of files in the current
  * workspace, plus a mutually exclusive syntax-aware form (`pattern`/`replacement`) that
- * matches one AST node per match in TypeScript/TSX/JavaScript files only, through the lazy
+ * matches one AST node per match in the registered grammars' files (JS/TS/TSX/JSX builtin;
+ * Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON and YAML via optional dynamic
+ * `@ast-grep/lang-*` grammars; other extensions surface as unsupported-language), through the lazy
  * optional backend in `rewrite-ast.ts` (literal preview never loads it).
  *
  * This factory is deliberately unregistered: no composition wires it to a host, there is no
@@ -60,7 +62,9 @@ import { resolveReadablePath } from "../../workspace/scope.ts";
 import {
   ALL_AST_GRAMMARS,
   astGrammarForPath,
+  availableAstGrammars,
   compileAstPatternForGrammar,
+  ensureAstLanguage,
   findAstSpans,
   loadDefaultAstGrepBackend,
   replacementRefsForGrammar,
@@ -357,6 +361,10 @@ interface AstPreviewState {
   readonly replacement: string;
   readonly compiledByGrammar: Map<AstGrammarId, unknown>;
   readonly refsByGrammar: Map<AstGrammarId, readonly AstCaptureRef[]>;
+  /** Grammars already confirmed available through the backend's capability hook this preview. */
+  readonly ensuredGrammars: Set<AstGrammarId>;
+  /** Grammars whose pattern/replacement pair already validated exactly (bound refs included). */
+  readonly validatedGrammars: Set<AstGrammarId>;
 }
 
 interface PreviewState {
@@ -442,6 +450,20 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
   if (state.ast !== undefined) {
     const grammar = astGrammarForPath(repoPath) as AstGrammarId;
     const ast = state.ast;
+    // A grammar that is registered by extension but whose package/backend is unavailable
+    // refuses the whole preview by name here (unsupported-language) rather than being
+    // silently skipped or matched with the wrong grammar.
+    if (!ast.ensuredGrammars.has(grammar)) {
+      await ensureAstLanguage(ast.backend, grammar);
+      ast.ensuredGrammars.add(grammar);
+    }
+    // The any-of directory validation above can pass vacuously under a permissive grammar
+    // (e.g. a YAML scalar swallowing `log($A)`), so the file's own grammar validates the pair
+    // exactly — unbound/kind-mismatched refs refuse here, before matching this file.
+    if (!ast.validatedGrammars.has(grammar)) {
+      validateAstPattern(ast.backend, ast.pattern, ast.replacement, [grammar]);
+      ast.validatedGrammars.add(grammar);
+    }
     let config = ast.compiledByGrammar.get(grammar);
     if (config === undefined) {
       config = compileAstPatternForGrammar(ast.backend, grammar, ast.pattern);
@@ -713,18 +735,34 @@ export function createRewritePreviewTool(
       // mixed scope accepts a pair valid under any supported grammar, with per-file
       // grammar validation remaining authoritative during the scan.
       const scopeGrammar = astGrammarForPath(segments.join("/"));
-      validateAstPattern(
-        backend,
-        normalizedPattern,
-        normalizedReplacement,
-        scopeGrammar === undefined ? ALL_AST_GRAMMARS : [scopeGrammar],
-      );
+      let validationGrammars: readonly AstGrammarId[];
+      if (scopeGrammar !== undefined) {
+        // A named dynamic grammar whose package is missing/broken refuses by name before
+        // validation or scanning; a builtin or loadable grammar proceeds in its own grammar.
+        await ensureAstLanguage(backend, scopeGrammar);
+        validationGrammars = [scopeGrammar];
+      } else {
+        // Directory/mixed scope: validate against the grammars actually available. Files
+        // whose grammar is unavailable are refused by name during the scan (ensureAstLanguage
+        // in scanFile), never silently dropped.
+        validationGrammars = await availableAstGrammars(backend, ALL_AST_GRAMMARS);
+        if (validationGrammars.length === 0) {
+          throw new Error(
+            "rewrite: no syntax-aware grammar is available (unsupported-language/unsupported-backend): " +
+              "the optional @ast-grep grammars could not be loaded, so the AST form refuses rather than " +
+              "falling back to literal matching; literal rewrite is unaffected and nothing was scanned.",
+          );
+        }
+      }
+      validateAstPattern(backend, normalizedPattern, normalizedReplacement, validationGrammars);
       ast = {
         backend,
         pattern: normalizedPattern,
         replacement: normalizedReplacement,
         compiledByGrammar: new Map(),
         refsByGrammar: new Map(),
+        ensuredGrammars: new Set(scopeGrammar === undefined ? [] : [scopeGrammar]),
+        validatedGrammars: new Set(),
       };
     } else {
       if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
@@ -858,7 +896,7 @@ export function createRewritePreviewTool(
       "Preview a bounded replacement across an explicitly scoped set of files in the " +
       "current workspace: names the matching files, their occurrence counts and bounded " +
       "before/after change snippets. Literal form: {scope, oldText, newText}. Syntax-aware " +
-      "form: {scope, pattern, replacement} for TypeScript/TSX/JavaScript files. Writes nothing.",
+      "form: {scope, pattern, replacement} for files in the registered AST grammars (JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML). Writes nothing.",
     parameters: RewritePreviewInputSchema,
     execute,
   } as unknown as ToolDefinition<typeof RewritePreviewInputSchema, RewritePreviewDetails>;

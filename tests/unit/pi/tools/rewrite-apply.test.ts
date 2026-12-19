@@ -408,4 +408,70 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
     assert.match(message, /output bound|exceed/i, message);
     assert.equal(bytesOf(root, "src/big.ts").toString("utf8"), content);
   });
+
+  test("a syntax-aware plan for a dynamic grammar (python, BOM+CRLF) re-parses, verifies spans, and applies exact bytes", async () => {
+    const root = scratchRoot();
+    const content = '\uFEFFprint("é😀")\r\n# print(2)\r\n';
+    write(root, "src/main.py", Buffer.from(content, "utf8"));
+    const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+      status: "resolved",
+      workspace: { id: "ws-apply-ast", root: realpathSync(cwd) },
+    });
+    const tool = createRewritePreviewTool({ resolveWorkspace }) as unknown as {
+      execute: (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: unknown) => Promise<Record<string, unknown>>;
+    };
+    const result = await tool.execute("call-1", { scope: "src/main.py", pattern: "print($A)", replacement: "write($A)" }, undefined, undefined, { cwd: root });
+    const details = result["details"] as RewritePreviewDetails;
+    const target = details.targets[0];
+    assert.ok(target !== undefined && target.spanSignature !== undefined);
+    const plan = createRewriteFrozenPlan({
+      workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+      targets: [
+        {
+          path: target.path,
+          contentHash: target.snapshot.contentHash,
+          byteLength: target.snapshot.byteLength,
+          occurrences: target.occurrences,
+          spanSignature: target.spanSignature,
+        },
+      ],
+      form: "ast",
+      pattern: "print($A)",
+      replacement: "write($A)",
+    });
+    const applied = await applyRewriteFrozenPlan(plan, authorityFor(root));
+    assert.equal(applied.edited, 1);
+    assert.equal(bytesOf(root, "src/main.py").toString("utf8"), content.replace('print("é😀")', 'write("é😀")'));
+  });
+
+  test("a syntax-aware plan whose dynamic grammar is reported missing refuses unsupported-language before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/main.py", "print(1)\n");
+    const bytes = bytesOf(root, "src/main.py");
+    const plan = createRewriteFrozenPlan({
+      workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+      targets: [
+        {
+          path: "src/main.py",
+          contentHash: createHash("sha256").update(bytes).digest("hex"),
+          byteLength: bytes.length,
+          occurrences: 1,
+          spanSignature: "0".repeat(64),
+        },
+      ],
+      form: "ast",
+      pattern: "print($A)",
+      replacement: "write($A)",
+    });
+    const { loadDefaultAstGrepBackend } = await import("../../../../lib/pi/tools/rewrite-ast.ts");
+    const real = await loadDefaultAstGrepBackend();
+    assert.ok(real !== null);
+    const message = await rejection(
+      applyRewriteFrozenPlan(plan, authorityFor(root), {
+        loadAstBackend: async () => ({ ...real, ensureLanguage: async () => false }),
+      }),
+    );
+    assert.match(message, /unsupported-language/i, message);
+    assert.equal(bytesOf(root, "src/main.py").toString("utf8"), "print(1)\n");
+  });
 });
