@@ -338,15 +338,19 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     await run.session.prompt("say done");
     const request = firstRequest(run.session);
 
-    for (const name of ["read", "grep", "edit"]) {
-      // The description is the host's own words again (the extra sentence was dropped for token
-      // cost); ownership now shows in the parameters (read, edit) and the prompt snippet (all three).
+    for (const name of ["read", "grep"]) {
+      // The description is the host's own words; ownership shows in the parameters and the snippet.
       assert.equal(
         named(request, name)?.description,
         native.find((tool) => tool.name === name)?.description,
         `${name} keeps the host's own description`,
       );
     }
+    // `edit` now carries one appended sentence advertising `replace_all` (T5, product baseline).
+    const nativeEdit = native.find((tool) => tool.name === "edit")?.description ?? "";
+    const editDescription = named(request, "edit")?.description ?? "";
+    assert.ok(editDescription.startsWith(nativeEdit), "edit keeps the host's own description as prefix");
+    assert.match(editDescription, /replace_all/, "the appended sentence advertises replace_all");
     // `bash` is owned in a different way: its declaration follows the seam (the sentence is the
     // seam's line, so with the arm off the description is the host's own), and its own metadata is
     // the `<tools>` line, which no arm controls.

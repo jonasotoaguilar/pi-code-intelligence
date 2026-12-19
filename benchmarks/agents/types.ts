@@ -43,6 +43,7 @@ export type ArmId =
   | "G"
   | "AR"
   | "S"
+  | "Q"
   | "V"
   | "AT"
   | "ATG"

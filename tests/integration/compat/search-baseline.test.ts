@@ -100,7 +100,7 @@ const QUIET_TOOLS_ENV: Record<string, string | undefined> = {
 };
 
 describe("the shipped search and bash baseline on the real host", () => {
-  test("with no configuration, search registers, bash gains workdir, and read/edit stay native", async (t) => {
+  test("with no configuration, search registers and read/edit/bash are the package's compatible tools", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
@@ -119,8 +119,10 @@ describe("the shipped search and bash baseline on the real host", () => {
     assert.equal(owner(run, "search")?.path, PROBE_EXTENSION, "this package owns search by default");
     assert.equal(owner(run, "bash")?.path, PROBE_EXTENSION, "this package owns bash by default");
     assert.deepEqual(owner(run, "bash")?.parameterKeys, ["command", "timeout", "workdir"]);
-    assert.equal(owner(run, "read")?.path, "builtin:read", "read stays the host's own tool");
-    assert.equal(owner(run, "edit")?.path, "builtin:edit", "edit stays the host's own tool");
+    assert.equal(owner(run, "read")?.path, PROBE_EXTENSION, "this package owns the compatible read");
+    assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns the compatible edit");
+    assert.ok(owner(run, "read")?.parameterKeys?.includes("reads"), "read publishes its batch form");
+    assert.ok(owner(run, "edit")?.parameterKeys?.includes("replace_all"), "edit publishes replace_all");
 
     // `workdir` applies to its own call only: the next call starts from the session cwd again.
     assert.match(text(resultOf(run, "probe-in-sub")), new RegExp(`${workDir}/sub\\s*$`, "m"));

@@ -42,13 +42,15 @@ function payloadBytes(surface: Surface): number {
 }
 
 /**
- * The documented budget arithmetic: read 315 + grep 54 + edit 75 + bash 323 (including the 52-byte
- * loadout line and its joining space) = 767 bytes, under the 800-byte budget.
+ * The documented budget arithmetic after the product-baseline additions (delivered-block reuse
+ * guidance in `read`, `replace_all` in `edit`): read 406 + grep 54 + edit 635 + bash 323
+ * (including the 52-byte loadout line and its joining space) = 1,418 bytes, under the 1,500-byte
+ * budget. The earlier surface measured 767 bytes (run 14) before these guidance/capability lines.
  */
-const TOTAL_BUDGET_BYTES = 800;
-const EXPECTED_TOTAL_BYTES = 767;
+const TOTAL_BUDGET_BYTES = 1500;
+const EXPECTED_TOTAL_BYTES = 1418;
 const EXPECTED_BASH_LOADOUT_BYTES = 52;
-const EXPECTED_DELTAS = { read: 315, grep: 54, edit: 75, bash: 323 } as const;
+const EXPECTED_DELTAS = { read: 406, grep: 54, edit: 635, bash: 323 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within 800 bytes over native", () => {
@@ -95,7 +97,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "315 + 54 + 75 + 323 = 767");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "406 + 54 + 635 + 323 = 1418");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,

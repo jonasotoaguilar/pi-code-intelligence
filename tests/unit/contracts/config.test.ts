@@ -15,7 +15,7 @@ describe("DEFAULT_CONFIG", () => {
   it("is the documented safe baseline", () => {
     assert.deepEqual(DEFAULT_CONFIG, {
       schemaVersion: 1,
-      integration: { mode: "replacement", replaceTools: ["bash"] },
+      integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
       providers: { structural: "codegraph", textual: "ripgrep" },
       features: {
         augmentation: false,
@@ -75,7 +75,7 @@ describe("DEFAULT_CONFIG", () => {
     first.config.integration.replaceTools.push("read");
     first.config.roles.routing["x"] = "worker";
     assert.equal(DEFAULT_CONFIG.features.prefetch, false);
-    assert.deepEqual(DEFAULT_CONFIG.integration.replaceTools, ["bash"]);
+    assert.deepEqual(DEFAULT_CONFIG.integration.replaceTools, ["read", "edit", "bash"]);
     assert.deepEqual(DEFAULT_CONFIG.roles.routing, {});
     assert.equal(resolve().config.features.prefetch, false);
   });
@@ -329,7 +329,7 @@ describe("resolveConfig project layer safety", () => {
       },
     });
     assert.equal(result.config.integration.mode, "replacement");
-    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
+    assert.deepEqual(result.config.integration.replaceTools, ["read", "edit", "bash"]);
     assert.equal(result.config.output.retentionDays, 3);
     const protectedPaths = result.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort();
     assert.deepEqual(protectedPaths, ["integration.mode", "integration.replaceTools"]);
@@ -579,7 +579,7 @@ describe("resolveConfig invalid and conflicting layers", () => {
       projectTrusted: true,
       global: { integration: { mode: "augmented", replaceTools: ["read"] }, output: { retentionDays: 20 } },
     });
-    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
+    assert.deepEqual(result.config.integration.replaceTools, ["read", "edit", "bash"]);
     assert.equal(result.config.output.retentionDays, 7);
     assert.ok(result.diagnostics.some((d) => d.layer === "global" && d.code === "conflict"));
   });
@@ -590,7 +590,7 @@ describe("resolveConfig invalid and conflicting layers", () => {
       session: { integration: { mode: "replacement", replaceTools: [] } },
     });
     assert.equal(result.config.integration.mode, "replacement");
-    assert.deepEqual(result.config.integration.replaceTools, ["bash"]);
+    assert.deepEqual(result.config.integration.replaceTools, ["read", "edit", "bash"]);
     assert.ok(result.diagnostics.some((d) => d.layer === "session" && d.code === "conflict"));
   });
 

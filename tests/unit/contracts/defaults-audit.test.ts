@@ -51,12 +51,14 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "quiet tools, and the session then runs augmented with the host's own bash",
   },
   "integration.replaceTools": {
-    value: ["bash"],
+    value: ["read", "edit", "bash"],
     status: "documented",
     evidence:
-      "only `bash` is replaced by default: its wrapper delegates execution to the host's own definition " +
-      "and adds `workdir`; read, grep, edit, write, find and ls stay host-owned, and a declined gate " +
-      "leaves bash native as the compatibility fallback",
+      "product baseline (unified-search-baseline T6): same-name `read` (batch/selectors, reuse of " +
+      "unchanged complete blocks already delivered by search), `edit` (multi-file `files`, explicit " +
+      "`replace_all`) and `bash` (per-call `workdir`) are replaced by default; every one delegates to " +
+      "the host's own execution unless its added form is used; grep, write, find and ls stay host-owned; " +
+      "a declined gate leaves them native as the compatibility fallback",
   },
   "providers.structural": {
     value: "codegraph",

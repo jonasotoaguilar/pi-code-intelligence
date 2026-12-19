@@ -137,6 +137,19 @@ test("the product arm loads the real package defaults and proves ownership of ba
   ]);
 });
 
+test("the product-search-only arm hides grep and find and keeps the same defaults", () => {
+  const q = armById("Q");
+  assert.deepEqual(featureLayerForArm(q), {});
+  assert.equal(q.integration?.mode, "replacement");
+  assert.deepEqual(q.integration?.replaceTools, ["bash"]);
+  assert.equal(q.tools.includes("grep"), false);
+  assert.equal(q.tools.includes("find"), false);
+  assert.equal(q.tools.includes("search"), true);
+  assert.equal(q.tools.includes("read"), true);
+  assert.equal(q.tools.includes("bash"), true);
+  assert.deepEqual(q.features, armById("S").features);
+});
+
 test("historical arms pin ownership and leave product search disabled", () => {
   const replacement = featureLayerForArm(armById("R"));
   assert.deepEqual(replacement.integration, {

@@ -99,7 +99,7 @@ Strategy: new tool (`lib/pi/tools/search.ts`, `registerSearchTool(pi, deps)` wit
 
 **Fallback and empty.** When the structural provider is absent, unavailable or errors with no evidence, a structural call falls back to literal text matching (path matching for a path-like query) and states the fallback in the result and in `details.fallback`. A timeout, cancellation or scope denial is not silently retried as text. An empty text/path answer states that it is empty within scope/coverage; structural empties carry the pipeline's coverage statement. Neither claims exhaustiveness or proof of absence.
 
-**Prompt metadata.** Snippet: `Search with search: literal text, file paths, definitions, callers and impact in one call`. The description shows four routing examples and when to ask one relationship question rather than chaining searches. The guidelines keep `read` for known ranges and require checking any evidence still missing before claiming a complete answer. No additional global playbook is injected.
+**Prompt metadata.** Snippet: `Search with search: literal text, file paths, definitions, callers and impact in one call`. The description shows four routing examples and when to ask one relationship question rather than chaining searches. Guidelines: use search with a literal, path/glob, identifier or question and omit `mode` unless ambiguous; use `read` for a known range, treat source lines search already showed as read, and inspect missing evidence before claiming a complete answer when coverage is partial. No additional global playbook is injected.
 
 ### explore
 
@@ -196,11 +196,12 @@ type ReadCall =
 
 Description (shipped): the host's own description, byte for byte — no sentence is appended; the additions are advertised by the prompt metadata below.
 
-Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read with read: `reads`, `section`, `key`, `symbol`". Guideline, one short bullet naming `read`, with the host's own rule restated:
+Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Read with read: `reads`, `section`, `key`, `symbol`". Guidelines, short bullets naming `read` with the host's own rule restated:
 
 - Use read instead of cat or sed.
+- Lines search already showed in full count as read; read only the missing ranges or blocks.
 
-A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes the snippet and the bullet.
+The second bullet is backed by whole-block reuse (S9–S10): when a complete symbol/function block was delivered in full by `search`, the file lines are unchanged (sha256 fingerprint), the read is a plain direct single-file `path` read whose delivered window wholly contains the block, and the session has not compacted or restarted, `read` replaces that block with one marker line `[lines N-M: <symbol> unchanged since delivered by search]`; partial blocks, changed files, cleared sessions and non-plain reads return the host result byte-identically. A test asserts the snippet exists, names `read`, and that every guideline names it, and the contract quotes the snippet and the bullets.
 
 #### `section` and `key` (documentation and configuration)
 
@@ -319,21 +320,22 @@ The status note of the `read` section applies here too: documentation, not guara
 
 Strategy: native-compatible **replacement** (same name, same contract), registered only in `integration.mode: "replacement"` with `edit` in `integration.replaceTools`, and only when the pre-registration gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it.
 
-**A call that names `path` and `edits` is the host's own edit.** `path` and `edits` are the host's own schema objects with one sentence added to each description, `prepareArguments` and the renderers are spread from its definition, its description is the host's own, byte for byte, the prompt text is declared here because a replacement inherits neither prompt field (below), and the call is handed to the host's own `execute`, so matching, fuzzy normalization, BOM and CRLF splicing, the diff, `details` (`EditToolDetails`) and its error strings are the host's. The addition is `files`.
+**A call that names `path` and `edits` is the host's own edit.** `path` and `edits` are the host's own schema objects with one sentence added to each description, `prepareArguments` and the renderers are spread from its definition, its description is the host's own with one appended sentence advertising `replace_all`, the prompt text is declared here because a replacement inherits neither prompt field (below), and the call is handed to the host's own `execute`, so matching, fuzzy normalization, BOM and CRLF splicing, the diff, `details` (`EditToolDetails`) and its error strings are the host's. The addition is `files`.
 
-Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`, carrying `path`, `edits` and `files`; at the top level `path` and `edits` are the host's own objects with one sentence added to each description, and `files` is a compact array of `{}` items with `minItems: 1` and the short description. Item validation is the handler's: each item must be an object with a string `path` and a non-empty `edits` array whose entries are objects with string `oldText` and `newText`; a malformed item refuses the call before any file is touched, with `edit: "files" item 2 must be an object with a string "path".`, `edit: "files" item 2 must carry a non-empty "edits" array.`, or `edit: "files" item 2 edit 1 must be an object with string "oldText" and "newText".` **Nothing is composed at the root**, for the reason the `read` section gives. **The two forms are exclusive in the handler**: `path` + `edits`, or `files`, with `path` and `edits` beside `files` each refused by name. An empty `files` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself. A call that carries `edits` without `path` is refused by this handler with `edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.`, which is this tool's own text rather than the host's missing-`path` message.
+Parameters: one plain object schema whose root is `type: "object"` with `properties` and `required: []`, carrying `path`, `edits`, `replace_all` and `files`; at the top level `path`, `edits` and `replace_all` are declared, `path` and `edits` are the host's own objects with one sentence added to each description, and `replace_all` is an optional boolean (single-file literal replace-all; refused beside `files`). and `files` is a compact array of `{}` items with `minItems: 1` and the short description. Item validation is the handler's: each item must be an object with a string `path` and a non-empty `edits` array whose entries are objects with string `oldText` and `newText`; a malformed item refuses the call before any file is touched, with `edit: "files" item 2 must be an object with a string "path".`, `edit: "files" item 2 must carry a non-empty "edits" array.`, or `edit: "files" item 2 edit 1 must be an object with string "oldText" and "newText".` **Nothing is composed at the root**, for the reason the `read` section gives. **The two forms are exclusive in the handler**: `path` + `edits`, or `files`, with `path` and `edits` beside `files` each refused by name. An empty `files` list is refused by the declared `minItems: 1` before the handler runs and by the handler itself. A call that carries `edits` without `path` is refused by this handler with `edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.`, which is this tool's own text rather than the host's missing-`path` message.
 
 ```ts
 type EditCall =
-  | { path: string; edits: Array<{ oldText: string; newText: string }> }
-  | { files: Array<{ path: string; edits: Array<{ oldText: string; newText: string }> }> };
+  | { path: string; edits: Array<{ oldText: string; newText: string }>; replace_all?: boolean }
+  | { files: Array<{ path: string; edits: Array<{ oldText: string; newText: string }>; replace_all?: boolean }> };
 ```
 
-Description (shipped): the host's own description, byte for byte — no sentence is appended; the non-atomic contract and the `files` form are advertised by the prompt metadata and the result notice below.
+Description (shipped): the host's own description with one appended sentence advertising `replace_all` for every literal occurrence of each edit in the named file. The non-atomic contract and the `files` form are advertised by the prompt metadata and the result notice below.
 
 Prompt metadata (shipped, S11): both fields are declared here. Snippet: "Edit with edit: `files` edits several files in one call". Guideline, one short bullet naming `edit`, with the host's own rules and the batch form kept:
 
 - Call edit directly with known oldText (unique match); several files: edit `files` (not atomic).
+- For known literal repeats use edit (not python/sed) with `replace_all: true` for every occurrence in the named file.
 
 The host's matcher also accepts a unique fuzzy match (a trailing space, for example), so the uniqueness wording is guidance and not a condition the tool enforces.
 

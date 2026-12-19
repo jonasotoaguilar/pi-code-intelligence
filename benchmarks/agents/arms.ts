@@ -237,6 +237,19 @@ export const PRODUCT_SEARCH: ArmDefinition = {
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
 
+/** Same as S, with native grep/find hidden from the selected tool set: one discovery entry point. */
+export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
+  id: "Q",
+  label: "product-search-only",
+  summary: "Package defaults with `search` as the only file-discovery tool: native grep/find not selected.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS.filter((name) => name !== "grep" && name !== "find"), "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
 /**
  * Arm AT: arm R's exact product surface (same-name replacement for grep/read/edit/bash, native
  * write/codemode, quiet-tools switch) with `features.autoTest` on. It exists to measure the
@@ -558,6 +571,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
     PRODUCT_SEARCH,
+    PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
   ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
@@ -568,7 +582,7 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
-  if (arm.id === PRODUCT_SEARCH.id) return {};
+  if (arm.id === PRODUCT_SEARCH.id || arm.id === PRODUCT_SEARCH_ONLY.id) return {};
 
   return {
     // The shipped layer has prompts off; the arm that measures it writes the layer explicitly.
