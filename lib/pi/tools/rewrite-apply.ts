@@ -56,7 +56,7 @@ import {
   readRegularFileBounded,
   writeRegularFileBounded,
 } from "./rewrite-file.ts";
-import { REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE } from "./rewrite-sample.ts";
+import { layoutRewriteMatches, REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE } from "./rewrite-sample.ts";
 
 const OPERATION_ABORTED = "Operation aborted";
 
@@ -298,8 +298,6 @@ async function preflightPlan(
 ): Promise<PreparedTarget[]> {
   const normalizedOld = normalizeToLF(plan.oldText);
   const normalizedNew = normalizeToLF(plan.newText);
-  let newLineFeedCount = 0;
-  for (let at = normalizedNew.indexOf("\n"); at !== -1; at = normalizedNew.indexOf("\n", at + 1)) newLineFeedCount += 1;
   const budget = createBoundedReadBudget({
     maxFiles: REWRITE_PREVIEW_MAX_SCANNED_FILES,
     maxBytes: REWRITE_PREVIEW_MAX_SCAN_BYTES,
@@ -331,10 +329,11 @@ async function preflightPlan(
     if (matches.length !== target.occurrences) {
       throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(matches.length)}`);
     }
-    // Worst case before materializing: every match's `\n`s may each grow by one CR character.
-    const worstCaseChars =
-      content.length - matches.length * normalizedOld.length + matches.length * (normalizedNew.length + newLineFeedCount);
-    if (worstCaseChars > REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE) {
+    // Same shared bound as preview: removed spans are true original spans (a CRLF-spanning
+    // match removes more than its normalized length); every match's `\n`s may each grow by
+    // one CR character in the worst case. Computed arithmetically, before materializing.
+    const layout = layoutRewriteMatches(content, matches, normalizedOld.length, normalizedNew);
+    if (layout.outputExceedsBound) {
       throw new Error(
         `rewrite apply: target "${target.path}" would exceed the ${String(REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE)}-character output bound; nothing was applied.`,
       );

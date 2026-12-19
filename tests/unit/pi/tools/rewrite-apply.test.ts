@@ -12,6 +12,8 @@ import {
   type RewriteFrozenPlan,
   type RewriteFrozenTarget,
 } from "../../../../lib/pi/tools/rewrite-apply.ts";
+import { createRewritePreviewTool, type RewritePreviewDetails } from "../../../../lib/pi/tools/rewrite.ts";
+import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
 /**
  * T2 apply slice (S1-S2, S4): the unregistered frozen-plan apply engine.
@@ -64,6 +66,25 @@ function planOf(
 
 function authorityFor(root: string, id = "ws-apply"): RewriteApplyAuthorization {
   return { workspace: { id, root: realpathSync(root) } };
+}
+
+type PreviewTool = ReturnType<typeof createRewritePreviewTool>;
+
+async function previewDetails(root: string, scope: string, oldText: string, newText: string): Promise<RewritePreviewDetails> {
+  const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+    status: "resolved",
+    workspace: { id: "ws-apply-bound", root: realpathSync(cwd) },
+  });
+  const tool = createRewritePreviewTool({ resolveWorkspace }) as unknown as PreviewTool;
+  const execute = tool.execute as unknown as (
+    id: string,
+    params: unknown,
+    signal: undefined,
+    onUpdate: undefined,
+    ctx: unknown,
+  ) => Promise<Record<string, unknown>>;
+  const result = await execute("call-1", { scope, oldText, newText }, undefined, undefined, { cwd: root });
+  return result["details"] as RewritePreviewDetails;
 }
 
 async function rejection(promise: Promise<unknown>): Promise<string> {
@@ -237,6 +258,34 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
     const result = await applyRewriteFrozenPlan(valid, authorityFor(root));
     assert.equal(result.edited, 1);
     assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo bar\n");
+  });
+
+  test("CRLF-spanning matches share one output bound: preview-eligible 1,048,576 chars applies exactly, and actual over-bound still refuses", async () => {
+    const root = scratchRoot();
+    const replacement = "x".repeat(32);
+    write(root, "src/crlf.txt", "a\r\n".repeat(32_768));
+
+    const preview = await previewDetails(root, "src/crlf.txt", "a\n", replacement);
+    assert.equal(preview.complete, true);
+    assert.equal(preview.targets.length, 1);
+    assert.equal(preview.targets[0]?.path, "src/crlf.txt");
+    assert.equal(preview.targets[0]?.occurrences, 32_768);
+    assert.equal(preview.targets[0]?.transformedLengthChars, 1_048_576);
+    assert.equal(preview.targets[0]?.outputExceedsBound, false);
+
+    const plan = planOf(root, [["src/crlf.txt", 32_768]], "a\n", replacement);
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root));
+    assert.equal(result.edited, 1);
+    assert.equal(bytesOf(root, "src/crlf.txt").equals(Buffer.from(replacement.repeat(32_768), "utf8")), true);
+
+    // One more match is genuinely over the bound (1,048,608 chars): preview flags it and apply refuses without writing.
+    write(root, "src/over.txt", "a\r\n".repeat(32_769));
+    const overPreview = await previewDetails(root, "src/over.txt", "a\n", replacement);
+    assert.equal(overPreview.targets[0]?.outputExceedsBound, true);
+    const overPlan = planOf(root, [["src/over.txt", 32_769]], "a\n", replacement);
+    const message = await rejection(applyRewriteFrozenPlan(overPlan, authorityFor(root)));
+    assert.match(message, /would exceed.*output bound/i, message);
+    assert.equal(bytesOf(root, "src/over.txt").toString("utf8"), "a\r\n".repeat(32_769));
   });
 
   test("an already-aborted signal refuses before any write", async () => {

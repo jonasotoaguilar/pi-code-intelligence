@@ -35,21 +35,32 @@ export interface ChangeSample {
 }
 
 /**
- * Builds the bounded before/after sample around the first change without materializing the
- * full transformed text. Occurrence offsets are in LF-normalized coordinates; the original
- * span and the line-ending-adapted replacement length of each match follow the same rules as
- * the shared splice in `literal-replacements.ts` (untouched segments keep their bytes, a
- * replacement's `\n`s take the ending of the line it lands on). The exact transformed length
- * and the worst-case guard are computed arithmetically over every match first; the sample
- * itself stops at the preview bound, slicing at most one oversized replacement.
+ * The one shared original-coordinate layout of a matched file: exact transformed length and
+ * worst-case output bound, plus the original-span and line-ending lookups both surfaces need.
  */
-export function buildChangeSample(
+export interface RewriteMatchLayout {
+  readonly transformedLengthChars: number;
+  readonly outputExceedsBound: boolean;
+  readonly originalStart: (match: number) => number;
+  readonly originalEnd: (match: number) => number;
+  readonly lineEndingAt: (offset: number) => string;
+}
+
+/**
+ * Lays matches out in original coordinates exactly once. Occurrence offsets are in
+ * LF-normalized coordinates; the original span and the line-ending-adapted replacement length
+ * of each match follow the same rules as the shared splice in `literal-replacements.ts`
+ * (untouched segments keep their bytes, a replacement's `\n`s take the ending of the line it
+ * lands on). The removed span is the true original span, so a CRLF-spanning match subtracts
+ * more than its normalized length. Both the preview sample and apply preflight use this one
+ * calculation, arithmetically over every match, without materializing the transformed text.
+ */
+export function layoutRewriteMatches(
   content: string,
-  bom: string,
   matches: readonly number[],
   normalizedOldLength: number,
   normalizedNew: string,
-): ChangeSample {
+): RewriteMatchLayout {
   const hasCr = content.includes("\r");
   const offsets = hasCr ? normalizedToOriginalOffsets(content) : undefined;
   const originalStart = (match: number): number => (offsets === undefined ? match : (offsets[match] ?? content.length));
@@ -105,6 +116,23 @@ export function buildChangeSample(
   const worstCaseOutputChars =
     content.length - removedSpanTotal + matches.length * (normalizedNew.length + newLineFeedCount);
   const outputExceedsBound = worstCaseOutputChars > REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE;
+  return { transformedLengthChars, outputExceedsBound, originalStart, originalEnd, lineEndingAt };
+}
+
+/**
+ * Builds the bounded before/after sample around the first change without materializing the
+ * full transformed text, rendering from the shared `layoutRewriteMatches` coordinates. The
+ * sample itself stops at the preview bound, slicing at most one oversized replacement.
+ */
+export function buildChangeSample(
+  content: string,
+  bom: string,
+  matches: readonly number[],
+  normalizedOldLength: number,
+  normalizedNew: string,
+): ChangeSample {
+  const layout = layoutRewriteMatches(content, matches, normalizedOldLength, normalizedNew);
+  const { originalStart, originalEnd, lineEndingAt, transformedLengthChars, outputExceedsBound } = layout;
 
   const firstOriginalStart = originalStart(matches[0] as number);
   const startOriginal = Math.max(0, firstOriginalStart - REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS);
