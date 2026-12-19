@@ -691,6 +691,38 @@ describe("search tool routing", () => {
     assert.equal((pronoun["details"] as Details).fallback, undefined);
   });
 
+  test("relation fallback skips prose words and keeps the named code anchor lexical-only", async () => {
+    await fixture.write("fallback-prose.txt", "we change into this subsystem\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const impact = await tool.execute(
+      "fallback-impact-we",
+      { query: "What breaks if we change refreshSession?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const impactText = textOf(impact);
+    assert.match(impactText, /^\[search: mode=impact\] fallback=text/m);
+    assert.match(impactText, /fell back to literal text search for "refreshSession"/);
+    assert.match(impactText, /lexical-only; not verified structural evidence/);
+    assert.match(impactText, /src\/session\.ts:\d+:.*refreshSession/);
+    assert.doesNotMatch(impactText, /fallback-prose\.txt/, "question words were not used as anchors");
+    assert.equal((impact["details"] as Details).fallback, "text");
+
+    const prose = await tool.execute(
+      "fallback-prose-prose",
+      { query: "Who calls into the session subsystem?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const proseText = textOf(prose);
+    assert.doesNotMatch(proseText, /fell back to literal text search for "into"/);
+    assert.doesNotMatch(proseText, /fallback-prose\.txt/, "unrelated prose is not treated as a code anchor");
+  });
+
   test("an unavailable index still falls back to the exact anchor a relation names", async () => {
     await fixture.write("fallback-anchor.txt", "see index.ts for details\nwho calls it?\nstringify(value)\nSession.refresh(input)\n");
     const structural = fakeStructural({

@@ -321,17 +321,32 @@ const ANCHOR_TOKEN = String.raw`[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A
 /** Words that fill the object slot of a relation but name nothing to look up (`who calls it?`). */
 const NON_ANCHOR_WORDS: ReadonlySet<string> = new Set([
   "a", "an", "the", "it", "its", "this", "that", "these", "those", "them", "they", "he", "she", "him", "her",
-  "changing", "modifying", "updating", "renaming",
+  "i", "we", "you", "us", "one", "someone", "something", "anyone", "anything", "all", "any", "some",
+  "into", "onto", "through", "thru", "across", "via", "from", "to", "by", "for", "of", "about", "with", "without",
+  "using", "use", "used", "uses", "within", "inside", "outside", "on", "in", "at", "as", "is", "are", "was", "were",
+  "be", "been", "being", "do", "does", "did", "done", "can", "could", "should", "would", "may", "might", "will", "shall", "must",
+  "change", "changes", "changing", "changed", "modify", "modifies", "modifying", "modified", "update", "updates",
+  "updating", "updated", "rename", "renames", "renaming", "renamed", "edit", "edits", "editing", "edited", "move",
+  "moves", "moving", "moved", "remove", "removes", "removing", "removed", "alter", "alters", "altering", "altered",
+  "add", "adds", "adding", "added", "create", "creates", "creating", "created", "include", "includes", "including", "included",
+  "function", "functions", "file", "files", "method", "methods", "caller", "callers", "call", "calls", "called", "calling",
+  "who", "what", "where", "which", "how", "why", "when", "if", "and", "or", "but", "not", "no", "only", "also", "just",
+  "then", "than", "more", "most", "less", "least", "directly", "indirectly", "automatically", "usually",
 ]);
-/** The object a relation question explicitly names: its syntactic anchor, never a guessed term. */
-const RELATION_ANCHOR_PATTERNS: readonly RegExp[] = [
-  new RegExp(String.raw`\b(?:who calls|who uses|who invokes)\s+(${ANCHOR_TOKEN})`, "i"),
-  new RegExp(String.raw`\bcallers?\s+of\s+(${ANCHOR_TOKEN})`, "i"),
-  new RegExp(String.raw`\b(?:list|find|all)\s+(?:the\s+)?callers?(?:\s+of)?\s+(${ANCHOR_TOKEN})`, "i"),
-  new RegExp(String.raw`\b(?:what breaks if(?:\s+i\s+change)?|breaks if(?:\s+i\s+change)?|impact(?:ed)?(?:\s+(?:of|by))?|affected\s+by)\s+(${ANCHOR_TOKEN})`, "i"),
-  new RegExp(String.raw`\b(?:how does execution flow through|execution\s+(?:flow\s+)?through|flows?\s+through|flowing\s+through|trace(?:s)?\s+through|reach(?:es)?\s+through)\s+(${ANCHOR_TOKEN})`, "i"),
-  new RegExp(String.raw`\b(?:related\s+(?:context\s+)?(?:to|for)|context\s+(?:of|for))\s+(${ANCHOR_TOKEN})`, "i"),
+/** Relation cues: the code anchor is the first non-prose token after the cue, never a guessed term. */
+const RELATION_CUES: readonly RegExp[] = [
+  /\b(?:who calls|who uses|who invokes)\b/i,
+  /\bcallers?\s+of\b/i,
+  /\b(?:list|find|all)\s+(?:the\s+)?callers?(?:\s+of)?\b/i,
+  /\b(?:what breaks if|breaks if|impact(?:ed)?(?:\s+(?:of|by))?|affected\s+by)\b/i,
+  /\b(?:how does execution flow through|execution\s+(?:flow\s+)?through|flows?\s+through|flowing\s+through|trace(?:s)?\s+through|reach(?:es)?\s+through)\b/i,
+  /\b(?:related\s+(?:context\s+)?(?:to|for)|context\s+(?:of|for))\b/i,
 ];
+const TOKEN_PATTERN = new RegExp(ANCHOR_TOKEN, "g");
+
+function eligibleAnchor(token: string): boolean {
+  return !NON_ANCHOR_WORDS.has(token.toLowerCase()) && !isPathTerm(token);
+}
 
 function isPathTerm(token: string): boolean {
   return resolveIntent(token).shape === "file-path";
@@ -357,10 +372,16 @@ function fallbackAnchorFor(value: string): string | undefined {
   if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
     return intent.terms[0];
   }
-  for (const pattern of RELATION_ANCHOR_PATTERNS) {
-    const token = pattern.exec(value)?.[1];
-    if (token !== undefined && !NON_ANCHOR_WORDS.has(token.toLowerCase()) && !isPathTerm(token)) {
-      return token;
+  for (const cue of RELATION_CUES) {
+    const match = cue.exec(value);
+    if (match === null) {
+      continue;
+    }
+    const tail = value.slice(match.index + match[0].length);
+    for (const token of tail.match(TOKEN_PATTERN) ?? []) {
+      if (eligibleAnchor(token)) {
+        return token;
+      }
     }
   }
   return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
