@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { Value } from "typebox/value";
@@ -11,6 +13,7 @@ import {
   registerSearchManyTool,
   type SearchManyToolDeps,
 } from "../../../../lib/pi/tools/search-many.ts";
+import { createSearchTool } from "../../../../lib/pi/tools/search.ts";
 import { createDeliveredFunctions } from "../../../../lib/context/delivered-functions.ts";
 import { createFixture, evidenceResult, fakeStructural, fakeTextual, refTo, sha256, type Fixture, type RecordingStructural } from "../../intelligence/support.ts";
 import type { Evidence } from "../../../../contracts/evidence.ts";
@@ -65,6 +68,8 @@ interface DepsOptions {
   noTextual?: boolean;
   allowedTools?: () => string[];
   delivered?: SearchManyToolDeps["delivered"];
+  now?: () => number;
+  budgets?: SearchManyToolDeps["budgets"];
 }
 
 function deps(options: DepsOptions = {}): SearchManyToolDeps {
@@ -80,8 +85,9 @@ function deps(options: DepsOptions = {}): SearchManyToolDeps {
     resolveWorkspace: async (cwd: string) => ({ status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } }),
     allowedTools: options.allowedTools ?? (() => ["read", "grep", "search"]),
     defaults: () => ({ role: "worker", modelProfile: "universal" }),
-    now: () => 0,
+    now: options.now ?? (() => 0),
     isNestedCall: () => true,
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
     ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
   };
 }
@@ -460,5 +466,110 @@ describe("search_many execution", () => {
     const outcome = await tool.execute("c8", { queries: [{ query: "refreshSession", scope: "src" }] }, undefined, undefined, toolContext());
     const s = outcome["structuredContent"] as ManyResult;
     assert.equal(s.queries[0]?.scope, "src");
+  });
+});
+
+describe("search_many path containment, glob parity and abort (verifier blockers)", () => {
+  test("scoped plain path through a symlink escaping the anchor is never found outside it", async () => {
+    await fixture.write("other.ts", "export function other(): void {}\n");
+    await symlink(join(fixture.root, "other.ts"), join(fixture.root, "src", "alias.ts"));
+    await symlink(join(fixture.root, "src", "session.ts"), join(fixture.root, "src", "inside-link.ts"));
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const scoped = await tool.execute("v1", { queries: [{ query: "alias.ts", scope: "src" }] }, undefined, undefined, toolContext());
+    const s = scoped["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "denied", JSON.stringify(s.queries[0]));
+    assert.deepEqual(s.queries[0]?.hits, [], "no hit names the outside target");
+    const unscoped = await tool.execute("v2", { queries: [{ query: "src/alias.ts" }, { query: "inside-link.ts", scope: "src" }] }, undefined, undefined, toolContext());
+    const u = unscoped["structuredContent"] as ManyResult;
+    assert.deepEqual(u.queries.map((q) => q.outcome), ["empty", "empty"], JSON.stringify(u.queries.map((q) => [q.outcome, q.hits.map((h) => String(h["path"]))])));
+    for (const q of u.queries) assert.equal(q.hits.some((h) => String(h["path"]).includes("other")), false);
+  });
+
+  test("directory listings skip symlink and ignored entries; ignored anchors list nothing", async () => {
+    await fixture.write("listing/real.ts", "export function real(): void {}\n");
+    await fixture.write("listing/.git/inner.ts", "export function inner(): void {}\n");
+    await fixture.write("listing/node_modules/pkg.ts", "export function pkg(): void {}\n");
+    await symlink(join(fixture.root, "other.ts"), join(fixture.root, "listing", "link.ts"));
+    await symlink(join(fixture.root, "src"), join(fixture.root, "listing", "outdir"));
+    await fixture.write(".git/inner.ts", "export function gitInner(): void {}\n");
+    await fixture.write("node_modules/pkg2.ts", "export function pkg2(): void {}\n");
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const listed = await tool.execute("v3", { queries: [{ query: "./listing" }] }, undefined, undefined, toolContext());
+    const l = listed["structuredContent"] as ManyResult;
+    assert.equal(l.queries[0]?.outcome, "found", JSON.stringify(l.queries[0]));
+    assert.deepEqual(l.queries[0]?.hits.map((h) => String(h["path"])), ["listing/real.ts"]);
+    const anchored = await tool.execute("v4", { queries: [
+      { query: "*.ts", scope: ".git" },
+      { query: "inner.ts", scope: ".git" },
+      { query: "pkg2.ts", scope: "node_modules" },
+      { query: "*.ts", scope: "node_modules" },
+    ] }, undefined, undefined, toolContext());
+    const a = anchored["structuredContent"] as ManyResult;
+    assert.deepEqual(a.queries.map((q) => q.outcome), ["empty", "empty", "empty", "empty"], JSON.stringify(a.queries.map((q) => [q.query, q.outcome, q.hits.length])));
+    const globbed = await tool.execute("v5", { queries: [{ query: ".git/**/*.ts" }, { query: "listing/.git/**/*.ts" }] }, undefined, undefined, toolContext());
+    const g = globbed["structuredContent"] as ManyResult;
+    assert.deepEqual(g.queries.map((q) => q.outcome), ["empty", "empty"], JSON.stringify(g.queries.map((q) => q.hits.map((h) => String(h["path"])) )));
+  });
+
+  test("glob semantics match direct search on the same fixture (*.ts nested, character classes)", async () => {
+    await fixture.write("src/a.ts", "export function aSym(): void {}\n");
+    await fixture.write("src/deep/parity.ts", "export function paritySym(): void {}\n");
+    await fixture.write("parity-root.ts", "export function parityRoot(): void {}\n");
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("v6", { queries: [{ query: "*.ts", scope: "src" }, { query: "src/[ab].ts" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    const scopedPaths = (s.queries[0]?.hits ?? []).map((h) => String(h["path"]));
+    assert.ok(scopedPaths.includes("src/a.ts"), scopedPaths.join(","));
+    assert.ok(scopedPaths.includes("src/deep/parity.ts"), scopedPaths.join(","));
+    assert.ok(scopedPaths.includes("src/session.ts"), scopedPaths.join(","));
+    assert.deepEqual((s.queries[1]?.hits ?? []).map((h) => String(h["path"])), ["src/a.ts"], JSON.stringify(s.queries[1]));
+    // Direct search on the same fixture answers the same two patterns (parity oracle).
+    const direct = createSearchTool(deps()) as unknown as Tool;
+    const d1 = await direct.execute("vd1", { query: "*.ts", scope: "src" }, undefined, undefined, toolContext());
+    const d1Text = textOf(d1);
+    assert.match(d1Text, /(^|\n)a\.ts(\n|:|$)/, d1Text);
+    assert.match(d1Text, /deep\/parity\.ts/, d1Text);
+    const d2 = await direct.execute("vd2", { query: "src/[ab].ts" }, undefined, undefined, toolContext());
+    assert.match(textOf(d2), /src\/a\.ts/, textOf(d2));
+  });
+
+  test("pre-aborted plain-file and glob calls are cancelled with no hits", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await tool.execute("v7", { queries: [{ query: "src/session.ts" }, { query: "src/**/*.ts" }] }, controller.signal, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["cancelled", "cancelled"], JSON.stringify(s.queries.map((q) => q.outcome)));
+    for (const q of s.queries) assert.deepEqual(q.hits, []);
+  });
+
+  test("abort raised during the glob walk cancels instead of returning found", async () => {
+    await fixture.write("timer/only.ts", "export function onlySym(): void {}\n");
+    const controller = new AbortController();
+    let calls = 0;
+    const now = (): number => {
+      calls += 1;
+      if (calls === 4) controller.abort();
+      return 0;
+    };
+    const tool = createSearchManyTool(deps({ now })) as unknown as Tool;
+    const outcome = await tool.execute("v8", { queries: [{ query: "*.ts", scope: "timer" }] }, controller.signal, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "cancelled", JSON.stringify(s.queries[0]));
+    assert.deepEqual(s.queries[0]?.hits, []);
+  });
+
+  test("deadline expiry after the final directory read times out instead of returning found", async () => {
+    await fixture.write("timer2/only.ts", "export function onlySym2(): void {}\n");
+    let calls = 0;
+    const now = (): number => {
+      calls += 1;
+      return calls >= 5 ? 100_000 : 0;
+    };
+    const tool = createSearchManyTool(deps({ now, budgets: { deadlineMs: 1_000 } })) as unknown as Tool;
+    const outcome = await tool.execute("v9", { queries: [{ query: "*.ts", scope: "timer2" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "timeout", JSON.stringify(s.queries[0]));
+    assert.deepEqual(s.queries[0]?.hits, []);
   });
 });

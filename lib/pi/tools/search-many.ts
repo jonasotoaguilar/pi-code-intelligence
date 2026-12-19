@@ -243,14 +243,57 @@ function capHits(
 }
 
 function segmentMatches(patternSegment: string, value: string): boolean {
-  const source = patternSegment
-    .replace(/[.*+?^${}()|[\]\\]/g, (ch) => (ch === "*" ? "[^/]*" : ch === "?" ? "[^/]" : `\\${ch}`));
+  let source = "";
+  for (let i = 0; i < patternSegment.length; i += 1) {
+    const ch = patternSegment[i]!;
+    if (ch === "*") {
+      source += "[^/]*";
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if (ch === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (patternSegment[j] === "!" || patternSegment[j] === "^") {
+        negated = true;
+        j += 1;
+      }
+      let cls = "";
+      let closed = false;
+      while (j < patternSegment.length) {
+        const c = patternSegment[j]!;
+        if (c === "]" && cls.length > 0) {
+          closed = true;
+          break;
+        }
+        cls += c === "\\" ? "\\\\" : c;
+        j += 1;
+      }
+      if (!closed || cls.length === 0) {
+        source += "\\[";
+      } else {
+        source += `[${negated ? "^" : ""}${cls}]`;
+        i = j;
+      }
+    } else if (/[.+^${}()|\\]/.test(ch)) {
+      source += `\\${ch}`;
+    } else {
+      source += ch;
+    }
+  }
   return new RegExp(`^${source}$`).test(value);
 }
 
-/** Segment-wise glob match: `**` spans any number of whole segments, `*`/`?` stay inside one. */
+/**
+ * Glob match with direct `search` (host find) parity for the shapes it accepts: a pattern with
+ * no slash matches the basename at any depth, otherwise `**` spans any number of whole
+ * segments and `*`/`?`/character classes stay inside one segment.
+ */
 function globMatches(pattern: string, value: string): boolean {
-  const wanted = pattern.replace(/^\.\//, "").split("/");
+  const normalized = pattern.replace(/^\.\//, "");
+  if (!normalized.includes("/")) {
+    return segmentMatches(normalized, value.slice(value.lastIndexOf("/") + 1));
+  }
+  const wanted = normalized.split("/");
   const actual = value.split("/");
   const matchFrom = (pi: number, si: number): boolean => {
     if (pi === wanted.length) {
@@ -329,11 +372,25 @@ async function textQueryResult(
       message: "no textual provider is composed; literal text search is unavailable in this batch — use direct `search` for this query, then `read` for the needed ranges",
     };
   }
+  if (facts.ctx.signal.aborted) {
+    return {
+      ...base, outcome: "cancelled", hits: [], omittedHits: 0,
+      coverage: textualCoverage(facts, "cancelled", "cancelled", [], [], "unknown"),
+      message: "cancelled",
+    };
+  }
   const outcome: EvidenceOutcome = await textual.search(facts.ctx, {
     pattern: literalSearchTerm(facts.query),
     mode: "literal",
     ...(facts.scopePath === undefined ? {} : { paths: [facts.scopePath] }),
   });
+  if (facts.ctx.signal.aborted) {
+    return {
+      ...base, outcome: "cancelled", hits: [], omittedHits: 0,
+      coverage: textualCoverage(facts, "cancelled", "cancelled", [], [], "unknown"),
+      message: "cancelled",
+    };
+  }
   switch (outcome.status) {
     case "ok":
     case "partial":
@@ -479,10 +536,31 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
     coverage: emptyCoverage(facts.deadlineMs, [`path-walk-${reason}`]),
     message: reason === "cancelled" ? "cancelled" : `the ${String(facts.deadlineMs)} ms budget was spent during the path walk`,
   });
+  const initialStop = stopReason();
+  if (initialStop !== undefined) return stopped(initialStop);
+  // An explicitly scoped anchor inside an ignored directory lists nothing: the walk never
+  // descends `.git`/`node_modules`, and naming one as the anchor does not change that.
+  const anchorWorkspaceRelative = relative(facts.workspace.root, anchor).split("\\").join("/");
+  if (anchorWorkspaceRelative.split("/").some((segment) => PATH_WALK_IGNORED_DIRS.has(segment))) {
+    return {
+      ...base, outcome: "empty", hits: [], omittedHits: 0,
+      coverage: pathCoverage(facts, false, ["path-walk:skipped .git/node_modules directories"], false),
+      message: "no matching evidence was found within the requested scope and coverage",
+    };
+  }
   if (!hasGlobChars(pattern)) {
     const target = pattern === "." ? anchor : join(anchor, pattern);
     const workspaceRelative = relative(facts.workspace.root, target).split("\\").join("/");
-    const guarded = await resolveReadablePath(facts.authorizedScope, facts.workspace, workspaceRelative === "" ? "." : workspaceRelative);
+    if (workspaceRelative.split("/").some((segment) => PATH_WALK_IGNORED_DIRS.has(segment))) {
+      return {
+        ...base, outcome: "empty", hits: [], omittedHits: 0,
+        coverage: pathCoverage(facts, false, ["path-walk:skipped .git/node_modules directories"], false),
+        message: "no matching evidence was found within the requested scope and coverage",
+      };
+    }
+    // Containment is judged against the selected anchor, not the whole workspace: a symlink
+    // inside the scope that resolves outside it is denied instead of followed.
+    const guarded = await resolveReadablePath({ ...facts.authorizedScope, readRoots: [anchor] }, facts.workspace, workspaceRelative === "" ? "." : workspaceRelative);
     if (guarded.status === "denied") {
       return {
         ...base, outcome: "denied", hits: [], omittedHits: 0,
@@ -490,12 +568,21 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
         message: `path query "${facts.query}" is not readable (${guarded.detail})`,
       };
     }
-    const info = await lstat(guarded.realPath).catch(() => undefined);
-    if (info === undefined || info.isSymbolicLink()) {
+    const afterGuard = stopReason();
+    if (afterGuard !== undefined) return stopped(afterGuard);
+    // Lstat the link itself (never the resolved target): a symlinked final component is not
+    // followed, whatever it points at.
+    const info = await lstat(target).catch(() => undefined);
+    if (info === undefined) {
       return { ...base, outcome: "empty", hits: [], omittedHits: 0, coverage: pathCoverage(facts, false, limits, false), message: "no matching evidence was found within the requested scope and coverage" };
     }
+    if (info.isSymbolicLink()) {
+      return { ...base, outcome: "empty", hits: [], omittedHits: 0, coverage: pathCoverage(facts, false, ["path-walk:symlink-skipped"], false), message: "no matching evidence was found within the requested scope and coverage" };
+    }
+    const afterStat = stopReason();
+    if (afterStat !== undefined) return stopped(afterStat);
     if (info.isFile()) {
-      const capped = capHits([pathHit(facts.workspace.root, guarded.realPath)], pathCoverage(facts, true, limits, false));
+      const capped = capHits([pathHit(facts.workspace.root, target)], pathCoverage(facts, true, limits, false));
       return { ...base, outcome: "found", hits: capped.hits, omittedHits: capped.omittedHits, coverage: capped.coverage };
     }
     if (!info.isDirectory()) {
@@ -503,18 +590,38 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
     }
     const stop = stopReason();
     if (stop !== undefined) return stopped(stop);
-    const entries = await readdir(guarded.realPath).catch(() => undefined);
-    if (entries === undefined) {
+    const dirEntries = await readdir(target, { withFileTypes: true }).catch(() => undefined);
+    if (dirEntries === undefined) {
       return {
         ...base, outcome: "error", hits: [], omittedHits: 0,
         coverage: emptyCoverage(facts.deadlineMs, ["path-list-unreadable"]),
         message: `path query "${facts.query}" could not be listed`,
       };
     }
-    entries.sort();
-    const listed = entries.slice(0, PATH_LIST_LIMIT).map((name) => pathHit(facts.workspace.root, join(guarded.realPath, name)));
-    if (entries.length > PATH_LIST_LIMIT) limits.push(`path-list-limit:${PATH_LIST_LIMIT}`);
-    const capped = capHits(listed, pathCoverage(facts, listed.length > 0, limits, entries.length > PATH_LIST_LIMIT));
+    const afterRead = stopReason();
+    if (afterRead !== undefined) return stopped(afterRead);
+    dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    let symlinkSkipped = false;
+    let ignoredSkipped = false;
+    const names: string[] = [];
+    for (const entry of dirEntries) {
+      if (entry.isSymbolicLink()) {
+        symlinkSkipped = true;
+        continue;
+      }
+      if (PATH_WALK_IGNORED_DIRS.has(entry.name)) {
+        ignoredSkipped = true;
+        continue;
+      }
+      names.push(entry.name);
+    }
+    if (symlinkSkipped) limits.push("path-walk:symlink-skipped");
+    if (ignoredSkipped) limits.push("path-walk:skipped .git/node_modules directories");
+    const listed = names.slice(0, PATH_LIST_LIMIT).map((name) => pathHit(facts.workspace.root, join(target, name)));
+    if (names.length > PATH_LIST_LIMIT) limits.push(`path-list-limit:${PATH_LIST_LIMIT}`);
+    const capped = capHits(listed, pathCoverage(facts, listed.length > 0, limits, names.length > PATH_LIST_LIMIT));
+    const beforeReturn = stopReason();
+    if (beforeReturn !== undefined) return stopped(beforeReturn);
     return {
       ...base,
       outcome: capped.hits.length > 0 ? "found" : "empty",
@@ -545,6 +652,8 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
       limits.push(`path-walk-unreadable:${relative(facts.workspace.root, current).split("\\").join("/")}`);
       continue;
     }
+    const afterRead = stopReason();
+    if (afterRead !== undefined) return stopped(afterRead);
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       scanned += 1;
@@ -584,6 +693,8 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
   if (ignoredSkipped) {
     limits.push("path-walk:skipped .git/node_modules directories");
   }
+  const beforeReturn = stopReason();
+  if (beforeReturn !== undefined) return stopped(beforeReturn);
   matches.sort();
   if (matches.length > PATH_LIST_LIMIT) {
     matches.length = PATH_LIST_LIMIT;
