@@ -1013,4 +1013,30 @@ describe("rewrite tool: huge AST replacements stay bounded (verifier blocker 2)"
     );
     assert.equal(textOf(root, "src/big.ts"), content);
   });
+
+  test("one match rendering a hundred million chars still previews a bounded 1024-char sample and no plan", async () => {
+    const root = scratchRoot();
+    const capture = "a".repeat(50_000);
+    const content = `log("${capture}");\n`;
+    write(root, "src/one.ts", content);
+    const replacement = "$A,".repeat(1_999) + "$A";
+    const handle = harness(root);
+    const preview = structured(
+      await execute(handle, { scope: "src/one.ts", pattern: "log($A)", replacement }, root),
+    );
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected a preview");
+    const target = preview.targets[0];
+    assert.ok(target !== undefined);
+    assert.equal(target.occurrences, 1);
+    assert.equal(target.outputExceedsBound, true);
+    assert.equal(preview.planRef, undefined);
+    assert.equal(target.afterPreview.length, 1_024);
+    // The capture is the whole string node, quotes included, so the sample starts with a quote.
+    assert.equal(target.afterPreview, `"${"a".repeat(1_023)}`);
+    const renderedLength = 2_000 * 50_002 + 1_999;
+    const matchLength = `log("${capture}")`.length;
+    assert.equal(target.transformedLengthChars, content.length - matchLength + renderedLength);
+    assert.equal(textOf(root, "src/one.ts"), content);
+  });
 });

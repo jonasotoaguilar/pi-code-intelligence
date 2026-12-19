@@ -619,3 +619,33 @@ describe("rewrite preview: syntax-aware form (T3, S2-S3)", () => {
     assert.equal(small.targets[0]?.outputExceedsBound, false);
   });
 });
+
+describe("rewrite AST matcher: sample retention stays bounded for one huge span (verifier B2 residual)", () => {
+  test("findAstSpans retains only a <=1024-char sample prefix when one replacement renders far over the bound", async () => {
+    const { compileAstPatternForGrammar, findAstSpans, loadDefaultAstGrepBackend, replacementRefsForGrammar } =
+      await import("../../../../lib/pi/tools/rewrite-ast.ts");
+    const backend = await loadDefaultAstGrepBackend();
+    assert.ok(backend !== null, "the installed backend must load for this probe");
+    const source = `log("${"a".repeat(5_000)}");\n`;
+    const replacement = "$A,".repeat(1_999) + "$A";
+    const config = compileAstPatternForGrammar(backend, "TypeScript", "log($A)");
+    const refs = replacementRefsForGrammar(backend, "TypeScript", replacement);
+    const scan = findAstSpans({
+      backend,
+      grammar: "TypeScript",
+      patternConfig: config,
+      replacement,
+      replacementRefs: refs,
+      normalizedSource: source,
+      pathLabel: "src/big.ts",
+    });
+    assert.equal(scan.occurrences, 1);
+    assert.equal(scan.planSpans, undefined);
+    // The capture is the whole string node (quotes included): 5002 chars, rendered 2000 times.
+    assert.equal(scan.spanShapes[0]?.renderedLength, 2_000 * 5_002 + 1_999);
+    assert.equal(scan.sampleSpans.length, 1);
+    const sampleReplacement = scan.sampleSpans[0]?.replacement ?? "";
+    assert.ok(sampleReplacement.length <= 1_024, `sample prefix bounded, got ${String(sampleReplacement.length)}`);
+    assert.equal(sampleReplacement, `"${"a".repeat(1_023)}`);
+  });
+});

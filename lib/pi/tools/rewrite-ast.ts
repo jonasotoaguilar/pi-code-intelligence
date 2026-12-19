@@ -415,6 +415,55 @@ function renderReplacement(
   return rendered;
 }
 
+/**
+ * Renders only the first `maxChars` characters of a replacement, streaming template segments
+ * and capture slices under the cap — neither the full template render nor any single capture
+ * slice is materialized beyond it. This is the sole rendering the bounded preview sample
+ * needs: the sample builder only ever consumes a prefix of each replacement, and line-ending
+ * adaptation downstream (LF → CRLF/CR) never pulls characters from beyond a rendered prefix
+ * of the same length into the window. Missing-capture refusal matches `renderReplacement`.
+ */
+function renderReplacementPrefix(
+  match: AstNodeLike,
+  normalizedSource: string,
+  replacement: string,
+  refs: readonly AstCaptureRef[],
+  pathLabel: string,
+  maxChars: number,
+): string {
+  let rendered = "";
+  let position = 0;
+  const appendSlice = (text: string, start: number, end: number): void => {
+    const remaining = maxChars - rendered.length;
+    if (remaining <= 0) return;
+    rendered += text.slice(start, Math.min(end, start + remaining));
+  };
+  for (const ref of refs) {
+    appendSlice(replacement, position, ref.start);
+    if (rendered.length >= maxChars) break;
+    if (ref.kind === "single") {
+      const capture = match.getMatch(ref.name);
+      if (capture === null) {
+        throw new Error(
+          `rewrite: replacement capture $${ref.name} was not bound by a match in "${pathLabel}"; refusing rather than guessing.`,
+        );
+      }
+      const range = capture.range();
+      appendSlice(normalizedSource, range.start.index, range.end.index);
+    } else {
+      const captures = match.getMultipleMatches(ref.name);
+      if (captures.length > 0) {
+        const first = captures[0] as AstNodeLike;
+        const last = captures[captures.length - 1] as AstNodeLike;
+        appendSlice(normalizedSource, first.range().start.index, last.range().end.index);
+      }
+    }
+    position = ref.end;
+  }
+  if (rendered.length < maxChars) appendSlice(replacement, position, replacement.length);
+  return rendered;
+}
+
 export interface AstSpanFindInput {
   readonly backend: AstGrepBackend;
   readonly grammar: AstGrammarId;
@@ -432,7 +481,8 @@ export interface AstSpanFindInput {
  * while their total stays within the output bound — `undefined` once over it (the target
  * then has no issuable plan, and no rendered text is retained beyond that point).
  * `sampleSpans` retains the bounded prefix of kept spans the anchored preview sample can
- * reach. `spanShapes` carries every occurrence arithmetically (positions + rendered
+ * reach, each replacement cut to a preview-budget prefix rendered under the cap (never a
+ * full huge render). `spanShapes` carries every occurrence arithmetically (positions + rendered
  * length/line-feed count) so exact transformed-length and bound figures survive dropping
  * the rendered strings. Memory stays bounded by the output bound plus one rendered span.
  */
@@ -584,8 +634,23 @@ export function findAstSpans(input: AstSpanFindInput): AstScanResult {
       }
     }
     if (sampleLowerBound < REWRITE_PREVIEW_MAX_PREVIEW_CHARS) {
-      rendered ??= renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
-      sampleSpans.push({ start: entry.start, end: entry.end, replacement: rendered });
+      // The sample consumes only a bounded prefix of each replacement, so render exactly
+      // that prefix — streaming slices under the cap — instead of materializing a possibly
+      // huge full replacement (one capture repeated by a long template) just to slice it
+      // in the sample builder. An already-built string (equal-length comparison, or a
+      // within-bound plan span) is likewise cut to the same prefix.
+      const sampleReplacement =
+        rendered !== undefined
+          ? rendered.slice(0, REWRITE_PREVIEW_MAX_PREVIEW_CHARS)
+          : renderReplacementPrefix(
+              entry.node,
+              normalizedSource,
+              replacement,
+              replacementRefs,
+              pathLabel,
+              REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
+            );
+      sampleSpans.push({ start: entry.start, end: entry.end, replacement: sampleReplacement });
       sampleLowerBound += gap + metrics.length;
     }
   }
