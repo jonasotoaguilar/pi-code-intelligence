@@ -485,6 +485,15 @@ describe("search_many path containment, glob parity and abort (verifier blockers
     for (const q of u.queries) assert.equal(q.hits.some((h) => String(h["path"]).includes("other")), false);
   });
 
+  test("in-root symlink is hit-free under both relative and absolute spellings", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("v1abs", { queries: [{ query: "src/alias.ts" }, { query: join(fixture.root, "src/alias.ts") }, { query: join(fixture.root, "src/session.ts") }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["empty", "empty", "found"], JSON.stringify(s.queries.map((q) => [q.query, q.outcome, q.hits.map((h) => String(h["path"]))])));
+    assert.deepEqual(s.queries.map((q) => q.hits), [[], [], s.queries[2]!.hits], "both symlink spellings are hit-free");
+    assert.equal(s.queries[2]?.hits[0]?.["path"], "src/session.ts", "valid absolute file path still found");
+  });
+
   test("directory listings skip symlink and ignored entries; ignored anchors list nothing", async () => {
     await fixture.write("listing/real.ts", "export function real(): void {}\n");
     await fixture.write("listing/.git/inner.ts", "export function inner(): void {}\n");

@@ -17,7 +17,7 @@
  */
 
 import { lstat, readdir } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import Type, { type Static } from "typebox";
@@ -571,8 +571,11 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
     const afterGuard = stopReason();
     if (afterGuard !== undefined) return stopped(afterGuard);
     // Lstat the link itself (never the resolved target): a symlinked final component is not
-    // followed, whatever it points at.
-    const info = await lstat(target).catch(() => undefined);
+    // followed, whatever it points at. An accepted absolute spelling is canonicalized by the
+    // shared validator to the resolved destination, so lstat the requested lexical path
+    // (final symlink unresolved) instead of the canonical target.
+    const statTarget = isAbsolute(facts.query) ? resolve(facts.query) : target;
+    const info = await lstat(statTarget).catch(() => undefined);
     if (info === undefined) {
       return { ...base, outcome: "empty", hits: [], omittedHits: 0, coverage: pathCoverage(facts, false, limits, false), message: "no matching evidence was found within the requested scope and coverage" };
     }
