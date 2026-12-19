@@ -53,6 +53,19 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
 export const STRUCTURAL_PROVIDER_NAME = "codegraph";
 export const TEXTUAL_PROVIDER_NAME = "ripgrep";
 
+/**
+ * A query that asks for callers across re-exports (or transitive callers) names a set the one
+ * bounded direct `relationships` round cannot prove: the provider reports direct callers of the
+ * definition, and joining re-exported bindings to call sites would fabricate edges. Both halves
+ * are required, so an ordinary "who calls X?" or a re-export-only question keeps its contract.
+ */
+const RE_EXPORT_DEMAND = /\b(?:re-?export(?:s|ed|ing)?|transitive(?:ly)?)\b/i;
+const CALLER_DEMAND = /\b(?:callers?|calls?|called|imports?|importers?|invokes?)\b/i;
+
+function asksForTransitiveCallers(query: string): boolean {
+  return RE_EXPORT_DEMAND.test(query) && CALLER_DEMAND.test(query);
+}
+
 export interface ExploreRetrievalDeps {
   readonly structural?: StructuralProvider;
   readonly textual?: TextSearchProvider;
@@ -1116,6 +1129,28 @@ export async function retrieveExploration(
       if (stop) {
         break;
       }
+    }
+
+    // A transitive re-export caller demand is reported beside the exact direct evidence instead
+    // of being claimed complete: the gap names the unproven portion and what to check, without
+    // accusing the returned evidence of missing known data. Only a result that would otherwise
+    // claim completeness gets the note, so an already-partial answer is not restated.
+    if (
+      intent.shape !== "literal" &&
+      asksForTransitiveCallers(request.query) &&
+      state.limits.length === 0 &&
+      state.unresolved.length === 0 &&
+      state.stale.length === 0 &&
+      !state.truncated
+    ) {
+      const symbol =
+        groups.find((group) => group.group === "primary")?.items[0]?.symbol ??
+        structuralLookupTerms(intent)[0];
+      state.limits.push(
+        symbol === undefined
+          ? "direct-callers-only; check re-exported bindings for transitive callers"
+          : `direct-callers-only:${symbol}; check re-exported bindings for transitive callers`,
+      );
     }
 
     const result = baseResult(
