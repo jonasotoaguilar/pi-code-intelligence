@@ -31,7 +31,8 @@
  *
  * Coverage honesty: deliberate policy exclusions (symlink, sensitive, ignored) are named in
  * `ineligible` and do not by themselves make the preview incomplete. Eligible entries that
- * could not be inspected (unreadable, too-large, invalid UTF-8, unsupported, multiply linked)
+ * could not be inspected (unreadable, too-large, invalid UTF-8, unsupported, multiply linked,
+ * or carrying a non-portable unsupported-path spelling)
  * and exhausted caps set `coverageIncomplete` and make `complete` false, so absence from
  * `targets` is never conflated with "no match".
  */
@@ -97,6 +98,18 @@ export const REWRITE_OLD_EMPTY_MESSAGE = "rewrite: oldText must not be empty; no
 
 export const REWRITE_IDENTICAL_MESSAGE =
   "rewrite: oldText and newText are identical after line-ending normalization; nothing was scanned.";
+
+export const REWRITE_UNPAIRED_SURROGATE_MESSAGE =
+  "rewrite: oldText and newText must not contain unpaired UTF-16 surrogates; nothing was scanned.";
+
+/**
+ * True when a repo-relative path (or one of its names) has no single portable canonical
+ * spelling: a `\\` that is a separator on Windows, or a `:` that introduces a Windows drive
+ * or alternate-stream spelling. Such a name is refused by both preview and apply.
+ */
+export function hasUnsupportedPathSpelling(path: string): boolean {
+  return path.includes("\\") || path.includes(":");
+}
 
 export function rewriteReplacementTooLargeMessage(bytes: number): string {
   return (
@@ -173,6 +186,7 @@ export type RewriteIneligibleReason =
   | "too-large"
   | "invalid-utf8"
   | "unsupported-entry"
+  | "unsupported-path"
   | "unreadable";
 
 /** Reasons that are deliberate policy (`complete` may stay true) versus failed inspection. */
@@ -181,6 +195,7 @@ const COVERAGE_INCOMPLETE_REASONS: ReadonlySet<RewriteIneligibleReason> = new Se
   "too-large",
   "invalid-utf8",
   "unsupported-entry",
+  "unsupported-path",
   "unreadable",
 ]);
 
@@ -243,12 +258,14 @@ function scopeSegments(scope: string): string[] | undefined {
 }
 
 function dirIneligibleReason(name: string): RewriteIneligibleReason | undefined {
+  if (hasUnsupportedPathSpelling(name)) return "unsupported-path";
   if (isSensitiveFile(name)) return "sensitive";
   if (isIgnoredDirectory(name) || isIgnoredFile(name)) return "ignored";
   return undefined;
 }
 
 function fileIneligibleReason(name: string): RewriteIneligibleReason | undefined {
+  if (hasUnsupportedPathSpelling(name)) return "unsupported-path";
   if (isSensitiveFile(name)) return "sensitive";
   if (isIgnoredFile(name)) return "ignored";
   return undefined;
@@ -412,6 +429,10 @@ async function walk(state: PreviewState, absoluteDir: string, repoDir: string): 
       markIneligible(state, repoPath, "symlink");
       continue;
     }
+    if (hasUnsupportedPathSpelling(entry.name)) {
+      markIneligible(state, repoPath, "unsupported-path");
+      continue;
+    }
     if (entry.directory) {
       const reason = dirIneligibleReason(entry.name);
       if (reason !== undefined) {
@@ -485,6 +506,9 @@ export function createRewritePreviewTool(
     }
     if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
       throw new Error(REWRITE_OLD_TEXT_TYPE_MESSAGE);
+    }
+    if (!params.oldText.isWellFormed() || !params.newText.isWellFormed()) {
+      throw new Error(REWRITE_UNPAIRED_SURROGATE_MESSAGE);
     }
     const segments = scopeSegments(scope);
     if (segments === undefined) {
@@ -590,7 +614,7 @@ export function createRewritePreviewTool(
       ...(state.eligibleIncomplete
         ? {
             incompleteReason:
-              "some eligible entries could not be inspected (unreadable, too-large, invalid UTF-8, unsupported or multiply linked); " +
+              "some eligible entries could not be inspected (unreadable, too-large, invalid UTF-8, unsupported, unsupported-path or multiply linked); " +
               "absence from the targets is not proof of no match — see the ineligible entries.",
           }
         : {}),

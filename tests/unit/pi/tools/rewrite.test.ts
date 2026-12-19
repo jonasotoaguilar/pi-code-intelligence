@@ -401,6 +401,49 @@ describe("rewrite preview: an explicit scope names its targets and writes nothin
     }
   });
 
+  test("a name with a separator-ambiguous or drive/stream spelling is one explicit unsupported-path state, never a target, and the preview is not complete", async () => {
+    const root = scratchRoot();
+    // Benign synthetic names: on POSIX these are single directory entries, but `\\` is a
+    // separator on Windows and `:` introduces a drive or alternate-stream spelling, so the
+    // backslash/colon spelling has no single portable repo-relative canonical form.
+    write(root, "src/win\\name.txt", "foo backslash\n");
+    write(root, "src/stream:name.txt", "foo colon\n");
+    write(root, "src/keep.txt", "foo keep\n");
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const details = detailsOf(result);
+
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/keep.txt"]);
+    const reasons = new Map(details.ineligible.map((entry) => [entry.path, entry.reason]));
+    assert.equal(reasons.get("src/win\\name.txt"), "unsupported-path");
+    assert.equal(reasons.get("src/stream:name.txt"), "unsupported-path");
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+    assert.equal(readFileSync(join(root, "src/win\\name.txt"), "utf8"), "foo backslash\n");
+    assert.equal(readFileSync(join(root, "src/stream:name.txt"), "utf8"), "foo colon\n");
+  });
+
+  test("unpaired UTF-16 surrogates in oldText or newText are refused before any scan; valid paired Unicode still previews", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo \u{1F642}\n");
+    const tool = harness(root);
+    for (const params of [
+      { scope: "src", oldText: "foo", newText: "\uD800" },
+      { scope: "src", oldText: "foo", newText: "bar\uDC00" },
+      { scope: "src", oldText: "\uD800", newText: "bar" },
+      { scope: "src", oldText: "\uDC00foo", newText: "bar" },
+    ] as RewritePreviewInput[]) {
+      const message = await rejection(tool, params, root);
+      assert.match(message, /surrogate/i, message);
+      assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "foo \u{1F642}\n");
+    }
+    // A valid surrogate pair (U+1F642) is genuine Unicode and previews normally.
+    const details = detailsOf(await call(tool, { scope: "src", oldText: "\u{1F642}", newText: "bar" }, root));
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/a.txt"]);
+    assert.equal(details.targets[0]?.afterPreview, "foo bar\n");
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "foo \u{1F642}\n");
+  });
+
   test("directory enumeration beyond the entry bound caps the preview instead of collecting the whole directory", async () => {
     const root = scratchRoot();
     for (let index = 0; index < 1_005; index += 1) {
