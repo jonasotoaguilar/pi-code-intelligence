@@ -30,6 +30,20 @@ Two names recur below. *Documentation and configuration retrieval* (E-12..E-15) 
 3. Verify the package locally with `npm run typecheck`, `npm test`, `npm run check:boundaries` and `npm run smoke:pack`; `npm run test:integration` adds the real-host cases and skips the ones whose host is absent.
 4. Continue with the next unblocked plan item. Paid benchmarks stay opt-in.
 
+## Which tool fits the next step?
+
+| Need | Use | Stop when |
+|---|---|---|
+| Locate exact text or files | `search` with quoted text or a bounded glob, optionally with `scope` | The hit or path is known. Use `read` for just the needed ranges; batch independent ranges. |
+| Locate a definition or understand a relation | `search` with a bare identifier or the whole relation question | The verified evidence answers the question. Lexical fallback is not a call graph; direct callers are not proof of re-export closure. |
+| Apply already-known changes | `edit` for exact replacements, `replace_all` for repeated literal replacements, `write` for complete file contents | The intended bytes are present. Use native sibling calls or a Codemode batch when available; order same-file mutations. |
+| Get the next behavior result | `bash` for the project's focused test, build or Git command | The required check has a known outcome. In TDD, observe RED before the implementation batch, then GREEN. |
+
+The [scripted Pi integration](tests/integration/compat/workflow-tools.test.ts) verifies a glob, a
+bounded batched read, one Codemode call grouping test writes and the focused RED check, and a second
+grouping implementation changes and GREEN. It proves data and behavior on that fixture, not adoption,
+latency, or savings. Shell commands remain available; no shell syntax is prohibited by this guidance.
+
 ## How this package is documented
 
 This package follows specification-driven development: product requirements (what/why), technical design (how), executable work plan (what to implement and verify), evidence (why a decision is plausible). Requirement IDs link artifacts. The plan is intentionally not a claim that the proposed APIs work on the user's installed version.
