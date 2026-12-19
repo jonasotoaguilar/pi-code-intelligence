@@ -1116,11 +1116,21 @@ function skipQuotedLiteral(text: string, start: number, quote: string): number {
   return -1;
 }
 
-/** End index just past a C++ raw string at `start` (`R"delim(...)delim"`), or -1. */
-function skipRawStringLiteral(text: string, start: number): number {
-  const open = text.indexOf("(", start + 2);
-  if (open === -1 || open - (start + 2) > 16) return -1;
-  const delim = text.slice(start + 2, open);
+/**
+ * End index just past a C++ raw string starting at `start`, or -1 when none starts there.
+ * Every standard encoding prefix is recognized (`R`, `u8R`, `uR`, `UR`, `LR`) at a token
+ * boundary; the delimiter (up to 16 chars, none of them whitespace, quote, paren or
+ * backslash) and the raw body — quotes, comment markers, semicolons and newlines included
+ * verbatim — run until the matching `)delim"` close.
+ */
+function rawStringEndAt(text: string, start: number): number {
+  if (/[A-Za-z0-9_$µ_]/.test(text[start - 1] ?? "")) return -1;
+  const prefix = /^(?:u8|u|U|L)?R"/.exec(text.slice(start));
+  if (prefix === null) return -1;
+  const quote = start + prefix[0].length - 1;
+  const open = text.indexOf("(", quote + 1);
+  if (open === -1 || open - (quote + 1) > 16) return -1;
+  const delim = text.slice(quote + 1, open);
   if (/[\s)"\\]/.test(delim)) return -1;
   const close = `)${delim}"`;
   const end = text.indexOf(close, open + 1);
@@ -1128,15 +1138,61 @@ function skipRawStringLiteral(text: string, start: number): number {
 }
 
 /**
+ * End index just past the numeric literal starting at `start` (a digit). Consuming the
+ * whole token is what makes apostrophes inside it safe: in hex (`0xAB'CD`), binary,
+ * octal, decimal, fraction and exponent parts alike, a `'` between literal characters is
+ * a digit separator, never a char-literal opener. A trailing suffix (or user-defined
+ * literal suffix) is part of the same token.
+ */
+function consumeNumericLiteral(text: string, start: number): number {
+  const isDec = (char: string | undefined): boolean => char !== undefined && char >= "0" && char <= "9";
+  const isHex = (char: string | undefined): boolean =>
+    isDec(char) || (char !== undefined && ((char >= "a" && char <= "f") || (char >= "A" && char <= "F")));
+  let index = start;
+  const takeWhile = (digit: (char: string | undefined) => boolean): void => {
+    while (index < text.length && (digit(text[index]) || text[index] === "'")) index += 1;
+  };
+  if (text[index] === "0" && (text[index + 1] === "x" || text[index + 1] === "X")) {
+    index += 2;
+    takeWhile(isHex);
+    if (text[index] === ".") {
+      index += 1;
+      takeWhile(isHex);
+    }
+    if (text[index] === "p" || text[index] === "P") {
+      index += 1;
+      if (text[index] === "+" || text[index] === "-") index += 1;
+      takeWhile(isDec);
+    }
+  } else if (text[index] === "0" && (text[index + 1] === "b" || text[index + 1] === "B")) {
+    index += 2;
+    takeWhile((char) => char === "0" || char === "1");
+  } else {
+    takeWhile(isDec);
+    if (text[index] === ".") {
+      index += 1;
+      takeWhile(isDec);
+    }
+    if (text[index] === "e" || text[index] === "E") {
+      index += 1;
+      if (text[index] === "+" || text[index] === "-") index += 1;
+      takeWhile(isDec);
+    }
+  }
+  while (index < text.length && /[A-Za-z0-9_]/.test(text[index] as string)) index += 1;
+  return index;
+}
+
+/**
  * The last real code token of one template literal segment: forward-lexes the segment
- * (whitespace and line/block comments are trivia, quoted and raw-string literals are
- * single tokens, an apostrophe between digits is a digit separator) and reports the offset just
- * past that token plus its final character. `undefined` when the segment is all trivia.
- * An unterminated quote/comment ends the scan — within one segment that means the rest is
- * literal/comment text, not code this segment can claim.
+ * (whitespace and line/block comments are trivia; quoted literals, raw strings under
+ * every encoding prefix, and numeric literals — digit separators included — are single
+ * tokens) and reports the offset just past that token plus its final character.
+ * `undefined` when the segment is all trivia. An unterminated quote/comment ends the
+ * scan — within one segment that means the rest is literal/comment text, not code this
+ * segment can claim.
  */
 function scanLiteralTail(text: string): { readonly codeEnd: number; readonly codeChar: string } | undefined {
-  const isDigit = (char: string | undefined): boolean => char !== undefined && char >= "0" && char <= "9";
   let codeEnd = -1;
   let codeChar = "";
   let index = 0;
@@ -1158,12 +1214,6 @@ function scanLiteralTail(text: string): { readonly codeEnd: number; readonly cod
       continue;
     }
     if (char === '"' || char === "'") {
-      if (char === "'" && isDigit(text[index - 1]) && isDigit(text[index + 1])) {
-        codeEnd = index + 1;
-        codeChar = char;
-        index += 1;
-        continue;
-      }
       const end = skipQuotedLiteral(text, index, char);
       if (end === -1) break;
       codeEnd = end;
@@ -1171,14 +1221,21 @@ function scanLiteralTail(text: string): { readonly codeEnd: number; readonly cod
       index = end;
       continue;
     }
-    if (char === "R" && text[index + 1] === '"' && !/[A-Za-z0-9_$µ_]/.test(text[index - 1] ?? "")) {
-      const end = skipRawStringLiteral(text, index);
+    if (char === "R" || char === "u" || char === "U" || char === "L") {
+      const end = rawStringEndAt(text, index);
       if (end !== -1) {
         codeEnd = end;
         codeChar = '"';
         index = end;
         continue;
       }
+    }
+    if (char >= "0" && char <= "9" && !/[A-Za-z0-9_$µ_]/.test(text[index - 1] ?? "")) {
+      const end = consumeNumericLiteral(text, index);
+      codeEnd = end;
+      codeChar = text[end - 1] as string;
+      index = end;
+      continue;
     }
     codeEnd = index + 1;
     codeChar = char;

@@ -1168,4 +1168,37 @@ describe("rewrite preview: verifier regressions B1-B4 (literal $, MISSING recove
       assert.equal(readFileSync(join(root, "src/case.cpp"), "utf8"), source, label);
     }
   });
+
+  test("B4-literals: terminator lands after raw strings (all prefixes) and separated numeric/char literals", async () => {
+    const root = scratchRoot();
+    const source = 'int main() {\n  std::cout << "hi";\n}\n';
+    // label, stream, trailing literal: replacement is `${stream} << $A << ${literal}`
+    // with no terminator of its own, so exactly one `;` must land after the literal.
+    const cases: ReadonlyArray<readonly [string, string, string]> = [
+      ["u8R raw with tag, quote/comment markers/newline in body (verifier)", "std::cerr", 'u8R"tag(first " // ;\n/* literal */ second)tag"'],
+      ["LR raw with tag, quote/comment markers/newline in body (verifier)", "std::wcerr", 'LR"tag(first " // ;\n/* literal */ second)tag"'],
+      ["hex digit separator (verifier)", "std::cerr", "0xAB'CD"],
+      ["uR raw, empty delimiter", "std::cerr", 'uR"(x " // ; y)"'],
+      ["UR raw, tagged delimiter", "std::cerr", 'UR"dd(body /* ; */ "x)dd"'],
+      ["R raw, empty delimiter", "std::cerr", 'R"(body // ; "x)"'],
+      ["R raw, tagged delimiter, newline in body", "std::cerr", 'R"tag(raw " // ;\nnext)tag"'],
+      ["binary digit separator", "std::cerr", "0b1010'1010"],
+      ["decimal digit separators", "std::cerr", "1'000'000"],
+      ["octal digit separator", "std::cerr", "0777'777"],
+      ["exponent digit separator", "std::cerr", "2.5e1'0"],
+      ["hex float with separator in fraction digits", "std::cerr", "0x1'F.8p2"],
+      ["char literal semicolon is not a terminator", "std::cerr", "';'"],
+      ["char literal escaped quote", "std::cerr", "'\\''"],
+      ["string literal full of comment markers", "std::cerr", '"// ; /* x */"'],
+    ];
+    for (const [label, stream, literal] of cases) {
+      write(root, "src/lit.cpp", source);
+      const replacement = `${stream} << $A << ${literal}`;
+      const expected = `int main() {\n  ${stream} << "hi" << ${literal};\n}\n`;
+      const details = await previewOf(root, "src/lit.cpp", "std::cout << $A;", replacement);
+      assert.equal(details.targets[0]?.occurrences, 1, label);
+      assert.equal(details.targets[0]?.afterPreview, expected, label);
+      assert.equal(readFileSync(join(root, "src/lit.cpp"), "utf8"), source, label);
+    }
+  });
 });
