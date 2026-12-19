@@ -335,6 +335,24 @@ describe("search tool routing", () => {
     }
   });
 
+  test("a tests-demand question routes to tests without rewriting the query; bare tests stays a symbol", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["which tests cover refreshSession?", "find tests for refreshSession"]) {
+      const outcome = await tool.execute("call-tests", { query }, undefined, undefined, toolContext(fixture.root));
+      const details = outcome["details"] as Details;
+      assert.equal(details.mode, "tests", query);
+      assert.match(textOf(outcome), /^\[search: mode=tests\]/m, query);
+      assert.equal((outcome["structuredContent"] as ExploreResult).query, query);
+      assert.equal(outcome["isError"], undefined);
+    }
+    const bare = await tool.execute("call-bare-tests", { query: "tests" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((bare["details"] as Details).mode, "symbol");
+    const quoted = await tool.execute(
+      "call-quoted-tests", { query: '"which tests cover refreshSession?"' }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal((quoted["details"] as Details).mode, "text");
+  });
+
   test('{query:"who calls refreshSession?"} returns the verified caller relationship', async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(

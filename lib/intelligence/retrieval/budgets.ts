@@ -92,6 +92,22 @@ export function widenForExplicitPaths(explicitPaths: readonly string[], budgets:
   return { ...budgets, maxTerms: required };
 }
 
+/** A question explicitly asking for test evidence, distinct from a bare symbol named `tests`. */
+const TEST_DEMAND_PATTERN = new RegExp(
+  [
+    String.raw`\b(?:which|what|where|list|find|show|give|all|any|identify)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests?|specs?)\b`,
+    String.raw`\bwhere\s+(?:are|is)\b[^?\n]{0,30}\b(?:tests?|specs?)\b`,
+    String.raw`\b(?:tests?|specs?|test\s+(?:cases?|files?|suites?))\s+(?:that|which|cover(?:ing|s)?|exercise(?:s)?|test(?:s)?|verify|verifies|check(?:s)?|for|of)\b`,
+    String.raw`\b(?:test\s+coverage|covered\s+by\s+(?:tests?|specs?)|regression\s+tests?)\b`,
+  ].join("|"),
+  "i",
+);
+
+/** Whether the question asks for tests, so test candidates deserve bounded priority. */
+export function asksForTests(query: string): boolean {
+  return TEST_DEMAND_PATTERN.test(query);
+}
+
 /** Whether the question asks for a set of files rather than the location of one thing. */
 export function asksForASet(query: string): boolean {
   return ENUMERATION_PATTERN.test(query) || RELATION_PATTERN.test(query);

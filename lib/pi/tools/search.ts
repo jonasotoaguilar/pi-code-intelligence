@@ -38,7 +38,7 @@ import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
-import { mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { asksForTests, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
@@ -58,6 +58,7 @@ export type ConcreteSearchMode =
   | "impact"
   | "flow"
   | "related"
+  | "tests"
   | "question";
 export type StructuralSearchMode = Exclude<ConcreteSearchMode, "text" | "path">;
 
@@ -276,6 +277,11 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
     return "symbol";
   }
+  // A test-evidence request outranks a generic relation cue so the one retrieval call can keep
+  // test candidates ahead of other context; the raw query is preserved for the intrinsic intent.
+  if (asksForTests(query)) {
+    return "tests";
+  }
   if (intent.task === "flow" || FLOW_QUERY.test(query)) {
     return "flow";
   }
@@ -301,6 +307,7 @@ function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
     case "question":
     case "symbol":
+    case "tests":
       return raw;
     case "callers":
       return /\b(who calls|who uses|callers of)\b/i.test(raw) ? raw : `who calls ${raw}`;

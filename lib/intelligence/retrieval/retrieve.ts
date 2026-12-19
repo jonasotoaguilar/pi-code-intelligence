@@ -21,7 +21,7 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -1046,6 +1046,7 @@ export async function retrieveExploration(
       primarySlots: budgets.primarySlots,
       perGroupLimit: budgets.perGroupLimit,
       textFirst: textLeading,
+      testsFirst: asksForTests(request.query),
       knowledgeFirst: routing.knowledgeFirst,
       ...(redundant.size === 0 ? {} : { redundant }),
     });

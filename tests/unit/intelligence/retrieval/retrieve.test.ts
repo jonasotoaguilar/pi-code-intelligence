@@ -356,6 +356,29 @@ describe("explore retrieval", () => {
     }
   });
 
+  test("a tests request keeps test candidates inside a tight item budget", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: callersOf({
+        refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+      }),
+    });
+    const textual = fakeTextual(() =>
+      evidenceResult([textMatch("tests/session.test.ts", 4, "  refreshSession({ id: \"a\", expiresAt: 0 });")]),
+    );
+    const result = await retrieveExploration(
+      { query: "tests covering refreshSession", ctx: contextFor(fixture.root) },
+      { structural, textual, budgets: { maxItems: 2, snippetMaxItems: 0 }, now: () => 0 },
+    );
+    assert.deepEqual(result.groups.map((group) => group.group), ["primary", "test"]);
+    assert.ok(
+      result.groups.find((group) => group.group === "test")?.items.some(
+        (item) => item.relativePath === "tests/session.test.ts",
+      ),
+      JSON.stringify(result.groups),
+    );
+  });
+
   test("an ordinary direct-caller question and a related-context question keep complete coverage", async () => {
     const build = () =>
       fakeStructural({
