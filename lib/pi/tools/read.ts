@@ -1318,7 +1318,7 @@ export function createReadReplacementTool(
     }
     if (selector.status === "none") {
       const cwd = cwdOf(ctx) ?? process.cwd();
-      // T1: a plain direct full-file read of a supported TS/JS file runs the host definition with
+      // T1/T2: a plain direct full-file read of a file with a registered grammar runs the host definition with
       // a tee over its own stream, capturing the exact bytes it shows and counts — never a second
       // read of disk. Every other shape (paged, batch item, nested codemode call, unsupported
       // extension) takes the host definition exactly as before. `annotate` marks the direct

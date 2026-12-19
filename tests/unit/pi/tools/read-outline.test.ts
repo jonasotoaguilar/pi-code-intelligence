@@ -18,7 +18,7 @@ import {
   createReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
-import { READ_OUTLINE_MARKER } from "../../../../lib/pi/tools/read-outline.ts";
+import { buildReadOutlineFooter, langForReadPath, READ_OUTLINE_MARKER } from "../../../../lib/pi/tools/read-outline.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 import { fakeStructural, type StructuralScript } from "../../intelligence/support.ts";
 
@@ -380,6 +380,741 @@ describe("the footer is bounded", () => {
     assert.match(footer, /8 more symbols omitted/);
     assert.match(footer, /next offset=2001/);
     assert.ok(footer.includes("tailFn0"), footer);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Multi-language coverage (T2, S4): every installed registry grammar maps    */
+/* through the public read execute; unsupported extensions refuse honestly.   */
+/* -------------------------------------------------------------------------- */
+
+interface ExpectedEntry {
+  readonly kind: string;
+  readonly name: string;
+  readonly at: number;
+  readonly lineOffset?: number;
+  readonly endOffset?: number;
+  readonly signature?: string;
+}
+
+interface Placement {
+  readonly at: number;
+  readonly lines: readonly string[];
+  readonly expected: readonly ExpectedEntry[];
+}
+
+/** A >2000-line source of blank filler with declaration blocks placed at exact lines. */
+function buildLarge(placements: readonly Placement[], total = 2120): { text: string; expected: string[] } {
+  const lines: string[] = Array.from({ length: total }, () => "");
+  const expected: string[] = [];
+  for (const placement of placements) {
+    placement.lines.forEach((line, offset) => {
+      lines[placement.at - 1 + offset] = line;
+    });
+    for (const entry of placement.expected) {
+      const start = entry.at + (entry.lineOffset ?? 0);
+      const end = entry.at + (entry.endOffset ?? placement.lines.length - 1);
+      expected.push(`- ${String(start)}-${String(end)} ${entry.kind} ${entry.name}${entry.signature ?? ""}`);
+    }
+  }
+  return { text: `${lines.join("\n")}\n`, expected };
+}
+
+function pythonFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["def tail_func(a: int, b=2) -> int:", "    return a + b"],
+      expected: [{ kind: "function", name: "tail_func", at: 2010, endOffset: 1, signature: "(a: int, b=2) -> int" }],
+    },
+    {
+      at: 2020,
+      lines: [
+        "class TailClass(Base):",
+        "    def method_one(self, y):",
+        "        return y",
+        "    @property",
+        "    def prop(self):",
+        "        return 1",
+      ],
+      expected: [
+        { kind: "class", name: "TailClass", at: 2020, endOffset: 5 },
+        { kind: "method", name: "method_one", at: 2020, lineOffset: 1, endOffset: 2, signature: "(self, y)" },
+        { kind: "method", name: "prop", at: 2020, lineOffset: 3, endOffset: 5, signature: "(self)" },
+      ],
+    },
+    {
+      at: 2035,
+      lines: ["async def tail_async(x):", "    return x"],
+      expected: [{ kind: "function", name: "tail_async", at: 2035, endOffset: 1, signature: "(x)" }],
+    },
+    {
+      at: 2045,
+      lines: [
+        "def outer_func():",
+        "    lam = lambda q: q + 1",
+        "    def inner_func():",
+        "        pass",
+        "    return lam",
+      ],
+      expected: [
+        { kind: "function", name: "outer_func", at: 2045, endOffset: 4, signature: "()" },
+        { kind: "function", name: "lam", at: 2045, lineOffset: 1, endOffset: 1 },
+        { kind: "function", name: "inner_func", at: 2045, lineOffset: 2, endOffset: 3, signature: "()" },
+      ],
+    },
+    {
+      at: 2055,
+      lines: ["tail_lambda = lambda z: z * 2"],
+      expected: [{ kind: "function", name: "tail_lambda", at: 2055, endOffset: 0 }],
+    },
+    {
+      at: 2060,
+      lines: ["def café_func():", "    return 1"],
+      expected: [{ kind: "function", name: "café_func", at: 2060, endOffset: 1, signature: "()" }],
+    },
+  ]);
+}
+
+function rustFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["pub fn tail_func(a: i32) -> i32 {", "    a + 1", "}"],
+      expected: [{ kind: "function", name: "tail_func", at: 2010, endOffset: 2, signature: "(a: i32) -> i32" }],
+    },
+    {
+      at: 2020,
+      lines: ["pub struct TailStruct {", "    x: i32,", "}"],
+      expected: [{ kind: "struct", name: "TailStruct", at: 2020, endOffset: 2 }],
+    },
+    {
+      at: 2030,
+      lines: ["pub enum TailEnum {", "    A,", "    B,", "}"],
+      expected: [{ kind: "enum", name: "TailEnum", at: 2030, endOffset: 3 }],
+    },
+    {
+      at: 2040,
+      lines: ["pub trait TailTrait {", "    fn trait_method(&self);", "}"],
+      expected: [
+        { kind: "trait", name: "TailTrait", at: 2040, endOffset: 2 },
+        { kind: "method", name: "trait_method", at: 2040, lineOffset: 1, endOffset: 1, signature: "(&self)" },
+      ],
+    },
+    {
+      at: 2050,
+      lines: [
+        "impl TailStruct {",
+        "    pub fn method_one(&self, y: i32) -> i32 { y }",
+        "    fn helper(&self) {}",
+        "}",
+      ],
+      expected: [
+        { kind: "impl", name: "TailStruct", at: 2050, endOffset: 3 },
+        { kind: "method", name: "method_one", at: 2050, lineOffset: 1, endOffset: 1, signature: "(&self, y: i32) -> i32" },
+        { kind: "method", name: "helper", at: 2050, lineOffset: 2, endOffset: 2, signature: "(&self)" },
+      ],
+    },
+    {
+      at: 2060,
+      lines: ["pub type TailAlias = i32;"],
+      expected: [{ kind: "type", name: "TailAlias", at: 2060, endOffset: 0 }],
+    },
+    {
+      at: 2070,
+      lines: ["pub mod tailmod {", "    pub fn inner_func() {}", "}"],
+      expected: [
+        { kind: "module", name: "tailmod", at: 2070, endOffset: 2 },
+        { kind: "function", name: "inner_func", at: 2070, lineOffset: 1, endOffset: 1, signature: "()" },
+      ],
+    },
+    {
+      at: 2080,
+      lines: ["pub union TailUnion { a: i32, b: u32 }"],
+      expected: [{ kind: "union", name: "TailUnion", at: 2080, endOffset: 0 }],
+    },
+  ]);
+}
+
+function goFixture(): { text: string; expected: string[] } {
+  const { text, expected } = buildLarge([
+    {
+      at: 2010,
+      lines: ["func TailFunc(a int) int {", "    return a", "}"],
+      expected: [{ kind: "function", name: "TailFunc", at: 2010, endOffset: 2, signature: "(a int) int" }],
+    },
+    {
+      at: 2020,
+      lines: ["type TailStruct struct {", "    X int", "}"],
+      expected: [{ kind: "struct", name: "TailStruct", at: 2020, endOffset: 2 }],
+    },
+    {
+      at: 2030,
+      lines: ["type TailInterface interface {", "    Method() int", "}"],
+      expected: [
+        { kind: "interface", name: "TailInterface", at: 2030, endOffset: 2 },
+        { kind: "method", name: "Method", at: 2030, lineOffset: 1, endOffset: 1 },
+      ],
+    },
+    {
+      at: 2040,
+      lines: ["type TailAlias = int"],
+      expected: [{ kind: "type", name: "TailAlias", at: 2040, endOffset: 0 }],
+    },
+    {
+      at: 2050,
+      lines: ["type HandlerFunc func(int) int"],
+      expected: [{ kind: "type", name: "HandlerFunc", at: 2050, endOffset: 0 }],
+    },
+    {
+      at: 2060,
+      lines: ["func (s *TailStruct) Method(y int) int { return y }"],
+      expected: [{ kind: "method", name: "Method", at: 2060, endOffset: 0, signature: "(y int) int" }],
+    },
+    {
+      at: 2070,
+      lines: ["var TailLambda = func(z int) int { return z }"],
+      expected: [{ kind: "function", name: "TailLambda", at: 2070, endOffset: 0, signature: "(z int) int" }],
+    },
+    {
+      at: 2080,
+      lines: ["type (", "    GroupedStruct struct { X int }", "    GroupedInt int", ")"],
+      expected: [
+        { kind: "struct", name: "GroupedStruct", at: 2080, lineOffset: 1, endOffset: 1 },
+        { kind: "type", name: "GroupedInt", at: 2080, lineOffset: 2, endOffset: 2 },
+      ],
+    },
+  ]);
+  // Line 1 is blank filler in buildLarge; the package clause takes that line so offsets hold.
+  return { text: text.replace(/^\n/, "package demo\n"), expected };
+}
+
+function javaFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: [
+        "public class TailClass {",
+        "    public int method(String s) {",
+        "        return 1;",
+        "    }",
+        "    public TailClass(int x) { }",
+        "}",
+      ],
+      expected: [
+        { kind: "class", name: "TailClass", at: 2010, endOffset: 5 },
+        { kind: "method", name: "method", at: 2010, lineOffset: 1, endOffset: 3, signature: "(String s)" },
+        { kind: "method", name: "TailClass", at: 2010, lineOffset: 4, endOffset: 4, signature: "(int x)" },
+      ],
+    },
+    {
+      at: 2020,
+      lines: ["interface TailInterface {", "    void iface_method();", "}"],
+      expected: [
+        { kind: "interface", name: "TailInterface", at: 2020, endOffset: 2 },
+        { kind: "method", name: "iface_method", at: 2020, lineOffset: 1, endOffset: 1, signature: "()" },
+      ],
+    },
+    {
+      at: 2030,
+      lines: ["enum TailEnum {", "    A,", "    B,", "}"],
+      expected: [{ kind: "enum", name: "TailEnum", at: 2030, endOffset: 3 }],
+    },
+    {
+      at: 2040,
+      lines: ["record TailRecord(int x) { }"],
+      expected: [{ kind: "record", name: "TailRecord", at: 2040, endOffset: 0 }],
+    },
+    {
+      at: 2050,
+      lines: ["abstract class TailAbstract {", "    abstract void abs_method();", "}"],
+      expected: [
+        { kind: "class", name: "TailAbstract", at: 2050, endOffset: 2 },
+        { kind: "method", name: "abs_method", at: 2050, lineOffset: 1, endOffset: 1, signature: "()" },
+      ],
+    },
+  ]);
+}
+
+function cFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["struct TailStruct {", "    int x;", "};"],
+      expected: [{ kind: "struct", name: "TailStruct", at: 2010, endOffset: 2 }],
+    },
+    {
+      at: 2020,
+      lines: ["union TailUnion {", "    int a;", "};"],
+      expected: [{ kind: "union", name: "TailUnion", at: 2020, endOffset: 2 }],
+    },
+    {
+      at: 2030,
+      lines: ["enum TailEnum {", "    A,", "    B,", "};"],
+      expected: [{ kind: "enum", name: "TailEnum", at: 2030, endOffset: 3 }],
+    },
+    {
+      at: 2040,
+      lines: ["typedef int TailAlias;"],
+      expected: [{ kind: "type", name: "TailAlias", at: 2040, endOffset: 0 }],
+    },
+    {
+      at: 2050,
+      lines: ["int tail_func(int a) {", "    return a;", "}"],
+      expected: [{ kind: "function", name: "tail_func", at: 2050, endOffset: 2, signature: "(int a)" }],
+    },
+    {
+      at: 2060,
+      lines: ["void tail_proto(int x);"],
+      expected: [{ kind: "function", name: "tail_proto", at: 2060, endOffset: 0, signature: "(int x)" }],
+    },
+    {
+      at: 2070,
+      lines: ["typedef struct {", "    int y;", "} AnonStruct;"],
+      expected: [{ kind: "type", name: "AnonStruct", at: 2070, endOffset: 2 }],
+    },
+  ]);
+}
+
+function cppFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: [
+        "namespace tailns {",
+        "class TailClass {",
+        "public:",
+        "    int method(int y) { return y; }",
+        "    void helper();",
+        "};",
+        "}",
+      ],
+      expected: [
+        { kind: "namespace", name: "tailns", at: 2010, endOffset: 6 },
+        { kind: "class", name: "TailClass", at: 2010, lineOffset: 1, endOffset: 5 },
+        { kind: "method", name: "method", at: 2010, lineOffset: 3, endOffset: 3, signature: "(int y)" },
+        { kind: "method", name: "helper", at: 2010, lineOffset: 4, endOffset: 4, signature: "()" },
+      ],
+    },
+    {
+      at: 2020,
+      lines: ["struct TailStruct {", "    int x;", "};"],
+      expected: [{ kind: "struct", name: "TailStruct", at: 2020, endOffset: 2 }],
+    },
+    {
+      at: 2030,
+      lines: ["enum class TailEnum {", "    A,", "    B,", "};"],
+      expected: [{ kind: "enum", name: "TailEnum", at: 2030, endOffset: 3 }],
+    },
+    {
+      at: 2040,
+      lines: ["using TailAlias = int;"],
+      expected: [{ kind: "type", name: "TailAlias", at: 2040, endOffset: 0 }],
+    },
+    {
+      at: 2060,
+      lines: ["int tail_func(int a) {", "    return a;", "}"],
+      expected: [{ kind: "function", name: "tail_func", at: 2060, endOffset: 2, signature: "(int a)" }],
+    },
+    {
+      at: 2070,
+      lines: ["template<typename T> T templ_func(T t) { return t; }"],
+      expected: [{ kind: "function", name: "templ_func", at: 2070, endOffset: 0, signature: "(T t)" }],
+    },
+    {
+      at: 2080,
+      lines: ["class Outer {", "public:", "    class Inner { };", "};"],
+      expected: [
+        { kind: "class", name: "Outer", at: 2080, endOffset: 3 },
+        { kind: "class", name: "Inner", at: 2080, lineOffset: 2, endOffset: 2 },
+      ],
+    },
+    {
+      at: 2090,
+      lines: ["auto tail_lambda = [](int q) { return q; };"],
+      expected: [{ kind: "function", name: "tail_lambda", at: 2090, endOffset: 0, signature: "(int q)" }],
+    },
+  ]);
+}
+
+function csharpFixture(blockNamespace = true): { text: string; expected: string[] } {
+  if (!blockNamespace) {
+    return buildLarge([
+      {
+        at: 2010,
+        lines: ["public class TailClass {", "    public int Method(string s) { return 1; }", "}"],
+        expected: [
+          { kind: "class", name: "TailClass", at: 2010, endOffset: 2 },
+          { kind: "method", name: "Method", at: 2010, lineOffset: 1, endOffset: 1, signature: "(string s)" },
+        ],
+      },
+    ]);
+  }
+  return buildLarge([
+    {
+      at: 2010,
+      lines: [
+        "namespace TailNs {",
+        "    public class TailClass {",
+        "        public int Method(string s) { return 1; }",
+        "        public TailClass() { }",
+        "        private void Helper() { }",
+        "    }",
+        "    public interface TailInterface { void IfaceMethod(); }",
+        "    public enum TailEnum { A, B }",
+        "    public struct TailStruct { public int X; }",
+        "    public record TailRecord(int X);",
+        "    public delegate int TailDelegate(int x);",
+        "}",
+      ],
+      expected: [
+        { kind: "namespace", name: "TailNs", at: 2010, endOffset: 11 },
+        { kind: "class", name: "TailClass", at: 2010, lineOffset: 1, endOffset: 5 },
+        { kind: "method", name: "Method", at: 2010, lineOffset: 2, endOffset: 2, signature: "(string s)" },
+        { kind: "method", name: "TailClass", at: 2010, lineOffset: 3, endOffset: 3, signature: "()" },
+        { kind: "method", name: "Helper", at: 2010, lineOffset: 4, endOffset: 4, signature: "()" },
+        { kind: "interface", name: "TailInterface", at: 2010, lineOffset: 6, endOffset: 6 },
+        { kind: "method", name: "IfaceMethod", at: 2010, lineOffset: 6, endOffset: 6, signature: "()" },
+        { kind: "enum", name: "TailEnum", at: 2010, lineOffset: 7, endOffset: 7 },
+        { kind: "struct", name: "TailStruct", at: 2010, lineOffset: 8, endOffset: 8 },
+        { kind: "record", name: "TailRecord", at: 2010, lineOffset: 9, endOffset: 9 },
+        { kind: "type", name: "TailDelegate", at: 2010, lineOffset: 10, endOffset: 10, signature: "(int x)" },
+      ],
+    },
+  ]);
+}
+
+function rubyFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["def tail_func(x, y=1)", "  x + y", "end"],
+      expected: [{ kind: "function", name: "tail_func", at: 2010, endOffset: 2, signature: "(x, y=1)" }],
+    },
+    {
+      at: 2020,
+      lines: [
+        "class TailClass < Base",
+        "  def method_one(a)",
+        "    a",
+        "  end",
+        "  def self.class_method",
+        "  end",
+        "end",
+      ],
+      expected: [
+        { kind: "class", name: "TailClass", at: 2020, endOffset: 6 },
+        { kind: "method", name: "method_one", at: 2020, lineOffset: 1, endOffset: 3, signature: "(a)" },
+        { kind: "method", name: "class_method", at: 2020, lineOffset: 4, endOffset: 5 },
+      ],
+    },
+    {
+      at: 2030,
+      lines: ["module TailModule", "  def mod_method", "  end", "end"],
+      expected: [
+        { kind: "module", name: "TailModule", at: 2030, endOffset: 3 },
+        { kind: "method", name: "mod_method", at: 2030, lineOffset: 1, endOffset: 2 },
+      ],
+    },
+    {
+      at: 2040,
+      lines: ["tail_lambda = ->(q) { q + 1 }"],
+      expected: [{ kind: "function", name: "tail_lambda", at: 2040, endOffset: 0, signature: "(q)" }],
+    },
+    {
+      at: 2050,
+      lines: ["other_lambda = lambda { |z| z }"],
+      expected: [{ kind: "function", name: "other_lambda", at: 2050, endOffset: 0 }],
+    },
+    {
+      at: 2060,
+      lines: ["class Outer", "  class Inner", "  end", "end"],
+      expected: [
+        { kind: "class", name: "Outer", at: 2060, endOffset: 3 },
+        { kind: "class", name: "Inner", at: 2060, lineOffset: 1, endOffset: 2 },
+      ],
+    },
+  ]);
+}
+
+function luaFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["local function tail_func(a, b)", "  return a + b", "end"],
+      expected: [{ kind: "function", name: "tail_func", at: 2010, endOffset: 2, signature: "(a, b)" }],
+    },
+    {
+      at: 2020,
+      lines: ["function global_func(x)", "  return x", "end"],
+      expected: [{ kind: "function", name: "global_func", at: 2020, endOffset: 2, signature: "(x)" }],
+    },
+    {
+      at: 2030,
+      lines: [
+        "local TailTable = {}",
+        "function TailTable.method(self, y)",
+        "  return y",
+        "end",
+        "function TailTable:colon_method(z)",
+        "  return z",
+        "end",
+      ],
+      expected: [
+        { kind: "function", name: "TailTable.method", at: 2030, lineOffset: 1, endOffset: 3, signature: "(self, y)" },
+        { kind: "method", name: "TailTable:colon_method", at: 2030, lineOffset: 4, endOffset: 6, signature: "(z)" },
+      ],
+    },
+    {
+      at: 2040,
+      lines: ["local tail_lambda = function(q) return q end"],
+      expected: [{ kind: "function", name: "tail_lambda", at: 2040, endOffset: 0, signature: "(q)" }],
+    },
+    {
+      at: 2050,
+      lines: ["tail_global = function(w) return w end"],
+      expected: [{ kind: "function", name: "tail_global", at: 2050, endOffset: 0, signature: "(w)" }],
+    },
+    {
+      at: 2060,
+      lines: ["local t = { f = function(v) return v end }"],
+      expected: [{ kind: "function", name: "f", at: 2060, endOffset: 0, signature: "(v)" }],
+    },
+  ]);
+}
+
+function bashFixture(): { text: string; expected: string[] } {
+  return buildLarge([
+    {
+      at: 2010,
+      lines: ["top_func() {", "  echo hi", "}"],
+      expected: [{ kind: "function", name: "top_func", at: 2010, endOffset: 2 }],
+    },
+    {
+      at: 2020,
+      lines: ["function other_func {", "  echo there", "}"],
+      expected: [{ kind: "function", name: "other_func", at: 2020, endOffset: 2 }],
+    },
+    {
+      at: 2030,
+      lines: ["function third_func() ( echo subshell )"],
+      expected: [{ kind: "function", name: "third_func", at: 2030, endOffset: 0 }],
+    },
+  ]);
+}
+
+function jsonFixture(): { text: string; expected: string[] } {
+  // One straddling filler pair (an array of numbers carries no keys) so the tail keys are
+  // inside the 12-symbol bound instead of queued behind two thousand filler keys.
+  const lines: string[] = ["{", '  "filler": ['];
+  for (let index = 3; index <= 2038; index += 1) {
+    lines.push(index < 2038 ? "    0," : "    0");
+  }
+  lines.push("  ],");
+  lines.push('  "tailObject": {');
+  lines.push('    "inner": 1,');
+  lines.push('    "deep": { "x": 2 }');
+  lines.push("  },");
+  lines.push('  "tailNum": 42');
+  lines.push("}");
+  const expected = [
+    "- 2-2039 key filler",
+    "- 2040-2043 key tailObject",
+    "- 2041-2041 key inner",
+    "- 2042-2042 key deep",
+    "- 2042-2042 key x",
+    "- 2044-2044 key tailNum",
+  ];
+  return { text: `${lines.join("\n")}\n`, expected };
+}
+
+function yamlFixture(): { text: string; expected: string[] } {
+  // One straddling filler pair (a sequence carries no keys), as in the JSON fixture.
+  const lines: string[] = ["filler:"];
+  for (let index = 2; index <= 2039; index += 1) {
+    lines.push("  - 0");
+  }
+  // The next line is 2040.
+  lines.push("tailSection:");
+  lines.push("  inner: 1");
+  lines.push("  deep:");
+  lines.push("    x: 2");
+  lines.push("tailNum: 42");
+  lines.push("tailFlow: {a: 1, b: 2}");
+  const expected = [
+    "- 1-2039 key filler",
+    "- 2040-2043 key tailSection",
+    "- 2041-2041 key inner",
+    "- 2042-2043 key deep",
+    "- 2043-2043 key x",
+    "- 2044-2044 key tailNum",
+    "- 2045-2045 key tailFlow",
+    "- 2045-2045 key a",
+    "- 2045-2045 key b",
+  ];
+  return { text: `${lines.join("\n")}\n`, expected };
+}
+
+const LANG_FIXTURES: ReadonlyArray<readonly [string, () => { text: string; expected: string[] }]> = [
+  ["big.py", pythonFixture],
+  ["big.rs", rustFixture],
+  ["big.go", goFixture],
+  ["big.java", javaFixture],
+  ["big.c", cFixture],
+  ["big.cpp", cppFixture],
+  ["big.cs", csharpFixture],
+  ["big.rb", rubyFixture],
+  ["big.lua", luaFixture],
+  ["big.sh", bashFixture],
+  ["big.json", jsonFixture],
+  ["big.yaml", yamlFixture],
+];
+
+async function assertLanguageMaps(fileName: string, expected: readonly string[]): Promise<void> {
+  const ours = await call(harness(), { path: fileName });
+  const theirs = await nativeCall({ path: fileName });
+  const oursText = textOf(ours);
+  assert.equal((theirs["details"] as { truncation?: { truncated?: unknown } }).truncation?.truncated, true, fileName);
+  assert.ok(oursText.startsWith(textOf(theirs)), `${fileName}: host bytes were rewritten`);
+  const footer = oursText.slice(textOf(theirs).length);
+  assert.ok(footer.includes(READ_OUTLINE_MARKER), `${fileName}: no outline in:\n${footer}`);
+  for (const entry of expected) {
+    assert.ok(footer.includes(entry), `${fileName}: missing ${entry} in:\n${footer}`);
+  }
+  assert.deepEqual(ours["details"], theirs["details"], fileName);
+  assert.deepEqual(ours["structuredContent"], theirs["structuredContent"], fileName);
+}
+
+describe("every supported installed language maps its omitted tail", () => {
+  before(() => {
+    for (const [name, make] of LANG_FIXTURES) {
+      write(name, make().text);
+    }
+    const fs = csharpFixture(false);
+    write("big-file-scoped.cs", `namespace TailFs;\n${fs.text}`);
+  });
+
+  for (const [name, make] of LANG_FIXTURES) {
+    test(`${name} maps declarations, lambdas and exported/public shapes`, async () => {
+      const { expected } = make();
+      await assertLanguageMaps(name, expected);
+    });
+  }
+
+  test("a file-scoped C# namespace maps its tail class", async () => {
+    const { expected } = csharpFixture(false);
+    // The namespace line shifts every fixture line by one.
+    const ours = textOf(await call(harness(), { path: "big-file-scoped.cs" }));
+    assert.ok(ours.includes(READ_OUTLINE_MARKER), ours.slice(-400));
+    for (const entry of expected) {
+      const shifted = entry.replace(/^- (\d+)-(\d+)/u, (_m, a: string, b: string) =>
+        `- ${String(Number(a) + 1)}-${String(Number(b) + 1)}`,
+      );
+      assert.ok(ours.includes(shifted), `missing ${shifted} in:\n${ours.slice(-800)}`);
+    }
+  });
+
+  test("every registry extension alias maps through its grammar", async () => {
+    const aliases: ReadonlyArray<readonly [string, string, string]> = [
+      ["big.pyi", "big.py", "pythonFixture"],
+      ["big.h", "big.c", "cFixture"],
+      ["big.cc", "big.cpp", "cppFixture"],
+      ["big.cxx", "big.cpp", "cppFixture"],
+      ["big.hpp", "big.cpp", "cppFixture"],
+      ["big.hh", "big.cpp", "cppFixture"],
+      ["big.hxx", "big.cpp", "cppFixture"],
+      ["big.bash", "big.sh", "bashFixture"],
+      ["big.yml", "big.yaml", "yamlFixture"],
+    ];
+    const byName = new Map(LANG_FIXTURES);
+    for (const [alias, source, label] of aliases) {
+      const make = byName.get(source);
+      assert.ok(make !== undefined, label);
+      const { text, expected } = make();
+      write(alias, text);
+      const ours = textOf(await call(harness(), { path: alias }));
+      assert.ok(ours.includes(READ_OUTLINE_MARKER), `${alias}: no outline`);
+      assert.ok(ours.includes(expected[0] as string), `${alias}: missing ${expected[0] as string}`);
+    }
+  });
+
+  test("CRLF and BOM keep exact python lines", async () => {
+    const { text, expected } = pythonFixture();
+    write("bom-crlf.py", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text.replaceAll("\n", "\r\n"), "utf8")]));
+    const ours = textOf(await call(harness(), { path: "bom-crlf.py" }));
+    assert.ok(ours.includes(READ_OUTLINE_MARKER), ours.slice(-400));
+    for (const entry of expected) {
+      assert.ok(ours.includes(entry), `missing ${entry} in:\n${ours.slice(-800)}`);
+    }
+  });
+
+  test("a python syntax error in the tail omits the map", async () => {
+    const { text } = pythonFixture();
+    write("broken.py", text.replace("def tail_func(a: int, b=2) -> int:", "def broken(:"));
+    const ours = await call(harness(), { path: "broken.py" });
+    assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false);
+    assert.deepEqual(ours, await nativeCall({ path: "broken.py" }));
+  });
+
+  test("python fallbacks: offset, batch and nested carry no map", async () => {
+    for (const params of [{ path: "big.py", offset: 2001 }, { path: "big.py", limit: 5 }] as const) {
+      const ours = await call(harness(), params);
+      assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false, JSON.stringify(params));
+      assert.deepEqual(ours, await nativeCall(params), JSON.stringify(params));
+    }
+    const batch = await call(harness(), { reads: [{ path: "big.py" }] });
+    assert.equal(textOf(batch).includes(READ_OUTLINE_MARKER), false);
+    const nested = await call(harness(), { path: "big.py" }, toolContext({ parentToolCallId: "parent-1" }));
+    assert.equal(textOf(nested).includes(READ_OUTLINE_MARKER), false);
+    assert.deepEqual(nested, await nativeCall({ path: "big.py" }));
+  });
+
+  test("the footer bound clips a python tail with an explicit omitted count", async () => {
+    const clean: string[] = Array.from({ length: 2120 }, () => "");
+    for (let index = 0; index < 20; index += 1) {
+      clean[2009 + index * 2] = `def tail_fn_${String(index)}():`;
+      clean[2010 + index * 2] = "    pass";
+    }
+    write("many.py", `${clean.join("\n")}\n`);
+    const ours = textOf(await call(harness(), { path: "many.py" }));
+    const markerAt = ours.indexOf(READ_OUTLINE_MARKER);
+    assert.notEqual(markerAt, -1, ours.slice(-400));
+    const footer = ours.slice(markerAt);
+    assert.ok(Buffer.byteLength(footer, "utf8") <= 2048);
+    const entries = footer.split("\n").filter((line) => line.startsWith("- "));
+    assert.ok(entries.length <= 12);
+    assert.match(footer, /8 more symbols omitted/);
+  });
+
+  test("php and vue are unsupported: no map, byte-identical native result", async () => {
+    const { text } = pythonFixture();
+    for (const name of ["big.php", "big.vue", "big.jsonc"] as const) {
+      write(name, text);
+      const ours = await call(harness(), { path: name });
+      assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false, name);
+      assert.deepEqual(ours, await nativeCall({ path: name }), name);
+      assert.equal(langForReadPath(name), undefined, name);
+    }
+  });
+
+  test("the footer builder refuses unsupported and unknown extensions directly", async () => {
+    const bytes = Buffer.from("def f():\n    pass\n", "utf8");
+    for (const path of ["x.php", "x.vue", "x.unknown", "noext"] as const) {
+      const footer = await buildReadOutlineFooter({ path, bytes, complete: true, shownLines: 1, nextOffset: 2 });
+      assert.equal(footer, undefined, path);
+    }
+  });
+
+  test("over the capture cap a python read carries no map", async () => {
+    const wide = `# ${"x".repeat(600)}`;
+    const lines: string[] = Array.from({ length: 2100 }, () => wide);
+    lines[2099] = "def beyond_cap():";
+    const text = `${lines.join("\n")}\n    pass\n`;
+    assert.ok(Buffer.byteLength(text, "utf8") > 1_048_576);
+    write("huge.py", text);
+    const ours = await call(harness(), { path: "huge.py" });
+    assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false);
+    assert.deepEqual(ours, await nativeCall({ path: "huge.py" }));
   });
 });
 
