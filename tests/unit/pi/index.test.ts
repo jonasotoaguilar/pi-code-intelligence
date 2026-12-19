@@ -365,6 +365,28 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0);
+  });
+
+  test("search_many registers once beside search with codemode exposure when the host reports exposure", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const many = tools(host).filter((candidate) => candidate.name === "search_many");
+    assert.equal(many.length, 1);
+    assert.equal((many[0] as unknown as { exposure?: string }).exposure, "codemode");
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 1, "registered once");
+  });
+
+  test("search_many fails closed when the host inventory carries no exposure field", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [{ name: "search" }];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "direct search still registers");
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "no direct declaration on an exposure-blind host");
   });
 
   test("rewrite is registered by default, once, with no configuration and no project trust", async () => {

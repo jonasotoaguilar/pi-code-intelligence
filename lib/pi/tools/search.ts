@@ -209,8 +209,8 @@ function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
   };
 }
 
-/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. */
-function resolvePlan(deps: SearchToolDeps): ExplorePlan {
+/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. Shared with `search_many`, which takes the same one snapshot for its whole batch. */
+export function resolveSearchPlan(deps: SearchToolDeps): ExplorePlan {
   const decide = deps.authorization;
   if (decide !== undefined) {
     try {
@@ -259,8 +259,8 @@ function isPathLikeOrGlob(value: string): boolean {
   return GLOB_CHARS.test(value) && !/\s/.test(value);
 }
 
-/** The route a query's shape selects. */
-function resolveAutoMode(query: string): ConcreteSearchMode {
+/** The route a query's shape selects. Shared with `search_many` so both tools route identically. */
+export function resolveAutoMode(query: string): ConcreteSearchMode {
   const intent = resolveIntent(query);
   // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
   // resolver already classifies a quoted shape as literal, so it wins over the path/glob check.
@@ -302,8 +302,8 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   return "question";
 }
 
-/** The query text each structural mode sends through the explore intent resolver. */
-function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
+/** The query text each structural mode sends through the explore intent resolver. Shared with `search_many`. */
+export function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
     case "question":
     case "symbol":
@@ -403,8 +403,8 @@ function fallbackAnchorFor(value: string): string | undefined {
   return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
 }
 
-/** True when the structural provider was not composed or could not answer this call. */
-function structuralUnavailable(result: ExploreResult): boolean {
+/** True when the structural provider was not composed or could not answer this call. Shared with `search_many`. */
+export function structuralUnavailable(result: ExploreResult): boolean {
   const report = result.coverage.providers.find((provider) => provider.role === "structural");
   if (report === undefined) {
     return true;
@@ -424,7 +424,7 @@ interface SearchOutcome {
   readonly structured?: ExploreResult;
 }
 
-function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
+export function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
   return {
     outcome: "denied",
     query,
@@ -522,7 +522,7 @@ export function createSearchTool(
     const header = `[search: mode=${mode}]`;
     // The authorization snapshot is taken exactly once, before the workspace and before every
     // provider or host tool, so a session change during the call cannot widen what it uses.
-    const plan = resolvePlan(deps);
+    const plan = resolveSearchPlan(deps);
     if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
       const denial = plan.status === "denied" ? plan.denial : {
         code: "tool-inactive",

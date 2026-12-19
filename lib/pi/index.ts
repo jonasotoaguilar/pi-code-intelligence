@@ -54,6 +54,7 @@ import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
 import { registerSearchTool } from "./tools/search.ts";
+import { registerSearchManyTool } from "./tools/search-many.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
@@ -880,6 +881,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let searchToolRegistered = false;
+  let searchManyToolRegistered = false;
   let testEvidenceToolRegistered = false;
   let rewriteToolRegistered = false;
   let autoTestHookRegistered = false;
@@ -1056,6 +1058,22 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
+        // The Codemode-only typed companion (typed-search-many T1): registered on the same
+        // `features.search` arm and the same authorization/workspace deps as `search`, but only
+        // when the host inventory demonstrably carries `exposure` — a host that would ignore
+        // `"codemode"` fails closed inside `registerSearchManyTool` with no direct declaration.
+        if (!searchManyToolRegistered) {
+          searchManyToolRegistered = registerSearchManyTool(pi, {
+            resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+            resolveWorkspaceFresh,
+            delivered: deliveredFunctions,
+            isNestedCall: (id) => nestedToolCallIds.has(id),
+            authorization: () => searchPlan(box.state, pi),
+            telemetry: () => box.state.telemetry,
+            knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+            defaultContent: box.state.config.explore.defaultContent,
+          }).registered;
+        }
       }
       if (
         box.state.config.features.rewrite === true &&

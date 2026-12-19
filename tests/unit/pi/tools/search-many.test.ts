@@ -1,0 +1,284 @@
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+
+import { Value } from "typebox/value";
+
+import {
+  SEARCH_MANY_TOOL_NAME,
+  SearchManyInputSchema,
+  SearchManyOutputSchema,
+  createSearchManyTool,
+  registerSearchManyTool,
+  type SearchManyToolDeps,
+} from "../../../../lib/pi/tools/search-many.ts";
+import { createDeliveredFunctions } from "../../../../lib/context/delivered-functions.ts";
+import { createFixture, evidenceResult, fakeStructural, fakeTextual, refTo, sha256, type Fixture, type RecordingStructural } from "../../intelligence/support.ts";
+import type { Evidence } from "../../../../contracts/evidence.ts";
+
+let fixture: Fixture;
+let hashes: Record<string, string>;
+
+before(async () => {
+  fixture = await createFixture();
+  hashes = {
+    "src/session.ts": await fixture.hash("src/session.ts"),
+    "src/middleware.ts": await fixture.hash("src/middleware.ts"),
+  };
+});
+after(async () => { await fixture.cleanup(); });
+
+function workspaceId(): string { return sha256(`workspace:${fixture.root}`); }
+
+function refreshDefinition(): Evidence {
+  return {
+    id: "codegraph:src/session.ts:refreshSession", kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified", freshness: "current",
+    refs: [refTo(workspaceId(), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 12, "refreshSession")],
+    name: "refreshSession", symbolKind: "function",
+  };
+}
+function refreshCaller(): Evidence {
+  return {
+    id: "codegraph:callers:src/middleware.ts:requireSession", kind: "relation",
+    provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+    confidence: "inferred", freshness: "current",
+    refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 3, 5, "requireSession")],
+    relation: "calls", from: "requireSession", to: "refreshSession",
+  };
+}
+
+interface DepsOptions {
+  structural?: RecordingStructural;
+  allowedTools?: () => string[];
+  delivered?: SearchManyToolDeps["delivered"];
+}
+
+function deps(options: DepsOptions = {}): SearchManyToolDeps {
+  const structural = options.structural ?? fakeStructural({
+    search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+    relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+  });
+  return {
+    providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+    resolveWorkspace: async (cwd: string) => ({ status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } }),
+    allowedTools: options.allowedTools ?? (() => ["read", "grep", "search"]),
+    defaults: () => ({ role: "worker", modelProfile: "universal" }),
+    now: () => 0,
+    isNestedCall: () => true,
+    ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
+  };
+}
+
+type Tool = {
+  name: string; exposure?: string; outputSchema?: unknown; parameters: unknown; description: string;
+  execute: (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: unknown, ctx: unknown) => Promise<Record<string, unknown>>;
+};
+
+function toolContext(): unknown {
+  return { cwd: fixture.root, parentToolCallId: "script-1", sessionManager: { getSessionId: () => "s", getLeafId: () => "l" }, isProjectTrusted: () => false, signal: undefined };
+}
+function textOf(outcome: Record<string, unknown>): string {
+  const content = outcome["content"] as Array<{ text?: unknown }> | undefined;
+  return (content ?? []).map((b) => (typeof b.text === "string" ? b.text : "")).join("");
+}
+interface ManyResult { queries: Array<{ query: string; scope?: string; mode: string; outcome: string; hits: Array<Record<string, unknown>>; omittedHits: number; coverage: { completeness: string; truncated: boolean; limits: string[]; unresolved: string[]; providers: unknown[] }; message?: string }> }
+
+describe("search_many surface", () => {
+  test("registers codemode-only with bounded flat input and typed output", () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    assert.equal(tool.name, "search_many");
+    assert.equal(SEARCH_MANY_TOOL_NAME, "search_many");
+    assert.equal(tool.exposure, "codemode");
+    assert.ok(tool.outputSchema, "outputSchema declared so scripts resolve structuredContent");
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "refreshSession" }] }), true);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "refreshSession", scope: "src" }] }), true);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [] }), false, "at least one query");
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: Array.from({length:5},()=>({query:"x"})) }), false, "max 4");
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", workdir: "sub" }] }), false, "no workdir knob");
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", mode: "symbol" }] }), false, "no mode knob");
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x" }], workdir: "sub" }), false);
+  });
+
+  test("fails closed without registering when host tools expose no exposure field", () => {
+    const registered: Tool[] = [];
+    const piOld = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search" }] };
+    assert.equal(registerSearchManyTool(piOld as never, deps()).registered, false);
+    assert.equal(registered.length, 0, "old host ignoring exposure must not get a direct declaration");
+    const piNoApi = { registerTool: (t: Tool) => { registered.push(t); } };
+    assert.equal(registerSearchManyTool(piNoApi as never, deps()).registered, false);
+    assert.equal(registered.length, 0);
+  });
+
+  test("registers when host tools carry exposure", () => {
+    const registered: Tool[] = [];
+    const pi = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search", exposure: "direct" }] };
+    assert.equal(registerSearchManyTool(pi as never, deps()).registered, true);
+    assert.equal(registered[0]?.exposure, "codemode");
+  });
+});
+
+describe("search_many execution", () => {
+  test("2+ structural queries preserve order, typed hits without snippets, per-query coverage", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("c1", { queries: [
+      { query: "refreshSession" },
+      { query: "who calls refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const structured = outcome["structuredContent"] as ManyResult;
+    assert.equal(Value.Check(SearchManyOutputSchema, structured), true, JSON.stringify(structured));
+    assert.deepEqual(structured.queries.map((q) => q.query), ["refreshSession", "who calls refreshSession?"]);
+    assert.deepEqual(structured.queries.map((q) => q.mode), ["symbol", "callers"]);
+    assert.deepEqual(structured.queries.map((q) => q.outcome), ["found", "found"]);
+    const first = structured.queries[0]!;
+    assert.ok(first.hits.length >= 1, "symbol query returns at least the definition hit");
+    const hit = first.hits[0]!;
+    assert.equal(hit["path"], "src/session.ts");
+    assert.equal(hit["startLine"], 10); assert.equal(hit["endLine"], 12);
+    assert.equal(hit["group"], "primary"); assert.equal(hit["kind"], "symbol");
+    assert.equal(hit["symbol"], "refreshSession");
+    assert.equal(hit["confidence"], "verified"); assert.equal(hit["freshness"], "current");
+    assert.deepEqual(hit["provenance"], { provider: "codegraph", operation: "query --json" });
+    assert.equal("snippet" in hit, false, "snippets omitted so scripts use read");
+    assert.equal(first.omittedHits, 0);
+    assert.equal(first.coverage.truncated, false);
+    assert.ok(Array.isArray(first.coverage.providers) && first.coverage.providers.length > 0);
+    const second = structured.queries[1]!;
+    const callerHit = second.hits.find((h) => h["path"] === "src/middleware.ts");
+    assert.ok(callerHit, JSON.stringify(second.hits));
+    assert.equal(callerHit["relatedSymbol"], "refreshSession");
+  });
+
+  test("explicit literal/path/glob routes are per-query unsupported with recovery, structural sibling succeeds", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([refreshDefinition()]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c2", { queries: [
+      { query: '"refreshSession"' },
+      { query: "src/**/*.ts" },
+      { query: "refreshSession" },
+      { query: "application/json" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["unsupported", "unsupported", "found", "unsupported"]);
+    assert.deepEqual(s.queries.map((q) => q.mode), ["text", "path", "symbol", "text"]);
+    for (const q of [s.queries[0]!, s.queries[1]!, s.queries[3]!]) {
+      assert.equal(q.hits.length, 0);
+      assert.match(q.message ?? "", /direct `search`/, "recovery message names direct search");
+      assert.equal(q.coverage.completeness, "unknown");
+    }
+    assert.equal(structural.opens.length, 1, "only the structural query reached retrieval");
+  });
+
+  test("unavailable structural provider yields unavailable, never empty-as-proof, no host fallback hits", async () => {
+    const structural = fakeStructural({ open: { status: "unavailable", detail: "codegraph missing" }, search: () => evidenceResult([]), relationships: () => evidenceResult([]) });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c3", { queries: [{ query: "refreshSession" }, { query: "who calls refreshSession?" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["unavailable", "unavailable"]);
+    for (const q of s.queries) { assert.equal(q.hits.length, 0); assert.notEqual(q.outcome, "empty"); }
+  });
+
+  test("malformed, empty and too-many queries are rejected before any provider", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition()]) });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    for (const params of [
+      { queries: [] },
+      { queries: Array.from({ length: 5 }, () => ({ query: "refreshSession" })) },
+      { queries: [{ query: "" }] },
+      { queries: [{ query: "   " }] },
+      { queries: [{ query: "refreshSession", workdir: "sub" }] },
+      { queries: [{ query: "refreshSession", mode: "symbol" }] },
+      {},
+      { queries: "refreshSession" },
+    ] as unknown[]) {
+      const outcome = await tool.execute("bad", params, undefined, undefined, toolContext());
+      assert.equal(outcome["isError"], true, JSON.stringify(params));
+    }
+    assert.equal(structural.opens.length, 0);
+    assert.equal(structural.searches.length, 0);
+  });
+
+  test("scope denial is per-query denied, reaches no provider for that query, sibling succeeds, no writes", async () => {
+    const before = await fixture.read("src/session.ts");
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition()]) });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c4", { queries: [
+      { query: "refreshSession", scope: "../outside" },
+      { query: "refreshSession" },
+    ] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "denied");
+    assert.match(s.queries[0]?.message ?? "", /scope/);
+    assert.equal(s.queries[1]?.outcome, "found");
+    assert.equal(structural.opens.length, 1);
+    assert.equal(await fixture.read("src/session.ts"), before, "no writes");
+  });
+
+  test("search not active in host selection denies every query and never claims success", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition()]) });
+    const tool = createSearchManyTool(deps({ structural, allowedTools: () => ["read", "grep"] })) as unknown as Tool;
+    const outcome = await tool.execute("c5", { queries: [{ query: "refreshSession" }] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], true);
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "denied");
+    assert.match(s.queries[0]?.message ?? "", /not active/);
+    assert.equal(structural.opens.length, 0);
+  });
+
+  test("never records delivered blocks, even complete ones", async () => {
+    const delivered = createDeliveredFunctions();
+    const tool = createSearchManyTool(deps({ delivered })) as unknown as Tool;
+    const outcome = await tool.execute("c6", { queries: [{ query: "refreshSession" }] }, undefined, undefined, toolContext());
+    assert.equal((outcome["structuredContent"] as ManyResult).queries[0]?.outcome, "found");
+    assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), []);
+  });
+
+  test("hits are capped per query with exact omitted count and truncated coverage", async () => {
+    const items: Evidence[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      const rel = `cap/file${String(i).padStart(2, "0")}.ts`;
+      await fixture.write(rel, "export function capSymbol(): number { return 1; }\n");
+      const hash = await fixture.hash(rel);
+      items.push({
+        id: `codegraph:${rel}:capSymbol`, kind: "symbol",
+        provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+        confidence: "verified", freshness: "current",
+        refs: [refTo(workspaceId(), hash, rel, 1, 1, "capSymbol")],
+        name: "capSymbol", symbolKind: "function",
+      });
+    }
+    const structural = fakeStructural({ search: () => evidenceResult(items), relationships: () => evidenceResult([]) });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c7", { queries: [{ query: "which files define capSymbol?" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    const q = s.queries[0]!;
+    assert.equal(q.outcome, "found", JSON.stringify(q));
+    assert.ok(q.hits.length <= 24, `capped at 24, got ${String(q.hits.length)}`);
+    assert.ok(q.omittedHits > 0, `omitted reported, got ${String(q.omittedHits)}`);
+    assert.equal(q.hits.length + q.omittedHits, 30, "hits + omitted accounts for all flattened hits");
+    assert.equal(q.coverage.truncated, true);
+    for (const hit of q.hits) assert.equal("snippet" in hit, false);
+  });
+
+  test("a non-nested direct call is refused (fail-closed if a host ignores exposure)", async () => {
+    const tool = createSearchManyTool({
+      ...deps(), isNestedCall: () => false,
+    }) as unknown as Tool;
+    const ctx = { cwd: fixture.root, sessionManager: { getSessionId: () => "s", getLeafId: () => "l" }, signal: undefined };
+    const outcome = await tool.execute("direct", { queries: [{ query: "refreshSession" }] }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /codemode/i);
+  });
+
+  test("scope is echoed on the query result", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("c8", { queries: [{ query: "refreshSession", scope: "src" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.scope, "src");
+  });
+});
