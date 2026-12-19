@@ -19,7 +19,8 @@ export type SuiteName =
   | "arch"
   | "hard"
   | "autotest"
-  | "autotest-tdd";
+  | "autotest-tdd"
+  | "workflow";
 
 export type ArmId =
   | "A"

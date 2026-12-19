@@ -18,6 +18,7 @@ import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
+import { WORKFLOW_TASKS } from "./corpus/workflow/tasks.ts";
 import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
 
@@ -118,6 +119,12 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("R"), armById("AT"), armById("ATG")],
     selectableArms: [...AUTOTEST_POLICY_ARMS],
   },
+  workflow: {
+    name: "workflow",
+    planLabel: "Workflow pilot plan",
+    tasks: WORKFLOW_TASKS,
+    arms: [armById("A"), armById("S")],
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
@@ -132,6 +139,7 @@ export const SUITE_NAMES = [
   "hard",
   "autotest",
   "autotest-tdd",
+  "workflow",
 ] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
