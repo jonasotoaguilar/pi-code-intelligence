@@ -1,6 +1,14 @@
+import { open as fsOpen } from "node:fs/promises";
+
 import Type from "typebox";
 import Value from "typebox/value";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import {
+  READ_SNAPSHOT_MAX_BYTES,
+  resolveSnapshotPath,
+  type ReadSnapshots,
+} from "../../context/read-snapshots.ts";
 
 /**
  * Mutating-tool observer (A03): the native `edit` and `write` tools changed a file, so evidence
@@ -86,19 +94,24 @@ interface BatchDetails {
  * is one bit for the whole session, so the first edited file already answers "evidence may be
  * stale"; the file is kept in the fact because that is what a fact is.
  */
-function batchEditedPath(detailsValue: unknown): string | undefined {
+function batchEditedPaths(detailsValue: unknown): string[] {
   if (detailsValue === undefined || !Value.Check(BatchDetailsSchema, detailsValue)) {
-    return undefined;
+    return [];
   }
+  const paths: string[] = [];
   for (const file of (detailsValue as BatchDetails).files) {
     if (file.status === "edited") {
       const path = readablePath(file.path);
       if (path !== undefined) {
-        return path;
+        paths.push(path);
       }
     }
   }
-  return undefined;
+  return paths;
+}
+
+function batchEditedPath(detailsValue: unknown): string | undefined {
+  return batchEditedPaths(detailsValue)[0];
 }
 
 interface Details {
@@ -197,15 +210,118 @@ export function createMutationTracker(): MutationTracker {
 }
 
 /**
- * Registers the `tool_result` handler beside the Bash one. Registration only: no I/O, no process
- * and no scheduling, and nothing is re-indexed when the mark is set.
+ * Every file one result proves changed: all edited batch entries, or the single fact. The
+ * tracker's one-bit mark needs only the first, but snapshot refresh needs each path.
  */
-export function registerMutationResultHook(pi: Pick<ExtensionAPI, "on">, tracker: MutationTracker): void {
-  pi.on("tool_result", (event: unknown) => {
+export function readMutationFactsList(event: unknown): MutationFacts[] {
+  const first = readMutationFacts(event);
+  if (first === undefined) return [];
+  try {
+    const detailsValue = (event as Record<string, unknown>)?.["details"];
+    const paths = batchEditedPaths(detailsValue);
+    if (paths.length > 0) return paths.map((path) => ({ toolName: first.toolName, path }));
+  } catch {
+    // Fall through to the single fact already read.
+  }
+  return [first];
+}
+
+/**
+ * Refreshes one snapshot from disk with a bounded read (T1): at most the snapshot cap is ever
+ * held, over-cap forgets, and any failure forgets without throwing. Exported so the composition
+ * can supply it as the native-write callback; the hook itself only calls it when wired.
+ */
+export async function refreshReadSnapshotFromDisk(
+  snapshots: ReadSnapshots,
+  path: string,
+  cwd?: string,
+): Promise<void> {
+  const absolutePath = resolveSnapshotPath(path, cwd);
+  try {
+    const handle = await fsOpen(absolutePath, "r");
     try {
-      const facts = readMutationFacts(event);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of handle.createReadStream()) {
+        total += chunk.byteLength;
+        if (total > READ_SNAPSHOT_MAX_BYTES) {
+          snapshots.forget(absolutePath);
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+      snapshots.record(absolutePath, Buffer.concat(chunks));
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    try {
+      snapshots.forget(absolutePath);
+    } catch {
+      // Best-effort bookkeeping only.
+    }
+  }
+}
+
+/** Callback the composition may supply for a native `write`: refresh the snapshot for the file. */
+export type NativeWriteSnapshotRefresh = (
+  facts: MutationFacts,
+  cwd: string | undefined,
+) => void | Promise<void>;
+
+export interface MutationResultHookOptions {
+  /**
+   * When supplied (and no `onNativeWrite` callback is), a proven native `write` refreshes its
+   * snapshot from disk with a bounded read. Absent both, this hook reads no file at all and
+   * keeps its original observe-only contract exactly.
+   */
+  snapshots?: ReadSnapshots;
+  /**
+   * Called (and awaited when it returns a promise) for each file a successful native `write`
+   * proves changed, with the session cwd from the handler context. Owned `edit`/`rewrite`
+   * refresh in-tool and never invoke this. A throwing callback is swallowed.
+   */
+  onNativeWrite?: NativeWriteSnapshotRefresh;
+}
+
+function cwdOfValue(value: unknown): string | undefined {
+  const cwd = (value as { cwd?: unknown } | undefined)?.cwd;
+  return typeof cwd === "string" && cwd.length > 0 ? cwd : undefined;
+}
+
+/**
+ * Registers the `tool_result` handler beside the Bash one. With no snapshot options it stays
+ * registration-only (no I/O); wired with snapshots or a callback, a proven native `write`
+ * additionally refreshes that file's snapshot. The handler still returns `undefined` in every
+ * case, so the host result is untouched. If the host does not await an async handler, a
+ * callback refresh can race a following edit — the conservative reading is that the stale
+ * guard then sees the pre-write snapshot and may refuse, never that it edits stale bytes.
+ */
+export function registerMutationResultHook(
+  pi: Pick<ExtensionAPI, "on">,
+  tracker: MutationTracker,
+  options: MutationResultHookOptions = {},
+): void {
+  pi.on("tool_result", async (event: unknown, ctx?: unknown) => {
+    try {
+      const all = readMutationFactsList(event);
+      const facts = all[0];
       if (facts !== undefined) {
         tracker.record(facts);
+        if (facts.toolName === "write" && (options.onNativeWrite !== undefined || options.snapshots !== undefined)) {
+          const cwd = cwdOfValue(ctx) ?? cwdOfValue(event);
+          for (const fact of all) {
+            try {
+              if (options.onNativeWrite !== undefined) {
+                await options.onNativeWrite(fact, cwd);
+              } else if (options.snapshots !== undefined) {
+                await refreshReadSnapshotFromDisk(options.snapshots, fact.path, cwd);
+              }
+            } catch {
+              // A refresh failure never changes the result the host already has.
+            }
+          }
+        }
       }
     } catch {
       // An observation never changes the result the host already has.

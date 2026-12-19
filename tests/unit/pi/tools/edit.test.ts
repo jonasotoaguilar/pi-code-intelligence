@@ -14,6 +14,7 @@ import { after, describe, test } from "node:test";
 import { createEditToolDefinition, type EditOperations } from "@earendil-works/pi-coding-agent";
 import Value from "typebox/value";
 
+import { createReadSnapshots, readSnapshotStaleMessage, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import {
   createEditReplacementTool,
   EDIT_BATCH_AND_EDITS_MESSAGE,
@@ -1072,6 +1073,116 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.equal(read(root, "race.txt"), "one one\ntwo two\n");
     assert.equal(first["isError"], undefined);
     assert.equal(second["isError"], undefined);
+  });
+});
+
+describe("stale edit guard (T1): internal read snapshots, no model-visible hash", () => {
+  function seeded(rootDir: string, relativePath: string, content: string): ReadSnapshots {
+    write(rootDir, relativePath, content);
+    const snapshots = createReadSnapshots();
+    snapshots.record(relativePath, Buffer.from(content, "utf8"), rootDir);
+    return snapshots;
+  }
+
+  test("single native edit refuses a stale file with the exact message and writes nothing; digest absent", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "alpha.txt", SAMPLE);
+    write(root, "alpha.txt", "ALPHA\nBETA-CHANGED\nGAMMA\n");
+    const before = bytesOf(root, "alpha.txt");
+    const tool = harness({ snapshots });
+    const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }, root);
+    assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+    assert.equal(bytesOf(root, "alpha.txt").equals(before), true);
+    assert.equal(/[0-9a-f]{64}/.test(message), false);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false);
+  });
+
+  test("no snapshot fails open to native behaviour; a fresh snapshot allows the edit and refreshes it", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", SAMPLE);
+    const snapshots = createReadSnapshots();
+    const tool = harness({ snapshots });
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, root);
+    assert.equal(result["isError"], undefined);
+    assert.equal(read(root, "alpha.txt"), "ALPHA\nbeta\nGAMMA\n");
+    // Refreshed: a later external change is now stale against the post-edit bytes.
+    assert.equal(snapshots.lookup("alpha.txt", root), digest(root, "alpha.txt"));
+    write(root, "alpha.txt", "ALPHA\nbeta\nGAMMA external\n");
+    const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }, root);
+    assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+  });
+
+  test("batch: a stale file is refused per-file while other files still apply (partial semantics preserved)", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "a.txt", "foo a\n");
+    write(root, "b.txt", "foo b\n");
+    snapshots.record("b.txt", Buffer.from("foo b\n"), root);
+    write(root, "a.txt", "foo a external\n");
+    const tool = harness({ snapshots });
+    const result = await call(
+      tool,
+      {
+        files: [
+          { path: "a.txt", edits: [{ oldText: "foo", newText: "bar" }] },
+          { path: "b.txt", edits: [{ oldText: "foo", newText: "bar" }] },
+        ],
+      },
+      root,
+    );
+    assert.equal(result["isError"], true, textOf(result));
+    assert.ok(textOf(result).includes(readSnapshotStaleMessage("a.txt")), textOf(result));
+    assert.equal(read(root, "a.txt"), "foo a external\n", "stale file unchanged");
+    assert.equal(read(root, "b.txt"), "bar b\n", "fresh file applied");
+    const details = result["details"] as { files: Array<{ path: string; status: string; error?: string }>; edited: number; failed: number };
+    assert.equal(details.edited, 1);
+    assert.equal(details.failed, 1);
+    assert.equal(details.files[1]?.status, "edited");
+    assert.equal(snapshots.lookup("b.txt", root), digest(root, "b.txt"), "edited batch file refreshed");
+  });
+
+  test("replace_all: stale guard fires inside the queue before any write, single and batch", async () => {
+    for (const batch of [false, true]) {
+      const root = scratchRoot();
+      const snapshots = seeded(root, "alpha.txt", "foo foo\n");
+      write(root, "alpha.txt", "foo foo external\n");
+      let writes = 0;
+      const tool = harness({
+        snapshots,
+        replaceAllFileIo: {
+          readFile: async (p) => await fsReadFile(p),
+          writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); },
+        },
+      });
+      if (!batch) {
+        const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }, root);
+        assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+      } else {
+        const result = await call(tool, { files: [{ path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }] }, root);
+        assert.equal(result["isError"], true, textOf(result));
+        assert.ok(textOf(result).includes(readSnapshotStaleMessage("alpha.txt")), textOf(result));
+      }
+      assert.equal(writes, 0);
+      assert.equal(read(root, "alpha.txt"), "foo foo external\n");
+    }
+  });
+
+  test("replace_all success refreshes the snapshot from the final bytes", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "alpha.txt", "foo foo\n");
+    const tool = harness({ snapshots });
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }, root);
+    assert.equal(result["isError"], undefined, textOf(result));
+    assert.equal(read(root, "alpha.txt"), "bar bar\n");
+    assert.equal(snapshots.lookup("alpha.txt", root), digest(root, "alpha.txt"));
+  });
+
+  test("without a registry the schema and results are unchanged (no digest anywhere)", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", SAMPLE);
+    const tool = harness();
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, root);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(result)), false);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false);
   });
 });
 

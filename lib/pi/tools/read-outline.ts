@@ -67,17 +67,24 @@ export interface ReadCapture {
   bytes: number;
   complete: boolean;
   overCap: boolean;
+  /** Bytes this capture may hold; the outline cap by default, raised only for snapshot capture. */
+  readonly maxBytes: number;
 }
 
-export function createReadCapture(): ReadCapture {
-  return { chunks: [], bytes: 0, complete: false, overCap: false };
+/**
+ * A capture bounded at `maxBytes` (default the outline cap). Raising the cap is a snapshot-only
+ * decision by the caller: {@link buildReadOutlineFooter} still refuses bytes past
+ * {@link READ_OUTLINE_MAX_CAPTURE_BYTES}, so the shipped footer contract is unchanged.
+ */
+export function createReadCapture(maxBytes: number = READ_OUTLINE_MAX_CAPTURE_BYTES): ReadCapture {
+  return { chunks: [], bytes: 0, complete: false, overCap: false, maxBytes };
 }
 
 function captureChunk(capture: ReadCapture, chunk: Uint8Array): void {
   if (capture.overCap) {
     return;
   }
-  if (capture.bytes + chunk.byteLength > READ_OUTLINE_MAX_CAPTURE_BYTES) {
+  if (capture.bytes + chunk.byteLength > capture.maxBytes) {
     capture.overCap = true;
     capture.chunks.length = 0;
     capture.bytes = 0;

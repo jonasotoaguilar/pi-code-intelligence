@@ -14,6 +14,7 @@ import {
   type RewriteFrozenTarget,
 } from "../../../../lib/pi/tools/rewrite-apply.ts";
 import { createRewritePreviewTool, type RewritePreviewDetails } from "../../../../lib/pi/tools/rewrite.ts";
+import { createReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
 /**
@@ -473,5 +474,31 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
     );
     assert.match(message, /unsupported-language/i, message);
     assert.equal(bytesOf(root, "src/main.py").toString("utf8"), "print(1)\n");
+  });
+});
+
+describe("rewrite apply refreshes read snapshots (T1): final bytes recorded, no new refusal", () => {
+  test("after a successful applied write the snapshot hashes the final bytes", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo and foo\n");
+    const plan = planOf(root, [["src/a.txt", 2]]);
+    const snapshots = createReadSnapshots();
+    // A deliberately stale prior snapshot must not refuse the rewrite (it hash-checks its own frozen plan).
+    snapshots.record(join(realpathSync(root), "src/a.txt"), Buffer.from("unrelated prior bytes"));
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root), { snapshots });
+    assert.equal(result.edited, 1);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "bar and bar\n");
+    const finalHash = createHash("sha256").update(bytesOf(root, "src/a.txt")).digest("hex");
+    assert.equal(snapshots.lookup(join(realpathSync(root), "src/a.txt")), finalHash);
+    assert.equal(snapshots.isStale(join(realpathSync(root), "src/a.txt"), bytesOf(root, "src/a.txt")), false);
+  });
+
+  test("without a snapshots option the apply is unchanged", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo foo\n");
+    const plan = planOf(root, [["src/a.txt", 2]]);
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root));
+    assert.equal(result.edited, 1);
+    assert.equal(/[0-9a-f]{64}/.test(result.text), false);
   });
 });

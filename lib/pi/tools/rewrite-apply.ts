@@ -48,6 +48,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 import type { WorkspaceIdentity } from "../../../contracts/workspace.ts";
+import type { ReadSnapshots } from "../../context/read-snapshots.ts";
 import { isIgnoredDirectory, isIgnoredFile, isSensitiveFile } from "../../providers/knowledge/policy.ts";
 import {
   applyNormalizedReplacements,
@@ -149,6 +150,12 @@ export interface RewriteApplyOptions {
   readonly beforeWrite?: (target: RewriteFrozenTarget) => void | Promise<void>;
   /** Test seam for the optional AST backend; only AST plans load it. */
   readonly loadAstBackend?: AstBackendLoader;
+  /**
+   * Session read-snapshot registry (T1). After a target's write succeeds, its final bytes
+   * are recorded so a later edit guards against the rewritten content. This adds no stale
+   * refusal of its own — the frozen-plan hash check above is the rewrite's guard, unchanged.
+   */
+  readonly snapshots?: ReadSnapshots;
 }
 
 export interface RewriteApplyEntry {
@@ -612,6 +619,13 @@ export async function applyRewriteFrozenPlan(
         });
       });
       if (written.status === "ok") {
+        // Refresh only: record the exact bytes just written (over-cap forgets). A refresh
+        // failure must never turn an edited file into a failed one.
+        try {
+          options.snapshots?.record(item.absolutePath, newBytes);
+        } catch {
+          // The write already succeeded; the snapshot is bookkeeping.
+        }
         entries.push({ path: target.path, status: "edited", occurrences: target.occurrences });
         continue;
       }

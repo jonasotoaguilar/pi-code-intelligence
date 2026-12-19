@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,6 +7,7 @@ import { after, describe, test } from "node:test";
 
 import Value from "typebox/value";
 
+import { createReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import type { WorkspaceIdentity } from "../../../../contracts/workspace.ts";
 import {
   createRewriteTool,
@@ -1070,5 +1072,22 @@ describe("rewrite tool: huge AST replacements stay bounded (verifier blocker 2)"
     const matchLength = `log("${capture}")`.length;
     assert.equal(target.transformedLengthChars, content.length - matchLength + renderedLength);
     assert.equal(textOf(root, "src/one.ts"), content);
+  });
+});
+
+describe("rewrite tool refreshes read snapshots on apply (T1)", () => {
+  test("snapshots wired through tool deps hash the final applied bytes", async () => {
+    const root = scratchRoot();
+    write(root, "src/alpha.txt", "foo foo\n");
+    const snapshots = createReadSnapshots();
+    const handle = harness(root, { snapshots });
+    const preview = structured(await execute(handle, { scope: "src", oldText: "foo", newText: "bar" }, root));
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected a preview");
+    const applied = structured(await execute(handle, { planRef: preview.planRef }, root));
+    assert.equal(applied.outcome, "applied");
+    assert.equal(textOf(root, "src/alpha.txt"), "bar bar\n");
+    const finalHash = createHash("sha256").update(readFileSync(join(root, "src/alpha.txt"))).digest("hex");
+    assert.equal(snapshots.lookup(join(realpathSync(root), "src/alpha.txt")), finalHash);
   });
 });

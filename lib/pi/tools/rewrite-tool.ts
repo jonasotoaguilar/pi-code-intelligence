@@ -237,6 +237,8 @@ export interface RewriteToolDeps {
   beforeWrite?: RewriteApplyOptions["beforeWrite"];
   /** Test seam only, passed to both engines; the composition never supplies it. */
   loadAstBackend?: AstBackendLoader;
+  /** Session read-snapshot registry (T1), forwarded to the apply engine's refresh. */
+  snapshots?: RewriteApplyOptions["snapshots"];
 }
 
 /**
@@ -590,6 +592,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
           signal: applySignal,
           ...(deps.beforeWrite === undefined ? {} : { beforeWrite: deps.beforeWrite }),
           ...(deps.loadAstBackend === undefined ? {} : { loadAstBackend: deps.loadAstBackend }),
+          ...(deps.snapshots === undefined ? {} : { snapshots: deps.snapshots }),
         },
       );
     } catch (error) {

@@ -56,6 +56,7 @@ import {
   type DeliveredBlock,
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
+import { READ_SNAPSHOT_MAX_BYTES, type ReadSnapshots } from "../../context/read-snapshots.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
@@ -66,6 +67,7 @@ import {
   capturedBytes,
   createReadCapture,
   langForReadPath,
+  READ_OUTLINE_MAX_CAPTURE_BYTES,
   readLocalFileChunks,
   teeReadChunks,
   type ReadCapture,
@@ -340,6 +342,12 @@ export interface ReadReplacementDeps {
    * absent, every plain read returns the host's bytes exactly as before.
    */
   delivered?: DeliveredFunctions;
+  /**
+   * The session registry of internal raw-byte read snapshots (T1). When wired, a successful
+   * direct top-level plain full-file read records the exact host-streamed bytes' hash — never
+   * emitted anywhere. Absent, reads behave exactly as before.
+   */
+  snapshots?: ReadSnapshots;
 }
 
 type Rejected = { readonly status: "rejected"; readonly message: string };
@@ -1331,10 +1339,23 @@ export function createReadReplacementTool(
         params.offset === undefined &&
         params.limit === undefined &&
         langForReadPath(params.path) !== undefined;
+      // T1 snapshots: a successful direct plain full-file read (any extension) tees the same
+      // host stream into a snapshot capture. The cap is raised only for that capture — the
+      // outline footer still refuses bytes past its own 1 MiB cap inside buildReadOutlineFooter,
+      // so its shipped contract and output bytes are unchanged. Batch items (annotate false),
+      // paged reads and nested codemode calls never capture for a snapshot.
+      const snapshotEligible =
+        deps.snapshots !== undefined &&
+        annotate === true &&
+        !nested &&
+        params.offset === undefined &&
+        params.limit === undefined;
       let capture: ReadCapture | undefined;
       let definition;
-      if (outlineEligible) {
-        capture = createReadCapture();
+      if (outlineEligible || snapshotEligible) {
+        capture = createReadCapture(
+          snapshotEligible ? READ_SNAPSHOT_MAX_BYTES : READ_OUTLINE_MAX_CAPTURE_BYTES,
+        );
         const tee = capture;
         definition = createReadToolDefinition(cwd, {
           operations: {
@@ -1373,6 +1394,28 @@ export function createReadReplacementTool(
       // Not exactly one text block — an image, or a result this arm has nothing to say about.
       if (text === undefined) {
         return untouched;
+      }
+      // T1: record the internal snapshot from the exact bytes the host just streamed (never a
+      // re-read, never the displayed/truncated text). Only a successful, complete capture of a
+      // snapshot-eligible read records; an over-cap capture forgets any prior snapshot. The
+      // hash never leaves this registry — output, details and structuredContent stay native.
+      if (snapshotEligible && capture !== undefined && deps.snapshots !== undefined) {
+        const failed = (native as { isError?: unknown }).isError === true;
+        if (!failed) {
+          if (capture.complete && !capture.overCap) {
+            try {
+              deps.snapshots.record(params.path, capturedBytes(capture), cwd);
+            } catch {
+              // A snapshot failure never changes the read result.
+            }
+          } else if (capture.overCap) {
+            try {
+              deps.snapshots.forget(params.path, cwd);
+            } catch {
+              // As above: observing a snapshot must not cost the read.
+            }
+          }
+        }
       }
       // T1: the continuation map, computed from the bytes the host just streamed (never a re-read)
       // and only when the host itself truncated this plain full read. It is held apart from the

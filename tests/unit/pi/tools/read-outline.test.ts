@@ -18,7 +18,16 @@ import {
   createReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
-import { buildReadOutlineFooter, langForReadPath, READ_OUTLINE_MARKER } from "../../../../lib/pi/tools/read-outline.ts";
+import { createReadSnapshots, READ_SNAPSHOT_MAX_BYTES, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
+import {
+  buildReadOutlineFooter,
+  capturedBytes,
+  createReadCapture,
+  langForReadPath,
+  READ_OUTLINE_MARKER,
+  READ_OUTLINE_MAX_CAPTURE_BYTES,
+  teeReadChunks,
+} from "../../../../lib/pi/tools/read-outline.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 import { fakeStructural, type StructuralScript } from "../../intelligence/support.ts";
 
@@ -69,11 +78,12 @@ interface Registered {
   ) => Promise<Record<string, unknown>>;
 }
 
-function harness(authorization?: () => never, delivered?: DeliveredFunctions): Registered {
+function harness(authorization?: () => never, delivered?: DeliveredFunctions, snapshots?: ReadSnapshots): Registered {
   return createReadReplacementTool({
     resolveWorkspace: async () => resolved(),
     ...(authorization === undefined ? {} : { authorization: authorization as never }),
     ...(delivered === undefined ? {} : { delivered }),
+    ...(snapshots === undefined ? {} : { snapshots }),
   }) as unknown as Registered;
 }
 
@@ -1179,5 +1189,46 @@ describe("a symbol selector read carries no map", () => {
     const result = await call(tool, { path: "src/session-outline.ts", symbol: "validateSession" });
     assert.equal(textOf(result).includes(READ_OUTLINE_MARKER), false);
     assert.match(textOf(result), /export function validateSession/);
+  });
+});
+
+describe("snapshot capture cap beside the outline cap (T1)", () => {
+  async function* chunkSource(parts: readonly Uint8Array[]): AsyncGenerator<Uint8Array> {
+    for (const part of parts) yield part;
+  }
+
+  test("createReadCapture(cap) bounds at the given cap; the default stays the outline cap", async () => {
+    const raised = createReadCapture(READ_SNAPSHOT_MAX_BYTES);
+    const payload = Buffer.alloc(READ_OUTLINE_MAX_CAPTURE_BYTES + 16, 0x61);
+    for await (const _chunk of teeReadChunks(raised, chunkSource([payload]))) { /* drain */ }
+    assert.equal(raised.complete, true);
+    assert.equal(raised.overCap, false);
+    assert.equal(capturedBytes(raised).byteLength, payload.byteLength);
+    const overRaised = createReadCapture(READ_SNAPSHOT_MAX_BYTES);
+    for await (const _chunk of teeReadChunks(overRaised, chunkSource([Buffer.alloc(READ_SNAPSHOT_MAX_BYTES + 1, 0x62)]))) { /* drain */ }
+    assert.equal(overRaised.overCap, true);
+    assert.equal(overRaised.complete, false);
+  });
+
+  test("the outline footer still refuses bytes past its own 1 MiB cap even when captured for a snapshot", async () => {
+    const bytes = Buffer.from("export const x = 1;\n".repeat(60_000), "utf8");
+    assert.ok(bytes.byteLength > READ_OUTLINE_MAX_CAPTURE_BYTES);
+    assert.ok(bytes.byteLength <= READ_SNAPSHOT_MAX_BYTES);
+    const footer = await buildReadOutlineFooter({ path: "big.ts", bytes, complete: true, shownLines: 2000, nextOffset: 2001 });
+    assert.equal(footer, undefined);
+  });
+
+  test("a 1-2 MiB truncated .ts read records a snapshot, omits the footer, and matches native bytes", async () => {
+    const line = `// ${"x".repeat(500)}\n`;
+    const content = line.repeat(2600); // ~1.3 MiB, >2000 lines so the host truncates display
+    const bytes = Buffer.from(content, "utf8");
+    assert.ok(bytes.byteLength > READ_OUTLINE_MAX_CAPTURE_BYTES && bytes.byteLength <= READ_SNAPSHOT_MAX_BYTES, String(bytes.byteLength));
+    write("big-snap.ts", bytes);
+    const snapshots = createReadSnapshots();
+    const ours = await call(harness(undefined, undefined, snapshots), { path: "big-snap.ts" });
+    const theirs = await nativeCall({ path: "big-snap.ts" });
+    assert.equal(textOf(ours), textOf(theirs), "outline/snapshot wiring changed no output bytes");
+    assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false);
+    assert.equal(snapshots.lookup(join(root, "big-snap.ts")), createHash("sha256").update(bytes).digest("hex"));
   });
 });

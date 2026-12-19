@@ -29,9 +29,7 @@
 
 import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
-import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve as nodeResolve } from "node:path";
+import { access as fsAccess, open as fsOpen, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
 
 import {
   createEditToolDefinition,
@@ -43,6 +41,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 
+import {
+  READ_SNAPSHOT_MAX_BYTES,
+  readSnapshotStaleMessage,
+  resolveSnapshotPath,
+  type ReadSnapshots,
+} from "../../context/read-snapshots.ts";
 import { appendSummaryToResult } from "../hooks/auto-test.ts";
 import {
   applyNormalizedReplacements,
@@ -340,6 +344,12 @@ export interface EditReplacementDeps {
   /** Test seam for the two checks inside the replace_all mutation queue; absent means real FS IO. */
   replaceAllFileIo?: EditReplaceAllFileIo;
   /**
+   * The session read-snapshot registry (T1). When wired, an edit of a file whose on-disk bytes
+   * no longer hash to the snapshot taken at read time is refused before writing; successful
+   * mutations refresh the snapshot. Absent, behaviour is exactly the host's.
+   */
+  snapshots?: ReadSnapshots;
+  /**
    * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
    * ships; the seam exists so a test can observe the operations the host's own execution performs,
    * and therefore that its per-file mutation queue serialises them.
@@ -472,17 +482,100 @@ function validateBatchFiles(files: readonly unknown[]): void {
 /* replace_all: literal replacement inside the host's per-file queue          */
 /* -------------------------------------------------------------------------- */
 
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
-/** The host's `resolveToCwd`, replicated for the queue key: unicode spaces, `@` prefix, `~`. */
+/**
+ * The host's `resolveToCwd`, replicated for the queue key: unicode spaces, `@` prefix, `~`.
+ * Delegates to the snapshot registry's resolver so read, edit and observer keys always agree.
+ */
 function resolveEditPath(filePath: string, cwd: string): string {
-  let normalized = filePath.replace(UNICODE_SPACES, " ");
-  if (normalized.startsWith("@")) normalized = normalized.slice(1);
-  if (normalized === "~") return homedir();
-  if (normalized.startsWith("~/") || normalized.startsWith("~\\")) {
-    return join(homedir(), normalized.slice(2));
+  return resolveSnapshotPath(filePath, cwd);
+}
+
+/**
+ * The file's current raw bytes when they fit the snapshot cap, read without ever holding more
+ * than the cap: `undefined` past the cap, and an IO failure propagates to the caller that
+ * decides what it means (guard: fail open to the host's own error; refresh: forget).
+ */
+async function readBytesBounded(absolutePath: string, maxBytes: number): Promise<Buffer | undefined> {
+  const handle = await fsOpen(absolutePath, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of handle.createReadStream()) {
+      total += chunk.byteLength;
+      if (total > maxBytes) return undefined;
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    await handle.close();
   }
-  return isAbsolute(normalized) ? nodeResolve(normalized) : nodeResolve(cwd, normalized);
+}
+
+/**
+ * The stale guard for a native (host-executed) edit: when a snapshot exists and the file's
+ * current raw bytes hash differently, refuse before the host runs. No snapshot, an over-cap
+ * file (forgotten), or an unreadable file (the host's own error stands) all fail open.
+ */
+async function assertSnapshotFresh(
+  snapshots: ReadSnapshots | undefined,
+  displayPath: string,
+  cwd: string,
+): Promise<void> {
+  if (snapshots === undefined) return;
+  const absolutePath = resolveEditPath(displayPath, cwd);
+  let recorded: string | undefined;
+  try {
+    recorded = snapshots.lookup(absolutePath);
+  } catch {
+    return;
+  }
+  if (recorded === undefined) return;
+  let current: Buffer | undefined;
+  try {
+    current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
+  } catch {
+    return;
+  }
+  if (current === undefined) {
+    snapshots.forget(absolutePath);
+    return;
+  }
+  if (snapshots.isStale(absolutePath, current)) {
+    throw new Error(readSnapshotStaleMessage(displayPath));
+  }
+}
+
+/**
+ * Refreshes a snapshot after a successful mutation, from the final bytes when they are known
+ * or a bounded read of disk otherwise. Any failure forgets the snapshot and never surfaces:
+ * a refresh must not change a result the mutation already earned. Over-cap forgets.
+ */
+async function refreshSnapshot(
+  snapshots: ReadSnapshots | undefined,
+  displayPath: string,
+  cwd: string,
+  finalBytes?: Uint8Array,
+): Promise<void> {
+  if (snapshots === undefined) return;
+  const absolutePath = resolveEditPath(displayPath, cwd);
+  try {
+    if (finalBytes !== undefined) {
+      snapshots.record(absolutePath, finalBytes);
+      return;
+    }
+    const current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
+    if (current === undefined) {
+      snapshots.forget(absolutePath);
+      return;
+    }
+    snapshots.record(absolutePath, current);
+  } catch {
+    try {
+      snapshots.forget(absolutePath);
+    } catch {
+      // Forgetting is best-effort too; the mutation result stands regardless.
+    }
+  }
 }
 
 /**
@@ -551,6 +644,7 @@ async function executeReplaceAllFile(
   cwd: string,
   signal: AbortSignal | undefined,
   io?: EditReplaceAllFileIo,
+  snapshots?: ReadSnapshots,
 ): Promise<{ readonly counts: readonly number[]; readonly occurrences: number }> {
   const absolutePath = resolveEditPath(path, cwd);
   const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
@@ -571,6 +665,11 @@ async function executeReplaceAllFile(
     throwIfAborted();
     const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    // T1 stale guard, inside the queue on the bytes just read (no extra IO): a snapshot that
+    // no longer matches refuses before anything is computed or written.
+    if (snapshots !== undefined && snapshots.isStale(absolutePath, rawBytes)) {
+      throw new Error(readSnapshotStaleMessage(path));
+    }
     // A lossy decode could rewrite invalid bytes outside every match.
     if (!isUtf8(rawBytes)) {
       throw new Error(editReplaceAllInvalidUtf8Message(path));
@@ -588,6 +687,8 @@ async function executeReplaceAllFile(
     if (!freshBytes.equals(rawBytes)) throw new Error(editReplaceAllChangedMessage(path));
     throwIfAborted();
     await writeFile(absolutePath, finalContent, "utf-8");
+    // Refresh from the exact final bytes; an over-cap result forgets. Never alters the outcome.
+    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"));
     // A write already committed must report success; a late abort cannot un-write the bytes.
     return { counts, occurrences: counts.reduce((sum, count) => sum + count, 0) };
   });
@@ -619,18 +720,23 @@ async function editOneFile(
   ctx: Parameters<EditExecute>[4],
   cwd: string,
   replaceAllIo?: EditReplaceAllFileIo,
+  snapshots?: ReadSnapshots,
 ): Promise<{ readonly block: string; readonly details: EditBatchFileDetails }> {
   const { index, total } = position;
   try {
     if (file.replace_all === true) {
-      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal, replaceAllIo);
+      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal, replaceAllIo, snapshots);
       return {
         block: editBatchReplaceAllFileLine(index, total, file.path, counts),
         details: { path: file.path, status: "edited", replaced: occurrences, replacements: counts, occurrences },
       };
     }
+    // T1 stale guard at the top of this file's turn: a stale file refuses here while the
+    // rest of the batch still applies (partial semantics unchanged).
+    await assertSnapshotFresh(snapshots, file.path, cwd);
     // The host's own execution, which is also what carries the per-file mutation queue.
     await definition.execute(toolCallId, nativeInput(file.path, file.edits), signal, onUpdate, ctx);
+    await refreshSnapshot(snapshots, file.path, cwd);
     const replaced = editsOf(file).length;
     return {
       block: editBatchFileLine(index, total, file.path, replaced),
@@ -686,6 +792,7 @@ export function createEditReplacementTool(
           cwdOf(ctx) ?? process.cwd(),
           signal,
           deps.replaceAllFileIo,
+          deps.snapshots,
         );
         const result: Record<string, unknown> = {
           content: [{ type: "text" as const, text: editReplaceAllSuccessText(filePath, counts) }],
@@ -694,6 +801,8 @@ export function createEditReplacementTool(
         const summary = await autoTestSummaryFor(deps, [filePath], cwdOf(ctx), toolCallId, signal);
         return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
       }
+      // T1 stale guard before the host runs; no snapshot fails open to native behaviour.
+      await assertSnapshotFresh(deps.snapshots, path ?? "", cwdOf(ctx) ?? process.cwd());
       // The host's own call: its validation, its queue, its errors and its result object.
       const result = (await definition.execute(
         toolCallId,
@@ -703,6 +812,9 @@ export function createEditReplacementTool(
         ctx,
       )) as EditExecuteResult;
       if (result === undefined || result === null || typeof result !== "object") return result;
+      if ((result as { isError?: unknown }).isError !== true) {
+        await refreshSnapshot(deps.snapshots, path ?? "", cwdOf(ctx) ?? process.cwd());
+      }
       const summary = await autoTestSummaryFor(
         deps,
         changedFilesFromSingleEdit(params, result as unknown as Record<string, unknown>),
@@ -741,6 +853,7 @@ export function createEditReplacementTool(
         ctx,
         cwdOf(ctx) ?? process.cwd(),
         deps.replaceAllFileIo,
+        deps.snapshots,
       );
       blocks.push(outcome.block);
       files.push(outcome.details);
