@@ -44,6 +44,11 @@ import {
 import Type from "typebox";
 
 import { appendSummaryToResult } from "../hooks/auto-test.ts";
+import {
+  applyNormalizedReplacements,
+  findLiteralOccurrences,
+  normalizeToLF,
+} from "./literal-replacements.ts";
 import { cwdOf } from "./session-context.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
@@ -480,74 +485,6 @@ function resolveEditPath(filePath: string, cwd: string): string {
   return isAbsolute(normalized) ? nodeResolve(normalized) : nodeResolve(cwd, normalized);
 }
 
-function normalizeToLF(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-/** Line ending of the line containing `offset`, as the host's splice chooses it. */
-function lineEndingAt(content: string, offset: number): string {
-  let lineFeed = content.indexOf("\n", offset);
-  if (lineFeed === -1) lineFeed = content.lastIndexOf("\n", offset);
-  if (lineFeed === -1) return content.includes("\r") ? "\r" : "\n";
-  return content[lineFeed - 1] === "\r" ? "\r\n" : "\n";
-}
-
-interface NormalizedReplacement {
-  readonly matchIndex: number;
-  readonly matchLength: number;
-  readonly newText: string;
-}
-
-/**
- * Splices replacements matched in the LF-normalized text into the original text, so untouched
- * lines keep their bytes (BOM excluded by the caller, CRLF included). The normalized offset map
- * is built by scanning the original once: a CRLF or a lone CR is one normalized character.
- */
-function applyNormalizedReplacements(original: string, replacements: readonly NormalizedReplacement[]): string {
-  if (!original.includes("\r")) {
-    let result = original;
-    for (let at = replacements.length - 1; at >= 0; at--) {
-      const replacement = replacements[at] as NormalizedReplacement;
-      result =
-        result.slice(0, replacement.matchIndex) +
-        replacement.newText +
-        result.slice(replacement.matchIndex + replacement.matchLength);
-    }
-    return result;
-  }
-  const offsets: number[] = [];
-  let originalOffset = 0;
-  let normalizedOffset = 0;
-  while (originalOffset < original.length) {
-    offsets[normalizedOffset] = originalOffset;
-    if (original.startsWith("\r\n", originalOffset)) originalOffset += 2;
-    else originalOffset += 1;
-    normalizedOffset += 1;
-  }
-  offsets[normalizedOffset] = original.length;
-  const parts: string[] = [];
-  let position = 0;
-  for (const replacement of replacements) {
-    const start = offsets[replacement.matchIndex] ?? original.length;
-    const end = offsets[replacement.matchIndex + replacement.matchLength] ?? original.length;
-    parts.push(original.slice(position, start));
-    const ending = lineEndingAt(original, start);
-    parts.push(ending === "\n" ? replacement.newText : replacement.newText.replaceAll("\n", ending));
-    position = end;
-  }
-  parts.push(original.slice(position));
-  return parts.join("");
-}
-
-/** Non-overlapping occurrence offsets of a literal needle. */
-function findOccurrences(text: string, needle: string): number[] {
-  const found: number[] = [];
-  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) {
-    found.push(at);
-  }
-  return found;
-}
-
 /**
  * The whole replace_all computation against one original snapshot, before any byte is written. Every
  * edit matches the original text, so a later edit cannot consume text created by an earlier one;
@@ -566,7 +503,7 @@ function computeReplaceAll(
     const newText = normalizeToLF(edit.newText);
     if (oldText.length === 0) throw new Error(editReplaceAllEmptyMessage(path, index));
     if (oldText === newText) throw new Error(editReplaceAllIdenticalMessage(path, index));
-    const occurrences = findOccurrences(normalizedOriginal, oldText);
+    const occurrences = findLiteralOccurrences(normalizedOriginal, oldText);
     if (occurrences.length === 0) throw new Error(editReplaceAllNotFoundMessage(path, index));
     counts.push(occurrences.length);
     for (const matchIndex of occurrences) {
