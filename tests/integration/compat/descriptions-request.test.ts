@@ -36,7 +36,9 @@ import {
   LS_DESCRIPTION_LINE,
 } from "../../../contracts/tools.ts";
 import { TOOL_DESCRIPTION_CARRIER } from "../../../lib/pi/prompts/descriptions.ts";
-import { BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+
+import { BASH_PROMPT_SNIPPET, BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
 
 /** The host's own `<tools>` line for `bash`, the one owning the name replaces. */
 const HOST_BASH_SNIPPET = "Execute bash commands (ls, grep, find, etc.)";
@@ -390,9 +392,9 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     const editDescription = named(request, "edit")?.description ?? "";
     assert.ok(editDescription.startsWith(nativeEdit), "edit keeps the host's own description as prefix");
     assert.match(editDescription, /replace_all/, "the appended sentence advertises replace_all");
-    // `bash` is owned in a different way: its declaration follows the seam (the sentence is the
-    // seam's line, so with the arm off the description is the host's own), and its own metadata is
-    // the `<tools>` line, which no arm controls.
+    // `bash` is owned in a different way: its declaration carries the owned purpose clause in
+    // either arm (T8), while the seam's sentence still follows the arm and is absent here. Its own
+    // metadata is also the `<tools>` line, which no arm controls.
     const prompt = request.systemPrompt ?? "";
     assert.equal(prompt.includes(`- bash: ${BASH_PROMPT_SNIPPET}`), true, "the owned <tools> line survives the arm");
     assert.equal(
@@ -404,6 +406,11 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
       named(request, "bash")?.description.includes(BASH_DESCRIPTION_LINE),
       false,
       "the sentence is the seam's: with the arm off it is absent, as on any tool",
+    );
+    assert.equal(
+      named(request, "bash")?.description,
+      `${createBashToolDefinition(process.cwd()).description} ${BASH_PURPOSE_CLAUSE}`,
+      "the owned bash description is the native words plus its purpose clause, arm off",
     );
 
     for (const name of ["find", "ls"]) {

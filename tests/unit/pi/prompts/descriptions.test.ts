@@ -10,6 +10,7 @@ import {
   LS_DESCRIPTION_LINE,
 } from "../../../../contracts/tools.ts";
 import { registerCodeIntelligence } from "../../../../lib/pi/index.ts";
+import { BASH_PURPOSE_CLAUSE } from "../../../../lib/pi/tools/bash.ts";
 import {
   registerToolDescriptionLoadout,
   TOOL_DESCRIPTION_CARRIER,
@@ -121,6 +122,21 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   const ls = described.find((tool) => tool.name === "ls");
   assert.equal(find?.description, `${HOST_FIND} ${FIND_DESCRIPTION_LINE}`);
   assert.equal(ls?.description, `${HOST_LS} ${LS_DESCRIPTION_LINE}`);
+});
+
+test("the seam appends its line after an owned bash purpose clause and leaves it alone with the arm off", () => {
+  // T8: an owned bash declaration already carries the purpose clause on the native words. The
+  // seam's behaviour is unchanged: arm on appends its sentence once after whatever is declared,
+  // arm off rewrites nothing, so the clause is the only addition in either arm.
+  const owned = { name: "bash", description: `${HOST_BASH} ${BASH_PURPOSE_CLAUSE}` };
+  const declared = [...hostDeclarations().filter((tool) => tool.name !== "bash"), owned];
+  const flag = { enabled: true };
+  const seam = carrier(flag);
+  const on = declaredAfter(declared, seam.changes(declared));
+  assert.equal(on.find((tool) => tool.name === "bash")?.description, `${HOST_BASH} ${BASH_PURPOSE_CLAUSE} ${BASH_DESCRIPTION_LINE}`);
+  flag.enabled = false;
+  const off = declaredAfter(declared, seam.changes(declared));
+  assert.equal(off.find((tool) => tool.name === "bash")?.description, owned.description, "arm off: the clause stands alone, nothing appended");
 });
 
 test("(b) read, grep and edit keep the host's own description, byte for byte", () => {
