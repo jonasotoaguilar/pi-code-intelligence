@@ -866,3 +866,114 @@ describe("rewrite preview: multi-language AST grammars (T4, S2-S6)", () => {
     assert.equal(literal.targets.length, 1);
   });
 });
+
+describe("rewrite preview: verifier regressions B1-B4 (literal $, MISSING recovery, _ expando, cpp <<)", () => {
+  async function previewOf(
+    root: string,
+    scope: string,
+    pattern: string,
+    replacement: string,
+  ): Promise<RewritePreviewDetails> {
+    return detailsOf(await call(harness(root), { scope, pattern, replacement }, root));
+  }
+
+  test("B1: literal $ inside python/rust strings and rust macro $x:expr match literally", async () => {
+    const root = scratchRoot();
+    const cases: ReadonlyArray<readonly [string, string, string, string, string]> = [
+      // path, pattern, replacement, source, expected after
+      ["src/a.py", 'print("$5")', 'write("$5")', 'print("$5")\n', 'write("$5")\n'],
+      ["src/b.py", 'print("$home")', 'write("$home")', 'print("$home")\n', 'write("$home")\n'],
+      ["src/c.py", 'print("$")', 'write("$")', 'print("$")\n', 'write("$")\n'],
+      ["src/d.py", 'print("$$")', 'write("$$")', 'print("$$")\n', 'write("$$")\n'],
+      ["src/e.rs", 'println!("$5")', 'eprintln!("$5")', 'fn main() { println!("$5"); }\n', 'fn main() { eprintln!("$5"); }\n'],
+      ["src/f.rs", "macro_rules! $M { ($x:expr) => { $$$B } }", "macro_rules! $M { ($x:expr) => { ($$$B) } }", "macro_rules! m { ($x:expr) => { $x + 1 } }\n", "macro_rules! m { ($x:expr) => { ($x + 1) } }\n"],
+    ];
+    for (const [path, pattern, replacement, source, expected] of cases) {
+      write(root, path, source);
+      const details = await previewOf(root, path, pattern, replacement);
+      assert.equal(details.targets[0]?.occurrences, 1, `${path} pattern ${pattern}`);
+      assert.equal(details.targets[0]?.afterPreview, expected, path);
+      assert.equal(readFileSync(join(root, path), "utf8"), source, path);
+    }
+  });
+
+  test("B1: literal $ in go/c/cpp/csharp/ruby strings and ruby $stdout match literally", async () => {
+    const root = scratchRoot();
+    const cases: ReadonlyArray<readonly [string, string, string, string, string]> = [
+      ["src/a.go", '$F("$5")', 'logCall("$5")', 'package main\nfunc main() { fmt.Println("$5") }\n', 'package main\nfunc main() { logCall("$5") }\n'],
+      ["src/b.c", 'printf("$5");', 'puts("$5");', 'int main(void) { printf("$5"); }\n', 'int main(void) { puts("$5"); }\n'],
+      ["src/c.cpp", 'printf("$5");', 'puts("$5");', 'int main() { printf("$5"); }\n', 'int main() { puts("$5"); }\n'],
+      ["src/d.cs", 'Console.WriteLine("$5")', 'Console.Error.WriteLine("$5")', 'class A { static void Main() { Console.WriteLine("$5"); } }\n', 'class A { static void Main() { Console.Error.WriteLine("$5"); } }\n'],
+      ["src/e.rb", 'puts "$1"', 'warn "$1"', 'puts "$1"\n', 'warn "$1"\n'],
+      ["src/f.rb", "puts $stdout", "warn $stdout", "puts $stdout\n", "warn $stdout\n"],
+    ];
+    for (const [path, pattern, replacement, source, expected] of cases) {
+      write(root, path, source);
+      const details = await previewOf(root, path, pattern, replacement);
+      assert.equal(details.targets[0]?.occurrences, 1, `${path} pattern ${pattern}`);
+      assert.equal(details.targets[0]?.afterPreview, expected, path);
+      assert.equal(readFileSync(join(root, path), "utf8"), source, path);
+    }
+  });
+
+  test("B3: literal _ identifiers in c/cpp replacements are not unbound captures; real $ captures still bind", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.c", 'int main(void) { printf("x"); }\n');
+    const cDetails = await previewOf(root, "src/a.c", "printf($A);", "puts(_GNU_SOURCE);");
+    assert.equal(cDetails.targets[0]?.afterPreview, 'int main(void) { puts(_GNU_SOURCE); }\n');
+    write(root, "src/b.cpp", 'int main() { printf("x"); }\n');
+    const cppDetails = await previewOf(root, "src/b.cpp", "printf($A);", "puts(_WIN32);");
+    assert.equal(cppDetails.targets[0]?.afterPreview, "int main() { puts(_WIN32); }\n");
+    write(root, "src/c.c", 'int main(void) { printf("x"); }\n');
+    const mixed = await previewOf(root, "src/c.c", "printf($A);", "puts($A); /* _GNU_SOURCE */");
+    assert.equal(mixed.targets[0]?.occurrences, 1);
+  });
+
+  test("B4: cpp std::cout << $A; pattern matches (never a complete zero-match preview)", async () => {
+    const root = scratchRoot();
+    const source = 'int main() { std::cout << "hi"; }\n';
+    write(root, "src/main.cpp", source);
+    const details = await previewOf(root, "src/main.cpp", "std::cout << $A;", "std::cerr << $A");
+    assert.equal(details.targets[0]?.occurrences, 1);
+    assert.equal(details.targets[0]?.afterPreview, 'int main() { std::cerr << "hi"; }\n');
+    assert.equal(readFileSync(join(root, "src/main.cpp"), "utf8"), source);
+  });
+
+  test("B2: malformed JSON/C/C++/Rust/Ruby/Lua/Java/Python patterns and replacements refuse, bytes unchanged", async () => {
+    const root = scratchRoot();
+    const cases: ReadonlyArray<readonly [string, string, string, string, RegExp]> = [
+      // path, pattern, replacement, source, refusal message
+      ["src/a.json", '{"a": $$A}', '{"a": $$A', '{"a":1}\n', /replacement.*malformed|malformed/i],
+      ["src/b.json", '{"a": $$A', '{"a": $$A, "b": 2}', '{"a":1}\n', /pattern.*malformed|malformed/i],
+      ["src/c.c", "printf($A);", "puts($A;", 'int main(void) { printf("x"); }\n', /replacement.*malformed|malformed/i],
+      ["src/d.cpp", "printf($A);", "puts($A;", 'int main() { printf("x"); }\n', /replacement.*malformed|malformed/i],
+      ["src/e.rs", "println!($A)", "eprintln!($A;", 'fn main() { println!("x"); }\n', /replacement.*malformed|malformed/i],
+      ["src/f.rb", "puts $A", "warn($A", 'puts "x"\n', /replacement.*malformed|malformed/i],
+      ["src/g.lua", "print($A)", "warn($A", 'print("x")\n', /replacement.*malformed|malformed/i],
+      ["src/h.lua", "print($A", "warn($A)", 'print("x")\n', /pattern.*malformed|malformed/i],
+      ["src/i.java", "System.out.println($A", "System.err.println($A)", 'class A { void m() { System.out.println("x"); } }\n', /pattern.*malformed|malformed/i],
+      ["src/j.py", "print($A", "write($A)", 'print("x")\n', /pattern.*malformed|malformed/i],
+      ["src/k.rb", "puts($A", "warn($A)", 'puts "x"\n', /pattern.*malformed|malformed/i],
+      ["src/l.cpp", "printf($A", "puts($A);", 'int main() { printf("x"); }\n', /pattern.*malformed|malformed/i],
+    ];
+    for (const [path, pattern, replacement, source, message] of cases) {
+      write(root, path, source);
+      assert.match(
+        await rejection(harness(root), { scope: path, pattern, replacement }, root),
+        message,
+        `${path} pattern ${pattern} replacement ${replacement}`,
+      );
+      assert.equal(readFileSync(join(root, path), "utf8"), source, path);
+    }
+  });
+
+  test("B2: a source with MISSING-token recovery (lua unclosed call) refuses as parse error", async () => {
+    const root = scratchRoot();
+    write(root, "src/broken.lua", 'print("x"\n');
+    assert.match(
+      await rejection(harness(root), { scope: "src/broken.lua", pattern: "print($A)", replacement: "warn($A)" }, root),
+      /parse/i,
+    );
+    assert.equal(readFileSync(join(root, "src/broken.lua"), "utf8"), 'print("x"\n');
+  });
+});

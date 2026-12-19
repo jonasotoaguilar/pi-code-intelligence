@@ -65,6 +65,8 @@ export interface AstNodeLike {
   children(): readonly AstNodeLike[];
   namedChildren(): readonly AstNodeLike[];
   isLeaf(): boolean;
+  /** Present on real `@ast-grep/napi` nodes; absent on minimal injected fakes. */
+  isNamed?(): boolean;
   getMatch(name: string): AstNodeLike | null;
   getMultipleMatches(name: string): readonly AstNodeLike[];
   findAll(matcher: unknown): readonly AstNodeLike[];
@@ -204,15 +206,132 @@ export async function availableAstGrammars(
   return available;
 }
 
+/** One genuine `$NAME`/`$$NAME`/`$$$NAME` token found in a pattern/template source. */
+interface MetaToken {
+  readonly start: number;
+  /** End index one past the name (the token may legitimately be followed by punctuation). */
+  readonly end: number;
+  readonly run: number;
+  readonly name: string;
+  readonly kind: AstCaptureKind;
+}
+
 /**
- * The pattern/template source to parse and compile for one grammar: `$`-runs rewritten 1:1 to
- * the grammar's expando character when that character is not `$` (lengths and therefore every
- * capture offset are preserved). Identity for `$` grammars, so JS/TS behaviour is unchanged.
+ * Genuine capture tokens in `source`: a `$`-run of 1-3 followed by `[A-Z][A-Z0-9_]*`, not
+ * preceded by an identifier character (so `a$B` stays one identifier) and not followed by a
+ * lowercase letter (so `$Abc` stays an identifier, matching leaf classification). Literal
+ * `$` text — `$5`, `$home`, `$stdout`, a lone `$`, `$$` inside a string — never matches
+ * `[A-Z]`-led names at all, and tokens starting inside an excluded range (string content or
+ * comments, by parser position — see `prepareAstSource`) are skipped.
+ */
+function scanMetaTokens(
+  source: string,
+  excluded: readonly (readonly [number, number])[],
+): MetaToken[] {
+  const tokens: MetaToken[] = [];
+  const pattern = /(?<![A-Za-z0-9_$µ_])(\$+)([A-Z][A-Z0-9_]*)(?![a-z])/g;
+  for (const match of source.matchAll(pattern)) {
+    const run = (match[1] as string).length;
+    if (run > 3) continue;
+    const start = match.index;
+    if (excluded.some(([from, to]) => start >= from && start < to)) continue;
+    tokens.push({
+      start,
+      end: start + run + (match[2] as string).length,
+      run,
+      name: match[2] as string,
+      kind: run === 3 ? "multi" : "single",
+    });
+  }
+  return tokens;
+}
+
+/** Rewrites each token's `$`-run 1:1 to the expando character (offsets preserved). */
+function applyTokenRewrite(source: string, expando: string, tokens: readonly MetaToken[]): string {
+  if (tokens.length === 0) return source;
+  let out = "";
+  let position = 0;
+  for (const token of tokens) {
+    out += source.slice(position, token.start) + expando.repeat(token.run);
+    position = token.start + token.run;
+  }
+  return out + source.slice(position);
+}
+
+/**
+ * The pattern/template source to parse and compile for one grammar: genuine `$NAME` capture
+ * tokens (see `scanMetaTokens`) rewritten 1:1 to the grammar's expando character when that
+ * character is not `$` (lengths and therefore every capture offset are preserved). Identity
+ * for `$` grammars, so JS/TS behaviour is unchanged. This standalone form has no parser
+ * positions, so it cannot exclude string/comment interiors; the internal paths use
+ * `prepareAstSource`, which does.
  */
 export function astSourceForGrammar(grammar: AstGrammarId, source: string): string {
   const expando = expandoCharForGrammar(grammar);
   if (expando === "$") return source;
-  return source.replace(/\$+/g, (run) => expando.repeat(run.length));
+  return applyTokenRewrite(source, expando, scanMetaTokens(source, []));
+}
+
+/** A prepared pattern/template source plus the start offsets of its rewritten capture tokens. */
+interface PreparedAstSource {
+  readonly source: string;
+  /** Token starts in the rewritten source (= original offsets), or undefined for `$` grammars. */
+  readonly captureTokenStarts: ReadonlySet<number> | undefined;
+}
+
+const EXACT_META_TOKEN = /^\${1,3}[A-Z][A-Z0-9_]*$/;
+
+/**
+ * Ranges of literal interiors in a parsed original source: comment leaves and string/char
+ * content leaves (and template fragments), EXCEPT a content leaf whose whole text is one
+ * capture token (`"$A"` — a whole-fragment capture, which stays a genuine token). Partial
+ * fragments (`"cost $A"`, `"$5"`, `"$$"`) stay excluded, so their `$` text is never rewritten.
+ */
+function excludedLiteralRanges(root: AstNodeLike): Array<readonly [number, number]> {
+  const ranges: Array<readonly [number, number]> = [];
+  const walk = (node: AstNodeLike): void => {
+    if (node.isLeaf()) {
+      const kind = node.kind();
+      const text = node.text();
+      const isContent =
+        (kind.includes("string") && kind.includes("content")) ||
+        kind.endsWith("_fragment") ||
+        (kind.includes("char") && kind.includes("content"));
+      if ((kind === "comment" || isContent) && !EXACT_META_TOKEN.test(text)) {
+        const range = node.range();
+        ranges.push([range.start.index, range.end.index] as const);
+      }
+      return;
+    }
+    for (const child of node.children()) walk(child);
+  };
+  walk(root);
+  return ranges;
+}
+
+/**
+ * Prepares one pattern/template for a grammar using parser positions: parses the ORIGINAL
+ * source once to exclude string/comment interiors, rewrites only genuine capture tokens to
+ * the expando character, and reports their starts so capture collection accepts exactly
+ * those tokens — a literal expando-spelled identifier in the original (`_GNU_SOURCE` under
+ * the `_` grammars, `µA` under the `µ` grammars) is never misread as a capture. If the
+ * original does not parse at all, the source passes through unchanged and the caller's own
+ * parse/validation refuses it by name.
+ */
+function prepareAstSource(backend: AstGrepBackend, grammar: AstGrammarId, source: string): PreparedAstSource {
+  const expando = expandoCharForGrammar(grammar);
+  if (expando === "$") return { source, captureTokenStarts: undefined };
+  let root: AstNodeLike;
+  try {
+    root = backend.parse(grammar, source).root();
+  } catch {
+    return { source, captureTokenStarts: undefined };
+  }
+  const tokens = scanMetaTokens(source, excludedLiteralRanges(root));
+  return {
+    source: applyTokenRewrite(source, expando, tokens),
+    captureTokenStarts: new Set(tokens.map((token) => token.start)),
+  };
 }
 
 export type AstCaptureKind = "single" | "multi";
@@ -273,11 +392,21 @@ function classifyCaptureText(
 export function collectAstCaptureRefs(
   root: AstNodeLike,
   metaPrefixes: readonly string[] = ["$"],
+  captureTokenStarts?: ReadonlySet<number>,
 ): AstCaptureRef[] {
   const refs: AstCaptureRef[] = [];
   const walk = (node: AstNodeLike): void => {
     const kind = node.kind();
     if (kind === "comment") return;
+    // Token-restricted collection (expando grammars): only nodes starting exactly at a
+    // rewritten `$NAME` token count as captures. Every other expando-spelled identifier
+    // (`_GNU_SOURCE`, a user-written `µA`) is literal text and is not even classified, so
+    // it can neither bind nor throw as a malformed reference.
+    if (captureTokenStarts !== undefined && !captureTokenStarts.has(node.range().start.index)) {
+      if (node.isLeaf()) return;
+      for (const child of node.children()) walk(child);
+      return;
+    }
     if (node.isLeaf()) {
       const classified = classifyCaptureText(node.text(), kind.endsWith("_fragment"), metaPrefixes);
       if (classified !== undefined) {
@@ -340,6 +469,46 @@ function errorNodesOf(root: AstNodeLike): readonly AstNodeLike[] {
   return root.findAll({ rule: { kind: "ERROR" } });
 }
 
+/**
+ * Recovery markers tree-sitter inserts for malformed input, which a plain ERROR-kind search
+ * misses (probed across grammars): a missing token is a ZERO-WIDTH node — anonymous closers
+ * (`)`, `]`, `}`) in lua/c/cpp/rust/ruby/json, and named insertions (missing identifier,
+ * `end`, …). Legitimate zero-width nodes in valid pattern parses are anonymous non-closers
+ * (java's synthetic `;`, cpp's `...` pack marker), so those two shapes stay clean. napi
+ * exposes no `isMissing()`, so this walk is the detection.
+ */
+const ZERO_WIDTH_CLOSING_KINDS: ReadonlySet<string> = new Set([")", "]", "}", ">", '"', "'", "`"]);
+
+/** Depth-first search with early exit; `visit` returning true stops the walk. */
+function walkTree(root: AstNodeLike, visit: (node: AstNodeLike) => boolean): boolean {
+  const stack: AstNodeLike[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop() as AstNodeLike;
+    if (visit(node)) return true;
+    const children = node.children();
+    for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index] as AstNodeLike);
+  }
+  return false;
+}
+
+/** True when the tree carries an ERROR node or a zero-width MISSING/recovery insertion. */
+function hasBadRecoveryNode(root: AstNodeLike): boolean {
+  if (errorNodesOf(root).length > 0) return true;
+  return walkTree(root, (node) => {
+    const range = node.range();
+    if (range.start.index !== range.end.index) return false;
+    return ZERO_WIDTH_CLOSING_KINDS.has(node.kind()) || node.isNamed?.() === true;
+  });
+}
+
+/** True when some zero-width node has the given kind (the cpp `...` pack marker, B4). */
+function hasZeroWidthKind(root: AstNodeLike, kind: string): boolean {
+  return walkTree(root, (node) => {
+    const range = node.range();
+    return range.start.index === range.end.index && node.kind() === kind;
+  });
+}
+
 function parseOrRefuse(
   backend: AstGrepBackend,
   grammar: AstGrammarId,
@@ -375,20 +544,36 @@ function metaRefPlaceholderSource(grammar: AstGrammarId, source: string): string
   return source.replace(new RegExp(`${escaped}{1,3}[A-Z][A-Z0-9_]*`, "g"), placeholder);
 }
 
-/** True when every ERROR node in `root` vanishes once capture references are placeholders. */
+/**
+ * True when every ERROR/MISSING-recovery marker in `root` vanishes once capture references
+ * are placeholders. The placeholder reparse must itself be recovery-free: a genuinely
+ * malformed source (unbalanced brackets, missing `)`) stays malformed after substitution
+ * and is never masked by the meta-token allowance.
+ */
 function errorsAreOnlyMetaTokens(
   backend: AstGrepBackend,
   grammar: AstGrammarId,
   sourceForParse: string,
   root: AstNodeLike,
 ): boolean {
-  if (errorNodesOf(root).length === 0) return true;
-  try {
-    const reparsed = parseOrRefuse(backend, grammar, metaRefPlaceholderSource(grammar, sourceForParse), "pattern");
-    return errorNodesOf(reparsed).length === 0;
-  } catch {
-    return false;
+  if (!hasBadRecoveryNode(root)) return true;
+  const placeholder = metaRefPlaceholderSource(grammar, sourceForParse);
+  const candidates = [placeholder];
+  // A fragment that is a valid statement only with its terminator (cpp `std::cout << _A`
+  // raw-parses as a declaration ERROR at top level; with `;` it is an expression statement)
+  // is context, not malformation. Appending the terminator cannot mask genuine damage: an
+  // unclosed `puts(x;` stays MISSING-`)` with or without it.
+  const trimmedPlaceholder = placeholder.trimEnd();
+  if (!trimmedPlaceholder.endsWith(";") && !trimmedPlaceholder.endsWith("}")) candidates.push(`${placeholder};`);
+  for (const candidate of candidates) {
+    try {
+      const reparsed = parseOrRefuse(backend, grammar, candidate, "pattern");
+      if (!hasBadRecoveryNode(reparsed)) return true;
+    } catch {
+      // Try the next candidate / fail closed below.
+    }
   }
+  return false;
 }
 
 /** Throws `message` when a parse tree carries ERROR nodes beyond meta-reference tokens. */
@@ -442,6 +627,28 @@ function compileOrRefuse(backend: AstGrepBackend, grammar: AstGrammarId, pattern
 }
 
 /**
+ * Compiles a prepared pattern source, refusing by name on failure. B4 (cpp, probed):
+ * `std::cout << _A;` parses as a parameter_pack_expansion carrying a zero-width `...`
+ * marker, and the matcher compiled from that shape matches nothing in a function body —
+ * a silent complete zero-match preview. The same source without the trailing `;` compiles
+ * (through napi's pattern extraction) to the binary-expression matcher that does match,
+ * so when — and only when — a cpp pattern tree carries that zero-width pack marker, the
+ * semicolon-stripped form is compiled instead. Match spans then exclude the statement
+ * `;`, which the source keeps; the un-stripped form is never silently accepted.
+ */
+function compilePatternSource(
+  backend: AstGrepBackend,
+  grammar: AstGrammarId,
+  patternSource: string,
+  patternRoot: AstNodeLike,
+): unknown {
+  if (grammar === "cpp" && patternSource.trimEnd().endsWith(";") && hasZeroWidthKind(patternRoot, "...")) {
+    return compileOrRefuse(backend, grammar, patternSource.trimEnd().slice(0, -1));
+  }
+  return compileOrRefuse(backend, grammar, patternSource);
+}
+
+/**
  * Validates one LF-normalized pattern/replacement pair under one grammar: the pattern parses
  * with exactly one code node and compiles, its captures are unambiguous, and every
  * replacement reference is bound by the pattern with the same kind (single vs multi).
@@ -452,13 +659,14 @@ function validateAstPatternForGrammar(
   pattern: string,
   replacement: string,
 ): ReadonlyMap<string, AstCaptureKind> {
-  const patternSource = astSourceForGrammar(grammar, pattern);
+  const preparedPattern = prepareAstSource(backend, grammar, pattern);
+  const patternSource = preparedPattern.source;
   const patternRoot = parseOrRefuse(backend, grammar, patternSource, "pattern");
   checkPatternTree(backend, grammar, patternSource, patternRoot);
-  compileOrRefuse(backend, grammar, patternSource);
+  compilePatternSource(backend, grammar, patternSource, patternRoot);
 
   const captures = new Map<string, AstCaptureKind>();
-  for (const ref of collectAstCaptureRefs(patternRoot, metaPrefixesForGrammar(grammar))) {
+  for (const ref of collectAstCaptureRefs(patternRoot, metaPrefixesForGrammar(grammar), preparedPattern.captureTokenStarts)) {
     const existing = captures.get(ref.name);
     if (existing !== undefined && existing !== ref.kind) {
       throw new Error(
@@ -470,7 +678,8 @@ function validateAstPatternForGrammar(
   }
 
   if (replacement !== "") {
-    const replacementSource = astSourceForGrammar(grammar, replacement);
+    const preparedReplacement = prepareAstSource(backend, grammar, replacement);
+    const replacementSource = preparedReplacement.source;
     const replacementRoot = parseOrRefuse(backend, grammar, replacementSource, "replacement");
     refuseOnRealErrors(
       backend,
@@ -480,7 +689,7 @@ function validateAstPatternForGrammar(
       `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) ` +
         "in the replacement template); nothing was scanned.",
     );
-    for (const ref of collectAstCaptureRefs(replacementRoot, metaPrefixesForGrammar(grammar))) {
+    for (const ref of collectAstCaptureRefs(replacementRoot, metaPrefixesForGrammar(grammar), preparedReplacement.captureTokenStarts)) {
       const bound = captures.get(ref.name);
       const spelling = ref.kind === "multi" ? `$$$${ref.name}` : `$${ref.name}`;
       if (bound === undefined) {
@@ -540,10 +749,10 @@ export function compileAstPatternForGrammar(
   grammar: AstGrammarId,
   pattern: string,
 ): unknown {
-  const patternSource = astSourceForGrammar(grammar, pattern);
+  const patternSource = prepareAstSource(backend, grammar, pattern).source;
   const root = parseOrRefuse(backend, grammar, patternSource, "pattern");
   checkPatternTree(backend, grammar, patternSource, root);
-  return compileOrRefuse(backend, grammar, patternSource);
+  return compilePatternSource(backend, grammar, patternSource, root);
 }
 
 /**
@@ -556,7 +765,8 @@ export function replacementRefsForGrammar(
   replacement: string,
 ): readonly AstCaptureRef[] {
   if (replacement === "") return [];
-  const replacementSource = astSourceForGrammar(grammar, replacement);
+  const preparedReplacement = prepareAstSource(backend, grammar, replacement);
+  const replacementSource = preparedReplacement.source;
   const root = parseOrRefuse(backend, grammar, replacementSource, "replacement");
   refuseOnRealErrors(
     backend,
@@ -568,7 +778,7 @@ export function replacementRefsForGrammar(
   );
   // Ref ranges index the rewritten source; the 1:1 rewrite keeps lengths/offsets identical
   // in the caller's original replacement string, which rendering slices.
-  return collectAstCaptureRefs(root, metaPrefixesForGrammar(grammar));
+  return collectAstCaptureRefs(root, metaPrefixesForGrammar(grammar), preparedReplacement.captureTokenStarts);
 }
 
 /** Renders one template against one match's captures, splicing capture source slices in place. */
@@ -743,9 +953,9 @@ function renderedMetrics(
 export function findAstSpans(input: AstSpanFindInput): AstScanResult {
   const { backend, grammar, patternConfig, replacement, replacementRefs, normalizedSource, pathLabel } = input;
   const root = parseOrRefuse(backend, grammar, normalizedSource, "source");
-  if (errorNodesOf(root).length > 0) {
+  if (hasBadRecoveryNode(root)) {
     throw new Error(
-      `rewrite: source file "${pathLabel}" has a parse error (ERROR node(s)) under grammar "${grammar}"; ` +
+      `rewrite: source file "${pathLabel}" has a parse error (ERROR/MISSING node(s)) under grammar "${grammar}"; ` +
         "refusing rather than matching a broken tree.",
     );
   }
