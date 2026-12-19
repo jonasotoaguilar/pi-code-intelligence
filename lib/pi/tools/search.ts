@@ -342,7 +342,8 @@ const RELATION_CUES: readonly RegExp[] = [
   /\b(?:how does execution flow through|execution\s+(?:flow\s+)?through|flows?\s+through|flowing\s+through|trace(?:s)?\s+through|reach(?:es)?\s+through)\b/i,
   /\b(?:related\s+(?:context\s+)?(?:to|for)|context\s+(?:of|for))\b/i,
 ];
-const TOKEN_PATTERN = new RegExp(ANCHOR_TOKEN, "g");
+// Keep paths whole (`src/session.ts`) so their segments cannot pass as a plain identifier.
+const SCAN_TOKEN_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|[./])[A-Za-z0-9_$-]+)*/g;
 
 function eligibleAnchor(token: string): boolean {
   return !NON_ANCHOR_WORDS.has(token.toLowerCase()) && !isPathTerm(token);
@@ -378,10 +379,18 @@ function fallbackAnchorFor(value: string): string | undefined {
       continue;
     }
     const tail = value.slice(match.index + match[0].length);
-    for (const token of tail.match(TOKEN_PATTERN) ?? []) {
-      if (eligibleAnchor(token)) {
+    let skippedProse = false;
+    for (const token of tail.match(SCAN_TOKEN_PATTERN) ?? []) {
+      if (!eligibleAnchor(token)) {
+        skippedProse = true;
+        continue;
+      }
+      // A lowercase prose-shaped word directly after the cue (`who calls stringify?`) is the
+      // named object; after skipping prose or a path it must be unmistakably code-shaped.
+      if (!skippedProse || isStrongCodeToken(token)) {
         return token;
       }
+      skippedProse = true;
     }
   }
   return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));

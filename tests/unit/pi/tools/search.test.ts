@@ -723,6 +723,28 @@ describe("search tool routing", () => {
     assert.doesNotMatch(proseText, /fallback-prose\.txt/, "unrelated prose is not treated as a code anchor");
   });
 
+  test("relation fallback skips prose words: a prose noun after skipped words and a path segment are not anchors", async () => {
+    await fixture.write("fallback-prose-session.txt", "files are grouped into the session directory\n");
+    await fixture.write("docs/path-note.md", "The src directory contains session code.\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const prose = textOf(await tool.execute(
+      "prose-noun", { query: "Who calls into the session subsystem?" }, undefined, undefined, toolContext(fixture.root),
+    ));
+    assert.doesNotMatch(prose, /fallback-prose-session\.txt/);
+    for (const query of ["Who calls src/session.ts?", "What breaks if we change src/session.ts?"]) {
+      const path = textOf(await tool.execute(
+        "path-segment", { query }, undefined, undefined, toolContext(fixture.root),
+      ));
+      assert.doesNotMatch(path, /fallback=text/, query);
+      assert.doesNotMatch(path, /docs\/path-note\.md/, query);
+    }
+  });
+
   test("an unavailable index still falls back to the exact anchor a relation names", async () => {
     await fixture.write("fallback-anchor.txt", "see index.ts for details\nwho calls it?\nstringify(value)\nSession.refresh(input)\n");
     const structural = fakeStructural({
