@@ -156,6 +156,7 @@ export interface RewritePreviewTarget {
   readonly afterPreview: string;
   readonly previewTruncated: boolean;
   readonly omittedBeforeChars: number;
+  readonly omittedOriginalAfterChars: number;
   readonly omittedAfterChars: number;
   /** Exact length, in characters, of the full transformed content (BOM excluded). */
   readonly transformedLengthChars: number;
@@ -339,8 +340,10 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
     occurrences: matches.length,
     beforePreview: sample.beforePreview,
     afterPreview: sample.afterPreview,
-    previewTruncated: sample.omittedBeforeChars > 0 || sample.omittedAfterChars > 0,
+    previewTruncated:
+      sample.omittedBeforeChars > 0 || sample.omittedOriginalAfterChars > 0 || sample.omittedAfterChars > 0,
     omittedBeforeChars: sample.omittedBeforeChars,
+    omittedOriginalAfterChars: sample.omittedOriginalAfterChars,
     omittedAfterChars: sample.omittedAfterChars,
     transformedLengthChars: sample.transformedLengthChars,
     outputExceedsBound: sample.outputExceedsBound,
@@ -450,7 +453,8 @@ function previewText(details: RewritePreviewDetails): string {
       lines.push(
         `[preview truncated for ${target.path}: bound ${String(REWRITE_PREVIEW_MAX_PREVIEW_CHARS)} characters ` +
           `per snippet; omitted ${String(target.omittedBeforeChars)} character(s) before and ` +
-          `${String(target.omittedAfterChars)} character(s) after the shown change]`,
+          `${String(target.omittedOriginalAfterChars)} character(s) after in the original; ` +
+          `${String(target.omittedAfterChars)} character(s) after in the result]`,
       );
     }
   }

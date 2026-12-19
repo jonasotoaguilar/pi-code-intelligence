@@ -273,6 +273,21 @@ describe("rewrite preview: an explicit scope names its targets and writes nothin
     assert.equal(readFileSync(join(root, "src/deep.txt"), "utf8"), original);
   });
 
+  test("reports truncation when only the before snippet is clipped", async () => {
+    const root = scratchRoot();
+    const removed = "x".repeat(1_500);
+    const original = `${removed}tail`;
+    write(root, "src/a.txt", original);
+
+    const result = await call(harness(root), { scope: "src", oldText: removed, newText: "" }, root);
+    const target = detailsOf(result).targets[0];
+    assert.equal(target?.beforePreview, "x".repeat(1_024));
+    assert.equal(target?.afterPreview, "tail");
+    assert.equal(target?.previewTruncated, true);
+    assert.match(textOf(result), /480 character\(s\) after in the original; 0 character\(s\) after in the result/);
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), original);
+  });
+
   test("a short needle with a long replacement reports exact occurrences from a bounded sample, never a materialized rewrite", async () => {
     const root = scratchRoot();
     write(root, "src/many.txt", "a".repeat(3_000));

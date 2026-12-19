@@ -28,6 +28,7 @@ export interface ChangeSample {
   readonly beforePreview: string;
   readonly afterPreview: string;
   readonly omittedBeforeChars: number;
+  readonly omittedOriginalAfterChars: number;
   readonly omittedAfterChars: number;
   readonly transformedLengthChars: number;
   readonly outputExceedsBound: boolean;
@@ -139,6 +140,7 @@ export function buildChangeSample(
     beforePreview: bomPrefix + content.slice(startOriginal, startOriginal + budget),
     afterPreview: bomPrefix + sample,
     omittedBeforeChars,
+    omittedOriginalAfterChars: Math.max(0, content.length - startOriginal - budget),
     omittedAfterChars,
     transformedLengthChars,
     outputExceedsBound,
