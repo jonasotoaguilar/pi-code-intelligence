@@ -353,6 +353,16 @@ describe("search tool routing", () => {
     assert.equal((quoted["details"] as Details).mode, "text");
   });
 
+  test("symbol-like test or spec definition questions keep the question route", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["where is test defined?", "where is spec defined?", "find spec"]) {
+      const outcome = await tool.execute("call-symbol-test", { query }, undefined, undefined, toolContext(fixture.root));
+      assert.equal((outcome["details"] as Details).mode, "question", query);
+      assert.equal((outcome["structuredContent"] as ExploreResult).query, query);
+      assert.equal(outcome["isError"], undefined);
+    }
+  });
+
   test('{query:"who calls refreshSession?"} returns the verified caller relationship', async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(

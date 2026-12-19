@@ -95,8 +95,11 @@ export function widenForExplicitPaths(explicitPaths: readonly string[], budgets:
 /** A question explicitly asking for test evidence, distinct from a bare symbol named `tests`. */
 const TEST_DEMAND_PATTERN = new RegExp(
   [
-    String.raw`\b(?:which|what|where|list|find|show|give|all|any|identify)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests?|specs?)\b`,
-    String.raw`\bwhere\s+(?:are|is)\b[^?\n]{0,30}\b(?:tests?|specs?)\b`,
+    // Interrogatives may name one test (`which test covers X`); action verbs need the plural so
+    // a symbol lookup like `find spec` is not reclassified as a tests request.
+    String.raw`\b(?:which|what)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests?|specs?)\b`,
+    String.raw`\b(?:list|find|show|give)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests|specs)\b`,
+    String.raw`\bwhere\s+(?:are|is)\s+(?:(?:the|any|all)\s+)*(?:tests|specs)\b`,
     String.raw`\b(?:tests?|specs?|test\s+(?:cases?|files?|suites?))\s+(?:that|which|cover(?:ing|s)?|exercise(?:s)?|test(?:s)?|verify|verifies|check(?:s)?|for|of)\b`,
     String.raw`\b(?:test\s+coverage|covered\s+by\s+(?:tests?|specs?)|regression\s+tests?)\b`,
   ].join("|"),

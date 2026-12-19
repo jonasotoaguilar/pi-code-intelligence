@@ -52,7 +52,17 @@ describe("test-demand questions are recognized for evidence precedence", () => {
   });
 
   it("does not treat a bare symbol or an unrelated question as a tests request", () => {
-    for (const query of ["tests", "refreshSession", "who calls refreshSession?", "where is createServer defined"]) {
+    for (const query of [
+      "tests",
+      "refreshSession",
+      "who calls refreshSession?",
+      "where is createServer defined",
+      "where is test defined?",
+      "where is spec defined?",
+      "where is test defined in src/session.ts",
+      "find spec",
+      "which files contain tests?",
+    ]) {
       assert.equal(asksForTests(query), false, query);
     }
   });
