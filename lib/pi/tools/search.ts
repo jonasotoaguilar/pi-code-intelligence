@@ -34,7 +34,7 @@ import {
   splitDeliveredLines,
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
-import type { RequestContext } from "../../../contracts/workspace.ts";
+import type { AuthorizedScope, RequestContext, WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
@@ -302,6 +302,67 @@ export function resolveAutoMode(query: string): ConcreteSearchMode {
   // A free-form question ("which files re-export ...?") is hybrid retrieval over the raw query,
   // not a symbol lookup: pass it through unchanged so the intent resolver decides the mode.
   return "question";
+}
+
+/** True when the value carries a glob metacharacter. Shared with `search_many`. */
+export function hasGlobChars(value: string): boolean {
+  return GLOB_CHARS.test(value);
+}
+
+/**
+ * The literal term a text query searches for: matching surrounding single, double or backtick
+ * quotes are stripped from a trimmed copy used only for detection; never trim an unquoted input,
+ * whose surrounding spaces are part of the term. An empty inner (e.g. `""`) keeps the original
+ * value, so it searches the raw two-character literal instead of matching every line. Shared
+ * with `search_many` so both tools search the same literal the direct tool would.
+ */
+export function literalSearchTerm(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith("`") && trimmed.endsWith("`")))
+  ) {
+    const inner = trimmed.slice(1, -1);
+    return inner.length > 0 ? inner : value;
+  }
+  return value;
+}
+
+/**
+ * Validates a path/glob query against the authorized read roots before anything is listed: no
+ * `..` segment, no absolute escape, and a glob's literal directory prefix must itself resolve
+ * inside the workspace, so a symlinked segment cannot smuggle the search outside the scope.
+ * Shared with `search_many`, which lists through its own bounded walk instead of host text.
+ */
+export async function validateSearchPathQuery(
+  authorizedScope: AuthorizedScope,
+  workspace: WorkspaceIdentity,
+  anchor: string,
+  query: string,
+): Promise<{ readonly pattern: string } | { readonly denied: string }> {
+  if (query.split(/[\\/]+/).includes("..")) {
+    return { denied: `path query "${query}" escapes the workspace with '..'` };
+  }
+  if (isAbsolute(query)) {
+    const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
+    if (guarded.status === "denied") {
+      return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
+    }
+    // Native find interprets the pattern relative to its search root, not the workspace.
+    return { pattern: relative(anchor, guarded.realPath) || "." };
+  }
+  const literalPrefix = query.split(/[*?[]/)[0] ?? "";
+  const prefixDir = literalPrefix.slice(0, Math.max(literalPrefix.lastIndexOf("/"), literalPrefix.lastIndexOf("\\")) + 1);
+  const prefixPath = prefixDir.replace(/\\/g, "/").replace(/\/$/, "");
+  if (prefixPath.length > 0) {
+    const guarded = await resolveReadablePath(authorizedScope, workspace, prefixPath);
+    if (guarded.status === "denied") {
+      return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
+    }
+  }
+  return { pattern: query };
 }
 
 /** The query text each structural mode sends through the explore intent resolver. Shared with `search_many`. */
@@ -595,23 +656,7 @@ export function createSearchTool(
     const scopedHeader =
       scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
 
-    // Strip matching surrounding single, double or backtick quotes from a trimmed copy used
-    // only for detection; never trim an unquoted input, whose surrounding spaces are part of
-    // the term. An empty inner (e.g. `""`) keeps the original value, so it searches the raw
-    // two-character literal instead of matching every line.
-    const literalTerm = (value: string): string => {
-      const trimmed = value.trim();
-      if (
-        trimmed.length >= 2 &&
-        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-          (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-          (trimmed.startsWith("`") && trimmed.endsWith("`")))
-      ) {
-        const inner = trimmed.slice(1, -1);
-        return inner.length > 0 ? inner : value;
-      }
-      return value;
-    };
+    const literalTerm = literalSearchTerm;
 
     const hostText = async (pattern: string): Promise<string> => {
       const definition = createGrepToolDefinition(workspace.root);
@@ -665,35 +710,9 @@ export function createSearchTool(
       isError: true,
     });
 
-    /** A path query may not escape: no `..` segment, no absolute outside path, literal prefix inside. */
-    const validatePathQuery = async (
-      query: string,
-    ): Promise<{ readonly pattern: string } | { readonly denied: string }> => {
-      if (query.split(/[\\/]+/).includes("..")) {
-        return { denied: `path query "${query}" escapes the workspace with '..'` };
-      }
-      if (isAbsolute(query)) {
-        const anchor = scopeRoot ?? workspace.root;
-        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
-        if (guarded.status === "denied") {
-          return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
-        }
-        // Native find interprets the pattern relative to its search root, not the workspace.
-        return { pattern: relative(anchor, guarded.realPath) || "." };
-      }
-      // A glob's literal directory prefix must itself resolve inside the workspace, so a
-      // symlinked segment cannot smuggle the search outside the scope.
-      const literalPrefix = query.split(/[*?[]/)[0] ?? "";
-      const prefixDir = literalPrefix.slice(0, Math.max(literalPrefix.lastIndexOf("/"), literalPrefix.lastIndexOf("\\")) + 1);
-      const prefixPath = prefixDir.replace(/\\/g, "/").replace(/\/$/, "");
-      if (prefixPath.length > 0) {
-        const guarded = await resolveReadablePath(authorizedScope, workspace, prefixPath);
-        if (guarded.status === "denied") {
-          return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
-        }
-      }
-      return { pattern: query };
-    };
+    /** A path query may not escape; the shared validator states the same refusals for both tools. */
+    const validatePathQuery = (query: string) =>
+      validateSearchPathQuery(authorizedScope, workspace, scopeRoot ?? workspace.root, query);
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 

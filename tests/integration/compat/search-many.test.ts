@@ -49,6 +49,8 @@ const many = await tools.search_many({ queries: [
 text("MANY>>>" + JSON.stringify(many));
 const lit = await tools.search_many({ queries: [{ query: "\\"refreshSession\\"" }] });
 text("LIT>>>" + JSON.stringify(lit));
+const path = await tools.search_many({ queries: [{ query: "src/**/*.ts" }] });
+text("PATH>>>" + JSON.stringify(path));
 `;
 
 const SCRIPT_EXCLUDED = `
@@ -182,7 +184,8 @@ describe("search_many on the pinned host", () => {
     // Script surface: introspection discovers it and calls resolve to typed results.
     const scriptResult = text(resultOf(run, "probe-script"));
     assert.match(scriptResult, /^Script completed/u, `the script did not complete: ${scriptResult}`);
-    assert.match(sectionOf(scriptResult, "DESC"), /structural searches in one typed batch/, `describeTool discovers search_many: ${sectionOf(scriptResult, "DESC")}`);
+    assert.match(sectionOf(scriptResult, "DESC"), /independent searches in one typed batch/, `describeTool discovers search_many: ${sectionOf(scriptResult, "DESC")}`);
+    assert.match(sectionOf(scriptResult, "DESC"), /path or glob lists matching files/, `describeTool advertises path/glob: ${sectionOf(scriptResult, "DESC")}`);
     assert.match(sectionOf(scriptResult, "API"), /search_many/, `api discovers search_many: ${sectionOf(scriptResult, "API")}`);
 
     const many = JSON.parse(sectionOf(scriptResult, "MANY")) as {
@@ -200,9 +203,18 @@ describe("search_many on the pinned host", () => {
       assert.equal(typeof q.coverage.completeness, "string");
     }
 
-    const lit = JSON.parse(sectionOf(scriptResult, "LIT")) as { queries: Array<{ outcome: string; mode: string }> };
-    assert.equal(lit.queries[0]?.outcome, "unsupported");
+    const lit = JSON.parse(sectionOf(scriptResult, "LIT")) as { queries: Array<{ outcome: string; mode: string; hits: Array<Record<string, unknown>> }> };
     assert.equal(lit.queries[0]?.mode, "text");
+    assert.equal(lit.queries[0]?.outcome, "found", JSON.stringify(lit));
+    assert.ok((lit.queries[0]?.hits.length ?? 0) > 0, "quoted literal returns typed hits on the pinned host");
+    assert.equal("snippet" in (lit.queries[0]?.hits[0] ?? {}), false, "literal hits carry no snippets");
+
+    const pathResult = JSON.parse(sectionOf(scriptResult, "PATH")) as { queries: Array<{ outcome: string; mode: string; hits: Array<Record<string, unknown>> }> };
+    assert.equal(pathResult.queries[0]?.mode, "path");
+    assert.equal(pathResult.queries[0]?.outcome, "found", JSON.stringify(pathResult));
+    const pathHits = (pathResult.queries[0]?.hits ?? []).map((h) => String(h["path"]));
+    assert.ok(pathHits.includes("src/session.ts"), pathHits.join(","));
+    assert.ok(pathHits.every((p) => p.endsWith(".ts")), pathHits.join(","));
 
     // Direct search keeps its prior string behavior.
     const direct = resultOf(run, "probe-direct-search");

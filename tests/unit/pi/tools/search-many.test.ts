@@ -48,9 +48,21 @@ function refreshCaller(): Evidence {
   };
 }
 
+function textHit(relativePath: string, line: number, hash: string, pattern: string): Evidence {
+  return {
+    id: `rg:${relativePath}:${String(line)}`, kind: "text-match",
+    provenance: { provider: "ripgrep", operation: "rg --json", revision: "gen-1" },
+    confidence: "verified", freshness: "current",
+    refs: [refTo(workspaceId(), hash, relativePath, line, line, pattern)],
+    mode: "literal", line,
+    preview: "export function refreshSession(state: SessionState): SessionState {",
+  };
+}
+
 interface DepsOptions {
   structural?: RecordingStructural;
   textual?: ReturnType<typeof fakeTextual>;
+  noTextual?: boolean;
   allowedTools?: () => string[];
   delivered?: SearchManyToolDeps["delivered"];
 }
@@ -61,7 +73,10 @@ function deps(options: DepsOptions = {}): SearchManyToolDeps {
     relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
   });
   return {
-    providers: () => ({ structural, textual: options.textual ?? fakeTextual(() => evidenceResult([])) }),
+    providers: () => ({
+      structural,
+      ...(options.noTextual === true ? {} : { textual: options.textual ?? fakeTextual(() => evidenceResult([])) }),
+    }),
     resolveWorkspace: async (cwd: string) => ({ status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } }),
     allowedTools: options.allowedTools ?? (() => ["read", "grep", "search"]),
     defaults: () => ({ role: "worker", modelProfile: "universal" }),
@@ -106,10 +121,13 @@ describe("search_many surface", () => {
     assert.equal(tool.exposure, "codemode", "the example surfaces only through Codemode exposure");
     assert.ok(
       tool.description.includes(
-        'search_many({queries:[{query:"refreshSession"},{query:"who calls refreshSession?",scope:"src"}]})',
+        'search_many({queries:[{query:"refreshSession"},{query:"who calls refreshSession?",scope:"src"},{query:"src/**/*.ts"}]})',
       ),
-      "description carries the structural batch example",
+      "description carries the mixed batch example with a glob",
     );
+    assert.match(tool.description, /quoted literal term searches/, "literal text is advertised");
+    assert.match(tool.description, /path or glob lists matching files/, "path/glob is advertised");
+    assert.equal(tool.description.includes("unsupported"), false, "no stale unsupported wording");
     assert.match(tool.description, /Codemode script/, "the example is framed for scripts, not direct calls");
   });
 
@@ -173,28 +191,142 @@ describe("search_many execution", () => {
     assert.equal(callerHit["relatedSymbol"], "refreshSession");
   });
 
-  test("explicit literal/path/glob routes are per-query unsupported with recovery, structural sibling succeeds", async () => {
+  test("mixed structural+literal+glob batch answers in order with typed snippet-free hits", async () => {
     const structural = fakeStructural({
-      search: () => evidenceResult([refreshDefinition()]),
-      relationships: () => evidenceResult([]),
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
     });
-    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const textual = fakeTextual((query) =>
+      query.pattern === "refreshSession"
+        ? evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", "refreshSession")])
+        : evidenceResult([]),
+    );
+    const tool = createSearchManyTool(deps({ structural, textual })) as unknown as Tool;
     const outcome = await tool.execute("c2", { queries: [
+      { query: "refreshSession" },
       { query: '"refreshSession"' },
       { query: "src/**/*.ts" },
-      { query: "refreshSession" },
-      { query: "application/json" },
+      { query: "who calls refreshSession?" },
     ] }, undefined, undefined, toolContext());
     assert.equal(outcome["isError"], undefined, textOf(outcome));
     const s = outcome["structuredContent"] as ManyResult;
-    assert.deepEqual(s.queries.map((q) => q.outcome), ["unsupported", "unsupported", "found", "unsupported"]);
-    assert.deepEqual(s.queries.map((q) => q.mode), ["text", "path", "symbol", "text"]);
-    for (const q of [s.queries[0]!, s.queries[1]!, s.queries[3]!]) {
-      assert.equal(q.hits.length, 0);
-      assert.match(q.message ?? "", /direct `search`/, "recovery message names direct search");
-      assert.equal(q.coverage.completeness, "unknown");
+    assert.equal(Value.Check(SearchManyOutputSchema, s), true, JSON.stringify(s));
+    assert.deepEqual(s.queries.map((q) => q.query), ["refreshSession", '"refreshSession"', "src/**/*.ts", "who calls refreshSession?"]);
+    assert.deepEqual(s.queries.map((q) => q.mode), ["symbol", "text", "path", "callers"]);
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["found", "found", "found", "found"], JSON.stringify(s.queries.map((q) => [q.mode, q.outcome, q.message])));
+    const textQuery = s.queries[1]!;
+    assert.ok(textual.searches.some((search) => search.pattern === "refreshSession" && search.mode === "literal"), "quoted literal reaches the textual provider unquoted");
+    assert.equal(textQuery.hits[0]?.["path"], "src/session.ts");
+    assert.equal(textQuery.hits[0]?.["kind"], "text-match");
+    assert.equal("snippet" in (textQuery.hits[0] ?? {}), false, "text hits carry no snippet");
+    assert.equal("preview" in (textQuery.hits[0] ?? {}), false, "text hits carry no preview");
+    const pathQuery = s.queries[2]!;
+    const paths = pathQuery.hits.map((h) => String(h["path"]));
+    assert.ok(paths.includes("src/session.ts") && paths.includes("src/middleware.ts"), paths.join(","));
+    assert.ok(paths.every((p) => p.startsWith("src/") && p.endsWith(".ts")), paths.join(","));
+    assert.deepEqual(paths, [...paths].sort(), "path hits are in deterministic order");
+    for (const hit of pathQuery.hits) {
+      assert.equal(hit["kind"], "source");
+      assert.equal(hit["startLine"], 1);
+      assert.equal("snippet" in hit, false);
     }
-    assert.equal(structural.opens.length, 1, "only the structural query reached retrieval");
+    assert.equal(structural.opens.length, 2, "only the two structural queries reached retrieval");
+  });
+
+  test("literal word text, plain file path and empty glob keep honest outcomes", async () => {
+    const textual = fakeTextual((query) =>
+      query.pattern === "application/json"
+        ? evidenceResult([textHit("src/session.ts", 3, hashes["src/session.ts"] ?? "", "application/json")])
+        : evidenceResult([]),
+    );
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("c2b", { queries: [
+      { query: "application/json" },
+      { query: "src/session.ts" },
+      { query: "src/**/*.rb" },
+    ] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.mode), ["text", "path", "path"], JSON.stringify(s.queries.map((q) => q.mode)));
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["found", "found", "empty"], JSON.stringify(s.queries.map((q) => q.message)));
+    assert.equal(s.queries[1]?.hits[0]?.["path"], "src/session.ts");
+    assert.equal(s.queries[2]?.hits.length, 0);
+    assert.equal(s.queries[2]?.coverage.completeness, "complete-within-scope");
+  });
+
+  test("text provider terminal outcomes map honestly and never claim empty proof", async () => {
+    const cases: Array<{ name: string; handler: () => unknown; outcome: string }> = [
+      { name: "no-matches", handler: () => ({ status: "no-matches", value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] } }), outcome: "empty" },
+      { name: "missing backend", handler: () => ({ status: "backend-failure", reason: "missing-backend", detail: "rg is not installed" }), outcome: "unavailable" },
+      { name: "exit failure", handler: () => ({ status: "backend-failure", reason: "exit-failure", detail: "rg exited 2" }), outcome: "error" },
+      { name: "timeout", handler: () => ({ status: "timeout", deadlineMs: 1234 }), outcome: "timeout" },
+      { name: "cancelled", handler: () => ({ status: "cancelled" }), outcome: "cancelled" },
+      { name: "unsupported", handler: () => ({ status: "unsupported", capability: "literal", detail: "no literal search" }), outcome: "unavailable" },
+    ];
+    for (const [index, entry] of cases.entries()) {
+      const textual = fakeTextual(() => entry.handler() as never);
+      const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+      const outcome = await tool.execute(`ct${String(index)}`, { queries: [{ query: '"refreshSession"' }] }, undefined, undefined, toolContext());
+      const s = outcome["structuredContent"] as ManyResult;
+      assert.equal(s.queries[0]?.outcome, entry.outcome, `${entry.name}: ${JSON.stringify(s.queries[0])}`);
+      assert.equal(s.queries[0]?.hits.length, 0, entry.name);
+      assert.ok((s.queries[0]?.message ?? "").length > 0, `${entry.name} carries a message`);
+    }
+  });
+
+  test("a missing textual provider is unavailable, never empty proof", async () => {
+    const tool = createSearchManyTool(deps({ noTextual: true })) as unknown as Tool;
+    const outcome = await tool.execute("c2c", { queries: [{ query: '"refreshSession"' }, { query: "src/**/*.ts" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "unavailable", JSON.stringify(s.queries[0]));
+    assert.match(s.queries[0]?.message ?? "", /no textual provider/);
+    assert.equal(s.queries[0]?.hits.length, 0);
+    assert.equal(s.queries[1]?.outcome, "found", "the path query does not need the textual provider");
+  });
+
+  test("a throwing textual provider is a per-query error and siblings still answer", async () => {
+    const textual = fakeTextual(() => { throw new Error("provider exploded"); });
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("c2d", { queries: [{ query: '"refreshSession"' }, { query: "src/**/*.ts" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "error");
+    assert.match(s.queries[0]?.message ?? "", /provider exploded/);
+    assert.equal(s.queries[1]?.outcome, "found");
+  });
+
+  test("scope denial applies per text/path query without reaching providers; scoped text passes its path", async () => {
+    const textual = fakeTextual(() => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", "refreshSession")]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("c2e", { queries: [
+      { query: '"refreshSession"', scope: "../outside" },
+      { query: "src/**/*.ts", scope: "../outside" },
+      { query: '"refreshSession"', scope: "src" },
+    ] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["denied", "denied", "found"], JSON.stringify(s.queries.map((q) => [q.outcome, q.message])));
+    assert.deepEqual(textual.searches.map((search) => search.paths ?? []), [["src"]], "only the admitted scoped text query reached the provider");
+    // Escaping path queries run in their own call (max-4 is enforced by shape validation).
+    const escapes = await tool.execute("c2f", { queries: [{ query: "../outside.ts" }, { query: "/etc/passwd" }] }, undefined, undefined, toolContext());
+    const e = escapes["structuredContent"] as ManyResult;
+    assert.deepEqual(e.queries.map((q) => q.outcome), ["denied", "denied"], JSON.stringify(e.queries.map((q) => q.message)));
+  });
+
+  test("text hits are capped at 24 with exact omitted count and truncated coverage", async () => {
+    const items: Evidence[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      const rel = `cap/file${String(i).padStart(2, "0")}.ts`;
+      await fixture.write(rel, "export function capText(): number { return 1; }\n");
+      items.push(textHit(rel, 1, await fixture.hash(rel), "capText"));
+    }
+    const textual = fakeTextual(() => evidenceResult(items));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("c2g", { queries: [{ query: '"capText"' }] }, undefined, undefined, toolContext());
+    const q = (outcome["structuredContent"] as ManyResult).queries[0]!;
+    assert.equal(q.outcome, "found", JSON.stringify(q));
+    assert.equal(q.hits.length, 24);
+    assert.equal(q.omittedHits, 6);
+    assert.equal(q.coverage.truncated, true);
+    assert.ok(q.coverage.limits.some((limit) => limit.includes("search-many-hit-cap:24")), q.coverage.limits.join(","));
+    for (const hit of q.hits) assert.equal("snippet" in hit, false);
   });
 
   test("unavailable structural provider yields unavailable, never empty-as-proof, no host fallback hits", async () => {
@@ -278,9 +410,11 @@ describe("search_many execution", () => {
 
   test("never records delivered blocks, even complete ones", async () => {
     const delivered = createDeliveredFunctions();
-    const tool = createSearchManyTool(deps({ delivered })) as unknown as Tool;
-    const outcome = await tool.execute("c6", { queries: [{ query: "refreshSession" }] }, undefined, undefined, toolContext());
-    assert.equal((outcome["structuredContent"] as ManyResult).queries[0]?.outcome, "found");
+    const textual = fakeTextual(() => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", "refreshSession")]));
+    const tool = createSearchManyTool(deps({ delivered, textual })) as unknown as Tool;
+    const outcome = await tool.execute("c6", { queries: [{ query: "refreshSession" }, { query: '"refreshSession"' }, { query: "src/**/*.ts" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["found", "found", "found"], JSON.stringify(s.queries.map((q) => q.message)));
     assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), []);
   });
 
