@@ -7,10 +7,12 @@ Verification: deterministic offline tests and pinned Pi 1.10.0 host.
 - S1. “Igual read las mejoras cuando lee muy grande creo, el resto quedaba tipo outline, no recuerdo bien, era un plugin ese, igual estaba interesante, entre otras. Estas interesantes deberías encontrarlas tu, no nombrarme cada una”
 - S2. “Para aumentar velocidad, tarea tomen menos tiempo y gaste menos tokens, menos turnos mas bien.”
 - S3. “por el momento no hagas mas bench”
+- S4. “recuerda que el desarrollo es multiples lenguajes, no puedes liminitarlo a un solo lenguajes, codegraph cubre varios, aqui no es un plugin para solo ts/js es pra desarrollo de software, esos es ruts, python, go,react,vue y muchos mas, no puedes cerralo o pasarlo como listo asi de facil, en lo de testing lo vimos tienes muchas consideraciones como funciones de flechas, lib o modulos exporte, etc”
 
 ## Tasks
 
-- T1 — S1–S3. Done (`c3c0e0d` + regression test `a8b43e8`). Independent verifier met S1, Risk 2 and Risk 3: exact stream tee, UTF-8/ERROR/cap filters, bounded model-text-only footer, byte-identical non-target reads; 71 read unit tests, two pinned-host runs pass, 133 hook/index wiring tests pass, typecheck and boundaries 521/0, independent probe assertions pass. Earlier isolated integration failure not reproduced under low load.
+- T1 — S1–S3. Partial (JS/TS/TSX slice only). `c3c0e0d` + `a8b43e8` independently verified automatic tail continuation for JS/TS/TSX truncated reads, exact stream capture, native metadata preservation; revalidated as first-language slice, not product-complete coverage.
+- T2 — S1–S4. Done. `9975d8d` extends the read outline/continuation to the shipped multi-language registry (builtin JS/TS/TSX plus Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML; PHP/Vue get no map, honestly). Independent verifier met: 121 focused read tests, 0 skips, 1 pinned integration, typecheck/boundaries 525/0, 14 assertion groups; advisory only: Ruby lambda signature missing separator is cosmetic. T1's initial JS/TS/TSX slice is extended by T2 (no claim of independent 12-language pinned-host integration; multi-language verified via build/footer + real tool harness). Risk: items 1–3.
 
 ## Log
 
@@ -27,3 +29,7 @@ L4 — Candidate `c3c0e0d` (1,081 lines with tests): `lib/pi/tools/read-outline.
 L5 — Independent verifier met S1, Risk 2 and Risk 3: 71/71 read unit tests, two pinned-host runs 1/1 (no skips), 133/133 hook/index wiring tests, typecheck exit 0, boundaries 521/0, independent probe assertions pass; source review confirms copied chunks, complete=false on early return/over-cap, host-equal stream sizing, no disk re-read, invalid UTF-8/ERROR filtering and native details/structuredContent preservation. Earlier isolated integration failure did not reproduce in two low-load runs. Durable boundary regressions added in `a8b43e8` (5/5, typecheck exit 0).
 
 L6 — Final package gates job-17 on `507f248` passed: typecheck 0, boundaries 524/0, unit 3176/3176, integration 278/278, zero skips, `smoke:pack: ok`. No benchmarks/model calls/publication.
+
+L7 — Owner reopened scope for multi-language product coverage: the JS/TS/TSX slice cannot be called complete for a software-development plugin; CodeGraph already covers many languages. Reopened T1 as partial and added T2 multi-language outline. `@ast-grep/napi` dynamic grammars were validated in temp with `registerDynamicLanguage` for Python/Rust/Go; extension mappings must include all installed optional `@ast-grep/lang-*` packages, and unsupported/missing grammar must refuse honestly. React is covered through JSX/TSX; Vue SFC needs a separate SFC adapter/decision rather than quietly treating it as unsupported forever.
+
+L8 — T2 Done on `9975d8d`: independent verifier met — 121 focused read tests, 0 skips, 1 pinned integration, typecheck/boundaries 525/0, 14 assertion groups; PHP/Vue no map, honest (no outline rather than a wrong-grammar map); advisory only: Ruby lambda signature missing separator is cosmetic. T1's initial JS/TS/TSX slice is extended by T2, not replaced retroactively; no claim of independent 12-language pinned-host integration — multi-language verified via build/footer + real tool harness. No benchmarks.
