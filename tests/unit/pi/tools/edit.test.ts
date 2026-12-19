@@ -25,8 +25,13 @@ import {
   EDIT_PROMPT_GUIDELINES,
   EDIT_PROMPT_SNIPPET,
   EDIT_REPLACEMENT_TOOL_NAME,
+  EDIT_REPLACE_ALL_AND_FILES_MESSAGE,
+  EDIT_REPLACE_ALL_EDITS_MESSAGE,
   editBatchBudgetMessage,
   editBatchPartialNotice,
+  editReplaceAllEmptyMessage,
+  editReplaceAllIdenticalMessage,
+  editReplaceAllNotFoundMessage,
   editBatchTooManyMessage,
   registerEditReplacementTool,
   type EditReplacementDeps,
@@ -138,9 +143,11 @@ describe("a call that names a path is the host's own edit", () => {
     const ours = harness();
     const theirs = native(process.cwd());
     assert.equal(ours.name, EDIT_REPLACEMENT_TOOL_NAME);
-    assert.equal(ours.description, theirs.description, "the description is the host's own, byte for byte");
+    assert.equal(ours.description?.startsWith(theirs.description ?? ""), true, "the description keeps the host's own text first");
     assert.deepEqual(ours.outputSchema, theirs.outputSchema);
-    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "path"]);
+    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "path", "replace_all"]);
+    assert.equal(ours.description?.startsWith(theirs.description ?? "") ?? false, true, "the description keeps the host's text first");
+    assert.match(ours.description ?? "", /replace_all/);
     // The native properties are the host's own objects: each keeps the host's type and its own
     // description, with the form sentence the flattened root can no longer state after it.
     for (const field of ["path", "edits"]) {
@@ -704,12 +711,237 @@ describe("edit prompt metadata", () => {
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /not atomic/);
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /Call edit directly/);
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /unique match/);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /replace_all/);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /not python\/sed/);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /every occurrence/);
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 
   test("the guidelines state that the files are not applied atomically", () => {
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /`files`/);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* replace_all: explicit literal opt-in, default unique-match unchanged      */
+/* -------------------------------------------------------------------------- */
+
+describe("replace_all replaces every literal occurrence, only when asked", () => {
+  test("the schema admits top-level replace_all for the single-file form", () => {
+    const ours = harness().parameters as never;
+    assert.equal(Value.Check(ours, { path: "a.txt", edits: [{ oldText: "A", newText: "a" }], replace_all: true }), true);
+    assert.equal(Value.Check(ours, { files: [{ path: "a.txt", edits: [{ oldText: "A", newText: "a" }], replace_all: true }] }), true);
+  });
+
+  test("replace_all: false keeps the host's unique-match refusal", async () => {
+    const root = scratchRoot();
+    write(root, "dup.txt", "foo foo\n");
+    const before = bytesOf(root, "dup.txt");
+    const message = await rejection(
+      harness(),
+      { path: "dup.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: false },
+      root,
+    );
+    assert.match(message, /occurrences/);
+    assert.equal(bytesOf(root, "dup.txt").equals(before), true);
+  });
+
+  test("replace_all replaces all occurrences and reports the count", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo foo\nfoo\n");
+    const result = await call(
+      harness(),
+      { path: "sample.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+      root,
+    );
+    assert.equal(read(root, "sample.txt"), "bar bar\nbar\n");
+    assert.equal(result["isError"], undefined, textOf(result));
+    assert.match(textOf(result), /3 occurrence\(s\)/);
+    const details = result["details"] as { readonly replaceAll?: boolean; readonly replacements?: readonly number[]; readonly occurrences?: number };
+    assert.equal(details.replaceAll, true);
+    assert.deepEqual(details.replacements, [3]);
+    assert.equal(details.occurrences, 3);
+  });
+
+  test("edits apply sequentially on the evolving text, non-overlapping", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo bar foo\naaaa\naaa\n");
+    const result = await call(
+      harness(),
+      {
+        path: "sample.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "bar", newText: "baz" },
+          { oldText: "aa", newText: "b" },
+        ],
+      },
+      root,
+    );
+    // foo->bar (2), then every bar->baz (3 incl. the pre-existing one), then aa non-overlapping.
+    assert.equal(read(root, "sample.txt"), "baz baz baz\nbb\nba\n");
+    const details = result["details"] as { readonly replacements?: readonly number[] };
+    assert.deepEqual(details.replacements, [2, 3, 3]);
+  });
+
+  test("zero occurrences refuses, names it, and leaves the bytes unchanged", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const before = bytesOf(root, "sample.txt");
+    const message = await rejection(
+      harness(),
+      { path: "sample.txt", edits: [{ oldText: "NOT_THERE", newText: "x" }], replace_all: true },
+      root,
+    );
+    assert.equal(message, editReplaceAllNotFoundMessage("sample.txt", 0));
+    assert.match(message, /0 occurrences/);
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("a later edit with zero occurrences writes nothing, not even the first edit", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo foo\n");
+    const before = bytesOf(root, "sample.txt");
+    const message = await rejection(
+      harness(),
+      {
+        path: "sample.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "NOPE", newText: "x" },
+        ],
+      },
+      root,
+    );
+    assert.equal(message, editReplaceAllNotFoundMessage("sample.txt", 1));
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("empty oldText and identical old/new refuse without writing", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo foo\n");
+    const before = bytesOf(root, "sample.txt");
+    assert.equal(
+      await rejection(harness(), { path: "sample.txt", edits: [{ oldText: "", newText: "x" }], replace_all: true }, root),
+      editReplaceAllEmptyMessage("sample.txt", 0),
+    );
+    assert.equal(
+      await rejection(harness(), { path: "sample.txt", edits: [{ oldText: "foo", newText: "foo" }], replace_all: true }, root),
+      editReplaceAllIdenticalMessage("sample.txt", 0),
+    );
+    assert.equal(
+      await rejection(harness(), { path: "sample.txt", edits: [], replace_all: true }, root),
+      EDIT_REPLACE_ALL_EDITS_MESSAGE,
+    );
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("a missing file refuses under replace_all", async () => {
+    const root = scratchRoot();
+    const message = await rejection(
+      harness(),
+      { path: "missing.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+      root,
+    );
+    assert.match(message, /^Could not edit file: missing\.txt\./);
+  });
+
+  test("top-level replace_all combined with files is refused by name", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "foo foo\n");
+    const before = bytesOf(root, "a.txt");
+    const params = {
+      files: [{ path: "a.txt", edits: [{ oldText: "foo", newText: "bar" }] }],
+      replace_all: true,
+    } as EditReplacementInput;
+    assert.equal(await rejection(harness(), params, root), EDIT_REPLACE_ALL_AND_FILES_MESSAGE);
+    assert.equal(bytesOf(root, "a.txt").equals(before), true);
+    assert.equal(await rejection(harness(), { replace_all: true } as EditReplacementInput, root), EDIT_BATCH_REQUIRED_MESSAGE);
+  });
+
+  test("a batch mixes replace_all and host-delegate items, per file", async () => {
+    const root = scratchRoot();
+    write(root, "all.txt", "foo foo foo\n");
+    write(root, "one.txt", "ONE\n");
+    write(root, "dup.txt", "foo foo\n");
+    const dupBefore = bytesOf(root, "dup.txt");
+    const result = await call(
+      harness(),
+      {
+        files: [
+          { path: "all.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+          { path: "one.txt", edits: [{ oldText: "ONE", newText: "one" }] },
+          { path: "dup.txt", edits: [{ oldText: "foo", newText: "bar" }] },
+        ],
+      },
+      root,
+    );
+    assert.equal(read(root, "all.txt"), "bar bar bar\n");
+    assert.equal(read(root, "one.txt"), "one\n");
+    assert.equal(bytesOf(root, "dup.txt").equals(dupBefore), true, "the non-replace_all duplicate stayed refused");
+    const text = textOf(result);
+    assert.match(text, /\[edit 1\/3: all\.txt — .*3 occurrence\(s\)/);
+    assert.match(text, /\[edit 2\/3: one\.txt — edited 1 block\(s\)\]/);
+    assert.match(text, /\[edit 3\/3: dup\.txt — refused or failed:/);
+    assert.equal(result["isError"], true);
+    const details = result["details"] as {
+      readonly files: readonly { readonly path: string; readonly status: string; readonly replaced?: number; readonly replacements?: readonly number[] }[];
+    };
+    assert.deepEqual(details.files.map((f) => f.status), ["edited", "edited", "error"]);
+    assert.deepEqual(details.files[0]?.replacements, [3]);
+    assert.equal(details.files[0]?.replaced, 3);
+    assert.equal(details.files[1]?.replaced, 1);
+  });
+
+  test("a batch file under replace_all with zero occurrences fails only that file", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "foo\n");
+    write(root, "b.txt", "bar\n");
+    const bBefore = bytesOf(root, "b.txt");
+    const result = await call(
+      harness(),
+      {
+        files: [
+          { path: "a.txt", edits: [{ oldText: "foo", newText: "FOO" }], replace_all: true },
+          { path: "b.txt", edits: [{ oldText: "NOPE", newText: "x" }], replace_all: true },
+        ],
+      },
+      root,
+    );
+    assert.equal(read(root, "a.txt"), "FOO\n");
+    assert.equal(bytesOf(root, "b.txt").equals(bBefore), true);
+    assert.ok(textOf(result).includes(editReplaceAllNotFoundMessage("b.txt", 0)), textOf(result));
+    assert.equal(result["isError"], true);
+  });
+
+  test("BOM and CRLF survive a replace_all, including a multi-line literal", async () => {
+    const root = scratchRoot();
+    write(root, "crlf.txt", "\uFEFFfoo\r\nfoo\r\n");
+    await call(harness(), { path: "crlf.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }, root);
+    assert.equal(read(root, "crlf.txt"), "\uFEFFbar\r\nbar\r\n");
+    const result = await call(
+      harness(),
+      { path: "crlf.txt", edits: [{ oldText: "bar\nbar", newText: "baz\nbaz" }], replace_all: true },
+      root,
+    );
+    assert.equal(read(root, "crlf.txt"), "\uFEFFbaz\r\nbaz\r\n");
+    assert.deepEqual((result["details"] as { replacements?: readonly number[] }).replacements, [1]);
+  });
+
+  test("two concurrent replace_all calls on one file both land through the queue", async () => {
+    const root = scratchRoot();
+    write(root, "race.txt", "ONE ONE\nTWO TWO\n");
+    const tool = harness();
+    const [first, second] = await Promise.all([
+      call(tool, { path: "race.txt", edits: [{ oldText: "ONE", newText: "one" }], replace_all: true }, root),
+      call(tool, { path: "race.txt", edits: [{ oldText: "TWO", newText: "two" }], replace_all: true }, root),
+    ]);
+    assert.equal(read(root, "race.txt"), "one one\ntwo two\n");
+    assert.equal(first["isError"], undefined);
+    assert.equal(second["isError"], undefined);
   });
 });
 
