@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  applyRewriteFrozenPlan,
+  createRewriteFrozenPlan,
+  type RewriteApplyAuthorization,
+  type RewriteFrozenPlan,
+  type RewriteFrozenTarget,
+} from "../../../../lib/pi/tools/rewrite-apply.ts";
+
+/**
+ * T2 apply slice (S1-S2, S4): the unregistered frozen-plan apply engine.
+ * Synthetic tmp fixtures only; the public surface under test is
+ * `applyRewriteFrozenPlan` (and its plan constructor).
+ */
+
+const scratch: string[] = [];
+
+function scratchRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "pi-rewrite-apply-"));
+  scratch.push(root);
+  return root;
+}
+
+after(() => {
+  for (const root of scratch) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function write(root: string, relativePath: string, content: string | Buffer): void {
+  const target = join(root, relativePath);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content);
+}
+
+function bytesOf(root: string, relativePath: string): Buffer {
+  return readFileSync(join(root, relativePath));
+}
+
+function targetOf(root: string, path: string, occurrences: number): RewriteFrozenTarget {
+  const bytes = bytesOf(root, path);
+  return { path, contentHash: createHash("sha256").update(bytes).digest("hex"), byteLength: bytes.length, occurrences };
+}
+
+function planOf(
+  root: string,
+  specs: readonly (readonly [string, number])[],
+  oldText = "foo",
+  newText = "bar",
+): RewriteFrozenPlan {
+  return createRewriteFrozenPlan({
+    workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+    targets: specs.map(([path, occurrences]) => targetOf(root, path, occurrences)),
+    oldText,
+    newText,
+  });
+}
+
+function authorityFor(root: string, id = "ws-apply"): RewriteApplyAuthorization {
+  return { workspace: { id, root: realpathSync(root) } };
+}
+
+async function rejection(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+    assert.fail("expected rejection");
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+describe("rewrite apply: a frozen plan applies exactly its previewed set", () => {
+  test("two planned files are edited with exact bytes; an unrelated new match is untouched and undiscovered", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo and foo\nFOO stays\n");
+    write(root, "src/b.txt", "\uFEFFfoo\r\nfoo\r\n");
+    const plan = planOf(root, [["src/a.txt", 2], ["src/b.txt", 2]]);
+    // Created after the preview: apply must never discover it.
+    write(root, "src/late.txt", "foo late\n");
+
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root));
+
+    assert.deepEqual(
+      result.entries.map((entry) => [entry.path, entry.status, entry.occurrences]),
+      [["src/a.txt", "edited", 2], ["src/b.txt", "edited", 2]],
+    );
+    assert.equal(result.edited, 2);
+    assert.equal(result.failed, 0);
+    assert.equal(result.notAttempted, 0);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "bar and bar\nFOO stays\n");
+    assert.equal(bytesOf(root, "src/b.txt").toString("utf8"), "\uFEFFbar\r\nbar\r\n");
+    assert.equal(bytesOf(root, "src/late.txt").toString("utf8"), "foo late\n");
+    assert.match(result.text, /src\/a\.txt/);
+    assert.match(result.text, /not atomic|no rollback/i, result.text);
+  });
+
+  test("a stale second target refuses the whole plan before the first file is written", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    write(root, "src/b.txt", "foo\n");
+    const plan = planOf(root, [["src/a.txt", 1], ["src/b.txt", 1]]);
+    write(root, "src/b.txt", "foo changed since preview\n");
+
+    const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+
+    assert.match(message, /stale|changed since/i, message);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+    assert.equal(bytesOf(root, "src/b.txt").toString("utf8"), "foo changed since preview\n");
+  });
+
+  test("unauthorized or wrong-workspace authority refuses before any write", async () => {
+    const root = scratchRoot();
+    const other = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    const plan = planOf(root, [["src/a.txt", 1]]);
+
+    for (const authority of [
+      authorityFor(other),
+      authorityFor(root, "ws-other"),
+      undefined,
+      { workspace: { id: "ws-apply" } },
+    ] as unknown[]) {
+      const message = await rejection(
+        applyRewriteFrozenPlan(plan, authority as RewriteApplyAuthorization),
+      );
+      assert.match(message, /authorization|workspace/i, message);
+      assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+    }
+  });
+
+  test("a per-file failure stops the apply: earlier edits stay, later targets are not attempted, no rollback is claimed", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo a\n");
+    write(root, "src/b.txt", "foo b\n");
+    write(root, "src/c.txt", "foo c\n");
+    const plan = planOf(root, [["src/a.txt", 1], ["src/b.txt", 1], ["src/c.txt", 1]]);
+
+    const result = await applyRewriteFrozenPlan(plan, authorityFor(root), {
+      beforeWrite(target) {
+        if (target.path === "src/b.txt") throw new Error("injected write failure");
+      },
+    });
+
+    assert.deepEqual(
+      result.entries.map((entry) => [entry.path, entry.status]),
+      [["src/a.txt", "edited"], ["src/b.txt", "failed"], ["src/c.txt", "notAttempted"]],
+    );
+    assert.match(result.entries[1]?.error ?? "", /injected write failure/);
+    assert.equal(result.edited, 1);
+    assert.equal(result.failed, 1);
+    assert.equal(result.notAttempted, 1);
+    // No rollback claim and no silent undo: the edited file stays edited.
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "bar a\n");
+    assert.equal(bytesOf(root, "src/b.txt").toString("utf8"), "foo b\n");
+    assert.equal(bytesOf(root, "src/c.txt").toString("utf8"), "foo c\n");
+    assert.match(result.text, /no rollback/i, result.text);
+    assert.match(result.text, /not atomic/i, result.text);
+  });
+
+  test("malformed, duplicate, outside, sensitive and count-mismatched plans refuse before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    write(root, "src/.env.synthetic", "foo secret\n");
+    const good = planOf(root, [["src/a.txt", 1]]);
+    const first = good.targets[0] as RewriteFrozenTarget;
+    const variants: RewriteFrozenPlan[] = [
+      { ...good, targets: [...good.targets, ...good.targets] },
+      { ...good, targets: [{ ...targetOf(root, "src/a.txt", 1), path: "../outside.txt" }] },
+      { ...good, targets: [targetOf(root, "src/.env.synthetic", 1)] },
+      { ...good, targets: [{ ...first, occurrences: 99 }] },
+      { ...good, targets: [{ ...first, contentHash: "not-a-hash" }] },
+      { ...good, oldText: "" },
+      { ...good, oldText: "foo", newText: "foo" },
+    ];
+    for (const plan of variants) {
+      const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+      assert.match(message, /rewrite apply:/, message);
+      assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+      assert.equal(bytesOf(root, "src/.env.synthetic").toString("utf8"), "foo secret\n");
+    }
+  });
+
+  test("a planned path replaced by a symlink refuses in preflight, before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    write(root, "src/b.txt", "foo\n");
+    const plan = planOf(root, [["src/a.txt", 1], ["src/b.txt", 1]]);
+    rmSync(join(root, "src/b.txt"));
+    symlinkSync(join(root, "src/a.txt"), join(root, "src/b.txt"));
+
+    const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+
+    assert.match(message, /symlink|revalidat|ineligible/i, message);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+  });
+
+  test("a frozen target with a separator-ambiguous or drive/stream spelling refuses before any target IO", async () => {
+    const root = scratchRoot();
+    // Benign synthetic name: one POSIX entry whose `\\` would be a separator on Windows.
+    write(root, "src/win\\name.txt", "foo backslash\n");
+    write(root, "src/a.txt", "foo\n");
+    const good = planOf(root, [["src/a.txt", 1]]);
+    const first = good.targets[0] as RewriteFrozenTarget;
+    const variants: RewriteFrozenPlan[] = [
+      { ...good, targets: [{ ...targetOf(root, "src/win\\name.txt", 1) }] },
+      { ...good, targets: [{ ...first, path: "src/stream:name.txt" }] },
+      { ...good, targets: [{ ...first, path: "C:evil.txt" }] },
+      { ...good, targets: [{ ...first, path: "src\\\\server\\share.txt" }] },
+    ];
+    for (const plan of variants) {
+      const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+      assert.match(message, /rewrite apply:/, message);
+      assert.equal(bytesOf(root, "src/win\\name.txt").toString("utf8"), "foo backslash\n");
+      assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+    }
+  });
+
+  test("unpaired UTF-16 surrogates refuse before apply; valid paired Unicode is written exactly", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo \u{1F642}\n");
+    const good = planOf(root, [["src/a.txt", 1]]);
+    for (const plan of [
+      { ...good, newText: "bar\uD800" },
+      { ...good, oldText: "\uDC00", newText: "bar" },
+    ] as RewriteFrozenPlan[]) {
+      const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+      assert.match(message, /surrogate/i, message);
+      assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo \u{1F642}\n");
+    }
+    const valid = planOf(root, [["src/a.txt", 1]], "\u{1F642}", "bar");
+    const result = await applyRewriteFrozenPlan(valid, authorityFor(root));
+    assert.equal(result.edited, 1);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo bar\n");
+  });
+
+  test("an already-aborted signal refuses before any write", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    const plan = planOf(root, [["src/a.txt", 1]]);
+    const controller = new AbortController();
+    controller.abort();
+
+    const message = await rejection(
+      applyRewriteFrozenPlan(plan, authorityFor(root), { signal: controller.signal }),
+    );
+
+    assert.match(message, /aborted/i, message);
+    assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
+  });
+});
