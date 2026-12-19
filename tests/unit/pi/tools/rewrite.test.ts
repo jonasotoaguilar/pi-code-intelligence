@@ -1,0 +1,471 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmodSync, linkSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  createRewritePreviewTool,
+  REWRITE_PREVIEW_MAX_TARGETS,
+  REWRITE_PREVIEW_MAX_PER_FILE_BYTES,
+  REWRITE_PREVIEW_MAX_SCAN_BYTES,
+  REWRITE_SCOPE_REQUIRED_MESSAGE,
+  rewriteScopeDeniedMessage,
+  rewriteTargetCapMessage,
+  type RewritePreviewDetails,
+  type RewritePreviewInput,
+} from "../../../../lib/pi/tools/rewrite.ts";
+import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
+
+/**
+ * T2 first slice (S1-S2, S4): the unregistered rewrite preview factory.
+ *
+ * Every fixture is synthetic bytes under a fresh tmp root with safe names; no
+ * real private file is ever opened. The public surface under test is the
+ * tool's own `execute`.
+ */
+
+const scratch: string[] = [];
+
+function scratchRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "pi-rewrite-preview-"));
+  scratch.push(root);
+  return root;
+}
+
+after(() => {
+  for (const root of scratch) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function write(root: string, relativePath: string, content: string | Buffer): void {
+  const target = join(root, relativePath);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content);
+}
+
+function bytesOf(root: string, relativePath: string): Buffer {
+  return readFileSync(join(root, relativePath));
+}
+
+interface Registered {
+  readonly name?: string;
+  execute: (
+    id: string,
+    params: RewritePreviewInput,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+  ) => Promise<Record<string, unknown>>;
+}
+
+function harness(root: string): Registered {
+  const resolveWorkspace = async (cwd: string): Promise<WorkspaceResolution> => ({
+    status: "resolved",
+    workspace: { id: "ws-rewrite-preview", root: realpathSync(cwd) },
+  });
+  void root;
+  return createRewritePreviewTool({ resolveWorkspace }) as unknown as Registered;
+}
+
+async function call(tool: Registered, params: RewritePreviewInput, cwd: string): Promise<Record<string, unknown>> {
+  return await tool.execute("call-1", params, undefined, undefined, { cwd });
+}
+
+async function rejection(tool: Registered, params: RewritePreviewInput, cwd: string): Promise<string> {
+  try {
+    const result = await call(tool, params, cwd);
+    assert.fail(`expected rejection, got ${JSON.stringify(result)}`);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function textOf(result: Record<string, unknown>): string {
+  const content = result["content"];
+  assert.ok(Array.isArray(content), "the result carries content blocks");
+  return (content as Array<{ text?: string }>).map((block) => block.text ?? "").join("\n");
+}
+
+function detailsOf(result: Record<string, unknown>): RewritePreviewDetails {
+  return result["details"] as RewritePreviewDetails;
+}
+
+describe("rewrite preview: an explicit scope names its targets and writes nothing", () => {
+  test("two files preview with exact repo-relative paths, counts and selected preview content; bytes are preserved", async () => {
+    const root = scratchRoot();
+    write(root, "src/alpha.txt", "foo and foo\nFOO stays\n");
+    write(root, "src/nested/beta.txt", "\uFEFFfoo\r\nfoo\r\n");
+    write(root, "src/nomatch.txt", "nothing here\n");
+    const before = new Map(
+      ["src/alpha.txt", "src/nested/beta.txt", "src/nomatch.txt"].map((path) => [path, bytesOf(root, path)]),
+    );
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const details = detailsOf(result);
+
+    assert.equal(details.preview, true);
+    assert.equal(details.complete, true);
+    assert.equal(details.capped, false);
+    assert.equal(details.scope, "src");
+    // Deterministic walk order, repo-relative paths, zero-match file is not a target.
+    assert.deepEqual(
+      details.targets.map((target) => [target.path, target.occurrences]),
+      [
+        ["src/alpha.txt", 2],
+        ["src/nested/beta.txt", 2],
+      ],
+    );
+    // Selected preview content: the transformed text, case-sensitive (FOO untouched),
+    // BOM and CRLF preserved.
+    assert.equal(details.targets[0]?.afterPreview, "bar and bar\nFOO stays\n");
+    assert.equal(details.targets[1]?.afterPreview, "\uFEFFbar\r\nbar\r\n");
+    // One canonical preview representation: no alias field alongside afterPreview.
+    assert.equal("preview" in (details.targets[0] as object), false);
+    assert.equal(details.targets[1]?.previewTruncated, false);
+    // Snapshot information for later apply: hash and size of the exact bytes previewed,
+    // without a second unbounded copy of the file in the result.
+    for (const target of details.targets) {
+      assert.equal(target.snapshot.contentHash, createHash("sha256").update(before.get(target.path) as Buffer).digest("hex"));
+      assert.equal(target.snapshot.byteLength, (before.get(target.path) as Buffer).length);
+      assert.deepEqual(Object.keys(target.snapshot).sort(), ["byteLength", "contentHash"]);
+    }
+    const text = textOf(result);
+    assert.match(text, /no files were changed|nothing was changed|no writes/i, text);
+    assert.match(text, /src\/alpha\.txt/, text);
+    assert.match(text, /src\/nested\/beta\.txt/, text);
+    // No writes: every byte is exactly as it was.
+    for (const [path, bytes] of before) {
+      assert.equal(bytesOf(root, path).equals(bytes), true, `${path} unchanged`);
+    }
+  });
+
+  test("an escaped scope is rejected by name and never opened", async () => {
+    const parent = scratchRoot();
+    const root = join(parent, "workspace");
+    mkdirSync(root, { recursive: true });
+    write(parent, "outside.txt", "foo outside\n");
+    const outsideBefore = bytesOf(parent, "outside.txt");
+
+    const message = await rejection(
+      harness(root),
+      { scope: "../outside.txt", oldText: "foo", newText: "bar" },
+      root,
+    );
+    assert.equal(message, rewriteScopeDeniedMessage("../outside.txt"));
+    assert.equal(bytesOf(parent, "outside.txt").equals(outsideBefore), true);
+  });
+
+  test("a scope that is itself a symlink is rejected, not followed", async () => {
+    const root = scratchRoot();
+    const outside = scratchRoot();
+    write(outside, "escaped.txt", "foo escaped\n");
+    symlinkSync(outside, join(root, "linkdir"), "dir");
+
+    const message = await rejection(harness(root), { scope: "linkdir", oldText: "foo", newText: "bar" }, root);
+    assert.match(message, /rewrite:/, message);
+    assert.equal(readFileSync(join(outside, "escaped.txt"), "utf8"), "foo escaped\n");
+  });
+
+  test("symlink, sensitive, ignored and invalid-UTF-8 entries are surfaced as ineligible before any read of them", async () => {
+    const root = scratchRoot();
+    write(root, "src/keep.txt", "foo\n");
+    write(root, "src/.env.synthetic", "foo secret\n");
+    write(root, "src/key.synthetic.pem", "foo secret\n");
+    write(root, "src/node_modules/dep.txt", "foo vendored\n");
+    write(root, "src/bad.synthetic.txt", Buffer.concat([Buffer.from("foo "), Buffer.from([0xff]), Buffer.from("\n")]));
+    write(root, "outside-target.txt", "foo via link\n");
+    symlinkSync(join(root, "outside-target.txt"), join(root, "src/link.txt"));
+    const names = ["src/keep.txt", "src/.env.synthetic", "src/key.synthetic.pem", "src/node_modules/dep.txt", "src/bad.synthetic.txt", "outside-target.txt"];
+    const before = new Map(names.map((path) => [path, bytesOf(root, path)]));
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const details = detailsOf(result);
+
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/keep.txt"]);
+    const reasons = new Map(details.ineligible.map((entry) => [entry.path, entry.reason]));
+    assert.equal(reasons.get("src/link.txt"), "symlink");
+    assert.equal(reasons.get("src/.env.synthetic"), "sensitive");
+    assert.equal(reasons.get("src/key.synthetic.pem"), "sensitive");
+    assert.equal(reasons.get("src/node_modules"), "ignored");
+    assert.equal(reasons.get("src/bad.synthetic.txt"), "invalid-utf8");
+    // The vendored file inside the ignored directory was never a candidate.
+    assert.equal(details.targets.some((target) => target.path.includes("node_modules")), false);
+    assert.equal(reasons.has("src/node_modules/dep.txt"), false);
+    for (const [path, bytes] of before) {
+      assert.equal(bytesOf(root, path).equals(bytes), true, `${path} unchanged`);
+    }
+    // Naming an ignored path explicitly does not open it either.
+    const explicit = detailsOf(await call(harness(root), { scope: "src/node_modules/dep.txt", oldText: "foo", newText: "bar" }, root));
+    assert.deepEqual(explicit.targets, []);
+    assert.deepEqual(explicit.ineligible, [{ path: "src/node_modules/dep.txt", reason: "ignored" }]);
+  });
+
+  test("the named target bound caps the preview and says so instead of silently looking complete", async () => {
+    const root = scratchRoot();
+    for (let index = 0; index < REWRITE_PREVIEW_MAX_TARGETS + 1; index += 1) {
+      write(root, `src/f${String(index)}.txt`, "foo\n");
+    }
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const details = detailsOf(result);
+
+    assert.equal(details.complete, false);
+    assert.equal(details.capped, true);
+    assert.equal(details.targets.length, REWRITE_PREVIEW_MAX_TARGETS);
+    const text = textOf(result);
+    assert.ok(text.includes(rewriteTargetCapMessage(REWRITE_PREVIEW_MAX_TARGETS)), text);
+    assert.match(text, /incomplete|partial/i, text);
+  });
+
+  test("a file over the per-file byte bound is ineligible by size, before it is read for matching", async () => {
+    const root = scratchRoot();
+    write(root, "src/big.txt", "x".repeat(REWRITE_PREVIEW_MAX_PER_FILE_BYTES + 1));
+    write(root, "src/small.txt", "foo\n");
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const details = detailsOf(result);
+
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/small.txt"]);
+    assert.deepEqual(details.ineligible, [{ path: "src/big.txt", reason: "too-large" }]);
+  });
+
+  test("scope is required: there is no default whole-workspace search", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "foo\n");
+    const tool = harness(root);
+    for (const params of [
+      { oldText: "foo", newText: "bar" },
+      { scope: "", oldText: "foo", newText: "bar" },
+      { scope: "   ", oldText: "foo", newText: "bar" },
+    ] as RewritePreviewInput[]) {
+      assert.equal(await rejection(tool, params, root), REWRITE_SCOPE_REQUIRED_MESSAGE);
+    }
+    assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "foo\n");
+  });
+
+  test("a match beyond the old preview prefix is reviewed: before/after snippets anchor at the change with explicit omitted counts", async () => {
+    const root = scratchRoot();
+    const original = `${"x".repeat(5_000)}foo${"y".repeat(5_000)}\n`;
+    write(root, "src/deep.txt", original);
+
+    const result = await call(harness(root), { scope: "src", oldText: "foo", newText: "BARBAZ" }, root);
+    const details = detailsOf(result);
+    const target = details.targets[0] as RewritePreviewDetails["targets"][number];
+
+    assert.equal(details.targets.length, 1);
+    assert.equal(target.occurrences, 1);
+    // The change itself is inside the shown snippets, not buried past a 1024-char header slice.
+    assert.ok(target.beforePreview.includes("foo"), target.beforePreview);
+    assert.ok(target.afterPreview.includes("BARBAZ"), target.afterPreview);
+    assert.ok(target.afterPreview.length <= 1_024, String(target.afterPreview.length));
+    assert.ok(target.beforePreview.length <= 1_024, String(target.beforePreview.length));
+    assert.equal(target.previewTruncated, true);
+    // Explicit omitted counts against the bound: chars before/after the shown window.
+    assert.ok(target.omittedBeforeChars > 4_000, String(target.omittedBeforeChars));
+    assert.ok(target.omittedAfterChars > 4_000, String(target.omittedAfterChars));
+    const transformedLength = original.length - 3 + 6;
+    assert.equal(target.omittedBeforeChars + target.afterPreview.length + target.omittedAfterChars, transformedLength);
+    const text = textOf(result);
+    assert.match(text, /omitted/, text);
+    assert.equal(readFileSync(join(root, "src/deep.txt"), "utf8"), original);
+  });
+
+  test("a short needle with a long replacement reports exact occurrences from a bounded sample, never a materialized rewrite", async () => {
+    const root = scratchRoot();
+    write(root, "src/many.txt", "a".repeat(3_000));
+    const result = await call(
+      harness(root),
+      { scope: "src", oldText: "a", newText: "b".repeat(500) },
+      root,
+    );
+    const details = detailsOf(result);
+    const target = details.targets[0] as RewritePreviewDetails["targets"][number];
+    assert.equal(target.occurrences, 3_000);
+    assert.ok(target.afterPreview.length <= 1_024, String(target.afterPreview.length));
+    assert.ok(target.afterPreview.includes("bbb"), target.afterPreview.slice(0, 80));
+    assert.equal(target.outputExceedsBound, true);
+    assert.equal(target.previewTruncated, true);
+    // The match set for this file was counted exactly; truncation of the sample is not missing coverage.
+    assert.equal(details.complete, true);
+    assert.equal(details.coverageIncomplete, false);
+    assert.equal(readFileSync(join(root, "src/many.txt"), "utf8"), "a".repeat(3_000));
+  });
+
+  test("omitted counts stay exact when the match itself spans CRLF pairs and for lone-CR files", async () => {
+    const root = scratchRoot();
+    const crlf = `${"x\r\n".repeat(1500)}one\r\ntwo\r\n${"y\r\n".repeat(1500)}`;
+    write(root, "src/crlf.txt", crlf);
+    const crlfTarget = detailsOf(
+      await call(harness(root), { scope: "src", oldText: "one\ntwo", newText: "1\n2" }, root),
+    ).targets[0] as RewritePreviewDetails["targets"][number];
+    // Full transform: 9010 - 8 (original span of the match) + 4 ("1\r\n2") = 9006.
+    assert.equal(crlfTarget.transformedLengthChars, 9006);
+    assert.equal(crlfTarget.omittedBeforeChars, 4116);
+    assert.equal(crlfTarget.omittedAfterChars, 3866);
+    assert.ok(crlfTarget.beforePreview.includes("one\r\ntwo"), crlfTarget.beforePreview.slice(0, 80));
+    assert.ok(crlfTarget.afterPreview.includes("1\r\n2"), crlfTarget.afterPreview.slice(0, 80));
+
+    const cr = `${"x\r".repeat(2000)}foo${"y\r".repeat(2000)}`;
+    write(root, "src/cr.txt", cr);
+    const crTarget = detailsOf(
+      await call(harness(root), { scope: "src/cr.txt", oldText: "foo", newText: "a\nb" }, root),
+    ).targets[0] as RewritePreviewDetails["targets"][number];
+    // A lone-CR ending replaces `\n` with `\r` at equal length: the transform stays 8003 chars.
+    assert.equal(crTarget.transformedLengthChars, 8003);
+    assert.equal(crTarget.omittedBeforeChars + crTarget.afterPreview.length + crTarget.omittedAfterChars, 8003);
+  });
+
+  test("replacement input over the byte bound is refused before any scan", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    const message = await rejection(
+      harness(root),
+      { scope: "src", oldText: "foo", newText: "y".repeat(70_000) },
+      root,
+    );
+    assert.match(message, /65536|too large|byte bound/i, message);
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "foo\n");
+  });
+
+  test("eligible but uninspectable inputs (invalid UTF-8, too-large, unreadable) make coverage incomplete, unlike policy exclusions", async () => {
+    const root = scratchRoot();
+    write(root, "src/keep.txt", "foo\n");
+    write(root, "src/bad.synthetic.txt", Buffer.concat([Buffer.from("foo "), Buffer.from([0xff]), Buffer.from("\n")]));
+    write(root, "src/big.txt", "x".repeat(REWRITE_PREVIEW_MAX_PER_FILE_BYTES + 1));
+    write(root, "src/locked.txt", "foo locked\n");
+    write(root, "src/.env.synthetic", "foo secret\n");
+    write(root, "outside-target.txt", "foo via link\n");
+    symlinkSync(join(root, "outside-target.txt"), join(root, "src/link.txt"));
+    chmodSync(join(root, "src/locked.txt"), 0o000);
+    let details: RewritePreviewDetails;
+    try {
+      details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+    } finally {
+      chmodSync(join(root, "src/locked.txt"), 0o644);
+    }
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/keep.txt"]);
+    const reasons = new Map(details.ineligible.map((entry) => [entry.path, entry.reason]));
+    assert.equal(reasons.get("src/bad.synthetic.txt"), "invalid-utf8");
+    assert.equal(reasons.get("src/big.txt"), "too-large");
+    assert.equal(reasons.get("src/locked.txt"), "unreadable");
+    assert.equal(reasons.get("src/.env.synthetic"), "sensitive");
+    assert.equal(reasons.get("src/link.txt"), "symlink");
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+    assert.equal(details.capped, false);
+  });
+
+  test("policy exclusions alone (symlink, sensitive, ignored) keep coverage complete and identified", async () => {
+    const root = scratchRoot();
+    write(root, "src/keep.txt", "foo\n");
+    write(root, "src/.env.synthetic", "foo secret\n");
+    write(root, "src/node_modules/dep.txt", "foo vendored\n");
+    write(root, "outside-target.txt", "foo via link\n");
+    symlinkSync(join(root, "outside-target.txt"), join(root, "src/link.txt"));
+    const details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/keep.txt"]);
+    assert.equal(details.complete, true);
+    assert.equal(details.coverageIncomplete, false);
+    assert.equal(details.capped, false);
+    const reasons = new Map(details.ineligible.map((entry) => [entry.path, entry.reason]));
+    assert.equal(reasons.get("src/link.txt"), "symlink");
+    assert.equal(reasons.get("src/.env.synthetic"), "sensitive");
+    assert.equal(reasons.get("src/node_modules"), "ignored");
+  });
+
+  test("scope spelling is normalized once for confinement, policy and scan paths", async () => {
+    const root = scratchRoot();
+    write(root, "src/nested/a.txt", "foo\n");
+    for (const scope of ["./src/", "src//nested", "src\\nested"]) {
+      const details = detailsOf(await call(harness(root), { scope, oldText: "foo", newText: "bar" }, root));
+      assert.equal(details.scope, scope.startsWith("./") ? "src" : scope.includes("nested") ? "src/nested" : scope, scope);
+      assert.deepEqual(details.targets.map((target) => target.path), ["src/nested/a.txt"], scope);
+    }
+  });
+
+  test("directory enumeration beyond the entry bound caps the preview instead of collecting the whole directory", async () => {
+    const root = scratchRoot();
+    for (let index = 0; index < 1_005; index += 1) {
+      write(root, `src/f${String(index)}.txt`, "nothing here\n");
+    }
+    const details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+    assert.equal(details.capped, true);
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+    assert.deepEqual(details.targets, []);
+  });
+
+  test("an empty oldText and an identical pair are refused before any scan", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    const tool = harness(root);
+    assert.match(await rejection(tool, { scope: "src", oldText: "", newText: "bar" }, root), /oldText must not be empty/);
+    assert.match(await rejection(tool, { scope: "src", oldText: "foo", newText: "foo" }, root), /identical/);
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "foo\n");
+  });
+
+  test("a multiply linked (hardlinked) in-scope file is rejected before reading and makes coverage incomplete", async () => {
+    const root = scratchRoot();
+    write(root, "src/original.txt", "foo hardlink\n");
+    linkSync(join(root, "src/original.txt"), join(root, "src/linked.txt"));
+    write(root, "src/keep.txt", "foo\n");
+
+    const details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+
+    assert.deepEqual(details.targets.map((target) => target.path), ["src/keep.txt"]);
+    const reasons = new Map(details.ineligible.map((entry) => [entry.path, entry.reason]));
+    assert.equal(reasons.get("src/original.txt"), "hardlink");
+    assert.equal(reasons.get("src/linked.txt"), "hardlink");
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+    assert.equal(details.capped, false);
+    // Rejected before reading: neither hardlink name opened or charged bytes; only keep.txt counted.
+    assert.equal(details.scannedFiles, 1);
+    assert.equal(details.scannedBytes, 4);
+    assert.equal(readFileSync(join(root, "src/original.txt"), "utf8"), "foo hardlink\n");
+  });
+
+  test("the sentinel byte is reserved inside the scan budget: files filling it exactly cap instead of overrunning it", async () => {
+    const root = scratchRoot();
+    const payload = `foo${"x".repeat(REWRITE_PREVIEW_MAX_PER_FILE_BYTES - 3)}`;
+    for (let index = 0; index < 8; index += 1) {
+      write(root, `src/f${String(index)}.txt`, payload);
+    }
+
+    const details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+
+    // Eight files of exactly the per-file bound total the scan bound, but the eighth file's
+    // sentinel byte has no room left inside the declared limit, so the preview caps honestly.
+    assert.equal(details.targets.length, 7);
+    assert.equal(details.capped, true);
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+    assert.equal(details.scannedFiles, 7);
+    assert.equal(details.scannedBytes, 7 * REWRITE_PREVIEW_MAX_PER_FILE_BYTES);
+    assert.ok(details.scannedBytes <= REWRITE_PREVIEW_MAX_SCAN_BYTES);
+  });
+
+  test("opened candidates and bytes from rejected reads are charged, so rejects cannot collectively exceed the budget", async () => {
+    const root = scratchRoot();
+    for (let index = 0; index < 8; index += 1) {
+      write(root, `src/bad${String(index)}.txt`, Buffer.alloc(REWRITE_PREVIEW_MAX_PER_FILE_BYTES, 0xff));
+    }
+
+    const details = detailsOf(await call(harness(root), { scope: "src", oldText: "foo", newText: "bar" }, root));
+
+    assert.deepEqual(details.targets, []);
+    // Seven invalid-UTF-8 rejects were opened and read; the eighth caps on its sentinel
+    // reservation instead of being read past the declared limit.
+    assert.equal(details.ineligible.length, 7);
+    assert.ok(details.ineligible.every((entry) => entry.reason === "invalid-utf8"));
+    assert.equal(details.scannedFiles, 7);
+    assert.equal(details.scannedBytes, 7 * REWRITE_PREVIEW_MAX_PER_FILE_BYTES);
+    assert.ok(details.scannedBytes <= REWRITE_PREVIEW_MAX_SCAN_BYTES);
+    assert.equal(details.capped, true);
+    assert.equal(details.complete, false);
+    assert.equal(details.coverageIncomplete, true);
+  });
+});

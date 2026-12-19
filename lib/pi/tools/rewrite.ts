@@ -1,0 +1,612 @@
+/**
+ * The `rewrite` preview factory (T2 first slice, S1-S2): a bounded, preview-only literal
+ * replacement across an explicitly scoped set of files in the current workspace.
+ *
+ * This factory is deliberately unregistered: no composition wires it to a host, there is no
+ * apply mode, and `execute` never writes. A preview names deterministic targets (repo-relative
+ * path, occurrence count, bounded before/after change snippets anchored at the first change)
+ * plus, per target, the snapshot information a later apply slice needs to revalidate the bytes
+ * it previewed — the SHA-256 and byte length of the exact bytes read — without carrying a copy
+ * of the file content beyond the bounded snippets.
+ *
+ * Confinement is not a write grant: `lib/workspace/scope.ts` authorizes *reads* inside declared
+ * roots, and this preview only reads. The approved root is the current workspace resolved
+ * through the injected `resolveWorkspace`; the scope must be a workspace-relative path the
+ * caller names explicitly (there is no whole-workspace default), normalized once and used in
+ * that spelling for confinement, policy and scan paths alike. Symlink entries are never
+ * followed during discovery, and the existing sensitive/ignore policy is consulted by entry
+ * name before any candidate is opened.
+ *
+ * Bounds are enforced before allocation wherever the preview controls it: the replacement
+ * input is byte-capped before any file is touched, directory enumeration streams through
+ * `opendir` and stops collecting past the entry bound, and candidates are read only through
+ * the bounded reader in `rewrite-file.ts` (shared with a future apply slice): an opened
+ * candidate is accounted once per attempt and every byte read is charged — including reads
+ * that are then rejected — with each file's size plus its sentinel byte reserved inside the
+ * declared scan limit before reading, so rejects cannot collectively overrun it. The full
+ * transformed text is never materialized — a worst-case output guard is computed from the
+ * occurrence count first, and only a bounded sample around the first change is rendered.
+ * No portable atomicity against hostile concurrent namespace changes is claimed; see the
+ * residual note in `rewrite-file.ts`.
+ *
+ * Coverage honesty: deliberate policy exclusions (symlink, sensitive, ignored) are named in
+ * `ineligible` and do not by themselves make the preview incomplete. Eligible entries that
+ * could not be inspected (unreadable, too-large, invalid UTF-8, unsupported, multiply linked)
+ * and exhausted caps set `coverageIncomplete` and make `complete` false, so absence from
+ * `targets` is never conflated with "no match".
+ */
+
+import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
+import { lstat, opendir } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import Type from "typebox";
+
+import type { WorkspaceIdentity } from "../../../contracts/workspace.ts";
+import {
+  comparePaths,
+  isIgnoredDirectory,
+  isIgnoredFile,
+  isSensitiveFile,
+} from "../../providers/knowledge/policy.ts";
+import type { WorkspaceResolution } from "../../workspace/identity.ts";
+import { resolveReadablePath } from "../../workspace/scope.ts";
+import { findLiteralOccurrences, normalizeToLF } from "./literal-replacements.ts";
+import { createBoundedReadBudget, readRegularFileBounded } from "./rewrite-file.ts";
+import type { BoundedReadBudget } from "./rewrite-file.ts";
+import { buildChangeSample, REWRITE_PREVIEW_MAX_PREVIEW_CHARS } from "./rewrite-sample.ts";
+import { cwdOf } from "./session-context.ts";
+
+export const REWRITE_TOOL_NAME = "rewrite";
+
+/** Sample bounds live with the sample builder; re-exported here for the preview's public surface. */
+export {
+  REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE,
+  REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
+  REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS,
+} from "./rewrite-sample.ts";
+
+/** Targets one preview may name; a further match caps the preview instead of extending it. */
+export const REWRITE_PREVIEW_MAX_TARGETS = 20;
+
+/** Files one preview may open and scan for matches. */
+export const REWRITE_PREVIEW_MAX_SCANNED_FILES = 200;
+
+/** Directory entries one preview may visit while discovering candidates. */
+export const REWRITE_PREVIEW_MAX_ENTRIES = 1_000;
+
+/** Bytes one candidate file may carry and still be opened for matching. */
+export const REWRITE_PREVIEW_MAX_PER_FILE_BYTES = 262_144;
+
+/** Total bytes one preview may charge across all candidates, rejected reads included. */
+export const REWRITE_PREVIEW_MAX_SCAN_BYTES = 2_097_152;
+
+/** Bytes of `oldText` plus `newText` one preview may carry; refused before any scan. */
+export const REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES = 65_536;
+
+const OPERATION_ABORTED = "Operation aborted";
+
+export const REWRITE_SCOPE_REQUIRED_MESSAGE =
+  'rewrite: "scope" is required; name a workspace-relative directory or file to preview — there is no default whole-workspace search.';
+
+export const REWRITE_OLD_TEXT_TYPE_MESSAGE = "rewrite: oldText and newText must be strings.";
+
+export const REWRITE_OLD_EMPTY_MESSAGE = "rewrite: oldText must not be empty; nothing was scanned.";
+
+export const REWRITE_IDENTICAL_MESSAGE =
+  "rewrite: oldText and newText are identical after line-ending normalization; nothing was scanned.";
+
+export function rewriteReplacementTooLargeMessage(bytes: number): string {
+  return (
+    `rewrite: oldText plus newText carry ${String(bytes)} bytes, over the ` +
+    `${String(REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES)}-byte bound; nothing was scanned.`
+  );
+}
+
+export function rewriteScopeDeniedMessage(scope: string): string {
+  return `rewrite: scope "${scope}" is outside the workspace or resolves through a symlink; nothing was previewed.`;
+}
+
+export function rewriteTargetCapMessage(maxTargets: number): string {
+  return (
+    `rewrite preview capped: more than ${String(maxTargets)} target(s) match; ` +
+    "the preview is incomplete and further targets exist beyond the cap."
+  );
+}
+
+export function rewriteScanCapMessage(detail: string): string {
+  return `rewrite preview capped: ${detail}; the preview is incomplete.`;
+}
+
+/** The flat preview input: one explicit scope and one literal pair. */
+export interface RewritePreviewInput {
+  readonly scope?: string;
+  readonly oldText?: string;
+  readonly newText?: string;
+}
+
+export const RewritePreviewInputSchema = Type.Object({
+  scope: Type.String({
+    minLength: 1,
+    description:
+      "Workspace-relative directory or file to preview in. Required; there is no default whole-workspace search.",
+  }),
+  oldText: Type.String({ description: "Literal text to find, case-sensitive; every occurrence is counted." }),
+  newText: Type.String({ description: "Literal replacement text for each occurrence in the preview." }),
+});
+
+/** Snapshot of the exact bytes one target was previewed from, for a later apply to revalidate. */
+export interface RewritePreviewSnapshot {
+  readonly contentHash: string;
+  readonly byteLength: number;
+}
+
+/**
+ * One file the preview would change: where, how often, and bounded before/after snippets
+ * anchored at the first change. The omitted counts are exact
+ * character counts of the transformed text (BOM excluded) before/after the shown window, so
+ * `omittedBeforeChars + afterPreview-content length + omittedAfterChars` is the full length.
+ */
+export interface RewritePreviewTarget {
+  readonly path: string;
+  readonly occurrences: number;
+  readonly beforePreview: string;
+  readonly afterPreview: string;
+  readonly previewTruncated: boolean;
+  readonly omittedBeforeChars: number;
+  readonly omittedAfterChars: number;
+  /** Exact length, in characters, of the full transformed content (BOM excluded). */
+  readonly transformedLengthChars: number;
+  /** True when the worst-case output guard exceeded its bound; only the sample was rendered. */
+  readonly outputExceedsBound: boolean;
+  readonly snapshot: RewritePreviewSnapshot;
+}
+
+export type RewriteIneligibleReason =
+  | "symlink"
+  | "sensitive"
+  | "ignored"
+  | "hardlink"
+  | "too-large"
+  | "invalid-utf8"
+  | "unsupported-entry"
+  | "unreadable";
+
+/** Reasons that are deliberate policy (`complete` may stay true) versus failed inspection. */
+const COVERAGE_INCOMPLETE_REASONS: ReadonlySet<RewriteIneligibleReason> = new Set([
+  "hardlink",
+  "too-large",
+  "invalid-utf8",
+  "unsupported-entry",
+  "unreadable",
+]);
+
+/** One entry the preview surfaced but did not open (or, for invalid UTF-8, could not use). */
+export interface RewriteIneligibleEntry {
+  readonly path: string;
+  readonly reason: RewriteIneligibleReason;
+}
+
+export interface RewritePreviewDetails {
+  readonly preview: true;
+  /** True only when coverage is complete: no cap hit and no eligible entry left uninspected. */
+  readonly complete: boolean;
+  /** True when a bound (entries, files, bytes, targets) stopped the preview early. */
+  readonly capped: boolean;
+  readonly capReason?: string;
+  /** True when eligible entries could not be inspected or a cap was exhausted. */
+  readonly coverageIncomplete: boolean;
+  readonly incompleteReason?: string;
+  readonly scope: string;
+  readonly targets: readonly RewritePreviewTarget[];
+  readonly ineligible: readonly RewriteIneligibleEntry[];
+  /** Opened candidates accounted once per attempt, rejected reads included. */
+  readonly scannedFiles: number;
+  /** Bytes actually read and charged, rejected reads included; never over the scan bound. */
+  readonly scannedBytes: number;
+}
+
+export interface RewritePreviewDeps {
+  /** Canonical workspace of the call cwd; the composition reuses its own resolver cache. */
+  resolveWorkspace(cwd: string): Promise<WorkspaceResolution>;
+}
+
+type RewriteExecute = NonNullable<
+  ToolDefinition<typeof RewritePreviewInputSchema, RewritePreviewDetails>["execute"]
+>;
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
+}
+
+/**
+ * The scope as segments, or `undefined` when it is not a plain workspace-relative path: absolute
+ * (POSIX or Windows form), empty, or carrying a `..` segment. Callers deny on `undefined`
+ * before any filesystem access beyond the workspace resolver's own confinement check.
+ */
+function scopeSegments(scope: string): string[] | undefined {
+  if (isAbsolute(scope) || /^[a-zA-Z]:[\\/]/.test(scope) || scope.startsWith("\\\\")) {
+    return undefined;
+  }
+  const segments = scope.split(/[\\/]+/).filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length === 0) {
+    const trimmed = scope.trim();
+    return trimmed === "." || trimmed === "./" ? [] : undefined;
+  }
+  if (segments.includes("..")) {
+    return undefined;
+  }
+  return segments;
+}
+
+function dirIneligibleReason(name: string): RewriteIneligibleReason | undefined {
+  if (isSensitiveFile(name)) return "sensitive";
+  if (isIgnoredDirectory(name) || isIgnoredFile(name)) return "ignored";
+  return undefined;
+}
+
+function fileIneligibleReason(name: string): RewriteIneligibleReason | undefined {
+  if (isSensitiveFile(name)) return "sensitive";
+  if (isIgnoredFile(name)) return "ignored";
+  return undefined;
+}
+
+interface PreviewState {
+  /** Canonical workspace root the opened files must stay confined to. */
+  readonly canonicalRoot: string;
+  readonly normalizedOld: string;
+  readonly normalizedNew: string;
+  readonly signal: AbortSignal | undefined;
+  readonly targets: RewritePreviewTarget[];
+  readonly ineligible: RewriteIneligibleEntry[];
+  /** Shared reader budget: opened candidates and bytes read, rejects included. */
+  readonly budget: BoundedReadBudget;
+  entriesVisited: number;
+  capped: boolean;
+  capReason?: string;
+  eligibleIncomplete: boolean;
+}
+
+function cap(state: PreviewState, reason: string): void {
+  state.capped = true;
+  state.capReason = reason;
+}
+
+function markIneligible(state: PreviewState, path: string, reason: RewriteIneligibleReason): void {
+  state.ineligible.push({ path, reason });
+  if (COVERAGE_INCOMPLETE_REASONS.has(reason)) {
+    state.eligibleIncomplete = true;
+  }
+}
+
+/**
+ * Scans one already-policy-checked candidate through the shared bounded reader
+ * (`rewrite-file.ts`): the reader owns the open, identity, canonical-name and byte-budget
+ * invariants — including charging opened candidates and bytes read on rejected reads — and
+ * this function owns only what a preview does with the bytes: UTF-8 validation, matching and
+ * the bounded change sample. The candidate's canonical name is its workspace-relative path
+ * under the canonical root, so the reader can require that exact name rather than accepting
+ * any inside-root resolution.
+ */
+async function scanFile(state: PreviewState, absolutePath: string, repoPath: string): Promise<void> {
+  throwIfAborted(state.signal);
+  const canonicalPath = join(state.canonicalRoot, ...repoPath.split("/"));
+  const result = await readRegularFileBounded({
+    absolutePath,
+    canonicalPath,
+    canonicalRoot: state.canonicalRoot,
+    budget: state.budget,
+    signal: state.signal,
+  });
+  if (result.status === "capped") {
+    cap(
+      state,
+      rewriteScanCapMessage(
+        result.reason === "files"
+          ? `more than ${String(REWRITE_PREVIEW_MAX_SCANNED_FILES)} files would be scanned`
+          : `more than ${String(REWRITE_PREVIEW_MAX_SCAN_BYTES)} bytes would be scanned`,
+      ),
+    );
+    return;
+  }
+  if (result.status === "ineligible") {
+    markIneligible(state, repoPath, result.reason);
+    return;
+  }
+  const rawBytes = result.bytes;
+  // The same guard `replace_all` applies: a lossy decode must never become a preview of
+  // bytes that cannot be written back. Validated once, then decoded once.
+  if (!isUtf8(rawBytes)) {
+    markIneligible(state, repoPath, "invalid-utf8");
+    return;
+  }
+  const raw = rawBytes.toString("utf-8");
+  const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const content = bom === "" ? raw : raw.slice(1);
+  const matches = findLiteralOccurrences(normalizeToLF(content), state.normalizedOld);
+  if (matches.length === 0) {
+    return;
+  }
+  if (state.targets.length >= REWRITE_PREVIEW_MAX_TARGETS) {
+    cap(state, rewriteTargetCapMessage(REWRITE_PREVIEW_MAX_TARGETS));
+    return;
+  }
+  const sample = buildChangeSample(content, bom, matches, state.normalizedOld.length, state.normalizedNew);
+  state.targets.push({
+    path: repoPath,
+    occurrences: matches.length,
+    beforePreview: sample.beforePreview,
+    afterPreview: sample.afterPreview,
+    previewTruncated: sample.omittedBeforeChars > 0 || sample.omittedAfterChars > 0,
+    omittedBeforeChars: sample.omittedBeforeChars,
+    omittedAfterChars: sample.omittedAfterChars,
+    transformedLengthChars: sample.transformedLengthChars,
+    outputExceedsBound: sample.outputExceedsBound,
+    snapshot: {
+      contentHash: createHash("sha256").update(rawBytes).digest("hex"),
+      byteLength: rawBytes.length,
+    },
+  });
+}
+
+interface CollectedEntry {
+  readonly name: string;
+  readonly symbolicLink: boolean;
+  readonly directory: boolean;
+  readonly file: boolean;
+}
+
+/**
+ * Deterministic depth-first walk in codepoint order. Enumeration streams through `opendir`
+ * and the collection stops at the entry bound instead of materializing a whole directory;
+ * symlink, sensitive and ignored entries are recorded by name and never opened or descended
+ * into, and a directory that cannot be opened is surfaced as unreadable coverage loss.
+ */
+async function walk(state: PreviewState, absoluteDir: string, repoDir: string): Promise<void> {
+  let dir;
+  try {
+    dir = await opendir(absoluteDir);
+  } catch {
+    throwIfAborted(state.signal);
+    markIneligible(state, repoDir === "" ? "." : repoDir, "unreadable");
+    return;
+  }
+  const collected: CollectedEntry[] = [];
+  let enumerationCapped = false;
+  try {
+    for await (const entry of dir) {
+      throwIfAborted(state.signal);
+      state.entriesVisited += 1;
+      if (state.entriesVisited > REWRITE_PREVIEW_MAX_ENTRIES) {
+        cap(state, rewriteScanCapMessage(`more than ${String(REWRITE_PREVIEW_MAX_ENTRIES)} entries would be visited`));
+        enumerationCapped = true;
+        break;
+      }
+      collected.push({
+        name: entry.name,
+        symbolicLink: entry.isSymbolicLink(),
+        directory: entry.isDirectory(),
+        file: entry.isFile(),
+      });
+    }
+  } catch {
+    throwIfAborted(state.signal);
+    markIneligible(state, repoDir === "" ? "." : repoDir, "unreadable");
+    return;
+  } finally {
+    await dir.close().catch(() => undefined);
+  }
+  if (enumerationCapped) return;
+  collected.sort((left, right) => comparePaths(left.name, right.name));
+  for (const entry of collected) {
+    if (state.capped) return;
+    throwIfAborted(state.signal);
+    const repoPath = repoDir === "" ? entry.name : `${repoDir}/${entry.name}`;
+    const absolutePath = join(absoluteDir, entry.name);
+    if (entry.symbolicLink) {
+      markIneligible(state, repoPath, "symlink");
+      continue;
+    }
+    if (entry.directory) {
+      const reason = dirIneligibleReason(entry.name);
+      if (reason !== undefined) {
+        markIneligible(state, repoPath, reason);
+        continue;
+      }
+      await walk(state, absolutePath, repoPath);
+      continue;
+    }
+    if (entry.file) {
+      const reason = fileIneligibleReason(entry.name);
+      if (reason !== undefined) {
+        markIneligible(state, repoPath, reason);
+        continue;
+      }
+      await scanFile(state, absolutePath, repoPath);
+      continue;
+    }
+    markIneligible(state, repoPath, "unsupported-entry");
+  }
+}
+
+function previewText(details: RewritePreviewDetails): string {
+  const totalOccurrences = details.targets.reduce((sum, target) => sum + target.occurrences, 0);
+  const lines: string[] = [
+    `[rewrite preview: scope "${details.scope}" — ${String(details.targets.length)} target(s), ` +
+      `${String(totalOccurrences)} occurrence(s); no files were changed]`,
+  ];
+  for (const [position, target] of details.targets.entries()) {
+    lines.push(
+      `[rewrite preview ${String(position + 1)}/${String(details.targets.length)}: ${target.path} — ` +
+        `${String(target.occurrences)} occurrence(s)]`,
+    );
+    lines.push(`[before: ${target.path}]`);
+    lines.push(target.beforePreview);
+    lines.push(`[after: ${target.path}]`);
+    lines.push(target.afterPreview);
+    if (target.previewTruncated) {
+      lines.push(
+        `[preview truncated for ${target.path}: bound ${String(REWRITE_PREVIEW_MAX_PREVIEW_CHARS)} characters ` +
+          `per snippet; omitted ${String(target.omittedBeforeChars)} character(s) before and ` +
+          `${String(target.omittedAfterChars)} character(s) after the shown change]`,
+      );
+    }
+  }
+  for (const entry of details.ineligible) {
+    lines.push(`[rewrite preview ineligible: ${entry.path} (${entry.reason})]`);
+  }
+  if (details.incompleteReason !== undefined) {
+    lines.push(`[rewrite preview incomplete: ${details.incompleteReason}]`);
+  }
+  if (details.capped) {
+    lines.push(`[rewrite preview incomplete: ${details.capReason ?? "a bound was reached"}]`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * The preview factory. Unregistered by design in this slice: the composition decides if and
+ * when a later apply slice registers it, behind the host's tool permissions.
+ */
+export function createRewritePreviewTool(
+  deps: RewritePreviewDeps,
+): ToolDefinition<typeof RewritePreviewInputSchema, RewritePreviewDetails> {
+  const execute: RewriteExecute = async (_toolCallId, params, signal, _onUpdate, ctx) => {
+    throwIfAborted(signal);
+    const scope = params.scope;
+    if (typeof scope !== "string" || scope.trim() === "") {
+      throw new Error(REWRITE_SCOPE_REQUIRED_MESSAGE);
+    }
+    if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
+      throw new Error(REWRITE_OLD_TEXT_TYPE_MESSAGE);
+    }
+    const segments = scopeSegments(scope);
+    if (segments === undefined) {
+      throw new Error(rewriteScopeDeniedMessage(scope));
+    }
+    if (normalizeToLF(params.oldText).length === 0) {
+      throw new Error(REWRITE_OLD_EMPTY_MESSAGE);
+    }
+    if (normalizeToLF(params.oldText) === normalizeToLF(params.newText)) {
+      throw new Error(REWRITE_IDENTICAL_MESSAGE);
+    }
+    const replacementBytes = Buffer.byteLength(params.oldText, "utf8") + Buffer.byteLength(params.newText, "utf8");
+    if (replacementBytes > REWRITE_PREVIEW_MAX_REPLACEMENT_BYTES) {
+      throw new Error(rewriteReplacementTooLargeMessage(replacementBytes));
+    }
+    // One normalized spelling, used for confinement, policy and every scan path below.
+    const normalizedScope = segments.join("/") === "" ? "." : segments.join("/");
+
+    const cwd = cwdOf(ctx) ?? process.cwd();
+    const resolution = await deps.resolveWorkspace(cwd);
+    if (resolution.status !== "resolved") {
+      throw new Error(
+        `rewrite: the workspace of ${cwd} cannot be resolved (${resolution.reason}); nothing was previewed.`,
+      );
+    }
+    const workspace: WorkspaceIdentity = resolution.workspace;
+    // Confinement for the read this preview performs — the approved root is the current
+    // workspace, and escaping it (lexically or through a symlink) denies before any open.
+    const guarded = await resolveReadablePath(
+      { readRoots: [workspace.root], allowedTools: [], policyVersion: "rewrite-preview" },
+      workspace,
+      normalizedScope,
+    );
+    if (guarded.status === "denied") {
+      throw new Error(rewriteScopeDeniedMessage(normalizedScope));
+    }
+    // No symlink component inside the workspace either: the scope path itself must be plain.
+    let prefix = workspace.root;
+    for (const segment of segments) {
+      prefix = join(prefix, segment);
+      const info = await lstat(prefix).catch(() => undefined);
+      if (info === undefined) {
+        throw new Error(`rewrite: scope "${normalizedScope}" was not found in the workspace; nothing was previewed.`);
+      }
+      if (info.isSymbolicLink()) {
+        throw new Error(rewriteScopeDeniedMessage(normalizedScope));
+      }
+    }
+    throwIfAborted(signal);
+
+    const state: PreviewState = {
+      canonicalRoot: guarded.readRoot,
+      normalizedOld: normalizeToLF(params.oldText),
+      normalizedNew: normalizeToLF(params.newText),
+      signal,
+      targets: [],
+      ineligible: [],
+      budget: createBoundedReadBudget({
+        maxFiles: REWRITE_PREVIEW_MAX_SCANNED_FILES,
+        maxBytes: REWRITE_PREVIEW_MAX_SCAN_BYTES,
+        maxPerFileBytes: REWRITE_PREVIEW_MAX_PER_FILE_BYTES,
+      }),
+      entriesVisited: 0,
+      capped: false,
+      eligibleIncomplete: false,
+    };
+
+    const scopeInfo = await lstat(guarded.realPath).catch(() => undefined);
+    if (scopeInfo === undefined) {
+      throw new Error(`rewrite: scope "${normalizedScope}" was not found in the workspace; nothing was previewed.`);
+    }
+    // Policy applies to an explicitly named scope too: a path through (or into) an ignored
+    // or sensitive directory is surfaced as ineligible, never opened.
+    const dirSegments = scopeInfo.isFile() ? segments.slice(0, -1) : segments;
+    let policyReason: RewriteIneligibleReason | undefined;
+    for (const segment of dirSegments) {
+      policyReason = dirIneligibleReason(segment);
+      if (policyReason !== undefined) break;
+    }
+    if (policyReason !== undefined) {
+      markIneligible(state, normalizedScope, policyReason);
+    } else if (scopeInfo.isFile()) {
+      const reason = fileIneligibleReason(segments[segments.length - 1] ?? "");
+      if (reason !== undefined) {
+        markIneligible(state, normalizedScope, reason);
+      } else {
+        await scanFile(state, guarded.realPath, normalizedScope);
+      }
+    } else if (scopeInfo.isDirectory()) {
+      const repoDir = normalizedScope === "." ? "" : normalizedScope;
+      await walk(state, guarded.realPath, repoDir);
+    } else {
+      throw new Error(rewriteScopeDeniedMessage(normalizedScope));
+    }
+
+    const coverageIncomplete = state.capped || state.eligibleIncomplete;
+    const details: RewritePreviewDetails = {
+      preview: true,
+      complete: !coverageIncomplete,
+      capped: state.capped,
+      ...(state.capReason === undefined ? {} : { capReason: state.capReason }),
+      coverageIncomplete,
+      ...(state.eligibleIncomplete
+        ? {
+            incompleteReason:
+              "some eligible entries could not be inspected (unreadable, too-large, invalid UTF-8, unsupported or multiply linked); " +
+              "absence from the targets is not proof of no match — see the ineligible entries.",
+          }
+        : {}),
+      scope: normalizedScope,
+      targets: state.targets,
+      ineligible: state.ineligible,
+      scannedFiles: state.budget.filesAttempted,
+      scannedBytes: state.budget.bytesCharged,
+    };
+    return { content: [{ type: "text", text: previewText(details) }], details };
+  };
+
+  return {
+    name: REWRITE_TOOL_NAME,
+    label: "Rewrite (preview)",
+    description:
+      "Preview a bounded literal replacement across an explicitly scoped set of files in the " +
+      "current workspace: names the matching files, their occurrence counts and bounded " +
+      "before/after change snippets. Writes nothing.",
+    parameters: RewritePreviewInputSchema,
+    execute,
+  } as unknown as ToolDefinition<typeof RewritePreviewInputSchema, RewritePreviewDetails>;
+}
