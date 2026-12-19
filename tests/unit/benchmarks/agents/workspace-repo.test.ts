@@ -19,6 +19,8 @@ function localOrigin(): { path: string; commit: string } {
     execFileSync("git", args, { cwd: path, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   git(["init", "--quiet", "--initial-branch=main"]);
   writeFileSync(join(path, "app.js"), "module.exports = 1;\n");
+  mkdirSync(join(path, "packages", "example", ".codegraph"), { recursive: true });
+  writeFileSync(join(path, "packages", "example", ".codegraph", "settings.json"), "{}\n");
   git(["add", "--all"]);
   git(["-c", "user.email=b@example.com", "-c", "user.name=Bench", "commit", "--quiet", "-m", "first"]);
   return { path, commit: git(["rev-parse", "HEAD"]).trim() };
@@ -45,6 +47,11 @@ test("a repository-backed task materializes at its pinned commit", async () => {
       assert.equal(readFileSync(join(workspace.root, "app.js"), "utf8"), "module.exports = 1;\n");
       assert.equal(workspace.fixtureCommit, origin.commit, "the record carries the pinned commit");
       assert.equal(existsSync(join(workspace.root, ".git")), true, "tasks about history still have it");
+      assert.equal(
+        existsSync(join(workspace.root, "packages", "example", ".codegraph", "settings.json")),
+        true,
+        "a tracked nested .codegraph stays part of the cell tree",
+      );
     } finally {
       workspace.cleanup();
     }

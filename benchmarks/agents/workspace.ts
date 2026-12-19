@@ -79,16 +79,16 @@ async function gitOrThrow(
   return outcome.stdout;
 }
 
-function copyTree(source: string, target: string, skip?: ReadonlySet<string>): void {
+function copyTree(source: string, target: string, skipRoot?: ReadonlySet<string>): void {
   for (const entry of readdirSync(source, { withFileTypes: true })) {
-    if (skip?.has(entry.name) === true) {
+    if (skipRoot?.has(entry.name) === true) {
       continue;
     }
     const from = join(source, entry.name);
     const to = join(target, entry.name);
     if (entry.isDirectory()) {
       mkdirSync(to, { recursive: true });
-      copyTree(from, to, skip);
+      copyTree(from, to);
       continue;
     }
     if (entry.isFile()) {
@@ -123,8 +123,9 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
   }
   const root = mkdtempSync(join(tmpdir(), "pi-pilot-repo-"));
   assertTempPath(root);
-  // A cached clone can carry an untracked `.codegraph` directory from an earlier tool run; a real
-  // fresh clone does not, so never seed a cell with another path's (possibly stale) index.
+  // A cached clone can carry an untracked root `.codegraph` directory from an earlier tool run; a
+  // real fresh clone does not, so never seed a cell with another path's (possibly stale) index.
+  // Only the repository-root directory is skipped: a tracked nested `.codegraph` belongs to the tree.
   copyTree(cached.path, root, new Set([".codegraph"]));
   const fixtureCommit = (await gitOrThrow(root, ["rev-parse", "HEAD"])).trim();
   let cleaned = false;
