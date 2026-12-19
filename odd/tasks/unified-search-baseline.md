@@ -16,6 +16,7 @@ Branch: `feat/unified-search-baseline`. Start from `9b58f18`. Delivery: local wo
 - S11. “y en los sieguientes asegura de revisar detalle de bench para seguir ahi con el ciclo de deteccion de defecto del agente e implentar ajustes y mejoras o cosas nuevas o cambiar lo que tenemos para afrontals, mitigarlas o eliminarlas”
 - S12. “bien, continua, nose porque te detienes, fue solo una consulta”
 - S13. “probados difentes enfoques, buscando soluciones si bench no salen como esperabamos y probandolas, variaciones, ajustes al prompt, descrip o otros, o agrengando mas cosas como guards, recordatorios o nose, idea investigadas con resultados o estudios o que algunos plugims o harness usen. no pares si aun los bencha no salen como esperamos”
+- S14. “entonces ahi hay un defecto, proque varios trabvajan con worktrees, y sin eso no podran mantenerse en main y explorar los worktree que usen, asi que agrega ahi el campo opcional a search de workdir (ese nmombre para que quede como bash)”
 
 ## Tasks
 
@@ -28,6 +29,7 @@ Branch: `feat/unified-search-baseline`. Start from `9b58f18`. Delivery: local wo
 - T6 — S8–S10. Implemented and wired (workers + parent): Search records delivered complete function blocks; `read` omits unchanged complete functions already visible in session (whole blocks inside requested window only; invalidation/fingerprint checks); default ownership includes read/edit; docs/defaults-audit.
 - T7 — S8. Partially done: owned `read`/`edit`/`bash`/`search` prompt snippets and guidelines connected (read not cat/sed, search lines count as read, edit not python/sed + replace_all + files non-atomic, bash shell/tests/Git + workdir); native `write`/`codemode` descriptions untouched (would need loadout seam on by default; pending).
 - T8 — S11. Done (instrument only, no paid run). Arm `Q` = product defaults (same config layer as S) with `grep`/`find` hidden from selected tools; confirmed `--suite arch --arms S,Q` dry run 48 cells; arms test 29/29.
+- T9 — S14. Done (`5d809c2`): optional `workdir` (named like bash) on `search`; relative resolves against call cwd, absolute as given; workspace of that directory resolved through existing `resolveWorkspace` (linked worktree → own root and own CodeGraph binding/index; plain dir → itself); `scope` bounded to that workspace; no-workdir path unchanged. Unit search 27/27, search-baseline integration 3/3, typecheck exit 0; contract and README updated.
 
 ## Log
 
