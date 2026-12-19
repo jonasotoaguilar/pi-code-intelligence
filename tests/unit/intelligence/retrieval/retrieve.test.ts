@@ -312,6 +312,37 @@ describe("explore retrieval", () => {
     assert.deepEqual(result.coverage.unresolved, [], "the gap names the unproven portion, not supposedly missing known data");
   });
 
+  test("explicit re-export caller demand is not complete under common wording and direct-only asks stay complete", async () => {
+    const run = (query: string) =>
+      retrieveExploration(
+        { query, ctx: contextFor(fixture.root) },
+        {
+          structural: fakeStructural({
+            search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+            relationships: callersOf({
+              refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+            }),
+          }),
+          textual: fakeTextual(),
+          now: () => 0,
+        },
+      );
+    for (const query of [
+      "Which functions use refreshSession through re-exports?",
+      "Who calls refreshSession through barrel files?",
+    ]) {
+      const result = await run(query);
+      assert.equal(result.coverage.completeness, "partial", query);
+      assert.ok(
+        result.coverage.limits.some((limit) => limit.startsWith("direct-callers-only:refreshSession")),
+        `${query}: ${result.coverage.limits.join(" | ")}`,
+      );
+    }
+    const direct = await run("Who calls refreshSession directly, not via re-exports?");
+    assert.equal(direct.coverage.completeness, "complete-within-scope", JSON.stringify(direct.coverage));
+    assert.equal(direct.coverage.limits.some((limit) => limit.startsWith("direct-callers-only")), false);
+  });
+
   test("an ordinary direct-caller question and a related-context question keep complete coverage", async () => {
     const build = () =>
       fakeStructural({

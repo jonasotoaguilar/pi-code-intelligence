@@ -59,11 +59,18 @@ export const TEXTUAL_PROVIDER_NAME = "ripgrep";
  * definition, and joining re-exported bindings to call sites would fabricate edges. Both halves
  * are required, so an ordinary "who calls X?" or a re-export-only question keeps its contract.
  */
-const RE_EXPORT_DEMAND = /\b(?:re-?export(?:s|ed|ing)?|transitive(?:ly)?)\b/i;
-const CALLER_DEMAND = /\b(?:callers?|calls?|called|imports?|importers?|invokes?)\b/i;
+const RE_EXPORT_DEMAND = /\b(?:re-?export(?:s|ed|ing)?|transitive(?:ly)?|barrel(?:s)?(?:\s+files?)?|indirect(?:ly)?)\b/i;
+const CALLER_DEMAND = /\b(?:callers?|calls?|called|calling|imports?|importers?|invokes?|uses?|using|used)\b/i;
+const EXPLICIT_NON_TRANSITIVE = new RegExp(
+  String.raw`\b(?:not|no|without|exclude|excluding|except|omitting|omit|ignore|ignoring|rather\s+than|instead\s+of)\s+(?:via\s+|through\s+|across\s+)?(?:re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?|indirect(?:\s+callers?)?)\b` +
+    String.raw`|\b(?:re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?)\b[^?.]{0,24}\b(?:excluded|omitted|not\s+(?:included|required|wanted))\b`,
+  "i",
+);
 
 function asksForTransitiveCallers(query: string): boolean {
-  return RE_EXPORT_DEMAND.test(query) && CALLER_DEMAND.test(query);
+  // A direct-only request excludes this limitation; common English paraphrases still name
+  // either a caller/import/use demand and a re-export/transitive/barrel route to closure.
+  return !EXPLICIT_NON_TRANSITIVE.test(query) && RE_EXPORT_DEMAND.test(query) && CALLER_DEMAND.test(query);
 }
 
 export interface ExploreRetrievalDeps {
