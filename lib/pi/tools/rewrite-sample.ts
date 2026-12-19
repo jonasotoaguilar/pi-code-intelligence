@@ -1,0 +1,146 @@
+/**
+ * The pure bounded change-sample machinery of the rewrite preview, isolated from the
+ * preview factory in `rewrite.ts` so its anchoring and omitted-count arithmetic can be
+ * reviewed and tested directly. This module owns only the sample: building the bounded
+ * before/after snippets around the first change of one already-matched file, without
+ * materializing the full transformed text. File opening, matching, enumeration and
+ * coverage reporting stay with the caller; the line-ending and offset rules are the
+ * shared ones in `literal-replacements.ts`, restated arithmetically over every match
+ * before any sample text is sliced.
+ */
+
+import { normalizedToOriginalOffsets } from "./literal-replacements.ts";
+
+/** Characters one before/after snippet of a target's preview may carry. */
+export const REWRITE_PREVIEW_MAX_PREVIEW_CHARS = 1_024;
+
+/**
+ * Worst-case transformed characters per file above which the preview still renders its bounded
+ * change sample but flags `outputExceedsBound`. The guard is computed before any replacement
+ * text is built; the preview never materializes the full transformed text at any size.
+ */
+export const REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE = 1_048_576;
+
+/** Original characters of context shown before the first change in each snippet. */
+export const REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS = 384;
+
+export interface ChangeSample {
+  readonly beforePreview: string;
+  readonly afterPreview: string;
+  readonly omittedBeforeChars: number;
+  readonly omittedAfterChars: number;
+  readonly transformedLengthChars: number;
+  readonly outputExceedsBound: boolean;
+}
+
+/**
+ * Builds the bounded before/after sample around the first change without materializing the
+ * full transformed text. Occurrence offsets are in LF-normalized coordinates; the original
+ * span and the line-ending-adapted replacement length of each match follow the same rules as
+ * the shared splice in `literal-replacements.ts` (untouched segments keep their bytes, a
+ * replacement's `\n`s take the ending of the line it lands on). The exact transformed length
+ * and the worst-case guard are computed arithmetically over every match first; the sample
+ * itself stops at the preview bound, slicing at most one oversized replacement.
+ */
+export function buildChangeSample(
+  content: string,
+  bom: string,
+  matches: readonly number[],
+  normalizedOldLength: number,
+  normalizedNew: string,
+): ChangeSample {
+  const hasCr = content.includes("\r");
+  const offsets = hasCr ? normalizedToOriginalOffsets(content) : undefined;
+  const originalStart = (match: number): number => (offsets === undefined ? match : (offsets[match] ?? content.length));
+  const originalEnd = (match: number): number =>
+    offsets === undefined ? match + normalizedOldLength : (offsets[match + normalizedOldLength] ?? content.length);
+
+  // Line-ending lookup over precomputed newline positions (bounded by the per-file byte cap),
+  // so the per-match length arithmetic stays linear even with matches at nearly every offset.
+  const newlinePositions: number[] = [];
+  if (hasCr) {
+    for (let at = content.indexOf("\n"); at !== -1; at = content.indexOf("\n", at + 1)) {
+      newlinePositions.push(at);
+    }
+  }
+  const lineEndingAt = (offset: number): string => {
+    if (!hasCr) return "\n";
+    let low = 0;
+    let high = newlinePositions.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if ((newlinePositions[mid] as number) < offset) low = mid + 1;
+      else high = mid;
+    }
+    if (low < newlinePositions.length) {
+      const at = newlinePositions[low] as number;
+      return at > 0 && content[at - 1] === "\r" ? "\r\n" : "\n";
+    }
+    if (low > 0) {
+      const at = newlinePositions[low - 1] as number;
+      return at > 0 && content[at - 1] === "\r" ? "\r\n" : "\n";
+    }
+    return "\r";
+  };
+  let newLineFeedCount = 0;
+  for (let at = normalizedNew.indexOf("\n"); at !== -1; at = normalizedNew.indexOf("\n", at + 1)) {
+    newLineFeedCount += 1;
+  }
+  // Only a CRLF ending grows the replacement (each `\n` becomes two characters); a lone-CR
+  // ending replaces `\n` with `\r` at equal length, exactly as the shared splice builds it.
+  const effectiveNewLengthAt = (originalOffset: number): number =>
+    lineEndingAt(originalOffset) === "\r\n" ? normalizedNew.length + newLineFeedCount : normalizedNew.length;
+
+  // The removed span is measured in original characters: a match containing CRLF pairs is
+  // longer in the original than its normalized length.
+  let effectiveTotal = 0;
+  let removedSpanTotal = 0;
+  for (const match of matches) {
+    const start = originalStart(match);
+    effectiveTotal += effectiveNewLengthAt(start);
+    removedSpanTotal += originalEnd(match) - start;
+  }
+  const transformedLengthChars = content.length - removedSpanTotal + effectiveTotal;
+  const worstCaseOutputChars =
+    content.length - removedSpanTotal + matches.length * (normalizedNew.length + newLineFeedCount);
+  const outputExceedsBound = worstCaseOutputChars > REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE;
+
+  const firstOriginalStart = originalStart(matches[0] as number);
+  const startOriginal = Math.max(0, firstOriginalStart - REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS);
+  const bomPrefix = bom !== "" && startOriginal === 0 ? bom : "";
+  const budget = REWRITE_PREVIEW_MAX_PREVIEW_CHARS - bomPrefix.length;
+
+  let sample = "";
+  let position = startOriginal;
+  for (const match of matches) {
+    if (sample.length >= budget) break;
+    const matchStart = originalStart(match);
+    const matchEnd = originalEnd(match);
+    if (matchStart > position) {
+      const take = Math.min(matchStart - position, budget - sample.length);
+      sample += content.slice(position, position + take);
+      position += take;
+      if (position < matchStart) break;
+    }
+    const ending = lineEndingAt(matchStart);
+    const replacement = ending === "\n" ? normalizedNew : normalizedNew.replaceAll("\n", ending);
+    const takeReplacement = Math.min(replacement.length, budget - sample.length);
+    sample += replacement.slice(0, takeReplacement);
+    position = matchEnd;
+    if (takeReplacement < replacement.length) break;
+  }
+  if (sample.length < budget) {
+    sample += content.slice(position, position + (budget - sample.length));
+  }
+
+  const omittedBeforeChars = startOriginal;
+  const omittedAfterChars = transformedLengthChars - (omittedBeforeChars + sample.length);
+  return {
+    beforePreview: bomPrefix + content.slice(startOriginal, startOriginal + budget),
+    afterPreview: bomPrefix + sample,
+    omittedBeforeChars,
+    omittedAfterChars,
+    transformedLengthChars,
+    outputExceedsBound,
+  };
+}
