@@ -58,6 +58,7 @@ import {
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import {
+  ALL_AST_GRAMMARS,
   astGrammarForPath,
   compileAstPatternForGrammar,
   findAstSpans,
@@ -74,7 +75,12 @@ import {
 import { findLiteralOccurrences, normalizeToLF } from "./literal-replacements.ts";
 import { createBoundedReadBudget, readRegularFileBounded } from "./rewrite-file.ts";
 import type { BoundedReadBudget } from "./rewrite-file.ts";
-import { buildChangeSample, buildSpansChangeSample, REWRITE_PREVIEW_MAX_PREVIEW_CHARS } from "./rewrite-sample.ts";
+import {
+  buildChangeSample,
+  buildSpansChangeSample,
+  layoutRewriteSpanShapes,
+  REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
+} from "./rewrite-sample.ts";
 import { cwdOf } from "./session-context.ts";
 
 export const REWRITE_TOOL_NAME = "rewrite";
@@ -447,8 +453,11 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
       ast.refsByGrammar.set(grammar, refs);
     }
     // Parse/grammar refusals from the matcher propagate: the preview refuses whole rather
-    // than reporting a broken tree as "no match".
-    const { spans, skippedNestedMatches } = findAstSpans({
+    // than reporting a broken tree as "no match". The matcher streams matches under the
+    // output bound: `planSpans` is absent for over-bound targets (no rendered text retained
+    // beyond the bound), where exact figures come from the arithmetic span shapes and the
+    // sample from the bounded retained prefix.
+    const scan = findAstSpans({
       backend: ast.backend,
       grammar,
       patternConfig: config,
@@ -457,10 +466,10 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
       normalizedSource: normalizeToLF(content),
       pathLabel: repoPath,
     });
-    if (spans.length === 0) {
+    if (scan.occurrences === 0) {
       return;
     }
-    if (spans.length > REWRITE_PREVIEW_MAX_PER_FILE_BYTES) {
+    if (scan.occurrences > REWRITE_PREVIEW_MAX_PER_FILE_BYTES) {
       cap(state, rewriteScanCapMessage(`more than ${String(REWRITE_PREVIEW_MAX_PER_FILE_BYTES)} match(es) in ${repoPath}`));
       return;
     }
@@ -468,10 +477,13 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
       cap(state, rewriteTargetCapMessage(REWRITE_PREVIEW_MAX_TARGETS));
       return;
     }
-    const sample = buildSpansChangeSample(content, bom, spans);
+    const sample =
+      scan.planSpans !== undefined
+        ? buildSpansChangeSample(content, bom, scan.planSpans)
+        : buildSpansChangeSample(content, bom, scan.sampleSpans, layoutRewriteSpanShapes(content, scan.spanShapes));
     state.targets.push({
       path: repoPath,
-      occurrences: spans.length,
+      occurrences: scan.occurrences,
       beforePreview: sample.beforePreview,
       afterPreview: sample.afterPreview,
       previewTruncated:
@@ -485,8 +497,10 @@ async function scanFile(state: PreviewState, absolutePath: string, repoPath: str
         contentHash: createHash("sha256").update(rawBytes).digest("hex"),
         byteLength: rawBytes.length,
       },
-      skippedNestedMatches,
-      spanSignature: spanSignatureForSpans(spans),
+      skippedNestedMatches: scan.skippedNestedMatches,
+      // Over-bound targets retain no rendered span set, hence carry no signature (and the
+      // façade issues them no plan); within-bound targets freeze the exact signature.
+      ...(scan.planSpans === undefined ? {} : { spanSignature: spanSignatureForSpans(scan.planSpans) }),
     });
     return;
   }
@@ -694,7 +708,17 @@ export function createRewritePreviewTool(
       if (backend === null) {
         throw new Error(REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE);
       }
-      validateAstPattern(backend, normalizedPattern, normalizedReplacement);
+      // Validate against the scope file's own grammar when the scope names one (a .ts
+      // angle-bracket pattern must not be judged by the Tsx grammar); a directory or
+      // mixed scope accepts a pair valid under any supported grammar, with per-file
+      // grammar validation remaining authoritative during the scan.
+      const scopeGrammar = astGrammarForPath(segments.join("/"));
+      validateAstPattern(
+        backend,
+        normalizedPattern,
+        normalizedReplacement,
+        scopeGrammar === undefined ? ALL_AST_GRAMMARS : [scopeGrammar],
+      );
       ast = {
         backend,
         pattern: normalizedPattern,

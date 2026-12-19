@@ -10,10 +10,21 @@
  *
  * Capture references follow the ast-grep meta-variable shapes this slice renders explicitly:
  * `$NAME` and `$$NAME` bind one node, `$$$NAME` binds a node sequence, with
- * `NAME = [A-Z][A-Z0-9_]*`. A `$NAME` inside a string or comment is literal text, not a
- * reference (references are leaf nodes of the parsed pattern/template, string fragments and
- * comments excluded). `$$`/bare-`$` forms, underscore-leading names and kind conflicts
- * (one name bound both ways) are refused explicitly rather than rendered ambiguously.
+ * `NAME = [A-Z][A-Z0-9_]*`. References are leaves of the parsed pattern/template, comments
+ * excluded. ast-grep also binds a metavariable that is the *entire* content of a string or
+ * template fragment (`"$A"`, `` `$A` ``): the capture value/rendering is the fragment's inner
+ * text, so a reference inside a string renders in place there too. Partial fragments
+ * (`"hello $A"`) and non-capture dollar text (`"$5"`, `"$x"`, a lone `"$"`) stay literal,
+ * exactly as ast-grep matches them. Malformed `$$`/underscore-led references outside
+ * fragments, and kind conflicts (one name bound both ways), are refused explicitly rather
+ * than rendered ambiguously.
+ *
+ * Matching is streamed one match at a time under the preview output bound: rendered lengths
+ * and line-feed counts are computed arithmetically from capture ranges (a replacement string
+ * is built only when its span is retained, or when its length equals the matched span's —
+ * the only case where it could be a no-op). Rendered spans are retained only while their
+ * total stays within the output bound, plus a bounded prefix the anchored preview sample
+ * can reach; an over-bound target retains shapes (numbers), never every rendered string.
  *
  * Rendering is manual because the pinned backend's `getTransformed` returns null for these
  * templates (parent probe, L33): a single capture renders its node's source slice, and a
@@ -22,6 +33,12 @@
  */
 
 import { createHash } from "node:crypto";
+
+import {
+  REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE,
+  REWRITE_PREVIEW_MAX_PREVIEW_CHARS,
+  type RewriteSpanShape,
+} from "./rewrite-sample.ts";
 
 /** Grammars of the first syntax slice: the exact extension allowlist of the AST form. */
 export type AstGrammarId = "TypeScript" | "Tsx" | "JavaScript";
@@ -38,8 +55,8 @@ export const AST_GRAMMAR_BY_EXTENSION: Readonly<Record<string, AstGrammarId>> = 
   ".cjs": "JavaScript",
 });
 
-/** The grammar whose parse pre-validates a pattern/template before any file is scanned. */
-const PREVALIDATION_GRAMMAR: AstGrammarId = "Tsx";
+/** Every grammar of the first slice, in validation order for mixed scopes. */
+export const ALL_AST_GRAMMARS: readonly AstGrammarId[] = Object.freeze(["TypeScript", "Tsx", "JavaScript"]);
 
 /** The grammar for one repo-relative path, or `undefined` when the extension is not allowlisted. */
 export function astGrammarForPath(path: string): AstGrammarId | undefined {
@@ -131,14 +148,21 @@ const SINGLE_CAPTURE = /^\$(?:\$)?([A-Z][A-Z0-9_]*)$/;
 /**
  * Classifies one leaf's text as a capture reference, literal text, or a malformed reference
  * this slice refuses explicitly. A lone `$` and lowercase-led `$abc` are ordinary JS
- * identifiers (ast-grep treats them as literals too), so they render as written.
+ * identifiers (ast-grep treats them as literals too), so they render as written. Inside a
+ * string/template fragment only an exact whole-fragment reference counts (`"$A"`); every
+ * other fragment text — partial references, `$5`, `$x`, a lone `$` — is literal and never
+ * throws, mirroring ast-grep's fragment matching.
  */
-function classifyCaptureText(text: string): { readonly name: string; readonly kind: AstCaptureKind } | undefined {
+function classifyCaptureText(
+  text: string,
+  inFragment: boolean,
+): { readonly name: string; readonly kind: AstCaptureKind } | undefined {
   if (!text.startsWith("$")) return undefined;
   const multi = MULTI_CAPTURE.exec(text);
   if (multi !== null) return { name: multi[1] as string, kind: "multi" };
   const single = SINGLE_CAPTURE.exec(text);
   if (single !== null) return { name: single[1] as string, kind: "single" };
+  if (inFragment) return undefined;
   if (text.startsWith("$$") || /^\$_/.test(text)) {
     throw new Error(
       `rewrite: capture reference "${text}" is malformed or names an unsupported capture ` +
@@ -150,17 +174,18 @@ function classifyCaptureText(text: string): { readonly name: string; readonly ki
 
 /**
  * Collects capture references from a parsed pattern/template tree in document order. Only
- * leaf nodes count, and string fragments and comments never do: `$NAME` inside a string
- * literal or comment is literal text, exactly as ast-grep matches it.
+ * leaf nodes count, and comments never do. A leaf that is a string/template fragment counts
+ * only when its entire text is a capture reference (`"$A"`/`$A` as an identifier render and
+ * bind alike); partial or non-capture fragments remain literal text.
  */
 export function collectAstCaptureRefs(root: AstNodeLike): AstCaptureRef[] {
   const refs: AstCaptureRef[] = [];
   const walk = (node: AstNodeLike): void => {
     if (node.isLeaf()) {
       const kind = node.kind();
-      if (kind === "comment" || kind.endsWith("_fragment")) return;
+      if (kind === "comment") return;
       const text = node.text();
-      const classified = classifyCaptureText(text);
+      const classified = classifyCaptureText(text, kind.endsWith("_fragment"));
       if (classified !== undefined) {
         refs.push({
           name: classified.name,
@@ -236,20 +261,19 @@ function compileOrRefuse(backend: AstGrepBackend, grammar: AstGrammarId, pattern
 }
 
 /**
- * Validates one LF-normalized pattern/replacement pair before any file is scanned: the
- * pattern parses under the pre-validation grammar with exactly one code node and compiles,
- * its captures are unambiguous, and every replacement reference is bound by the pattern with
- * the same kind (single vs multi). Grammar-specific recompilation happens per file grammar
- * in `compileAstPatternForGrammar`, which refuses the same way.
+ * Validates one LF-normalized pattern/replacement pair under one grammar: the pattern parses
+ * with exactly one code node and compiles, its captures are unambiguous, and every
+ * replacement reference is bound by the pattern with the same kind (single vs multi).
  */
-export function validateAstPattern(
+function validateAstPatternForGrammar(
   backend: AstGrepBackend,
+  grammar: AstGrammarId,
   pattern: string,
   replacement: string,
 ): ReadonlyMap<string, AstCaptureKind> {
-  const patternRoot = parseOrRefuse(backend, PREVALIDATION_GRAMMAR, pattern, "pattern");
-  checkPatternTree(patternRoot, PREVALIDATION_GRAMMAR);
-  compileOrRefuse(backend, PREVALIDATION_GRAMMAR, pattern);
+  const patternRoot = parseOrRefuse(backend, grammar, pattern, "pattern");
+  checkPatternTree(patternRoot, grammar);
+  compileOrRefuse(backend, grammar, pattern);
 
   const captures = new Map<string, AstCaptureKind>();
   for (const ref of collectAstCaptureRefs(patternRoot)) {
@@ -264,10 +288,10 @@ export function validateAstPattern(
   }
 
   if (replacement !== "") {
-    const replacementRoot = parseOrRefuse(backend, PREVALIDATION_GRAMMAR, replacement, "replacement");
+    const replacementRoot = parseOrRefuse(backend, grammar, replacement, "replacement");
     if (errorNodesOf(replacementRoot).length > 0) {
       throw new Error(
-        `rewrite: replacement is malformed for grammar "${PREVALIDATION_GRAMMAR}" (parse ERROR node(s) ` +
+        `rewrite: replacement is malformed for grammar "${grammar}" (parse ERROR node(s) ` +
           "in the replacement template); nothing was scanned.",
       );
     }
@@ -289,6 +313,36 @@ export function validateAstPattern(
     }
   }
   return captures;
+}
+
+/**
+ * Validates a pair against the actual target grammar(s) before any file is scanned. A
+ * single-file scope (or a frozen plan's target set) names exact grammars and each must
+ * validate; a directory/mixed scope passes the supported grammars and the pair must validate
+ * under at least one of them — so a TypeScript angle-bracket pattern is accepted for `.ts`
+ * targets and a JSX pattern for `.tsx` targets, while a pair valid under no supported
+ * grammar (malformed, unbound, or ambiguous captures) still refuses with the first grammar's
+ * reason. Per-file compilation/rendering in the file's own grammar stays authoritative.
+ */
+export function validateAstPattern(
+  backend: AstGrepBackend,
+  pattern: string,
+  replacement: string,
+  grammars: readonly AstGrammarId[] = ALL_AST_GRAMMARS,
+): ReadonlyMap<string, AstCaptureKind> {
+  const failures: Error[] = [];
+  for (const grammar of grammars) {
+    try {
+      return validateAstPatternForGrammar(backend, grammar, pattern, replacement);
+    } catch (error) {
+      failures.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+  if (grammars.length === 1) throw failures[0] ?? new Error("rewrite: pattern validation failed; nothing was scanned.");
+  throw new Error(
+    `rewrite: pattern/replacement pair does not validate under any supported grammar (${grammars.join(", ")}): ` +
+      `${failures[0]?.message ?? "validation failed"}; nothing was scanned.`,
+  );
 }
 
 /**
@@ -374,16 +428,78 @@ export interface AstSpanFindInput {
 }
 
 /**
- * Finds the kept spans of one parsed source: matches sorted outermost-first, nested or
- * overlapping matches skipped (and counted), and matches whose rendered replacement equals
- * the matched text claimed but not counted as occurrences (a coincidental no-op span).
- * Throws a refusal when the source itself has a parse ERROR node: matching a broken tree
- * could place a replacement wrongly, so the caller refuses the whole preview/apply.
+ * The result of streaming one source's matches. `planSpans` retains every rendered span only
+ * while their total stays within the output bound — `undefined` once over it (the target
+ * then has no issuable plan, and no rendered text is retained beyond that point).
+ * `sampleSpans` retains the bounded prefix of kept spans the anchored preview sample can
+ * reach. `spanShapes` carries every occurrence arithmetically (positions + rendered
+ * length/line-feed count) so exact transformed-length and bound figures survive dropping
+ * the rendered strings. Memory stays bounded by the output bound plus one rendered span.
  */
-export function findAstSpans(input: AstSpanFindInput): {
-  readonly spans: readonly AstSpanMatch[];
+export interface AstScanResult {
+  readonly planSpans: readonly AstSpanMatch[] | undefined;
+  readonly sampleSpans: readonly AstSpanMatch[];
+  readonly spanShapes: readonly RewriteSpanShape[];
+  readonly occurrences: number;
   readonly skippedNestedMatches: number;
-} {
+}
+
+/** Line feeds in `source[start..end)` without slicing it. */
+function countLfInRange(source: string, start: number, end: number): number {
+  let count = 0;
+  for (let at = source.indexOf("\n", start); at !== -1 && at < end; at = source.indexOf("\n", at + 1)) count += 1;
+  return count;
+}
+
+/**
+ * One match's rendered length and line-feed count, computed from capture ranges alone — no
+ * rendered string is built. (Template literal segments are constant across matches; capture
+ * references contain no line feeds.)
+ */
+function renderedMetrics(
+  match: AstNodeLike,
+  normalizedSource: string,
+  templateLiteralLength: number,
+  templateLfCount: number,
+  refs: readonly AstCaptureRef[],
+  pathLabel: string,
+): { readonly length: number; readonly lfCount: number } {
+  let length = templateLiteralLength;
+  let lfCount = templateLfCount;
+  for (const ref of refs) {
+    if (ref.kind === "single") {
+      const capture = match.getMatch(ref.name);
+      if (capture === null) {
+        throw new Error(
+          `rewrite: replacement capture $${ref.name} was not bound by a match in "${pathLabel}"; refusing rather than guessing.`,
+        );
+      }
+      const range = capture.range();
+      length += range.end.index - range.start.index;
+      lfCount += countLfInRange(normalizedSource, range.start.index, range.end.index);
+    } else {
+      const captures = match.getMultipleMatches(ref.name);
+      if (captures.length > 0) {
+        const firstStart = (captures[0] as AstNodeLike).range().start.index;
+        const lastEnd = (captures[captures.length - 1] as AstNodeLike).range().end.index;
+        length += lastEnd - firstStart;
+        lfCount += countLfInRange(normalizedSource, firstStart, lastEnd);
+      }
+    }
+  }
+  return { length, lfCount };
+}
+
+/**
+ * Streams the kept spans of one parsed source one match at a time: matches sorted
+ * outermost-first, nested or overlapping matches skipped (and counted), and matches whose
+ * rendered replacement equals the matched text claimed but not counted as occurrences (a
+ * coincidental no-op span; detected by building the string only when the arithmetic lengths
+ * are equal, the sole case where equality is possible). Throws a refusal when the source
+ * itself has a parse ERROR node: matching a broken tree could place a replacement wrongly,
+ * so the caller refuses the whole preview/apply.
+ */
+export function findAstSpans(input: AstSpanFindInput): AstScanResult {
   const { backend, grammar, patternConfig, replacement, replacementRefs, normalizedSource, pathLabel } = input;
   const root = parseOrRefuse(backend, grammar, normalizedSource, "source");
   if (errorNodesOf(root).length > 0) {
@@ -412,7 +528,21 @@ export function findAstSpans(input: AstSpanFindInput): {
     }
   }
 
-  const spans: AstSpanMatch[] = [];
+  const templateLiteralLength =
+    replacement.length - replacementRefs.reduce((sum, ref) => sum + (ref.end - ref.start), 0);
+  const templateLfCount = countLfInRange(replacement, 0, replacement.length);
+
+  let planSpans: AstSpanMatch[] | undefined = [];
+  let planRenderedChars = 0;
+  const sampleSpans: AstSpanMatch[] = [];
+  // Lower bound on transformed chars before the next kept span (normalized gaps never shrink
+  // in original coordinates; adapted replacements are at least as long as rendered). A span
+  // is sample-reachable only while this stays under the preview budget, so retention stops
+  // there — the sample is provably full before any unretained span.
+  let sampleLowerBound = 0;
+  let previousOccurrenceEnd = -1;
+  const spanShapes: RewriteSpanShape[] = [];
+  let occurrences = 0;
   let skippedNestedMatches = 0;
   let claimedEnd = -1;
   for (const entry of located) {
@@ -421,15 +551,45 @@ export function findAstSpans(input: AstSpanFindInput): {
       continue;
     }
     claimedEnd = entry.end;
-    const rendered = renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
-    if (rendered === normalizedSource.slice(entry.start, entry.end)) {
-      // Coincidental no-op (the captures render the matched text itself): the span stays
-      // claimed so nested matches remain skipped, but it is not an occurrence.
-      continue;
+    const metrics = renderedMetrics(
+      entry.node,
+      normalizedSource,
+      templateLiteralLength,
+      templateLfCount,
+      replacementRefs,
+      pathLabel,
+    );
+    // Built only when retained below, or now for the equal-length no-op comparison.
+    let rendered: string | undefined;
+    if (metrics.length === entry.end - entry.start) {
+      rendered = renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+      if (rendered === normalizedSource.slice(entry.start, entry.end)) {
+        // Coincidental no-op: the span stays claimed so nested matches remain skipped,
+        // but it is not an occurrence.
+        continue;
+      }
     }
-    spans.push({ start: entry.start, end: entry.end, replacement: rendered });
+    occurrences += 1;
+    spanShapes.push({ start: entry.start, end: entry.end, renderedLength: metrics.length, lfCount: metrics.lfCount });
+    const gap = previousOccurrenceEnd < 0 ? 0 : entry.start - previousOccurrenceEnd;
+    previousOccurrenceEnd = entry.end;
+    if (planSpans !== undefined) {
+      if (planRenderedChars + metrics.length <= REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE) {
+        rendered ??= renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+        planSpans.push({ start: entry.start, end: entry.end, replacement: rendered });
+        planRenderedChars += metrics.length;
+      } else {
+        // Over the output bound: drop every retained rendered string and build no more.
+        planSpans = undefined;
+      }
+    }
+    if (sampleLowerBound < REWRITE_PREVIEW_MAX_PREVIEW_CHARS) {
+      rendered ??= renderReplacement(entry.node, normalizedSource, replacement, replacementRefs, pathLabel);
+      sampleSpans.push({ start: entry.start, end: entry.end, replacement: rendered });
+      sampleLowerBound += gap + metrics.length;
+    }
   }
-  return { spans, skippedNestedMatches };
+  return { planSpans, sampleSpans, spanShapes, occurrences, skippedNestedMatches };
 }
 
 /**

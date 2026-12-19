@@ -590,4 +590,32 @@ describe("rewrite preview: syntax-aware form (T3, S2-S3)", () => {
       /only forms|mutually exclusive/i,
     );
   });
+
+  test("thousands of huge replacements are counted arithmetically: no span signature is retained over the bound", async () => {
+    const root = scratchRoot();
+    const content = "log(1);\n".repeat(4_000);
+    write(root, "src/big.ts", content);
+    const replacement = `warn($A, "${"z".repeat(60_000)}")`;
+    const details = detailsOf(
+      await call(harness(root), { scope: "src/big.ts", pattern: "log($A)", replacement }, root),
+    );
+    const target = details.targets[0];
+    assert.ok(target !== undefined);
+    assert.equal(target.occurrences, 4_000);
+    assert.equal(target.outputExceedsBound, true);
+    // Over-bound targets retain no rendered span set (nothing to freeze a signature from);
+    // a within-bound target below still carries one.
+    assert.equal(target.spanSignature, undefined);
+    const renderedLength = replacement.replace("$A", "1").length;
+    assert.equal(target.transformedLengthChars, content.length - 4_000 * 6 + 4_000 * renderedLength);
+    assert.ok(target.afterPreview.length <= 1_024);
+    assert.ok(target.afterPreview.includes("warn(1, \"") );
+
+    write(root, "src/small.ts", "log(1);\n");
+    const small = detailsOf(
+      await call(harness(root), { scope: "src/small.ts", pattern: "log($A)", replacement: "warn($A)" }, root),
+    );
+    assert.match(small.targets[0]?.spanSignature ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(small.targets[0]?.outputExceedsBound, false);
+  });
 });

@@ -383,4 +383,29 @@ describe("rewrite apply: a frozen plan applies exactly its previewed set", () =>
     assert.match(message, /aborted/i, message);
     assert.equal(bytesOf(root, "src/a.txt").toString("utf8"), "foo\n");
   });
+
+  test("an over-bound syntax-aware plan refuses in preflight before any write (huge replacements counted arithmetically)", async () => {
+    const root = scratchRoot();
+    const content = "log(1);\n".repeat(4_000);
+    write(root, "src/big.ts", content);
+    const bytes = bytesOf(root, "src/big.ts");
+    const plan = createRewriteFrozenPlan({
+      workspace: { id: "ws-apply", canonicalRoot: realpathSync(root) },
+      targets: [
+        {
+          path: "src/big.ts",
+          contentHash: createHash("sha256").update(bytes).digest("hex"),
+          byteLength: bytes.length,
+          occurrences: 4_000,
+          spanSignature: "0".repeat(64),
+        },
+      ],
+      form: "ast",
+      pattern: "log($A)",
+      replacement: `warn($A, "${"y".repeat(60_000)}")`,
+    });
+    const message = await rejection(applyRewriteFrozenPlan(plan, authorityFor(root)));
+    assert.match(message, /output bound|exceed/i, message);
+    assert.equal(bytesOf(root, "src/big.ts").toString("utf8"), content);
+  });
 });

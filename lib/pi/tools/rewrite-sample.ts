@@ -79,20 +79,56 @@ export function layoutRewriteMatches(
 }
 
 /**
+ * One matched span reduced to arithmetic only: normalized span plus its rendered
+ * replacement's length and line-feed count. Lets the layout (transformed length, output
+ * bound) be computed for retained or dropped rendered text alike — over-bound AST targets
+ * keep only these shapes, never every rendered replacement string.
+ */
+export interface RewriteSpanShape {
+  readonly start: number;
+  readonly end: number;
+  readonly renderedLength: number;
+  readonly lfCount: number;
+}
+
+/** Line-feed count of a text, without allocating. */
+export function countLineFeeds(text: string): number {
+  let count = 0;
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) count += 1;
+  return count;
+}
+
+/**
  * The generic-span layout: `originalStart`/`originalEnd` index spans, and each span's own
  * replacement drives the transformed-length and worst-case output arithmetic.
  */
 export function layoutRewriteSpans(content: string, spans: readonly RewriteSpan[]): RewriteMatchLayout {
+  return layoutRewriteSpanShapes(
+    content,
+    spans.map((span) => ({
+      start: span.start,
+      end: span.end,
+      renderedLength: span.replacement.length,
+      lfCount: countLineFeeds(span.replacement),
+    })),
+  );
+}
+
+/**
+ * The shape-only layout behind `layoutRewriteSpans`: identical arithmetic driven by each
+ * shape's rendered length/line-feed count instead of retained replacement strings.
+ */
+export function layoutRewriteSpanShapes(content: string, shapes: readonly RewriteSpanShape[]): RewriteMatchLayout {
   const hasCr = content.includes("\r");
   const offsets = hasCr ? normalizedToOriginalOffsets(content) : undefined;
   const originalStart = (match: number): number =>
     offsets === undefined
-      ? (spans[match]?.start ?? content.length)
-      : (offsets[spans[match]?.start ?? content.length] ?? content.length);
+      ? (shapes[match]?.start ?? content.length)
+      : (offsets[shapes[match]?.start ?? content.length] ?? content.length);
   const originalEnd = (match: number): number =>
     offsets === undefined
-      ? (spans[match]?.end ?? content.length)
-      : (offsets[spans[match]?.end ?? content.length] ?? content.length);
+      ? (shapes[match]?.end ?? content.length)
+      : (offsets[shapes[match]?.end ?? content.length] ?? content.length);
 
   // Line-ending lookup over precomputed newline positions (bounded by the per-file byte cap),
   // so the per-match length arithmetic stays linear even with matches at nearly every offset.
@@ -121,20 +157,14 @@ export function layoutRewriteSpans(content: string, spans: readonly RewriteSpan[
     }
     return "\r";
   };
-  const lineFeedCountOf = (text: string): number => {
-    let count = 0;
-    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) count += 1;
-    return count;
-  };
   // Only a CRLF ending grows a replacement (each `\n` becomes two characters); a lone-CR
   // ending replaces `\n` with `\r` at equal length, exactly as the shared splice builds it.
   // The worst case assumes every replacement lands on a CRLF line and grows by its full
   // line-feed count, so the bound never depends on where matches happen to sit.
   const effectiveNewLengthAt = (spanIndex: number): number => {
-    const replacement = spans[spanIndex]?.replacement ?? "";
-    return lineEndingAt(originalStart(spanIndex)) === "\r\n"
-      ? replacement.length + lineFeedCountOf(replacement)
-      : replacement.length;
+    const shape = shapes[spanIndex];
+    const renderedLength = shape?.renderedLength ?? 0;
+    return lineEndingAt(originalStart(spanIndex)) === "\r\n" ? renderedLength + (shape?.lfCount ?? 0) : renderedLength;
   };
 
   // The removed span is measured in original characters: a match containing CRLF pairs is
@@ -142,11 +172,11 @@ export function layoutRewriteSpans(content: string, spans: readonly RewriteSpan[
   let effectiveTotal = 0;
   let removedSpanTotal = 0;
   let worstCaseReplacementTotal = 0;
-  for (let index = 0; index < spans.length; index += 1) {
+  for (let index = 0; index < shapes.length; index += 1) {
     const start = originalStart(index);
     effectiveTotal += effectiveNewLengthAt(index);
-    const replacement = spans[index]?.replacement ?? "";
-    worstCaseReplacementTotal += replacement.length + lineFeedCountOf(replacement);
+    const shape = shapes[index];
+    worstCaseReplacementTotal += (shape?.renderedLength ?? 0) + (shape?.lfCount ?? 0);
     removedSpanTotal += originalEnd(index) - start;
   }
   const transformedLengthChars = content.length - removedSpanTotal + effectiveTotal;
@@ -174,18 +204,30 @@ export function buildChangeSample(
   );
 }
 
+/** Precomputed whole-file totals for a sample rendered from a retained prefix of spans. */
+export interface ChangeSampleTotals {
+  readonly transformedLengthChars: number;
+  readonly outputExceedsBound: boolean;
+}
+
 /**
  * The generic-span form of `buildChangeSample`: spans are in LF-normalized coordinates,
  * sorted and non-overlapping, and the sample anchors at the first span's start (the first
- * AST change) with the same bounded-window and omitted-count arithmetic.
+ * AST change) with the same bounded-window and omitted-count arithmetic. `totals` overrides
+ * the layout's whole-file figures when `spans` is only the bounded prefix the sample window
+ * can reach (over-bound AST targets retain no full span set); the layout still resolves
+ * original coordinates and line endings for the spans that are present.
  */
 export function buildSpansChangeSample(
   content: string,
   bom: string,
   spans: readonly RewriteSpan[],
+  totals?: ChangeSampleTotals,
 ): ChangeSample {
   const layout = layoutRewriteSpans(content, spans);
-  const { originalStart, originalEnd, lineEndingAt, transformedLengthChars, outputExceedsBound } = layout;
+  const { originalStart, originalEnd, lineEndingAt } = layout;
+  const transformedLengthChars = totals?.transformedLengthChars ?? layout.transformedLengthChars;
+  const outputExceedsBound = totals?.outputExceedsBound ?? layout.outputExceedsBound;
 
   const firstOriginalStart = originalStart(0);
   const startOriginal = Math.max(0, firstOriginalStart - REWRITE_PREVIEW_SNIPPET_CONTEXT_CHARS);

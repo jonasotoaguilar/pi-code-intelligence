@@ -862,3 +862,155 @@ describe("rewrite tool: syntax-aware refusals change nothing (T3)", () => {
     assert.equal(textOf(root, "src/late.ts"), "log(99);\n");
   });
 });
+
+describe("rewrite tool: string/template captures (verifier blocker 1)", () => {
+  test("a whole-string capture binds fragment text and renders into strings, templates and identifiers", async () => {
+    const root = scratchRoot();
+    write(root, "src/s.ts", "log(\"hello\");\n");
+    write(root, "src/t.ts", "log(`hello`);\n");
+    write(root, "src/i.ts", "log(value);\n");
+    const handle = harness(root);
+
+    const str = structured(await execute(handle, { scope: "src/s.ts", pattern: "log(\"$A\")", replacement: "warn(\"$A\")" }, root));
+    if (str.outcome !== "preview" || str.planRef === undefined) assert.fail("expected a planRef for the string capture");
+    assert.equal(str.targets[0]?.afterPreview, "warn(\"hello\");\n");
+    assert.equal(structured(await execute(handle, { planRef: str.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/s.ts"), "warn(\"hello\");\n");
+
+    const tpl = structured(await execute(handle, { scope: "src/t.ts", pattern: "log(`$A`)", replacement: "warn(`$A`)" }, root));
+    if (tpl.outcome !== "preview" || tpl.planRef === undefined) assert.fail("expected a planRef for the template capture");
+    assert.equal(tpl.targets[0]?.afterPreview, "warn(`hello`);\n");
+    assert.equal(structured(await execute(handle, { planRef: tpl.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/t.ts"), "warn(`hello`);\n");
+
+    const ident = structured(await execute(handle, { scope: "src/i.ts", pattern: "log($A)", replacement: "warn(\"$A\")" }, root));
+    if (ident.outcome !== "preview" || ident.planRef === undefined) assert.fail("expected a planRef for identifier-to-string");
+    assert.equal(ident.targets[0]?.afterPreview, "warn(\"value\");\n");
+    assert.equal(structured(await execute(handle, { planRef: ident.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/i.ts"), "warn(\"value\");\n");
+  });
+
+  test("a string capture renders as identifier text when the template uses it bare", async () => {
+    const root = scratchRoot();
+    write(root, "src/s.ts", "log(\"hello\");\n");
+    const handle = harness(root);
+    const preview = structured(await execute(handle, { scope: "src/s.ts", pattern: "log(\"$A\")", replacement: "warn($A)" }, root));
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef (string capture must be bound)");
+    assert.equal(preview.targets[0]?.afterPreview, "warn(hello);\n");
+    assert.equal(structured(await execute(handle, { planRef: preview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/s.ts"), "warn(hello);\n");
+  });
+
+  test("comments stay excluded and literal dollar strings stay literal", async () => {
+    const root = scratchRoot();
+    write(root, "src/c.ts", "log(1); // log(2)\n");
+    const handle = harness(root);
+    // $B appears only in a replacement comment: not a reference, renders literally.
+    const preview = structured(
+      await execute(handle, { scope: "src/c.ts", pattern: "log($A)", replacement: "warn($A) // $B" }, root),
+    );
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "warn(1) // $B; // log(2)\n");
+    // A $B that appears only in a pattern comment is not bound either.
+    const refused = structured(
+      await execute(handle, { scope: "src/c.ts", pattern: "log($A) // $B", replacement: "warn($B)" }, root),
+    );
+    assert.equal(refused.outcome, "error");
+    if (refused.outcome === "error") assert.match(refused.message, /bind|unbound/i);
+    // Literal dollar strings in the template are not references ($5, $x stay as written).
+    const literal = structured(
+      await execute(handle, { scope: "src/c.ts", pattern: "log($A)", replacement: "warn($A, \"$5 and $x\")" }, root),
+    );
+    if (literal.outcome !== "preview") assert.fail("expected a preview");
+    assert.equal(literal.targets[0]?.afterPreview, "warn(1, \"$5 and $x\"); // log(2)\n");
+    assert.equal(textOf(root, "src/c.ts"), "log(1); // log(2)\n");
+  });
+});
+
+describe("rewrite tool: per-grammar validation (verifier blocker 3)", () => {
+  test("TypeScript angle-bracket assertions validate and apply in .ts files", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "const x = <number>y;\n");
+    const handle = harness(root);
+    const preview = structured(
+      await execute(handle, { scope: "src/a.ts", pattern: "<number>$A", replacement: "$A as number" }, root),
+    );
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "const x = y as number;\n");
+    assert.equal(structured(await execute(handle, { planRef: preview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/a.ts"), "const x = y as number;\n");
+  });
+
+  test("a replacement using a TS angle assertion validates for .ts targets", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "const x = y;\n");
+    const handle = harness(root);
+    const preview = structured(
+      await execute(handle, { scope: "src/a.ts", pattern: "const x = $A;", replacement: "const x = <number>$A;" }, root),
+    );
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "const x = <number>y;\n");
+    assert.equal(structured(await execute(handle, { planRef: preview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/a.ts"), "const x = <number>y;\n");
+  });
+
+  test("JSX patterns validate and apply in .tsx files", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.tsx", "const e = <div>{v}</div>;\n");
+    const handle = harness(root);
+    const preview = structured(
+      await execute(handle, { scope: "src/a.tsx", pattern: "<div>{$A}</div>", replacement: "<span>{$A}</span>" }, root),
+    );
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a planRef");
+    assert.equal(preview.targets[0]?.afterPreview, "const e = <span>{v}</span>;\n");
+    assert.equal(structured(await execute(handle, { planRef: preview.planRef }, root)).outcome, "applied");
+    assert.equal(textOf(root, "src/a.tsx"), "const e = <span>{v}</span>;\n");
+  });
+
+  test("a malformed replacement still refuses in a .ts scope, and a malformed pattern refuses directory-wide", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.ts", "log(1);\n");
+    const handle = harness(root);
+    const badReplacement = structured(
+      await execute(handle, { scope: "src/a.ts", pattern: "log($A)", replacement: "warn($A as" }, root),
+    );
+    assert.equal(badReplacement.outcome, "error");
+    if (badReplacement.outcome === "error") assert.match(badReplacement.message, /replacement/i);
+    const badPattern = structured(
+      await execute(handle, { scope: "src", pattern: "log($A", replacement: "warn($A)" }, root),
+    );
+    assert.equal(badPattern.outcome, "error");
+    if (badPattern.outcome === "error") assert.match(badPattern.message, /pattern/i);
+    assert.equal(textOf(root, "src/a.ts"), "log(1);\n");
+  });
+});
+
+describe("rewrite tool: huge AST replacements stay bounded (verifier blocker 2)", () => {
+  test("4000 matches with 60k replacements preview exact counts/lengths with a bounded sample and no plan", async () => {
+    const root = scratchRoot();
+    const content = "log(1);\n".repeat(4_000);
+    write(root, "src/big.ts", content);
+    const replacement = `warn($A, "${"x".repeat(60_000)}")`;
+    const handle = harness(root);
+    const preview = structured(
+      await execute(handle, { scope: "src/big.ts", pattern: "log($A)", replacement }, root),
+    );
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected a preview");
+    const target = preview.targets[0];
+    assert.ok(target !== undefined);
+    assert.equal(target.occurrences, 4_000);
+    assert.equal(target.outputExceedsBound, true);
+    assert.equal(preview.planRef, undefined);
+    const renderedLength = replacement.replace("$A", "1").length;
+    assert.equal(target.transformedLengthChars, content.length - 4_000 * "log(1)".length + 4_000 * renderedLength);
+    assert.ok(target.afterPreview.length <= 1_024, `sample bounded, got ${String(target.afterPreview.length)}`);
+    assert.ok(target.afterPreview.includes("warn(1, \"") , target.afterPreview.slice(0, 80));
+    assert.equal(target.omittedBeforeChars, 0);
+    assert.equal(
+      target.omittedBeforeChars + target.afterPreview.length + target.omittedAfterChars,
+      target.transformedLengthChars,
+    );
+    assert.equal(textOf(root, "src/big.ts"), content);
+  });
+});

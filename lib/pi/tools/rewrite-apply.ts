@@ -82,7 +82,12 @@ import {
   readRegularFileBounded,
   writeRegularFileBounded,
 } from "./rewrite-file.ts";
-import { layoutRewriteSpans, REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE } from "./rewrite-sample.ts";
+import {
+  layoutRewriteSpanShapes,
+  layoutRewriteSpans,
+  REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE,
+  type RewriteMatchLayout,
+} from "./rewrite-sample.ts";
 
 const OPERATION_ABORTED = "Operation aborted";
 
@@ -430,7 +435,11 @@ async function preflightPlan(
     // AST form — a re-parse whose spans and rendered replacements must reproduce the
     // previewed occurrence count and span signature exactly. No rediscovery beyond the
     // frozen targets happens in either form.
+    const boundError = new Error(
+      `rewrite apply: target "${target.path}" would exceed the ${String(REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE)}-character output bound; nothing was applied.`,
+    );
     let spans: readonly AstSpanMatch[];
+    let astLayout: RewriteMatchLayout | undefined;
     if (plan.form === "ast") {
       const backend = astBackend as AstGrepBackend;
       const grammar = astGrammarForPath(target.path) as AstGrammarId;
@@ -444,7 +453,7 @@ async function preflightPlan(
         refs = replacementRefsForGrammar(backend, grammar, normalizedReplacement);
         refsByGrammar.set(grammar, refs);
       }
-      spans = findAstSpans({
+      const scan = findAstSpans({
         backend,
         grammar,
         patternConfig: config,
@@ -452,10 +461,22 @@ async function preflightPlan(
         replacementRefs: refs,
         normalizedSource: normalizeToLF(content),
         pathLabel: target.path,
-      }).spans;
-      if (spans.length !== target.occurrences) {
-        throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(spans.length)}`);
+      });
+      if (scan.occurrences !== target.occurrences) {
+        throw stale(`expected ${String(target.occurrences)} occurrence(s), found ${String(scan.occurrences)}`);
       }
+      // The matcher streams under the output bound: an over-bound target retains no
+      // rendered spans, so its bound is judged from the arithmetic shapes and refused
+      // here — before any signature comparison or write, and without ever having held
+      // every rendered replacement.
+      astLayout =
+        scan.planSpans !== undefined
+          ? layoutRewriteSpans(content, scan.planSpans)
+          : layoutRewriteSpanShapes(content, scan.spanShapes);
+      if (astLayout.outputExceedsBound || scan.planSpans === undefined) {
+        throw boundError;
+      }
+      spans = scan.planSpans;
       if (spanSignatureForSpans(spans) !== target.spanSignature) {
         throw stale("span signature differs from the frozen snapshot");
       }
@@ -469,11 +490,10 @@ async function preflightPlan(
     // Same shared bound as preview: removed spans are true original spans (a CRLF-spanning
     // match removes more than its normalized length); every replacement's `\n`s may each grow by
     // one CR character in the worst case. Computed arithmetically, before materializing.
-    const layout = layoutRewriteSpans(content, spans);
+    // (The AST branch already judged its bound above, from retained spans or shapes alike.)
+    const layout = astLayout ?? layoutRewriteSpans(content, spans);
     if (layout.outputExceedsBound) {
-      throw new Error(
-        `rewrite apply: target "${target.path}" would exceed the ${String(REWRITE_PREVIEW_MAX_OUTPUT_CHARS_PER_FILE)}-character output bound; nothing was applied.`,
-      );
+      throw boundError;
     }
     prepared.push({
       target,
@@ -538,7 +558,10 @@ export async function applyRewriteFrozenPlan(
   if (plan.form === "ast") {
     const backend = await (options.loadAstBackend ?? loadDefaultAstGrepBackend)().catch(() => null);
     if (backend === null) throw new Error(REWRITE_AST_BACKEND_UNAVAILABLE_MESSAGE);
-    validateAstPattern(backend, normalizeToLF(plan.pattern), normalizeToLF(plan.replacement));
+    // Validate the frozen pair against the target grammar(s) — never a fixed grammar:
+    // a plan for `.ts` targets may use angle-bracket assertions, `.tsx` targets JSX.
+    const targetGrammars = [...new Set(plan.targets.map((target) => astGrammarForPath(target.path) as AstGrammarId))];
+    validateAstPattern(backend, normalizeToLF(plan.pattern), normalizeToLF(plan.replacement), targetGrammars);
     astBackend = backend;
   }
   throwIfAborted(signal);
