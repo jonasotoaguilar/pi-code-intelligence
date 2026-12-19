@@ -50,6 +50,7 @@ function refreshCaller(): Evidence {
 
 interface DepsOptions {
   structural?: RecordingStructural;
+  textual?: ReturnType<typeof fakeTextual>;
   allowedTools?: () => string[];
   delivered?: SearchManyToolDeps["delivered"];
 }
@@ -60,7 +61,7 @@ function deps(options: DepsOptions = {}): SearchManyToolDeps {
     relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
   });
   return {
-    providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+    providers: () => ({ structural, textual: options.textual ?? fakeTextual(() => evidenceResult([])) }),
     resolveWorkspace: async (cwd: string) => ({ status: "resolved" as const, workspace: { id: workspaceId(), root: cwd } }),
     allowedTools: options.allowedTools ?? (() => ["read", "grep", "search"]),
     defaults: () => ({ role: "worker", modelProfile: "universal" }),
@@ -110,11 +111,21 @@ describe("search_many surface", () => {
     assert.equal(registered.length, 0);
   });
 
-  test("registers when host tools carry exposure", () => {
+  test("registers when host tools carry exposure and search is active", () => {
     const registered: Tool[] = [];
-    const pi = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search", exposure: "direct" }] };
+    const pi = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search", exposure: "direct" }], getActiveTools: () => ["read", "search", "codemode"] };
     assert.equal(registerSearchManyTool(pi as never, deps()).registered, true);
     assert.equal(registered[0]?.exposure, "codemode");
+  });
+
+  test("does not register when search is not in the known active tools", () => {
+    const registered: Tool[] = [];
+    const pi = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search", exposure: "direct" }], getActiveTools: () => ["read", "codemode"] };
+    assert.equal(registerSearchManyTool(pi as never, deps()).registered, false);
+    assert.equal(registered.length, 0, "never advertised when direct search is not active");
+    const piUnknown = { registerTool: (t: Tool) => { registered.push(t); }, getAllTools: () => [{ name: "search", exposure: "direct" }] };
+    assert.equal(registerSearchManyTool(piUnknown as never, deps()).registered, false, "unknown active set fails closed");
+    assert.equal(registered.length, 0);
   });
 });
 
@@ -181,6 +192,29 @@ describe("search_many execution", () => {
     const s = outcome["structuredContent"] as ManyResult;
     assert.deepEqual(s.queries.map((q) => q.outcome), ["unavailable", "unavailable"]);
     for (const q of s.queries) { assert.equal(q.hits.length, 0); assert.notEqual(q.outcome, "empty"); }
+  });
+
+  test("structural unavailable discards textual-fallback hits instead of returning found", async () => {
+    const textualHit: Evidence = {
+      id: "rg:src/session.ts:10", kind: "text-match",
+      provenance: { provider: "ripgrep", operation: "rg --json", revision: "gen-1" },
+      confidence: "verified", freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 10, "refreshSession")],
+      mode: "literal", line: 10,
+      preview: "export function refreshSession(state: SessionState): SessionState {",
+    };
+    const structural = fakeStructural({ open: { status: "unavailable", detail: "codegraph missing" }, search: () => evidenceResult([]), relationships: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([textualHit]));
+    const tool = createSearchManyTool(deps({ structural, textual })) as unknown as Tool;
+    const outcome = await tool.execute("c3b", { queries: [{ query: "refreshSession" }, { query: "who calls refreshSession?" }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.ok(textual.searches.length > 0, "the textual fallback really ran inside retrieval (RED precondition)");
+    assert.deepEqual(s.queries.map((q) => q.outcome), ["unavailable", "unavailable"], JSON.stringify(s.queries.map((q) => [q.outcome, q.hits.length])));
+    for (const q of s.queries) {
+      assert.equal(q.hits.length, 0, "fallback hits are discarded");
+      assert.equal(q.omittedHits, 0);
+      assert.match(q.message ?? "", /unavailable/, "coverage/provider reason is preserved in the message");
+    }
   });
 
   test("malformed, empty and too-many queries are rejected before any provider", async () => {

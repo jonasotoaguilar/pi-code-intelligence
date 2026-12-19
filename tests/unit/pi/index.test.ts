@@ -381,6 +381,37 @@ describe("extension wiring", () => {
     assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 1, "registered once");
   });
 
+  test("search_many is not registered when search is absent from the host active tools", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "never advertised when direct search is not active");
+  });
+
+  test("search_many withdraws to hidden when search leaves the active set on reload and returns when it comes back", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    let active = ["read", "search", "codemode"];
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => active;
+    const exposures = () =>
+      tools(host)
+        .filter((candidate) => candidate.name === "search_many")
+        .map((candidate) => (candidate as unknown as { exposure?: string }).exposure);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(exposures(), ["codemode"]);
+    active = ["read", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(exposures().at(-1), "hidden", "withdrawn by re-registering hidden (tools cannot unregister)");
+    active = ["read", "search", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(exposures().at(-1), "codemode", "re-registering the codemode definition re-enables it");
+  });
+
   test("search_many fails closed when the host inventory carries no exposure field", async () => {
     const { host, ctx } = await harness(true);
     (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [{ name: "search" }];

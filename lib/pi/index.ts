@@ -53,8 +53,8 @@ import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
-import { registerSearchTool } from "./tools/search.ts";
-import { registerSearchManyTool } from "./tools/search-many.ts";
+import { SEARCH_TOOL_NAME, registerSearchTool } from "./tools/search.ts";
+import { registerSearchManyTool, withdrawSearchManyTool } from "./tools/search-many.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
@@ -1060,21 +1060,37 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
-        // The Codemode-only typed companion (typed-search-many T1): registered on the same
-        // `features.search` arm and the same authorization/workspace deps as `search`, but only
-        // when the host inventory demonstrably carries `exposure` — a host that would ignore
-        // `"codemode"` fails closed inside `registerSearchManyTool` with no direct declaration.
-        if (!searchManyToolRegistered) {
-          searchManyToolRegistered = registerSearchManyTool(pi, {
-            resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
-            resolveWorkspaceFresh,
-            delivered: deliveredFunctions,
-            isNestedCall: (id) => nestedToolCallIds.has(id),
-            authorization: () => searchPlan(box.state, pi),
-            telemetry: () => box.state.telemetry,
-            knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
-            defaultContent: box.state.config.explore.defaultContent,
-          }).registered;
+      }
+      {
+        // The Codemode-only typed companion (typed-search-many T1): advertised only while
+        // direct `search` is itself active in the host selection (known set containing it)
+        // and its arm is on, with the same deps as `search`; `registerSearchManyTool` also
+        // fails closed when the host inventory carries no `exposure` field. When `search`
+        // later leaves the active set (or the arm turns off on reload), an already-registered
+        // companion is withdrawn by re-registering it `hidden`; re-enabling re-registers the
+        // codemode definition. Tools cannot unregister, and the host registry keys by name.
+        const activeTools = readActiveTools(pi);
+        const advertiseSearchMany =
+          box.state.config.features.search === true &&
+          activeTools.status === "known" &&
+          activeTools.tools.includes(SEARCH_TOOL_NAME);
+        const searchManyDeps = {
+          resolveWorkspace: (cwd: string) => workspaceCache.resolve(cwd),
+          resolveWorkspaceFresh,
+          delivered: deliveredFunctions,
+          isNestedCall: (id: string) => nestedToolCallIds.has(id),
+          authorization: () => searchPlan(box.state, pi),
+          telemetry: () => box.state.telemetry,
+          knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+          defaultContent: box.state.config.explore.defaultContent,
+        };
+        if (advertiseSearchMany) {
+          if (!searchManyToolRegistered) {
+            searchManyToolRegistered = registerSearchManyTool(pi, searchManyDeps).registered;
+          }
+        } else if (searchManyToolRegistered) {
+          withdrawSearchManyTool(pi, searchManyDeps);
+          searchManyToolRegistered = false;
         }
       }
       if (

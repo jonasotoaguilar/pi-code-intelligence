@@ -224,6 +224,7 @@ function validateInput(params: unknown): { queries: SearchManyQueryInput[] } | {
 
 export function createSearchManyTool(
   deps: SearchManyToolDeps,
+  exposure: "codemode" | "hidden" = "codemode",
 ): ToolDefinition<typeof SearchManyInputSchema, SearchManyToolDetails> {
   const budgets = mergeBudgets(deps.budgets);
   return {
@@ -234,7 +235,7 @@ export function createSearchManyTool(
     promptGuidelines: [...SEARCH_MANY_PROMPT_GUIDELINES],
     parameters: SearchManyInputSchema,
     outputSchema: SearchManyOutputSchema,
-    exposure: "codemode",
+    exposure,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const fail = (text: string) => ({
         content: [{ type: "text" as const, text }],
@@ -413,15 +414,24 @@ export function createSearchManyTool(
             continue;
           }
           const flat = result.groups.flatMap((group) => group.items);
+          // Structural unavailability is decided independently of any hits: retrieval's own
+          // textual fallback may have produced text-match items, and returning them as
+          // `found` would present lexical matches as structural evidence. Discard them;
+          // timeout/cancelled/error keep their own outcome semantics below.
           if (
             !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
-            flat.length === 0 && structuralUnavailable(result)
+            result.outcome !== "error" && structuralUnavailable(result)
           ) {
+            const structuralReport = result.coverage.providers.find((provider) => provider.role === "structural");
+            const reason =
+              structuralReport === undefined
+                ? "no structural provider"
+                : `structural provider ${structuralReport.status}${structuralReport.detail === undefined ? "" : `: ${structuralReport.detail}`}`;
             results.push({
               ...scopedBase, outcome: "unavailable", hits: [], omittedHits: 0,
               coverage: result.coverage,
               message:
-                "structural retrieval unavailable; no lexical/path fallback was run in search_many — " +
+                `structural retrieval unavailable (${reason}); any lexical fallback hits were discarded — ` +
                 "use direct `search` for a literal anchor or path" +
                 (result.message === undefined ? "" : `: ${result.message}`),
             });
@@ -469,12 +479,14 @@ export function createSearchManyTool(
 }
 
 /**
- * Registers the tool only when the host inventory demonstrably carries an `exposure` field:
- * a host that cannot report exposure would ignore `"codemode"` and declare the tool directly,
- * so the companion fails closed there instead of widening the direct surface.
+ * Registers the tool only when both host facts are known: the inventory demonstrably carries
+ * an `exposure` field (a host that cannot report it would ignore `"codemode"` and declare the
+ * tool directly), and the known active tool set contains direct `search` (the companion is
+ * never advertised — in the Codemode section or `describeTool` — when `search` itself is not
+ * active). Either fact unknown or absent fails closed with no registration at all.
  */
 export function registerSearchManyTool(
-  pi: Pick<ExtensionAPI, "registerTool"> & { getAllTools?: unknown },
+  pi: Pick<ExtensionAPI, "registerTool"> & { getAllTools?: unknown; getActiveTools?: unknown },
   deps: SearchManyToolDeps,
 ): { registered: boolean } {
   try {
@@ -484,9 +496,29 @@ export function registerSearchManyTool(
     if (!Array.isArray(tools) || !tools.some((t) => typeof (t as { exposure?: unknown } | null)?.exposure === "string")) {
       return { registered: false };
     }
+    const getActiveTools = pi.getActiveTools;
+    if (typeof getActiveTools !== "function") return { registered: false };
+    const active = (getActiveTools as () => unknown).call(pi);
+    if (!Array.isArray(active) || !active.includes(SEARCH_TOOL_NAME)) {
+      return { registered: false };
+    }
   } catch {
     return { registered: false };
   }
   pi.registerTool(createSearchManyTool(deps));
+  return { registered: true };
+}
+
+/**
+ * Withdraws an already-registered companion by re-registering it with `exposure: "hidden"`
+ * (tools cannot unregister; the host registry is keyed by name, so this replaces the codemode
+ * entry in place). Used when direct `search` later leaves the active set or its arm is turned
+ * off on reload, so the tool stops being named while a later re-enable can restore it.
+ */
+export function withdrawSearchManyTool(
+  pi: Pick<ExtensionAPI, "registerTool">,
+  deps: SearchManyToolDeps,
+): { registered: boolean } {
+  pi.registerTool(createSearchManyTool(deps, "hidden"));
   return { registered: true };
 }
