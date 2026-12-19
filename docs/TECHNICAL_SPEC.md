@@ -120,7 +120,7 @@ flowchart TD
 
 Initial ranking: exact match first, lexical match, scope/path affinity, structural adjacency and relation provenance, role/intent-specific production/test/contract relevance, optional historical signal. Prefer rank fusion (reciprocal rank fusion, RRF, with tunable constant) over combining incomparable raw scores; avoid arbitrary confidence percentages. Candidate roles: primary implementation, contract/interface, caller, dependency, test, example, configuration.
 
-Reserve primary slots for the intent; never let test matches displace production matches by accident. Exact text results retain all requested matches/limits; ranking is an explicit enhanced view. Do not claim complete graph impact. Verify source bytes and ranges at retrieval time. A stale symbol location is re-resolved or marked stale. No unsupported statement that a test covers behavior.
+Reserve primary slots for the intent; never let test matches displace production matches by accident. When a query explicitly asks for tests, test candidates follow primary definitions ahead of other context inside the same retrieval budget, so that budget cannot discard the requested evidence; they remain static candidates and do not prove coverage. Exact text results retain all requested matches/limits; ranking is an explicit enhanced view. Do not claim complete graph impact. Verify source bytes and ranges at retrieval time. A stale symbol location is re-resolved or marked stale. No unsupported statement that a test covers behavior.
 
 Proposed starting budgets (experiment, not guarantees):
 
