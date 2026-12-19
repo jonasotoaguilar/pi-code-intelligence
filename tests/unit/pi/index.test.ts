@@ -1519,12 +1519,156 @@ describe("extension wiring", () => {
     const { agentDir, host, ctx } = await harness();
     await configure(agentDir, { features: { augmentation: true } });
     assert.equal(host.handlers.get("before_agent_start"), undefined, "nothing at factory load");
+    assert.equal(host.handlers.get("turn_end"), undefined, "no verification nudge handler at factory load");
+    assert.equal(host.handlers.get("agent_start"), undefined, "no agent_start handler at factory load");
+    assert.equal(host.handlers.get("tool_result")?.length, 3, "no verification observer at factory load");
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    assert.equal(host.handlers.get("before_agent_start")?.length, 1, "the guidance turn reset, prompts still off");
-    assert.equal(host.handlers.get("session_start")?.length, 2, "the composition handler is the only new step");
+    // The guidance turn reset plus the verification nudge's own reset; prompts still off.
+    assert.equal(host.handlers.get("before_agent_start")?.length, 2);
+    // The verification observer joins the three load-time tool_result handlers, lazily.
+    assert.equal(host.handlers.get("tool_result")?.length, 4);
+    assert.equal(host.handlers.get("turn_end")?.length, 1, "one verification nudge boundary handler");
+    assert.equal(host.handlers.get("agent_start")?.length, 1, "one verification episode reset");
+    assert.equal(host.handlers.get("session_start")?.length, 2, "the composition handler resets state and is the only new step");
     await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(host.handlers.get("before_agent_start")?.length, 1, "a reload registers no second handler");
+    assert.equal(host.handlers.get("before_agent_start")?.length, 2, "a reload registers no second handler");
+    assert.equal(host.handlers.get("tool_result")?.length, 4);
+    assert.equal(host.handlers.get("turn_end")?.length, 1);
     assert.equal(host.handlers.get("session_start")?.length, 2);
+  });
+
+  test("with augmentation off no verification handler ever registers and counts stay exact", async () => {
+    const { host, ctx } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(host.handlers.get("turn_end"), undefined);
+    assert.equal(host.handlers.get("agent_start"), undefined);
+    assert.equal(host.handlers.get("before_agent_start"), undefined);
+    assert.equal(host.handlers.get("tool_result")?.length, 3);
+    assert.equal(host.handlers.get("session_start")?.length, 2);
+  });
+
+  test("with augmentation on a mutation finishing without verification earns one hidden continuation", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const mutation = {
+      type: "tool_result",
+      toolName: "write",
+      toolCallId: "write-1",
+      input: { path: "src/a.ts" },
+      content: [{ type: "text", text: "wrote" }],
+      isError: false,
+      details: { path: "src/a.ts" },
+    };
+    assert.equal(await emit(host, "tool_result", mutation, ctx), undefined, "tool results stay untouched");
+
+    const turnEnd = (entries: unknown[] = []) => ({
+      type: "turn_end",
+      turnIndex: 1,
+      outcome: "completed",
+      toolResults: [],
+      entries,
+      continue: false,
+      message: { role: "assistant" },
+      messageEntryId: "entry-1",
+      toolResultEntryIds: [],
+      context: {},
+    });
+    const prior = { type: "custom", customType: "other-hook" };
+    const result = (await emit(host, "turn_end", turnEnd([prior]), ctx)) as {
+      entries: Array<Record<string, unknown>>;
+      continue?: boolean;
+    };
+    assert.equal(result.continue, true);
+    assert.equal(result.entries.length, 2);
+    assert.equal(result.entries[0], prior, "chained entries preserved exactly");
+    assert.equal(result.entries[1]?.["type"], "custom_message");
+    assert.equal(result.entries[1]?.["display"], false);
+    assert.equal(result.entries[1]?.["customType"], "pi-code-intelligence-verification-nudge");
+    assert.equal(await emit(host, "turn_end", turnEnd(), ctx), undefined, "no second nudge in the episode");
+  });
+
+  test("with augmentation on executed verification evidence leaves the finish untouched", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(
+      host,
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        input: { path: "src/a.ts" },
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        details: { path: "src/a.ts", patch: "@@\n-a\n+b\n" },
+      },
+      ctx,
+    );
+    await emit(host, "tool_result", bashResultEvent("npm test", "pass\n"), ctx);
+    assert.equal(
+      await emit(
+        host,
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 1,
+          outcome: "completed",
+          toolResults: [],
+          entries: [],
+          continue: false,
+          message: { role: "assistant" },
+          messageEntryId: "entry-1",
+          toolResultEntryIds: [],
+          context: {},
+        },
+        ctx,
+      ),
+      undefined,
+    );
+  });
+
+  test("a session start resets a pending verification episode", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(
+      host,
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "write-1",
+        input: { path: "src/a.ts" },
+        content: [{ type: "text", text: "wrote" }],
+        isError: false,
+        details: { path: "src/a.ts" },
+      },
+      ctx,
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(
+      await emit(
+        host,
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 1,
+          outcome: "completed",
+          toolResults: [],
+          entries: [],
+          continue: false,
+          message: { role: "assistant" },
+          messageEntryId: "entry-1",
+          toolResultEntryIds: [],
+          context: {},
+        },
+        ctx,
+      ),
+      undefined,
+    );
   });
 
   test("with prompts enabled the hook is registered once and appends one namespaced section", async () => {

@@ -46,6 +46,7 @@ import {
   registerWriteAutoTestHook,
 } from "./hooks/auto-test.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
+import { createVerificationNudgeState, registerVerificationNudgeHook } from "./hooks/verification-nudge.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
 import { registerToolDescriptionLoadout, TOOL_DESCRIPTION_CARRIER, withDescriptionLoadout } from "./prompts/descriptions.ts";
@@ -664,6 +665,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
   // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
   const mutations = createMutationTracker();
+  // T2: the bounded verification nudge's episode state. Pure data until the augmentation
+  // arm enables its handlers at session start; resetting it registers nothing.
+  const verificationNudge = createVerificationNudgeState();
   const autoTestController = createAutoTestController({
     enabled: () => box.state.config.features.autoTest === true,
     trusted: () => box.state.loaded?.projectTrusted === true,
@@ -886,6 +890,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let rewriteToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
+  let verificationNudgeRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
   let bashResult: BashResultRegistration | undefined;
@@ -987,6 +992,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
       bashResult?.resetGuidance();
+      verificationNudge.reset();
       deliveredFunctions.clearAll();
       rewriteTool.clearPendingPlan();
       releaseSession(box);
@@ -1115,6 +1121,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // here, once, so factory load and an augmentation-off session register no handler.
       if (box.state.config.features.augmentation === true) {
         bashResult?.enableTurnReset();
+      }
+      // T2: the verification nudge belongs to the same arm and the same lazy moment: one
+      // registration here, after session start, and none at factory load or with the arm off.
+      // The handlers read the flag live, so a reload that turns the arm off leaves them inert.
+      if (box.state.config.features.augmentation === true && !verificationNudgeRegistered) {
+        verificationNudgeRegistered = registerVerificationNudgeHook(pi, verificationNudge, () =>
+          box.state.config.features.augmentation === true,
+        ).registered;
       }
       if (box.state.config.features.augmentation === true && !descriptionLoadoutRegistered && loadoutCarriers.length === 0) {
         descriptionLoadoutRegistered = registerToolDescriptionLoadout(pi, {
