@@ -102,6 +102,17 @@ describe("verification command recognition", () => {
       "pytest -q",
       "deno test",
       "deno check main.ts",
+      "npm run check:boundaries",
+      "npm run lint:fix",
+      "npm run check:api",
+      "npm run typecheck",
+      "yarn run test:unit",
+      "pnpm run build:prod",
+      "npm --silent test",
+      "npm run --silent test",
+      "npm --loglevel=error test",
+      "npm --prefix . test",
+      "node --no-warnings --test",
       "eslint src",
       "tsc -p tsconfig.json",
       "mvn test",
@@ -120,6 +131,12 @@ describe("verification command recognition", () => {
       "ls -la",
       "cat package.json",
       "npm run dev",
+      "npm run latest",
+      "npm run pretest",
+      "npm run serve",
+      "npm --silent dev",
+      "node app.js --test",
+      "node tools/run.ts --test",
       "npm install",
       "cargo run",
       "make clean",
@@ -186,6 +203,13 @@ describe("verification nudge state and boundary", () => {
       await emit(host, "tool_result", bashEvent({ command, exitCode }));
       assert.equal(await finishCompleted(host), undefined, `${command} exit ${exitCode}`);
     }
+  });
+
+  test("a project script check (npm run check:boundaries) clears the episode", async () => {
+    const { host } = setup();
+    await emit(host, "tool_result", mutationEvent());
+    await emit(host, "tool_result", bashEvent({ command: "npm run check:boundaries" }));
+    assert.equal(await finishCompleted(host), undefined);
   });
 
   test("git and unrelated shell do not clear; a timed-out check without an exit status does not clear", async () => {

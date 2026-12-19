@@ -64,17 +64,51 @@ const RUNNER_CHECK_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "verify",
 ]);
 
-/** Script names a `run` invocation may name and still count as a check. */
-const RUN_SCRIPT_CHECKS: ReadonlySet<string> = new Set([
+/** Tokens a project script name may carry and still count as a check. */
+const CHECK_SCRIPT_TOKENS: ReadonlySet<string> = new Set([
   "test",
   "build",
   "lint",
   "typecheck",
   "check",
   "verify",
-  "test:unit",
-  "test:integration",
-  "test:e2e",
+]);
+
+/**
+ * Whether a `run` script name is a check: any colon/hyphen/underscore token of the name,
+ * case-insensitively, is a check token (`check:boundaries`, `lint:fix`, `test:unit`).
+ * Exact tokens only, so `latest` and `pretest` stay refused.
+ */
+function isCheckScriptName(name: string): boolean {
+  return name
+    .toLowerCase()
+    .split(/[:\-_]+/u)
+    .some((token) => CHECK_SCRIPT_TOKENS.has(token));
+}
+
+/** Options of a package runner or `node` that consume the following word as their value. */
+const VALUE_TAKING_OPTIONS: ReadonlySet<string> = new Set([
+  "--prefix",
+  "-C",
+  "--registry",
+  "--cache",
+  "--userconfig",
+  "--loglevel",
+  "--omit",
+  "--include",
+  "--exclude",
+  "--workspace",
+  "-w",
+  "--package",
+  "-p",
+  "--shell",
+  "--require",
+  "-r",
+  "--import",
+  "--loader",
+  "--conditions",
+  "--input-type",
+  "--env-file",
 ]);
 
 const DIRECT_CHECK_COMMANDS: ReadonlySet<string> = new Set([
@@ -103,18 +137,54 @@ function basename(word: string): string {
   return word.replace(/^.*\//u, "").toLowerCase();
 }
 
-/** The first plain argument after `words[index]`, skipping flags that take no separate value. */
-function subcommandAfter(words: readonly string[], index: number): string | undefined {
-  for (let at = index + 1; at < words.length; at += 1) {
+/**
+ * The first positional word at or after `start`, skipping options: `--flag=value` is one
+ * word, value-taking options (`--prefix .`, `-p vitest`) consume the next word, and every
+ * other flag is skipped alone (`--silent test` still finds `test`).
+ */
+function positionalEntry(
+  words: readonly string[],
+  start: number,
+): { readonly word: string; readonly index: number } | undefined {
+  for (let at = start; at < words.length; at += 1) {
     const word = words[at] ?? "";
     if (!word.startsWith("-")) {
-      return word;
+      return { word, index: at };
     }
-    if (word === "--test" || word === "-p") {
-      return undefined;
+    if (VALUE_TAKING_OPTIONS.has(word)) {
+      at += 1;
     }
   }
   return undefined;
+}
+
+function positionalAfter(words: readonly string[], start: number): string | undefined {
+  return positionalEntry(words, start)?.word;
+}
+
+/** The first positional word after `words[index]`. */
+function subcommandAfter(words: readonly string[], index: number): string | undefined {
+  return positionalAfter(words, index + 1);
+}
+
+/**
+ * Whether `node` runs its test runner: `--test` must appear before any positional script,
+ * so `node app.js --test` (a script receiving a flag) never counts.
+ */
+function isNodeTestRunner(words: readonly string[]): boolean {
+  for (let at = 1; at < words.length; at += 1) {
+    const word = words[at] ?? "";
+    if (word === "--test" || word.startsWith("--test=")) {
+      return true;
+    }
+    if (!word.startsWith("-")) {
+      return false;
+    }
+    if (VALUE_TAKING_OPTIONS.has(word)) {
+      at += 1;
+    }
+  }
+  return false;
 }
 
 /**
@@ -134,22 +204,24 @@ export function isVerificationBashCommand(command: string): boolean {
     const second = words[1];
 
     if (head === "npm" || head === "yarn" || head === "pnpm" || head === "bun") {
-      if (second === "run") {
-        const script = words[2];
-        return script !== undefined && RUN_SCRIPT_CHECKS.has(script);
+      const entry = positionalEntry(words, 1);
+      const subcommand = entry?.word;
+      if (subcommand === "run" && entry !== undefined) {
+        const script = positionalAfter(words, entry.index + 1);
+        return script !== undefined && isCheckScriptName(script);
       }
-      if (second !== undefined && RUNNER_CHECK_SUBCOMMANDS.has(second)) {
+      if (subcommand !== undefined && RUNNER_CHECK_SUBCOMMANDS.has(subcommand)) {
         return true;
       }
       // `bun test` is covered above; a bare runner name (`yarn jest`) is a check too.
-      return second !== undefined && DIRECT_CHECK_COMMANDS.has(basename(second));
+      return subcommand !== undefined && DIRECT_CHECK_COMMANDS.has(basename(subcommand));
     }
     if (head === "npx" || head === "bunx") {
       const runner = subcommandAfter(words, 0);
       return runner !== undefined && DIRECT_CHECK_COMMANDS.has(basename(runner));
     }
     if (head === "node") {
-      return words.includes("--test");
+      return isNodeTestRunner(words);
     }
     if (head === "cargo") {
       return second !== undefined && CARGO_CHECK_SUBCOMMANDS.has(second);
