@@ -181,6 +181,8 @@ export interface CodegraphProviderOptions {
   keeperSessionWorkspace?: WorkspaceIdentity;
   /** Explicit trust in an unrelated keeper root; defaults to false. */
   keeperTrusted?: boolean;
+  /** Home directory for the keeper safety gate; defaults to the OS home. */
+  keeperHomeDir?: string;
   /**
    * Query-time freshness for read-only callers (`syncBeforeQuery: false`): poll for the
    * watcher to drain, then one bounded sync fallback for an existing dirty index.
@@ -872,15 +874,34 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
    * initialized by a read-only freshness caller; sensitive/home/system roots and
    * unrelated untrusted roots are refused (no marker mutation, no keeper).
    */
+  /**
+   * The one gate evaluation every keeper decision shares. Without a keeper the
+   * workspace itself stands in as session root (legacy safety-only semantics);
+   * with a keeper an unresolved session workspace fails closed inside the gate.
+   */
+  function keeperGateFor(ctx: RequestContext, initialized: boolean) {
+    const sessionWorkspace =
+      options.keeperSessionWorkspace ??
+      options.keeper?.sessionWorkspace() ??
+      (options.keeper === undefined ? ctx.workspace : undefined);
+    return evaluateCodegraphKeeperGate({
+      workspace: ctx.workspace,
+      ...(sessionWorkspace === undefined ? {} : { sessionWorkspace }),
+      trusted: options.keeperTrusted ?? false,
+      initialized,
+      ...(options.keeperHomeDir === undefined ? {} : { homeDir: options.keeperHomeDir }),
+    });
+  }
+
+  /** Absolute safety refusal (home/root/system/sensitive/unknown session), if any. */
+  function keeperSafetyRefusal(ctx: RequestContext) {
+    const gate = keeperGateFor(ctx, true);
+    return gate.safetyRefused === true ? gate : undefined;
+  }
+
   function freshnessGateAllowsInit(ctx: RequestContext): boolean {
     if (options.keeper === undefined) return false;
-    const gate = evaluateCodegraphKeeperGate({
-      workspace: ctx.workspace,
-      sessionWorkspace: options.keeperSessionWorkspace ?? options.keeper.sessionWorkspace(),
-      trusted: options.keeperTrusted ?? false,
-      initialized: false,
-    });
-    return gate.action === "init-and-keep";
+    return keeperGateFor(ctx, false).action === "init-and-keep";
   }
 
   /** Records a gate refusal in the registry snapshot (doctor-visible); spawns nothing. */
@@ -914,8 +935,11 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         ...(options.keeperSessionWorkspace === undefined ? {} : { sessionWorkspace: options.keeperSessionWorkspace }),
         trusted: options.keeperTrusted ?? false,
         initialized: index.initialized,
+        ...(options.keeperHomeDir === undefined ? {} : { homeDir: options.keeperHomeDir }),
       });
-      return snapshot.status === "degraded" ? `keeper-degraded:${snapshot.error ?? "unknown"}` : undefined;
+      return snapshot.status === "degraded" || (snapshot.status === "detached" && snapshot.error !== undefined)
+        ? `keeper-degraded:${snapshot.error ?? "unknown"}`
+        : undefined;
     } catch {
       return "keeper-degraded:unknown";
     }
@@ -1258,6 +1282,19 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     if (initial.status !== "ok") {
       return { status: "blocked", outcome: initial.outcome };
     }
+    if (options.keeper?.sealed === true) {
+      // Session released while this call was in flight (e.g. paused in status): never
+      // query through a sealed keeper, spawn, or resurrect a proxy. The tool layer
+      // falls back (text) instead of serving evidence from a dead session.
+      return {
+        status: "blocked",
+        outcome: {
+          status: "backend-failure",
+          reason: "internal",
+          detail: "codegraph keeper registry is closed (session released); refusing to query or spawn after release",
+        },
+      };
+    }
     if (isUsable(initial.value)) {
       const keeperLimit = await touchKeeper(ctx, initial.value);
       return { status: "usable", index: initial.value, limits: keeperLimit === undefined ? [] : [keeperLimit] };
@@ -1355,8 +1392,16 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     let index = initial;
     let created = false;
     const limits: string[] = [];
+    // Absolute safety refusals (home/root/system/sensitive/unknown session) block every
+    // mutation path here too — init, sync, and reindex alike. Unrelated-untrusted
+    // refusals are NOT safety refusals: explore's pre-existing lazy-init exception for
+    // such roots is unchanged.
+    const safety = keeperSafetyRefusal(ctx);
 
     if (!index.initialized) {
+      if (safety !== undefined) {
+        return { status: "blocked", outcome: bindingRefusal(`refusing to initialize: ${safety.reason ?? "keeper gate refused"}`) };
+      }
       const initialized = await initializeExactIndex(ctx);
       if (initialized.status === "blocked") {
         return { status: "blocked", outcome: initialized.outcome };
@@ -1374,7 +1419,9 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       if (index.rebuildInProgress) {
         limits.push(`rebuild-in-progress:${ctx.workspace.root}`);
       }
-      if (options.keeper !== undefined && syncBeforeQuery && !index.reindexRecommended && !index.rebuildInProgress) {
+      if (safety !== undefined) {
+        limits.push(`sync-skipped:keeper-refused:${safety.reason ?? "refused"}`);
+      } else if (options.keeper !== undefined && syncBeforeQuery && !index.reindexRecommended && !index.rebuildInProgress) {
         // Poll the official watcher first (it owns incremental sync while attached);
         // the CLI sync below stays the fallback for work the watcher has not drained.
         const keeperLimit = await touchKeeper(ctx, index);
@@ -1382,7 +1429,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         index = await pollForFreshness(ctx, index);
       }
       let didRebuild = false;
-      if (syncBeforeQuery && !isUsable(index)) {
+      if (safety === undefined && syncBeforeQuery && !isUsable(index)) {
         // The sync is a second bounded mutation: a slow init must not leave it unprotected,
         // and a lease that cannot be extended is reported instead of writing anyway.
         const lost = created ? guard.renew() : undefined;
@@ -1443,6 +1490,15 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
   async function maintainBackstop(ctx: RequestContext, initial: IndexStatus): Promise<Maintained> {
     const limits: string[] = [];
     let index = initial;
+    const gate = keeperGateFor(ctx, index.initialized);
+    if (gate.action === "refuse") {
+      // Safety/untrusted refusal: no keeper attach, no watcher poll fiction, and above
+      // all no CLI sync mutation. The index stays exactly as found; the caller answers
+      // with the baseline limited (stale-named) evidence instead of fresh-looking data.
+      limits.push(`keeper-refused:${gate.reason ?? "refused"}`);
+      limits.push(...unusableLimits(ctx, index));
+      return { status: "prepared", index, limits: [...new Set(limits)] };
+    }
     const keeperLimit = await touchKeeper(ctx, index);
     if (keeperLimit !== undefined) limits.push(keeperLimit);
     index = await pollForFreshness(ctx, index);
@@ -1525,6 +1581,13 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
               : `codegraph status: ${outcome.status}`;
         return { status: "failed", detail, ...versions };
       }
+      if (options.keeper?.sealed === true) {
+        return {
+          status: "failed",
+          detail: "codegraph keeper registry is closed (session released); refusing to open after release",
+          ...versions,
+        };
+      }
       const index = status.value;
       if (!index.initialized) {
         // Freshness backstop callers (search) may initialize a missing index here too:
@@ -1532,6 +1595,14 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
         // would never reach the init. Same lease+store-lock warm as lazy indexing;
         // unsafe/unrelated roots keep the missing result (explicit fallback upstream).
         const freshnessInit = !allowLazyIndex && freshnessBackstop && freshnessGateAllowsInit(ctx);
+        const safety = keeperSafetyRefusal(ctx);
+        if (safety !== undefined) {
+          return {
+            status: "missing",
+            detail: `${missingIndexDetail(ctx, status.ownership)}; refusing to initialize: ${safety.reason ?? "keeper gate refused"}`,
+            ...versions,
+          };
+        }
         if (!allowLazyIndex && !freshnessInit) {
           return { status: "missing", detail: missingIndexDetail(ctx, status.ownership), ...versions };
         }
@@ -1920,6 +1991,17 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
     },
 
     async synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>> {
+      if (options.keeper?.sealed === true) {
+        return {
+          status: "backend-failure",
+          reason: "internal",
+          detail: "codegraph keeper registry is closed (session released); refusing to sync after release",
+        };
+      }
+      const safety = keeperSafetyRefusal(ctx);
+      if (safety !== undefined) {
+        return bindingRefusal(`refusing to sync: ${safety.reason ?? "keeper gate refused"}`);
+      }
       const before = await readStatus(ctx);
       if (before.status !== "ok") {
         return before.outcome;

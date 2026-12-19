@@ -1475,6 +1475,12 @@ class ProviderFakeTransport implements CodegraphProxyTransport {
   write(line: string): void {
     this.lines.push(line);
     const message = JSON.parse(line) as { id?: number; method?: string };
+    if (message.method === "ping") {
+      queueMicrotask(() => {
+        const reply = JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} });
+        for (const cb of this.#lineCallbacks) cb(reply);
+      });
+    }
     if (message.method === "initialize" && !this.failHandshake) {
       queueMicrotask(() => {
         const reply = JSON.stringify({
@@ -1789,6 +1795,190 @@ test("store GC preserves a managed index whose official daemon is still live", a
     const dead = await garbageCollectCodegraphIndexes({ storeRoot: providerStoreRoot, minAgeMs: 0 });
     assert.ok(dead.removed.includes(managedDir), JSON.stringify(dead));
   } finally {
+    tree.cleanup();
+  }
+});
+
+test("release race: closeAll while status is paused seals the registry — in-flight search fails closed and spawns nothing", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let releaseStatus: (() => void) | undefined;
+    let statusEntered = false;
+    const runner = scriptedRunner(async (_command, request) => {
+      const verb = request.args[0];
+      if (verb === "status") {
+        statusEntered = true;
+        await new Promise<void>((resolvePromise) => {
+          releaseStatus = resolvePromise;
+        });
+        return commandResult({ stdout: statusPayload() });
+      }
+      if (verb === "query") return commandResult({ stdout: queryPayload([REPORT_NODE]) });
+      throw new Error(`unexpected call after seal: ${request.args.join(" ")}`);
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+    });
+    const searching = provider.search(contextFor(tree.root), { term: "report" });
+    // Wait until the call is genuinely paused inside status, then release the session.
+    while (!statusEntered) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 1));
+    }
+    await registry.closeAll();
+    assert.equal(registry.sealed, true);
+    releaseStatus?.();
+    const outcome = await searching;
+    assert.equal(outcome.status, "backend-failure", JSON.stringify(outcome));
+    assert.ok(outcome.status === "backend-failure");
+    assert.match(outcome.detail, /closed|released/);
+    assert.equal(transports.length, 0, "no proxy spawned after seal, even from the in-flight call");
+    assert.deepEqual(registry.snapshot(), [], "the sealed registry shows no attached root");
+    assert.equal(registry.isAttached(contextFor(tree.root).workspace.root), false);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("keeper-gate safety refusal (home root) blocks backstop sync: DB untouched, pending preserved, partial only", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ pending: { added: 1, modified: 0, removed: 0 } }) }),
+      sync: () => { throw new Error("sync must never run on a safety-refused root"); },
+      query: () => commandResult({ stdout: "[]" }),
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+      keeperHomeDir: tree.root,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "partial", JSON.stringify(outcome));
+    assert.ok(outcome.status === "partial");
+    assert.deepEqual(outcome.value.items, []);
+    assert.ok(outcome.limits.some((l) => l.startsWith("keeper-refused:")), JSON.stringify(outcome.limits));
+    assert.ok(outcome.limits.includes("index-dirty:1"), "pending work is preserved and named, not synced away");
+    assert.equal(transports.length, 0, "no keeper attaches to a safety-refused root");
+    assert.equal(runner.calls.some((c) => c.request.args[0] === "sync"), false);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("keeper-gate safety refusal blocks maintain sync/reindex and explicit synchronize mutations", async () => {
+  const tree = makeTempTree();
+  const { registry } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const noMutation = (): never => { throw new Error("no CLI mutation may run on a safety-refused root"); };
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ pending: { added: 0, modified: 1, removed: 0 } }) }),
+      sync: noMutation,
+      index: noMutation,
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner, keeper: registry, keeperHomeDir: tree.root });
+    const searched = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(searched.status, "partial", JSON.stringify(searched));
+    assert.ok(searched.status === "partial");
+    assert.ok(searched.limits.some((l) => l.startsWith("sync-skipped:keeper-refused:")), JSON.stringify(searched.limits));
+    const synced = await provider.synchronize(contextFor(tree.root));
+    assert.equal(synced.status, "denied", JSON.stringify(synced));
+    assert.ok(synced.status === "denied");
+    assert.match(synced.detail, /refusing to sync/);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("keeper-gate safety refusal blocks lazy init in open (explore posture) without touching the root", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: false }) }),
+      init: () => { throw new Error("init must never run on a safety-refused root"); },
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: true, keeper: registry, keeperHomeDir: tree.root,
+    });
+    const opened = await provider.open(contextFor(tree.root));
+    assert.equal(opened.status, "missing", JSON.stringify(opened));
+    assert.match(opened.detail, /refusing to initialize/);
+    assert.equal(transports.length, 0);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("durable: releasing the session prevents late attach (paused status, then closeAll)", async () => {
+  const tree = makeTempTree();
+  const ctx = contextFor(tree.root);
+  const { registry, transports } = fakeKeeper(false, ctx.workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let entered = false;
+    let release: (() => void) | undefined;
+    const runner = scriptedRunner(async (_command, request) => {
+      const verb = request.args[0];
+      if (verb === "status") {
+        entered = true;
+        await new Promise<void>((resolvePromise) => {
+          release = resolvePromise;
+        });
+        return commandResult({ stdout: statusPayload() });
+      }
+      if (verb === "query") return commandResult({ stdout: queryPayload([REPORT_NODE]) });
+      throw new Error(`unexpected call after seal: ${request.args.join(" ")}`);
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+    });
+    const pending = provider.search(contextFor(tree.root), { term: "report" });
+    while (!entered) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 1));
+    }
+    await registry.closeAll();
+    release?.();
+    await pending;
+    assert.equal(transports.length, 0);
+    assert.deepEqual(registry.snapshot(), []);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("durable: freshness search does not sync a keeper-refused synthetic home root", async () => {
+  const tree = makeTempTree();
+  const ctx = contextFor(tree.root);
+  const { registry, transports } = fakeKeeper(false, ctx.workspace);
+  const previousHome = process.env["HOME"];
+  process.env["HOME"] = tree.root;
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ pending: { added: 1, modified: 0, removed: 0 } }) }),
+      sync: () => commandResult({ stdout: "" }),
+      query: () => commandResult({ stdout: "[]" }),
+    });
+    const provider = createCodegraphProvider({
+      runner, keeper: registry, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, freshnessPollWindowMs: 0,
+    });
+    await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(transports.length, 0);
+    assert.equal(runner.calls.some((c) => c.request.args[0] === "sync"), false);
+  } finally {
+    if (previousHome === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = previousHome;
+    await registry.closeAll();
     tree.cleanup();
   }
 });

@@ -11,7 +11,8 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -227,6 +228,65 @@ test(
       assert.equal(later.status, "ok", JSON.stringify(later));
       assert.ok(later.status === "ok");
       assert.ok(later.value.items.some((item) => "name" in item && item.name === "freshLaterSymbol"));
+    } finally {
+      await keeper.closeAll().catch(() => undefined);
+      if (previousStore === undefined) delete process.env[CODEGRAPH_STORE_ENV];
+      else process.env[CODEGRAPH_STORE_ENV] = previousStore;
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  },
+);
+
+
+test(
+  "real codegraph 1.6.7: safety-refused home root is never synced — DB byte-identical, pending preserved, baseline partial",
+  { skip: skipReason, timeout: 180_000 },
+  async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "pi-cg-freshness-home-"));
+    const previousStore = process.env[CODEGRAPH_STORE_ENV];
+    process.env[CODEGRAPH_STORE_ENV] = join(scratch, "store");
+    process.env["CODEGRAPH_TELEMETRY"] = "0";
+    const keeper = new CodegraphKeeperRegistry();
+    try {
+      const repo = join(scratch, "home-repo");
+      execFileSync("git", ["init", "-q", repo], { stdio: "pipe" });
+      git(repo, ["config", "user.email", "t@example.com"]);
+      git(repo, ["config", "user.name", "freshness-test"]);
+      writeFileSync(join(repo, "seed.ts"), "export function homeSeedSymbol(): number { return 1; }\n");
+      git(repo, ["add", "-A"]);
+      git(repo, ["commit", "-qm", "seed"]);
+      execFileSync("codegraph", ["init", "-y", repo], { cwd: repo, stdio: "pipe" });
+      const ws = await resolve(repo);
+      keeper.setSessionWorkspace(ws);
+
+      // External edit after init: exactly one pending file, never synced by us.
+      writeFileSync(join(repo, "later.ts"), "export function homeLaterSymbol(): number { return 2; }\n");
+      const dbPath = join(repo, ".codegraph", "codegraph.db");
+      const hash = (): string => createHash("sha256").update(readFileSync(dbPath)).digest("hex");
+      const before = hash();
+
+      const searchOnly = createCodegraphProvider({
+        allowLazyIndex: false,
+        syncBeforeQuery: false,
+        freshnessBackstop: true,
+        keeper,
+        keeperSessionWorkspace: ws,
+        // The repo root stands in as the process home for the gate: always refused.
+        keeperHomeDir: repo,
+      });
+      const outcome = await searchOnly.search(ctxFor(ws, "home-search"), { term: "homeLaterSymbol" });
+      assert.equal(outcome.status, "partial", JSON.stringify(outcome));
+      assert.ok(outcome.status === "partial");
+      assert.equal(outcome.value.items.some((item) => "name" in item && item.name === "homeLaterSymbol"), false, "the un-synced symbol is never presented as found");
+      assert.ok(outcome.limits.some((l) => l.startsWith("keeper-refused:")), JSON.stringify(outcome.limits));
+      assert.ok(outcome.limits.includes("index-dirty:1"), JSON.stringify(outcome.limits));
+      assert.equal(hash(), before, "codegraph.db is byte-identical: no sync/index mutation ran");
+      assert.equal(keeper.isAttached(ws.root), false, "no keeper attaches to a safety-refused root");
+
+      const status = JSON.parse(
+        execFileSync("codegraph", ["status", "--json", repo], { encoding: "utf8" }),
+      ) as { pendingChanges: { added: number; modified: number; removed: number } };
+      assert.deepEqual(status.pendingChanges, { added: 1, modified: 0, removed: 0 }, "pending work preserved exactly");
     } finally {
       await keeper.closeAll().catch(() => undefined);
       if (previousStore === undefined) delete process.env[CODEGRAPH_STORE_ENV];

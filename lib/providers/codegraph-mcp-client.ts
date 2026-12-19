@@ -149,10 +149,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * proxy answers `initialize` (or times out / exits first), and `alive` tracks
  * the child until it exits for any reason, including a crash nobody closes.
  */
+export const DEFAULT_PING_TIMEOUT_MS = 1_000;
+
 export class CodegraphMcpClient {
   readonly #transport: CodegraphProxyTransport;
   #alive = true;
   #serverVersion: string | undefined;
+  #nextPingId = 2;
+  readonly #pendingPings = new Map<
+    number,
+    { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >;
   readonly ready: Promise<void>;
 
   constructor(transport: CodegraphProxyTransport, options: { handshakeTimeoutMs?: number } = {}) {
@@ -178,7 +185,18 @@ export class CodegraphMcpClient {
         } catch {
           return; // Non-JSON noise on stdout is not part of the handshake.
         }
-        if (!isRecord(parsed) || parsed["id"] !== 1) return;
+        if (!isRecord(parsed)) return;
+        if (typeof parsed["id"] === "number" && parsed["id"] >= 2) {
+          const pending = this.#pendingPings.get(parsed["id"]);
+          if (pending !== undefined) {
+            this.#pendingPings.delete(parsed["id"]);
+            clearTimeout(pending.timer);
+            if (isRecord(parsed["result"])) pending.resolve();
+            else pending.reject(new Error("codegraph serve --mcp ping was rejected"));
+          }
+          return;
+        }
+        if (parsed["id"] !== 1) return;
         if (!isRecord(parsed["result"])) {
           settle(() => rejectReady(new Error("codegraph serve --mcp initialize was rejected")));
           return;
@@ -201,6 +219,11 @@ export class CodegraphMcpClient {
       });
       transport.onExit((code) => {
         this.#alive = false;
+        for (const [id, pending] of this.#pendingPings) {
+          this.#pendingPings.delete(id);
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`codegraph serve --mcp exited (code ${String(code)}) during ping`));
+        }
         settle(() =>
           rejectReady(new Error(`codegraph serve --mcp exited (code ${String(code)}) before initialize completed`)),
         );
@@ -228,6 +251,31 @@ export class CodegraphMcpClient {
 
   get alive(): boolean {
     return this.#alive && !this.#transport.exited;
+  }
+
+  /**
+   * Liveness probe forwarded through the proxy to the official daemon. A proxy
+   * process can outlive its daemon (e.g. after an external `codegraph index` stops
+   * it); only a daemon answer proves the watcher is actually attached.
+   */
+  async ping(timeoutMs: number = DEFAULT_PING_TIMEOUT_MS): Promise<void> {
+    if (!this.alive) throw new Error("codegraph serve --mcp proxy is not alive");
+    const id = this.#nextPingId++;
+    const effectiveTimeout = Math.max(1, timeoutMs);
+    await new Promise<void>((resolvePing, rejectPing) => {
+      const timer = setTimeout(() => {
+        this.#pendingPings.delete(id);
+        rejectPing(new Error(`codegraph serve --mcp ping timed out after ${String(effectiveTimeout)} ms`));
+      }, effectiveTimeout);
+      this.#pendingPings.set(id, { resolve: resolvePing, reject: rejectPing, timer });
+      try {
+        this.#transport.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: {} }));
+      } catch (error) {
+        this.#pendingPings.delete(id);
+        clearTimeout(timer);
+        rejectPing(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
   }
 
   get pid(): number | undefined {

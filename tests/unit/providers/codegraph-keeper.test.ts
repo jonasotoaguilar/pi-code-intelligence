@@ -25,6 +25,7 @@ class FakeTransport implements CodegraphProxyTransport {
   closeCalls = 0;
   exited = false;
   failHandshake = false;
+  failPing = false;
   serverVersion = "1.6.7";
   private lineCallbacks: Array<(line: string) => void> = [];
   private exitCallbacks: Array<(code: number | null) => void> = [];
@@ -32,6 +33,9 @@ class FakeTransport implements CodegraphProxyTransport {
   write(line: string): void {
     this.lines.push(line);
     const message = JSON.parse(line) as { id?: number; method?: string };
+    if (message.method === "ping" && !this.failPing) {
+      queueMicrotask(() => this.emit({ jsonrpc: "2.0", id: message.id, result: {} }));
+    }
     if (message.method === "initialize" && !this.failHandshake) {
       queueMicrotask(() => {
         this.emit({
@@ -162,7 +166,8 @@ test("touch dedupes per canonical root inside one registry and spawns one proxy 
     assert.equal(fake.transports.length, 2, "one proxy for main, one for the linked worktree");
     // The handshake is the minimal MCP initialize exchange.
     const written = fake.transports[0]?.lines.map((line) => JSON.parse(line) as { method?: string }) ?? [];
-    assert.deepEqual(written.map((m) => m.method), ["initialize", "notifications/initialized"]);
+    assert.deepEqual(written.slice(0, 2).map((m) => m.method), ["initialize", "notifications/initialized"]);
+    assert.ok(written.slice(2).every((m) => m.method === "ping"), "repeat touches verify daemon liveness by ping");
     assert.ok((fake.transports[0]?.lines[1] ?? "").includes("notifications/initialized"));
   } finally {
     await registry.closeAll();
@@ -346,4 +351,56 @@ test("the pure gate refuses when no session workspace is supplied", () => {
   assert.equal(gate.allowed, false);
   assert.equal(gate.action, "refuse");
   assert.match(gate.reason ?? "", /not resolved/);
+});
+
+test("closeAll seals the registry: later touches spawn nothing and report detached", async () => {
+  const fake = fakeSpawner();
+  const registry = new CodegraphKeeperRegistry({ spawner: fake.spawner });
+  registry.setSessionWorkspace(MAIN);
+  try {
+    const attached = await registry.touch({ workspace: MAIN, initialized: true });
+    assert.equal(attached.status, "attached");
+    await registry.closeAll();
+    assert.equal(registry.sealed, true);
+    assert.deepEqual(registry.snapshot(), []);
+    const after = await registry.touch({ workspace: MAIN, initialized: true });
+    assert.equal(after.status, "detached");
+    assert.match(after.error ?? "", /closed/);
+    assert.equal(fake.transports.length, 1, "no new proxy spawns after seal");
+    assert.equal(registry.isAttached(MAIN.root), false);
+  } finally {
+    await registry.closeAll();
+  }
+});
+
+test("closeAll during an in-flight attach closes that child and never reports attached", async () => {
+  const fake = fakeSpawner();
+  const registry = new CodegraphKeeperRegistry({ spawner: fake.spawner });
+  registry.setSessionWorkspace(MAIN);
+  const pending = registry.touch({ workspace: MAIN, initialized: true });
+  await registry.closeAll();
+  const snapshot = await pending;
+  assert.notEqual(snapshot.status, "attached");
+  assert.equal(fake.transports.length, 1);
+  assert.equal(fake.transports[0]?.closeCalls, 1, "the in-flight proxy is closed exactly once");
+  assert.deepEqual(registry.snapshot(), []);
+});
+
+test("a proxy that stops answering ping (daemon stopped externally) is closed and respawned on next touch", async () => {
+  const fake = fakeSpawner();
+  const registry = new CodegraphKeeperRegistry({ spawner: fake.spawner, pingTimeoutMs: 50 });
+  registry.setSessionWorkspace(MAIN);
+  try {
+    const first = await registry.touch({ workspace: MAIN, initialized: true });
+    assert.equal(first.status, "attached");
+    fake.transports[0]!.failPing = true; // daemon gone, proxy process lingering
+    const second = await registry.touch({ workspace: MAIN, initialized: true });
+    assert.equal(second.status, "attached");
+    assert.equal(fake.transports.length, 2, "a fresh proxy replaces the dead-daemon one");
+    assert.equal(fake.transports[0]?.closeCalls, 1, "only the stale own proxy is closed");
+    assert.equal(fake.transports[1]?.closeCalls, 0);
+    assert.notEqual(second.pid, first.pid);
+  } finally {
+    await registry.closeAll();
+  }
 });

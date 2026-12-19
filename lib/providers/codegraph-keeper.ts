@@ -7,6 +7,7 @@ import { isSensitiveFile } from "../workspace/sensitive.ts";
 import { checkCodegraphVersion } from "./codegraph-version.ts";
 import {
   connectCodegraphProxy,
+  DEFAULT_PING_TIMEOUT_MS,
   type CodegraphMcpClient,
   type CodegraphProxySpawner,
 } from "./codegraph-mcp-client.ts";
@@ -62,6 +63,13 @@ export interface KeeperGate {
   readonly relation: KeeperRelation;
   readonly root: string;
   readonly reason?: string;
+  /**
+   * True for absolute safety refusals (home/filesystem-root/system/sensitive paths and
+   * unresolved session workspace). Providers must honor these in *every* mutation path
+   * (init/sync/reindex), not only keeper attach. Unrelated-untrusted refusals are not
+   * safety refusals: explore's pre-existing lazy-init exception is unaffected by them.
+   */
+  readonly safetyRefused?: boolean;
 }
 
 const SYSTEM_ROOTS: readonly string[] = ["/etc", "/usr", "/sys", "/proc", "/dev", "/bin", "/sbin", "/boot", "/var"];
@@ -111,6 +119,7 @@ export function evaluateCodegraphKeeperGate(input: KeeperGateInput): KeeperGate 
       relation: "unrelated",
       root,
       reason: `keeper session workspace is not resolved; refusing init/attach for ${root}`,
+      safetyRefused: true,
     };
   } else {
     const sessionRoot = canonicalizeCodegraphPathSync(session.root);
@@ -128,7 +137,7 @@ export function evaluateCodegraphKeeperGate(input: KeeperGateInput): KeeperGate 
     }
   }
   if (refused !== undefined) {
-    return { allowed: false, action: "refuse", relation, root, reason: refused };
+    return { allowed: false, action: "refuse", relation, root, reason: refused, safetyRefused: true };
   }
   if (relation === "unrelated" && input.trusted !== true) {
     if (input.initialized === true) {
@@ -164,6 +173,7 @@ export interface CodegraphKeeperOptions {
   /** Bound on simultaneously remembered roots; the least-recent is evicted. */
   readonly maxRoots?: number;
   readonly handshakeTimeoutMs?: number;
+  readonly pingTimeoutMs?: number;
   readonly closeGraceMs?: number;
   /** A degraded root is not retried until this long after the failed attempt. */
   readonly retryAfterMs?: number;
@@ -189,9 +199,11 @@ export class CodegraphKeeperRegistry {
   readonly #spawner?: CodegraphProxySpawner;
   readonly #maxRoots: number;
   readonly #handshakeTimeoutMs?: number;
+  readonly #pingTimeoutMs: number;
   readonly #closeGraceMs: number;
   readonly #retryAfterMs: number;
   #knownSessionWorkspace: WorkspaceIdentity | undefined;
+  #sealed = false;
   readonly #entries = new Map<string, KeeperEntry>();
   readonly #inflight = new Map<string, Promise<unknown>>();
 
@@ -200,6 +212,7 @@ export class CodegraphKeeperRegistry {
     this.#spawner = options.spawner;
     this.#maxRoots = Math.max(1, options.maxRoots ?? DEFAULT_KEEPER_MAX_ROOTS);
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs;
+    this.#pingTimeoutMs = Math.max(1, options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS);
     this.#closeGraceMs = options.closeGraceMs ?? 500;
     this.#retryAfterMs = Math.max(0, options.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS);
   }
@@ -209,7 +222,13 @@ export class CodegraphKeeperRegistry {
    * omit `sessionWorkspace` afterwards; before this is set they fail closed.
    */
   setSessionWorkspace(workspace: WorkspaceIdentity): void {
+    if (this.#sealed) return;
     this.#knownSessionWorkspace = workspace;
+  }
+
+  /** True once `closeAll` sealed this registry: no touch may spawn or attach again. */
+  get sealed(): boolean {
+    return this.#sealed;
   }
 
   /** The learned session workspace, if resolution has supplied one yet. */
@@ -234,7 +253,24 @@ export class CodegraphKeeperRegistry {
     }
   }
 
+  #sealedSnapshot(input: KeeperTouchInput): KeeperRootSnapshot {
+    const gate = evaluateCodegraphKeeperGate(
+      input.sessionWorkspace === undefined && this.#knownSessionWorkspace !== undefined
+        ? { ...input, sessionWorkspace: this.#knownSessionWorkspace }
+        : input,
+    );
+    return {
+      root: gate.root,
+      workspaceId: input.workspace.id,
+      relation: gate.relation,
+      action: "refuse",
+      status: "detached",
+      error: "keeper registry is closed",
+    };
+  }
+
   async #touch(input: KeeperTouchInput): Promise<KeeperRootSnapshot> {
+    if (this.#sealed) return this.#sealedSnapshot(input);
     const effective: KeeperTouchInput =
       input.sessionWorkspace === undefined && this.#knownSessionWorkspace !== undefined
         ? { ...input, sessionWorkspace: this.#knownSessionWorkspace }
@@ -247,8 +283,16 @@ export class CodegraphKeeperRegistry {
         return await existing.attaching;
       }
       if (existing.status === "attached" && existing.client?.alive === true) {
-        this.#remember(existing);
-        return this.#snapshot(existing);
+        // A live proxy process is not proof of a live daemon (an external reindex
+        // stops the daemon while proxies linger). Verify with a daemon ping,
+        // coalesced on the entry, and respawn our own proxy when it fails.
+        const verifying = this.#verifyOrRespawn(existing, effective, gate);
+        existing.attaching = verifying;
+        try {
+          return await verifying;
+        } finally {
+          if (existing.attaching === verifying) existing.attaching = undefined;
+        }
       }
       if (existing.status === "refused" && gate.action === "refuse") {
         this.#remember(existing);
@@ -269,15 +313,41 @@ export class CodegraphKeeperRegistry {
       }
     }
 
+    return this.#spawnFresh(input, gate);
+  }
+
+  async #verifyOrRespawn(entry: KeeperEntry, input: KeeperTouchInput, gate: KeeperGate): Promise<KeeperRootSnapshot> {
+    const client = entry.client;
+    try {
+      if (client === undefined) throw new Error("keeper proxy client missing");
+      await client.ping(this.#pingTimeoutMs);
+      if (this.#sealed || this.#entries.get(entry.root) !== entry) {
+        return this.#sealedSnapshot(input);
+      }
+      this.#remember(entry);
+      return this.#snapshot(entry);
+    } catch {
+      const stale = entry.client;
+      entry.client = undefined;
+      entry.status = "detached";
+      if (this.#entries.get(entry.root) === entry) this.#entries.delete(entry.root);
+      await stale?.close(this.#closeGraceMs).catch(() => undefined);
+      if (this.#sealed) return this.#sealedSnapshot(input);
+      return this.#spawnFresh(input, gate);
+    }
+  }
+
+  async #spawnFresh(input: KeeperTouchInput, gate: KeeperGate): Promise<KeeperRootSnapshot> {
+    if (this.#sealed) return this.#sealedSnapshot(input);
     const entry: KeeperEntry = {
-      root: key,
+      root: gate.root,
       workspaceId: input.workspace.id,
       gate,
       status: gate.allowed ? "attaching" : "refused",
       ...(gate.allowed ? {} : { error: gate.reason ?? "keeper root refused" }),
       lastAttemptAt: Date.now(),
     };
-    this.#entries.set(key, entry);
+    this.#entries.set(gate.root, entry);
     this.#evictOverflow(entry);
     if (!gate.allowed) {
       return this.#snapshot(entry);
@@ -310,8 +380,10 @@ export class CodegraphKeeperRegistry {
         await client.close(Math.min(50, this.#closeGraceMs)).catch(() => undefined);
         throw new Error(versionCheck.detail);
       }
-      if (this.#entries.get(entry.root) !== entry) {
-        // Evicted or reset while attaching: close the child we just proved, keep nothing.
+      if (this.#sealed || this.#entries.get(entry.root) !== entry) {
+        // Sealed/evicted/reset while attaching: close the child we just proved, keep nothing.
+        entry.status = "detached";
+        entry.error = this.#sealed ? "keeper registry is closed" : entry.error;
         await client.close(this.#closeGraceMs).catch(() => undefined);
         return this.#snapshot(entry);
       }
@@ -321,7 +393,8 @@ export class CodegraphKeeperRegistry {
       entry.error = undefined;
       entry.lastAttemptAt = Date.now();
     } catch (error) {
-      entry.status = "degraded";
+      entry.status =
+        this.#sealed || this.#entries.get(entry.root) !== entry ? "detached" : "degraded";
       entry.error = error instanceof Error ? error.message : String(error);
       entry.lastAttemptAt = Date.now();
     }
@@ -363,6 +436,7 @@ export class CodegraphKeeperRegistry {
    * to a fresh daemon on their next touch — no kill, no storm).
    */
   async reset(root: string): Promise<void> {
+    if (this.#sealed) return;
     const key = canonicalizeCodegraphPathSync(root);
     const entry = this.#entries.get(key);
     if (entry === undefined) return;
@@ -376,8 +450,14 @@ export class CodegraphKeeperRegistry {
     await client?.close(this.#closeGraceMs).catch(() => undefined);
   }
 
-  /** Closes every proxy this registry spawned — and nothing else, ever. */
+  /**
+   * Seals the registry and closes every proxy it spawned — and nothing else, ever.
+   * Sealing is first and permanent: any touch already in flight (or queued behind an
+   * await) that reaches the registry afterwards sees `sealed` and spawns nothing, so
+   * a released session can never resurrect keepers or keep a daemon alive.
+   */
   async closeAll(): Promise<void> {
+    this.#sealed = true;
     const entries = [...this.#entries.values()];
     this.#entries.clear();
     await Promise.allSettled(

@@ -820,6 +820,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       return;
     }
     if (!initialized) return;
+    // Release race guard: binding inspection awaited above, so recheck before touching;
+    // the sealed registry is the final guard even if release lands after this check.
+    if ((state as { released?: boolean }).released === true || box.state !== state) return;
     await registry.touch({ workspace, sessionWorkspace, initialized: true });
   }
 

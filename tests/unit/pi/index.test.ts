@@ -1889,6 +1889,12 @@ exit 1
         write(line: string): void {
           lines.push(line);
           const message = JSON.parse(line) as { id?: number; method?: string };
+          if (message.method === "ping") {
+            queueMicrotask(() => {
+              const reply = JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} });
+              for (const cb of lineCallbacks) cb(reply);
+            });
+          }
           if (message.method === "initialize") {
             queueMicrotask(() => {
               const reply = JSON.stringify({
