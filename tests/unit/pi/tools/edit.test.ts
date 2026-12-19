@@ -996,6 +996,71 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.deepEqual((result["details"] as { replacements?: readonly number[] }).replacements, [1]);
   });
 
+  test("replace_all refuses invalid UTF-8 without writing, preserving the exact bytes", async () => {
+    const root = scratchRoot();
+    const cases: Array<{ name: string; bytes: Buffer }> = [
+      {
+        name: "bad.txt",
+        bytes: Buffer.concat([Buffer.from("foo ", "utf8"), Buffer.from([0xff]), Buffer.from(" foo\n", "utf8")]),
+      },
+      {
+        name: "bom-crlf.txt",
+        bytes: Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("foo\r\n", "utf8"),
+          Buffer.from([0x80]),
+          Buffer.from("foo\r\n", "utf8"),
+        ]),
+      },
+    ];
+    for (const { name, bytes } of cases) {
+      writeFileSync(join(root, name), bytes);
+      let writeCalls = 0;
+      const tool = harness({
+        replaceAllFileIo: {
+          readFile: async (path) => await fsReadFile(path),
+          writeFile: async (path, content, encoding) => {
+            writeCalls += 1;
+            await fsWriteFile(path, content, encoding);
+          },
+        },
+      } as EditReplacementDeps);
+      const message = await rejection(
+        tool,
+        { path: name, edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+        root,
+      );
+      assert.equal(message, `edit: replace_all file is not valid UTF-8 in ${name}; nothing was changed.`);
+      assert.equal(writeCalls, 0, `${name}: no write happened`);
+      assert.equal(bytesOf(root, name).equals(bytes), true, `${name}: exact input bytes preserved`);
+    }
+    // The batch replace_all item shares the same queue path and must refuse the same way.
+    const batchBytes = Buffer.concat([Buffer.from("foo ", "utf8"), Buffer.from([0xff]), Buffer.from(" foo\n", "utf8")]);
+    writeFileSync(join(root, "batch.txt"), batchBytes);
+    let batchWrites = 0;
+    const batchTool = harness({
+      replaceAllFileIo: {
+        readFile: async (path) => await fsReadFile(path),
+        writeFile: async (path, content, encoding) => {
+          batchWrites += 1;
+          await fsWriteFile(path, content, encoding);
+        },
+      },
+    } as EditReplacementDeps);
+    const batchResult = await call(
+      batchTool,
+      { files: [{ path: "batch.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }] },
+      root,
+    );
+    assert.equal(batchResult["isError"], true, textOf(batchResult));
+    assert.ok(
+      textOf(batchResult).includes("edit: replace_all file is not valid UTF-8 in batch.txt; nothing was changed."),
+      textOf(batchResult),
+    );
+    assert.equal(batchWrites, 0, "batch.txt: no write happened");
+    assert.equal(bytesOf(root, "batch.txt").equals(batchBytes), true, "batch.txt: exact input bytes preserved");
+  });
+
   test("two concurrent replace_all calls on one file both land through the queue", async () => {
     const root = scratchRoot();
     write(root, "race.txt", "ONE ONE\nTWO TWO\n");

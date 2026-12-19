@@ -27,6 +27,7 @@
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
  */
 
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -139,6 +140,10 @@ export function editReplaceAllOverlapMessage(path: string, editIndex: number): s
 
 export function editReplaceAllChangedMessage(path: string): string {
   return `edit: replace_all file changed after it was read in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllInvalidUtf8Message(path: string): string {
+  return `edit: replace_all file is not valid UTF-8 in ${path}; nothing was changed.`;
 }
 
 export function editReplaceAllNoChangeMessage(path: string): string {
@@ -629,6 +634,10 @@ async function executeReplaceAllFile(
     throwIfAborted();
     const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    // A lossy decode could rewrite invalid bytes outside every match.
+    if (!isUtf8(rawBytes)) {
+      throw new Error(editReplaceAllInvalidUtf8Message(path));
+    }
     const raw = rawBytes.toString("utf-8");
     const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
     const content = bom === "" ? raw : raw.slice(1);
