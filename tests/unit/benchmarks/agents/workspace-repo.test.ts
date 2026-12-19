@@ -107,3 +107,19 @@ test("a stale .codegraph directory in the cache is not copied into the cell", as
     }
   });
 });
+
+test("a cell preserves committed nested .codegraph files with a clean git status", async () => {
+  const origin = localOrigin();
+  const tracked = "packages/example/.codegraph/settings.json";
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const cell = await materializeWorkspace({ repo: { url: origin.path, commit: origin.commit } });
+    try {
+      assert.equal(readFileSync(join(cell.root, tracked), "utf8"), "{}\n");
+      const status = execFileSync("git", ["status", "--porcelain"], { cwd: cell.root, encoding: "utf8" }).trim();
+      assert.equal(status, "", "a fresh cell starts with no tracked modification or deletion");
+    } finally {
+      cell.cleanup();
+    }
+  });
+});

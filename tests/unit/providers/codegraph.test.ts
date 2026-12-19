@@ -612,6 +612,32 @@ test("a failed reindex restores db/wal/shm and reports the typed limit", async (
   }
 });
 
+
+test("a backup-copy failure refuses reindex without changing the original database", async () => {
+  const tree = makeTempTree();
+  try {
+    const ctx = contextFor(tree.root);
+    const dir = join(ctx.workspace.root, ".codegraph");
+    const db = join(dir, "codegraph.db");
+    writeFileSync(db, "original database");
+    const before = readFileSync(db);
+    mkdirSync(join(dir, "codegraph.db-wal"));
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ reindexRecommended: true }) }),
+    });
+    const outcome = await createCodegraphProvider({ runner }).synchronize(ctx);
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "exit-failure");
+    assert.match(outcome.detail, /^reindex-failed:could not back up the existing index: EISDIR:/);
+    assert.deepEqual(runner.calls.map((call) => call.request.args[0]), ["status"]);
+    assert.deepEqual(readFileSync(db), before);
+    assert.deepEqual(readdirSync(dir).sort(), ["codegraph.db", "codegraph.db-wal"]);
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("a successful rebuild keeps the original files in place with a backup copy during index", async () => {
   const tree = makeTempTree();
   try {
