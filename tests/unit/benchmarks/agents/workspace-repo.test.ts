@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -79,4 +79,24 @@ test("a task that names both a fixture and a repository is refused", async () =>
     /names both a fixture/,
     "a cell copies exactly one source",
   );
+});
+
+test("a stale .codegraph directory in the cache is not copied into the cell", async () => {
+  const origin = localOrigin();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "pi-ws-cache-"));
+  await withCache(cacheRoot, async () => {
+    const spec = { repo: { url: origin.path, commit: origin.commit } };
+    const warm = await materializeWorkspace(spec);
+    warm.cleanup();
+    const cached = join(cacheRoot, readdirSync(cacheRoot)[0] ?? "");
+    mkdirSync(join(cached, ".codegraph"), { recursive: true });
+    writeFileSync(join(cached, ".codegraph", "codegraph.db"), "stale-index");
+    const cell = await materializeWorkspace(spec);
+    try {
+      assert.equal(existsSync(join(cell.root, ".codegraph")), false, "a cell starts like a fresh clone");
+      assert.equal(existsSync(join(cached, ".codegraph", "codegraph.db")), true, "and never deletes the cache");
+    } finally {
+      cell.cleanup();
+    }
+  });
 });

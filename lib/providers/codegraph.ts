@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Static, type TSchema } from "typebox";
@@ -191,6 +191,12 @@ interface IndexBackup {
   readonly kept: readonly string[];
 }
 
+/**
+ * Copies the current index files into a backup directory, leaving them in place: `codegraph index`
+ * updates the existing database in place and refuses to run ("CodeGraph not initialized") when the
+ * database has been moved out of `.codegraph`. On failure the copies are restored over whatever the
+ * failed run wrote; on success the backup directory is discarded.
+ */
 function keepIndexAside(indexDir: string): { readonly backup?: IndexBackup } | { readonly error: string } {
   const kept = INDEX_FILES.filter((name) => existsSync(join(indexDir, name)));
   if (kept.length === 0) return {};
@@ -200,26 +206,13 @@ function keepIndexAside(indexDir: string): { readonly backup?: IndexBackup } | {
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
-  const moved: string[] = [];
   try {
     for (const name of kept) {
-      renameSync(join(indexDir, name), join(dir, name));
-      moved.push(name);
+      copyFileSync(join(indexDir, name), join(dir, name));
     }
   } catch (error) {
-    let restored = true;
-    for (const name of moved) {
-      try {
-        renameSync(join(dir, name), join(indexDir, name));
-      } catch {
-        restored = false;
-      }
-    }
-    if (restored) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    const reason = error instanceof Error ? error.message : String(error);
-    return { error: restored ? reason : `${reason}; the previous index remains at ${dir}` };
+    rmSync(dir, { recursive: true, force: true });
+    return { error: error instanceof Error ? error.message : String(error) };
   }
   return { backup: { dir, kept } };
 }
