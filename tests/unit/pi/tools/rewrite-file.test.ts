@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { linkSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -7,6 +7,7 @@ import { after, describe, test } from "node:test";
 import {
   createBoundedReadBudget,
   readRegularFileBounded,
+  writeRegularFileBounded,
 } from "../../../../lib/pi/tools/rewrite-file.ts";
 
 /**
@@ -103,5 +104,27 @@ describe("rewrite bounded file reader: shared trust/identity and byte-budget inv
     assert.deepEqual(directory, { status: "ineligible", reason: "unsupported-entry" });
     assert.equal(budget.filesAttempted, 0);
     assert.equal(budget.bytesCharged, 0);
+  });
+
+  test("the narrow write use replaces the bytes only when the descriptor still matches the expected snapshot", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo\n");
+    const canonicalRoot = realpathSync(root);
+    const request = (expectedBytes: Buffer) => ({
+      absolutePath: join(root, "src/a.txt"),
+      canonicalPath: join(canonicalRoot, "src/a.txt"),
+      canonicalRoot,
+      budget: createBoundedReadBudget({ maxFiles: 10, maxBytes: 1_000, maxPerFileBytes: 1_000 }),
+      expectedBytes,
+      newBytes: Buffer.from("bar longer\n"),
+    });
+
+    const changed = await writeRegularFileBounded(request(Buffer.from("stale\n")));
+    assert.deepEqual(changed, { status: "changed" });
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "foo\n");
+
+    const written = await writeRegularFileBounded(request(Buffer.from("foo\n")));
+    assert.deepEqual(written, { status: "ok" });
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "bar longer\n");
   });
 });

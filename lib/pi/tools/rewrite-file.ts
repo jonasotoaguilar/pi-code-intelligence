@@ -2,7 +2,10 @@
  * The bounded regular-file reader shared by the rewrite preview and a future apply slice:
  * the trust/identity and byte-budget invariants of opening one candidate file, isolated so
  * both callers enforce exactly the same rules. Enumeration, name policy, matching and preview
- * rendering stay with the caller; this module owns only the opened file.
+ * rendering stay with the caller; this module owns only the opened file. The same validation
+ * backs the one narrow write use (`writeRegularFileBounded`): it opens the candidate `O_RDWR`
+ * instead, compares the descriptor's bytes with the caller's expected snapshot, and writes the
+ * replacement only through that verified descriptor — never through a reopened pathname.
  *
  * Invariants, in order:
  * - The path is `lstat`-ed (never followed at the final component): a symlink, a non-regular
@@ -99,6 +102,25 @@ export type BoundedFileRead =
   | { readonly status: "ineligible"; readonly reason: BoundedFileIneligibleReason }
   | { readonly status: "capped"; readonly reason: "files" | "bytes" };
 
+/**
+ * The narrow write use of this validation path: revalidate `expectedBytes` on the opened
+ * descriptor, then write `newBytes` through that same descriptor. `beforeWrite` runs after the
+ * byte comparison and before the first written byte, so a failure thrown there leaves the file
+ * untouched; it exists so a caller/test can fail one file's write without bypassing any check.
+ */
+export interface BoundedFileWriteRequest extends BoundedFileReadRequest {
+  readonly expectedBytes: Buffer;
+  readonly newBytes: Buffer;
+  readonly beforeWrite?: () => void | Promise<void>;
+}
+
+export type BoundedFileWrite =
+  | { readonly status: "ok" }
+  | { readonly status: "changed" }
+  | { readonly status: "failed"; readonly reason: "write-failed"; readonly detail: string }
+  | { readonly status: "ineligible"; readonly reason: BoundedFileIneligibleReason }
+  | { readonly status: "capped"; readonly reason: "files" | "bytes" };
+
 export interface BoundedFileReadRequest {
   /** Path to `lstat` and open; constructed by the caller under the workspace. */
   readonly absolutePath: string;
@@ -142,12 +164,22 @@ function identityOf(info: Stats): BoundedFileIdentity {
   return { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
 }
 
+type OpenValidatedFile =
+  | { readonly status: "ok"; readonly handle: FileHandle; readonly bytes: Buffer; readonly identity: BoundedFileIdentity }
+  | { readonly status: "ineligible"; readonly reason: BoundedFileIneligibleReason }
+  | { readonly status: "capped"; readonly reason: "files" | "bytes" };
+
 /**
- * Reads one candidate file under the budget, or reports exactly why it was capped or rejected.
- * Abort is the one rejection that throws instead: an aborted operation must not be downgraded
- * to a per-file ineligible entry by a caller that is already tearing down.
+ * Opens one candidate under the budget and runs every identity/canonical/bounded-read check,
+ * or reports exactly why it was capped or rejected. On `ok` the caller owns the descriptor and
+ * must close it; every other path closes it here. Abort is the one rejection that throws
+ * instead: an aborted operation must not be downgraded to a per-file ineligible entry by a
+ * caller that is already tearing down.
  */
-export async function readRegularFileBounded(request: BoundedFileReadRequest): Promise<BoundedFileRead> {
+async function openValidatedRegularFile(
+  request: BoundedFileReadRequest,
+  writable: boolean,
+): Promise<OpenValidatedFile> {
   const { absolutePath, canonicalPath, canonicalRoot, budget, signal } = request;
   throwIfAborted(signal);
   if (!isInside(canonicalRoot, canonicalPath)) {
@@ -188,10 +220,11 @@ export async function readRegularFileBounded(request: BoundedFileReadRequest): P
   const noFollow = constants.O_NOFOLLOW ?? 0;
   const nonBlocking = constants.O_NONBLOCK ?? 0;
   let handle: FileHandle | undefined;
+  let keepOpen = false;
   let onAbort: (() => void) | undefined;
   try {
     try {
-      handle = await open(absolutePath, constants.O_RDONLY | noFollow | nonBlocking);
+      handle = await open(absolutePath, (writable ? constants.O_RDWR : constants.O_RDONLY) | noFollow | nonBlocking);
     } catch (error) {
       throwIfAborted(signal);
       return {
@@ -286,13 +319,69 @@ export async function readRegularFileBounded(request: BoundedFileReadRequest): P
       return { status: "ineligible", reason: "unreadable" };
     }
 
-    return { status: "ok", bytes: buffer.subarray(0, offset), identity: identityOf(opened) };
+    keepOpen = true;
+    return { status: "ok", handle: handle as FileHandle, bytes: buffer.subarray(0, offset), identity: identityOf(opened) };
   } finally {
     if (onAbort !== undefined && signal !== undefined) {
       signal.removeEventListener("abort", onAbort);
     }
-    if (handle !== undefined) {
+    if (!keepOpen && handle !== undefined) {
       await handle.close().catch(() => undefined);
     }
+  }
+}
+
+/** Reads one candidate file under the budget; see `openValidatedRegularFile` for the invariants. */
+export async function readRegularFileBounded(request: BoundedFileReadRequest): Promise<BoundedFileRead> {
+  const opened = await openValidatedRegularFile(request, false);
+  if (opened.status !== "ok") return opened;
+  try {
+    return { status: "ok", bytes: opened.bytes, identity: opened.identity };
+  } finally {
+    await opened.handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Writes `newBytes` to one candidate only when the validated descriptor still carries exactly
+ * `expectedBytes`: the byte comparison happens on the opened descriptor, and every replacement
+ * byte goes through that same descriptor. Cancellation is checked before the first mutation.
+ * Once writing starts, a successful write and truncate report `ok` even if the signal aborts,
+ * so cancellation does not deliberately leave a partial file or misreport a completed write.
+ * An I/O failure after mutation may leave partial bytes (no atomicity or rollback claim).
+ */
+export async function writeRegularFileBounded(request: BoundedFileWriteRequest): Promise<BoundedFileWrite> {
+  const opened = await openValidatedRegularFile(request, true);
+  if (opened.status !== "ok") return opened;
+  const handle = opened.handle;
+  try {
+    if (!opened.bytes.equals(request.expectedBytes)) {
+      return { status: "changed" };
+    }
+    throwIfAborted(request.signal);
+    await request.beforeWrite?.();
+    throwIfAborted(request.signal);
+    let offset = 0;
+    while (offset < request.newBytes.length) {
+      const { bytesWritten } = await handle.write(
+        request.newBytes,
+        offset,
+        request.newBytes.length - offset,
+        offset,
+      );
+      if (bytesWritten === 0) throw new Error("short write");
+      offset += bytesWritten;
+    }
+    await handle.truncate(request.newBytes.length);
+    return { status: "ok" };
+  } catch (error) {
+    throwIfAborted(request.signal);
+    return {
+      status: "failed",
+      reason: "write-failed",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
