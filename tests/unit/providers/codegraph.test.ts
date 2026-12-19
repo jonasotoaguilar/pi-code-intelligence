@@ -41,6 +41,9 @@ import {
   CODEGRAPH_STORE_ENV,
   acquireCodegraphIndexLock,
   bindManagedCodegraphIndex,
+  garbageCollectCodegraphIndexes,
+  readCodegraphIndexMetadata,
+  writeCodegraphIndexMetadata,
 } from "../../../lib/workspace/codegraph-store.ts";
 
 const providerStoreRoot = mkdtempSync(join(tmpdir(), "pi-cg-provider-store-"));
@@ -1445,6 +1448,346 @@ test("auto-sync skips the sync mutation while the per-key managed store lock is 
     } finally {
       if (lock.status === "acquired") await lock.release();
     }
+  } finally {
+    tree.cleanup();
+  }
+});
+
+// --- Freshness keeper/backstop (T1 S1-S4) ---------------------------------
+// The fake proxy transport stands in for `codegraph serve --mcp`: it answers
+// the initialize handshake and records spawns/closes, so keeper-visible
+// behavior (attach, respawn after reindex, own-child-only close) is asserted
+// without a real daemon. The real-daemon acceptance lives in
+// tests/integration/compat/codegraph-freshness.test.ts.
+
+import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-mcp-client.ts";
+import { CodegraphKeeperRegistry } from "../../../lib/providers/codegraph-keeper.ts";
+
+class ProviderFakeTransport implements CodegraphProxyTransport {
+  static nextPid = 50_000;
+  readonly pid = ProviderFakeTransport.nextPid++;
+  readonly lines: string[] = [];
+  closeCalls = 0;
+  exited = false;
+  failHandshake = false;
+  #lineCallbacks: Array<(line: string) => void> = [];
+  #exitCallbacks: Array<(code: number | null) => void> = [];
+  write(line: string): void {
+    this.lines.push(line);
+    const message = JSON.parse(line) as { id?: number; method?: string };
+    if (message.method === "initialize" && !this.failHandshake) {
+      queueMicrotask(() => {
+        const reply = JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "codegraph", version: "1.6.7" } },
+        });
+        for (const cb of this.#lineCallbacks) cb(reply);
+      });
+    }
+  }
+  onLine(cb: (line: string) => void): void { this.#lineCallbacks.push(cb); }
+  onExit(cb: (code: number | null) => void): void { this.#exitCallbacks.push(cb); }
+  async close(_graceMs: number): Promise<void> {
+    this.closeCalls += 1;
+    this.exited = true;
+    for (const cb of this.#exitCallbacks) cb(0);
+  }
+}
+
+function fakeKeeper(failHandshake = false, sessionWorkspace?: import("../../../contracts/workspace.ts").WorkspaceIdentity) {
+  const transports: ProviderFakeTransport[] = [];
+  const registry = new CodegraphKeeperRegistry({
+    handshakeTimeoutMs: 60,
+    retryAfterMs: 0,
+    spawner: () => {
+      const t = new ProviderFakeTransport();
+      t.failHandshake = failHandshake;
+      transports.push(t);
+      return t;
+    },
+  });
+  if (sessionWorkspace !== undefined) registry.setSessionWorkspace(sessionWorkspace);
+  return { registry, transports };
+}
+
+test("freshness backstop: a dirty index drains via the watcher without a CLI sync", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let statusCalls = 0;
+    const runner = cliRunner({
+      status: () => {
+        statusCalls += 1;
+        const dirty = statusCalls <= 2;
+        return commandResult({ stdout: statusPayload({ pending: dirty ? { added: 1, modified: 0, removed: 0 } : { added: 0, modified: 0, removed: 0 } }) });
+      },
+      sync: () => { throw new Error("the watcher drained it; no CLI sync may run"); },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    // Attach the keeper first, as session start would for an initialized root.
+    await registry.touch({ workspace: contextFor(tree.root).workspace, initialized: true });
+    assert.equal(transports.length, 1);
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true,
+      keeper: registry, freshnessPollWindowMs: 400, freshnessPollIntervalMs: 20,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+    assert.equal(transports.length, 1, "the attached proxy is reused, not respawned");
+    assert.deepEqual(runner.calls.map((c) => c.request.args[0]), ["status", "status", "status", "query"]);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("freshness backstop: a still-dirty index after drain+sync is an explicit limit, never silent stale", async () => {
+  const tree = makeTempTree();
+  const { registry } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ pending: { added: 0, modified: 1, removed: 0 } }) }),
+      sync: () => commandResult({ stdout: "" }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    await registry.touch({ workspace: contextFor(tree.root).workspace, initialized: true });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true,
+      keeper: registry, freshnessPollWindowMs: 60, freshnessPollIntervalMs: 20, freshnessSyncAttempts: 1,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "partial");
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.limits.some((l) => l.startsWith("index-dirty:")), JSON.stringify(outcome.limits));
+    assert.equal(runner.calls.filter((c) => c.request.args[0] === "sync").length, 1, "one bounded sync fallback ran");
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("freshness backstop initializes a missing index on a safe session root, then attaches the keeper (init-before-keep)", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let initialized = false;
+    let transportsDuringInit = -1;
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized }) }),
+      init: () => {
+        transportsDuringInit = transports.length;
+        initialized = true;
+        return commandResult({ stdout: "" });
+      },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+    assert.deepEqual(runner.calls.map((c) => c.request.args[0]), ["status", "init", "status", "query"]);
+    assert.equal(transportsDuringInit, 0, "no keeper proxy exists before init lands (daemon requires an initialized index)");
+    assert.equal(transports.length, 1, "the keeper attaches right after init");
+    assert.equal(registry.isAttached(contextFor(tree.root).workspace.root), true);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("freshness backstop never initializes an unrelated untrusted root and spawns no keeper for it", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: false }) }),
+      init: () => { throw new Error("an unrelated untrusted root must never be auto-initialized"); },
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+      keeperSessionWorkspace: { id: "elsewhere-main", root: "/elsewhere/main", gitCommonDir: "/elsewhere/main/.git" },
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "missing-index");
+    assert.equal(transports.length, 0, "no keeper attaches to an untrusted unrelated root");
+    assert.equal(existsSync(join(tree.root, ".codegraph", "codegraph.db")), false);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("freshness backstop initializes an unrelated root only when that exact root is trusted", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    let initialized = false;
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized }) }),
+      init: () => { initialized = true; return commandResult({ stdout: "" }); },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+      keeperTrusted: true,
+      keeperSessionWorkspace: { id: "elsewhere-main", root: "/elsewhere/main", gitCommonDir: "/elsewhere/main/.git" },
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+    assert.equal(transports.length, 1);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("unknown session workspace fails closed: no init, no keeper spawn (unrelated workdir window)", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper();
+  try {
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: false }) }),
+      init: () => { throw new Error("init must never run before the session workspace is resolved"); },
+    });
+    const provider = createCodegraphProvider({
+      runner, allowLazyIndex: false, syncBeforeQuery: false, freshnessBackstop: true, keeper: registry,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "backend-failure");
+    assert.ok(outcome.status === "backend-failure");
+    assert.equal(outcome.reason, "missing-index");
+    assert.equal(transports.length, 0);
+    assert.equal(registry.snapshot()[0]?.status, "refused");
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("a too-old CLI spawns no keeper and initializes nothing", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload({ initialized: false }).replace('"1.6.5"', '"1.0.0"') }),
+      init: () => { throw new Error("an unsupported version must never init"); },
+    });
+    const provider = createCodegraphProvider({ runner, allowLazyIndex: true, keeper: registry });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "unsupported", JSON.stringify(outcome));
+    assert.equal(transports.length, 0);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("reindex respawns this session's keeper proxy only (daemon fallback), after the rebuild", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    contextFor(tree.root);
+    writeFileSync(join(tree.root, ".codegraph", "codegraph.db"), "old");
+    const order: string[] = [];
+    let statusCalls = 0;
+    const runner = cliRunner({
+      status: () => {
+        statusCalls += 1;
+        return commandResult({ stdout: statusPayload({ reindexRecommended: statusCalls === 1 }) });
+      },
+      index: () => { order.push(`index:transports=${transports.length}`); return commandResult({ stdout: "" }); },
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    await registry.touch({ workspace: contextFor(tree.root).workspace, initialized: true });
+    assert.equal(transports.length, 1);
+    const provider = createCodegraphProvider({ runner, keeper: registry });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+    assert.deepEqual(order, ["index:transports=1"], "the old proxy is still the one alive during the rebuild");
+    assert.equal(transports[0]?.closeCalls, 1, "our pre-reindex proxy is closed afterwards");
+    assert.equal(transports.length, 2, "a fresh proxy attaches after the rebuild");
+    assert.equal(registry.isAttached(contextFor(tree.root).workspace.root), true);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("keeper failure falls back: queries still answer (degraded is a limit, never a failure)", async () => {
+  const tree = makeTempTree();
+  const { registry } = fakeKeeper(true, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const provider = createCodegraphProvider({ runner, keeper: registry });
+    const outcome = await provider.search(contextFor(tree.root), { term: "report" });
+    assert.ok(outcome.status === "ok" || outcome.status === "partial", JSON.stringify(outcome));
+    assert.ok("value" in outcome && outcome.value.items.length === 1);
+    const snap = registry.snapshot();
+    assert.equal(snap[0]?.status, "degraded", "the failure is recorded for doctor, not hidden");
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("two provider instances sharing one registry attach one proxy for the root (parallel sessions in one process share the keeper only via the registry)", async () => {
+  const tree = makeTempTree();
+  const { registry, transports } = fakeKeeper(false, contextFor(tree.root).workspace);
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const runner = cliRunner({
+      status: () => commandResult({ stdout: statusPayload() }),
+      query: () => commandResult({ stdout: queryPayload([REPORT_NODE]) }),
+    });
+    const a = createCodegraphProvider({ runner, keeper: registry });
+    const b = createCodegraphProvider({ runner, keeper: registry });
+    assert.equal((await a.search(contextFor(tree.root), { term: "report" })).status, "ok");
+    assert.equal((await b.search(contextFor(tree.root), { term: "report" })).status, "ok");
+    assert.equal(transports.length, 1);
+  } finally {
+    await registry.closeAll();
+    tree.cleanup();
+  }
+});
+
+test("store GC preserves a managed index whose official daemon is still live", async () => {
+  const tree = makeTempTree("pi-cg-gc-daemon-");
+  try {
+    tree.write("src/format.ts", FORMAT);
+    const ctx = unitContextFor(tree.root);
+    const binding = await bindManagedCodegraphIndex(ctx.workspace, { storeRoot: providerStoreRoot });
+    assert.ok(binding.status === "managed" || binding.status === "local");
+    const managedDir = binding.status === "managed" ? binding.indexPath : join(tree.root, ".codegraph");
+    if (binding.status === "managed") {
+      const metadata = await readCodegraphIndexMetadata(managedDir);
+      assert.ok(metadata !== undefined);
+      await writeCodegraphIndexMetadata(managedDir, { ...metadata, updatedAt: "2020-01-01T00:00:00.000Z" });
+    }
+    writeFileSync(join(managedDir, "daemon.pid"), JSON.stringify({ pid: process.pid, version: "1.6.7" }));
+    writeFileSync(join(managedDir, "codegraph.db"), "live-index");
+    rmSync(tree.root, { recursive: true, force: true }); // worktree gone => otherwise GC-stale
+
+    const live = await garbageCollectCodegraphIndexes({ storeRoot: providerStoreRoot, minAgeMs: 0 });
+    assert.ok(live.skipped.some((s) => s.path === managedDir && s.reason === "daemon-live"), JSON.stringify(live));
+    assert.equal(existsSync(join(managedDir, "codegraph.db")), true, "the live daemon's index survives GC");
+
+    writeFileSync(join(managedDir, "daemon.pid"), JSON.stringify({ pid: 999_999_999, version: "1.6.7" }));
+    const dead = await garbageCollectCodegraphIndexes({ storeRoot: providerStoreRoot, minAgeMs: 0 });
+    assert.ok(dead.removed.includes(managedDir), JSON.stringify(dead));
   } finally {
     tree.cleanup();
   }

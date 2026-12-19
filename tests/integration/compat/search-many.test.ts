@@ -211,7 +211,7 @@ describe("search_many on the pinned host", () => {
     assert.match(text(direct), /session\.ts:\d+:.*refreshSession/);
   });
 
-  test("with no index, structural queries are unavailable with empty hits and no .codegraph is created", async (t) => {
+  test("with no prebuilt index, search_many initializes the safe session root boundedly and answers found", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
     const { run, workDir } = await runCase({ indexed: false });
@@ -219,18 +219,26 @@ describe("search_many on the pinned host", () => {
     const scriptResult = text(resultOf(run, "probe-script"));
     assert.match(scriptResult, /^Script completed/u, `the script did not complete: ${scriptResult}`);
     const many = JSON.parse(sectionOf(scriptResult, "MANY")) as {
-      queries: Array<{ query: string; mode: string; outcome: string; hits: unknown[]; omittedHits: number; message?: string; coverage: { providers: Array<{ role: string; status: string }> } }>;
+      queries: Array<{ query: string; mode: string; outcome: string; hits: Array<Record<string, unknown>>; omittedHits: number; message?: string; coverage: { completeness: string; providers: Array<{ role: string; status: string }> } }>;
     };
     assert.deepEqual(many.queries.map((q) => q.query), ["refreshSession", "who calls refreshSession?"]);
     assert.deepEqual(many.queries.map((q) => q.mode), ["symbol", "callers"]);
-    assert.deepEqual(many.queries.map((q) => q.outcome), ["unavailable", "unavailable"], JSON.stringify(many.queries.map((q) => [q.outcome, q.hits.length])));
+    // Owner contract (always initialized): the session root is a keeper-gated safe
+    // root, so the freshness backstop initializes it boundedly under lease+lock
+    // instead of reporting the index missing. Outcomes are honest typed results,
+    // never lexical fallback presented as structural hits.
+    assert.deepEqual(many.queries.map((q) => q.outcome), ["found", "found"], JSON.stringify(many.queries.map((q) => [q.outcome, q.hits.length])));
     for (const q of many.queries) {
-      assert.equal(q.hits.length, 0, "no lexical fallback hits are presented");
-      assert.equal(q.omittedHits, 0);
-      assert.match(q.message ?? "", /unavailable/, "the structural-unavailable reason is preserved");
+      assert.ok(q.hits.length > 0, `${q.query} returned structural hits after safe init`);
+      assert.equal(typeof q.hits[0]?.["path"], "string");
+      assert.match(String(q.hits[0]?.["path"] ?? ""), /\.ts$/u);
+      assert.equal(typeof q.hits[0]?.["startLine"], "number");
+      assert.equal("snippet" in (q.hits[0] ?? {}), false, "no snippets in typed hits");
+      assert.ok(Number.isInteger(q.omittedHits) && q.omittedHits >= 0);
+      assert.equal(typeof q.coverage.completeness, "string");
       assert.equal(q.coverage.providers.some((p) => p.role === "structural"), true, "structural provider state is in coverage");
     }
-    assert.equal(existsSync(join(workDir, ".codegraph")), false, "search_many never creates an index");
+    assert.equal(existsSync(join(workDir, ".codegraph")), true, "search_many initialized the safe session root index");
   });
 
   test("when direct search is excluded from the selection, search_many is never advertised or callable", async (t) => {

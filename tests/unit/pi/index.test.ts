@@ -6,6 +6,8 @@ import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
+import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-mcp-client.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
@@ -597,7 +599,7 @@ describe("extension wiring", () => {
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
   });
 
-  test("search never spends a tool call creating a missing structural index", async () => {
+  test("search initializes a missing index on the safe session root (bounded) and falls back honestly when init fails", async () => {
     const { cwd, host, ctx } = await harness(true);
     const random = await mkdtemp(join(tmpdir(), "pi-ci-search-bin-"));
     roots.push(random);
@@ -609,22 +611,29 @@ describe("extension wiring", () => {
       { mode: 0o755 },
     );
     const previousPath = process.env["PATH"];
+    const previousStoreEnv = process.env[CODEGRAPH_STORE_ENV];
     process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    process.env[CODEGRAPH_STORE_ENV] = join(random, "store");
     try {
       await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
       await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
       const tool = tools(host).find((candidate) => candidate.name === "search");
       assert.ok(tool, "the search tool was registered");
       const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-      assert.notEqual(outcome["isError"], true, "missing index falls back instead of failing the call");
+      // Owner contract (always initialized): on the safe session root the search call
+      // makes one bounded init attempt under the lease/store lock. This fake CLI
+      // refuses it, so the call falls back to text instead of failing — never stale.
+      assert.notEqual(outcome["isError"], true, "a refused init falls back instead of failing the call");
       const log = await readFile(calls, "utf8");
       assert.match(log, /^status /m, "the provider inspected the unindexed workspace");
-      assert.doesNotMatch(log, /^init /m, "search must not initialize a missing index inside the call");
+      assert.equal((log.match(/^init /gm) ?? []).length, 1, "exactly one bounded init attempt for the safe session root");
       const entries = await readdir(cwd);
-      assert.ok(!entries.includes(".codegraph"), "no index binding was created by the search call");
+      assert.ok(entries.includes(".codegraph"), "the guarded init bound the managed index link before running the CLI");
     } finally {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
+      if (previousStoreEnv === undefined) delete process.env[CODEGRAPH_STORE_ENV];
+      else process.env[CODEGRAPH_STORE_ENV] = previousStoreEnv;
     }
   });
 
@@ -1843,6 +1852,98 @@ describe("extension wiring", () => {
       notifications.at(-1),
       "cleanup: refused (no store database at the recall store root; nothing was deleted)",
     );
+  });
+});
+
+describe("codegraph keeper wiring (T1)", () => {
+  test("first touched resolution attaches one fake proxy for the session root; shutdown closes only that child", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-keeper-"));
+    roots.push(root);
+    const cwd = join(root, "project");
+    await mkdir(join(cwd, ".codegraph"), { recursive: true });
+    await writeFile(join(cwd, "seed.ts"), "export const keeperSeed = 1;\n", "utf8");
+    const binDir = join(root, "bin");
+    await mkdir(binDir, { recursive: true });
+    await writeFile(
+      join(binDir, "codegraph"),
+      `#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.7","state":"complete","reindexRecommended":false,"filesWithParseErrors":0}}\n' "$3"
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const transports: Array<CodegraphProxyTransport & { closeCalls: number }> = [];
+    let nextPid = 60_000;
+    const spawner = (_request: { root: string; binary: string }): CodegraphProxyTransport => {
+      const lines: string[] = [];
+      const lineCallbacks: Array<(line: string) => void> = [];
+      const exitCallbacks: Array<(code: number | null) => void> = [];
+      const transport = {
+        pid: nextPid++,
+        lines,
+        closeCalls: 0,
+        exited: false,
+        write(line: string): void {
+          lines.push(line);
+          const message = JSON.parse(line) as { id?: number; method?: string };
+          if (message.method === "initialize") {
+            queueMicrotask(() => {
+              const reply = JSON.stringify({
+                jsonrpc: "2.0",
+                id: message.id,
+                result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "codegraph", version: "1.6.7" } },
+              });
+              for (const cb of lineCallbacks) cb(reply);
+            });
+          }
+        },
+        onLine(cb: (line: string) => void): void { lineCallbacks.push(cb); },
+        onExit(cb: (code: number | null) => void): void { exitCallbacks.push(cb); },
+        async close(_graceMs: number): Promise<void> {
+          transport.closeCalls += 1;
+          transport.exited = true;
+          for (const cb of exitCallbacks) cb(0);
+        },
+      };
+      transports.push(transport);
+      return transport;
+    };
+    const agentDir = join(root, "agent");
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    // No config file: shipped defaults (search on) are what the keeper warm keys on.
+    const host = createFakeHost();
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall", "rewrite"];
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}:${previousPath ?? ""}`;
+    try {
+      registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir, codegraphKeeperSpawner: spawner });
+      const ctx = {
+        cwd,
+        model: { provider: "example", id: "model-default" },
+        sessionManager: { getSessionId: () => "session-keeper", getLeafId: () => "leaf-1" },
+        isProjectTrusted: () => false,
+        ui: { notify: () => undefined },
+      };
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      assert.equal(transports.length, 0, "session_start alone spawns nothing and probes no CLI");
+      const tool = (host.tools as unknown as Array<{ name: string; execute: Function }>).find((c) => c.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      await tool.execute("call-1", { query: "keeperSeed" }, undefined, undefined, ctx);
+      // The touched resolution attaches exactly one proxy for the session root.
+      const deadline = Date.now() + 5_000;
+      while (transports.length === 0 && Date.now() < deadline) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+      }
+      assert.equal(transports.length, 1, "session_start attached one keeper proxy");
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+      assert.equal(transports[0]?.closeCalls, 1, "shutdown closed only this session's proxy child");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
   });
 });
 
