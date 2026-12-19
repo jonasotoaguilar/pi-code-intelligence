@@ -95,7 +95,7 @@ interface Options {
 function planWith(structural: StructuralProvider | undefined): ExplorePlan {
   return {
     status: "authorized",
-    tools: ["read", "grep", "explore"],
+    tools: ["read", "grep", "find", "ls", "explore"],
     providers: {
       ...(structural === undefined ? {} : { structural }),
       lazyIndex: false,
