@@ -4,7 +4,6 @@ import {
   type NonCodeCounters,
   type TelemetryCorrelation,
   type TelemetryEvent,
-  type TelemetryOperation,
   type TelemetryOutcome,
   type TelemetryRecallOutcome,
   type TelemetryShapingOutcome,
@@ -13,11 +12,18 @@ import {
 import {
   boundTelemetryText,
   estimateTokens,
+  sanitizeDurationMs,
+  sanitizeProviderUsage,
   shapeCommand,
   telemetryCode,
   telemetryCodes,
   workspaceRelativePath,
 } from "./redaction.ts";
+import type {
+  ProviderUsage,
+  TelemetryEventWithResponse,
+  TelemetryOperationWithResponse,
+} from "./types.ts";
 
 /**
  * The local telemetry recorder.
@@ -51,7 +57,7 @@ export interface TelemetryRecorderOptions {
 }
 
 export interface TelemetryCallStart {
-  operation: TelemetryOperation;
+  operation: TelemetryOperationWithResponse;
   /** The host call id, so the event correlates with the tool call it measured. */
   callId?: string;
   /** Set for a call the host reports as nested (for example a delegated bash call). */
@@ -63,7 +69,7 @@ export interface TelemetryCallStart {
 }
 
 export interface TelemetryChildEnd {
-  operation: TelemetryOperation;
+  operation: TelemetryOperationWithResponse;
   outcome: TelemetryOutcome;
   durationMs?: number;
   outputBytes?: number;
@@ -84,6 +90,12 @@ export interface TelemetryCallEnd {
   nonCode?: NonCodeCounters;
   /** Source text supplier; called only when `includeSource` is on. */
   source?: () => string;
+  /** Host-reported assistant usage (pinned Pi `Usage`); sanitized to allow-listed numbers only. */
+  providerUsage?: unknown;
+  /** Request/turn start to the first observable content update, when streamed. */
+  ttftMs?: unknown;
+  /** Turn start to response end, only when a turn start was observed. */
+  turnDurationMs?: unknown;
 }
 
 export interface TelemetryFlushReport {
@@ -126,7 +138,7 @@ const NOOP_SPAN: TelemetrySpan = {
 
 interface EventFields {
   correlation: TelemetryCorrelation;
-  operation: TelemetryOperation;
+  operation: TelemetryOperationWithResponse;
   outcome: TelemetryOutcome;
   durationMs: number;
   outputBytes: number;
@@ -141,6 +153,9 @@ interface EventFields {
   command?: string;
   nonCode?: NonCodeCounters;
   dropped?: number;
+  providerUsage?: ProviderUsage;
+  ttftMs?: number;
+  turnDurationMs?: number;
 }
 
 function count(value: number | undefined): number {
@@ -201,18 +216,18 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
   const maxQueue = Math.max(1, Math.floor(options.maxQueue ?? DEFAULT_TELEMETRY_QUEUE));
   const maxEventBytes = Math.max(1, Math.floor(options.maxEventBytes ?? MAX_TELEMETRY_EVENT_BYTES));
 
-  let queue: TelemetryEvent[] = [];
+  let queue: TelemetryEventWithResponse[] = [];
   let dropped = 0;
   let sequence = 0;
 
-  function eventFor(fields: EventFields): TelemetryEvent {
+  function eventFor(fields: EventFields): TelemetryEventWithResponse {
     const outputBytes = count(fields.outputBytes);
     const limitations = telemetryCodes(fields.limitations ?? [], TELEMETRY_MAX_CODES);
     const fallbacks = telemetryCodes(
       [...(fields.fallbacks ?? []), ...limitations.filter((code) => code.includes("fallback"))],
       8,
     );
-    const event: TelemetryEvent = {
+    const event: TelemetryEventWithResponse = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
       runId,
       sessionId,
@@ -236,6 +251,9 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
       ...(fields.source === undefined || fields.source.length === 0 ? {} : { source: fields.source }),
       ...(fields.dropped === undefined || fields.dropped <= 0 ? {} : { dropped: fields.dropped }),
       ...(fields.nonCode === undefined ? {} : { nonCode: fields.nonCode }),
+      ...(fields.providerUsage === undefined ? {} : { providerUsage: fields.providerUsage }),
+      ...(fields.ttftMs === undefined ? {} : { ttftMs: fields.ttftMs }),
+      ...(fields.turnDurationMs === undefined ? {} : { turnDurationMs: fields.turnDurationMs }),
     };
     if (fields.command !== undefined) {
       const shape = shapeCommand(fields.command);
@@ -246,7 +264,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
     return event;
   }
 
-  function withinBound(event: TelemetryEvent): boolean {
+  function withinBound(event: TelemetryEventWithResponse): boolean {
     try {
       return Buffer.byteLength(JSON.stringify(event), "utf8") <= maxEventBytes;
     } catch {
@@ -255,7 +273,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
   }
 
   /** Bounded queue: the newest child is dropped, the parent evicts the oldest child to survive. */
-  function enqueue(event: TelemetryEvent, evictOldest: boolean): void {
+  function enqueue(event: TelemetryEventWithResponse, evictOldest: boolean): void {
     if (!withinBound(event)) {
       dropped += 1;
       return;
@@ -270,7 +288,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
     queue.push(event);
   }
 
-  function markerEvent(droppedCount: number): TelemetryEvent {
+  function markerEvent(droppedCount: number): TelemetryEventWithResponse {
     return eventFor({
       correlation: { runId, sessionId, callId: `telemetry-${String(++sequence)}`, nested: false },
       operation: "telemetry",
@@ -296,7 +314,8 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
       let failed = 0;
       for (const event of events) {
         try {
-          options.sink.write(event);
+          // The sink port speaks the base contract; extended fields ride along on the object.
+          options.sink.write(event as TelemetryEvent);
           written += 1;
         } catch {
           failed += 1;
@@ -325,7 +344,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
       const startScope = workspaceRelativePath(input.scope, workspaceRoot);
       const prompt =
         includePrompts && input.prompt !== undefined ? boundTelemetryText(input.prompt) : undefined;
-      const children: TelemetryEvent[] = [];
+      const children: TelemetryEventWithResponse[] = [];
       let childCount = 0;
       let open = true;
 
@@ -394,6 +413,9 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
                 ...(source === undefined ? {} : { source }),
                 ...(end.command === undefined ? {} : { command: end.command }),
                 ...(end.nonCode === undefined ? {} : { nonCode: nonCodeCounters(end.nonCode) }),
+                providerUsage: sanitizeProviderUsage(end.providerUsage),
+                ttftMs: sanitizeDurationMs(end.ttftMs),
+                turnDurationMs: sanitizeDurationMs(end.turnDurationMs),
               }),
               true,
             );

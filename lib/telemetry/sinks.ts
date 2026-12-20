@@ -1,4 +1,5 @@
 import type { TelemetryEvent, TelemetrySink } from "../../contracts/telemetry.ts";
+import type { TelemetryEventWithResponse } from "./types.ts";
 import type { StorageScope, TelemetryEventInput, TelemetryRepository } from "../../contracts/ports.ts";
 
 /**
@@ -115,6 +116,27 @@ function rowsOf(event: TelemetryEvent, scope: StorageScope | undefined): Telemet
   }
   if (event.dropped !== undefined) {
     add(eventName(event.operation, "dropped"), event.dropped);
+  }
+  // Provider-response rows: token counts and timing fit the integer columns; a float dollar
+  // total never does, so cost persists as a per-source presence row. Exact totals stay with
+  // the session's retained events, which is where `doctor` reads them.
+  const response = event as TelemetryEventWithResponse;
+  const usage = response.providerUsage;
+  if (usage !== undefined) {
+    add(eventName(event.operation, "tokens", "input"), usage.input ?? 0);
+    add(eventName(event.operation, "tokens", "output"), usage.output ?? 0);
+    add(eventName(event.operation, "tokens", "cache-read"), usage.cacheRead ?? 0);
+    add(eventName(event.operation, "tokens", "cache-write"), usage.cacheWrite ?? 0);
+    add(eventName(event.operation, "tokens", "cache-write-1h"), usage.cacheWrite1h ?? 0);
+    add(eventName(event.operation, "tokens", "reasoning"), usage.reasoning ?? 0);
+    add(eventName(event.operation, "tokens", "total"), usage.totalTokens ?? 0);
+    add(eventName(event.operation, "cost", usage.costSource), 1);
+  }
+  if (response.ttftMs !== undefined) {
+    rows.push({ ...base, event: eventName(event.operation, "ttft"), count: 1, durationMs: response.ttftMs });
+  }
+  if (response.turnDurationMs !== undefined) {
+    rows.push({ ...base, event: eventName(event.operation, "turn-duration"), count: 1, durationMs: response.turnDurationMs });
   }
   for (const provider of event.nonCode?.providers ?? []) {
     const kind = provider.contentKind;

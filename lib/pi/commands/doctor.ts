@@ -7,7 +7,7 @@ import {
   type ConfigLayerName,
 } from "../../../contracts/config.ts";
 import type { IndexState } from "../../../contracts/evidence.ts";
-import type { TelemetryEvent } from "../../../contracts/telemetry.ts";
+import type { TelemetryEventWithResponse } from "../../telemetry/types.ts";
 import type { ResultVisibility } from "../../context/visibility/states.ts";
 import {
   PREFETCH_SKIP_REASON_TEXT,
@@ -111,9 +111,13 @@ export interface DoctorConfigState {
   projectTrusted: boolean;
 }
 
-/** This session's measurements, before aggregation. Only counts and bytes are kept. */
+/**
+ * This session's measurements, before aggregation. Tool events carry counts and bytes only;
+ * provider-response events additionally carry the host-reported usage numbers and timing
+ * telemetryLines reports. No prompt or completion text is ever part of either.
+ */
 export interface DoctorTelemetryState {
-  events: readonly TelemetryEvent[];
+  events: readonly TelemetryEventWithResponse[];
   /** Measurements beyond the diagnostic bound: counted, never silently dropped. */
   omitted?: number;
 }
@@ -335,6 +339,63 @@ function sortedEntries(
   return Object.entries(counters).sort(([left], [right]) => left.localeCompare(right));
 }
 
+/** Dollars with up to six decimal places, trailing zeros trimmed; never a rounded claim. */
+function formatUsd(total: number): string {
+  const trimmed = total.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return `$${trimmed === "" || trimmed === "-0" ? "0" : trimmed}`;
+}
+
+function providerTelemetryLines(summary: ReturnType<typeof summarizeTelemetry>): string[] {
+  const totals = summary.responses;
+  if (totals.responses === 0) {
+    return [];
+  }
+  const lines = [
+    `  provider responses: ${totals.responses} (${totals.reported} reported, ${totals.unreported} unreported)`,
+  ];
+  const tokenParts: string[] = [];
+  const tokenField = (label: string, reports: number, value: number): void => {
+    if (reports > 0) {
+      tokenParts.push(`${label} ${value}`);
+    }
+  };
+  tokenField("input", totals.tokenReports.input, totals.inputTokens);
+  tokenField("output", totals.tokenReports.output, totals.outputTokens);
+  tokenField("cache read", totals.tokenReports.cacheRead, totals.cacheReadTokens);
+  tokenField("cache write", totals.tokenReports.cacheWrite, totals.cacheWriteTokens);
+  tokenField("cache write 1h", totals.tokenReports.cacheWrite1h, totals.cacheWrite1hTokens);
+  tokenField("reasoning", totals.tokenReports.reasoning, totals.reasoningTokens);
+  tokenField("total", totals.tokenReports.totalTokens, totals.totalTokens);
+  if (tokenParts.length > 0) {
+    lines.push(`  provider tokens: ${tokenParts.join(", ")}`);
+  }
+  for (const source of ["provider-reported", "catalog-estimated"] as const) {
+    const bucket = totals.cost[source];
+    if (bucket.totalsReported > 0) {
+      lines.push(
+        `  provider cost (${source}): ${formatUsd(bucket.totalUsd)} over ${bucket.totalsReported} response(s)`,
+      );
+    }
+  }
+  if (totals.cost.unknown.responses > 0) {
+    lines.push(`  provider cost: unknown for ${totals.cost.unknown.responses} response(s)`);
+  }
+  lines.push(
+    totals.ttft.count > 0
+      ? `  ttft: avg ${Math.round(totals.ttft.totalMs / totals.ttft.count)} ms over ${totals.ttft.count} response(s), max ${totals.ttft.maxMs} ms`
+      : `  ttft: unreported for ${totals.responses} response(s)`,
+  );
+  if (totals.turnDuration.count > 0) {
+    lines.push(
+      `  turn duration: avg ${Math.round(totals.turnDuration.totalMs / totals.turnDuration.count)} ms over ${totals.turnDuration.count} response(s), max ${totals.turnDuration.maxMs} ms`,
+    );
+  }
+  if (summary.bytes > 0) {
+    lines.push(`  token estimate: ${summary.estimatedTokens} (bytes/4, not billing)`);
+  }
+  return lines;
+}
+
 /**
  * This session's local counts, aggregated by the one summary the telemetry module owns: events,
  * direct calls, backend calls and bytes overall, then calls and bytes per tool and backend name.
@@ -369,6 +430,7 @@ function telemetryLines(
     parts.push(`not retained: ${omitted}`);
   }
   const lines = [`telemetry: on (${parts.join(", ")})`];
+  lines.push(...providerTelemetryLines(summary));
   for (const [name, counters] of sortedEntries(summary.tools)) {
     lines.push(`  ${name}: calls: ${counters.calls}, bytes: ${counters.bytes}`);
   }
