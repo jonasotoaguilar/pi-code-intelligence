@@ -26,7 +26,7 @@ import {
 } from "../../../../lib/pi/compat/session.ts";
 import { resolveModelProfile } from "../../../../lib/policy/models.ts";
 import { resolveRole } from "../../../../lib/policy/roles.ts";
-import { estimateTokens } from "../../../../lib/telemetry/redaction.ts";
+import { estimateTokens, sanitizeProviderUsage } from "../../../../lib/telemetry/redaction.ts";
 import {
   detectHostCapabilities,
   HOST_CAPABILITIES,
@@ -1191,4 +1191,115 @@ test("the doctor command reports the seam's carrier state from the live runtime"
 
   await handler(DOCTOR_ARGUMENT, ctx);
   assert.match(messages[0] ?? "", /^loadout descriptions: inert \(the host's tool selection does not admit surface_descriptions; /m);
+});
+
+function responseEvent(overrides: Record<string, unknown> = {}): never {
+  return {
+    schemaVersion: 1,
+    runId: "session-wiring",
+    sessionId: "session-wiring",
+    callId: "response-1",
+    nested: false,
+    operation: "provider-response",
+    outcome: "ok",
+    durationMs: 900,
+    outputBytes: 0,
+    tokenEstimate: estimateTokens(0),
+    recordedAt: "2026-01-01T00:00:00.000Z",
+    fallbacks: [],
+    limitations: [],
+    ...overrides,
+  } as never;
+}
+
+test("doctor reports provider tokens, cost sources and TTFT only for observed responses", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: {
+      events: [
+        telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
+        responseEvent({
+          callId: "response-1",
+          ttftMs: 250,
+          turnDurationMs: 900,
+          providerUsage: sanitizeProviderUsage({
+            input: 120, output: 45, cacheRead: 30, cacheWrite: 10, reasoning: 12, totalTokens: 205,
+            cost: { total: 0.0046, totalFromProvider: true },
+          }),
+        }),
+        responseEvent({
+          callId: "response-2",
+          outcome: "partial",
+          limitations: ["provider-usage-unreported", "ttft-unreported"],
+        }),
+      ],
+    },
+  });
+
+  assert.match(report, /^  provider responses: 2 \(1 reported, 1 unreported\)$/m);
+  assert.match(report, /^  provider tokens: input 120, output 45, cache read 30, cache write 10, reasoning 12, total 205$/m);
+  assert.match(report, /^  provider cost \(provider-reported\): \$0\.0046 over 1 response\(s\)$/m);
+  assert.match(report, /^  provider cost: unknown for 1 response\(s\)$/m);
+  assert.match(report, /^  ttft: avg 250 ms over 1 response\(s\), max 250 ms$/m);
+  assert.match(report, /^  turn duration: avg 900 ms over 1 response\(s\), max 900 ms$/m);
+  assert.match(report, /^  token estimate: 100 \(bytes\/4, not billing\)$/m);
+});
+
+test("doctor keeps estimated catalog cost distinct from provider-reported and bytes/4", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: {
+      events: [
+        responseEvent({
+          callId: "response-1",
+          providerUsage: sanitizeProviderUsage({
+            input: 10, output: 5, totalTokens: 15, cost: { total: 0.0003 },
+          }),
+        }),
+      ],
+    },
+  });
+  assert.match(report, /^  provider cost \(catalog-estimated\): \$0\.0003 over 1 response\(s\)$/m);
+  assert.doesNotMatch(report, /provider cost \(provider-reported\)/);
+  assert.match(report, /^  ttft: unreported for 1 response\(s\)$/m);
+});
+
+test("doctor counts a component-only cost with no usable total as unknown cost", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: {
+      events: [
+        responseEvent({
+          callId: "response-1",
+          providerUsage: sanitizeProviderUsage({
+            input: 9, cost: { input: 0.001, total: Number.NaN, totalFromProvider: true },
+          }),
+        }),
+      ],
+    },
+  });
+  assert.match(report, /^  provider cost: unknown for 1 response\(s\)$/m);
+  assert.doesNotMatch(report, /provider cost \(catalog-estimated\)/);
+  assert.doesNotMatch(report, /provider cost \(provider-reported\)/);
+});
+
+test("doctor shows no provider block when no response was recorded", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: { events: [telemetryEvent({ callId: "explore-1", outputBytes: 400 })] },
+  });
+  assert.doesNotMatch(report, /provider responses:/);
+  assert.doesNotMatch(report, /ttft:/);
 });

@@ -74,7 +74,12 @@ import { registerRecallTool } from "./tools/recall.ts";
 import { createRewriteTool } from "./tools/rewrite-tool.ts";
 import { REWRITE_TOOL_NAME } from "./tools/rewrite.ts";
 import { registerTestEvidenceTool } from "./tools/test-evidence.ts";
-import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
+import {
+  createTelemetryRecorder,
+  type TelemetryRecorder,
+  type TelemetrySpan,
+} from "../telemetry/recorder.ts";
+import { sanitizeProviderUsage } from "../telemetry/redaction.ts";
 import {
   createMemoryTelemetrySink,
   createRepositoryTelemetrySink,
@@ -112,6 +117,8 @@ export interface RegisterOptions {
   codegraphKeeperSpawner?: CodegraphProxySpawner;
   /** Test seam: the CodeGraph binary the keeper proxies spawn. */
   codegraphBinary?: string;
+  /** Test seam: clock for the session recorder and response timing; defaults to `Date.now`. */
+  now?: () => number;
 }
 
 interface SessionState {
@@ -421,7 +428,11 @@ function textualProviders(config: Config): TextSearchProvider | undefined {
  * opened for measurement never captures output. A store that cannot open is reported, not retried,
  * and leaves every tool result untouched.
  */
-async function openSession(ctx: SessionContextLike, agentDir: string): Promise<SessionState> {
+async function openSession(
+  ctx: SessionContextLike,
+  agentDir: string,
+  now?: () => number,
+): Promise<SessionState> {
   const trusted = projectTrusted(ctx);
   const loaded = loadConfig({ agentDir, cwd: ctx.cwd, projectTrusted: trusted });
   const state: SessionState = {
@@ -441,6 +452,30 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
   }
   const telemetryRequested = loaded.config.telemetry.enabled && emitsEvents(loaded.config);
   if (!loaded.config.features.recall && !telemetryRequested) {
+    if (loaded.config.telemetry.enabled) {
+      // Response telemetry needs no store: with telemetry on but no emitting tool arm, the
+      // session recorder retains events in memory only (bounded), so `doctor` can report this
+      // session's provider responses without opening a database nobody asked a tool to use.
+      const measurements = createMemoryTelemetrySink({ max: DOCTOR_METRICS_MAX_EVENTS });
+      state.measurements = measurements;
+      const memorySessionId = sessionIdOf(ctx);
+      state.telemetry = createTelemetryRecorder({
+        sink: {
+          write: (event): void => {
+            if (!state.released) {
+              measurements.write(event);
+            }
+          },
+        },
+        enabled: true,
+        includeSource: loaded.config.telemetry.includeSource,
+        includePrompts: loaded.config.telemetry.includePrompts,
+        runId: memorySessionId,
+        sessionId: memorySessionId,
+        workspaceRoot: ctx.cwd,
+        ...(now === undefined ? {} : { now }),
+      });
+    }
     return state;
   }
 
@@ -471,6 +506,7 @@ async function openSession(ctx: SessionContextLike, agentDir: string): Promise<S
       ctx.cwd,
       () => state.released === true,
       state.measurements,
+      now,
     );
   }
   return state;
@@ -491,6 +527,7 @@ function openTelemetry(
   cwd: string,
   released: () => boolean,
   measurements: MemoryTelemetrySink,
+  now?: () => number,
 ): TelemetryRecorder {
   const sink = createRepositoryTelemetrySink(runtime.storage.telemetry, {
     scope: { workspaceId: runtime.scope.workspaceId, sessionId: runtime.scope.sessionId },
@@ -512,6 +549,7 @@ function openTelemetry(
     runId: sessionId,
     sessionId,
     workspaceRoot: cwd,
+    ...(now === undefined ? {} : { now }),
   });
 }
 
@@ -771,6 +809,271 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     const fields = event as { toolCallId?: unknown; parentToolCallId?: unknown } | undefined;
     if (typeof fields?.toolCallId === "string" && typeof fields?.parentToolCallId === "string") {
       nestedToolCallIds.delete(fields.toolCallId);
+    }
+    return undefined;
+  });
+  /**
+   * Provider-response probe (local telemetry): pinned Pi 1.10 streams assistant responses as
+   * `turn_start` -> `message_start` -> `message_update`* -> `message_end`, and the final
+   * message carries `usage` (tokens, catalog/provider cost) plus its request `timestamp`.
+   * The probe reads only those numbers and timestamps: never content, tool arguments or error
+   * text, and it makes no provider or network call of its own. One response records exactly
+   * once at `message_end`; a response whose start was never observed records nothing, and a
+   * session swap, tree navigation or shutdown abandons the unfinished probe silently.
+   */
+  /**
+   * Whether one partial content block already carries actual content — non-empty text or
+   * thinking, or a tool call with an id, name or argument keys. Only shapes and lengths are
+   * inspected; no argument or text value is ever read into a record.
+   */
+  const blockHasActualContent = (block: unknown): boolean => {
+    if (typeof block !== "object" || block === null || Array.isArray(block)) {
+      return false;
+    }
+    const fields = block as Record<string, unknown>;
+    const nonEmpty = (value: unknown): boolean => typeof value === "string" && value.length > 0;
+    switch (fields["type"]) {
+      case "text":
+        return nonEmpty(fields["text"]);
+      case "thinking":
+        return nonEmpty(fields["thinking"]) || nonEmpty(fields["text"]);
+      case "toolCall": {
+        if (nonEmpty(fields["id"]) || nonEmpty(fields["name"])) {
+          return true;
+        }
+        const args = fields["arguments"];
+        return (
+          typeof args === "object" &&
+          args !== null &&
+          !Array.isArray(args) &&
+          Object.keys(args).length > 0
+        );
+      }
+      default:
+        return false;
+    }
+  };
+  /**
+   * Whether a streamed update carries actual first content. A non-empty delta, a non-empty
+   * completed text/thinking block, or a completed tool call marks TTFT — as does a `*_start`
+   * whose partial already carries a populated block (some providers deliver the tool call at
+   * start). An empty block start (the pinned shape, and the aborted-empty case) never does,
+   * and neither do `start`, `done` or `error` updates.
+   */
+  const hasFirstContent = (
+    update:
+      | {
+          type?: unknown;
+          delta?: unknown;
+          content?: unknown;
+          toolCall?: unknown;
+          partial?: unknown;
+          contentIndex?: unknown;
+        }
+      | undefined,
+  ): boolean => {
+    switch (update?.type) {
+      case "text_delta":
+      case "thinking_delta":
+      case "toolcall_delta":
+        return typeof update.delta === "string" && update.delta.length > 0;
+      case "text_end":
+      case "thinking_end":
+        return typeof update.content === "string" && update.content.length > 0;
+      case "toolcall_end":
+        return typeof update.toolCall === "object" && update.toolCall !== null;
+      case "text_start":
+      case "thinking_start":
+      case "toolcall_start": {
+        const partial =
+          typeof update.partial === "object" && update.partial !== null
+            ? (update.partial as { content?: unknown })
+            : undefined;
+        const blocks = Array.isArray(partial?.content) ? partial.content : [];
+        const index =
+          typeof update.contentIndex === "number" &&
+          Number.isInteger(update.contentIndex) &&
+          update.contentIndex >= 0
+            ? update.contentIndex
+            : undefined;
+        const candidates =
+          index !== undefined && blocks[index] !== undefined ? [blocks[index]] : blocks;
+        return candidates.some(blockHasActualContent);
+      }
+      default:
+        return false;
+    }
+  };
+  interface ResponseProbe {
+    recorder: TelemetryRecorder;
+    span: TelemetrySpan;
+    startedAtMs: number;
+    turnStartedAtMs?: number;
+    firstTokenAtMs?: number;
+  }
+  let responseSequence = 0;
+  let pendingTurnStartedAtMs: number | undefined;
+  let activeResponse: ResponseProbe | undefined;
+  const finiteMs = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const responseRecorder = (): TelemetryRecorder | undefined => {
+    const state = box.state;
+    if (state.config.telemetry.enabled !== true || state.released === true) {
+      return undefined;
+    }
+    return state.telemetry?.enabled === true ? state.telemetry : undefined;
+  };
+  const resetResponseProbe = (): void => {
+    pendingTurnStartedAtMs = undefined;
+    activeResponse?.span.discard();
+    activeResponse = undefined;
+  };
+  const responseMessageOf = (event: unknown): { role?: unknown; timestamp?: unknown; usage?: unknown; stopReason?: unknown } | undefined => {
+    const message = (event as { message?: unknown } | undefined)?.message;
+    return typeof message === "object" && message !== null
+      ? (message as { role?: unknown; timestamp?: unknown; usage?: unknown; stopReason?: unknown })
+      : undefined;
+  };
+  pi.on("turn_start", (event: unknown) => {
+    try {
+      const recorder = responseRecorder();
+      if (recorder === undefined) {
+        resetResponseProbe();
+        return undefined;
+      }
+      if (activeResponse !== undefined) {
+        activeResponse.span.discard();
+        activeResponse = undefined;
+      }
+      pendingTurnStartedAtMs =
+        finiteMs((event as { timestamp?: unknown } | undefined)?.timestamp) ?? recorder.now();
+    } catch {
+      // A probe that cannot read its own event never reaches the host's stream.
+    }
+    return undefined;
+  });
+  pi.on("message_start", (event: unknown) => {
+    try {
+      const message = responseMessageOf(event);
+      if (message?.role !== "assistant") {
+        return undefined;
+      }
+      const recorder = responseRecorder();
+      if (recorder === undefined) {
+        resetResponseProbe();
+        return undefined;
+      }
+      activeResponse?.span.discard();
+      const span = recorder.begin({
+        operation: "provider-response",
+        callId: `response-${String(++responseSequence)}`,
+      });
+      activeResponse = span.recording
+        ? {
+            recorder,
+            span,
+            startedAtMs: finiteMs(message.timestamp) ?? recorder.now(),
+            turnStartedAtMs: pendingTurnStartedAtMs,
+          }
+        : undefined;
+    } catch {
+      activeResponse = undefined;
+    }
+    return undefined;
+  });
+  pi.on("message_update", (event: unknown) => {
+    try {
+      const probe = activeResponse;
+      if (probe === undefined || probe.firstTokenAtMs !== undefined) {
+        return undefined;
+      }
+      if (responseMessageOf(event)?.role !== "assistant") {
+        return undefined;
+      }
+      const update = (event as {
+        assistantMessageEvent?: {
+          type?: unknown;
+          delta?: unknown;
+          content?: unknown;
+          toolCall?: unknown;
+          partial?: unknown;
+          contentIndex?: unknown;
+        };
+      } | undefined)?.assistantMessageEvent;
+      if (hasFirstContent(update)) {
+        probe.firstTokenAtMs = probe.recorder.now();
+      }
+    } catch {
+      // Timing is best-effort; the stream itself is never ours to disturb.
+    }
+    return undefined;
+  });
+  pi.on("message_end", (event: unknown) => {
+    try {
+      const probe = activeResponse;
+      if (probe === undefined) {
+        return undefined;
+      }
+      activeResponse = undefined;
+      pendingTurnStartedAtMs = undefined;
+      const message = responseMessageOf(event);
+      if (message?.role !== "assistant" || box.state.telemetry !== probe.recorder) {
+        probe.span.discard();
+        return undefined;
+      }
+      const usage = sanitizeProviderUsage(message.usage);
+      const basisMs = probe.turnStartedAtMs ?? probe.startedAtMs;
+      const ttftMs =
+        probe.firstTokenAtMs === undefined
+          ? undefined
+          : Math.max(0, Math.floor(probe.firstTokenAtMs - basisMs));
+      const turnDurationMs =
+        probe.turnStartedAtMs === undefined
+          ? undefined
+          : Math.max(0, Math.floor(probe.recorder.now() - probe.turnStartedAtMs));
+      let outcome: "ok" | "partial" | "error";
+      let outcomeLimitations: string[];
+      switch (message.stopReason) {
+        case "stop":
+        case "toolUse":
+          outcome = "ok";
+          outcomeLimitations = [];
+          break;
+        case "length":
+          outcome = "partial";
+          outcomeLimitations = ["response-length-limit"];
+          break;
+        case "aborted":
+          outcome = "partial";
+          outcomeLimitations = ["response-aborted"];
+          break;
+        case "error":
+          outcome = "error";
+          outcomeLimitations = ["provider-error"];
+          break;
+        default:
+          outcome = "partial";
+          outcomeLimitations = ["response-incomplete"];
+      }
+      probe.span.end({
+        outcome,
+        limitations: [
+          ...outcomeLimitations,
+          ...(usage === undefined
+            ? ["provider-usage-unreported"]
+            : usage.costSource === "unknown"
+              ? ["provider-cost-unreported"]
+              : []),
+          ...(ttftMs === undefined ? ["ttft-unreported"] : []),
+        ],
+        // The recorder sanitizes once, from the pinned host fields; `usage` above is only
+        // the limitation check, and re-recording it would drop `totalFromProvider`.
+        providerUsage: message.usage,
+        ttftMs,
+        turnDurationMs,
+      });
+    } catch {
+      activeResponse = undefined;
     }
     return undefined;
   });
@@ -1142,16 +1445,19 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     deliveredFunctions.clearAll();
     readSnapshots.clearAll();
     retryNudge.reset();
+    resetResponseProbe();
   });
 
   // A pending rewrite plan belongs to the transcript position that issued it: navigating the
   // tree abandons it, exactly like a session start or shutdown below.
   pi.on("session_tree", () => {
     rewriteTool.clearPendingPlan();
+    resetResponseProbe();
   });
 
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
+      resetResponseProbe();
       bashResult?.resetGuidance();
       verificationNudge.reset();
       retryNudge.reset();
@@ -1162,7 +1468,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // A new session starts from no cached evidence, exactly as a fresh cache would.
       workspaceCache.invalidate();
       try {
-        box.state = await openSession(ctx as unknown as SessionContextLike, agentDir());
+        box.state = await openSession(ctx as unknown as SessionContextLike, agentDir(), options.now);
       } catch {
         // A session that cannot be prepared keeps native behavior: nothing is registered.
         box.state = idleState((ctx as unknown as SessionContextLike).cwd);
@@ -1325,6 +1631,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_shutdown", () =>
     serialized(async () => {
+      resetResponseProbe();
       readSnapshots.clearAll();
       rewriteTool.clearPendingPlan();
       retryNudge.reset();

@@ -605,6 +605,18 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   reasoning (a subset of output) and total, plus `usageSource`, `costSource` and `cacheHitRatio`
   (`cacheRead / (input + cacheRead + cacheWrite)` as reported; `undefined` when the denominator is
   zero);
+- `preMutation` (only when a mutation first succeeded): what the cell had spent before that
+  moment — `timeToFirstSuccessfulMutationMs` (prompt to the successful mutation's end),
+  `toolCallsBeforeMutation` (tool calls started before it, failed attempts included),
+  `sourceExposureBytes` (model-visible bytes of completed non-error, non-mutation tool results
+  shown before it), and `usage`/`usageSource`/`costSource` snapshotted at that call's start, so
+  post-mutation activity never enters it. A successful mutation is a non-error `edit`, `write`
+  or applied `rewrite` whose result does not report that nothing changed (batch, range, symbol
+  and `replace_all` edits are `edit`; a `rewrite` preview lands nothing and never counts). With
+  no successful mutation the field is absent rather than filled with whole-run totals, and
+  `timeToFirstEditMs` keeps its start-based meaning. Session stats still replace whole-run
+  usage only; the snapshot keeps its message-usage values and cost label
+  (`provider-billed` / `catalog-estimate` / `unreported`);
 - `resultTools`: one entry `{ tool, bytes, hash }` per finalized `tool_execution_end` record, in
   arrival order. `bytes` is the UTF-8 length of the result's model-visible text (its text content
   blocks joined in order) and `hash` is the first 16 lowercase hex characters of that text's
@@ -653,8 +665,18 @@ Per cell (`cells/<task>-arm-<arm>.json`) and in `aggregate.json`, following §12
   values are derived as above; an unfiltered incomplete run is counted as `unknown` rather than
   guessed.
 
+Cells also carry per-cell limits enforcement beyond turns and wall clock: an inactivity
+(stall) timeout beside them kills a host that produces no RPC record for the configured window
+and records the cell as `inactivity-timeout` with the stall named in `errors`. Every record
+resets the window. The default is 120 s (`DEFAULT_INACTIVITY_TIMEOUT_MS`); `--inactivity-timeout-ms
+<ms>` overrides it and only an explicit `0` disables the guard. An empty, non-integer or
+negative value is refused before anything launches.
+
 The T10 aggregates are carried in `report.json` (optional `arms[].testCommands` and
 `arms[].autoTest`, plus optional `pairedDifferences` keys `testCommandsTotal`,
+`preMutationTimeToFirstSuccessfulMutationMs`, `preMutationToolCalls`,
+`preMutationSourceExposureBytes`, `preMutationTokens` and `preMutationCostUsd` (present only when
+at least one cell in the pair carries `metrics.preMutation`),
 `testCommandsFull`, `testCommandsFiltered`, `testCommandsUnknown`, `testCommandTurns`,
 `testCommandWallMs`, `testCommandsAfterEdit`, `testCommandsSameTurnAfterEdit`,
 `repeatedTestCommands`, `autoTestHookRuns`, `autoTestRecycledTests`, `autoTestExecutedTests` and
@@ -705,7 +727,7 @@ the complete/incomplete pair counts. The report shape is:
   "schemaVersion": 1,
   "bootstrap": { "prng": "mulberry32", "seed": 20261212, "resamples": 2000, "confidence": 0.95, "cluster": "taskId" },
   "arms": [
-    { "armId": "A", "cells": 8, "outcomes": { "verified-pass": 6, "verified-fail": 1, "turn-limit": 1, "wall-clock-limit": 0, "aborted": 0, "error": 0 },
+    { "armId": "A", "cells": 8, "outcomes": { "verified-pass": 6, "verified-fail": 1, "turn-limit": 1, "wall-clock-limit": 0, "inactivity-timeout": 0, "aborted": 0, "error": 0 },
       "verifiedSuccesses": 6, "totalCostUsd": 0.012, "costPerVerifiedSuccessUsd": 0.002,
       "partialScore": { "cells": 8, "medianAll": 1, "failures": 2, "medianFailures": 0.75 } }
   ],
@@ -741,7 +763,7 @@ the complete/incomplete pair counts. The report shape is:
 ```
 
 - **Outcome buckets stay separate** per arm × task and arm × tier/front (`verified-pass`,
-  `verified-fail`, `turn-limit`, `wall-clock-limit`, `aborted`, `error`); an unclassified task uses
+  `verified-fail`, `turn-limit`, `wall-clock-limit`, `inactivity-timeout`, `aborted`, `error`); an unclassified task uses
   `unclassified/unclassified`.
 - **Pass statistics** use only `verified-pass` cells: median is the middle value (mean of the two
   middle values for an even count) and p95 is nearest-rank (`ceil(0.95 * n)`-th sorted value).

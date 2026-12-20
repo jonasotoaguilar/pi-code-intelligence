@@ -7,6 +7,7 @@ import {
   TOKEN_ESTIMATE_BYTES_PER_TOKEN,
   type TokenEstimate,
 } from "../../contracts/telemetry.ts";
+import type { ProviderUsage, ProviderUsageCost } from "./types.ts";
 
 /**
  * Redaction rules for local telemetry: only bounded, structural facts survive.
@@ -125,6 +126,86 @@ export function shapeCommand(command: string): CommandShape {
     redactedArgumentCount: args.filter(looksSecret).length,
     bytes: Buffer.byteLength(command, "utf8"),
   };
+}
+
+/** A finite, non-negative number floored to an integer, or undefined when the value is not one. */
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+/** A finite, non-negative dollar figure kept as reported, or undefined when it is not one. */
+function costValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Reduces a host `usage` object (pinned Pi 1.10 `Usage`) to the numbers it actually reported.
+ *
+ * Only allow-listed numeric fields survive; every other field (content, keys, notes) is dropped
+ * by construction. A field that is missing, negative or non-finite stays absent, and a usage
+ * with no readable token field at all is unreported (`undefined`), never a zeroed record.
+ * The cost source derives only from pinned fields and describes the total's provenance:
+ * `cost.totalFromProvider === true` with a usable total is `provider-reported`; a usable total
+ * without that flag is Pi's catalog-derived estimate (`catalog-estimated`); with no usable
+ * total — including component-only costs — the source is `unknown` and no total is attached.
+ * Surviving components are host-reported numbers kept as figures, never as a sourced total.
+ */
+export function sanitizeProviderUsage(value: unknown): ProviderUsage | undefined {
+  const usage = recordOf(value);
+  if (usage === undefined) {
+    return undefined;
+  }
+  const tokens = {
+    input: tokenCount(usage["input"]),
+    output: tokenCount(usage["output"]),
+    cacheRead: tokenCount(usage["cacheRead"]),
+    cacheWrite: tokenCount(usage["cacheWrite"]),
+    cacheWrite1h: tokenCount(usage["cacheWrite1h"]),
+    reasoning: tokenCount(usage["reasoning"]),
+    totalTokens: tokenCount(usage["totalTokens"]),
+  };
+  if (Object.values(tokens).every((field) => field === undefined)) {
+    return undefined;
+  }
+  const rawCost = recordOf(usage["cost"]);
+  const cost: ProviderUsageCost = {};
+  if (rawCost !== undefined) {
+    for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+      const parsed = costValue(rawCost[field]);
+      if (parsed !== undefined) {
+        cost[field] = parsed;
+      }
+    }
+  }
+  const hasCost = Object.keys(cost).length > 0;
+  const costSource =
+    cost.total === undefined
+      ? "unknown"
+      : rawCost?.["totalFromProvider"] === true
+        ? "provider-reported"
+        : "catalog-estimated";
+  return {
+    ...(tokens.input === undefined ? {} : { input: tokens.input }),
+    ...(tokens.output === undefined ? {} : { output: tokens.output }),
+    ...(tokens.cacheRead === undefined ? {} : { cacheRead: tokens.cacheRead }),
+    ...(tokens.cacheWrite === undefined ? {} : { cacheWrite: tokens.cacheWrite }),
+    ...(tokens.cacheWrite1h === undefined ? {} : { cacheWrite1h: tokens.cacheWrite1h }),
+    ...(tokens.reasoning === undefined ? {} : { reasoning: tokens.reasoning }),
+    ...(tokens.totalTokens === undefined ? {} : { totalTokens: tokens.totalTokens }),
+    ...(hasCost ? { cost } : {}),
+    costSource,
+  };
+}
+
+/** A duration in milliseconds worth recording: finite and non-negative, floored; else absent. */
+export function sanitizeDurationMs(value: unknown): number | undefined {
+  return tokenCount(value);
 }
 
 /** The usage proxy F05 reports: bytes/4, explicitly labeled an estimate and never billing. */

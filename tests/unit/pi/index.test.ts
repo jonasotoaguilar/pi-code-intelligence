@@ -1012,6 +1012,9 @@ describe("extension wiring", () => {
     assert.deepEqual([...second.handlers.keys()].sort(), [
       "context",
       "context_with_system",
+      "message_end",
+      "message_start",
+      "message_update",
       "session_compact",
       "session_shutdown",
       "session_start",
@@ -1019,6 +1022,7 @@ describe("extension wiring", () => {
       "tool_execution_end",
       "tool_execution_start",
       "tool_result",
+      "turn_start",
     ]);
     assert.deepEqual(second.tools, []);
     assert.equal(hostReads, 0);
@@ -1914,6 +1918,198 @@ describe("extension wiring", () => {
     assert.match(report, /^  bash-shaping: calls: 1, bytes: 6$/m);
   });
 
+  test("provider responses record real usage and TTFT once, with no content in doctor or rows", async () => {
+    const probe = await responseHarness({ features: { outputShaping: true } });
+    const { host, ctx, notifications, agentDir, setNow } = probe;
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    await emit(host, "turn_start", { type: "turn_start", turnIndex: 0, timestamp: 1_000_000 }, ctx);
+    setNow(1_000_100);
+    await emit(host, "message_start", {
+      type: "message_start",
+      message: assistantMessage({ timestamp: 1_000_100, content: [{ type: "text", text: "SECRET-COMPLETION" }] }),
+    }, ctx);
+    setNow(1_000_200);
+    await emit(host, "message_update", {
+      type: "message_update",
+      message: assistantMessage({ timestamp: 1_000_100 }),
+      assistantMessageEvent: { type: "start", partial: assistantMessage({ timestamp: 1_000_100 }) },
+    }, ctx);
+    setNow(1_000_350);
+    await emit(host, "message_update", {
+      type: "message_update",
+      message: assistantMessage({ timestamp: 1_000_100 }),
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "SECRET-COMPLETION", partial: assistantMessage({ timestamp: 1_000_100 }) },
+    }, ctx);
+    setNow(1_000_900);
+    const end = {
+      type: "message_end",
+      message: assistantMessage({
+        timestamp: 1_000_100,
+        stopReason: "stop",
+        usage: {
+          input: 120, output: 45, cacheRead: 30, cacheWrite: 10, totalTokens: 205,
+          cost: { input: 0.001, output: 0.003, cacheRead: 0.0004, cacheWrite: 0.0002, total: 0.0046, totalFromProvider: true },
+        },
+      }),
+    };
+    await emit(host, "message_end", end, ctx);
+    await emit(host, "message_end", end, ctx);
+
+    await emitCommand(host, ctx);
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^  provider responses: 1 \(1 reported, 0 unreported\)$/m);
+    assert.match(report, /^  provider tokens: input 120, output 45, cache read 30, cache write 10, total 205$/m);
+    assert.match(report, /^  provider cost \(provider-reported\): \$0\.0046 over 1 response\(s\)$/m);
+    assert.match(report, /^  ttft: avg 350 ms over 1 response\(s\), max 350 ms$/m);
+    assert.match(report, /^  turn duration: avg 900 ms over 1 response\(s\), max 900 ms$/m);
+    assert.equal(report.includes("SECRET-COMPLETION"), false);
+
+    const rows = telemetryRows(agentDir);
+    assert.equal(rows.some((row) => row.event === "provider-response.tokens.input" && row.event_count === 120), true, JSON.stringify(rows));
+    assert.equal(rows.some((row) => row.event === "provider-response.cost.provider-reported"), true, JSON.stringify(rows));
+    assert.equal(JSON.stringify(rows).includes("SECRET-COMPLETION"), false);
+  });
+
+  test("an aborted response without usage is recorded once as unreported, never with invented numbers", async () => {
+    const probe = await responseHarness({ features: { outputShaping: true } });
+    const { host, ctx, notifications, setNow } = probe;
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "turn_start", { type: "turn_start", turnIndex: 0, timestamp: 2_000_000 }, ctx);
+    setNow(2_000_100);
+    await emit(host, "message_start", { type: "message_start", message: assistantMessage({ timestamp: 2_000_100 }) }, ctx);
+    setNow(2_000_400);
+    await emit(host, "message_end", {
+      type: "message_end",
+      message: assistantMessage({ timestamp: 2_000_100, stopReason: "aborted", usage: undefined }),
+    }, ctx);
+
+    await emitCommand(host, ctx);
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^  provider responses: 1 \(0 reported, 1 unreported\)$/m);
+    assert.match(report, /^  provider cost: unknown for 1 response\(s\)$/m);
+    assert.match(report, /^  ttft: unreported for 1 response\(s\)$/m);
+    assert.doesNotMatch(report, /provider tokens:/);
+    assert.doesNotMatch(report, /provider-reported/);
+  });
+
+  test("provider responses are measured in memory when every tool arm is off but telemetry is on", async () => {
+    const probe = await responseHarness({ features: {} });
+    const { host, ctx, notifications, agentDir, setNow } = probe;
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "turn_start", { type: "turn_start", turnIndex: 0, timestamp: 3_000_000 }, ctx);
+    setNow(3_000_050);
+    await emit(host, "message_start", { type: "message_start", message: assistantMessage({ timestamp: 3_000_050 }) }, ctx);
+    setNow(3_000_150);
+    await emit(host, "message_update", {
+      type: "message_update",
+      message: assistantMessage({ timestamp: 3_000_050 }),
+      assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "{\"command\":\"ls\"}", partial: assistantMessage({ timestamp: 3_000_050 }) },
+    }, ctx);
+    setNow(3_000_500);
+    await emit(host, "message_end", {
+      type: "message_end",
+      message: assistantMessage({
+        timestamp: 3_000_050,
+        stopReason: "toolUse",
+        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      }),
+    }, ctx);
+
+    assert.equal(await exists(storeRoot(agentDir)), false, "no store opens for response measurement alone");
+    await emitCommand(host, ctx);
+    const report = notifications.at(-1) ?? "";
+    assert.match(report, /^  provider responses: 1 \(1 reported, 0 unreported\)$/m);
+    assert.match(report, /^  ttft: avg 150 ms over 1 response\(s\), max 150 ms$/m);
+  });
+
+  test("an empty text block followed by abort does not report TTFT", async () => {
+    const { host, ctx, notifications, setNow } = await responseHarness({});
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    try {
+      const message = assistantMessage({ timestamp: 1_000_000, usage: undefined });
+      await emit(host, "message_start", { type: "message_start", message }, ctx);
+      setNow(1_000_050);
+      const partial = { ...message, content: [{ type: "text", text: "" }] };
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "text_start", contentIndex: 0, partial },
+      }, ctx);
+      setNow(1_000_100);
+      const end = { type: "message_end", message: { ...partial, stopReason: "aborted" } };
+      await emit(host, "message_end", end, ctx);
+      await emit(host, "message_end", end, ctx);
+      await emitCommand(host, ctx);
+      const report = notifications.at(-1) ?? "";
+      assert.match(report, /provider responses: 1 \(0 reported, 1 unreported\)/);
+      assert.doesNotMatch(report, /ttft: avg|turn duration:/);
+    } finally {
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+    }
+  });
+
+  test("a populated toolcall_start has actual tool content before a later toolcall_end", async () => {
+    const { host, ctx, notifications, setNow } = await responseHarness({});
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    try {
+      const message = assistantMessage({ timestamp: 1_000_000 });
+      await emit(host, "message_start", { type: "message_start", message }, ctx);
+      setNow(1_000_050);
+      const toolCall = { type: "toolCall", id: "call-fixture", name: "read", arguments: { path: "fixture.txt" } };
+      const partial = { ...message, content: [toolCall] };
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial },
+      }, ctx);
+      setNow(1_000_100);
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial, toolCall },
+      }, ctx);
+      setNow(1_000_150);
+      await emit(host, "message_end", {
+        type: "message_end",
+        message: assistantMessage({ timestamp: 1_000_000, stopReason: "toolUse" }),
+      }, ctx);
+      await emitCommand(host, ctx);
+      assert.match(notifications.at(-1) ?? "", /ttft: avg 50 ms over 1 response\(s\), max 50 ms/);
+    } finally {
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+    }
+  });
+
+  test("telemetry off records no provider response and no rows", async () => {
+    const probe = await responseHarness({ features: { recall: true, outputShaping: true }, telemetry: { enabled: false } });
+    const { host, ctx, notifications, agentDir } = probe;
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "turn_start", { type: "turn_start", turnIndex: 0, timestamp: 4_000_000 }, ctx);
+    await emit(host, "message_start", { type: "message_start", message: assistantMessage({ timestamp: 4_000_000 }) }, ctx);
+    await emit(host, "message_end", {
+      type: "message_end",
+      message: assistantMessage({ timestamp: 4_000_000, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0.001, totalFromProvider: true } } }),
+    }, ctx);
+
+    assert.deepEqual(telemetryRows(agentDir), []);
+    await emitCommand(host, ctx);
+    assert.match(notifications.at(-1) ?? "", /^telemetry: off/m);
+  });
+
+  test("session tree navigation abandons an unfinished response probe", async () => {
+    const probe = await responseHarness({ features: { outputShaping: true } });
+    const { host, ctx, notifications } = probe;
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "turn_start", { type: "turn_start", turnIndex: 0, timestamp: 5_000_000 }, ctx);
+    await emit(host, "message_start", { type: "message_start", message: assistantMessage({ timestamp: 5_000_000 }) }, ctx);
+    await emit(host, "session_tree", { type: "session_tree", newLeafId: "leaf-2", oldLeafId: "leaf-1" }, ctx);
+    await emit(host, "message_end", {
+      type: "message_end",
+      message: assistantMessage({ timestamp: 5_000_000, stopReason: "stop", usage: { input: 9, output: 9, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: { total: 0.01 } } }),
+    }, ctx);
+
+    await emitCommand(host, ctx);
+    assert.doesNotMatch(notifications.at(-1) ?? "", /provider responses:/);
+  });
+
   test("cleanup deletes this package's stale temporary files and reports the count", async () => {
     const { agentDir, host, ctx, notifications } = await harness();
     await enableGateArms(agentDir);
@@ -2048,6 +2244,71 @@ exit 1
     }
   });
 });
+
+interface ResponseHarness extends Harness {
+  setNow(value: number): void;
+}
+
+/** A pinned-shape assistant message, as Pi 1.10 delivers it on message_* events. */
+function assistantMessage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    role: "assistant",
+    content: [],
+    api: "example-api",
+    provider: "example",
+    model: "model-default",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "pending",
+    timestamp: 1_000_000,
+    ...overrides,
+  };
+}
+
+/** Registration with a controllable clock, for exact TTFT/turn-duration probes. */
+async function responseHarness(layer: unknown): Promise<ResponseHarness> {
+  const root = await mkdtemp(join(tmpdir(), "pi-ci-response-"));
+  roots.push(root);
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "project");
+  await mkdir(cwd, { recursive: true });
+  const host = createFakeHost();
+  (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "bash"];
+  const notifications: string[] = [];
+  let nowMs = 1_000_000;
+  const previousEnv = new Map<string, string | undefined>();
+  for (const name of ["PI_PROGRAM_STATUS_APP", "GENTLE_PI_QUIET_TOOLS"]) previousEnv.set(name, process.env[name]);
+  delete process.env["PI_PROGRAM_STATUS_APP"];
+  process.env["GENTLE_PI_QUIET_TOOLS"] = "0";
+  try {
+    registerCodeIntelligence(host.pi as never, {
+      agentDir: () => agentDir,
+      now: () => nowMs,
+    });
+  } finally {
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+  await configure(agentDir, layer);
+  return {
+    agentDir,
+    cwd,
+    host,
+    notifications,
+    diagnostics: [],
+    setNow: (value: number) => {
+      nowMs = value;
+    },
+    ctx: {
+      cwd,
+      model: { provider: "example", id: "model-default" },
+      sessionManager: { getSessionId: () => "session-wiring", getLeafId: () => "leaf-1" },
+      isProjectTrusted: () => false,
+      ui: { notify: (message: string) => notifications.push(message) },
+    },
+  };
+}
 
 async function emitCommand(host: Harness["host"], ctx: Record<string, unknown>): Promise<void> {
   const handler = host.commandHandlers.get("code-intelligence");

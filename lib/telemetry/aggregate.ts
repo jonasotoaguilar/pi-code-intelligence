@@ -6,6 +6,49 @@ import {
   type TelemetryRunSummary,
 } from "../../contracts/telemetry.ts";
 import { estimateTokens } from "./redaction.ts";
+import {
+  PROVIDER_COST_SOURCES,
+  TELEMETRY_RESPONSE_OPERATION,
+  type ProviderTelemetryTotals,
+  type TelemetryEventWithResponse,
+} from "./types.ts";
+
+/** The run summary plus the provider-response block `doctor` reports. */
+export type TelemetryRunSummaryWithResponses = TelemetryRunSummary & {
+  responses: ProviderTelemetryTotals;
+};
+
+function emptyProviderTotals(): ProviderTelemetryTotals {
+  return {
+    responses: 0,
+    reported: 0,
+    unreported: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheWrite1hTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    tokenReports: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0, totalTokens: 0 },
+    cost: {
+      "provider-reported": { responses: 0, totalsReported: 0, totalUsd: 0 },
+      "catalog-estimated": { responses: 0, totalsReported: 0, totalUsd: 0 },
+      unknown: { responses: 0, totalsReported: 0, totalUsd: 0 },
+    },
+    ttft: { count: 0, totalMs: 0, maxMs: 0 },
+    turnDuration: { count: 0, totalMs: 0, maxMs: 0 },
+  };
+}
+
+function sample(samples: { count: number; totalMs: number; maxMs: number }, value: number | undefined): void {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return;
+  }
+  samples.count += 1;
+  samples.totalMs += value;
+  samples.maxMs = Math.max(samples.maxMs, value);
+}
 
 /**
  * Pure aggregation of recorded events into the per-run summary the pilot runner reports.
@@ -36,12 +79,14 @@ function bump(record: Record<string, number>, key: string, by = 1): void {
   record[key] = (record[key] ?? 0) + by;
 }
 
-export function summarizeTelemetry(events: readonly TelemetryEvent[]): TelemetryRunSummary {
+export function summarizeTelemetry(
+  events: readonly (TelemetryEvent | TelemetryEventWithResponse)[],
+): TelemetryRunSummaryWithResponses {
   const runIds: string[] = [];
   const sessions: string[] = [];
   const tools: Record<string, TelemetryOperationCounters> = {};
   const backends: Record<string, TelemetryOperationCounters> = {};
-  const summary: TelemetryRunSummary = {
+  const summary: TelemetryRunSummaryWithResponses = {
     runIds,
     sessions,
     events: 0,
@@ -61,11 +106,18 @@ export function summarizeTelemetry(events: readonly TelemetryEvent[]): Telemetry
     shaping: {},
     recall: {},
     dropped: 0,
+    responses: emptyProviderTotals(),
   };
   const limitations = new Set<string>();
 
-  for (const event of events) {
-    if (event.operation === "telemetry") {
+  for (const rawEvent of events) {
+    const event = rawEvent as TelemetryEventWithResponse;
+    const isResponse =
+      event.operation === TELEMETRY_RESPONSE_OPERATION ||
+      event.providerUsage !== undefined ||
+      event.ttftMs !== undefined ||
+      event.turnDurationMs !== undefined;
+    if (event.operation === "telemetry" && !isResponse) {
       summary.dropped += event.dropped ?? 0;
       continue;
     }
@@ -86,6 +138,41 @@ export function summarizeTelemetry(events: readonly TelemetryEvent[]): Telemetry
     }
     if (event.recall !== undefined) {
       bump(summary.recall, event.recall);
+    }
+
+    if (isResponse) {
+      const totals = summary.responses;
+      const usage = event.providerUsage;
+      totals.responses += 1;
+      if (usage === undefined) {
+        totals.unreported += 1;
+        totals.cost.unknown.responses += 1;
+      } else {
+        totals.reported += 1;
+        const addToken = (field: keyof ProviderTelemetryTotals["tokenReports"], value: number | undefined, total: (value: number) => void): void => {
+          if (value !== undefined && Number.isFinite(value) && value >= 0) {
+            totals.tokenReports[field] += 1;
+            total(value);
+          }
+        };
+        addToken("input", usage.input, (v) => { totals.inputTokens += v; });
+        addToken("output", usage.output, (v) => { totals.outputTokens += v; });
+        addToken("cacheRead", usage.cacheRead, (v) => { totals.cacheReadTokens += v; });
+        addToken("cacheWrite", usage.cacheWrite, (v) => { totals.cacheWriteTokens += v; });
+        addToken("cacheWrite1h", usage.cacheWrite1h, (v) => { totals.cacheWrite1hTokens += v; });
+        addToken("reasoning", usage.reasoning, (v) => { totals.reasoningTokens += v; });
+        addToken("totalTokens", usage.totalTokens, (v) => { totals.totalTokens += v; });
+        const source = PROVIDER_COST_SOURCES.includes(usage.costSource) ? usage.costSource : "unknown";
+        const bucket = totals.cost[source];
+        bucket.responses += 1;
+        if (usage.cost?.total !== undefined && Number.isFinite(usage.cost.total) && usage.cost.total >= 0) {
+          bucket.totalsReported += 1;
+          bucket.totalUsd += usage.cost.total;
+        }
+      }
+      sample(totals.ttft, event.ttftMs);
+      sample(totals.turnDuration, event.turnDurationMs);
+      continue;
     }
 
     if (BACKEND_OPERATIONS.has(event.operation)) {
