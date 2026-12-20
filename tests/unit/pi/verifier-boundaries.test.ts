@@ -48,8 +48,7 @@ describe("independent guidance/read boundaries", () => {
     assert.equal(capturedBytes(over).byteLength, 0);
   });
 
-  test("annotation availability preserves published wording when all named tools exist or state is unknown", () => {
-    const all = new Set(["read", "grep", "search", "find", "ls", "explore"]);
+  test("annotation publishes the unconditional wording for every lane under the single base-surface design", () => {
     const pairs = [
       ["search", BASH_SEARCH_ALTERNATIVE],
       ["path-search", BASH_PATH_SEARCH_ALTERNATIVE],
@@ -57,27 +56,9 @@ describe("independent guidance/read boundaries", () => {
       ["ranged-read", BASH_RANGED_READ_ALTERNATIVE],
     ] as const;
     for (const [kind, expected] of pairs) {
-      for (const annotation of [
-        bashLiteralAnnotation({ kind, availableTools: all }),
-        bashLiteralAnnotation({ kind }),
-      ]) {
-        assert.ok(annotation !== undefined);
-        assert.ok(annotation.includes(expected), annotation);
-      }
-    }
-  });
-
-  test("annotation availability drops absent tool clauses with a tool-agnostic fallback", () => {
-    for (const [kind, absent] of [
-      ["search", ["grep", "search", "explore"]],
-      ["path-search", ["find", "ls", "explore"]],
-      ["read", ["read"]],
-      ["ranged-read", ["read"]],
-    ] as const) {
-      const text = bashLiteralAnnotation({ kind, availableTools: new Set(["edit", "bash"]) });
-      assert.ok(text !== undefined);
-      for (const word of absent) assert.equal(text.includes(`\`${word}\``), false, text);
-      assert.match(text, /structured/);
+      const annotation = bashLiteralAnnotation({ kind });
+      assert.ok(annotation !== undefined);
+      assert.ok(annotation.includes(expected), annotation);
     }
   });
 

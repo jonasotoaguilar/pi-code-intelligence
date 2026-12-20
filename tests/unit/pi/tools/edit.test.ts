@@ -719,6 +719,8 @@ describe("edit prompt metadata", () => {
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /replace_all/);
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /not python\/sed/);
     assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /every occurrence/);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /Use `write` for a new whole file or full replacement; use `edit` for targeted changes\./);
+    assert.match(EDIT_PROMPT_GUIDELINES[0] ?? "", /use `read` to re-read the file and retry fresh/);
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 
@@ -728,7 +730,7 @@ describe("edit prompt metadata", () => {
       "`edit({path,edits:[{oldText,newText}]})`",
       "`edit({files:[{path,edits:[…]}]})`",
       "Stale refusal (changed since read)",
-      "re-read the file and retry fresh",
+      "use `read` to re-read the file and retry fresh",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
@@ -1294,7 +1296,7 @@ describe("range replaces selected lines only, lexically", () => {
     );
     assert.equal(
       await rejection(tool, { path: "sample.txt", range: { startLine: 4, endLine: 4 }, newText: "x" }, root),
-      "edit: range 4-4 is out of range for sample.txt (3 line(s)); re-read the file and retry within 1..3; nothing was changed.",
+      "edit: range 4-4 is out of range for sample.txt (3 line(s)); use `read` to re-read the file and retry within 1..3; nothing was changed.",
     );
     assert.equal(writes, 0);
     assert.equal(bytesOf(root, "sample.txt").equals(before), true);
@@ -1407,7 +1409,7 @@ describe("range replaces selected lines only, lexically", () => {
     const tool = harness({ replaceAllFileIo: { readFile: async () => reads.shift() ?? Buffer.from("third\n", "utf8"), writeFile: async () => { writes += 1; } } });
     assert.equal(
       await rejection(tool, { path: "changed.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root),
-      "edit: range file changed after it was read in changed.txt; re-read the file and retry fresh; nothing was changed.",
+      "edit: range file changed after it was read in changed.txt; use `read` to re-read the file and retry fresh; nothing was changed.",
     );
     assert.equal(writes, 0);
     assert.equal(bytesOf(root, "changed.txt").equals(before), true);
@@ -1451,7 +1453,7 @@ describe("range replaces selected lines only, lexically", () => {
     write(root, "empty.txt", "");
     assert.equal(
       await rejection(harness(), { path: "empty.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root),
-      "edit: range 1-1 is out of range for empty.txt (0 line(s)); re-read the file (it has no lines to retry); nothing was changed.",
+      "edit: range 1-1 is out of range for empty.txt (0 line(s)); use `read` to re-read the file (it has no lines to retry); nothing was changed.",
     );
   });
 
@@ -1556,12 +1558,12 @@ describe("symbol replaces the verified definition range only", () => {
     const before = bytesOf(root, "src/code.ts");
     assert.equal(
       await rejection(harness(), { path: "src/code.ts", symbol: "target", newText: "x" }, root),
-      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
     );
     const noProvider = harness({ resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }) });
     assert.equal(
       await rejection(noProvider, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
-      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
     );
     assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
   });
@@ -1576,7 +1578,7 @@ describe("symbol replaces the verified definition range only", () => {
     });
     assert.equal(
       await rejection(tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
-      'edit: symbol "target" cannot be resolved from src/code.ts: the host did not report a usable active tool set; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "target" cannot be resolved from src/code.ts: the host did not report a usable active tool set; use `read` with offset/limit or `search` for the identifier',
     );
     assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
   });
@@ -1588,15 +1590,15 @@ describe("symbol replaces the verified definition range only", () => {
     const absent = symbolGraph(root, {});
     assert.equal(
       await rejection(absent.tool, { path: "src/code.ts", symbol: "absent", newText: "x" }, root),
-      'edit: symbol "absent" was not found in src/code.ts; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "absent" was not found in src/code.ts; use `read` with offset/limit or `search` for the identifier',
     );
     const missing = symbolGraph(root, { open: { status: "missing", detail: "CodeGraph index is not initialized for /fixture" } });
     assert.equal(
       await rejection(missing.tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
-      'edit: symbol "target" cannot be resolved from src/code.ts: the structural provider not-initialized: CodeGraph index is not initialized for /fixture; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "target" cannot be resolved from src/code.ts: the structural provider not-initialized: CodeGraph index is not initialized for /fixture; use `read` with offset/limit or `search` for the identifier',
     );
     const unavailable = symbolGraph(root, { open: { status: "unavailable", detail: "backend unavailable" } });
-    assert.match(await rejection(unavailable.tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root), /^edit: symbol "target" cannot be resolved from src\/code\.ts: the structural provider unavailable: backend unavailable; read the file with plain offset\/limit or search for the identifier$/);
+    assert.match(await rejection(unavailable.tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root), /^edit: symbol "target" cannot be resolved from src\/code\.ts: the structural provider unavailable: backend unavailable; use `read` with offset\/limit or `search` for the identifier$/);
     assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
   });
 

@@ -8,15 +8,10 @@
  * telling the model to run `ls`, `grep` and `find` in a shell, and no loadout could rewrite it
  * ([ADR-0012](../../../docs/adrs/0012-same-name-replacement.md), T4's recorded correction).
  *
- * **The guidelines name the file tools, reversing L53 for measurement.** Rounds 1-3 kept the text
- * tool-free because another extension can narrow the active set at `session_start` or in its own
- * `before_agent_start`, and a loadout can hide a declaration, after this package has already said
- * what it says; a sentence about no particular tool cannot name one that is absent. Measured on
- * real repositories, the class-only wording did not move model behaviour: most tool calls stayed on
- * `bash`. This iteration therefore names `read`, `grep` and `edit` in the guidelines and keeps the
- * snippet tool-free. The cost is that the text can name a tool a narrowed session no longer
- * declares; this package still does not check the set or defend against another extension changing
- * it, and the named list is the measurement arm this reversal opens.
+ * **The guidelines name the file tools, reversing L53 for measurement.** Under the single
+ * base-surface design base tools are always declared, so the guidelines name `read`, `search` and
+ * `edit` directly; measured on real repositories, the earlier class-only wording did not move model
+ * behaviour: most tool calls stayed on `bash`. The snippet keeps naming only `bash`.
  *
  * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently,
  * and the host compares nothing against the tool it replaced. The host's own definition is spread, so
@@ -38,10 +33,11 @@
  * used at the root (T34/L46/L56), and `Type.Unsafe` keeps the optional marker out of the wire schema.
  *
  * The description keeps the host's words as an exact prefix and adds one owned purpose clause
- * (`BASH_PURPOSE_CLAUSE`, T8): the shell runs builds, tests, Git and programs, and available
- * file tools are preferred for files. The clause names no neighbouring tool, so it cannot point at one a narrowed
- * session hides, and living in the definition means a later hook that rewrites a declaration from
- * the initial definition — the host's own codemode hook does — cannot drop it. The seam's named
+ * (`BASH_PURPOSE_CLAUSE`, T8): the shell runs builds, tests, Git and programs, and `read`,
+ * `search` and `edit` are preferred for files. Under the single base-surface design the clause
+ * names those base tools unconditionally, and living in the definition means a later hook that
+ * rewrites a declaration from the initial definition — the host's own codemode hook does — cannot
+ * drop it. The seam's named
  * anti-pattern sentence (`BASH_DESCRIPTION_LINE`) is unchanged and still appended behind
  * `features.augmentation` for the arm-on and native-fallback cases; it is no longer the only
  * carrier of the boundary. (An earlier version kept the description wholly the host's so the arm
@@ -77,11 +73,11 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
- * T8: the generic purpose boundary carried by the owned `bash` definition itself. It names no
- * neighbouring tool, so it is correct in a session that declares none of them.
+ * T8: the generic purpose boundary carried by the owned `bash` definition itself. Under the
+ * single base-surface design it names the base file tools unconditionally.
  */
 export const BASH_PURPOSE_CLAUSE =
-  "Use bash for builds, tests, Git, programs; use available file tools.";
+  "Use bash for builds, tests, Git, programs; use `read`, `search` and `edit` for files.";
 
 /**
  * Three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
@@ -200,11 +196,11 @@ function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashTool
 /**
  * The same-name tool: the host's definition, its prompt metadata replaced by this package's text
  * (the snippet names only `bash`; the guidelines name `read`, `grep` and `edit`; the description
- * keeps the host's words and adds the tool-free purpose clause), and its `execute`
+ * keeps the host's words and adds the purpose clause naming `read`, `search` and `edit`), and its `execute`
  * replaced by a delegating wrapper that carries the session's shell settings.
  *
  * The metadata is a value, not a getter, because it does not depend on anything the host learns
- * later: the text is the same in every session, including a session that narrows its tool set.
+ * later: the text is the same in every session.
  */
 export function createBashReplacementTool(
   deps: BashReplacementDeps,

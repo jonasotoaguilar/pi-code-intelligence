@@ -92,10 +92,11 @@ export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files 
  * changed since it was read is answered by reading again, never by retrying the stale `oldText`.
  */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
+  "Use `write` for a new whole file or full replacement; use `edit` for targeted changes. " +
+    "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
     "For literal repeats use edit (not python/sed) with `replace_all:true` for every occurrence. " +
     "E.g. `edit({path,edits:[{oldText,newText}]})`, `edit({files:[{path,edits:[…]}]})`. " +
-    "Stale refusal (changed since read): re-read the file and retry fresh.",
+    "Stale refusal (changed since read): use `read` to re-read the file and retry fresh.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
@@ -217,8 +218,8 @@ export function editRangeFormUnknownFieldMessage(field: string): string {
 export function editRangeOutOfRangeMessage(path: string, startLine: number, endLine: number, totalLines: number): string {
   const retry =
     totalLines > 0
-      ? `re-read the file and retry within 1..${String(totalLines)}`
-      : "re-read the file (it has no lines to retry)";
+      ? `use \`read\` to re-read the file and retry within 1..${String(totalLines)}`
+      : "use `read` to re-read the file (it has no lines to retry)";
   return (
     `edit: range ${String(startLine)}-${String(endLine)} is out of range for ${path} ` +
     `(${String(totalLines)} line(s)); ${retry}; nothing was changed.`
@@ -230,7 +231,7 @@ export function editRangeInvalidUtf8Message(path: string): string {
 }
 
 export function editRangeChangedMessage(path: string): string {
-  return `edit: range file changed after it was read in ${path}; re-read the file and retry fresh; nothing was changed.`;
+  return `edit: range file changed after it was read in ${path}; use \`read\` to re-read the file and retry fresh; nothing was changed.`;
 }
 
 export function editRangeNoChangeMessage(path: string): string {

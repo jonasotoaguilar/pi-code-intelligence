@@ -251,12 +251,12 @@ describe("the declared surface is the host's own definition", () => {
     // transient line, so a later hook that rewrites a description from the initial definition
     // cannot drop it. The host's own words stay an exact prefix; the seam's sentence stays absent here.
     const expectedClause =
-      "Use bash for builds, tests, Git, programs; use available file tools.";
+      "Use bash for builds, tests, Git, programs; use `read`, `search` and `edit` for files.";
     assert.equal(BASH_PURPOSE_CLAUSE, expectedClause);
     assert.equal(tool.description, `${native.description} ${expectedClause}`);
     assert.ok(tool.description.startsWith(native.description), "the native description is an exact prefix");
     assert.equal(tool.description.includes(BASH_DESCRIPTION_LINE), false, "the seam's line is not baked into the definition");
-    assert.deepEqual(namedFileToolsIn(BASH_PURPOSE_CLAUSE), [], "the clause names no specific neighbouring tool");
+    assert.deepEqual(namedFileToolsIn(BASH_PURPOSE_CLAUSE).sort(), [...NAMED_FILE_TOOLS].sort(), "the clause names read, search and edit explicitly");
     assert.equal(tool.promptSnippet, BASH_PROMPT_SNIPPET);
     assert.deepEqual(tool.promptGuidelines, [...BASH_PROMPT_GUIDELINES]);
     // The host's own `<tools>` line is what this rests on being replaced.

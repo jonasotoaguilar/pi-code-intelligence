@@ -935,11 +935,11 @@ export type SymbolRangeOutcome =
 
 /**
  * The next step every symbol-resolution refusal carries (T3): the file can still be inspected
- * directly, or the identifier searched, without naming a tool the session may not have. Tool-
- * agnostic wording, so the same clause serves the `edit`-prefixed mirrors of these refusals.
+ * directly with `read`, or the identifier searched with `search`. The same clause serves the
+ * `edit`-prefixed mirrors of these refusals.
  */
 export const SYMBOL_RESOLUTION_NEXT_STEP =
-  "read the file with plain offset/limit or search for the identifier";
+  "use `read` with offset/limit or `search` for the identifier";
 
 /**
  * The pre-host-read half of symbol resolution, shared by `read` (`symbol`) and `edit` (`symbol`):
