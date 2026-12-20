@@ -310,3 +310,14 @@ test("the CLI accepts --inactivity-timeout-ms on an approved run", async (t) => 
   );
   assert.equal(exitCode, 0, lines.join("\n"));
 });
+
+test("an empty inactivity argument is refused instead of disabling the stall guard", async () => {
+  const { deps, children } = harness([]);
+  const lines: string[] = [];
+  const result = await main(["--dry-run", "--model", "example/model", "--inactivity-timeout-ms", ""], {
+    deps, env: {}, write: (line) => { lines.push(line); }, writeError: (line) => { lines.push(line); },
+  });
+  assert.equal(result, 2);
+  assert.ok(lines.some((line) => line.includes("--inactivity-timeout-ms")));
+  assert.equal(children.length, 0);
+});

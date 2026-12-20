@@ -2004,7 +2004,7 @@ describe("extension wiring", () => {
     await emit(host, "message_update", {
       type: "message_update",
       message: assistantMessage({ timestamp: 3_000_050 }),
-      assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: assistantMessage({ timestamp: 3_000_050 }) },
+      assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "{\"command\":\"ls\"}", partial: assistantMessage({ timestamp: 3_000_050 }) },
     }, ctx);
     setNow(3_000_500);
     await emit(host, "message_end", {
@@ -2021,6 +2021,31 @@ describe("extension wiring", () => {
     const report = notifications.at(-1) ?? "";
     assert.match(report, /^  provider responses: 1 \(1 reported, 0 unreported\)$/m);
     assert.match(report, /^  ttft: avg 150 ms over 1 response\(s\), max 150 ms$/m);
+  });
+
+  test("an empty text block followed by abort does not report TTFT", async () => {
+    const { host, ctx, notifications, setNow } = await responseHarness({});
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    try {
+      const message = assistantMessage({ timestamp: 1_000_000, usage: undefined });
+      await emit(host, "message_start", { type: "message_start", message }, ctx);
+      setNow(1_000_050);
+      const partial = { ...message, content: [{ type: "text", text: "" }] };
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "text_start", contentIndex: 0, partial },
+      }, ctx);
+      setNow(1_000_100);
+      const end = { type: "message_end", message: { ...partial, stopReason: "aborted" } };
+      await emit(host, "message_end", end, ctx);
+      await emit(host, "message_end", end, ctx);
+      await emitCommand(host, ctx);
+      const report = notifications.at(-1) ?? "";
+      assert.match(report, /provider responses: 1 \(0 reported, 1 unreported\)/);
+      assert.doesNotMatch(report, /ttft: avg|turn duration:/);
+    } finally {
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+    }
   });
 
   test("telemetry off records no provider response and no rows", async () => {

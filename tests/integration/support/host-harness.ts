@@ -445,8 +445,8 @@ export async function runTextHost(input: ScriptedHostInput): Promise<ScriptedHos
       startedAtMs,
       metadata: {
         mode: "text",
+        // No argv: it carries the `-p` prompt text, which must never enter a bundle.
         command: input.binary.split("/").pop() ?? input.binary,
-        args,
         provider: input.provider.provider,
         model: input.provider.model,
         tools: input.tools ?? null,
@@ -860,6 +860,28 @@ export async function startHost<TRecord = unknown>(input: SessionInput): Promise
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
   });
+  if (input.bundle !== undefined) {
+    // A spawn failure otherwise surfaces as an uncaught 'error' event before any session
+    // exists to flush a bundle. Write the partial bundle first, then rethrow so the
+    // baseline diagnostic/exit behavior is preserved exactly.
+    const bundleOptions = input.bundle;
+    child.once("error", (error: Error) => {
+      writeRunBundle({
+        options: bundleOptions,
+        metadata: {
+          mode: "rpc",
+          command: input.host.command.split("/").pop() ?? input.host.command,
+          provider: input.provider.provider,
+          model: input.provider.model,
+          tools: input.tools ?? "read",
+          envNames: Object.keys(env).sort(),
+        },
+        records: [],
+        outcome: { complete: false, status: "error", error: error.message },
+      });
+      throw error;
+    });
+  }
 
   const session = new HostSession<TRecord>({
     child,
@@ -874,8 +896,8 @@ export async function startHost<TRecord = unknown>(input: SessionInput): Promise
             options: input.bundle,
             metadata: {
               mode: "rpc",
+              // No argv: bundles carry only non-sensitive command/mode fields.
               command: input.host.command.split("/").pop() ?? input.host.command,
-              args,
               provider: input.provider.provider,
               model: input.provider.model,
               tools: input.tools ?? "read",

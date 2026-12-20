@@ -150,9 +150,11 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
  * Only allow-listed numeric fields survive; every other field (content, keys, notes) is dropped
  * by construction. A field that is missing, negative or non-finite stays absent, and a usage
  * with no readable token field at all is unreported (`undefined`), never a zeroed record.
- * The cost source derives only from pinned fields: `cost.totalFromProvider === true` with a
- * usable total is `provider-reported`; any other usable cost is Pi's catalog-derived estimate
- * (`catalog-estimated`); no usable cost is `unknown` with no total attached.
+ * The cost source derives only from pinned fields and describes the total's provenance:
+ * `cost.totalFromProvider === true` with a usable total is `provider-reported`; a usable total
+ * without that flag is Pi's catalog-derived estimate (`catalog-estimated`); with no usable
+ * total — including component-only costs — the source is `unknown` and no total is attached.
+ * Surviving components are host-reported numbers kept as figures, never as a sourced total.
  */
 export function sanitizeProviderUsage(value: unknown): ProviderUsage | undefined {
   const usage = recordOf(value);
@@ -183,11 +185,11 @@ export function sanitizeProviderUsage(value: unknown): ProviderUsage | undefined
   }
   const hasCost = Object.keys(cost).length > 0;
   const costSource =
-    cost.total !== undefined && rawCost?.["totalFromProvider"] === true
-      ? "provider-reported"
-      : hasCost
-        ? "catalog-estimated"
-        : "unknown";
+    cost.total === undefined
+      ? "unknown"
+      : rawCost?.["totalFromProvider"] === true
+        ? "provider-reported"
+        : "catalog-estimated";
   return {
     ...(tokens.input === undefined ? {} : { input: tokens.input }),
     ...(tokens.output === undefined ? {} : { output: tokens.output }),

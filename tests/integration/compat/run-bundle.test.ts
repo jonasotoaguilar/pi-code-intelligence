@@ -68,13 +68,15 @@ function fakeBinary(dir: string, outEnvName: string = FAKE_OUT_ENV): string {
     path,
     [
       "#!/usr/bin/env node",
-      'import { appendFileSync } from "node:fs";',
+      'import { appendFileSync, writeFileSync } from "node:fs";',
       "const out = process.env[" + JSON.stringify(outEnvName) + "];",
       'const record = (line) => appendFileSync(out, `${JSON.stringify(line)}\\n`);',
       'record({ event: "session_start", activeTools: ["read"] });',
       'record({ event: "model_request", text: "FAKE_ANSWER", apiKey: "sk-live-1234567890abcd" });',
       'console.log("fake host stdout");',
-      'if (process.env.FAKE_MODE === "hang") setTimeout(() => {}, 30_000);',
+      // Hang mode handshake: records are appended first, then the ready file appears,
+      // so tests synchronize on the file instead of a fixed sleep.
+      'if (process.env.FAKE_MODE === "hang") { writeFileSync(process.env.FAKE_READY, "ready"); setTimeout(() => {}, 30_000); }',
       "",
     ].join("\n"),
     "utf8",
@@ -108,12 +110,23 @@ async function fakeTextRun(root: Scratch, options: FakeRunOptions = {}) {
     prompt: "bundle probe",
     env: {
       FAKE_MODE: options.mode ?? "exit",
+      FAKE_READY: root.path("fake-ready.txt"),
       BUNDLE_TEST_SECRET: "shh-secret-value-12345",
     },
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.bundleDir === undefined ? {} : { bundle: { dir: options.bundleDir } }),
   });
+}
+
+/** Polls for the fake child's ready file (written after its records) with a deadline. */
+async function waitForReady(root: Scratch, deadlineMs: number): Promise<void> {
+  const ready = root.path("fake-ready.txt");
+  const deadline = Date.now() + deadlineMs;
+  while (!existsSync(ready)) {
+    assert.ok(Date.now() < deadline, "the fake child signalled readiness before the deadline");
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 25));
+  }
 }
 
 function bundleText(path: string): string {
@@ -270,7 +283,11 @@ describe("run bundle integration (fake local child)", () => {
   test("a timeout writes a partial bundle with the records captured before the kill", async () => {
     const root = scratch("pi-run-bundle-timeout-");
     const bundleDir = root.path("bundle");
-    const run = await fakeTextRun(root, { mode: "hang", timeoutMs: 400, bundleDir });
+    // Handshake: the fake signals readiness only after writing its records, long before
+    // the harness timeout fires, so the partial bundle is deterministic under load.
+    const pending = fakeTextRun(root, { mode: "hang", timeoutMs: 6_000, bundleDir });
+    await waitForReady(root, 5_000);
+    const run = await pending;
     assert.equal(run.outcome.timedOut, true, "the fake host was killed by the harness timeout");
 
     const parsed = readRunBundle(run.bundlePath as string);
@@ -287,13 +304,18 @@ describe("run bundle integration (fake local child)", () => {
     const controller = new AbortController();
     const bundleDir = root.path("bundle");
     const pending = fakeTextRun(root, { mode: "hang", timeoutMs: 60_000, signal: controller.signal, bundleDir });
-    setTimeout(() => controller.abort(), 400);
+    await waitForReady(root, 10_000);
+    controller.abort();
     const run = await pending;
     assert.equal(run.outcome.aborted, true, "the fake host was killed by the abort");
 
     const parsed = readRunBundle(run.bundlePath as string);
     assert.equal(parsed.summary?.["complete"], false);
     assert.equal(parsed.summary?.["aborted"], true);
+    const events = parsed.records
+      .filter((line) => line["source"] === "observation")
+      .map((line) => (line["data"] as { event: string }).event);
+    assert.deepEqual(events, ["session_start", "model_request"], "records written before the abort survive");
   });
 
   test("a spawn error writes a partial bundle and still propagates the error", async () => {
@@ -378,5 +400,71 @@ describe("run bundle integration (real RPC host, opt-in)", () => {
     const parsed = readRunBundle(bundleFilePath({ dir: bundleDir }));
     assert.equal(parsed.summary?.["complete"], false, "the RPC bundle records the timed-out wait");
     assert.ok(parsed.records.length > 0, "the partial bundle keeps the records received before the timeout");
+  });
+});
+
+describe("run bundle verifier regression cases", () => {
+  test("bundle header does not serialize the text prompt argument", async () => {
+    const root = scratch("pi-bundle-prompt-");
+    const run = await fakeTextRun(root, { bundleDir: root.path("bundle") });
+    assert.equal(run.outcome.exitCode, 0);
+    assert.ok(run.bundlePath);
+    assert.equal(bundleText(run.bundlePath).includes("bundle probe"), false);
+  });
+
+  test("bundle byte cap still applies to a partial with a long error", () => {
+    const dir = scratch("pi-bundle-long-error-").root;
+    const path = writeRunBundle({
+      options: { dir, maxBytes: 512 }, metadata: { mode: "text" }, records: [],
+      outcome: { complete: false, status: "error", error: "working-directory/".repeat(80) },
+    });
+    assert.ok(path);
+    assert.ok(statSync(path).size <= 512);
+    assert.equal(readRunBundle(path).summary?.["complete"], false);
+  });
+
+  test("bundle sequence numbers increase after an oversized record is dropped", () => {
+    const dir = scratch("pi-bundle-seq-").root;
+    const path = writeRunBundle({
+      options: { dir, maxBytes: 1024 }, metadata: { mode: "text" },
+      records: [{ source: "rpc", data: "x".repeat(2048) }, { source: "rpc", data: "kept" }],
+      outcome: { complete: true, status: "completed" },
+    });
+    assert.ok(path);
+    const { lines } = readRunBundle(path);
+    const seq = lines.map((line) => Number(line["seq"]));
+    assert.ok(seq.every((n, i) => i === 0 || n > (seq[i - 1] ?? -1)));
+  });
+
+  test("bundle redacts a lowercase bearer credential and a token-shaped object key", () => {
+    const dir = scratch("pi-bundle-key-redaction-").root;
+    const token = "a8b7c6d5e4f3synthetic";
+    const key = "sk-syntheticFixture12345";
+    const path = writeRunBundle({
+      options: { dir }, metadata: {},
+      records: [{ source: "rpc", data: { stderr: `authorization: bearer ${token}`, [key]: "fixture label" } }],
+      outcome: { complete: true, status: "completed" },
+    });
+    assert.ok(path);
+    assert.deepEqual([bundleText(path).includes(token), bundleText(path).includes(key)], [false, false]);
+  });
+
+  test("RPC host spawn error leaves a partial bundle and retains the ENOENT diagnostic", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const root = scratch("pi-bundle-rpc-enoent-");
+    const dir = root.path("bundle");
+    const command = root.path("missing-executable");
+    const harness = new URL("../support/host-harness.ts", import.meta.url).href;
+    const source = `import { startHost } from ${JSON.stringify(harness)};
+    await startHost({ host: { command: ${JSON.stringify(command)}, prefix: [], version: "fake" },
+      scratch: { path: (...parts) => [${JSON.stringify(root.root)}, ...parts].join("/") },
+      probe: "unused.ts", plan: {}, planEnv: "PLAN", outEnv: "OUT",
+      provider: { provider: "fake", model: "fake" }, bundle: { dir: ${JSON.stringify(dir)} } });`;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8" });
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, /spawn .*missing-executable ENOENT/);
+    const path = bundleFilePath({ dir });
+    assert.ok(existsSync(path));
+    assert.equal(readRunBundle(path).summary?.["complete"], false);
   });
 });

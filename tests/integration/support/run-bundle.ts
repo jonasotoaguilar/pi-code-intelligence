@@ -10,7 +10,8 @@
  * Layout, one JSON object per line, in this order:
  *
  * - `header` — bundle version plus caller metadata (command, mode, provider/model names, tool
- *   selection, timeout, environment variable NAMES — never values).
+ *   selection, timeout, environment variable NAMES — never values, and never argv: a text
+ *   run's `-p` prompt argument must not appear anywhere in the bundle).
  * - `record` lines — the records the run already captured, in capture order, each with a
  *   sequence number and a relative millisecond offset: probe observations, RPC records and
  *   stdout/stderr for one-shot runs.
@@ -18,11 +19,14 @@
  * - `summary` — completion status (`complete` false for timeout/abort/error partials), exit
  *   code/signal, duration and the record/drop counts.
  *
- * The writer sanitizes everything before it lands on disk: values under secret-looking keys and
- * strings matching secret shapes (`sk-…`, bearer tokens, URL passwords, common cloud keys) are
- * replaced with `[redacted]`, and user-home / OS-temp path prefixes are masked. The file is
- * capped by `maxBytes` and `maxLines`; excess records are dropped from the tail and counted in
- * the marker and summary rather than silently lost.
+ * The writer sanitizes everything before it lands on disk: values under secret-looking keys,
+ * secret-shaped keys themselves (case-insensitive bearer credentials, `sk-…` token keys), and
+ * strings matching secret shapes (URL passwords, common cloud keys) are replaced with
+ * `[redacted]`, and user-home / OS-temp path prefixes are masked. Sequence numbers are unique
+ * and strictly increasing across every line (header, records, marker, summary). The file is
+ * capped by `maxBytes` and `maxLines` — strictly, including degenerate caps and oversized
+ * trailers (records, then the marker, then long summary strings are shed); excess records are
+ * dropped from the tail and counted in the marker and summary rather than silently lost.
  *
  * Writing is best-effort and non-fatal by contract: {@link writeRunBundle} returns the bundle
  * path, or `undefined` when the write failed, and never throws — a bundle problem must not mask
@@ -62,10 +66,18 @@ const MIN_LINES = 3;
 const SECRET_KEY = /secret|token|password|passwd|api[-_]?key|credential|authorization|cookie|private[-_]?key/i;
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{8,}/g,
-  /\bBearer\s+\S+/g,
+  /\bBearer\s+\S+/gi,
   /\bgh[pousr]_[A-Za-z0-9]{8,}/g,
   /\bAKIA[0-9A-Z]{12,}/g,
   /\bxox[baprs]-[A-Za-z0-9-]{8,}/g,
+];
+/** Secret shapes tested against object KEYS (non-global, case-insensitive where applicable). */
+const SECRET_KEY_SHAPES: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{8,}/i,
+  /\bBearer\s+\S+/i,
+  /\bgh[pousr]_[A-Za-z0-9]{8,}/i,
+  /\bAKIA[0-9A-Z]{12,}/,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}/i,
 ];
 /** URL passwords: keep scheme/user/host, redact only the password capture. */
 const URL_PASSWORD_PATTERN = /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+(@)/gi;
@@ -153,8 +165,24 @@ export function sanitizeForBundle(value: unknown): unknown {
         return current.map((entry) => walk(entry, depth + 1, seen));
       }
       const out: Record<string, unknown> = {};
+      let redactedKeys = 0;
       for (const [key, entry] of Object.entries(current as Record<string, unknown>)) {
-        out[key] = SECRET_KEY.test(key) ? REDACTED : walk(entry, depth + 1, seen);
+        const secretKey =
+          SECRET_KEY.test(key) || key.toLowerCase() === "prompt" || SECRET_KEY_SHAPES.some((pattern) => pattern.test(key));
+        if (secretKey) {
+          // The key itself may BE the secret (token-shaped key): scrub it, keep keys unique.
+          let safeKey = scrubString(key);
+          if (safeKey === key || SECRET_KEY.test(key) || key.toLowerCase() === "prompt") {
+            safeKey = REDACTED;
+          }
+          while (Object.hasOwn(out, safeKey)) {
+            redactedKeys += 1;
+            safeKey = `${REDACTED}-${String(redactedKeys)}`;
+          }
+          out[safeKey] = REDACTED;
+        } else {
+          out[scrubString(key)] = walk(entry, depth + 1, seen);
+        }
       }
       return out;
     } finally {
@@ -180,75 +208,117 @@ export function writeRunBundle(input: RunBundleWriteInput): string | undefined {
     const metadata = sanitizeForBundle(input.metadata) as Record<string, unknown>;
     const outcome = sanitizeForBundle(input.outcome) as Record<string, unknown>;
 
-    let header = lineOf({
-      kind: "header",
-      version: RUN_BUNDLE_VERSION,
-      seq: 0,
-      startedAt: input.startedAtMs === undefined ? undefined : new Date(input.startedAtMs).toISOString(),
-      metadata,
-    });
-    const minimalHeader = lineOf({ kind: "header", version: RUN_BUNDLE_VERSION, seq: 0, metadata: { truncated: true } });
+    const startedAt =
+      input.startedAtMs === undefined ? undefined : new Date(input.startedAtMs).toISOString();
+    const headerLine = (headerMetadata: Readonly<Record<string, unknown>>): string =>
+      lineOf({ kind: "header", version: RUN_BUNDLE_VERSION, seq: 0, startedAt, metadata: headerMetadata });
+    const minimalMetadata = { truncated: true };
     // Reserve room for the (up to) two trailer lines so the caps hold for the whole file.
     const reserveBytes = Math.min(1_024, Math.floor(maxBytes / 4));
-    if (Buffer.byteLength(header, "utf8") > maxBytes - reserveBytes) {
-      header = minimalHeader;
+    let headerMetadata: Readonly<Record<string, unknown>> = metadata;
+    if (Buffer.byteLength(headerLine(metadata), "utf8") > maxBytes - reserveBytes) {
+      headerMetadata = minimalMetadata;
     }
 
-    const recordLines: string[] = [];
-    let usedBytes = Buffer.byteLength(header, "utf8") + 1;
+    interface RetainedRecord {
+      readonly atMs: number;
+      readonly source: string;
+      readonly data: unknown;
+    }
+    const retained: RetainedRecord[] = [];
+    let usedBytes = Buffer.byteLength(headerLine(headerMetadata), "utf8") + 1;
     let dropped = 0;
     let dropReason: "maxBytes" | "maxLines" | undefined;
     for (const [index, record] of input.records.entries()) {
-      const line = lineOf({
-        kind: "record",
-        seq: index + 1,
-        atMs: record.atMs ?? index,
-        source: record.source,
-        data: sanitizeForBundle(record.data),
-      });
+      const data = sanitizeForBundle(record.data);
+      // Provisional seq only for sizing; final lines are renumbered strictly in order.
+      const line = lineOf({ kind: "record", seq: index + 1, atMs: record.atMs ?? index, source: record.source, data });
       const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-      const overLines = 1 + recordLines.length + 1 + 2 > maxLines;
+      const overLines = 1 + retained.length + 1 + 2 > maxLines;
       const overBytes = usedBytes + lineBytes + reserveBytes > maxBytes;
       if (overLines || overBytes) {
         dropped += 1;
         dropReason ??= overLines ? "maxLines" : "maxBytes";
         continue;
       }
-      recordLines.push(line);
+      retained.push({ atMs: record.atMs ?? index, source: record.source, data });
       usedBytes += lineBytes;
     }
 
-    const buildTrailer = (droppedCount: number): string[] => {
-      const trailer: string[] = [];
-      let seq = recordLines.length + 1;
-      if (droppedCount > 0) {
-        trailer.push(lineOf({ kind: "truncated", seq, reason: dropReason ?? "maxBytes", droppedRecords: droppedCount }));
+    const summaryOutcome: Record<string, unknown> = { ...outcome };
+    let includeMarker = true;
+    const buildLines = (): string[] => {
+      const lines: string[] = [headerLine(headerMetadata)];
+      let seq = 1;
+      for (const record of retained) {
+        lines.push(lineOf({ kind: "record", seq, atMs: record.atMs, source: record.source, data: record.data }));
         seq += 1;
       }
-      trailer.push(
+      if (dropped > 0 && includeMarker) {
+        lines.push(lineOf({ kind: "truncated", seq, reason: dropReason ?? "maxBytes", droppedRecords: dropped }));
+        seq += 1;
+      }
+      lines.push(
         lineOf({
           kind: "summary",
           seq,
-          ...outcome,
-          recordCount: recordLines.length,
-          droppedRecords: droppedCount,
-          truncated: droppedCount > 0,
+          ...summaryOutcome,
+          recordCount: retained.length,
+          droppedRecords: dropped,
+          truncated: dropped > 0,
         }),
       );
-      return trailer;
+      return lines;
     };
+    const totalBytes = (candidate: readonly string[]): number =>
+      Buffer.byteLength(candidate.join("\n"), "utf8") + 1;
 
-    let lines = [header, ...recordLines, ...buildTrailer(dropped)];
-    // The reserve is an estimate; enforce the byte cap exactly by shedding tail records.
-    while (Buffer.byteLength(lines.join("\n"), "utf8") + 1 > maxBytes && recordLines.length > 0) {
-      recordLines.pop();
+    let lines = buildLines();
+    // Enforce the byte cap EXACTLY, even for degenerate caps / oversized trailers:
+    // shed retained records, then the marker line, then shrink long summary strings
+    // (a long error must never push the file past maxBytes).
+    while (totalBytes(lines) > maxBytes && retained.length > 0) {
+      retained.pop();
       dropped += 1;
       dropReason ??= "maxBytes";
-      lines = [header, ...recordLines, ...buildTrailer(dropped)];
+      lines = buildLines();
     }
-    if (Buffer.byteLength(lines.join("\n"), "utf8") + 1 > maxBytes) {
-      // Degenerate caps: fall back to the smallest well-formed bundle that fits.
-      lines = [minimalHeader, ...buildTrailer(dropped)];
+    if (totalBytes(lines) > maxBytes && includeMarker) {
+      includeMarker = false;
+      lines = buildLines();
+    }
+    while (totalBytes(lines) > maxBytes) {
+      let longestKey: string | undefined;
+      let longestValue = "";
+      for (const [key, value] of Object.entries(summaryOutcome)) {
+        if (typeof value === "string" && value.length > longestValue.length) {
+          longestKey = key;
+          longestValue = value;
+        }
+      }
+      if (longestKey === undefined || longestValue.length <= 8) break;
+      const excess = totalBytes(lines) - maxBytes;
+      const keep = Math.max(8, longestValue.length - excess - 16);
+      summaryOutcome[longestKey] = `${longestValue.slice(0, keep)}…`;
+      lines = buildLines();
+    }
+    if (totalBytes(lines) > maxBytes) {
+      // Smallest well-formed bundle that fits: minimal header + minimal summary.
+      headerMetadata = minimalMetadata;
+      const minimalSummary = {
+        kind: "summary",
+        seq: 1,
+        complete: summaryOutcome["complete"] === true,
+        status: typeof summaryOutcome["status"] === "string" ? summaryOutcome["status"].slice(0, 16) : "",
+        droppedRecords: dropped,
+        truncated: dropped > 0,
+      };
+      const minimalLines = [headerLine(minimalMetadata), lineOf(minimalSummary)];
+      if (totalBytes(minimalLines) > maxBytes) {
+        lines = [lineOf({ kind: "header", version: RUN_BUNDLE_VERSION, seq: 0, metadata: minimalMetadata }), lineOf({ ...minimalSummary, status: "" })];
+      } else {
+        lines = minimalLines;
+      }
     }
 
     const path = bundleFilePath(input.options);

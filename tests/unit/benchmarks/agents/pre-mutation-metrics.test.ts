@@ -236,3 +236,18 @@ test("session totals replace whole-run usage without rewriting the pre-mutation 
   assert.equal(merged.preMutation?.usage.total, 180, "the snapshot has no session-stat split and keeps its message-usage values");
   assert.equal(merged.preMutation?.costSource, "catalog-estimate");
 });
+
+test("pre-mutation usage does not manufacture a cost when token counts alone were reported", () => {
+  const { preMutation } = metrics([
+    start("r", "read", 1_100), end("r", "read", 1_200, "ñ🙂"),
+    usageAt(1_300, { input: 4, output: 1, totalTokens: 5, cost: undefined }),
+    start("e", "edit", 1_400, { path: "example.ts", range: { start: 1, end: 2 } }),
+    end("e", "edit", 1_500, "updated range"),
+  ]);
+  assert.ok(preMutation);
+  assert.equal(preMutation.sourceExposureBytes, 6);
+  assert.equal(preMutation.usage.total, 5);
+  assert.equal(preMutation.usageSource, "message-usage");
+  assert.equal(preMutation.usage.costUsd, undefined);
+  assert.equal(preMutation.costSource, "unreported");
+});

@@ -821,14 +821,29 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    * once at `message_end`; a response whose start was never observed records nothing, and a
    * session swap, tree navigation or shutdown abandons the unfinished probe silently.
    */
-  const FIRST_TOKEN_EVENT_TYPES = new Set([
-    "text_start",
-    "text_delta",
-    "thinking_start",
-    "thinking_delta",
-    "toolcall_start",
-    "toolcall_delta",
-  ]);
+  /**
+   * Whether a streamed update carries actual first content. Pinned block `*_start` events are
+   * empty by contract and an aborted empty block is not a token, so only a non-empty delta, a
+   * non-empty completed text/thinking block, or a completed tool call marks TTFT. `start`,
+   * `done` and `error` updates never do.
+   */
+  const hasFirstContent = (
+    update: { type?: unknown; delta?: unknown; content?: unknown; toolCall?: unknown } | undefined,
+  ): boolean => {
+    switch (update?.type) {
+      case "text_delta":
+      case "thinking_delta":
+      case "toolcall_delta":
+        return typeof update.delta === "string" && update.delta.length > 0;
+      case "text_end":
+      case "thinking_end":
+        return typeof update.content === "string" && update.content.length > 0;
+      case "toolcall_end":
+        return typeof update.toolCall === "object" && update.toolCall !== null;
+      default:
+        return false;
+    }
+  };
   interface ResponseProbe {
     recorder: TelemetryRecorder;
     span: TelemetrySpan;
@@ -915,9 +930,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       if (responseMessageOf(event)?.role !== "assistant") {
         return undefined;
       }
-      const updateType = (event as { assistantMessageEvent?: { type?: unknown } } | undefined)
-        ?.assistantMessageEvent?.type;
-      if (typeof updateType === "string" && FIRST_TOKEN_EVENT_TYPES.has(updateType)) {
+      const update = (event as {
+        assistantMessageEvent?: { type?: unknown; delta?: unknown; content?: unknown; toolCall?: unknown };
+      } | undefined)?.assistantMessageEvent;
+      if (hasFirstContent(update)) {
         probe.firstTokenAtMs = probe.recorder.now();
       }
     } catch {

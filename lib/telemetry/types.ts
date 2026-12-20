@@ -19,8 +19,8 @@ import {
  *
  * Cost honesty follows the pinned Pi fields. `usage.cost.totalFromProvider === true` means the
  * provider reported the billed total (`provider-reported`); a `cost.total` without that flag is
- * Pi's catalog-derived estimate (`catalog-estimated`). With no usable cost the source is
- * `unknown` and no total is recorded. The separate `bytes/4` tool token estimate keeps its base
+ * Pi's catalog-derived estimate (`catalog-estimated`). With no usable total — including
+ * component-only costs — the source is `unknown` and no total is recorded. The separate `bytes/4` tool token estimate keeps its base
  * contract label (`estimated`, `billing: "not-billing"`) and is never merged into these numbers.
  */
 

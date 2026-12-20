@@ -84,7 +84,20 @@ describe("provider usage sanitization (pinned Pi 1.10 Usage shape)", () => {
     assert.equal(usage?.totalTokens, 20, "a reported float token count floors, it does not round up");
     assert.equal(usage?.cost?.total, undefined);
     assert.equal(usage?.cost?.input, 0.01);
-    assert.equal(usage?.costSource, "catalog-estimated", "a surviving catalog component is still catalog-derived");
+    assert.equal(usage?.costSource, "unknown", "a component without a usable total has unknown total provenance");
+  });
+
+  test("provider usage with a component cost but no usable total has unknown total provenance", () => {
+    const usage = sanitizeProviderUsage({
+      input: 9, output: Infinity, reasoning: -1,
+      cost: { input: 0.001, total: NaN, totalFromProvider: true },
+    });
+    assert.ok(usage);
+    assert.equal(usage.input, 9);
+    assert.equal(usage.output, undefined);
+    assert.equal(usage.reasoning, undefined);
+    assert.equal(usage.cost?.total, undefined);
+    assert.equal(usage.costSource, "unknown");
   });
 
   test("no readable tokens means unreported, not a zero-usage record", () => {

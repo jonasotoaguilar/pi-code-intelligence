@@ -1270,6 +1270,28 @@ test("doctor keeps estimated catalog cost distinct from provider-reported and by
   assert.match(report, /^  ttft: unreported for 1 response\(s\)$/m);
 });
 
+test("doctor counts a component-only cost with no usable total as unknown cost", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    storage: { status: "opened", schemaVersion: 2 },
+    config: configState(),
+    metrics: {
+      events: [
+        responseEvent({
+          callId: "response-1",
+          providerUsage: sanitizeProviderUsage({
+            input: 9, cost: { input: 0.001, total: Number.NaN, totalFromProvider: true },
+          }),
+        }),
+      ],
+    },
+  });
+  assert.match(report, /^  provider cost: unknown for 1 response\(s\)$/m);
+  assert.doesNotMatch(report, /provider cost \(catalog-estimated\)/);
+  assert.doesNotMatch(report, /provider cost \(provider-reported\)/);
+});
+
 test("doctor shows no provider block when no response was recorded", () => {
   const report = formatDoctorReport({
     version: "0.1.0",

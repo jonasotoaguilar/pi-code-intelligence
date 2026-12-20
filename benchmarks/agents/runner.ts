@@ -929,6 +929,11 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         if (value === undefined) {
           return `${flag} needs a value`;
         }
+        // `--inactivity-timeout-ms ""` would parse as 0 and silently disable the stall guard;
+        // only the explicit raw value "0" disables it, every other zero-shaped spelling refuses.
+        if (flag === "--inactivity-timeout-ms" && value.trim().length === 0) {
+          return "--inactivity-timeout-ms needs a value (0 disables the stall guard)";
+        }
         const parsed = Number(value);
         if (flag === "--max-attempts") {
           maxAttempts = parsed;
@@ -937,6 +942,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         } else if (flag === "--repetitions") {
           repetitions = parsed;
         } else if (flag === "--inactivity-timeout-ms") {
+          if (parsed === 0 && value !== "0") {
+            return "--inactivity-timeout-ms must be 0 or a positive integer (0 disables the stall guard)";
+          }
           inactivityTimeoutMs = parsed;
         } else {
           budgetTokens = parsed;

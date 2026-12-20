@@ -669,8 +669,8 @@ Cells also carry per-cell limits enforcement beyond turns and wall clock: an ina
 (stall) timeout beside them kills a host that produces no RPC record for the configured window
 and records the cell as `inactivity-timeout` with the stall named in `errors`. Every record
 resets the window. The default is 120 s (`DEFAULT_INACTIVITY_TIMEOUT_MS`); `--inactivity-timeout-ms
-<ms>` overrides it and `0` disables the guard. A non-integer or negative value is refused before
-anything launches.
+<ms>` overrides it and only an explicit `0` disables the guard. An empty, non-integer or
+negative value is refused before anything launches.
 
 The T10 aggregates are carried in `report.json` (optional `arms[].testCommands` and
 `arms[].autoTest`, plus optional `pairedDifferences` keys `testCommandsTotal`,

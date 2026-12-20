@@ -67,6 +67,8 @@ interface UsageAccumulator {
   total: number;
   cost: number;
   costFromProvider: boolean;
+  /** A cost total was actually reported; token counts alone do not set this. */
+  costReported: boolean;
   reported: boolean;
 }
 
@@ -189,6 +191,22 @@ function costSourceOf(usage: UsageAccumulator): CostSource {
 }
 
 /**
+ * The pre-mutation snapshot's usage/cost view. Unlike whole-run totals — whose legacy mapping
+ * reports `0` once any tokens were reported — a snapshot with token counts but no reported cost
+ * total keeps the cost absent and `unreported` instead of manufacturing an estimated zero.
+ */
+function preMutationUsageOf(usage: UsageAccumulator): TokenUsage {
+  return { ...tokenUsageOf(usage), costUsd: usage.costReported ? usage.cost : undefined };
+}
+
+function preMutationCostSourceOf(usage: UsageAccumulator): CostSource {
+  if (!usage.costReported) {
+    return "unreported";
+  }
+  return usage.costFromProvider ? "provider-billed" : "catalog-estimate";
+}
+
+/**
  * Whether a finalized tool result is a mutation that landed: a mutation tool, not an error, and
  * no report that nothing changed. An applied `rewrite` says so in its structured outcome; a
  * preview (structured outcome or an unapplied scope/text form) mutated nothing.
@@ -271,7 +289,11 @@ function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): v
   }
   const cost = objectAt(usage["cost"]);
   if (cost !== undefined) {
-    target.cost += numberAt(cost["total"]) ?? 0;
+    const costTotal = numberAt(cost["total"]);
+    if (costTotal !== undefined) {
+      target.costReported = true;
+      target.cost += costTotal;
+    }
     if (cost["totalFromProvider"] === true) {
       target.costFromProvider = true;
     }
@@ -384,6 +406,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     total: 0,
     cost: 0,
     costFromProvider: false,
+    costReported: false,
     reported: false,
   };
   const toolCallsByName: Record<string, number> = {};
@@ -557,9 +580,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
               timeToFirstSuccessfulMutationMs: Math.max(0, observed.atMs - input.startedAtMs),
               toolCallsBeforeMutation: snapshot.toolCallsBefore,
               sourceExposureBytes: snapshot.sourceExposureBytes,
-              usage: tokenUsageOf(snapshot.usage),
+              usage: preMutationUsageOf(snapshot.usage),
               usageSource: snapshot.usage.reported ? "message-usage" : "unreported",
-              costSource: costSourceOf(snapshot.usage),
+              costSource: preMutationCostSourceOf(snapshot.usage),
             };
             pendingMutations.length = 0;
           }
