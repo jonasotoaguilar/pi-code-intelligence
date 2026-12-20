@@ -181,7 +181,7 @@ function blockLines(text: string): string[] {
 }
 
 describe("a literal search or read gains one block that names the tool with structure", () => {
-  test("a plain grep capture carries the graph's verified definition and names grep and explore", async () => {
+  test("a plain grep capture carries the graph's verified definition and names grep, never an optional tool", async () => {
     const capture = "src/session.ts:10:export function refreshSession(state: SessionState) {\n";
     const outcome = await run({ command: "grep -rn refreshSession src", capture, graph: "answered" });
     assert.equal(outcome.text.startsWith(capture), true, "the host's bytes are an exact prefix");
@@ -189,7 +189,7 @@ describe("a literal search or read gains one block that names the tool with stru
     assert.ok(lines.length <= BASH_ANNOTATION_MAX_LINES, `at most ${String(BASH_ANNOTATION_MAX_LINES)} lines`);
     const block = lines.join("\n");
     assert.match(block, /`grep` tool/, "the block names the tool that answers the pattern");
-    assert.match(block, /`explore`/, "the block names the tool that answers the relations");
+    assert.doesNotMatch(block, /`explore`/, "optional explore is never advertised");
     assert.match(
       block,
       new RegExp(`Definition \\(structural graph\\): ${SESSION_PATH}:${String(DEFINITION_START)}-${String(DEFINITION_END)}`),
@@ -280,11 +280,11 @@ describe("the bounds and the refusals", () => {
     }
   });
 
-  test("a graph that cannot answer leaves one line naming explore, never a range", async () => {
+  test("a graph that cannot answer leaves one skipped line naming no optional tool, never a range", async () => {
     const capture = "src/session.ts:10:export function refreshSession(state: SessionState) {\n";
     const outcome = await run({ command: "grep -rn refreshSession src", capture, graph: "missing" });
     const block = blockLines(outcome.text).join("\n");
-    assert.match(block, /`explore`/, "the alternative is named");
+    assert.doesNotMatch(block, /`explore`/, "optional explore is never advertised");
     assert.match(block, /no range was guessed/);
     assert.doesNotMatch(block, /Definition/, "nothing is invented when the index is missing");
   });

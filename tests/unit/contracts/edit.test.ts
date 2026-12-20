@@ -206,6 +206,28 @@ describe("edit contract", () => {
     assert.match(section, /\{ path: string; symbol: string; newText: string \}/);
   });
 
+  test("error quotes containing backticked tool names are one double-backtick code span", () => {
+    // A single-backtick span around a quote that itself contains `read`/`search` renders split
+    // and strips the literal tool markers; the double-backtick span keeps one code span.
+    for (const line of CONTRACT.split("\n")) {
+      for (const match of line.matchAll(/``[^`]*`(read|search)`[^`]*``/g)) {
+        assert.ok(match[0].startsWith("``") && match[0].endsWith("``"), `double-backtick span: ${match[0]}`);
+      }
+    }
+    for (const message of [
+      'edit: range <start>-<end> is out of range for <path> (<n> line(s)); use `read` to re-read the file and retry within 1..<n>; nothing was changed.',
+      'edit: range file changed after it was read in <path>; use `read` to re-read the file and retry fresh; nothing was changed.',
+      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'edit: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: <denial reason>; use `read` with offset/limit or `search` for the identifier',
+    ]) {
+      assert.ok(CONTRACT.includes("``" + message + "``"), `one double-backtick span quotes: ${message}`);
+    }
+  });
+
   test("the inventory row names edit's additive batch, and write stays preserved", () => {
     const row = CONTRACT.split("\n").find((line) => line.startsWith("| edit |"));
     assert.ok(row !== undefined, "the tool inventory carries an edit row");

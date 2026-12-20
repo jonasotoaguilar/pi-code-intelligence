@@ -170,6 +170,22 @@ describe("read contract", () => {
     }
   });
 
+  test("published read and edit errors preserve literal tool-name backticks", () => {
+    const quotes = [...CONTRACT.matchAll(/(?<!`)``(?!`)([^\n]+?)``(?!`)/g)]
+      .map((match) => match[1] ?? "");
+    const next = "use `read` with offset/limit or `search` for the identifier";
+    assert.equal(quotes.filter((q) => q.startsWith('read: symbol "x"') && q.endsWith(next)).length, 4);
+    assert.ok(quotes.some((q) => q.startsWith('edit: symbol "x"') && q.endsWith(next)));
+    for (const start of [
+      "edit: range <start>-<end> is out of range",
+      "edit: range file changed after it was read",
+    ]) {
+      assert.ok(quotes.some((q) =>
+        q.startsWith(start) && q.includes("use `read`") && q.endsWith("nothing was changed."),
+      ), start);
+    }
+  });
+
   test("the sentences an earlier round could not back are gone", () => {
     const section = readSection();
     for (const withdrawn of WITHDRAWN) {

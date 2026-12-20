@@ -17,6 +17,7 @@ import {
   BASH_RANGED_READ_ALTERNATIVE,
   BASH_READ_ALTERNATIVE,
   BASH_SEARCH_ALTERNATIVE,
+  bashGraphSkippedLine,
 } from "../../../contracts/tools.ts";
 import { createGuidanceLatch, rearmLatchForResultEvent } from "../../../lib/pi/hooks/guidance-latch.ts";
 
@@ -59,7 +60,13 @@ describe("independent guidance/read boundaries", () => {
       const annotation = bashLiteralAnnotation({ kind });
       assert.ok(annotation !== undefined);
       assert.ok(annotation.includes(expected), annotation);
+      for (const optional of ["explore", "recall", "codemode"]) {
+        assert.equal(annotation.includes("`" + optional + "`"), false, `${kind}: optional ${optional} never advertised: ${annotation}`);
+      }
     }
+    const skipped = bashLiteralAnnotation({ kind: "search", definition: { status: "skipped", detail: "is not-initialized" } });
+    assert.ok(skipped !== undefined && skipped.includes(bashGraphSkippedLine("is not-initialized")), String(skipped));
+    assert.equal(skipped.includes("`explore`"), false, `skipped line names no optional tool: ${skipped}`);
   });
 
   test("rearm only accepts successful direct results of the lane's own tool", () => {

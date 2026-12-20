@@ -289,15 +289,16 @@ export const BASH_ANNOTATION_MAX_BYTES = 768;
 export const BASH_ANNOTATION_DEADLINE_MS = 2_000;
 
 /**
- * The tool that does each recognized job with structure (S10). Every line names the tool explicitly
- * and says what it returns, so the addition is the instruction and never a second result.
+ * The tool that does each recognized job with structure (S10). Every line names a base tool
+ * explicitly and says what it returns, so the addition is the instruction and never a second
+ * result. No optional non-base tool (such as `explore`) is ever named: the single base-surface
+ * design covers base tools only.
  */
 export const BASH_SEARCH_ALTERNATIVE =
   "the `grep` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
-  "definition, callers and tests; `explore` answers who calls it and what a change breaks.";
+  "definition, callers and tests.";
 export const BASH_PATH_SEARCH_ALTERNATIVE =
-  "the native `find` and `ls` answer a path listing unchanged, and `explore` answers which file " +
-  "defines or references a symbol.";
+  "the native `find` and `ls` answer a path listing unchanged.";
 export const BASH_READ_ALTERNATIVE =
   "the `read` tool returns the same bytes with `symbol`, `section` and `key` selectors and several " +
   "files in one call; the graph lists no per-file symbols, so no range is guessed here.";
@@ -306,11 +307,12 @@ export const BASH_RANGED_READ_ALTERNATIVE =
   "resolves a whole definition with `symbol` when the name is known.";
 
 /**
- * The one line a graph that cannot answer leaves behind: the alternative, named, and the explicit
- * statement that no range was invented for it. A missing, unready or denied provider all land here.
+ * The one line a graph that cannot answer leaves behind: the provider's state and the explicit
+ * statement that no range was invented for it. It names no optional tool. A missing, unready or
+ * denied provider all land here.
  */
 export function bashGraphSkippedLine(detail: string): string {
-  return `the structural provider ${detail}; use \`explore\` for the definition - no range was guessed.`;
+  return `the structural provider ${detail}; no range was guessed.`;
 }
 
 /** The verified range line, printed only for an item the graph marked current. */

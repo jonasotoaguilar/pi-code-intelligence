@@ -545,12 +545,14 @@ describe("the literal-capture annotation is one-shot per lane", () => {
 });
 
 describe("the annotation publishes unconditional base-tool guidance", () => {
-  test("a search capture names the published grep and explore alternatives", async () => {
+  test("a search capture names the published grep alternative and no optional tool", async () => {
     const state = guidanceSetup();
     const text = await bashCapture(state, "grep -rn timeout lib");
     assert.equal(annotated(text), true, `annotated: ${String(text)}`);
     assert.match(text ?? "", /`grep` tool/);
-    assert.match(text ?? "", /`explore`/);
+    for (const optional of ["explore", "recall", "codemode"]) {
+      assert.doesNotMatch(text ?? "", new RegExp("`" + optional + "`"), `${optional} is optional and never advertised`);
+    }
   });
 
   test("a read capture names the read tool", async () => {
@@ -558,6 +560,22 @@ describe("the annotation publishes unconditional base-tool guidance", () => {
     const text = await bashCapture(state, "cat src/a.ts");
     assert.equal(annotated(text), true, `annotated: ${String(text)}`);
     assert.match(text ?? "", /`read` tool/);
+  });
+
+  test("a complete base surface does not advertise disabled explore", async () => {
+    const state = guidanceSetup({
+      authorization: () => ({
+        status: "authorized",
+        tools: ["read", "edit", "write", "bash", "search", "grep", "find", "ls"],
+        providers: { lazyIndex: false },
+        defaults: { role: "default", modelProfile: "universal" },
+      }),
+    });
+    for (const command of ["grep -rn token src", "find src -name a.ts"]) {
+      const text = await bashCapture(state, command);
+      assert.ok(text && annotated(text));
+      assert.doesNotMatch(text, /`explore`/);
+    }
   });
 
   test("an authorization plan does not strip the published alternatives", async () => {
@@ -572,7 +590,7 @@ describe("the annotation publishes unconditional base-tool guidance", () => {
     const text = await bashCapture(state, "grep -rn timeout lib");
     assert.equal(annotated(text), true);
     assert.match(text ?? "", /`grep` tool/);
-    assert.match(text ?? "", /`explore`/);
+    assert.doesNotMatch(text ?? "", /`explore`/, "optional explore is never advertised");
   });
 });
 
