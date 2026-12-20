@@ -42,12 +42,18 @@ import { resolveReadablePath } from "../../workspace/scope.ts";
 import {
   SEARCH_TOOL_NAME,
   deniedStructured,
+  granularityRefusalForMode,
   hasGlobChars,
   literalSearchTerm,
+  pathMatchesGranularityFilters,
+  presentGranularityFields,
   resolveAutoMode,
   resolveSearchPlan,
+  searchGlobMatches,
   structuralQueryFor,
   structuralUnavailable,
+  validateGranularityPathFilters,
+  validateSearchGranularity,
   validateSearchPathQuery,
   type SearchToolDeps,
 } from "./search.ts";
@@ -70,6 +76,7 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "Each query returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "An unavailable provider returns `unavailable`, never an empty proof. " +
+  "Per-query text options regex, ignoreCase, limit and workspace-relative include/exclude filters work on text/path queries; context and output_mode are not supported here (named per-query error) and text-only options are refused on structural queries. " +
   "Example in a Codemode script: `search_many({queries:[{query:\"refreshSession\"},{query:\"who calls refreshSession?\",scope:\"src\"},{query:\"src/**/*.ts\"}]})`.";
 
 export const SEARCH_MANY_PROMPT_SNIPPET =
@@ -97,6 +104,14 @@ const SearchManyQuerySchema = Type.Object(
           'Workspace-relative file or directory that limits this query, e.g. "src"; omit for the whole workspace. A scope escaping the workspace is denied for that query.',
       }),
     ),
+    regex: Type.Optional(Type.Boolean({ description: "Text queries only: treat the query as a regular expression instead of literal text (default literal)." })),
+    ignoreCase: Type.Optional(Type.Boolean({ description: "Text queries only: match case-insensitively (default case-sensitive)." })),
+    context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Not supported in search_many (named per-query error); use direct search for context lines." })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Bound returned hits for this query (capped also by the batch hit cap of 24)." })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, description: "Skip this many hits before returning (default 0); pair with limit to paginate. Past the end returns an empty result naming the offset." })),
+    output_mode: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], { description: "Not supported in search_many (named per-query error); hits are always typed." })),
+    include: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; only matching candidate paths are searched (text/path queries)." })),
+    exclude: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; matching candidate paths are excluded (text/path queries)." })),
   },
   { additionalProperties: false },
 );
@@ -230,8 +245,9 @@ function evidenceToHit(evidence: Evidence): SearchManyHit | undefined {
 function capHits(
   hits: SearchManyHit[],
   coverage: ExploreCoverage,
+  cap: number = SEARCH_MANY_MAX_HITS_PER_QUERY,
 ): { hits: SearchManyHit[]; omittedHits: number; coverage: ExploreCoverage } {
-  const capped = hits.slice(0, SEARCH_MANY_MAX_HITS_PER_QUERY);
+  const capped = hits.slice(0, cap);
   const omittedHits = hits.length - capped.length;
   return {
     hits: capped,
@@ -241,81 +257,10 @@ function capHits(
       completeness: omittedHits > 0 && coverage.completeness === "complete-within-scope" ? "partial" : coverage.completeness,
       truncated: coverage.truncated || omittedHits > 0,
       ...(omittedHits > 0
-        ? { limits: [...coverage.limits, `search-many-hit-cap:${SEARCH_MANY_MAX_HITS_PER_QUERY}; ${String(omittedHits)} omitted`] }
+        ? { limits: [...coverage.limits, `search-many-hit-cap:${String(cap)}; ${String(omittedHits)} omitted`] }
         : {}),
     },
   };
-}
-
-function segmentMatches(patternSegment: string, value: string): boolean {
-  let source = "";
-  for (let i = 0; i < patternSegment.length; i += 1) {
-    const ch = patternSegment[i]!;
-    if (ch === "*") {
-      source += "[^/]*";
-    } else if (ch === "?") {
-      source += "[^/]";
-    } else if (ch === "[") {
-      let j = i + 1;
-      let negated = false;
-      if (patternSegment[j] === "!" || patternSegment[j] === "^") {
-        negated = true;
-        j += 1;
-      }
-      let cls = "";
-      let closed = false;
-      while (j < patternSegment.length) {
-        const c = patternSegment[j]!;
-        if (c === "]" && cls.length > 0) {
-          closed = true;
-          break;
-        }
-        cls += c === "\\" ? "\\\\" : c;
-        j += 1;
-      }
-      if (!closed || cls.length === 0) {
-        source += "\\[";
-      } else {
-        source += `[${negated ? "^" : ""}${cls}]`;
-        i = j;
-      }
-    } else if (/[.+^${}()|\\]/.test(ch)) {
-      source += `\\${ch}`;
-    } else {
-      source += ch;
-    }
-  }
-  return new RegExp(`^${source}$`).test(value);
-}
-
-/**
- * Glob match with direct `search` (host find) parity for the shapes it accepts: a pattern with
- * no slash matches the basename at any depth, otherwise `**` spans any number of whole
- * segments and `*`/`?`/character classes stay inside one segment.
- */
-function globMatches(pattern: string, value: string): boolean {
-  const normalized = pattern.replace(/^\.\//, "");
-  if (!normalized.includes("/")) {
-    return segmentMatches(normalized, value.slice(value.lastIndexOf("/") + 1));
-  }
-  const wanted = normalized.split("/");
-  const actual = value.split("/");
-  const matchFrom = (pi: number, si: number): boolean => {
-    if (pi === wanted.length) {
-      return si === actual.length;
-    }
-    const segment = wanted[pi]!;
-    if (segment === "**") {
-      for (let skip = si; skip <= actual.length; skip += 1) {
-        if (matchFrom(pi + 1, skip)) {
-          return true;
-        }
-      }
-      return false;
-    }
-    return si < actual.length && segmentMatches(segment, actual[si]!) && matchFrom(pi + 1, si + 1);
-  };
-  return matchFrom(0, 0);
 }
 
 /** Directories a path walk never descends into, mirroring the host find ignore defaults. */
@@ -327,6 +272,12 @@ const PATH_WALK_MAX_ENTRIES = 10_000;
 interface TypedQueryFacts {
   readonly query: string;
   readonly scope?: string;
+  readonly regex?: boolean;
+  readonly ignoreCase?: boolean;
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
   readonly workspace: WorkspaceIdentity;
   readonly authorizedScope: AuthorizedScope;
   readonly scopePath?: string;
@@ -386,7 +337,9 @@ async function textQueryResult(
   }
   const outcome: EvidenceOutcome = await textual.search(facts.ctx, {
     pattern: literalSearchTerm(facts.query),
-    mode: "literal",
+    mode: facts.regex === true ? "regex" : "literal",
+    ...(facts.ignoreCase === true ? { caseSensitive: false } : {}),
+    ...(facts.limit === undefined && facts.offset === undefined ? {} : { maxMatches: (facts.offset ?? 0) + (facts.limit ?? SEARCH_MANY_MAX_HITS_PER_QUERY) }),
     ...(facts.scopePath === undefined ? {} : { paths: [facts.scopePath] }),
   });
   if (facts.ctx.signal.aborted) {
@@ -414,7 +367,9 @@ async function textQueryResult(
       });
       const hits = sorted.flatMap((item) => {
         const hit = evidenceToHit(item);
-        return hit === undefined ? [] : [hit];
+        if (hit === undefined) return [];
+        if (!pathMatchesGranularityFilters(hit.path, facts.include, facts.exclude)) return [];
+        return [hit];
       });
       const coverage = textualCoverage(
         facts,
@@ -424,7 +379,8 @@ async function textQueryResult(
         [...outcome.value.unresolved],
         outcome.value.completeness,
       );
-      const capped = capHits(hits, coverage);
+      const pagedHits = facts.offset === undefined ? hits : hits.slice(facts.offset);
+      const capped = capHits(pagedHits, coverage, facts.limit === undefined ? SEARCH_MANY_MAX_HITS_PER_QUERY : Math.min(facts.limit, SEARCH_MANY_MAX_HITS_PER_QUERY));
       return {
         ...base,
         outcome: capped.hits.length > 0 ? "found" : "empty",
@@ -590,7 +546,8 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
     const afterStat = stopReason();
     if (afterStat !== undefined) return stopped(afterStat);
     if (info.isFile()) {
-      const capped = capHits([pathHit(facts.workspace.root, target)], pathCoverage(facts, true, limits, false));
+      const fileHits = [pathHit(facts.workspace.root, target)].filter((h) => pathMatchesGranularityFilters(h.path, facts.include, facts.exclude)).slice(facts.offset ?? 0);
+      const capped = capHits(fileHits, pathCoverage(facts, fileHits.length > 0, limits, false), facts.limit === undefined ? SEARCH_MANY_MAX_HITS_PER_QUERY : Math.min(facts.limit, SEARCH_MANY_MAX_HITS_PER_QUERY));
       return { ...base, outcome: "found", hits: capped.hits, omittedHits: capped.omittedHits, coverage: capped.coverage };
     }
     if (!info.isDirectory()) {
@@ -625,9 +582,10 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
     }
     if (symlinkSkipped) limits.push("path-walk:symlink-skipped");
     if (ignoredSkipped) limits.push("path-walk:skipped .git/node_modules directories");
-    const listed = names.slice(0, PATH_LIST_LIMIT).map((name) => pathHit(facts.workspace.root, join(target, name)));
+    const listed = names.slice(0, PATH_LIST_LIMIT).map((name) => pathHit(facts.workspace.root, join(target, name)))
+      .filter((h) => pathMatchesGranularityFilters(h.path, facts.include, facts.exclude)).slice(facts.offset ?? 0);
     if (names.length > PATH_LIST_LIMIT) limits.push(`path-list-limit:${PATH_LIST_LIMIT}`);
-    const capped = capHits(listed, pathCoverage(facts, listed.length > 0, limits, names.length > PATH_LIST_LIMIT));
+    const capped = capHits(listed, pathCoverage(facts, listed.length > 0, limits, names.length > PATH_LIST_LIMIT), facts.limit === undefined ? SEARCH_MANY_MAX_HITS_PER_QUERY : Math.min(facts.limit, SEARCH_MANY_MAX_HITS_PER_QUERY));
     const beforeReturn = stopReason();
     if (beforeReturn !== undefined) return stopped(beforeReturn);
     return {
@@ -687,7 +645,7 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
         continue;
       }
       const anchorRelative = relative(anchor, absolute).split("\\").join("/");
-      if (globMatches(pattern, anchorRelative)) {
+      if (searchGlobMatches(pattern, anchorRelative)) {
         matches.push(absolute);
         if (matches.length > PATH_LIST_LIMIT) {
           limits.push(`path-list-limit:${PATH_LIST_LIMIT}`);
@@ -707,8 +665,9 @@ async function pathQueryResult(facts: TypedQueryFacts): Promise<SearchManyQueryR
   if (matches.length > PATH_LIST_LIMIT) {
     matches.length = PATH_LIST_LIMIT;
   }
-  const hits = matches.map((absolute) => pathHit(facts.workspace.root, absolute));
-  const capped = capHits(hits, pathCoverage(facts, hits.length > 0, limits, truncated));
+  const hits = matches.map((absolute) => pathHit(facts.workspace.root, absolute))
+    .filter((h) => pathMatchesGranularityFilters(h.path, facts.include, facts.exclude)).slice(facts.offset ?? 0);
+  const capped = capHits(hits, pathCoverage(facts, hits.length > 0, limits, truncated), facts.limit === undefined ? SEARCH_MANY_MAX_HITS_PER_QUERY : Math.min(facts.limit, SEARCH_MANY_MAX_HITS_PER_QUERY));
   return {
     ...base,
     outcome: capped.hits.length > 0 ? "found" : "empty",
@@ -742,8 +701,8 @@ function validateInput(params: unknown): { queries: SearchManyQueryInput[] } | {
     }
     const entry = item as Record<string, unknown>;
     for (const key of Object.keys(entry)) {
-      if (key !== "query" && key !== "scope") {
-        return { error: `"queries" item ${i + 1} carries unknown "${key}"; only query and scope are accepted (no workdir, no mode)` };
+      if (!["query", "scope", "regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"].includes(key)) {
+        return { error: `"queries" item ${i + 1} carries unknown "${key}"; accepted fields are query, scope and the bounded granularity options (no workdir, no mode)` };
       }
     }
     const query = entry["query"];
@@ -754,7 +713,22 @@ function validateInput(params: unknown): { queries: SearchManyQueryInput[] } | {
     if (scope !== undefined && (typeof scope !== "string" || scope.length === 0 || scope.length > 500)) {
       return { error: `"queries" item ${i + 1} "scope" must be a non-empty string` };
     }
-    out.push({ query, ...(scope === undefined ? {} : { scope: scope as string }) });
+    const granularityError = validateSearchGranularity(entry);
+    if (granularityError !== undefined) {
+      return { error: `"queries" item ${i + 1}: ${granularityError}` };
+    }
+    out.push({
+      query,
+      ...(scope === undefined ? {} : { scope: scope as string }),
+      ...(entry["regex"] === undefined ? {} : { regex: entry["regex"] as boolean }),
+      ...(entry["ignoreCase"] === undefined ? {} : { ignoreCase: entry["ignoreCase"] as boolean }),
+      ...(entry["context"] === undefined ? {} : { context: entry["context"] as number }),
+      ...(entry["limit"] === undefined ? {} : { limit: entry["limit"] as number }),
+      ...(entry["offset"] === undefined ? {} : { offset: entry["offset"] as number }),
+      ...(entry["output_mode"] === undefined ? {} : { output_mode: entry["output_mode"] as "content" | "files_with_matches" | "count" }),
+      ...(entry["include"] === undefined ? {} : { include: entry["include"] as string[] }),
+      ...(entry["exclude"] === undefined ? {} : { exclude: entry["exclude"] as string[] }),
+    });
   }
   return { queries: out };
 }
@@ -881,6 +855,41 @@ export function createSearchManyTool(
           ...(input.scope === undefined ? {} : { scope: input.scope }),
           mode,
         };
+        // Granularity refusals are per-query and named: a sibling query still answers.
+        const presentGranularity = presentGranularityFields(input);
+        let granularityRefusal: string | undefined;
+        if (presentGranularity.length > 0) {
+          if (mode !== "text" && mode !== "path") {
+            granularityRefusal = granularityRefusalForMode(mode, input);
+          } else if (mode === "text") {
+            if (input.context !== undefined) {
+              granularityRefusal = `"context" is not supported in search_many; typed hits carry ranges only \u2014 use direct search for context lines`;
+            } else if (input.output_mode !== undefined) {
+              granularityRefusal = `"output_mode" is not supported in search_many; typed hits are always returned as structured hits`;
+            } else if (input.regex === true) {
+              try { new RegExp(literalSearchTerm(input.query)); } catch (error) {
+                granularityRefusal = `regex ${JSON.stringify(literalSearchTerm(input.query))} is invalid: ${error instanceof Error ? error.message : String(error)}`;
+              }
+            }
+          } else {
+            const textOnly = presentGranularity.find((f) => f === "regex" || f === "ignoreCase");
+            if (textOnly !== undefined) {
+              granularityRefusal = `"${textOnly}" is a text-only search option and cannot be used with a path query; omit it`;
+            } else if (input.context !== undefined) {
+              granularityRefusal = `"context" is not supported in search_many; typed hits carry ranges only \u2014 use direct search for context lines`;
+            } else if (input.output_mode !== undefined) {
+              granularityRefusal = `"output_mode" is not supported in search_many; typed hits are always returned as structured hits`;
+            }
+          }
+        }
+        if (granularityRefusal !== undefined) {
+          results.push({
+            ...base, outcome: "error", hits: [], omittedHits: 0,
+            coverage: emptyCoverage(budgets.deadlineMs, ["search-many-granularity-refused"]),
+            message: granularityRefusal,
+          });
+          continue;
+        }
         let scopePath: string | undefined;
         let scopeRoot: string | undefined;
         if (input.scope !== undefined) {
@@ -927,8 +936,25 @@ export function createSearchManyTool(
             signal: controller.signal,
           };
           if (mode === "text" || mode === "path") {
+            if (presentGranularity.length > 0) {
+              const filterError = await validateGranularityPathFilters(authorizedScope, workspace, input);
+              if (filterError !== undefined) {
+                results.push({
+                  ...base, outcome: "denied", hits: [], omittedHits: 0,
+                  coverage: emptyCoverage(budgets.deadlineMs, ["path-query-denied"]),
+                  message: filterError,
+                });
+                continue;
+              }
+            }
             const facts: TypedQueryFacts = {
               query: input.query,
+              ...(input.regex === undefined ? {} : { regex: input.regex }),
+              ...(input.ignoreCase === undefined ? {} : { ignoreCase: input.ignoreCase }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.offset === undefined ? {} : { offset: input.offset }),
+              ...(input.include === undefined ? {} : { include: input.include }),
+              ...(input.exclude === undefined ? {} : { exclude: input.exclude }),
               ...(scopedBase.scope === undefined ? {} : { scope: scopedBase.scope }),
               workspace,
               authorizedScope,
@@ -938,10 +964,14 @@ export function createSearchManyTool(
               deadlineMs: budgets.deadlineMs,
               now: deps.now ?? Date.now,
             };
-            results.push(
+            const typedResult =
               mode === "text"
                 ? await textQueryResult(facts, plan.providers.textual)
-                : await pathQueryResult(facts),
+                : await pathQueryResult(facts);
+            results.push(
+              input.offset !== undefined && input.offset > 0 && typedResult.outcome === "empty"
+                ? { ...typedResult, message: `offset=${String(input.offset)}: no entries at this offset` }
+                : typedResult,
             );
             continue;
           }
@@ -995,7 +1025,7 @@ export function createSearchManyTool(
             ...result.coverage,
             truncated: result.coverage.truncated || omittedHits > 0,
             ...(omittedHits > 0
-              ? { limits: [...result.coverage.limits, `search-many-hit-cap:${SEARCH_MANY_MAX_HITS_PER_QUERY}; ${String(omittedHits)} omitted`] }
+              ? { limits: [...result.coverage.limits, `search-many-hit-cap:${String(SEARCH_MANY_MAX_HITS_PER_QUERY)}; ${String(omittedHits)} omitted`] }
               : {}),
           };
           const outcome =

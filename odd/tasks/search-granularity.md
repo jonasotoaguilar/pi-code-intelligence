@@ -1,0 +1,15 @@
+# Search granularity and Bash-equivalent exploration
+
+Branch: `feat/search-adoption-arms`; baseline `e680148` (main). Production change must be additive, query-primary, and tested before benchmark promotion; no model/paid runs here; no private material.
+
+## Specs
+
+- S1. “Bash siguió dominando la exploración: grep, cat, sed, find, scripts node/heredoc. ... deepseek harness teneia algo para manejar esto ... hay que ser mas riguroso, investiga ... reglas estrictia ...”
+- S2. “Y tambien fortalecer mas search, no es solo que cae mucho en bash, sino que no sabe explorar usando search. En bash ya sabe que tiene todas esas cadenas y demas (su entrenamiento) para explorar complejas, pero con search no lo sabe, no sabe que esto lo hacia con bash se hace asi en search, o tipo con bash necestia estos 4 bash, con search es solo 1 asi.”
+- S3. “Esta hasta pensando ponerle a serch algo tiopo nombre bash_exploring, y cambiar la variable que recibe, tipo hacerlo algo mas similar a bash para que lo se acople mejor, siga siedo tipo preguntas lo principal, pero que tipo el modelo piense que ees una bash solo para explorar, una mejorada enfocada, son ideas, habria que probarlas.”
+- S4. “asi que aun nos queda revcisar el prompt, nombre de search y asegurarnos que pueda explorar igual que bash y mas y mejor.”
+
+## Tasks
+
+- T1 — S1–S4. Done (production slice; benchmark arms/ledger untouched). `search` gained additive optional granularity controls: `regex`, `ignoreCase`, `context` (0–5), `limit` (1–500), `offset` (0–10000, paginates with `limit`; past the end returns `[search: offset=<n> is past the end (<total> matches|files); no entries at this offset]`, never a false empty), `output_mode` (`content` default = grep -n, `files_with_matches` = grep -rl, `count` = grep -c; path count is a single total), and bounded `include`/`exclude` (≤8 workspace-relative globs each, escape/symlink prefixes refused). Options omitted = shipped byte-identical host routes; any option present routes text through the composed textual provider and path through a bounded typed walk (host display text never parsed), with a named unavailable-provider error instead of empty proof. Structural routes refuse every granularity option by name; path routes refuse `regex`/`ignoreCase`/`context`; `context>0` refuses non-`content` output. `search_many` supports per-query `regex`/`ignoreCase`/`limit`/`offset`/`include`/`exclude` and named per-query errors for `context`/`output_mode`/structural use. Description/guidelines carry grep -rn/-rl/-c/-n/-m/--include bridges plus outline+reads for multi-range reads; prompt budget raised minimally with exact arithmetic (description 1819/1900, snippet 108/160, guidelines 451/512, parameters 1178/1200, total 3556/3600). Evidence: RED 13 new failures before implementation; GREEN focused search+search_many 96/96, retrieval 145/145, contracts 19/19, integration compat search-many+search-baseline 7/7, typecheck 0, boundaries 546 files 0 violations.
+- T2 — S1–S4. Pending. Review prompt/name `bash_exploring` evidence from benchmark-only arms (`SB/SG/SX`) and screening; promote only measured improvements; close docs/ledgers/PR/merge.

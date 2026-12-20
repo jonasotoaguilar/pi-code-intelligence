@@ -198,7 +198,7 @@ describe("search tool surface", () => {
     assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
     assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode is not published");
-    for (const extra of ["mode", "pattern", "path", "glob", "limit", "depth", "literal"]) {
+    for (const extra of ["mode", "pattern", "path", "glob", "depth", "literal"]) {
       assert.equal(
         Value.Check(SearchInputSchema, { query: "x", [extra]: "y" }),
         false,
@@ -253,12 +253,12 @@ describe("search tool surface", () => {
     const parameterBytes = Object.values(properties)
       .map((property) => property.description ?? "")
       .join("\n");
-    assert.ok(bytes(description) <= 1600, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(description) <= 1900, `description is ${String(bytes(description))} bytes`);
     assert.ok(bytes(guidelines.join("\n")) <= 512, "guidelines within budget");
-    assert.ok(bytes(parameterBytes) <= 700, "parameter descriptions within budget");
+    assert.ok(bytes(parameterBytes) <= 1200, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
-    assert.ok(total <= 2400, `total model-facing text is ${String(total)} bytes`);
+    assert.ok(total <= 3600, `total model-facing text is ${String(total)} bytes`);
   });
 });
 
@@ -442,12 +442,12 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact shipped arithmetic: description 1451 + snippet 108 + guidelines 364 + parameters 427 = 2350 <= 2400.
-    assert.equal(bytes(tool.description), 1451);
+    // Exact arithmetic after T1 granularity (output_mode/offset added): description 1819 + snippet 108 + guidelines 451 + parameters 1178 = 3556 <= 3600.
+    assert.equal(bytes(tool.description), 1819);
     assert.equal(bytes(snippet), 108);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 364);
-    assert.equal(bytes(parameterBytes), 427);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 2350);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 451);
+    assert.equal(bytes(parameterBytes), 1178);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3556);
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
@@ -1107,5 +1107,149 @@ describe("search tool authorization and scope safety", () => {
     assert.match(textOf(outcome), /cannot be resolved/);
     assert.doesNotMatch(textOf(outcome), /src\/http\.ts:/, "no host text search ran");
     assert.equal(structural.searches.length, 0);
+  });
+});
+
+describe("search granularity options (T1 S1-S4)", () => {
+  test("schema accepts bounded granularity fields and rejects out-of-range values", () => {
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", regex: true, ignoreCase: true, context: 5, limit: 500, offset: 3, output_mode: "count", include: ["src/**"], exclude: ["docs/**"] }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 0 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 501 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", context: 6 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", context: -1 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", output_mode: "json" }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", output_mode: "files" }), false, "Bash-aligned snake values only");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", offset: -1 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", offset: 10001 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", format: "count" }), false, "no duplicate format alias");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", include: Array.from({ length: 9 }, (_, i) => `f${String(i)}`) }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", include: [""] }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode knob still not published");
+  });
+
+  test("regex is opt-in: literal default matches metachars, regex:true interprets them", async () => {
+    await fixture.write("gran-regex.txt", "a+b literal\naaab regex\na-b other\n");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const literal = await tool.execute("g1", { query: '"a+b"', scope: "gran-regex.txt" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(literal), /gran-regex\.txt:1: a\+b literal/);
+    assert.doesNotMatch(textOf(literal), /aaab/);
+    const regex = await tool.execute("g2", { query: '"a+b"', scope: "gran-regex.txt", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.match(textOf(regex), /gran-regex\.txt:2: aaab regex/);
+    assert.doesNotMatch(textOf(regex), /a\+b literal/);
+    const bad = await tool.execute("g3", { query: '"(unclosed"', scope: "gran-regex.txt", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(bad["isError"], true);
+    assert.match(textOf(bad), /regex.*invalid/i);
+  });
+
+  test("ignoreCase, context, limit and output_modes over the textual provider", async () => {
+    await fixture.write("gran-ctx.txt", "before\nAPPLICATION/JSON here\nafter\nneedle two\nneedle three\n");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const ci = await tool.execute("g4", { query: '"application/json"', scope: "gran-ctx.txt", ignoreCase: true, context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(ci["isError"], undefined, textOf(ci));
+    assert.match(textOf(ci), /gran-ctx\.txt-1- before/);
+    assert.match(textOf(ci), /gran-ctx\.txt:2: APPLICATION\/JSON here/);
+    assert.match(textOf(ci), /gran-ctx\.txt-3- after/);
+    const cs = await tool.execute("g5", { query: '"application/json"', scope: "gran-ctx.txt", ignoreCase: false }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(cs), /no match within scope\/coverage/);
+    const limited = await tool.execute("g6", { query: '"needle"', scope: "gran-ctx.txt", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const hitLines = textOf(limited).split("\n").filter((l) => /^gran-ctx\.txt:\d+:/.test(l));
+    assert.equal(hitLines.length, 1, textOf(limited));
+    const files = await tool.execute("g7", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(files), "[search: mode=text scope=gran-ctx.txt] literal\ngran-ctx.txt");
+    const count = await tool.execute("g8", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(count), "[search: mode=text scope=gran-ctx.txt] literal\ngran-ctx.txt: 2");
+    const emptyCount = await tool.execute("g9", { query: '"ABSENT_NEEDLE_XYZ"', scope: "gran-ctx.txt", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(emptyCount), /count: 0/);
+  });
+
+  test("include/exclude filter text candidates and escaping or symlink patterns are refused", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const inc = await tool.execute("g10", { query: '"application/json"', include: ["src/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(inc), /src\/http\.ts:/);
+    assert.doesNotMatch(textOf(inc), /docs\/http\.md/);
+    const exc = await tool.execute("g11", { query: '"application/json"', exclude: ["src/**", "docs/**", "@policy/**", "policy/**"], output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(exc), /^(src|docs|@policy|policy)\//m, textOf(exc));
+    for (const include of [["../outside/**"], ["/etc/**"], ["escape-link/**"], ["src\\**.ts"]]) {
+      const refused = await tool.execute("g12", { query: '"application/json"', include }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(refused["isError"], true, include.join(","));
+      assert.match(textOf(refused), /include/);
+    }
+  });
+
+  test("structural and path routes refuse text-only options by name", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const structuralRefusal = await tool.execute("g13", { query: "refreshSession", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(structuralRefusal["isError"], true);
+    assert.match(textOf(structuralRefusal), /"regex" is a text\/path-only search option/);
+    assert.equal(structural.searches.length, 0);
+    const pathRefusal = await tool.execute("g14", { query: "src/**/*.ts", context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(pathRefusal["isError"], true);
+    assert.match(textOf(pathRefusal), /"context" is a text-only search option/);
+  });
+
+  test("path route supports files/count/limit/include/exclude with bounded walker", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const count = await tool.execute("g15", { query: "src/**/*.ts", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(count), /count: [1-9]\d*$/m, textOf(count));
+    const limited = await tool.execute("g16", { query: "src/**/*.ts", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const lines = textOf(limited).split("\n").filter((l) => l.endsWith(".ts"));
+    assert.equal(lines.length, 1, textOf(limited));
+    const filtered = await tool.execute("g17", { query: "src/**/*.ts", exclude: ["src/session.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(filtered), /session\.ts/);
+    assert.match(textOf(filtered), /middleware\.ts/);
+  });
+
+  test("options route names textual-provider unavailability instead of empty proof", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const custom = {
+      ...deps({ structural }),
+      providers: () => ({ structural }),
+    } as SearchToolDeps;
+    const tool = createSearchTool(custom) as unknown as Registered;
+    const out = await tool.execute("g18", { query: '"application/json"', regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], true);
+    assert.match(textOf(out), /textual provider.*unavailable|unavailable.*textual provider/i);
+    const plain = await tool.execute("g19", { query: '"application/json"' }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(plain["isError"], undefined, "omitting options keeps the host literal route");
+    assert.match(textOf(plain), /application\/json/);
+  });
+
+  test("offset+limit paginate content/files_with_matches/count; past end is an explicit notice", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const page2 = await tool.execute("g20", { query: '"needle"', scope: "gran-ctx.txt", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(page2["isError"], undefined, textOf(page2));
+    assert.match(textOf(page2), /gran-ctx\.txt:5: needle three/);
+    assert.doesNotMatch(textOf(page2), /needle two/);
+    const past = await tool.execute("g21", { query: '"needle"', scope: "gran-ctx.txt", offset: 99, limit: 5 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=99 is past the end \(2 matches\); no entries at this offset/);
+    assert.doesNotMatch(textOf(past), /no match within scope\/coverage/, "past-end offset is not a false empty");
+    const filesPast = await tool.execute("g22", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "files_with_matches", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(filesPast), /offset=1 is past the end \(1 file\); no entries at this offset/);
+    const countPast = await tool.execute("g23", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "count", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(countPast), /no entries at this offset/);
+  });
+
+  test("path route offset paginates files and past-end is explicit", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const past = await tool.execute("g24", { query: "src/**/*.ts", offset: 9999 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=9999 is past the end \([1-9]\d* files\); no entries at this offset/, textOf(past));
+  });
+
+  test("description carries Bash-to-search bridge examples for the new options", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    assert.match(tool.description, /regex/);
+    assert.match(tool.description, /ignoreCase/);
+    assert.match(tool.description, /context/);
+    assert.match(tool.description, /output_mode/);
+    assert.match(tool.description, /files_with_matches/);
+    assert.match(tool.description, /grep -rl/);
+    assert.match(tool.description, /grep -c/);
+    assert.match(tool.description, /include/);
   });
 });

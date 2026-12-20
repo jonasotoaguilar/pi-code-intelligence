@@ -17,8 +17,8 @@
  * an empty result states its scope/coverage and never claims completeness or proof of absence.
  */
 
-import { stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   createFindToolDefinition,
@@ -117,6 +117,7 @@ export const SEARCH_TOOL_DESCRIPTION =
   "Empty means no match within scope/coverage, not proof of absence. " +
   "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
   "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
+  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Path queries accept the same output_mode/limit/offset/include/exclude. Text/path options are refused on structural routes. " +
   "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
@@ -143,10 +144,239 @@ export const SearchInputSchema = Type.Object(
           'Optional working directory, e.g. another linked worktree; a relative path resolves against the call cwd. Defaults to the call cwd.',
       }),
     ),
+    regex: Type.Optional(
+      Type.Boolean({
+        description:
+          "Text route only: regular-expression query instead of literal text (default literal).",
+      }),
+    ),
+    ignoreCase: Type.Optional(
+      Type.Boolean({
+        description: "Text route only: case-insensitive matching (default case-sensitive).",
+      }),
+    ),
+    context: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 5,
+        description: "Text hits only: context lines around each match, 0-5 (default 0).",
+      }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: 500,
+        description:
+          "Bound returned matches/files: text default 100, path default 1000; 1-500.",
+      }),
+    ),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 10000,
+        description:
+          "Skip this many matches/files before returning (default 0); pair with limit to paginate. Past the end returns an explicit offset notice.",
+      }),
+    ),
+    output_mode: Type.Optional(
+      Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], {
+        description:
+          'Output shape like grep: "content" (default, matching lines), "files_with_matches" (grep -rl paths), or "count" (grep -c per-file counts; path: file count).',
+      }),
+    ),
+    include: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+        minItems: 1,
+        maxItems: 8,
+        description:
+          "Up to 8 workspace-relative path/glob filters; only matching candidates are searched.",
+      }),
+    ),
+    exclude: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+        minItems: 1,
+        maxItems: 8,
+        description:
+          "Up to 8 workspace-relative path/glob filters; matching candidates are excluded.",
+      }),
+    ),
   },
   { additionalProperties: false },
 );
 export type SearchInput = Static<typeof SearchInputSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Granularity options (T1): additive text/path controls, absent = shipped   */
+/* -------------------------------------------------------------------------- */
+
+export const SEARCH_GRANULARITY_FIELDS = ["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const;
+export type SearchGranularityField = (typeof SEARCH_GRANULARITY_FIELDS)[number];
+export const SEARCH_OUTPUT_MODES = ["content", "files_with_matches", "count"] as const;
+export const SEARCH_MAX_OFFSET = 10000;
+export const SEARCH_MAX_INCLUDE_FILTERS = 8;
+export const SEARCH_MAX_CONTEXT = 5;
+export const SEARCH_MAX_LIMIT = 500;
+
+/** The granularity options present (not `undefined`) on an input, in canonical order. */
+export function presentGranularityFields(input: Readonly<Record<string, unknown>>): SearchGranularityField[] {
+  return SEARCH_GRANULARITY_FIELDS.filter((field) => input[field] !== undefined);
+}
+
+function granularityPatternError(field: "include" | "exclude", pattern: unknown): string | undefined {
+  if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > 200) {
+    return `"${field}" patterns must be non-empty strings of at most 200 characters`;
+  }
+  if (/[\u0000-\u001f]/.test(pattern)) return `"${field}" pattern ${JSON.stringify(pattern)} carries control characters`;
+  if (pattern.includes("\\")) return `"${field}" pattern ${JSON.stringify(pattern)} uses a backslash; use forward slashes`;
+  if (pattern.startsWith("/") || /^[A-Za-z]:/.test(pattern)) return `"${field}" pattern ${JSON.stringify(pattern)} is absolute; patterns must be workspace-relative`;
+  if (pattern.split("/").includes("..")) return `"${field}" pattern ${JSON.stringify(pattern)} escapes the workspace ('..' segments are refused)`;
+  return undefined;
+}
+
+/**
+ * Validates the granularity fields of a raw input (schema-validated calls pass trivially; direct
+ * `execute` callers and `search_many`'s manual validation share this one rule set). Returns one
+ * named error, or `undefined` when every present field is valid.
+ */
+export function validateSearchGranularity(input: Readonly<Record<string, unknown>>): string | undefined {
+  for (const field of ["regex", "ignoreCase"] as const) {
+    if (input[field] !== undefined && typeof input[field] !== "boolean") return `"${field}" must be a boolean`;
+  }
+  const context = input["context"];
+  if (context !== undefined && (typeof context !== "number" || !Number.isInteger(context) || context < 0 || context > SEARCH_MAX_CONTEXT)) {
+    return `"context" must be an integer between 0 and ${SEARCH_MAX_CONTEXT}`;
+  }
+  const limit = input["limit"];
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > SEARCH_MAX_LIMIT)) {
+    return `"limit" must be an integer between 1 and ${SEARCH_MAX_LIMIT}`;
+  }
+  const offset = input["offset"];
+  if (offset !== undefined && (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > SEARCH_MAX_OFFSET)) {
+    return `"offset" must be an integer between 0 and ${SEARCH_MAX_OFFSET}`;
+  }
+  const format = input["output_mode"];
+  if (format !== undefined && !(SEARCH_OUTPUT_MODES as readonly string[]).includes(format as string)) {
+    return `"output_mode" must be one of "content", "files_with_matches" or "count"`;
+  }
+  for (const field of ["include", "exclude"] as const) {
+    const value = input[field];
+    if (value === undefined) continue;
+    if (!Array.isArray(value) || value.length < 1 || value.length > SEARCH_MAX_INCLUDE_FILTERS) {
+      return `"${field}" must be an array of 1 to ${SEARCH_MAX_INCLUDE_FILTERS} patterns`;
+    }
+    for (const pattern of value) {
+      const error = granularityPatternError(field, pattern);
+      if (error !== undefined) return error;
+    }
+  }
+  return undefined;
+}
+
+/** The named refusal for granularity options a route cannot honour, or `undefined` when it can. */
+export function granularityRefusalForMode(mode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): string | undefined {
+  const present = presentGranularityFields(input);
+  if (present.length === 0) return undefined;
+  if (mode !== "text" && mode !== "path") {
+    return `"${present[0]}" is a text/path-only search option and cannot be used with a structural (${mode}) search; omit it or use a literal text or path/glob query`;
+  }
+  if (mode === "path") {
+    const textOnly = present.find((f) => f === "regex" || f === "ignoreCase" || f === "context");
+    if (textOnly !== undefined) {
+      return `"${textOnly}" is a text-only search option and cannot be used with a path search; omit it`;
+    }
+    return undefined;
+  }
+  if ((input["context"] as number | undefined) !== undefined && (input["context"] as number) > 0 && input["output_mode"] !== undefined && input["output_mode"] !== "content") {
+    return `"context" cannot be combined with output_mode ${JSON.stringify(input["output_mode"])}; context lines are shown only in content output_mode`;
+  }
+  return undefined;
+}
+
+function granularitySegmentMatches(patternSegment: string, value: string): boolean {
+  let source = "";
+  for (let i = 0; i < patternSegment.length; i += 1) {
+    const ch = patternSegment[i]!;
+    if (ch === "*") source += "[^/]*";
+    else if (ch === "?") source += "[^/]";
+    else if (ch === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (patternSegment[j] === "!" || patternSegment[j] === "^") { negated = true; j += 1; }
+      let cls = "";
+      let closed = false;
+      while (j < patternSegment.length) {
+        const c = patternSegment[j]!;
+        if (c === "]" && cls.length > 0) { closed = true; break; }
+        cls += c === "\\" ? "\\\\" : c;
+        j += 1;
+      }
+      if (!closed || cls.length === 0) source += "\\[";
+      else { source += `[${negated ? "^" : ""}${cls}]`; i = j; }
+    } else if (/[.+^${}()|\\]/.test(ch)) source += `\\${ch}`;
+    else source += ch;
+  }
+  return new RegExp(`^${source}$`).test(value);
+}
+
+/**
+ * Glob match shared by both tools: a pattern with no slash matches the basename at any depth,
+ * otherwise `**` spans whole segments and `*`/`?`/character classes stay inside one segment.
+ */
+export function searchGlobMatches(pattern: string, value: string): boolean {
+  const normalized = pattern.replace(/^\.\//, "").replace(/\/$/, "");
+  if (!normalized.includes("/")) return granularitySegmentMatches(normalized, value.slice(value.lastIndexOf("/") + 1));
+  const wanted = normalized.split("/");
+  const actual = value.split("/");
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === wanted.length) return si === actual.length;
+    const segment = wanted[pi]!;
+    if (segment === "**") {
+      for (let skip = si; skip <= actual.length; skip += 1) if (matchFrom(pi + 1, skip)) return true;
+      return false;
+    }
+    return si < actual.length && granularitySegmentMatches(segment, actual[si]!) && matchFrom(pi + 1, si + 1);
+  };
+  return matchFrom(0, 0);
+}
+
+/** True when a workspace-relative candidate path survives the include/exclude filters. */
+export function pathMatchesGranularityFilters(
+  workspaceRelativePath: string,
+  include: readonly string[] | undefined,
+  exclude: readonly string[] | undefined,
+): boolean {
+  if (include !== undefined && include.length > 0 && !include.some((p) => searchGlobMatches(p, workspaceRelativePath))) return false;
+  if (exclude !== undefined && exclude.some((p) => searchGlobMatches(p, workspaceRelativePath))) return false;
+  return true;
+}
+
+/**
+ * Validates the literal directory prefix of every include/exclude pattern against the authorized
+ * read roots, so a pattern naming a symlink that escapes the workspace is refused before it can
+ * select or hide paths. Returns the named refusal, or `undefined`.
+ */
+export async function validateGranularityPathFilters(
+  authorizedScope: AuthorizedScope,
+  workspace: WorkspaceIdentity,
+  input: Readonly<Record<string, unknown>>,
+): Promise<string | undefined> {
+  for (const field of ["include", "exclude"] as const) {
+    const value = input[field];
+    if (!Array.isArray(value)) continue;
+    for (const pattern of value as string[]) {
+      const globIndex = pattern.search(/[*?[]/);
+      const head = globIndex === -1 ? pattern : pattern.slice(0, globIndex);
+      const slash = head.lastIndexOf("/");
+      const prefix = slash === -1 ? "" : head.slice(0, slash);
+      if (prefix.length === 0) continue;
+      const guarded = await resolveReadablePath(authorizedScope, workspace, prefix);
+      if (guarded.status === "denied") {
+        return `"${field}" pattern ${JSON.stringify(pattern)} is outside every authorized read root (${guarded.detail})`;
+      }
+    }
+  }
+  return undefined;
+}
 
 export interface SearchToolDetails {
   /** The route actually taken (the precedence winner), visible without telemetry: adoption is not evidence. */
@@ -163,7 +393,7 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code.",
+  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text options: regex, ignoreCase, context, limit, offset, output_mode, include/exclude.",
   "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
 ];
 
@@ -663,6 +893,20 @@ export function createSearchTool(
       scopeRoot = guarded.realPath;
     }
 
+    // Include/exclude patterns are validated against the authorized roots before anything runs:
+    // a pattern whose literal prefix escapes (including through a symlink) is refused by name.
+    // Structural refusals already happened in `execute`, so only text/path reach this point.
+    if (presentGranularityFields(params).length > 0) {
+      const filterError = await validateGranularityPathFilters(authorizedScope, workspace, params);
+      if (filterError !== undefined) {
+        return {
+          text: `${header}\nDenied: ${filterError}`,
+          details: { mode },
+          isError: true,
+        };
+      }
+    }
+
     const hostCtx = { ...(ctx as Record<string, unknown>), cwd: workspace.root };
 
     // Host text/path results are relative to their search root, so the validated scope is
@@ -730,7 +974,253 @@ export function createSearchTool(
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 
+    const hasGranularity = presentGranularityFields(params).length > 0;
+    const outputMode = (params.output_mode ?? "content") as "content" | "files_with_matches" | "count";
+    const offset = params.offset ?? 0;
+    const truncateLineForDisplay = (line: string): string => {
+      const clean = line.replace(/\r$/, "");
+      return clean.length > 500 ? `${clean.slice(0, 500)}\u2026` : clean;
+    };
+
+    /**
+     * The granularity text route: the composed textual provider (the same one `search_many`
+     * uses) answers with typed evidence — host grep display text is never parsed. Regex,
+     * case and the match bound go to the provider natively; include/exclude filter its
+     * verified hits by workspace-relative path; context lines are read back through the
+     * scope guard. A missing/unavailable provider is a named error, never empty proof;
+     * omitting every option keeps the host literal route above/below.
+     */
+    const providerTextOutcome = async (): Promise<SearchOutcome> => {
+      const textual = plan.providers.textual;
+      const unavailable = (detail: string): SearchOutcome => ({
+        text: `${scopedHeader} literal\nError: textual provider unavailable (${detail}); retry without text options to use the host literal search`,
+        details: { mode },
+        isError: true,
+      });
+      if (textual === undefined) return unavailable("no textual provider is composed");
+      const pattern = literalTerm(params.query);
+      if (params.regex === true) {
+        try { new RegExp(pattern); } catch (error) {
+          return {
+            text: `${scopedHeader} literal\nError: regex ${JSON.stringify(pattern)} is invalid: ${error instanceof Error ? error.message : String(error)}`,
+            details: { mode },
+            isError: true,
+          };
+        }
+      }
+      const { sessionId, branchId } = sessionIdsOf(toolContext);
+      const controller = new AbortController();
+      const abort = (): void => controller.abort();
+      if (signal?.aborted === true) controller.abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+      try {
+        const requestContext: RequestContext = {
+          workspace, sessionId, branchId, callId: toolCallId,
+          role: plan.defaults.role, modelProfile: plan.defaults.modelProfile,
+          authorizedScope, deadlineMs: budgets.deadlineMs, signal: controller.signal,
+        };
+        const limit = params.limit ?? SEARCH_TEXT_LIMIT;
+        const outcome = await textual.search(requestContext, {
+          pattern,
+          mode: params.regex === true ? "regex" : "literal",
+          ...(params.ignoreCase === true ? { caseSensitive: false } : {}),
+          maxMatches: offset + limit,
+          ...(scopePath === undefined ? {} : { paths: [scopePath] }),
+        });
+        if (controller.signal.aborted) {
+          return { text: `${scopedHeader} literal\nError: textual search cancelled`, details: { mode }, isError: true };
+        }
+        const emptyBody = outputMode === "count" ? "count: 0" : "No matches found";
+        const pastEndOutcome = (total: number, unit: string): SearchOutcome => ({
+          text: `${scopedHeader} literal\n[search: offset=${String(offset)} is past the end (${String(total)} ${unit}); no entries at this offset]`,
+          details: { mode },
+        });
+        const emptyOutcome = (footer: string): SearchOutcome => ({
+          text: `${scopedHeader} literal\n${emptyBody}${footer}\n${EMPTY_NOTE}`,
+          details: { mode },
+        });
+        switch (outcome.status) {
+          case "ok":
+          case "partial":
+          case "stale": {
+            interface Hit { readonly path: string; readonly line: number; readonly preview: string }
+            const seen = new Set<string>();
+            const hits: Hit[] = [];
+            for (const item of outcome.value.items) {
+              const ref = item.refs[0];
+              if (ref === undefined) continue;
+              const key = `${ref.relativePath}:${String(ref.startLine)}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              if (!pathMatchesGranularityFilters(ref.relativePath, params.include, params.exclude)) continue;
+              hits.push({ path: ref.relativePath, line: ref.startLine, preview: item.kind === "text-match" ? item.preview : "" });
+            }
+            hits.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
+            const providerFooter = outcome.value.limits.length > 0 ? [`[search: ${outcome.value.limits.join("; ")}]`] : [];
+            const makeFooter = (omitted: number): string => {
+              const footers = [...providerFooter];
+              if (omitted > 0) footers.push(`[search: limit=${String(limit)} reached; ${String(omitted)} more matches omitted]`);
+              return footers.length > 0 ? `\n${footers.join("\n")}` : "";
+            };
+            if (outputMode === "files_with_matches") {
+              const files = [...new Set(hits.map((h) => h.path))];
+              if (offset > 0 && offset >= files.length) return pastEndOutcome(files.length, files.length === 1 ? "file" : "files");
+              if (files.length === 0) return emptyOutcome(makeFooter(0));
+              const windowFiles = files.slice(offset, offset + limit);
+              return { text: `${scopedHeader} literal\n${windowFiles.join("\n")}${makeFooter(Math.max(0, files.length - offset - windowFiles.length))}`, details: { mode } };
+            }
+            if (outputMode === "count") {
+              const counts = new Map<string, number>();
+              for (const hit of hits) counts.set(hit.path, (counts.get(hit.path) ?? 0) + 1);
+              const entries = [...counts.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+              if (offset > 0 && offset >= entries.length) return pastEndOutcome(entries.length, entries.length === 1 ? "file" : "files");
+              if (entries.length === 0) return emptyOutcome(makeFooter(0));
+              const windowEntries = entries.slice(offset, offset + limit);
+              const body = windowEntries.map(([p, n]) => `${p}: ${String(n)}`).join("\n");
+              return { text: `${scopedHeader} literal\n${body}${makeFooter(Math.max(0, entries.length - offset - windowEntries.length))}`, details: { mode } };
+            }
+            if (offset > 0 && offset >= hits.length) return pastEndOutcome(hits.length, hits.length === 1 ? "match" : "matches");
+            if (hits.length === 0) return emptyOutcome(makeFooter(0));
+            const capped = hits.slice(offset, offset + limit);
+            const footer = makeFooter(Math.max(0, hits.length - offset - capped.length));
+            const contextLines = params.context ?? 0;
+            if (contextLines === 0) {
+              const body = capped.map((h) => `${h.path}:${String(h.line)}: ${truncateLineForDisplay(h.preview)}`).join("\n");
+              return { text: `${scopedHeader} literal\n${body}${footer}`, details: { mode } };
+            }
+            const byPath = new Map<string, Hit[]>();
+            for (const hit of capped) {
+              const group = byPath.get(hit.path) ?? [];
+              group.push(hit);
+              byPath.set(hit.path, group);
+            }
+            const rendered: string[] = [];
+            for (const [path, group] of [...byPath.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+              const guarded = await resolveReadablePath(authorizedScope, workspace, path);
+              const raw = guarded.status === "allowed" ? await readFile(guarded.realPath, "utf8").catch(() => undefined) : undefined;
+              if (raw === undefined) {
+                for (const hit of group) rendered.push(`${hit.path}:${String(hit.line)}: ${truncateLineForDisplay(hit.preview)}`);
+                continue;
+              }
+              const lines = raw.split("\n");
+              const matchLines = new Set(group.map((h) => h.line));
+              const shown = new Set<number>();
+              for (const hit of group) {
+                for (let n = Math.max(1, hit.line - contextLines); n <= Math.min(lines.length, hit.line + contextLines); n += 1) {
+                  if (shown.has(n)) continue;
+                  shown.add(n);
+                  const text = truncateLineForDisplay(lines[n - 1] ?? "");
+                  rendered.push(matchLines.has(n) ? `${path}:${String(n)}: ${text}` : `${path}-${String(n)}- ${text}`);
+                }
+              }
+            }
+            rendered.sort((a, b) => a.localeCompare(b));
+            // Re-sort rendered lines by (path, numeric line) for stable grouped output.
+            const parsed = rendered.map((line) => {
+              const m = /^(.+?)[:\-]((?:\d+))[:\-]/.exec(line);
+              return { line, path: m?.[1] ?? line, n: m === null ? 0 : Number(m[2]) };
+            });
+            parsed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.n - b.n));
+            return { text: `${scopedHeader} literal\n${parsed.map((p) => p.line).join("\n")}${footer}`, details: { mode } };
+          }
+          case "no-matches":
+            return offset > 0 ? pastEndOutcome(0, "matches") : emptyOutcome("");
+          case "denied":
+            return { text: `${scopedHeader} literal\nDenied: textual provider refused this search (${outcome.detail})`, details: { mode }, isError: true };
+          case "timeout":
+            return { text: `${scopedHeader} literal\nError: textual search timed out after ${String(outcome.deadlineMs)} ms`, details: { mode }, isError: true };
+          case "cancelled":
+            return { text: `${scopedHeader} literal\nError: textual search cancelled`, details: { mode }, isError: true };
+          case "unsupported":
+            return unavailable(`unsupported capability ${outcome.capability}: ${outcome.detail}`);
+          case "backend-failure":
+            return unavailable(`${outcome.reason}: ${outcome.detail}`);
+        }
+      } finally {
+        signal?.removeEventListener("abort", abort);
+      }
+    };
+
+    /**
+     * The granularity path route: a bounded typed walk of the validated anchor (symlinks and
+     * `.git`/`node_modules` never descended), never host find/ls display text. Candidates are
+     * anchor-relative file paths (plain directory: its immediate entries), filtered by
+     * include/exclude on their workspace-relative spelling, sorted, deduped and capped.
+     */
+    const walkerPathOutcome = async (patternIn: string): Promise<SearchOutcome> => {
+      const anchor = scopeRoot ?? workspace.root;
+      const cap = params.limit ?? SEARCH_PATH_LIMIT;
+      const emptyOutcome = (footer: string): SearchOutcome => ({
+        text: `${scopedHeader}\n${outputMode === "count" ? "count: 0" : "No matches found"}${footer}\n${EMPTY_NOTE}`,
+        details: { mode },
+      });
+      interface Candidate { readonly abs: string; readonly display: string }
+      const finish = (candidates: Candidate[], walkTruncated: boolean): SearchOutcome => {
+        const seen = new Set<string>();
+        const unique: Candidate[] = [];
+        for (const c of candidates) {
+          if (seen.has(c.display)) continue;
+          seen.add(c.display);
+          unique.push(c);
+        }
+        unique.sort((a, b) => (a.display < b.display ? -1 : a.display > b.display ? 1 : 0));
+        const filtered = unique.filter((c) => pathMatchesGranularityFilters(relative(workspace.root, c.abs).split("\\").join("/"), params.include, params.exclude));
+        if (offset > 0 && offset >= filtered.length) {
+          return { text: `${scopedHeader}\n[search: offset=${String(offset)} is past the end (${String(filtered.length)} ${filtered.length === 1 ? "file" : "files"}); no entries at this offset]`, details: { mode } };
+        }
+        const windowed = filtered.slice(offset, offset + cap);
+        const footers: string[] = [];
+        if (filtered.length > offset + windowed.length) footers.push(`[search: limit=${String(cap)} reached; ${String(filtered.length - offset - windowed.length)} more paths omitted]`);
+        if (walkTruncated) footers.push("[search: path walk limit reached]");
+        const footer = footers.length > 0 ? `\n${footers.join("\n")}` : "";
+        if (windowed.length === 0) return emptyOutcome(footer);
+        if (outputMode === "count") return { text: `${scopedHeader}\ncount: ${String(filtered.length)}${footer}`, details: { mode } };
+        return { text: `${scopedHeader}\n${windowed.map((c) => c.display).join("\n")}${footer}`, details: { mode } };
+      };
+      const toCandidate = (abs: string): Candidate => ({ abs, display: relative(anchor, abs).split("\\").join("/") });
+      if (!GLOB_CHARS.test(patternIn)) {
+        const target = patternIn === "." ? anchor : join(anchor, patternIn);
+        const workspaceRelative = relative(workspace.root, target).split("\\").join("/");
+        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, workspaceRelative === "" ? "." : workspaceRelative);
+        if (guarded.status === "denied") return deniedPath(`path query "${params.query}" is not readable (${guarded.detail})`);
+        const info = await lstat(target).catch(() => undefined);
+        if (info === undefined || info.isSymbolicLink()) return finish([], false);
+        if (info.isFile()) return finish([toCandidate(target)], false);
+        if (!info.isDirectory()) return finish([], false);
+        const entries = await readdir(target, { withFileTypes: true }).catch(() => undefined);
+        if (entries === undefined) return finish([], false);
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        const listed = entries.filter((e) => !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules");
+        return finish(listed.map((e) => toCandidate(join(target, e.name))), false);
+      }
+      const matches: Candidate[] = [];
+      let scanned = 0;
+      let walkTruncated = false;
+      const pending: string[] = [anchor];
+      while (pending.length > 0) {
+        const current = pending.shift()!;
+        const entries = await readdir(current, { withFileTypes: true }).catch(() => undefined);
+        if (entries === undefined) continue;
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const entry of entries) {
+          scanned += 1;
+          if (scanned > 10_000) { walkTruncated = true; pending.length = 0; break; }
+          if (entry.isSymbolicLink()) continue;
+          const abs = join(current, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name !== ".git" && entry.name !== "node_modules") pending.push(abs);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          const anchorRelative = relative(anchor, abs).split("\\").join("/");
+          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: anchorRelative });
+        }
+      }
+      return finish(matches, walkTruncated);
+    };
+
     if (mode === "text") {
+      if (hasGranularity) return providerTextOutcome();
       const text = await hostText(literalTerm(params.query));
       return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
     }
@@ -740,6 +1230,7 @@ export function createSearchTool(
       if ("denied" in checked) {
         return deniedPath(checked.denied);
       }
+      if (hasGranularity) return walkerPathOutcome(checked.pattern);
       let text: string;
       if (!GLOB_CHARS.test(checked.pattern) && scopePath === undefined) {
         // A plain path names one place: a directory is listed, a file is found by its path.
@@ -877,6 +1368,22 @@ export function createSearchTool(
       if (params.query === undefined || params.query.trim().length === 0) {
         return {
           content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+      const granularityError = validateSearchGranularity(params as Record<string, unknown>);
+      if (granularityError !== undefined) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${granularityError}` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+      const refusal = granularityRefusalForMode(mode, params as Record<string, unknown>);
+      if (refusal !== undefined) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${refusal}` }],
           details: { mode },
           isError: true,
         };

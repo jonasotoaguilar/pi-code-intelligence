@@ -673,3 +673,80 @@ describe("search_many path containment, glob parity and abort (verifier blockers
     assert.deepEqual(s.queries[0]?.hits, []);
   });
 });
+
+describe("search_many granularity options (T1)", () => {
+  test("schema accepts bounded per-query granularity fields", () => {
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", regex: true, ignoreCase: true, context: 2, limit: 10, offset: 1, output_mode: "content", include: ["src/**"], exclude: ["docs/**"] }] }), true);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", limit: 0 }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", limit: 501 }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", context: 6 }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", offset: -1 }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", output_mode: "files" }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", include: Array.from({ length: 9 }, () => "a") }] }), false);
+    assert.equal(Value.Check(SearchManyInputSchema, { queries: [{ query: "x", mode: "text" }] }), false);
+  });
+
+  test("text query forwards regex/ignoreCase/limit and applies include filtering", async () => {
+    const textual = fakeTextual((q) => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", q.pattern), textHit("tests/session.test.ts", 3, hashes["tests/session.test.ts"] ?? "", q.pattern)]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("m1", { queries: [{ query: '"refreshSession"', regex: true, ignoreCase: true, limit: 5, include: ["src/**"] }] }, undefined, undefined, toolContext());
+    assert.equal(textual.searches[0]?.mode, "regex");
+    assert.equal(textual.searches[0]?.caseSensitive, false);
+    assert.equal(textual.searches[0]?.maxMatches, 5);
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "found", JSON.stringify(s.queries[0]));
+    assert.deepEqual(s.queries[0]?.hits.map((h) => h["path"]), ["src/session.ts"]);
+  });
+
+  test("limit caps typed hits below the batch cap with omitted count", async () => {
+    const textual = fakeTextual((q) => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", q.pattern), textHit("src/session.ts", 11, hashes["src/session.ts"] ?? "", q.pattern)]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("m2", { queries: [{ query: '"refreshSession"', limit: 1 }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.hits.length, 1);
+    assert.equal(s.queries[0]?.omittedHits, 1);
+  });
+
+  test("path query applies include/exclude and limit", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("m3", { queries: [{ query: "src/**/*.ts", exclude: ["src/session.ts"], limit: 1 }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "found", JSON.stringify(s.queries[0]));
+    assert.equal(s.queries[0]?.hits.length, 1);
+    assert.notEqual(s.queries[0]?.hits[0]?.["path"], "src/session.ts");
+  });
+
+  test("unsupported granularity per route is a named per-query error, siblings still answer", async () => {
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("m4", { queries: [{ query: "refreshSession", regex: true }, { query: '"application/json"', context: 1 }, { query: '"application/json"', output_mode: "files_with_matches" }, { query: "src/**/*.ts", ignoreCase: true }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.outcome, "error");
+    assert.match(s.queries[0]?.message ?? "", /"regex" is a text\/path-only search option/);
+    assert.match(s.queries[1]?.message ?? "", /"context" is not supported in search_many/);
+    assert.match(s.queries[2]?.message ?? "", /"output_mode" is not supported in search_many/);
+    assert.match(s.queries[3]?.message ?? "", /"ignoreCase" is a text-only search option/);
+  });
+
+  test("offset paginates typed text hits and past-end names the offset", async () => {
+    const textual = fakeTextual((q) => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", q.pattern), textHit("src/session.ts", 11, hashes["src/session.ts"] ?? "", q.pattern), textHit("src/session.ts", 12, hashes["src/session.ts"] ?? "", q.pattern)]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const page = await tool.execute("m6", { queries: [{ query: '"refreshSession"', offset: 2, limit: 1 }] }, undefined, undefined, toolContext());
+    const s1 = page["structuredContent"] as ManyResult;
+    assert.equal(s1.queries[0]?.hits.length, 1);
+    assert.equal(s1.queries[0]?.hits[0]?.["startLine"], 12);
+    const past = await tool.execute("m7", { queries: [{ query: '"refreshSession"', offset: 99 }] }, undefined, undefined, toolContext());
+    const s2 = past["structuredContent"] as ManyResult;
+    assert.equal(s2.queries[0]?.outcome, "empty", JSON.stringify(s2.queries[0]));
+    assert.match(s2.queries[0]?.message ?? "", /offset=99: no entries at this offset/);
+  });
+
+  test("invalid granularity values fail the whole call before any provider", async () => {
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const outcome = await tool.execute("m5", { queries: [{ query: '"x"', context: 6 }] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], true);
+    assert.match(textOf(outcome), /context/);
+    assert.equal(textual.searches.length, 0);
+  });
+});
