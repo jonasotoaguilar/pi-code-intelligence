@@ -53,7 +53,8 @@ describe("edit contract", () => {
 
   test("the description is the host's own and the capabilities ride in prompt metadata", () => {
     const section = editSection();
-    assert.match(section, /the host's own description with one appended sentence advertising `replace_all`/);
+    assert.match(section, /the host's own description with appended sentences advertising `replace_all`/);
+    assert.match(section, /`range` with `newText` for 1-based inclusive lines/);
     assert.equal(section.includes("Also edits several files in one call"), false, "the description sentence is gone");
     assert.match(EDIT_PROMPT_SNIPPET, /`files`/);
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
@@ -152,6 +153,27 @@ describe("edit contract", () => {
     const section = editSection();
     assert.match(section, /documentation, not guarantees/);
     assert.equal(/<!-- pinned by /.test(section), false, "no comment claims a backing test the repository does not check");
+  });
+
+  test("the range form's refusals and semantics are quoted in the contract", () => {
+    const section = editSection();
+    for (const message of [
+      'edit: "range" and "edits" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
+      'edit: "range" and "files" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
+      'edit: "range" and "replace_all" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
+      'edit: "range" requires a non-empty "path".',
+      'edit: "range" requires a string "newText" (use "" to delete the selected lines).',
+      'edit: "range" must be an object with integer "startLine" and "endLine".',
+      'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.',
+      "edit: range file is not valid UTF-8 in <path>; nothing was changed.",
+      "edit: range produced no change in <path>; nothing was changed.",
+      "Successfully edited lines <start>-<end> in <path>.",
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the range text: ${message}`);
+    }
+    assert.match(section, /empty deletes the selected lines and their terminators/);
+    assert.match(section, /final unterminated line gains none/);
+    assert.match(section, /`details` `\{range:\{startLine,endLine\}, replacedLines\}`/);
   });
 
   test("the inventory row names edit's additive batch, and write stays preserved", () => {

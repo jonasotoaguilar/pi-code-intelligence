@@ -146,7 +146,7 @@ describe("a call that names a path is the host's own edit", () => {
     assert.equal(ours.name, EDIT_REPLACEMENT_TOOL_NAME);
     assert.equal(ours.description?.startsWith(theirs.description ?? ""), true, "the description keeps the host's own text first");
     assert.deepEqual(ours.outputSchema, theirs.outputSchema);
-    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "path", "replace_all"]);
+    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "newText", "path", "range", "replace_all"]);
     assert.equal(ours.description?.startsWith(theirs.description ?? "") ?? false, true, "the description keeps the host's text first");
     assert.match(ours.description ?? "", /replace_all/);
     // The native properties are the host's own objects: each keeps the host's type and its own
@@ -1196,6 +1196,223 @@ describe("stale edit guard (T1): internal read snapshots, no model-visible hash"
     const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, root);
     assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(result)), false);
     assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* range: single-file 1-based inclusive line replacement                     */
+/* -------------------------------------------------------------------------- */
+
+describe("range replaces selected lines only, lexically", () => {
+  const RANGE_AND_EDITS = 'edit: "range" and "edits" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+  const RANGE_AND_FILES = 'edit: "range" and "files" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+  const RANGE_AND_REPLACE_ALL = 'edit: "range" and "replace_all" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+  const RANGE_REQUIRES_NEWTEXT = 'edit: "range" requires a string "newText" (use "" to delete the selected lines).';
+  const RANGE_REQUIRES_PATH = 'edit: "range" requires a non-empty "path".';
+  const NEWTEXT_REQUIRES_RANGE = 'edit: "newText" requires a "range" with "startLine" and "endLine".';
+  const RANGE_SHAPE = 'edit: "range" must be an object with integer "startLine" and "endLine".';
+  const RANGE_BOUNDS = 'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.';
+
+  test("the schema admits the range form and refuses non-integer lines", () => {
+    const ours = harness().parameters as never;
+    assert.equal(Value.Check(ours, { path: "a.txt", range: { startLine: 1, endLine: 2 }, newText: "x" }), true);
+    assert.equal(Value.Check(ours, { path: "a.txt", range: { startLine: 1.5, endLine: 2 }, newText: "x" }), false);
+    assert.equal(Value.Check(ours, { path: "a.txt", range: { startLine: 0, endLine: 2 }, newText: "x" }), false);
+  });
+
+  test("LF: one line and several lines, multi-line newText, details carry range and no digest", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const tool = harness();
+    const result = await call(tool, { path: "sample.txt", range: { startLine: 2, endLine: 2 }, newText: "beta" }, root);
+    assert.equal(read(root, "sample.txt"), "ALPHA\nbeta\nGAMMA\n");
+    assert.equal(textOf(result), "Successfully edited lines 2-2 in sample.txt.");
+    assert.deepEqual(result["details"], { range: { startLine: 2, endLine: 2 }, replacedLines: 1 });
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(result)), false);
+    const multi = await call(tool, { path: "sample.txt", range: { startLine: 1, endLine: 2 }, newText: "one\ntwo\nthree" }, root);
+    assert.equal(read(root, "sample.txt"), "one\ntwo\nthree\nGAMMA\n");
+    assert.deepEqual(multi["details"], { range: { startLine: 1, endLine: 2 }, replacedLines: 2 });
+  });
+
+  test("CRLF: separators normalize to CRLF and a terminated range keeps its terminator", async () => {
+    const root = scratchRoot();
+    write(root, "crlf.txt", "a\r\nb\r\nc\r\n");
+    await call(harness(), { path: "crlf.txt", range: { startLine: 2, endLine: 2 }, newText: "B1\nB2\r\nB3" }, root);
+    assert.equal(read(root, "crlf.txt"), "a\r\nB1\r\nB2\r\nB3\r\nc\r\n");
+    // A trailing separator in newText does not double the range terminator.
+    await call(harness(), { path: "crlf.txt", range: { startLine: 2, endLine: 4 }, newText: "B\n" }, root);
+    assert.equal(read(root, "crlf.txt"), "a\r\nB\r\nc\r\n");
+  });
+
+  test("exact bytes outside the range survive mixed endings; BOM and Unicode/CJK survive", async () => {
+    const root = scratchRoot();
+    writeFileSync(join(root, "mixed.txt"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("a\r\n\u65e5\u672c\u8a9e\nc\r\nd\n", "utf8")]));
+    await call(harness(), { path: "mixed.txt", range: { startLine: 2, endLine: 2 }, newText: "\u4e2d\u6587" }, root);
+    const expected = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("a\r\n\u4e2d\u6587\nc\r\nd\n", "utf8")]);
+    assert.equal(bytesOf(root, "mixed.txt").equals(expected), true);
+    await call(harness(), { path: "mixed.txt", range: { startLine: 1, endLine: 1 }, newText: "\u00e9" }, root);
+    const expected2 = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("\u00e9\r\n\u4e2d\u6587\nc\r\nd\n", "utf8")]);
+    assert.equal(bytesOf(root, "mixed.txt").equals(expected2), true);
+  });
+
+  test("whole file 1..N and deleting a range removes its terminators", async () => {
+    const root = scratchRoot();
+    write(root, "all.txt", "a\nb\n");
+    await call(harness(), { path: "all.txt", range: { startLine: 1, endLine: 2 }, newText: "only" }, root);
+    assert.equal(read(root, "all.txt"), "only\n");
+    write(root, "del.txt", "a\nb\nc\nd\n");
+    await call(harness(), { path: "del.txt", range: { startLine: 2, endLine: 3 }, newText: "" }, root);
+    assert.equal(read(root, "del.txt"), "a\nd\n", "deleting removes the selected bytes including their terminators");
+    write(root, "delall.txt", "a\nb\n");
+    await call(harness(), { path: "delall.txt", range: { startLine: 1, endLine: 2 }, newText: "" }, root);
+    assert.equal(read(root, "delall.txt"), "");
+  });
+
+  test("the final unterminated line gets no added terminator and LF separators", async () => {
+    const root = scratchRoot();
+    write(root, "tail.txt", "a\r\nb");
+    await call(harness(), { path: "tail.txt", range: { startLine: 2, endLine: 2 }, newText: "x\r\ny" }, root);
+    assert.equal(read(root, "tail.txt"), "a\r\nx\ny");
+    write(root, "tail2.txt", "a\nb");
+    await call(harness(), { path: "tail2.txt", range: { startLine: 1, endLine: 2 }, newText: "z\n" }, root);
+    assert.equal(read(root, "tail2.txt"), "z", "one trailing separator is the line ending the range did not have");
+  });
+
+  test("no-op refuses without writing; out-of-range refuses by name", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const before = bytesOf(root, "sample.txt");
+    let writes = 0;
+    const tool = harness({ replaceAllFileIo: { readFile: async (p) => await fsReadFile(p), writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } } });
+    assert.equal(
+      await rejection(tool, { path: "sample.txt", range: { startLine: 2, endLine: 2 }, newText: "BETA" }, root),
+      "edit: range produced no change in sample.txt; nothing was changed.",
+    );
+    assert.equal(
+      await rejection(tool, { path: "sample.txt", range: { startLine: 4, endLine: 4 }, newText: "x" }, root),
+      "edit: range 4-4 is out of range for sample.txt (3 line(s)); nothing was changed.",
+    );
+    assert.equal(writes, 0);
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("malformed and mixed range forms refuse before any IO", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const before = bytesOf(root, "sample.txt");
+    let reads = 0;
+    let writes = 0;
+    const tool = harness({ replaceAllFileIo: { readFile: async (p) => { reads += 1; return await fsReadFile(p); }, writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } } });
+    const edit = [{ oldText: "ALPHA", newText: "alpha" }];
+    const cases: Array<[string, EditReplacementInput, string]> = [
+      ["zero", { path: "sample.txt", range: { startLine: 0, endLine: 1 }, newText: "x" }, RANGE_BOUNDS],
+      ["reversed", { path: "sample.txt", range: { startLine: 3, endLine: 2 }, newText: "x" }, RANGE_BOUNDS],
+      ["non-integer", { path: "sample.txt", range: { startLine: 1.5, endLine: 2 }, newText: "x" }, RANGE_BOUNDS],
+      ["negative", { path: "sample.txt", range: { startLine: -1, endLine: 2 }, newText: "x" }, RANGE_BOUNDS],
+      ["range not object", { path: "sample.txt", range: "1-2", newText: "x" } as unknown as EditReplacementInput, RANGE_SHAPE],
+      ["range missing endLine", { path: "sample.txt", range: { startLine: 1 }, newText: "x" } as unknown as EditReplacementInput, RANGE_SHAPE],
+      ["range unknown key", { path: "sample.txt", range: { startLine: 1, endLine: 1, extra: 1 }, newText: "x" } as unknown as EditReplacementInput, 'edit: "range" has unknown field "extra"; pass only "startLine" and "endLine".'],
+      ["missing path", { range: { startLine: 1, endLine: 1 }, newText: "x" }, RANGE_REQUIRES_PATH],
+      ["missing newText", { path: "sample.txt", range: { startLine: 1, endLine: 1 } }, RANGE_REQUIRES_NEWTEXT],
+      ["non-string newText", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: 7 } as unknown as EditReplacementInput, RANGE_REQUIRES_NEWTEXT],
+      ["newText without range", { path: "sample.txt", newText: "x" }, NEWTEXT_REQUIRES_RANGE],
+      ["mixed edits", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", edits: edit }, RANGE_AND_EDITS],
+      ["mixed files", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", files: [{ path: "sample.txt", edits: edit }] }, RANGE_AND_FILES],
+      ["mixed replace_all true", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", replace_all: true }, RANGE_AND_REPLACE_ALL],
+      ["mixed replace_all false", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", replace_all: false }, RANGE_AND_REPLACE_ALL],
+      ["unknown top-level field", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", bogus: 1 } as unknown as EditReplacementInput, 'edit: unknown field "bogus" beside "range"; pass only "path", "range" and "newText".'],
+    ];
+    for (const [label, params, expected] of cases) {
+      assert.equal(await rejection(tool, params, root), expected, label);
+      assert.equal(bytesOf(root, "sample.txt").equals(before), true, `${label} left bytes unchanged`);
+    }
+    assert.equal(reads, 0, "no refused call reached IO");
+    assert.equal(writes, 0);
+  });
+
+  test("invalid UTF-8 refuses without writing and keeps exact bytes; missing file refuses", async () => {
+    const root = scratchRoot();
+    const bad = Buffer.concat([Buffer.from("a\n", "utf8"), Buffer.from([0xff]), Buffer.from("b\n", "utf8")]);
+    writeFileSync(join(root, "bad.txt"), bad);
+    let writes = 0;
+    const tool = harness({ replaceAllFileIo: { readFile: async (p) => await fsReadFile(p), writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } } });
+    assert.equal(
+      await rejection(tool, { path: "bad.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root),
+      "edit: range file is not valid UTF-8 in bad.txt; nothing was changed.",
+    );
+    assert.equal(writes, 0);
+    assert.equal(bytesOf(root, "bad.txt").equals(bad), true);
+    assert.match(await rejection(harness(), { path: "missing.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root), /^Could not edit file: missing\.txt\./);
+  });
+
+  test("an external byte change between read and write refuses without writing", async () => {
+    const root = scratchRoot();
+    write(root, "changed.txt", "a\nb\n");
+    const before = bytesOf(root, "changed.txt");
+    const reads = [Buffer.from("a\nb\n", "utf8"), Buffer.from("external\n", "utf8")];
+    let writes = 0;
+    const tool = harness({ replaceAllFileIo: { readFile: async () => reads.shift() ?? Buffer.from("third\n", "utf8"), writeFile: async () => { writes += 1; } } });
+    assert.equal(
+      await rejection(tool, { path: "changed.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root),
+      "edit: range file changed after it was read in changed.txt; nothing was changed.",
+    );
+    assert.equal(writes, 0);
+    assert.equal(bytesOf(root, "changed.txt").equals(before), true);
+  });
+
+  test("stale snapshot refuses inside the queue; success refreshes; no snapshot fails open", async () => {
+    const root = scratchRoot();
+    const snapshots = createReadSnapshots();
+    write(root, "alpha.txt", "a\nb\n");
+    snapshots.record("alpha.txt", Buffer.from("a\nb\n"), root);
+    write(root, "alpha.txt", "a\nchanged\n");
+    let writes = 0;
+    const staleTool = harness({ snapshots, replaceAllFileIo: { readFile: async (p) => await fsReadFile(p), writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } } });
+    assert.equal(await rejection(staleTool, { path: "alpha.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root), readSnapshotStaleMessage("alpha.txt"));
+    assert.equal(writes, 0);
+    assert.equal(read(root, "alpha.txt"), "a\nchanged\n");
+    // Fresh snapshot: the edit lands and the snapshot now matches the final bytes.
+    const fresh = createReadSnapshots();
+    write(root, "beta.txt", "a\nb\n");
+    fresh.record("beta.txt", Buffer.from("a\nb\n"), root);
+    await call(harness({ snapshots: fresh }), { path: "beta.txt", range: { startLine: 2, endLine: 2 }, newText: "B" }, root);
+    assert.equal(read(root, "beta.txt"), "a\nB\n");
+    assert.equal(fresh.lookup("beta.txt", root), digest(root, "beta.txt"));
+    // No snapshot at all: fail-open, and the successful edit arms the registry.
+    const bare = createReadSnapshots();
+    write(root, "gamma.txt", "a\nb\n");
+    await call(harness({ snapshots: bare }), { path: "gamma.txt", range: { startLine: 1, endLine: 1 }, newText: "A" }, root);
+    assert.equal(bare.lookup("gamma.txt", root), digest(root, "gamma.txt"));
+  });
+
+  test("an over-cap result forgets the snapshot instead of recording it; an empty file has no lines", async () => {
+    const root = scratchRoot();
+    const snapshots = createReadSnapshots();
+    const big = "x\n".repeat(1_100_000); // 2.2 MB, past the 2 MiB snapshot cap
+    write(root, "big.txt", big);
+    snapshots.record("big.txt", Buffer.from(big, "utf8"), root);
+    assert.equal(snapshots.lookup("big.txt", root), undefined, "over-cap recording is skipped");
+    await call(harness({ snapshots }), { path: "big.txt", range: { startLine: 1, endLine: 1 }, newText: "y" }, root);
+    assert.equal(read(root, "big.txt").startsWith("y\n"), true);
+    assert.equal(snapshots.lookup("big.txt", root), undefined, "the refresh of an over-cap file forgets, never throws");
+    write(root, "empty.txt", "");
+    assert.equal(
+      await rejection(harness(), { path: "empty.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root),
+      "edit: range 1-1 is out of range for empty.txt (0 line(s)); nothing was changed.",
+    );
+  });
+
+  test("two concurrent range edits on one file both land through the queue", async () => {
+    const root = scratchRoot();
+    write(root, "race.txt", "ONE\nTWO\n");
+    const tool = harness();
+    const [first, second] = await Promise.all([
+      call(tool, { path: "race.txt", range: { startLine: 1, endLine: 1 }, newText: "one" }, root),
+      call(tool, { path: "race.txt", range: { startLine: 2, endLine: 2 }, newText: "two" }, root),
+    ]);
+    assert.equal(read(root, "race.txt"), "one\ntwo\n");
+    assert.equal(first["isError"], undefined);
+    assert.equal(second["isError"], undefined);
   });
 });
 

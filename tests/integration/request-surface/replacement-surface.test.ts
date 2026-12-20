@@ -301,6 +301,10 @@ function assertPackageEdit(request: HostRequest): void {
     edit.parameterKeys.includes("files"),
     `the declared edit is this package's: parameter keys ${edit.parameterKeys.join(",")}`,
   );
+  assert.ok(
+    edit.parameterKeys.includes("range") && edit.parameterKeys.includes("newText"),
+    `the declared edit carries the range form: parameter keys ${edit.parameterKeys.join(",")}`,
+  );
 }
 
 /**

@@ -1,0 +1,32 @@
+# Targeted line-range edit
+
+Branch: `feat/edit-range-targeting`; baseline `63b3f75`. Local commits; no benchmarks/publication unless separately authorized.
+Verification: deterministic unit/integration tests; pinned Pi scripts when relevant.
+
+## Specs
+
+- S1. “Y mejorar edit ara hacer algo similar pero solo en ese archivo, editar lineas especificas o por coincidencias/patrón, etc.”
+- S2. “Hash en edit, entre otros varios para tools nativa o nuevas tools. Agregamos reemplace de tools pero podrían ser mas o mejorar esa, o meterle opciones o modos a las nativas como read para leer el outilne, por símbolo o linea”
+- S3. “por el momento no hagas mas bench”
+
+## Tasks
+
+- T1 — S1–S3. Implemented; awaiting independent verification. Add one single-file line-range form to the existing `edit` replacement: optional `range: { startLine, endLine }` plus `newText`, 1-based inclusive lines, mutually exclusive with `edits`, `replace_all` and `files`; strict UTF-8, BOM/CRLF preservation, exact bytes outside the range, host per-file mutation queue with pre-write byte recheck, stale read-snapshot guard/refresh, and unchanged native behavior when the new fields are absent. Route: bounded writer then independent verifier. Risk: items 1 and 3 (file mutation safety and existing edit contract).
+- T2 — S1–S3. Pending. Symbol-targeted edit and broader error next-step guidance; only with contracts/tests and no benchmark.
+
+## Log
+
+L1 — Owner request:
+
+> Y mejorar edit ara hacer algo similar pero solo en ese archivo, editar lineas especificas o por coincidencias/patrón, etc.
+
+L2 — Parent scope decision: first slice is line-range targeting only; symbol targeting stays T2. Existing `{path, edits}`, `{path, edits, replace_all:true}`, `{files}` and `rewrite` contracts remain unchanged. The new form accepts one file (`path`, `range`, `newText`) and refuses mixed form fields before any write. The replacement is strictly lexical over raw bytes: line numbering is 1-based inclusive, BOM is preserved, `newText` uses the selected range's existing line-ending style (CRLF when the range terminator is CRLF, otherwise LF), bytes outside the selected lines stay identical, and `newText` replaces the selected line bodies including the final terminator when the range includes one. Invalid UTF-8, invalid/out-of-bounds ranges and external byte changes before write refuse without writing; a successful range edit refreshes the session read snapshot. No host schema/parameter breakage for calls without the new form; no benchmark.
+
+L3 — Implementation evidence (writer, before independent verification):
+
+- TDD: RED observed first — 58 tests, 45 pass / 13 fail (the 12 new range tests plus the schema-keys pin), each range call reaching the host's `edits must contain at least one replacement`. GREEN after implementation: `tests/unit/pi/tools/edit.test.ts` 59/59.
+- Focused suites: edit + contracts (`edit`, `tool-payload`, `tool-descriptions`) 84/84; `read-snapshots` + edit 65/65; typecheck clean; `check:boundaries` 531 files, 0 violations; `git diff --check` clean.
+- Pinned host (1.10.0): `replacement-mode`, `same-name-replacement` and `replacement-surface` integration suites 30/30, with `range`/`newText` in the declared edit parameter keys.
+- Semantics pinned by tests: LF/CRLF normalization to the range's ending terminator, BOM preserved with numbering after it, exact bytes outside the range (mixed endings, CJK/Unicode), whole-file 1..N, empty `newText` deletes lines with their terminators, final unterminated line gains no terminator, no-op and out-of-range refusals, malformed/mixed forms refused before any IO (reads/writes counted at 0), invalid UTF-8 and injected external byte change leave bytes untouched, stale snapshot refuses inside the queue and success refreshes from final bytes, no snapshot fails open, over-cap (2.2 MB) refresh forgets, concurrent range edits serialise through `withFileMutationQueue`, details carry `{range, replacedLines}` with no digest.
+- Prompt cost: no new guideline/global text; the edit declared-plus-prompt delta rose 765 -> 1193 bytes (the two schema properties and one description sentence), total budget raised 1950 -> 2400 in `tool-payload.test.ts` with the arithmetic recorded there.
+- Covers S1 (line-specific editing of one file through `edit`), S2 (improving the native `edit` in place rather than a new tool), and S3 (no benchmark or model call was run).

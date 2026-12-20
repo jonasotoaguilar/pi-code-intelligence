@@ -10,7 +10,9 @@
  * normalization, BOM and CRLF splicing, the diff, `details` and every error string are therefore
  * the host's, byte for byte.
  *
- * The addition is `files`: one array of `{ path, edits }`, each file applied independently. The
+ * The additions are `files` (one array of `{ path, edits }`, each file applied independently)
+ * and the single-file `range` + `newText` form (1-based inclusive lines, strict lexical raw-byte
+ * surgery inside the host's per-file queue; see the range section below). The
  * batch is *not* atomic — a file that fails leaves the files that succeeded changed — and the
  * prompt metadata says so, because a caller that assumes a rollback stops looking.
  *
@@ -175,6 +177,60 @@ export function editReplaceAllSuccessText(path: string, counts: readonly number[
   return `Successfully replaced ${String(total)} occurrence(s) in ${path} (${perEdit}).`;
 }
 
+export const EDIT_RANGE_AND_EDITS_MESSAGE =
+  'edit: "range" and "edits" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+
+export const EDIT_RANGE_AND_FILES_MESSAGE =
+  'edit: "range" and "files" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+
+export const EDIT_RANGE_AND_REPLACE_ALL_MESSAGE =
+  'edit: "range" and "replace_all" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.';
+
+export const EDIT_RANGE_REQUIRES_NEWTEXT_MESSAGE =
+  'edit: "range" requires a string "newText" (use "" to delete the selected lines).';
+
+export const EDIT_RANGE_REQUIRES_PATH_MESSAGE = 'edit: "range" requires a non-empty "path".';
+
+export const EDIT_NEWTEXT_REQUIRES_RANGE_MESSAGE =
+  'edit: "newText" requires a "range" with "startLine" and "endLine".';
+
+export const EDIT_RANGE_SHAPE_MESSAGE = 'edit: "range" must be an object with integer "startLine" and "endLine".';
+
+export const EDIT_RANGE_BOUNDS_MESSAGE =
+  'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.';
+
+export function editRangeUnknownFieldMessage(field: string): string {
+  return `edit: "range" has unknown field "${field}"; pass only "startLine" and "endLine".`;
+}
+
+export function editRangeFormUnknownFieldMessage(field: string): string {
+  return `edit: unknown field "${field}" beside "range"; pass only "path", "range" and "newText".`;
+}
+
+export function editRangeOutOfRangeMessage(path: string, startLine: number, endLine: number, totalLines: number): string {
+  return (
+    `edit: range ${String(startLine)}-${String(endLine)} is out of range for ${path} ` +
+    `(${String(totalLines)} line(s)); nothing was changed.`
+  );
+}
+
+export function editRangeInvalidUtf8Message(path: string): string {
+  return `edit: range file is not valid UTF-8 in ${path}; nothing was changed.`;
+}
+
+export function editRangeChangedMessage(path: string): string {
+  return `edit: range file changed after it was read in ${path}; nothing was changed.`;
+}
+
+export function editRangeNoChangeMessage(path: string): string {
+  return `edit: range produced no change in ${path}; nothing was changed.`;
+}
+
+/** The success text of one range edit: the lines it replaced, by number. */
+export function editRangeSuccessText(path: string, startLine: number, endLine: number): string {
+  return `Successfully edited lines ${String(startLine)}-${String(endLine)} in ${path}.`;
+}
+
 /** One batch file's replace_all line: its occurrences, per edit, so the count cannot be misread. */
 export function editBatchReplaceAllFileLine(
   index: number,
@@ -260,6 +316,16 @@ export interface EditBatchFile {
  */
 export const EditBatchFileSchema = Type.Any();
 
+const editRangeProperty = Type.Object(
+  {
+    startLine: Type.Integer({ minimum: 1 }),
+    endLine: Type.Integer({ minimum: 1 }),
+  },
+  {
+    description: "1-based inclusive lines to replace with `newText` (empty deletes them)."
+  },
+);
+
 const editParameters = {
   path: Type.Optional(editPathProperty),
   edits: Type.Optional(editEditsProperty),
@@ -272,6 +338,10 @@ const editParameters = {
   ),
   files: Type.Optional(
     Type.Array(EditBatchFileSchema, { minItems: 1, description: EDIT_MULTIFILE_PARAMETER_DESCRIPTION }),
+  ),
+  range: Type.Optional(editRangeProperty),
+  newText: Type.Optional(
+    Type.String({ description: "Replacement for `range` lines; separators take the range's ending style." }),
   ),
 } as const;
 
@@ -292,12 +362,20 @@ export const EditReplacementInputSchema = Type.Unsafe<EditReplacementInput>({
   required: [],
 });
 
+/** The 1-based inclusive line range of the range form. */
+export interface EditLineRange {
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
 /** The input as the handler sees it: every field optional in the schema, and the form rule decides. */
 export interface EditReplacementInput {
   readonly path?: string;
   readonly edits?: EditReplacementEdits;
   readonly replace_all?: boolean;
   readonly files?: readonly EditBatchFile[];
+  readonly range?: EditLineRange;
+  readonly newText?: string;
 }
 
 /** One file of a batch: what it asked for and what happened to it. */
@@ -329,7 +407,21 @@ export interface EditBatchDetails {
   readonly failed: number;
 }
 
-export type EditReplacementDetails = EditToolDetails | EditReplaceAllDetails | EditBatchDetails | undefined;
+/** Details of a single-file range edit: the range replaced and how many lines it held. No digest. */
+export interface EditRangeDetails {
+  readonly range: EditLineRange;
+  readonly replacedLines: number;
+  readonly diff?: string;
+  readonly patch?: string;
+  readonly firstChangedLine?: number;
+}
+
+export type EditReplacementDetails =
+  | EditToolDetails
+  | EditReplaceAllDetails
+  | EditRangeDetails
+  | EditBatchDetails
+  | undefined;
 
 /** What the owned edit reports to the auto-test hook after a successful change. */
 export interface EditAutoTestRequest {
@@ -341,13 +433,16 @@ export interface EditAutoTestRequest {
 }
 
 export interface EditReplaceAllFileIo {
-  /** Test seam; absent means the real `fs/promises` read and write. */
+  /** Test seam; absent means the real `fs/promises` read and write. Serves `replace_all` and `range`. */
   readFile?(absolutePath: string): Promise<Buffer>;
   writeFile?(absolutePath: string, content: string, encoding: "utf-8"): Promise<void>;
 }
 
+/** The same owned-file IO seam under the range form's name. */
+export type EditRangeFileIo = EditReplaceAllFileIo;
+
 export interface EditReplacementDeps {
-  /** Test seam for the two checks inside the replace_all mutation queue; absent means real FS IO. */
+  /** Test seam for the checks inside the owned (replace_all/range) mutation queue; absent means real FS IO. */
   replaceAllFileIo?: EditReplaceAllFileIo;
   /**
    * The session read-snapshot registry (T1). When wired, an edit of a file whose on-disk bytes
@@ -700,6 +795,155 @@ async function executeReplaceAllFile(
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/* range: single-file lexical line surgery inside the host's queue           */
+/* -------------------------------------------------------------------------- */
+
+const RANGE_FORM_FIELDS: ReadonlySet<string> = new Set(["path", "edits", "replace_all", "files", "range", "newText"]);
+
+/**
+ * Validates the range form before any IO. `range` or `newText` at the top level selects this
+ * form; from there the fields are exact: one non-empty `path`, an integer 1-based inclusive
+ * range, and a string `newText` (empty deletes the selected lines). Mixed forms and unknown
+ * fields refuse by name, because silently dropping one would edit different bytes than asked.
+ */
+function validateRangeForm(params: EditReplacementInput): {
+  readonly path: string;
+  readonly range: EditLineRange;
+  readonly newText: string;
+} {
+  for (const field of Object.keys(params)) {
+    if (!RANGE_FORM_FIELDS.has(field)) throw new Error(editRangeFormUnknownFieldMessage(field));
+  }
+  if (params.files !== undefined) throw new Error(EDIT_RANGE_AND_FILES_MESSAGE);
+  if (params.edits !== undefined) throw new Error(EDIT_RANGE_AND_EDITS_MESSAGE);
+  if (params.replace_all !== undefined) throw new Error(EDIT_RANGE_AND_REPLACE_ALL_MESSAGE);
+  if (params.range === undefined) throw new Error(EDIT_NEWTEXT_REQUIRES_RANGE_MESSAGE);
+  if (typeof params.newText !== "string") throw new Error(EDIT_RANGE_REQUIRES_NEWTEXT_MESSAGE);
+  if (typeof params.path !== "string" || params.path.length === 0) throw new Error(EDIT_RANGE_REQUIRES_PATH_MESSAGE);
+  const range: unknown = params.range;
+  if (typeof range !== "object" || range === null || Array.isArray(range)) {
+    throw new Error(EDIT_RANGE_SHAPE_MESSAGE);
+  }
+  const record = range as Record<string, unknown>;
+  for (const field of Object.keys(record)) {
+    if (field !== "startLine" && field !== "endLine") throw new Error(editRangeUnknownFieldMessage(field));
+  }
+  const { startLine, endLine } = record;
+  if (typeof startLine !== "number" || typeof endLine !== "number") {
+    throw new Error(EDIT_RANGE_SHAPE_MESSAGE);
+  }
+  if (!Number.isInteger(startLine) || !Number.isInteger(endLine) || startLine < 1 || endLine < 1 || startLine > endLine) {
+    throw new Error(EDIT_RANGE_BOUNDS_MESSAGE);
+  }
+  return { path: params.path, range: { startLine, endLine }, newText: params.newText };
+}
+
+/** One line of a file's bytes: its span in the post-BOM content and the terminator it ends with. */
+interface LineSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly terminator: string;
+}
+
+/**
+ * Splits content bytes into lines at LF bytes (a preceding CR makes the terminator CRLF). A
+ * trailing LF ends the last line instead of starting an empty one; a final span with no LF is
+ * the unterminated last line. Byte offsets only: UTF-8 continuation bytes are never LF.
+ */
+function lineSpans(content: Uint8Array): LineSpan[] {
+  const spans: LineSpan[] = [];
+  let start = 0;
+  for (let at = 0; at < content.length; at += 1) {
+    if (content[at] === 0x0a) {
+      spans.push({ start, end: at + 1, terminator: at > start && content[at - 1] === 0x0d ? "\r\n" : "\n" });
+      start = at + 1;
+    }
+  }
+  if (start < content.length) spans.push({ start, end: content.length, terminator: "" });
+  return spans;
+}
+
+/**
+ * The replacement bytes for the selected lines. Empty `newText` deletes them (their terminators
+ * go with them). Otherwise separators normalize to the range's ending style — CRLF when the
+ * last selected line's terminator is CRLF, LF otherwise (including an unterminated last line) —
+ * exactly one trailing separator is dropped as the line ending itself, and the range's own
+ * final terminator is re-added when the last selected line had one.
+ */
+function rangeReplacementBytes(newText: string, lastTerminator: string): Buffer {
+  if (newText === "") return Buffer.alloc(0);
+  let normalized = newText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (normalized.endsWith("\n")) normalized = normalized.slice(0, -1);
+  const ending = lastTerminator === "\r\n" ? "\r\n" : "\n";
+  return Buffer.from(`${normalized.split("\n").join(ending)}${lastTerminator}`, "utf-8");
+}
+
+/**
+ * One file under the range form: read fresh inside the host's queue, strict-UTF-8 checked,
+ * spliced as raw bytes with the BOM and every byte outside the range preserved, rechecked
+ * immediately before the single write, and the snapshot refreshed from the final bytes.
+ */
+async function executeRangeFile(
+  path: string,
+  range: EditLineRange,
+  newText: string,
+  cwd: string,
+  signal: AbortSignal | undefined,
+  io?: EditReplaceAllFileIo,
+  snapshots?: ReadSnapshots,
+): Promise<void> {
+  const absolutePath = resolveEditPath(path, cwd);
+  const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
+  const writeFile = io?.writeFile ?? ((file: string, content: string, encoding: "utf-8") => fsWriteFile(file, content, encoding));
+  return withFileMutationQueue(absolutePath, async () => {
+    const throwIfAborted = (): void => {
+      if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
+    };
+    throwIfAborted();
+    try {
+      await fsAccess(absolutePath, constants.R_OK | constants.W_OK);
+    } catch (error) {
+      throwIfAborted();
+      const errorMessage =
+        error instanceof Error && "code" in error ? `Error code: ${String((error as { readonly code?: unknown }).code)}` : String(error);
+      throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+    }
+    throwIfAborted();
+    const rawBytes = await readFile(absolutePath);
+    throwIfAborted();
+    if (snapshots !== undefined && snapshots.isStale(absolutePath, rawBytes)) {
+      throw new Error(readSnapshotStaleMessage(path));
+    }
+    if (!isUtf8(rawBytes)) {
+      throw new Error(editRangeInvalidUtf8Message(path));
+    }
+    const hasBom = rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf;
+    const bom = hasBom ? rawBytes.subarray(0, 3) : Buffer.alloc(0);
+    const content = hasBom ? rawBytes.subarray(3) : rawBytes;
+    const spans = lineSpans(content);
+    if (range.endLine > spans.length) {
+      throw new Error(editRangeOutOfRangeMessage(path, range.startLine, range.endLine, spans.length));
+    }
+    const first = spans[range.startLine - 1] as LineSpan;
+    const last = spans[range.endLine - 1] as LineSpan;
+    const replacement = rangeReplacementBytes(newText, last.terminator);
+    const finalBytes = Buffer.concat([
+      Buffer.from(bom),
+      Buffer.from(content.subarray(0, first.start)),
+      replacement,
+      Buffer.from(content.subarray(last.end)),
+    ]);
+    if (finalBytes.equals(rawBytes)) throw new Error(editRangeNoChangeMessage(path));
+    throwIfAborted();
+    const freshBytes = await readFile(absolutePath);
+    if (!freshBytes.equals(rawBytes)) throw new Error(editRangeChangedMessage(path));
+    throwIfAborted();
+    await writeFile(absolutePath, finalBytes.toString("utf-8"), "utf-8");
+    await refreshSnapshot(snapshots, path, cwd, finalBytes);
+  });
+}
+
 /** Bytes of the payload the call carries, which is what the budget bounds. */
 function textBytes(value: unknown): number {
   return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
@@ -774,6 +1018,16 @@ export function createEditReplacementTool(
     const path = params.path;
     if (params.replace_all !== undefined && typeof params.replace_all !== "boolean") {
       throw new Error(EDIT_REPLACE_ALL_TYPE_MESSAGE);
+    }
+    if (params.range !== undefined || params.newText !== undefined) {
+      const { path: filePath, range, newText } = validateRangeForm(params);
+      await executeRangeFile(filePath, range, newText, cwdOf(ctx) ?? process.cwd(), signal, deps.replaceAllFileIo, deps.snapshots);
+      const result: Record<string, unknown> = {
+        content: [{ type: "text" as const, text: editRangeSuccessText(filePath, range.startLine, range.endLine) }],
+        details: { range: { startLine: range.startLine, endLine: range.endLine }, replacedLines: range.endLine - range.startLine + 1 },
+      };
+      const summary = await autoTestSummaryFor(deps, [filePath], cwdOf(ctx), toolCallId, signal);
+      return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
     }
     if (batch === undefined && path === undefined) {
       throw new Error(EDIT_BATCH_REQUIRED_MESSAGE);
@@ -891,7 +1145,7 @@ export function createEditReplacementTool(
     description:
       `${nativeEdit.description} Set "replace_all": true to replace every literal occurrence of each ` +
       "edits[].oldText in the named file instead of requiring a unique match; in a batch, each files[] item " +
-      "may set its own replace_all.",
+      "may set its own replace_all. Set \"range\" with \"newText\" to replace 1-based inclusive lines.",
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     parameters: EditReplacementInputSchema,
