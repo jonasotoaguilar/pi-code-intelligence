@@ -235,6 +235,7 @@ describe("this package in augmented mode on the real host", () => {
       "key",
       "limit",
       "offset",
+      "outline",
       "path",
       "reads",
       "section",

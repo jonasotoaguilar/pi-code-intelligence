@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 
 import {
   READ_OUTLINE_MAX_CAPTURE_BYTES,
+  buildExplicitReadOutline,
   capturedBytes,
   createReadCapture,
   teeReadChunks,
@@ -47,6 +48,26 @@ describe("independent guidance/read boundaries", () => {
     assert.equal(over.overCap, true);
     assert.equal(over.complete, false);
     assert.equal(capturedBytes(over).byteLength, 0);
+  });
+
+  test("an explicit outline from an early-returned capture is incomplete, never a partial listing", async () => {
+    const capture = createReadCapture();
+    for await (const _chunk of teeReadChunks(capture, chunks([Buffer.from("export function alpha() {}\n")])) ) {
+      break;
+    }
+    const refused = await buildExplicitReadOutline({ path: "x.ts", bytes: capturedBytes(capture), complete: capture.complete });
+    assert.deepEqual(refused, { status: "incomplete" });
+
+    const whole = createReadCapture();
+    for await (const _chunk of teeReadChunks(whole, chunks([Buffer.from("export function alpha() {}\n")])) ) {
+      // Consume to the end so the capture completes.
+    }
+    const listed = await buildExplicitReadOutline({ path: "x.ts", bytes: capturedBytes(whole), complete: whole.complete });
+    assert.equal(listed.status, "ok");
+    if (listed.status === "ok") {
+      assert.deepEqual(listed.symbols.map((symbol) => symbol.name), ["alpha"]);
+      assert.equal(listed.text.includes("export function"), false, "signatures only, no body bytes");
+    }
   });
 
   test("annotation publishes the unconditional wording for every lane under the single base-surface design", () => {

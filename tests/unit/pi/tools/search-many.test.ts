@@ -26,6 +26,7 @@ before(async () => {
   hashes = {
     "src/session.ts": await fixture.hash("src/session.ts"),
     "src/middleware.ts": await fixture.hash("src/middleware.ts"),
+    "tests/session.test.ts": await fixture.hash("tests/session.test.ts"),
   };
 });
 after(async () => { await fixture.cleanup(); });
@@ -39,6 +40,15 @@ function refreshDefinition(): Evidence {
     confidence: "verified", freshness: "current",
     refs: [refTo(workspaceId(), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 12, "refreshSession")],
     name: "refreshSession", symbolKind: "function",
+  };
+}
+function sessionTestSymbol(): Evidence {
+  return {
+    id: "codegraph:tests/session.test.ts:testRefresh", kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified", freshness: "current",
+    refs: [refTo(workspaceId(), hashes["tests/session.test.ts"] ?? "", "tests/session.test.ts", 3, 5, "testRefresh")],
+    name: "testRefresh", symbolKind: "function",
   };
 }
 function refreshCaller(): Evidence {
@@ -134,6 +144,8 @@ describe("search_many surface", () => {
     assert.match(tool.description, /quoted literal term searches/, "literal text is advertised");
     assert.match(tool.description, /path or glob lists matching files/, "path/glob is advertised");
     assert.equal(tool.description.includes("unsupported"), false, "no stale unsupported wording");
+    assert.match(tool.description, /combine evidence types for the same anchor \(tests\+callers, tests\+impact, callers\+flow\)/, "combined asks are advertised");
+    assert.match(tool.description, /callers are direct edges only and tests are static candidates, not proof of coverage/);
     assert.match(tool.description, /Codemode script/, "the example is framed for scripts, not direct calls");
   });
 
@@ -166,6 +178,63 @@ describe("search_many surface", () => {
 });
 
 describe("search_many execution", () => {
+  test("two qualified anchors: partial naming both, evidence preserved; bare+qualified control complete", async () => {
+    const structural = fakeStructural({
+      search: (query) =>
+        evidenceResult(query.term === "session.refreshSession" ? [refreshDefinition(), sessionTestSymbol()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c-two-qualified", { queries: [
+      { query: "Which tests cover session.refreshSession and who invokes auth.refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const structured = outcome["structuredContent"] as ManyResult;
+    const combined = structured.queries[0];
+    assert.equal(combined?.mode, "tests");
+    assert.ok(combined?.hits.some((hit) => hit["group"] === "caller"), "session-anchor caller evidence preserved");
+    assert.equal(combined?.coverage.completeness, "partial", "no false complete-within-scope");
+    const entry = combined?.coverage.unresolved.find((text) => text.includes("distinct anchors"));
+    assert.ok(entry, combined?.coverage.unresolved.join(";"));
+    assert.match(entry, /session\.refreshSession/);
+    assert.match(entry, /auth\.refreshSession/);
+    assert.match(entry, /split into one query per anchor/);
+    assert.match(textOf(outcome), /intents=tests\+callers/);
+    // Control: bare + one qualified spelling stays one anchor and may complete.
+    const control = await tool.execute("c-one-qualified", { queries: [
+      { query: "which tests cover refreshSession and who calls session.refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    const controlQuery = (control["structuredContent"] as ManyResult).queries[0];
+    assert.ok(
+      !controlQuery?.coverage.unresolved.some((text) => text.includes("distinct anchors")),
+      controlQuery?.coverage.unresolved.join(";"),
+    );
+    assert.equal(controlQuery?.coverage.completeness, "complete-within-scope");
+  });
+
+  test("a combined query carries both evidence groups, per-type coverage and the intents suffix", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("c-combined", { queries: [
+      { query: "who calls refreshSession?" },
+      { query: "which tests and calls cover refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const structured = outcome["structuredContent"] as ManyResult;
+    assert.equal(Value.Check(SearchManyOutputSchema, structured), true, "no schema break for a combined query");
+    const combined = structured.queries[1];
+    assert.equal(combined?.mode, "tests", "mode enum keeps the precedence winner");
+    const groups = combined?.hits.map((hit) => hit["group"]);
+    assert.ok(groups?.includes("caller"), `caller hits present: ${JSON.stringify(groups)}`);
+    assert.ok(groups?.includes("primary"), `definition hits present: ${JSON.stringify(groups)}`);
+    assert.ok(
+      combined?.coverage.unresolved.some((entry) => entry.includes("requested tests evidence unresolved")),
+      `per-type coverage names the missing tests group: ${combined?.coverage.unresolved.join(";")}`,
+    );
+    const lines = textOf(outcome).split("\n");
+    assert.equal(lines[0]?.includes("intents="), false, "single-intent line carries no suffix");
+    assert.match(lines[1] ?? "", /mode=tests intents=tests\+callers outcome=/, "multi-intent line carries the canonical suffix");
+  });
+
   test("2+ structural queries preserve order, typed hits without snippets, per-query coverage", async () => {
     const tool = createSearchManyTool(deps()) as unknown as Tool;
     const outcome = await tool.execute("c1", { queries: [
@@ -566,6 +635,28 @@ describe("search_many path containment, glob parity and abort (verifier blockers
     const s = outcome["structuredContent"] as ManyResult;
     assert.equal(s.queries[0]?.outcome, "cancelled", JSON.stringify(s.queries[0]));
     assert.deepEqual(s.queries[0]?.hits, []);
+  });
+
+  test("split guidance stays per query within a batch", async () => {
+    const structural = fakeStructural({
+      search: (q) => evidenceResult(
+        q.term === "session.refreshSession" ? [refreshDefinition(), sessionTestSymbol()] : [],
+      ),
+      relationships: (q) => evidenceResult(q.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const result = await tool.execute("mixed-anchor-batch", { queries: [
+      { query: "Which tests cover session.refreshSession and who invokes auth.refreshSession?" },
+      { query: "Which tests cover session.refreshSession and who invokes refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    const [mixed, control] = (result["structuredContent"] as ManyResult).queries;
+    assert.equal(mixed?.coverage.completeness, "partial");
+    assert.deepEqual(mixed?.coverage.unresolved, [
+      "multi-anchor query: requested evidence spans distinct anchors session.refreshSession, auth.refreshSession; split into one query per anchor before claiming complete same-anchor coverage",
+    ]);
+    assert.equal(control?.coverage.completeness, "complete-within-scope");
+    assert.deepEqual(control?.coverage.unresolved, []);
+    assert.deepEqual(mixed?.hits, control?.hits);
   });
 
   test("deadline expiry after the final directory read times out instead of returning found", async () => {

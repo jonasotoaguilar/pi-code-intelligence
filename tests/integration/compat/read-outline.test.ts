@@ -36,10 +36,17 @@ const PLAN: CompatProbePlan = {
     {
       calls: [
         { tool: "read", args: { path: BIG }, callId: "outline-direct" },
+        { tool: "read", args: { path: BIG, outline: true }, callId: "outline-explicit" },
+        { tool: "read", args: { path: BIG, outline: true, symbol: "tailFn" }, callId: "outline-mixed" },
         { tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-batch" },
         { tool: "codemode", args: { code: NESTED_SCRIPT }, callId: "outline-nested" },
       ],
     },
+    // One call per step, like the schema-forms case: a validation refusal is synthesized by
+    // the host before dispatch, so it produces no tool events of its own to assert on.
+    { calls: [{ tool: "read", args: { reads: [] }, callId: "outline-empty-reads" }] },
+    { calls: [{ tool: "read", args: { path: BIG, outline: true, reads: [] }, callId: "outline-empty-mixed" }] },
+    { calls: [{ tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-after" }] },
   ],
   finalText: "read outline complete",
 };
@@ -122,8 +129,41 @@ describe("on the real host a truncated direct read gains the outline, batch and 
     assert.ok(direct.includes("- 2060-2062 function tailFn(value: number): number"), direct.slice(-600));
     assert.match(direct.slice(outlineAt), /next offset=2001/);
 
+    const explicit = text(resultOf(run, "probe-outline-explicit"));
+    assert.ok(explicit.startsWith("[read outline: src/big.ts]"), explicit.slice(0, 300));
+    assert.ok(explicit.includes("- 2050-2050 function tailArrow(value: number): number"), explicit.slice(-400));
+    assert.ok(explicit.includes("- 2060-2062 function tailFn(value: number): number"), explicit.slice(-400));
+    assert.equal(explicit.includes("// filler"), false, "the explicit outline leaked file body");
+    assert.equal(explicit.includes("return value;"), false, "the explicit outline leaked a symbol body");
+    assert.equal(explicit.includes("omitted tail"), false, "the explicit outline is not the automatic footer");
+
+    const mixed = resultOf(run, "probe-outline-mixed");
+    assert.equal(mixed?.isError, true, "outline beside symbol is reported as an error");
+    assert.equal(
+      text(mixed),
+      'read: "outline" cannot be combined with "symbol"; outline lists a whole file\'s symbols without reading its contents.',
+    );
+
     const batch = text(resultOf(run, "probe-outline-batch"));
     assert.equal(batch.includes("[read outline:"), false, "a batch item gained an outline footer");
+
+    // Legacy schema behavior, preserved exactly: `reads` keeps `minItems: 1`, so on the real
+    // host an empty list fails host validation before dispatch — alone, and beside
+    // `outline: true` alike. The handler's named refusals are what a direct call reaches
+    // (pinned in the unit suite); on the host the empty list never dispatches at all: no
+    // `tool_call` and no `tool_result` record exists for either id, while the provider turns
+    // carrying them were served (4 steps + final) and later calls still execute.
+    for (const callId of ["probe-outline-empty-reads", "probe-outline-empty-mixed"]) {
+      const dispatched = run.records.some((record) => record.event === "tool_call" && record.toolCallId === callId);
+      assert.equal(dispatched, false, `${callId} never dispatched: minItems refused it pre-dispatch`);
+      assert.equal(resultOf(run, callId), undefined, `${callId} produced no handler result`);
+    }
+    assert.deepEqual(
+      run.records.filter((record) => record.event === "provider_request").map((record) => record.requestIndex),
+      [1, 2, 3, 4, 5],
+      "every step, including the two refused empty lists, was served",
+    );
+    assert.ok(text(resultOf(run, "probe-outline-after")).includes("[read 1/1: src/big.ts]"), "calls after the refused empty lists still execute");
 
     const nested = text(resultOf(run, "probe-outline-nested"));
     assert.match(nested, /Script completed/, `the codemode script did not complete: ${nested.slice(0, 400)}`);

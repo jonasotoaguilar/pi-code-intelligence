@@ -218,11 +218,17 @@ describe("the plain read is the host's own contract", () => {
       "key",
       "limit",
       "offset",
+      "outline",
       "path",
       "reads",
       "section",
       "symbol",
     ]);
+    const outlineProperty = tool.parameters.properties?.["outline"] as { type?: unknown; description?: string };
+    assert.equal(outlineProperty.type, "boolean", "outline is a boolean flag, not a symbols array");
+    assert.match(String(outlineProperty.description), /symbols/);
+    assert.match(String(outlineProperty.description), /without reading its contents/);
+    assert.equal("symbols" in (tool.parameters.properties ?? {}), false, "no top-level symbols[] parameter");
     // The native properties are the host's own objects: `offset` and `limit` byte for byte, and
     // `path` the host's object plus the form sentence the flattened root can no longer state.
     for (const name of ["offset", "limit"]) {
@@ -270,7 +276,23 @@ describe("the plain read is the host's own contract", () => {
     const tool = harness();
     const ours = tool.parameters as never;
     assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt" }] }), true);
-    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails validation");
+    // Legacy behavior preserved: the declared schema keeps `minItems: 1`, so on the real host an
+    // empty batch (alone or beside outline) fails host validation before dispatch, exactly as
+    // the baseline did. The handler still refuses both shapes by name when called directly
+    // (unit calls bypass host validation): empty alone is the empty-reads refusal, and an
+    // empty list beside `outline: true` is the named outline/reads conflict, before any read.
+    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails schema validation (legacy minItems: 1)");
+    assert.equal(
+      Value.Check(ours, { path: "sample.txt", outline: true, reads: [] }),
+      false,
+      "outline beside an empty reads list also fails pre-dispatch on the host",
+    );
+    const readsProperty = tool.parameters.properties?.["reads"] as Record<string, unknown>;
+    assert.equal(readsProperty["minItems"], 1, "the reads schema keeps minItems: 1");
+    assert.equal(await rejection(tool, { reads: [] }), 'read: "reads" is empty; name at least one file to read.');
+    const outlineReads = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), outlineReads);
+    assert.equal(await rejection(tool, { path: "missing.ts", outline: true, reads: [] }), outlineReads, "conflict precedes file access");
     // The item schema is compact and the handler owns item validation: malformed items reach it.
     assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt", section: 7 }] }), true);
     assert.equal(Value.Check(ours, { reads: ["not an object"] }), true);
@@ -300,26 +322,74 @@ describe("the plain read is the host's own contract", () => {
     assert.ok(guidelines.includes("Use read instead of cat or sed."));
   });
 
-  test("the guidelines carry concrete range, batch, selector and automatic-outline forms (T2)", () => {
+  test("the guidelines carry concrete range, batch, selector, outline and automatic-outline forms (T2)", () => {
     const tool = harness();
     const guidelines = tool.promptGuidelines ?? [];
     const joined = guidelines.join("\n");
     for (const example of [
       "`read({path,offset:10,limit:20})`",
-      '`read({reads:[{path},{path,symbol:"f"}]})`',
+      '`read({path:"big.ts",outline:true})`',
+      '`read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})`',
+      "reads ranges graph-free",
+      "`symbol` needs the structural graph",
+      "max 10 items / 51200 bytes",
       "`section` (heading)",
       "`key` (JSON Pointer)",
       "`symbol` (definition), one per item",
       "automatic tail-outline footer",
-      "no `outline` parameter exists",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
+    assert.equal(joined.includes("no `outline` parameter exists"), false, "the old narrowing clause is gone");
     assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
     ).properties;
-    assert.equal("outline" in properties, false, "there is no outline parameter to name");
+    assert.equal("outline" in properties, true, "the explicit outline parameter is declared");
+    assert.equal("symbols" in properties, false, "no top-level symbols[] parameter");
+  });
+
+  test("outline:false follows the normal read byte for byte", async () => {
+    const tool = harness();
+    const native = createReadToolDefinition(root);
+    const ours = await call(tool, { path: "sample.txt", outline: false });
+    const theirs = await native.execute("call-1", { path: "sample.txt" }, undefined, undefined, toolContext() as never);
+    assert.deepEqual(ours, theirs as unknown as Record<string, unknown>);
+    const pagedOurs = await call(tool, { path: "sample.txt", outline: false, offset: 2, limit: 1 });
+    const pagedTheirs = await native.execute(
+      "call-1",
+      { path: "sample.txt", offset: 2, limit: 1 },
+      undefined,
+      undefined,
+      toolContext() as never,
+    );
+    assert.deepEqual(pagedOurs, pagedTheirs as unknown as Record<string, unknown>);
+  });
+
+  test("outline:true is mutually exclusive with every paging, selector and batch field, by name, before any read", async () => {
+    const tool = harness();
+    const conflict = (field: string): string =>
+      `read: "outline" cannot be combined with "${field}"; outline lists a whole file's symbols without reading its contents.`;
+    for (const params of [
+      { path: "sample.txt", outline: true, offset: 1 }, { path: "sample.txt", outline: true, limit: 1 },
+      { path: "sample.txt", outline: true, section: "Intro" }, { path: "sample.txt", outline: true, key: "/a" },
+      { path: "sample.txt", outline: true, symbol: "f" },
+    ] as ReadReplacementInput[]) {
+      const field = ["offset", "limit", "section", "key", "symbol"].find((name) => (params as Record<string, unknown>)[name] !== undefined) ?? "";
+      assert.equal(await rejection(tool, params), conflict(field), field);
+    }
+    const readsMessage = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+    assert.equal(await rejection(tool, { outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), readsMessage, "even an empty reads list");
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
+  });
+
+  test("outline:true without a path is refused in the host's own missing-path words", async () => {
+    const tool = harness();
+    assert.equal(
+      await rejection(tool, { outline: true }),
+      'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "outline": true\n}',
+    );
   });
 
   test("a whole-file read returns the native bytes and shape", async () => {

@@ -50,6 +50,13 @@ export interface SelectOptions {
    */
   readonly testsFirst?: boolean;
   /**
+   * The evidence groups a multi-intent query explicitly requested, in request order. When
+   * present they lead after primary definitions (deduped), ahead of the existing order, so a
+   * requested group is never ranked behind unrequested context. Absent, `testsFirst` and the
+   * shipped order rule exactly as before.
+   */
+  readonly priorityGroups?: readonly ExploreGroupName[];
+  /**
    * Knowledge unit ids that add nothing new. They stay available but are ranked after the units of
    * their own kind that do carry something new, so a restatement never takes a reserved slot first.
    */
@@ -391,12 +398,16 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
       push("reference", KNOWLEDGE_LABELS[kind], knowledge.get(kind) ?? [], kind);
     }
   };
-  const order =
+  const baseOrder =
     options.textFirst === true
       ? LEADING_TEXT_ORDER
       : options.testsFirst === true
         ? TESTS_FIRST_ORDER
         : GROUP_ORDER;
+  const order =
+    options.priorityGroups !== undefined && options.priorityGroups.length > 0
+      ? [...new Set<ExploreGroupName>(["primary", ...options.priorityGroups, ...baseOrder])]
+      : baseOrder;
   for (const group of order) {
     if (group === "reference") {
       if (options.knowledgeFirst !== true) {

@@ -61,11 +61,18 @@ function payloadBytes(surface: Surface): number {
  * (+87 +14 = +101: edit 1476) and named `read`, `search` and `edit` in the owned `bash`
  * purpose clause (+17: bash 460): read 663 + grep 54 + edit 1476 + bash 460 = 2653 bytes,
  * so the total budget is raised minimally from 2600 to 2700 for this named addition.
+ *
+ * The explicit outline (read-outline-selector T1) added the `outline` boolean schema
+ * property (+118: its 107-byte JSON schema plus the key and comma), named `outline` in the
+ * snippet (+11), rewrote the second guideline around the outline-then-ranges workflow
+ * (+95 net), and after verifier fixes changed the guideline wording again (+30 net; joined
+ * guidelines 504 of 512): read 917. read 917 + grep 54 + edit 1476 + bash 460 = 2907 bytes,
+ * so the total budget is raised minimally from 2700 to 2910 for this named addition.
  */
-const TOTAL_BUDGET_BYTES = 2700;
-const EXPECTED_TOTAL_BYTES = 2653;
+const TOTAL_BUDGET_BYTES = 2910;
+const EXPECTED_TOTAL_BYTES = 2907;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 663, grep: 54, edit: 1476, bash: 460 } as const;
+const EXPECTED_DELTAS = { read: 917, grep: 54, edit: 1476, bash: 460 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -112,7 +119,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "663 + 54 + 1476 + 460 = 2653");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "917 + 54 + 1476 + 460 = 2907");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,
