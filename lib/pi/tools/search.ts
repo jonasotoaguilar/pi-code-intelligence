@@ -1009,8 +1009,17 @@ export function createSearchTool(
       const basename = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
       const scopedPathOf = (p: string): string => {
         if (scopePath === undefined) return p;
-        if (p === scopePath || p.startsWith(`${scopePath}/`)) return p;
-        if (scopeIsFile) return p === basename(scopePath) ? scopePath : `${scopePath}/${p}`;
+        if (scopeIsFile) {
+          // Host grep on a single file reports just its basename; that file is the scope.
+          if (p === basename(scopePath) || p === "" || p === "." || p === scopePath) return scopePath;
+          return `${scopePath}/${p}`;
+        }
+        // Directory scope: host rows are relative to the scope root, so the workspace
+        // prefix is restored unconditionally — never guessed from the string, since a
+        // scope-relative path may itself start with the scope's spelling (a nested
+        // `packages/repeat/...` under scope `packages/repeat`) and must not collapse
+        // onto the unrelated workspace sibling of that name.
+        if (p === "" || p === ".") return scopePath;
         return `${scopePath}/${p}`;
       };
       const footers: string[] = [];
@@ -1059,6 +1068,26 @@ export function createSearchTool(
           groups.push([scopedPathOf(line)]);
         }
       }
+      // Host multi-file order varies between invocations (parallel traversal), so pages
+      // sliced in host order can repeat or skip rows across calls. Sort the structurally
+      // parsed entries by workspace-relative path, then line (stable within a file),
+      // keeping each match's context lines attached to its group. The sort is stable, so
+      // equal keys keep host order. A capped body sorts only what was delivered; the
+      // capped handling below still refuses an exact past-end total for it.
+      const groupKey = (group: readonly string[]): { readonly path: string; readonly line: number } => {
+        if (unit === "files") return { path: group[0] ?? "", line: 0 };
+        for (const line of group) {
+          const parsed = /^(.+?):(\d+):/.exec(line) ?? /^(.+?)-(\d+)-/.exec(line);
+          if (parsed !== null) return { path: parsed[1]!, line: Number(parsed[2]) };
+        }
+        return { path: group[0] ?? "", line: 0 };
+      };
+      groups.sort((a, b) => {
+        const ka = groupKey(a);
+        const kb = groupKey(b);
+        if (ka.path !== kb.path) return ka.path < kb.path ? -1 : 1;
+        return ka.line - kb.line;
+      });
       const total = groups.length;
       if (offset > 0 && offset >= total) {
         if (capped) {

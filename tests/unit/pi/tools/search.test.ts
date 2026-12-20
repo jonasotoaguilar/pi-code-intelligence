@@ -1375,6 +1375,52 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(line100), /packages\/cap\/many\.txt:100: refreshSession cap line 100/);
   });
 
+  test("T3: scoped fallback prefixes a nested path even when it starts with the scope", async () => {
+    await fixture.write("packages/repeat/match.ts", "unrelated sibling\n");
+    await fixture.write("packages/repeat/packages/repeat/match.ts", "refreshSession nested\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const out = await tool.execute("t3-nested-1", { query: "refreshSession", scope: "packages/repeat", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.match(textOf(out), /^packages\/repeat\/packages\/repeat\/match\.ts:1: refreshSession nested$/m, textOf(out));
+  });
+
+  test("T3: scoped fallback pages are stable across real host invocations", async () => {
+    await fixture.write("packages/stable/[entry].ts", "export const stableEntry = 'refreshSession';\n");
+    await fixture.write("packages/stable/z.ts", "export const stableZed = 'refreshSession';\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    let call = 0;
+    const page = async (offset: number): Promise<string> => {
+      call += 1;
+      const out = await tool.execute(`t3-stable-${String(call)}`, { query: "refreshSession", scope: "packages/stable", offset, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], undefined, textOf(out));
+      const rows = textOf(out).split("\n").filter((l) => /^packages\/stable\/.+:\d+: /.test(l));
+      assert.equal(rows.length, 1, textOf(out));
+      return rows[0] ?? "";
+    };
+    const firstPage0 = await page(0);
+    const firstPage1 = await page(1);
+    assert.notEqual(firstPage0, firstPage1, "pages 0 and 1 are distinct rows");
+    assert.deepEqual(
+      new Set([firstPage0.split(":")[0], firstPage1.split(":")[0]]),
+      new Set(["packages/stable/[entry].ts", "packages/stable/z.ts"]),
+      "both pages carry workspace-relative paths",
+    );
+    for (let i = 0; i < 24; i += 1) {
+      assert.equal(await page(0), firstPage0, `repeated page(0) call ${String(i + 1)} differs`);
+      assert.equal(await page(1), firstPage1, `repeated page(1) call ${String(i + 1)} differs`);
+    }
+  });
+
   test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
