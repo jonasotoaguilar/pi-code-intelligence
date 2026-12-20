@@ -999,13 +999,30 @@ export function createSearchTool(
       unit: "matches" | "files",
     ): { readonly body: string; readonly pastEndTotal?: number } => {
       if (params.limit === undefined && params.offset === undefined) return { body };
-      if (body === "" || /^(?:no matches|no files)/i.test(body)) {
+      // Empty host responses are standalone whole-body notices only ("No matches found" /
+      // "No files found matching pattern"): a body that parses as a match row — including
+      // one whose filename merely starts with "no matches", such as `no matches.ts:1: …` —
+      // is never an empty response. The whole-body equality makes a parsed row impossible.
+      const trimmedBody = body.trim();
+      if (trimmedBody === "" || /^(?:No matches found|No files found matching pattern)$/i.test(trimmedBody)) {
         return offset > 0 ? { body, pastEndTotal: 0 } : { body };
       }
-      const isHostNotice = (line: string): boolean =>
-        /^\[.*\]$/.test(line) && (/limit reached/.test(line) || line.startsWith("[Some lines truncated"));
+      // Genuine host cap/truncation notices are a single bracketed line whose segments are
+      // the host's own notice forms (grep: "<n> matches limit reached. Use limit=<2n> for
+      // more, or refine pattern", "<size> limit reached", "Some lines truncated to <n>
+      // chars. Use read tool to see full lines"; find: "<n> results limit reached…"),
+      // joined with ". ". Anchored to those exact segment forms — never a substring search:
+      // a match row such as `[entry].ts:1: refreshSession [limit reached]` is a row (it is
+      // parsed as one below, before any notice check), not a footer.
+      const hostNoticeSegment =
+        String.raw`\d+ (?:matches|results) limit reached(?:\. Use limit=\d+ for more, or refine pattern)?|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached|Some lines truncated to \d+ chars\. Use read tool to see full lines`;
+      const hostNoticePattern = new RegExp(
+        `^\\[(?:${hostNoticeSegment})(?:\\. (?:${hostNoticeSegment}))*\\]$`,
+      );
+      const isHostNotice = (line: string): boolean => hostNoticePattern.test(line);
       const isCapNotice = (line: string): boolean =>
-        /^\[(?:\d+ (?:matches|results|entries) limit reached|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached)/.test(line);
+        isHostNotice(line) &&
+        /\d+ (?:matches|results) limit reached|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached/.test(line);
       const basename = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
       const scopedPathOf = (p: string): string => {
         if (scopePath === undefined) return p;
@@ -1033,17 +1050,20 @@ export function createSearchTool(
         let leadContext: string[] = [];
         for (const line of body.split("\n")) {
           if (line === "") continue;
-          if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
           if (line === "--") {
             sawSeparator = true;
             if (current !== undefined) { groups.push(current); current = undefined; }
             leadContext = [];
             continue;
           }
+          // Rows parse before any notice classification: a structurally valid
+          // match/context row is an entry even when its text or filename looks
+          // like a host notice (e.g. `[entry].ts:1: refreshSession [limit reached]`).
           const match = matchLine.exec(line);
           const context = match === null ? contextLine.exec(line) : null;
           const parsed = match ?? context;
           if (parsed === null) {
+            if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
             // Unrecognised host line: keep it with the group it trails rather than counting it.
             if (current !== undefined) current.push(line); else leadContext.push(line);
             continue;

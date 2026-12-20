@@ -1421,6 +1421,27 @@ describe("search granularity options (T1 S1-S4)", () => {
     }
   });
 
+  test("scoped fallback distinguishes match rows from host notices", async () => {
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const cases = [
+      ["packages/notice-row", "[entry].ts", "refreshSession [limit reached]"],
+      ["packages/empty-row", "no matches.ts", "refreshSession fixture"],
+    ] as const;
+    for (const [scope, file, source] of cases) {
+      await fixture.write(`${scope}/${file}`, `${source}\n`);
+      const args = { query: "refreshSession", scope, limit: 1 };
+      const first = await tool.execute(`${scope}-first`, args, undefined, undefined, toolContext(fixture.root));
+      assert.equal(first["isError"], undefined, textOf(first));
+      assert.ok(textOf(first).split("\n").includes(`${scope}/${file}:1: ${source}`), textOf(first));
+      const past = await tool.execute(`${scope}-past`, { ...args, offset: 1 }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(past["isError"], undefined, textOf(past));
+      assert.equal(textOf(past).split("\n").at(-1), "[search: offset=1 is past the end (1 match); no entries at this offset]");
+    }
+  });
+
   test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
