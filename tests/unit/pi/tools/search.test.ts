@@ -442,12 +442,12 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after T1 granularity (output_mode/offset added): description 1819 + snippet 108 + guidelines 451 + parameters 1178 = 3556 <= 3600.
-    assert.equal(bytes(tool.description), 1819);
+    // Exact arithmetic after T3 precedence wording: description 1818 + snippet 108 + guidelines 483 + parameters 1186 = 3595 <= 3600 (caps unchanged).
+    assert.equal(bytes(tool.description), 1818);
     assert.equal(bytes(snippet), 108);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 451);
-    assert.equal(bytes(parameterBytes), 1178);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3556);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 483);
+    assert.equal(bytes(parameterBytes), 1186);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3595);
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
@@ -1180,16 +1180,87 @@ describe("search granularity options (T1 S1-S4)", () => {
     }
   });
 
-  test("structural and path routes refuse text-only options by name", async () => {
-    const structural = fakeStructural({ search: () => evidenceResult([]) });
-    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
-    const structuralRefusal = await tool.execute("g13", { query: "refreshSession", regex: true }, undefined, undefined, toolContext(fixture.root));
-    assert.equal(structuralRefusal["isError"], true);
-    assert.match(textOf(structuralRefusal), /"regex" is a text\/path-only search option/);
+  test("T3: explicit text controls on a structural-looking query select the text route (observed RED calls)", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const structural = fakeStructural({ search: () => { assert.fail("text precedence must not reach structural"); } });
+    const tool = createSearchTool(deps({ structural, textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const regex = await tool.execute("t3-1", { query: "refreshSession", regex: true, scope: "src" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.equal((regex["details"] as Details).mode, "text");
+    assert.match(textOf(regex), /^\[search: mode=text scope=src\] literal/m);
+    assert.match(textOf(regex), /src\/session\.ts:\d+:.*refreshSession/, "workspace-relative hit keeps the scope prefix");
+    assert.doesNotMatch(textOf(regex), /^session\.ts:/m, "scoped paths are not stripped to package-relative");
+    const ctx = await tool.execute("t3-2", { query: "refreshSession", context: 1, scope: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(ctx["isError"], undefined, textOf(ctx));
+    assert.equal((ctx["details"] as Details).mode, "text");
+    assert.match(textOf(ctx), /src\/session\.ts:\d+:.*refreshSession/);
+    assert.match(textOf(ctx), /src\/session\.ts-\d+- /, "context lines are shown in content mode");
+    const files = await tool.execute("t3-3", { query: "refreshSession", output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(files["isError"], undefined, textOf(files));
+    assert.equal((files["details"] as Details).mode, "text");
+    assert.match(textOf(files), /^src\/session\.ts$/m);
+    assert.doesNotMatch(textOf(files), /^session\.ts$/m);
+    const question = await tool.execute("t3-4", { query: "who calls refreshSession?", context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(question["isError"], undefined, textOf(question));
+    assert.equal((question["details"] as Details).mode, "text", "a question with a text control searches the text");
+    const pathLike = await tool.execute("t3-5", { query: "src/**/*.ts", ignoreCase: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(pathLike["isError"], undefined, textOf(pathLike));
+    assert.equal((pathLike["details"] as Details).mode, "text", "a text-only option on a path-like query routes text, not a refusal");
+    const included = await tool.execute("t3-6", { query: "refreshSession", include: ["src/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(included["isError"], undefined, textOf(included));
+    assert.equal((included["details"] as Details).mode, "text");
+    assert.match(textOf(included), /src\/session\.ts:/);
     assert.equal(structural.searches.length, 0);
-    const pathRefusal = await tool.execute("g14", { query: "src/**/*.ts", context: 1 }, undefined, undefined, toolContext(fixture.root));
-    assert.equal(pathRefusal["isError"], true);
-    assert.match(textOf(pathRefusal), /"context" is a text-only search option/);
+  });
+
+  test("T3: limit/offset alone keep the structural route and paginate it deterministically", async () => {
+    const second: Evidence = {
+      id: "codegraph:src/middleware.ts:requireSession", kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified", freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 3, 5, "requireSession")],
+      name: "requireSession", symbolKind: "function",
+    };
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition(), second]) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const omitted = await tool.execute("t3-7", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(omitted["isError"], undefined, textOf(omitted));
+    assert.equal((omitted["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 2, "omitted options keep the full structural result");
+    const first = await tool.execute("t3-8", { query: "refreshSession", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(first["isError"], undefined, textOf(first));
+    assert.equal((first["details"] as Details).mode, "symbol");
+    assert.equal((first["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 1);
+    assert.match(textOf(first), /src\/session\.ts:10-12/);
+    assert.doesNotMatch(textOf(first), /src\/middleware\.ts:3-5/, "limit slices in presentation order");
+    assert.match(textOf(first), /Coverage:/, "coverage/details are preserved when paginating");
+    const secondPage = await tool.execute("t3-9", { query: "refreshSession", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(secondPage["isError"], undefined, textOf(secondPage));
+    assert.equal((secondPage["details"] as Details).mode, "symbol");
+    assert.match(textOf(secondPage), /src\/middleware\.ts:3-5/);
+    assert.doesNotMatch(textOf(secondPage), /src\/session\.ts:10-12/);
+    const past = await tool.execute("t3-10", { query: "refreshSession", offset: 99, limit: 5 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(past["isError"], undefined, textOf(past));
+    assert.equal((past["details"] as Details).mode, "symbol");
+    assert.match(textOf(past), /\[search: offset=99 is past the end \(2 entries\); no entries at this offset\]/);
+    assert.doesNotMatch(textOf(past), /no match within scope\/coverage/, "past-end pagination is not a false empty");
+    assert.match(textOf(past), /Coverage:/, "past-end keeps coverage, never a bare empty claim");
+    assert.equal((past["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 0);
+    const question = await tool.execute("t3-11", { query: "where is refreshSession defined?", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(question["isError"], undefined, textOf(question));
+    assert.equal((question["details"] as Details).mode, "question", "limit alone keeps a question structural");
+  });
+
+  test("T3: genuine contradictions stay named errors", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const contradiction = await tool.execute("t3-c1", { query: "refreshSession", context: 2, output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(contradiction["isError"], true);
+    assert.match(textOf(contradiction), /"context" cannot be combined with output_mode "count"/);
+    const invalidLimit = await tool.execute("t3-c2", { query: "refreshSession", limit: 0 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(invalidLimit["isError"], true);
+    assert.match(textOf(invalidLimit), /"limit" must be an integer between 1 and 500/);
+    const invalidGlob = await tool.execute("t3-c3", { query: "refreshSession", regex: true, include: ["../outside/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(invalidGlob["isError"], true);
+    assert.match(textOf(invalidGlob), /include/);
   });
 
   test("path route supports files/count/limit/include/exclude with bounded walker", async () => {

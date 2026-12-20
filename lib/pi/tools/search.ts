@@ -117,7 +117,7 @@ export const SEARCH_TOOL_DESCRIPTION =
   "Empty means no match within scope/coverage, not proof of absence. " +
   "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
   "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
-  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Path queries accept the same output_mode/limit/offset/include/exclude. Text/path options are refused on structural routes. " +
+  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Path queries accept output_mode/limit/offset/include/exclude. Text controls select text; limit/offset paginate any route. " +
   "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
@@ -147,19 +147,19 @@ export const SearchInputSchema = Type.Object(
     regex: Type.Optional(
       Type.Boolean({
         description:
-          "Text route only: regular-expression query instead of literal text (default literal).",
+          "Selects text search: regular-expression query instead of literal text (default literal).",
       }),
     ),
     ignoreCase: Type.Optional(
       Type.Boolean({
-        description: "Text route only: case-insensitive matching (default case-sensitive).",
+        description: "Selects text search: case-insensitive matching (default case-sensitive).",
       }),
     ),
     context: Type.Optional(
       Type.Integer({
         minimum: 0,
         maximum: 5,
-        description: "Text hits only: context lines around each match, 0-5 (default 0).",
+        description: "Selects text search: context lines around each match, 0-5 (default 0).",
       }),
     ),
     limit: Type.Optional(
@@ -167,7 +167,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 1,
         maximum: 500,
         description:
-          "Bound returned matches/files: text default 100, path default 1000; 1-500.",
+          "Any route: bound matches/files/items; text default 100, path 1000; 1-500.",
       }),
     ),
     offset: Type.Optional(
@@ -175,7 +175,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 10000,
         description:
-          "Skip this many matches/files before returning (default 0); pair with limit to paginate. Past the end returns an explicit offset notice.",
+          "Any route: skip matches/files/items before returning (default 0); pair with limit. Past the end returns an explicit offset notice.",
       }),
     ),
     output_mode: Type.Optional(
@@ -272,20 +272,27 @@ export function validateSearchGranularity(input: Readonly<Record<string, unknown
   return undefined;
 }
 
-/** The named refusal for granularity options a route cannot honour, or `undefined` when it can. */
-export function granularityRefusalForMode(mode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): string | undefined {
+/**
+ * Option precedence (T3): the route `resolveEffectiveSearchMode` returns is the only route an
+ * option set can reach, so no supplied option is ever refused merely for the hidden route a
+ * query auto-resolved to. `limit`/`offset` are generic pagination and never reroute; explicit
+ * text controls select the text route except on a path query they can already honour
+ * (`output_mode`/`include`/`exclude`); `regex`/`ignoreCase`/`context` on any query select text.
+ */
+export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): ConcreteSearchMode {
   const present = presentGranularityFields(input);
-  if (present.length === 0) return undefined;
-  if (mode !== "text" && mode !== "path") {
-    return `"${present[0]}" is a text/path-only search option and cannot be used with a structural (${mode}) search; omit it or use a literal text or path/glob query`;
-  }
-  if (mode === "path") {
-    const textOnly = present.find((f) => f === "regex" || f === "ignoreCase" || f === "context");
-    if (textOnly !== undefined) {
-      return `"${textOnly}" is a text-only search option and cannot be used with a path search; omit it`;
-    }
-    return undefined;
-  }
+  if (present.some((f) => f === "regex" || f === "ignoreCase" || f === "context")) return "text";
+  if (autoMode !== "text" && autoMode !== "path" && present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) return "text";
+  return autoMode;
+}
+
+/**
+ * The named refusal for a genuinely contradictory granularity combination, or `undefined`.
+ * Route mismatch is no longer a refusal (T3 precedence above owns routing); `context > 0` with a
+ * non-`content` output mode remains impossible to honour on any route.
+ */
+export function granularityRefusalForMode(mode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): string | undefined {
+  void mode;
   if ((input["context"] as number | undefined) !== undefined && (input["context"] as number) > 0 && input["output_mode"] !== undefined && input["output_mode"] !== "content") {
     return `"context" cannot be combined with output_mode ${JSON.stringify(input["output_mode"])}; context lines are shown only in content output_mode`;
   }
@@ -393,7 +400,7 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text options: regex, ignoreCase, context, limit, offset, output_mode, include/exclude.",
+  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text; limit/offset paginate any route (regex, ignoreCase, context, output_mode, include/exclude).",
   "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
 ];
 
@@ -974,6 +981,28 @@ export function createSearchTool(
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 
+    /**
+     * Generic `limit`/`offset` pagination for a structural fallback body (T3): host grep/find
+     * lines are the entries (bracketed footer lines are not), sliced in host order. With no
+     * pagination option present the body is returned byte-identical.
+     */
+    const paginateFallbackBody = (body: string, unit: "matches" | "files"): { readonly body: string; readonly pastEndTotal?: number } => {
+      if (params.limit === undefined && params.offset === undefined) return { body };
+      if (body === "" || /^(?:no matches|no files)/i.test(body)) {
+        return offset > 0 ? { body, pastEndTotal: 0 } : { body };
+      }
+      const lines = body.split("\n");
+      const entries = lines.filter((line) => !line.startsWith("["));
+      const footers = lines.filter((line) => line.startsWith("["));
+      const total = entries.length;
+      if (offset > 0 && offset >= total) return { body, pastEndTotal: total };
+      const windowed = entries.slice(offset, params.limit === undefined ? undefined : offset + params.limit);
+      const omitted = total - offset - windowed.length;
+      const limitFooter =
+        omitted > 0 && params.limit !== undefined ? [`[search: limit=${String(params.limit)} reached; ${String(omitted)} more ${unit} omitted]`] : [];
+      return { body: [...windowed, ...footers, ...limitFooter].join("\n") };
+    };
+
     const hasGranularity = presentGranularityFields(params).length > 0;
     const outputMode = (params.output_mode ?? "content") as "content" | "files_with_matches" | "count";
     const offset = params.offset ?? 0;
@@ -1309,10 +1338,21 @@ export function createSearchTool(
           const checked = await validatePathQuery(params.query);
           if (!("denied" in checked)) {
             const text = await hostFind(checked.pattern);
+            const paged = paginateFallbackBody(text, "files");
+            if (paged.pastEndTotal !== undefined) {
+              return {
+                text:
+                  `${scopedHeader} fallback=path\n` +
+                  `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n` +
+                  `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "file" : "files"}); no entries at this offset]`,
+                details: { mode, fallback: "path" },
+                structured: result,
+              };
+            }
             return {
               text:
                 `${scopedHeader} fallback=path\n` +
-                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${text}${noteIfEmpty(text)}`,
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${noteIfEmpty(paged.body)}`,
               details: { mode, fallback: "path" },
               structured: result,
             };
@@ -1332,20 +1372,65 @@ export function createSearchTool(
           };
         }
         const text = await hostText(term);
+        const paged = paginateFallbackBody(text, "matches");
+        if (paged.pastEndTotal !== undefined) {
+          return {
+            text:
+              `${scopedHeader} fallback=text\n` +
+              `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n` +
+              `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "match" : "matches"}); no entries at this offset]`,
+            details: { mode, fallback: "text" },
+            structured: result,
+          };
+        }
         return {
           text:
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${text}${noteIfEmpty(text)}`,
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${noteIfEmpty(paged.body)}`,
           details: { mode, fallback: "text" },
           structured: result,
         };
       }
-      recordDelivered(result, workspace.root, ctx, toolCallId);
+      // Generic pagination (T3): slice the presentation-ordered groups/items; coverage stays
+      // attached, so a paginated structural answer never loses its completeness statement.
+      let shown = result;
+      let pastEndNotice: string | undefined;
+      if (params.limit !== undefined || params.offset !== undefined) {
+        const totalEntries = result.groups.reduce((n, group) => n + group.items.length, 0);
+        const endExclusive = params.limit === undefined ? Number.POSITIVE_INFINITY : offset + params.limit;
+        let index = 0;
+        const groups = result.groups.map((group) => {
+          const items = group.items.filter(() => {
+            const at = index;
+            index += 1;
+            return at >= offset && at < endExclusive;
+          });
+          return { ...group, items };
+        });
+        const shownCount = groups.reduce((n, group) => n + group.items.length, 0);
+        const omitted = Math.max(0, totalEntries - offset - shownCount);
+        if (offset > 0 && offset >= totalEntries) {
+          pastEndNotice = `[search: offset=${String(offset)} is past the end (${String(totalEntries)} ${totalEntries === 1 ? "entry" : "entries"}); no entries at this offset]`;
+        }
+        shown = {
+          ...result,
+          groups,
+          coverage: {
+            ...result.coverage,
+            truncated: result.coverage.truncated || omitted > 0,
+            ...(omitted > 0
+              ? { limits: [...result.coverage.limits, `search-pagination: ${String(omitted)} entries omitted (offset=${String(offset)}, limit=${String(params.limit ?? "all")})`] }
+              : {}),
+            ...(omitted > 0 && result.coverage.completeness === "complete-within-scope" ? { completeness: "partial" as const } : {}),
+          },
+        };
+      }
+      recordDelivered(shown, workspace.root, ctx, toolCallId);
       return {
-        text: `${header}\n${formatExploreResult(result)}`,
+        text: pastEndNotice === undefined ? `${header}\n${formatExploreResult(shown)}` : `${header}\n${pastEndNotice}\n${formatExploreResult(shown)}`,
         details: { mode },
         ...(result.outcome === "error" ? { isError: true } : {}),
-        structured: result,
+        structured: shown,
       };
     } finally {
       signal?.removeEventListener("abort", abort);
@@ -1380,20 +1465,23 @@ export function createSearchTool(
           isError: true,
         };
       }
-      const refusal = granularityRefusalForMode(mode, params as Record<string, unknown>);
+      // T3 precedence: explicit text controls reroute to text; limit/offset never reroute.
+      const effectiveMode = resolveEffectiveSearchMode(mode, params as Record<string, unknown>);
+      const refusal = granularityRefusalForMode(effectiveMode, params as Record<string, unknown>);
       if (refusal !== undefined) {
         return {
-          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${refusal}` }],
-          details: { mode },
+          content: [{ type: "text", text: `[search: mode=${effectiveMode}]\nError: ${refusal}` }],
+          details: { mode: effectiveMode },
           isError: true,
         };
       }
-      const intents = detectEvidenceIntents(params.query, resolveIntent(params.query));
+      const detectedIntents = detectEvidenceIntents(params.query, resolveIntent(params.query));
+      const intents = effectiveMode !== mode ? [] : detectedIntents;
       const withIntents = (details: SearchToolDetails): SearchToolDetails =>
         intents.length > 1 ? { ...details, intents } : details;
       try {
         const outcome = await run(
-          toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents,
+          toolCallId, params, effectiveMode, signal ?? toolContext?.signal, ctx, intents,
         );
         return {
           content: [{ type: "text", text: outcome.text }],
@@ -1404,10 +1492,10 @@ export function createSearchTool(
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         const header =
-          intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
+          intents.length > 1 ? `[search: mode=${effectiveMode} intents=${intents.join("+")}]` : `[search: mode=${effectiveMode}]`;
         return {
           content: [{ type: "text", text: `${header}\nError: ${detail}` }],
-          details: withIntents({ mode }),
+          details: withIntents({ mode: effectiveMode }),
           isError: true,
         };
       }

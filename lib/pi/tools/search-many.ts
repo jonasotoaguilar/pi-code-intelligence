@@ -42,7 +42,7 @@ import { resolveReadablePath } from "../../workspace/scope.ts";
 import {
   SEARCH_TOOL_NAME,
   deniedStructured,
-  granularityRefusalForMode,
+  resolveEffectiveSearchMode,
   hasGlobChars,
   literalSearchTerm,
   pathMatchesGranularityFilters,
@@ -76,7 +76,7 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "Each query returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "An unavailable provider returns `unavailable`, never an empty proof. " +
-  "Per-query text options regex, ignoreCase, limit and workspace-relative include/exclude filters work on text/path queries; context and output_mode are not supported here (named per-query error) and text-only options are refused on structural queries. " +
+  "Per-query text controls select text search on any query and limit/offset paginate any route; context and output_mode are not supported here (named per-query error). " +
   "Example in a Codemode script: `search_many({queries:[{query:\"refreshSession\"},{query:\"who calls refreshSession?\",scope:\"src\"},{query:\"src/**/*.ts\"}]})`.";
 
 export const SEARCH_MANY_PROMPT_SNIPPET =
@@ -104,14 +104,14 @@ const SearchManyQuerySchema = Type.Object(
           'Workspace-relative file or directory that limits this query, e.g. "src"; omit for the whole workspace. A scope escaping the workspace is denied for that query.',
       }),
     ),
-    regex: Type.Optional(Type.Boolean({ description: "Text queries only: treat the query as a regular expression instead of literal text (default literal)." })),
-    ignoreCase: Type.Optional(Type.Boolean({ description: "Text queries only: match case-insensitively (default case-sensitive)." })),
+    regex: Type.Optional(Type.Boolean({ description: "Selects text search: treat the query as a regular expression instead of literal text (default literal)." })),
+    ignoreCase: Type.Optional(Type.Boolean({ description: "Selects text search: match case-insensitively (default case-sensitive)." })),
     context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Not supported in search_many (named per-query error); use direct search for context lines." })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Bound returned hits for this query (capped also by the batch hit cap of 24)." })),
-    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, description: "Skip this many hits before returning (default 0); pair with limit to paginate. Past the end returns an empty result naming the offset." })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Any route: bound returned hits for this query (capped also by the batch hit cap of 24)." })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, description: "Any route: skip this many hits before returning (default 0); pair with limit to paginate. Past the end returns an empty result naming the offset." })),
     output_mode: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], { description: "Not supported in search_many (named per-query error); hits are always typed." })),
-    include: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; only matching candidate paths are searched (text/path queries)." })),
-    exclude: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; matching candidate paths are excluded (text/path queries)." })),
+    include: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; only matching candidate paths are searched." })),
+    exclude: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Up to 8 workspace-relative path/glob filters; matching candidate paths are excluded." })),
   },
   { additionalProperties: false },
 );
@@ -770,7 +770,7 @@ export function createSearchManyTool(
       const abortSignal = signal ?? toolContext?.signal;
       // One authorization snapshot for the whole batch, before workspace resolution or any provider.
       const plan = resolveSearchPlan(deps);
-      const modes = queries.map((q) => resolveAutoMode(q.query));
+      const modes = queries.map((q) => resolveEffectiveSearchMode(resolveAutoMode(q.query), q as unknown as Record<string, unknown>));
       const intentsList = queries.map((q) => detectEvidenceIntents(q.query, resolveIntent(q.query)));
       const intentsSuffix = (index: number): string => {
         const intents = intentsList[index] ?? [];
@@ -855,13 +855,14 @@ export function createSearchManyTool(
           ...(input.scope === undefined ? {} : { scope: input.scope }),
           mode,
         };
-        // Granularity refusals are per-query and named: a sibling query still answers.
-        const presentGranularity = presentGranularityFields(input);
+        // T3 precedence mirrors direct search (modes above are already effective): text
+        // controls rerouted here to text, limit/offset alone stay structural. Per-query
+        // refusals are named and a sibling query still answers; context/output_mode keep
+        // their named search_many errors (no new capabilities).
+        const presentGranularity = presentGranularityFields(input as unknown as Record<string, unknown>);
         let granularityRefusal: string | undefined;
         if (presentGranularity.length > 0) {
-          if (mode !== "text" && mode !== "path") {
-            granularityRefusal = granularityRefusalForMode(mode, input);
-          } else if (mode === "text") {
+          if (mode === "text") {
             if (input.context !== undefined) {
               granularityRefusal = `"context" is not supported in search_many; typed hits carry ranges only \u2014 use direct search for context lines`;
             } else if (input.output_mode !== undefined) {
@@ -871,11 +872,8 @@ export function createSearchManyTool(
                 granularityRefusal = `regex ${JSON.stringify(literalSearchTerm(input.query))} is invalid: ${error instanceof Error ? error.message : String(error)}`;
               }
             }
-          } else {
-            const textOnly = presentGranularity.find((f) => f === "regex" || f === "ignoreCase");
-            if (textOnly !== undefined) {
-              granularityRefusal = `"${textOnly}" is a text-only search option and cannot be used with a path query; omit it`;
-            } else if (input.context !== undefined) {
+          } else if (mode === "path") {
+            if (input.context !== undefined) {
               granularityRefusal = `"context" is not supported in search_many; typed hits carry ranges only \u2014 use direct search for context lines`;
             } else if (input.output_mode !== undefined) {
               granularityRefusal = `"output_mode" is not supported in search_many; typed hits are always returned as structured hits`;
@@ -1019,22 +1017,30 @@ export function createSearchManyTool(
             });
             continue;
           }
-          const hits = flat.slice(0, SEARCH_MANY_MAX_HITS_PER_QUERY).map(toHit);
-          const omittedHits = flat.length - hits.length;
+          // Generic pagination (T3): offset/limit slice the flattened presentation order
+          // inside the batch hit cap; omitted counts entries past the shown window.
+          const structuralOffset = input.offset ?? 0;
+          const structuralCap =
+            input.limit === undefined ? SEARCH_MANY_MAX_HITS_PER_QUERY : Math.min(input.limit, SEARCH_MANY_MAX_HITS_PER_QUERY);
+          const pastEnd = structuralOffset > 0 && structuralOffset >= flat.length;
+          const hits = flat.slice(structuralOffset, structuralOffset + structuralCap).map(toHit);
+          const omittedHits = Math.max(0, flat.length - structuralOffset - hits.length);
           const coverage: ExploreCoverage = {
             ...result.coverage,
             truncated: result.coverage.truncated || omittedHits > 0,
             ...(omittedHits > 0
-              ? { limits: [...result.coverage.limits, `search-many-hit-cap:${String(SEARCH_MANY_MAX_HITS_PER_QUERY)}; ${String(omittedHits)} omitted`] }
+              ? { limits: [...result.coverage.limits, `search-many-hit-cap:${String(structuralCap)}; ${String(omittedHits)} omitted`] }
               : {}),
           };
           const outcome =
             result.outcome === "timeout" || result.outcome === "cancelled" || result.outcome === "error"
               ? result.outcome
-              : flat.length > 0 ? "found" : "empty";
+              : hits.length > 0 ? "found" : "empty";
           results.push({
             ...scopedBase, outcome, hits, omittedHits, coverage,
-            ...(result.message === undefined ? {} : { message: result.message }),
+            ...(pastEnd
+              ? { message: `offset=${String(structuralOffset)}: no entries at this offset` }
+              : result.message === undefined ? {} : { message: result.message }),
           });
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);

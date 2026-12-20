@@ -716,16 +716,41 @@ describe("search_many granularity options (T1)", () => {
     assert.notEqual(s.queries[0]?.hits[0]?.["path"], "src/session.ts");
   });
 
-  test("unsupported granularity per route is a named per-query error, siblings still answer", async () => {
-    const textual = fakeTextual(() => evidenceResult([]));
+  test("T3: text controls select the text route per query; context/output_mode stay named errors, siblings still answer", async () => {
+    const textual = fakeTextual((q) => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", q.pattern)]));
     const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
-    const outcome = await tool.execute("m4", { queries: [{ query: "refreshSession", regex: true }, { query: '"application/json"', context: 1 }, { query: '"application/json"', output_mode: "files_with_matches" }, { query: "src/**/*.ts", ignoreCase: true }] }, undefined, undefined, toolContext());
+    const outcome = await tool.execute("m4", { queries: [{ query: "refreshSession", regex: true }, { query: '"application/json"', context: 1 }, { query: "refreshSession", output_mode: "files_with_matches" }, { query: "src/**/*.ts", ignoreCase: true }] }, undefined, undefined, toolContext());
     const s = outcome["structuredContent"] as ManyResult;
-    assert.equal(s.queries[0]?.outcome, "error");
-    assert.match(s.queries[0]?.message ?? "", /"regex" is a text\/path-only search option/);
+    assert.equal(s.queries[0]?.mode, "text", "regex on a structural-looking query routes text");
+    assert.equal(s.queries[0]?.outcome, "found", JSON.stringify(s.queries[0]));
+    assert.equal(s.queries[0]?.hits[0]?.["path"], "src/session.ts");
+    assert.equal(s.queries[1]?.outcome, "error");
     assert.match(s.queries[1]?.message ?? "", /"context" is not supported in search_many/);
+    assert.equal(s.queries[2]?.mode, "text", "output_mode on a structural-looking query routes text before the unsupported refusal");
+    assert.equal(s.queries[2]?.outcome, "error");
     assert.match(s.queries[2]?.message ?? "", /"output_mode" is not supported in search_many/);
-    assert.match(s.queries[3]?.message ?? "", /"ignoreCase" is a text-only search option/);
+    assert.equal(s.queries[3]?.mode, "text", "ignoreCase on a path-like query routes text");
+    assert.equal(s.queries[3]?.outcome, "found", JSON.stringify(s.queries[3]));
+  });
+
+  test("T3: limit/offset alone paginate a structural query per query", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition(), sessionTestSymbol()]) });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("m8", { queries: [{ query: "refreshSession", limit: 1 }, { query: "refreshSession", offset: 1, limit: 1 }, { query: "refreshSession", offset: 99 }] }, undefined, undefined, toolContext());
+    const s = outcome["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.mode, "symbol");
+    assert.equal(s.queries[0]?.hits.length, 1);
+    assert.equal(s.queries[0]?.hits[0]?.["path"], "src/session.ts");
+    assert.equal(s.queries[0]?.omittedHits, 1);
+    assert.equal(s.queries[1]?.mode, "symbol");
+    assert.equal(s.queries[1]?.hits[0]?.["path"], "tests/session.test.ts");
+    assert.equal(s.queries[2]?.mode, "symbol");
+    assert.equal(s.queries[2]?.outcome, "empty");
+    assert.deepEqual(s.queries[2]?.hits, []);
+    assert.match(s.queries[2]?.message ?? "", /offset=99: no entries at this offset/);
+    const omitted = await tool.execute("m9", { queries: [{ query: "refreshSession" }] }, undefined, undefined, toolContext());
+    const s2 = omitted["structuredContent"] as ManyResult;
+    assert.equal(s2.queries[0]?.hits.length, 2, "omitted options keep the full structural hits");
   });
 
   test("offset paginates typed text hits and past-end names the offset", async () => {
