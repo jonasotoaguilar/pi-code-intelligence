@@ -56,7 +56,10 @@ import {
   findLiteralOccurrences,
   normalizeToLF,
 } from "./literal-replacements.ts";
+import type { WorkspaceResolution } from "../../workspace/identity.ts";
+import type { ExplorePlan } from "./explore.ts";
 import { cwdOf } from "./session-context.ts";
+import { resolveSymbolRange } from "./read.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
 
@@ -235,6 +238,46 @@ export function editRangeSuccessText(path: string, startLine: number, endLine: n
   return `Successfully edited lines ${String(startLine)}-${String(endLine)} in ${path}.`;
 }
 
+export const EDIT_SYMBOL_AND_RANGE_MESSAGE =
+  'edit: "symbol" and "range" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.';
+
+export const EDIT_SYMBOL_AND_EDITS_MESSAGE =
+  'edit: "symbol" and "edits" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.';
+
+export const EDIT_SYMBOL_AND_FILES_MESSAGE =
+  'edit: "symbol" and "files" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.';
+
+export const EDIT_SYMBOL_AND_REPLACE_ALL_MESSAGE =
+  'edit: "symbol" and "replace_all" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.';
+
+export const EDIT_SYMBOL_REQUIRES_NEWTEXT_MESSAGE =
+  'edit: "symbol" requires a string "newText" (use "" to delete the symbol\'s lines).';
+
+export const EDIT_SYMBOL_REQUIRES_PATH_MESSAGE = 'edit: "symbol" requires a non-empty "path".';
+
+export const EDIT_SYMBOL_SHAPE_MESSAGE = 'edit: "symbol" requires a non-empty string "symbol".';
+
+export function editSymbolFormUnknownFieldMessage(field: string): string {
+  return `edit: unknown field "${field}" beside "symbol"; pass only "path", "symbol" and "newText".`;
+}
+
+/** The duplicate-definition refusal: edit never silently takes the first primary definition. */
+export function editSymbolAmbiguousMessage(
+  symbol: string,
+  relativePath: string,
+  ranges: readonly string[],
+): string {
+  return (
+    `edit: symbol "${symbol}" is ambiguous in ${relativePath}: ${String(ranges.length)} primary definitions ` +
+    `(lines ${ranges.join(", ")}); pass "range" with explicit lines instead; nothing was changed.`
+  );
+}
+
+/** The success text of one symbol edit: the symbol and the exact lines it replaced. */
+export function editSymbolSuccessText(path: string, symbol: string, startLine: number, endLine: number): string {
+  return `Successfully edited symbol "${symbol}" lines ${String(startLine)}-${String(endLine)} in ${path}.`;
+}
+
 /** One batch file's replace_all line: its occurrences, per edit, so the count cannot be misread. */
 export function editBatchReplaceAllFileLine(
   index: number,
@@ -344,6 +387,9 @@ const editParameters = {
     Type.Array(EditBatchFileSchema, { minItems: 1, description: EDIT_MULTIFILE_PARAMETER_DESCRIPTION }),
   ),
   range: Type.Optional(editRangeProperty),
+  symbol: Type.Optional(
+    Type.String({ minLength: 1, description: "Symbol whose definition lines to replace with `newText`." }),
+  ),
   newText: Type.Optional(
     Type.String({ description: "Replacement for `range` lines; separators take the range's ending style." }),
   ),
@@ -379,6 +425,7 @@ export interface EditReplacementInput {
   readonly replace_all?: boolean;
   readonly files?: readonly EditBatchFile[];
   readonly range?: EditLineRange;
+  readonly symbol?: string;
   readonly newText?: string;
 }
 
@@ -420,10 +467,22 @@ export interface EditRangeDetails {
   readonly firstChangedLine?: number;
 }
 
+/** Details of a single-file symbol edit: the symbol, its file and the exact lines replaced. No digest. */
+export interface EditSymbolDetails {
+  readonly symbol: string;
+  readonly relativePath: string;
+  readonly range: EditLineRange;
+  readonly replacedLines: number;
+  readonly diff?: string;
+  readonly patch?: string;
+  readonly firstChangedLine?: number;
+}
+
 export type EditReplacementDetails =
   | EditToolDetails
   | EditReplaceAllDetails
   | EditRangeDetails
+  | EditSymbolDetails
   | EditBatchDetails
   | undefined;
 
@@ -454,6 +513,17 @@ export interface EditReplacementDeps {
    * mutations refresh the snapshot. Absent, behaviour is exactly the host's.
    */
   snapshots?: ReadSnapshots;
+  /**
+   * Canonical workspace of the call cwd, exactly as `read` resolves it. Only a `symbol` edit
+   * reaches it; absent, that form refuses by name instead of guessing a range.
+   */
+  resolveWorkspace?(cwd: string): Promise<WorkspaceResolution>;
+  /**
+   * The composed plan for one call, exactly as `read` takes it (`lazyIndex: false`): only a
+   * `symbol` edit reaches it, and a denial or a plan without a structural provider is a named
+   * refusal, never a guessed range or a text-search fallback.
+   */
+  authorization?(): ExplorePlan;
   /**
    * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
    * ships; the seam exists so a test can observe the operations the host's own execution performs,
@@ -517,10 +587,10 @@ type EditExecute = NonNullable<
 type EditExecuteResult = Awaited<ReturnType<EditExecute>>;
 
 /**
- * The host's own `prepareArguments`, with one bypass: when the raw call carries `range`, the
- * legacy rewrite must not run, because it folds a top-level `oldText`/`newText` pair into
- * `edits` and would turn the exact unknown-field refusal for `oldText` beside `range` into a
- * misleading mutual-exclusion error. Every call without `range` — including the legacy
+ * The host's own `prepareArguments`, with one bypass: when the raw call carries `range` or
+ * `symbol`, the legacy rewrite must not run, because it folds a top-level `oldText`/`newText`
+ * pair into `edits` and would turn the exact unknown-field refusal for `oldText` beside either
+ * form into a misleading mutual-exclusion error. Every call without either — including the legacy
  * `{path, oldText, newText}` form and `edits` sent as a JSON string — is prepared by the host's
  * own function, byte-identically.
  */
@@ -529,7 +599,8 @@ function prepareEditReplacementArguments(input: unknown): unknown {
     input !== null &&
     typeof input === "object" &&
     !Array.isArray(input) &&
-    (input as { readonly range?: unknown }).range !== undefined
+    (input as { readonly range?: unknown }).range !== undefined ||
+    (input as { readonly symbol?: unknown }).symbol !== undefined
   ) {
     return input;
   }
@@ -823,7 +894,7 @@ async function executeReplaceAllFile(
 /* range: single-file lexical line surgery inside the host's queue           */
 /* -------------------------------------------------------------------------- */
 
-const RANGE_FORM_FIELDS: ReadonlySet<string> = new Set(["path", "edits", "replace_all", "files", "range", "newText"]);
+const RANGE_FORM_FIELDS: ReadonlySet<string> = new Set(["path", "edits", "replace_all", "files", "range", "symbol", "newText"]);
 
 /**
  * Validates the range form before any IO. `range` or `newText` at the top level selects this
@@ -865,6 +936,34 @@ function validateRangeForm(params: EditReplacementInput): {
   }
   return { path: params.path, range: { startLine, endLine }, newText: params.newText };
 }
+
+/**
+ * Validates the symbol form before any IO. `symbol` at the top level selects this form; from
+ * there the fields are exact — one non-empty `path`, a non-empty string `symbol`, and a string
+ * `newText` (empty deletes the definition's lines). Mixed forms and unknown fields refuse by
+ * name, exactly as the range form does.
+ */
+function validateSymbolForm(params: EditReplacementInput): {
+  readonly path: string;
+  readonly symbol: string;
+  readonly newText: string;
+} {
+  for (const field of Object.keys(params)) {
+    if (!RANGE_FORM_FIELDS.has(field)) throw new Error(editSymbolFormUnknownFieldMessage(field));
+  }
+  if (params.range !== undefined) throw new Error(EDIT_SYMBOL_AND_RANGE_MESSAGE);
+  if (params.files !== undefined) throw new Error(EDIT_SYMBOL_AND_FILES_MESSAGE);
+  if (params.edits !== undefined) throw new Error(EDIT_SYMBOL_AND_EDITS_MESSAGE);
+  if (params.replace_all !== undefined) throw new Error(EDIT_SYMBOL_AND_REPLACE_ALL_MESSAGE);
+  if (typeof params.newText !== "string") throw new Error(EDIT_SYMBOL_REQUIRES_NEWTEXT_MESSAGE);
+  if (!params.newText.isWellFormed()) throw new Error(EDIT_RANGE_NEWTEXT_MALFORMED_MESSAGE);
+  if (typeof params.path !== "string" || params.path.length === 0) throw new Error(EDIT_SYMBOL_REQUIRES_PATH_MESSAGE);
+  if (typeof params.symbol !== "string" || params.symbol.length === 0) throw new Error(EDIT_SYMBOL_SHAPE_MESSAGE);
+  return { path: params.path, symbol: params.symbol, newText: params.newText };
+}
+
+/** Resolves a symbol's exact definition lines; run inside the per-file mutation queue. */
+type SymbolRangeResolver = () => Promise<{ readonly range: EditLineRange; readonly relativePath: string }>;
 
 /** One line of a file's bytes: its span in the post-BOM content and the terminator it ends with. */
 interface LineSpan {
@@ -913,13 +1012,14 @@ function rangeReplacementBytes(newText: string, lastTerminator: string): Buffer 
  */
 async function executeRangeFile(
   path: string,
-  range: EditLineRange,
+  range: EditLineRange | null,
   newText: string,
   cwd: string,
   signal: AbortSignal | undefined,
   io?: EditReplaceAllFileIo,
   snapshots?: ReadSnapshots,
-): Promise<void> {
+  resolveRange?: SymbolRangeResolver,
+): Promise<{ readonly range: EditLineRange; readonly relativePath?: string }> {
   const absolutePath = resolveEditPath(path, cwd);
   const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
   const writeFile = io?.writeFile ?? ((file: string, content: string, encoding: "utf-8") => fsWriteFile(file, content, encoding));
@@ -927,6 +1027,18 @@ async function executeRangeFile(
     const throwIfAborted = (): void => {
       if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
     };
+    throwIfAborted();
+    // A symbol resolves here, inside the queue: a queued edit ahead of this one may have
+    // shifted the definition's lines, and resolving before queue entry would splice the
+    // stale range. The resolver refuses by name (its own edit-prefixed message) or aborts.
+    let effectiveRange = range;
+    let relativePath: string | undefined;
+    if (resolveRange !== undefined) {
+      const resolved = await resolveRange();
+      effectiveRange = resolved.range;
+      relativePath = resolved.relativePath;
+    }
+    const resolvedRange = effectiveRange as EditLineRange;
     throwIfAborted();
     try {
       await fsAccess(absolutePath, constants.R_OK | constants.W_OK);
@@ -949,11 +1061,11 @@ async function executeRangeFile(
     const bom = hasBom ? rawBytes.subarray(0, 3) : Buffer.alloc(0);
     const content = hasBom ? rawBytes.subarray(3) : rawBytes;
     const spans = lineSpans(content);
-    if (range.endLine > spans.length) {
-      throw new Error(editRangeOutOfRangeMessage(path, range.startLine, range.endLine, spans.length));
+    if (resolvedRange.endLine > spans.length) {
+      throw new Error(editRangeOutOfRangeMessage(path, resolvedRange.startLine, resolvedRange.endLine, spans.length));
     }
-    const first = spans[range.startLine - 1] as LineSpan;
-    const last = spans[range.endLine - 1] as LineSpan;
+    const first = spans[resolvedRange.startLine - 1] as LineSpan;
+    const last = spans[resolvedRange.endLine - 1] as LineSpan;
     const replacement = rangeReplacementBytes(newText, last.terminator);
     const finalBytes = Buffer.concat([
       Buffer.from(bom),
@@ -968,6 +1080,7 @@ async function executeRangeFile(
     throwIfAborted();
     await writeFile(absolutePath, finalBytes.toString("utf-8"), "utf-8");
     await refreshSnapshot(snapshots, path, cwd, finalBytes);
+    return { range: resolvedRange, ...(relativePath === undefined ? {} : { relativePath }) };
   });
 }
 
@@ -1045,6 +1158,67 @@ export function createEditReplacementTool(
     const path = params.path;
     if (params.replace_all !== undefined && typeof params.replace_all !== "boolean") {
       throw new Error(EDIT_REPLACE_ALL_TYPE_MESSAGE);
+    }
+    if (params.symbol !== undefined) {
+      const { path: filePath, symbol, newText } = validateSymbolForm(params);
+      const outcome = await executeRangeFile(
+        filePath,
+        null,
+        newText,
+        cwdOf(ctx) ?? process.cwd(),
+        signal,
+        deps.replaceAllFileIo,
+        deps.snapshots,
+        async (): Promise<{ range: EditLineRange; relativePath: string }> => {
+          const resolved = await resolveSymbolRange(
+            { resolveWorkspace: deps.resolveWorkspace, authorization: deps.authorization },
+            { toolCallId, path: filePath, symbol, signal, ctx, toolName: "edit" },
+          );
+          if (resolved.status === "cancelled") throw new Error(OPERATION_ABORTED);
+          if (resolved.status === "rejected") throw new Error(resolved.message);
+          const matching = resolved.definitions.filter(
+            (item) => item.symbol === undefined || item.symbol === symbol,
+          );
+          const distinct = [
+            ...new Map(
+              matching.map((item) => [`${String(item.startLine)}-${String(item.endLine)}`, item] as const),
+            ).values(),
+          ];
+          const first = distinct[0];
+          if (first === undefined) {
+            throw new Error(`edit: symbol "${symbol}" was not found in ${resolved.relativePath}`);
+          }
+          if (distinct.length > 1) {
+            throw new Error(
+              editSymbolAmbiguousMessage(
+                symbol,
+                resolved.relativePath,
+                distinct.map((item) => `${String(item.startLine)}-${String(item.endLine)}`),
+              ),
+            );
+          }
+          return {
+            range: { startLine: first.startLine, endLine: first.endLine },
+            relativePath: resolved.relativePath,
+          };
+        },
+      );
+      const result: Record<string, unknown> = {
+        content: [
+          {
+            type: "text" as const,
+            text: editSymbolSuccessText(filePath, symbol, outcome.range.startLine, outcome.range.endLine),
+          },
+        ],
+        details: {
+          symbol,
+          relativePath: outcome.relativePath ?? filePath,
+          range: { startLine: outcome.range.startLine, endLine: outcome.range.endLine },
+          replacedLines: outcome.range.endLine - outcome.range.startLine + 1,
+        },
+      };
+      const summary = await autoTestSummaryFor(deps, [filePath], cwdOf(ctx), toolCallId, signal);
+      return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
     }
     if (params.range !== undefined || params.newText !== undefined) {
       const { path: filePath, range, newText } = validateRangeForm(params);
@@ -1172,7 +1346,8 @@ export function createEditReplacementTool(
     description:
       `${nativeEdit.description} Set "replace_all": true to replace every literal occurrence of each ` +
       "edits[].oldText in the named file instead of requiring a unique match; in a batch, each files[] item " +
-      "may set its own replace_all. Set \"range\" with \"newText\" to replace 1-based inclusive lines.",
+      "may set its own replace_all. Set \"range\" with \"newText\" to replace 1-based inclusive lines. " +
+      'Set "symbol" with "newText" to replace a symbol\'s definition lines.',
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     prepareArguments: prepareEditReplacementArguments,

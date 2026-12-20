@@ -14,6 +14,9 @@ import { after, describe, test } from "node:test";
 import { createEditToolDefinition, type EditOperations } from "@earendil-works/pi-coding-agent";
 import Value from "typebox/value";
 
+import type { EvidenceOutcome } from "../../../../contracts/evidence.ts";
+import { fakeStructural, type StructuralScript } from "../../intelligence/support.ts";
+
 import { createReadSnapshots, readSnapshotStaleMessage, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import {
   createEditReplacementTool,
@@ -147,7 +150,7 @@ describe("a call that names a path is the host's own edit", () => {
     assert.equal(ours.name, EDIT_REPLACEMENT_TOOL_NAME);
     assert.equal(ours.description?.startsWith(theirs.description ?? ""), true, "the description keeps the host's own text first");
     assert.deepEqual(ours.outputSchema, theirs.outputSchema);
-    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "newText", "path", "range", "replace_all"]);
+    assert.deepEqual(Object.keys(ours.parameters?.properties ?? {}).sort(), ["edits", "files", "newText", "path", "range", "replace_all", "symbol"]);
     assert.equal(ours.description?.startsWith(theirs.description ?? "") ?? false, true, "the description keeps the host's text first");
     assert.match(ours.description ?? "", /replace_all/);
     // The native properties are the host's own objects: each keeps the host's type and its own
@@ -1463,6 +1466,279 @@ describe("range replaces selected lines only, lexically", () => {
     assert.equal(read(root, "race.txt"), "one\ntwo\n");
     assert.equal(first["isError"], undefined);
     assert.equal(second["isError"], undefined);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* symbol: single-file definition-range replacement (T2)                      */
+/* -------------------------------------------------------------------------- */
+
+describe("symbol replaces the verified definition range only", () => {
+  const CODE_LINES = [
+    "// header",
+    "export function target(): number {",
+    "  return 1;",
+    "}",
+    "",
+    "export function other(): number {",
+    "  return 2;",
+    "}",
+    "",
+  ];
+  const CODE = CODE_LINES.join("\n");
+
+  function symbolOutcomeFor(content: string, relativePath: string, name: string, startLine: number, endLine: number): EvidenceOutcome {
+    const contentHash = createHash("sha256").update(Buffer.from(content, "utf8")).digest("hex");
+    return {
+      status: "ok",
+      value: {
+        items: [
+          {
+            id: `codegraph:${relativePath}:${name}`,
+            kind: "symbol",
+            provenance: { provider: "codegraph", operation: "query --json", revision: "codegraph/1" },
+            confidence: "verified",
+            freshness: "current",
+            refs: [{ workspaceId: "workspace-1", relativePath, contentHash, startLine, endLine, symbol: name }],
+            name,
+            symbolKind: "function",
+          },
+        ],
+        completeness: "complete-within-scope",
+        unresolved: [],
+        limits: [],
+      },
+    };
+  }
+
+  function symbolGraph(root: string, script: StructuralScript): { readonly tool: Registered; readonly searches: { readonly term: string }[] } {
+    const structural = fakeStructural(script);
+    const tool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({
+        status: "authorized",
+        tools: ["edit"],
+        providers: { structural, lazyIndex: false },
+        defaults: { role: "default", modelProfile: "universal" },
+      }),
+    } as EditReplacementDeps);
+    return { tool, searches: structural.searches };
+  }
+
+  test("LF: replaces exactly the definition lines, names symbol and lines, details carry symbol/relativePath/range", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const { tool, searches } = symbolGraph(root, { search: () => symbolOutcomeFor(CODE, "src/code.ts", "target", 2, 4) });
+    const result = await call(tool, { path: "src/code.ts", symbol: "target", newText: "export function target(): number {\n  return \u65e5\u672c2;\n}" }, root);
+    assert.equal(read(root, "src/code.ts"), CODE_LINES.slice(0, 1).join("\n") + "\nexport function target(): number {\n  return \u65e5\u672c2;\n}\n\nexport function other(): number {\n  return 2;\n}\n");
+    assert.equal(textOf(result), 'Successfully edited symbol "target" lines 2-4 in src/code.ts.');
+    assert.deepEqual(result["details"], { symbol: "target", relativePath: "src/code.ts", range: { startLine: 2, endLine: 4 }, replacedLines: 3 });
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(result)), false);
+    assert.deepEqual(searches.map((q) => q.term), ["target"]);
+  });
+
+  test("CRLF+BOM and delete: bytes outside the definition stay exact", async () => {
+    const root = scratchRoot();
+    const content = "\uFEFF// header\r\nexport function target(): number {\r\n  return 1;\r\n}\r\nexport function other(): number {\r\n  return 2;\r\n}\r\n";
+    writeFileSync(join(root, "crlf.ts"), Buffer.from(content, "utf8"));
+    const { tool } = symbolGraph(root, { search: () => symbolOutcomeFor(content, "crlf.ts", "target", 2, 4) });
+    await call(tool, { path: "crlf.ts", symbol: "target", newText: "export function target(): number {\n  return 9;\n}" }, root);
+    assert.equal(bytesOf(root, "crlf.ts").equals(Buffer.from("\uFEFF// header\r\nexport function target(): number {\r\n  return 9;\r\n}\r\nexport function other(): number {\r\n  return 2;\r\n}\r\n", "utf8")), true);
+    const after = read(root, "crlf.ts");
+    const second = symbolGraph(root, { search: () => symbolOutcomeFor(after, "crlf.ts", "target", 2, 4) });
+    await call(second.tool, { path: "crlf.ts", symbol: "target", newText: "" }, root);
+    assert.equal(read(root, "crlf.ts"), "\uFEFF// header\r\nexport function other(): number {\r\n  return 2;\r\n}\r\n");
+  });
+
+  test("missing dep and no provider refuse with the edit-prefixed message and write nothing", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const before = bytesOf(root, "src/code.ts");
+    assert.equal(
+      await rejection(harness(), { path: "src/code.ts", symbol: "target", newText: "x" }, root),
+      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed',
+    );
+    const noProvider = harness({ resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }) });
+    assert.equal(
+      await rejection(noProvider, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
+      'edit: symbol "target" cannot be resolved from src/code.ts: no structural provider is composed',
+    );
+    assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
+  });
+
+  test("denied authorization refuses by name with the denial reason and writes nothing", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const before = bytesOf(root, "src/code.ts");
+    const tool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "denied", denial: { code: "authorization-unknown", reason: "the host did not report a usable active tool set" } }),
+    });
+    assert.equal(
+      await rejection(tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
+      'edit: symbol "target" cannot be resolved from src/code.ts: the host did not report a usable active tool set',
+    );
+    assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
+  });
+
+  test("not found and a missing index are named edit refusals, with no writes", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const before = bytesOf(root, "src/code.ts");
+    const absent = symbolGraph(root, {});
+    assert.equal(
+      await rejection(absent.tool, { path: "src/code.ts", symbol: "absent", newText: "x" }, root),
+      'edit: symbol "absent" was not found in src/code.ts',
+    );
+    const missing = symbolGraph(root, { open: { status: "missing", detail: "CodeGraph index is not initialized for /fixture" } });
+    assert.equal(
+      await rejection(missing.tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root),
+      'edit: symbol "target" cannot be resolved from src/code.ts: the structural provider not-initialized: CodeGraph index is not initialized for /fixture',
+    );
+    const unavailable = symbolGraph(root, { open: { status: "unavailable", detail: "backend unavailable" } });
+    assert.match(await rejection(unavailable.tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root), /^edit: symbol "target" cannot be resolved from src\/code\.ts: the structural provider unavailable: backend unavailable$/);
+    assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
+  });
+
+  test("two primary definitions of the same symbol refuse as ambiguous instead of taking the first", async () => {
+    const root = scratchRoot();
+    const dup = ["export function target(): number {", "  return 1;", "}", "export function target(): number {", "  return 2;", "}", ""].join("\n");
+    write(root, "src/code.ts", dup);
+    const before = bytesOf(root, "src/code.ts");
+    const { tool } = symbolGraph(root, {
+      search: () => ({
+        status: "ok",
+        value: {
+          items: [1, 4].map((startLine) => ({
+            id: `codegraph:src/code.ts:target:${String(startLine)}`,
+            kind: "symbol",
+            provenance: { provider: "codegraph", operation: "query --json", revision: "codegraph/1" },
+            confidence: "verified",
+            freshness: "current",
+            refs: [{ workspaceId: "workspace-1", relativePath: "src/code.ts", contentHash: createHash("sha256").update(Buffer.from(dup, "utf8")).digest("hex"), startLine, endLine: startLine + 2, symbol: "target" }],
+            name: "target",
+            symbolKind: "function",
+          })),
+          completeness: "complete-within-scope",
+          unresolved: [],
+          limits: [],
+        },
+      } as EvidenceOutcome),
+    });
+    const message = await rejection(tool, { path: "src/code.ts", symbol: "target", newText: "x" }, root);
+    assert.match(message, /^edit: symbol "target" is ambiguous in src\/code\.ts: 2 primary definitions/);
+    assert.match(message, /nothing was changed/);
+    assert.equal(bytesOf(root, "src/code.ts").equals(before), true);
+  });
+
+  test("malformed and mixed symbol forms refuse before any IO", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const before = bytesOf(root, "src/code.ts");
+    let reads = 0;
+    let writes = 0;
+    const structural = fakeStructural({ search: () => symbolOutcomeFor(CODE, "src/code.ts", "target", 2, 4) });
+    const tool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "authorized", tools: ["edit"], providers: { structural, lazyIndex: false }, defaults: { role: "default", modelProfile: "universal" } }),
+      replaceAllFileIo: { readFile: async (p) => { reads += 1; return await fsReadFile(p); }, writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } },
+    });
+    const edit = [{ oldText: "A", newText: "a" }];
+    const cases: Array<[string, EditReplacementInput, string]> = [
+      ["symbol+range", { path: "src/code.ts", symbol: "target", range: { startLine: 1, endLine: 1 }, newText: "x" }, 'edit: "symbol" and "range" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.'],
+      ["symbol+edits", { path: "src/code.ts", symbol: "target", newText: "x", edits: edit }, 'edit: "symbol" and "edits" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.'],
+      ["symbol+files", { path: "src/code.ts", symbol: "target", newText: "x", files: [{ path: "src/code.ts", edits: edit }] }, 'edit: "symbol" and "files" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.'],
+      ["symbol+replace_all", { path: "src/code.ts", symbol: "target", newText: "x", replace_all: true }, 'edit: "symbol" and "replace_all" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.'],
+      ["unknown field", { path: "src/code.ts", symbol: "target", newText: "x", bogus: 1 } as unknown as EditReplacementInput, 'edit: unknown field "bogus" beside "symbol"; pass only "path", "symbol" and "newText".'],
+      ["legacy oldText", { path: "src/code.ts", symbol: "target", newText: "x", oldText: "A" } as unknown as EditReplacementInput, 'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".'],
+      ["missing path", { symbol: "target", newText: "x" }, 'edit: "symbol" requires a non-empty "path".'],
+      ["empty path", { path: "", symbol: "target", newText: "x" }, 'edit: "symbol" requires a non-empty "path".'],
+      ["missing newText", { path: "src/code.ts", symbol: "target" }, 'edit: "symbol" requires a string "newText" (use "" to delete the symbol\u2019s lines).'.replace("\u2019", "'")],
+      ["empty symbol", { path: "src/code.ts", symbol: "", newText: "x" }, 'edit: "symbol" requires a non-empty string "symbol".'],
+      ["non-string symbol", { path: "src/code.ts", symbol: 7, newText: "x" } as unknown as EditReplacementInput, 'edit: "symbol" requires a non-empty string "symbol".'],
+      ["surrogate newText", { path: "src/code.ts", symbol: "target", newText: "\ud800" }, 'edit: "newText" contains an unpaired surrogate and is not well-formed UTF-16; pass valid text instead.'],
+    ];
+    for (const [label, params, expected] of cases) {
+      assert.equal(await rejection(tool, params, root), expected, label);
+      assert.equal(bytesOf(root, "src/code.ts").equals(before), true, `${label} left bytes unchanged`);
+    }
+    assert.equal(reads, 0, "no refused symbol call reached file IO");
+    assert.equal(writes, 0);
+    assert.equal(structural.searches.length, 0, "no refused symbol call reached the graph");
+  });
+
+  test("prepareArguments bypasses the legacy rewrite for symbol calls too, and legacy without symbol/range still maps", () => {
+    const prepare = harness().prepareArguments as (args: unknown) => Record<string, unknown>;
+    const symbolCall = { path: "a.ts", symbol: "target", newText: "must not write", oldText: "ALPHA" };
+    assert.deepEqual(prepare(symbolCall), symbolCall);
+    assert.equal("edits" in prepare({ ...symbolCall }), false);
+    assert.deepEqual(prepare({ path: "a.ts", oldText: "A", newText: "a" }), { path: "a.ts", edits: [{ oldText: "A", newText: "a" }] });
+  });
+
+  test("stale snapshot refuses inside the queue before writing; success refreshes", async () => {
+    const root = scratchRoot();
+    write(root, "src/code.ts", CODE);
+    const snapshots = createReadSnapshots();
+    snapshots.record("src/code.ts", Buffer.from(CODE, "utf8"), root);
+    write(root, "src/code.ts", CODE.replace("return 1", "return 99"));
+    const staleTool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "authorized", tools: ["edit"], providers: { structural: fakeStructural({ search: () => symbolOutcomeFor(CODE.replace("return 1", "return 99"), "src/code.ts", "target", 2, 4) }), lazyIndex: false }, defaults: { role: "default", modelProfile: "universal" } }),
+      snapshots,
+    });
+    assert.equal(await rejection(staleTool, { path: "src/code.ts", symbol: "target", newText: "x" }, root), readSnapshotStaleMessage("src/code.ts"));
+    assert.equal(read(root, "src/code.ts"), CODE.replace("return 1", "return 99"));
+    // Fresh snapshot: the edit lands and refreshes to the final bytes.
+    const fresh = createReadSnapshots();
+    fresh.record("src/code.ts", Buffer.from(CODE.replace("return 1", "return 99"), "utf8"), root);
+    const freshTool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "authorized", tools: ["edit"], providers: { structural: fakeStructural({ search: () => symbolOutcomeFor(CODE.replace("return 1", "return 99"), "src/code.ts", "target", 2, 4) }), lazyIndex: false }, defaults: { role: "default", modelProfile: "universal" } }),
+      snapshots: fresh,
+    });
+    await call(freshTool, { path: "src/code.ts", symbol: "target", newText: "export function target(): number {\n  return 3;\n}" }, root);
+    assert.equal(fresh.lookup("src/code.ts", root), digest(root, "src/code.ts"));
+  });
+
+  test("external byte change between read and write refuses; the symbol resolves inside the queue after a queued shift", async () => {
+    const root = scratchRoot();
+    // External change: the second read inside the queue differs, so nothing is written.
+    write(root, "src/code.ts", CODE);
+    let reads = 0;
+    let writes = 0;
+    const extTool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "authorized", tools: ["edit"], providers: { structural: fakeStructural({ search: () => symbolOutcomeFor(CODE, "src/code.ts", "target", 2, 4) }), lazyIndex: false }, defaults: { role: "default", modelProfile: "universal" } }),
+      replaceAllFileIo: {
+        readFile: async () => { reads += 1; return Buffer.from(reads === 1 ? CODE : "external\n", "utf8"); },
+        writeFile: async () => { writes += 1; },
+      },
+    });
+    assert.match(await rejection(extTool, { path: "src/code.ts", symbol: "target", newText: "x" }, root), /changed after it was read/);
+    assert.equal(writes, 0);
+    assert.equal(read(root, "src/code.ts"), CODE);
+
+    // Queue ordering: a range edit queued first inserts a line above the symbol; the symbol
+    // edit resolves afterwards (its graph script reads the current bytes), so it must splice
+    // the shifted definition, not the range the graph would have reported before the insert.
+    const dynamicSearch = (): EvidenceOutcome => {
+      const current = readFileSync(join(root, "src/code.ts"), "utf8");
+      const lines = current.split("\n");
+      const start = lines.findIndex((line) => line.includes("function target")) + 1;
+      return symbolOutcomeFor(current, "src/code.ts", "target", start, start + 2);
+    };
+    const tool = harness({
+      resolveWorkspace: async () => ({ status: "resolved", workspace: { id: "workspace-1", root } }),
+      authorization: () => ({ status: "authorized", tools: ["edit"], providers: { structural: fakeStructural({ search: dynamicSearch }), lazyIndex: false }, defaults: { role: "default", modelProfile: "universal" } }),
+    });
+    const [rangeResult, symbolResult] = await Promise.all([
+      call(tool, { path: "src/code.ts", range: { startLine: 1, endLine: 1 }, newText: "// header\n// inserted" }, root),
+      call(tool, { path: "src/code.ts", symbol: "target", newText: "export function target(): number {\n  return 42;\n}" }, root),
+    ]);
+    assert.equal(rangeResult["isError"], undefined);
+    assert.equal(symbolResult["isError"], undefined, textOf(symbolResult));
+    assert.deepEqual(symbolResult["details"], { symbol: "target", relativePath: "src/code.ts", range: { startLine: 3, endLine: 5 }, replacedLines: 3 });
+    assert.equal(read(root, "src/code.ts"), "// header\n// inserted\nexport function target(): number {\n  return 42;\n}\n\nexport function other(): number {\n  return 2;\n}\n");
   });
 });
 

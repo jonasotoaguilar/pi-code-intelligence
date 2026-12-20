@@ -173,12 +173,35 @@ describe("edit contract", () => {
     ]) {
       assert.ok(section.includes(message), `the contract quotes the range text: ${message}`);
     }
-    assert.match(section, /three forms are exclusive in the handler/);
+    assert.match(section, /four forms are exclusive in the handler/);
     assert.equal(section.includes("The two forms are exclusive"), false, "the contract no longer claims two forms");
+    assert.equal(section.includes("The three forms are exclusive"), false, "the contract no longer claims three forms");
     assert.match(section, /bypass the host's `prepareArguments` legacy rewrite/);
     assert.match(section, /empty deletes the selected lines and their terminators/);
     assert.match(section, /final unterminated line gains none/);
     assert.match(section, /`details` `\{range:\{startLine,endLine\}, replacedLines\}`/);
+  });
+
+  test("the symbol form's refusals and semantics are quoted in the contract", () => {
+    const section = editSection();
+    for (const message of [
+      'edit: "symbol" and "range" are mutually exclusive; pass "symbol", "path" and "newText" alone for a symbol edit.',
+      'edit: "symbol" requires a non-empty "path".',
+      'edit: "symbol" requires a string "newText" (use "" to delete the symbol\'s lines).',
+      'edit: "symbol" requires a non-empty string "symbol".',
+      'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".',
+      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed',
+      'edit: symbol "x" was not found in <path>',
+      "primary definitions (lines <ranges>); pass \"range\" with explicit lines instead; nothing was changed.",
+      'Successfully edited symbol "<name>" lines <start>-<end> in <path>.',
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the symbol text: ${message}`);
+    }
+    assert.match(section, /resolveSymbolRange/);
+    assert.match(section, /inside\*\* the per-file mutation queue/);
+    assert.match(section, /`details` `\{symbol, relativePath, range:\{startLine,endLine\}, replacedLines\}`/);
+    assert.match(section, /`symbol` is an optional non-empty string/);
+    assert.match(section, /\{ path: string; symbol: string; newText: string \}/);
   });
 
   test("the inventory row names edit's additive batch, and write stays preserved", () => {

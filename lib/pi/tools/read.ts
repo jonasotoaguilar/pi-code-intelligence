@@ -854,7 +854,7 @@ type SymbolPlanRead =
  * names no structural provider, or that cannot be read has resolved nothing: each is a stated reason
  * instead of a fabricated range.
  */
-function symbolPlanOf(deps: ReadReplacementDeps): SymbolPlanRead {
+function symbolPlanOf(deps: Pick<ReadReplacementDeps, "authorization">): SymbolPlanRead {
   const decide = deps.authorization;
   if (decide === undefined) {
     return { status: "refused", reason: "no structural provider is composed" };
@@ -884,12 +884,14 @@ function structuralReport(result: ExploreResult): { readonly status: string; rea
 }
 
 /**
- * The definition the graph reported for this path: the first `symbol` item of the primary group.
- * A text match is never a definition, so a call the graph could not answer for resolves to nothing.
+ * The definitions the graph reported for this path: every `symbol` item of the primary group for
+ * it. A text match is never a definition, so a call the graph could not answer for resolves to
+ * nothing. `read` takes the first (its shipped behaviour); `edit` refuses when the same name has
+ * more than one distinct primary range, because a write must not silently take the first.
  */
-function definitionIn(result: ExploreResult, relativePath: string): ExploreItem | undefined {
+function definitionsIn(result: ExploreResult, relativePath: string): ExploreItem[] {
   const primary = result.groups.find((group) => group.group === "primary");
-  return primary?.items.find((item) => item.kind === "symbol" && item.relativePath === relativePath);
+  return primary?.items.filter((item) => item.kind === "symbol" && item.relativePath === relativePath) ?? [];
 }
 
 /** Read through a call, so an earlier check cannot narrow the signal for the later one. */
@@ -915,26 +917,57 @@ interface SymbolCall {
   readonly ctx: unknown;
 }
 
+/** The deps the shared symbol resolver needs: the workspace resolver and the call authorization. */
+export interface SymbolRangeDeps {
+  readonly resolveWorkspace?: ((cwd: string) => Promise<WorkspaceResolution>) | undefined;
+  readonly authorization?: (() => ExplorePlan) | undefined;
+}
+
+export type SymbolRangeOutcome =
+  | {
+      readonly status: "resolved";
+      readonly relativePath: string;
+      /** Every primary definition for the path, in the graph's order; the caller picks its rule. */
+      readonly definitions: readonly ExploreItem[];
+    }
+  | Rejected
+  | { readonly status: "cancelled" };
+
 /**
- * One symbol read: the same structural port and retrieval pipeline `explore` uses, scoped to this
- * file, and then the host's own read of the range the graph verified. No index is created here — a
- * familiar tool must not pay a hidden index build — and no range is invented when the graph cannot
- * answer: the provider's own state is the one line the caller gets.
+ * The pre-host-read half of symbol resolution, shared by `read` (`symbol`) and `edit` (`symbol`):
+ * the same structural port and retrieval pipeline `explore` uses, scoped to this file, with the
+ * index write off. No index is created here — a familiar tool must not pay a hidden index build —
+ * and no range is invented when the graph cannot answer: the provider's own state is the one line
+ * the caller gets. Refusals are prefixed with the calling tool's name (`read` by default, so its
+ * shipped messages are unchanged; `edit` passes `"edit"` for its edit-prefixed mirrors).
  */
-async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promise<SymbolOutcome> {
+export async function resolveSymbolRange(
+  deps: SymbolRangeDeps,
+  call: SymbolCall & { readonly toolName?: "read" | "edit" },
+): Promise<SymbolRangeOutcome> {
+  const tool = call.toolName ?? "read";
   if (aborted(call.signal)) {
     return { status: "cancelled" };
   }
   const cwd = cwdOf(call.ctx);
   if (cwd === undefined) {
     return reject(
-      `read: the host did not provide a working directory, so symbol "${call.symbol}" cannot be resolved`,
+      `${tool}: the host did not provide a working directory, so symbol "${call.symbol}" cannot be resolved`,
+    );
+  }
+  if (deps.resolveWorkspace === undefined) {
+    const plan = symbolPlanOf(deps);
+    if (plan.status === "refused") {
+      return reject(`${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: ${plan.reason}`);
+    }
+    return reject(
+      `${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: no workspace resolver is composed`,
     );
   }
   const resolution = await deps.resolveWorkspace(cwd);
   if (resolution.status !== "resolved") {
     return reject(
-      `read: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+      `${tool}: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
     );
   }
   const workspace = resolution.workspace;
@@ -942,7 +975,7 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
   const relativePath = relative(workspace.root, absolute) || ".";
   const plan = symbolPlanOf(deps);
   if (plan.status === "refused") {
-    return reject(`read: symbol "${call.symbol}" cannot be resolved from ${relativePath}: ${plan.reason}`);
+    return reject(`${tool}: symbol "${call.symbol}" cannot be resolved from ${relativePath}: ${plan.reason}`);
   }
   const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
   const controller = new AbortController();
@@ -963,7 +996,7 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
           authorizedScope: {
             readRoots: [workspace.root],
             allowedTools: [...plan.tools],
-            policyVersion: "read:symbol",
+            policyVersion: `${tool}:symbol`,
           },
           deadlineMs: READ_SELECTOR_DEADLINE_MS,
           signal: controller.signal,
@@ -978,20 +1011,46 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
     }
     const report = structuralReport(result);
     if (report.status === "no-matches") {
-      return reject(`read: symbol "${call.symbol}" was not found in ${relativePath}`);
+      return reject(`${tool}: symbol "${call.symbol}" was not found in ${relativePath}`);
     }
     if (report.status !== "answered") {
       const detail = report.detail === undefined ? "" : `: ${report.detail}`;
       return reject(
-        `read: symbol "${call.symbol}" cannot be resolved from ${relativePath}: the structural ` +
+        `${tool}: symbol "${call.symbol}" cannot be resolved from ${relativePath}: the structural ` +
           `provider ${report.status}${detail}`,
       );
     }
-    const definition = definitionIn(result, relativePath);
-    if (definition === undefined) {
-      return reject(`read: symbol "${call.symbol}" was not found in ${relativePath}`);
+    const definitions = definitionsIn(result, relativePath);
+    if (definitions.length === 0) {
+      return reject(`${tool}: symbol "${call.symbol}" was not found in ${relativePath}`);
     }
-    // The graph's range, then the host's own read of it: exact current bytes, native notices.
+    return { status: "resolved", relativePath, definitions };
+  } catch (error) {
+    if (aborted(call.signal)) {
+      return { status: "cancelled" };
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    return reject(
+      `${tool}: symbol "${call.symbol}" could not be resolved from ${relativePath}: ${detail}`,
+    );
+  } finally {
+    call.signal?.removeEventListener("abort", abort);
+  }
+}
+
+/**
+ * One symbol read: resolve through the shared half above, then the host's own read of the range
+ * the graph verified — exact current bytes, native notices. The first definition is the answer,
+ * as shipped; only `edit` treats duplicates as ambiguous.
+ */
+async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promise<SymbolOutcome> {
+  const ranged = await resolveSymbolRange(deps, call);
+  if (ranged.status !== "resolved") {
+    return ranged;
+  }
+  const definition = ranged.definitions[0] as ExploreItem;
+  const cwd = cwdOf(call.ctx) ?? process.cwd();
+  try {
     const native = await createReadToolDefinition(cwd).execute(
       call.toolCallId,
       { path: call.path, offset: definition.startLine, limit: definition.endLine - definition.startLine + 1 },
@@ -1002,7 +1061,7 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
     const text = nativeText(native);
     if (text === undefined) {
       return reject(
-        `read: symbol "${call.symbol}" resolved to ${relativePath}:${String(definition.startLine)}-` +
+        `read: symbol "${call.symbol}" resolved to ${ranged.relativePath}:${String(definition.startLine)}-` +
           `${String(definition.endLine)}, but the host returned no text for that range`,
       );
     }
@@ -1012,7 +1071,7 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
       details: {
         selector: "symbol",
         symbol: call.symbol,
-        relativePath,
+        relativePath: ranged.relativePath,
         startLine: definition.startLine,
         endLine: definition.endLine,
       },
@@ -1023,10 +1082,8 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
     }
     const detail = error instanceof Error ? error.message : String(error);
     return reject(
-      `read: symbol "${call.symbol}" could not be resolved from ${relativePath}: ${detail}`,
+      `read: symbol "${call.symbol}" could not be resolved from ${ranged.relativePath}: ${detail}`,
     );
-  } finally {
-    call.signal?.removeEventListener("abort", abort);
   }
 }
 
