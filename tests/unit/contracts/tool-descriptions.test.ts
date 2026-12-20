@@ -129,6 +129,25 @@ describe("the loadout description text", () => {
   });
 });
 
+describe("the search multi-intent contract text", () => {
+  test("the contract carries the combined example, header form and exact prompt budgets", () => {
+    for (const text of [
+      'search({query:"which tests and calls cover refreshSession?"})',
+      "[search: mode=tests intents=tests+callers]",
+      "Search with search: literal text, paths, definitions, callers, impact and combined tests+callers in one call",
+      "description 1451 (cap 1600)",
+      "snippet 108 (cap 160)",
+      "guidelines joined by a newline 364 (cap 512)",
+      "parameter descriptions joined by a newline 427 (cap 700)",
+      "total 2350 (cap 2400",
+      "direct edges only",
+      "requested <intents> evidence unresolved",
+    ]) {
+      assert.ok(CONTRACT.includes(text), `the contract states: ${text}`);
+    }
+  });
+});
+
 describe("loadoutDescriptionChanges: host bytes kept, declared-tool delivery", () => {
   test("the host's description stays an exact prefix and one line is appended", () => {
     const declared = ["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration);

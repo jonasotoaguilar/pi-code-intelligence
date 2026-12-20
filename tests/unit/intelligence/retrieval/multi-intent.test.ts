@@ -1,0 +1,415 @@
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+
+import type { Evidence } from "../../../../contracts/evidence.ts";
+import {
+  detectEvidenceIntents,
+  evidenceGroupsForIntents,
+  type EvidenceIntent,
+} from "../../../../lib/intelligence/intent/requested.ts";
+import { retrieveExploration } from "../../../../lib/intelligence/retrieval/retrieve.ts";
+import {
+  contextFor,
+  createFixture,
+  evidenceResult,
+  fakeStructural,
+  fakeTextual,
+  refTo,
+  sha256,
+  type Fixture,
+} from "../support.ts";
+
+/**
+ * Multi-intent evidence (search-multi-intent T1, S1–S3): one query may explicitly ask for
+ * several evidence types about the same anchor. Detection is independent per intent,
+ * redundant caller-group intents merge to one caller coverage, and a combined result is
+ * the union of the single-intent answers modulo budget — with the definition delivered
+ * once, not once per sequential call.
+ */
+
+const CANONICAL: readonly EvidenceIntent[] = ["tests", "callers", "impact", "flow", "related"];
+const PHRASES: Record<EvidenceIntent, string> = {
+  tests: "which tests cover refreshSession",
+  callers: "who calls refreshSession",
+  impact: "what breaks if I change refreshSession",
+  flow: "how does execution flow through refreshSession",
+  related: "related context for refreshSession",
+};
+
+function combined(intents: readonly EvidenceIntent[]): string {
+  return intents.map((intent) => PHRASES[intent]).join(" and also ");
+}
+
+describe("detectEvidenceIntents: every explicit subset", () => {
+  test("all 31 non-empty subsets resolve in canonical order", () => {
+    for (let mask = 1; mask < 32; mask += 1) {
+      const subset = CANONICAL.filter((_, i) => (mask & (1 << i)) !== 0);
+      assert.deepEqual(detectEvidenceIntents(combined(subset)), subset, combined(subset));
+    }
+  });
+
+  test("both mention orders of every pair resolve to the same canonical set", () => {
+    for (let i = 0; i < CANONICAL.length; i += 1) {
+      for (let j = i + 1; j < CANONICAL.length; j += 1) {
+        const forward = combined([CANONICAL[i]!, CANONICAL[j]!]);
+        const reversed = combined([CANONICAL[j]!, CANONICAL[i]!]);
+        assert.deepEqual(detectEvidenceIntents(forward), [CANONICAL[i], CANONICAL[j]], forward);
+        assert.deepEqual(detectEvidenceIntents(reversed), [CANONICAL[i], CANONICAL[j]], reversed);
+      }
+    }
+  });
+
+  test("single strict intents and the broad secondary caller cue", () => {
+    assert.deepEqual(detectEvidenceIntents("which tests cover refreshSession?"), ["tests"]);
+    assert.deepEqual(
+      detectEvidenceIntents("which tests and calls cover refreshSession?"),
+      ["tests", "callers"],
+      "a broad calls cue joins an already-present strict intent",
+    );
+    assert.deepEqual(detectEvidenceIntents("who calls refreshSession?"), ["callers"]);
+    assert.deepEqual(detectEvidenceIntents("callers of refreshSession"), ["callers"]);
+    assert.deepEqual(
+      detectEvidenceIntents("what calls refreshSession?"),
+      [],
+      "a broad calls cue alone names no strict intent",
+    );
+  });
+
+  test("bare, quoted, literal and negated forms name no spurious intent", () => {
+    for (const query of [
+      "refreshSession",
+      "tests",
+      "find spec",
+      "flow",
+      "impact",
+      '"which tests cover refreshSession and who calls refreshSession?"',
+      "application/json",
+      "src/**/*.ts",
+      "no tests cover refreshSession",
+    ]) {
+      assert.deepEqual(detectEvidenceIntents(query), [], query);
+    }
+    assert.deepEqual(
+      detectEvidenceIntents("no tests cover refreshSession, who calls refreshSession?"),
+      ["callers"],
+    );
+    assert.deepEqual(
+      detectEvidenceIntents("which tests cover refreshSession? no callers needed"),
+      ["tests"],
+    );
+    assert.deepEqual(
+      detectEvidenceIntents("not tests, but who calls refreshSession?"),
+      ["callers"],
+    );
+  });
+
+  test("group mapping merges redundant caller intents once", () => {
+    assert.deepEqual(evidenceGroupsForIntents(["tests"]), ["test"]);
+    assert.deepEqual(evidenceGroupsForIntents(["callers"]), ["caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["related", "callers"]), ["caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["impact", "callers"]), ["caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["flow", "callers"]), ["dependency", "caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["tests", "related"]), ["test", "caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["tests", "impact"]), ["test", "caller"]);
+    assert.deepEqual(evidenceGroupsForIntents(["tests", "flow"]), ["test", "dependency", "caller"]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+let fixture: Fixture;
+let hashes: Record<string, string>;
+
+before(async () => {
+  fixture = await createFixture();
+  hashes = {
+    "src/session.ts": await fixture.hash("src/session.ts"),
+    "src/middleware.ts": await fixture.hash("src/middleware.ts"),
+    "tests/session.test.ts": await fixture.hash("tests/session.test.ts"),
+  };
+});
+after(async () => {
+  await fixture.cleanup();
+});
+
+function workspaceIdFor(root: string): string {
+  return sha256(`workspace:${root}`);
+}
+
+function definition(): Evidence {
+  return {
+    id: "codegraph:src/session.ts:refreshSession",
+    kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified",
+    freshness: "current",
+    refs: [refTo(workspaceIdFor(fixture.root), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 12, "refreshSession")],
+    name: "refreshSession",
+    symbolKind: "function",
+  };
+}
+
+function testSymbol(): Evidence {
+  return {
+    id: "codegraph:tests/session.test.ts:testRefresh",
+    kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified",
+    freshness: "current",
+    refs: [refTo(workspaceIdFor(fixture.root), hashes["tests/session.test.ts"] ?? "", "tests/session.test.ts", 3, 5, "testRefresh")],
+    name: "testRefresh",
+    symbolKind: "function",
+  };
+}
+
+function callerRelation(): Evidence {
+  return {
+    id: "codegraph:callers:src/middleware.ts:requireSession",
+    kind: "relation",
+    provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+    confidence: "inferred",
+    freshness: "current",
+    refs: [refTo(workspaceIdFor(fixture.root), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 3, 5, "requireSession")],
+    relation: "calls",
+    from: "requireSession",
+    to: "refreshSession",
+  };
+}
+
+function calleeRelation(): Evidence {
+  return {
+    id: "codegraph:callees:src/session.ts:validateSession",
+    kind: "relation",
+    provenance: { provider: "codegraph", operation: "callees --json", revision: "gen-1" },
+    confidence: "inferred",
+    freshness: "current",
+    refs: [refTo(workspaceIdFor(fixture.root), hashes["src/session.ts"] ?? "", "src/session.ts", 11, 11, "refreshSession")],
+    relation: "calls",
+    from: "refreshSession",
+    to: "validateSession",
+  };
+}
+
+function providers() {
+  const structural = fakeStructural({
+    search: (query) => evidenceResult(query.term === "refreshSession" ? [definition(), testSymbol()] : []),
+    relationships: (query) => {
+      if (query.symbol !== "refreshSession") return evidenceResult([]);
+      return evidenceResult(query.direction === "callees" ? [calleeRelation()] : [callerRelation()]);
+    },
+  });
+  return { structural, textual: fakeTextual(() => evidenceResult([])) };
+}
+
+interface ItemKey {
+  readonly group: string;
+  readonly key: string;
+}
+
+async function run(query: string, intents: readonly EvidenceIntent[], budgets?: Record<string, number>) {
+  const { structural, textual } = providers();
+  const result = await retrieveExploration(
+    { query, requestedEvidence: intents, ctx: contextFor(fixture.root) },
+    { structural, textual, now: () => 0, ...(budgets === undefined ? {} : { budgets }) },
+  );
+  return { result, structural };
+}
+
+function itemKeys(result: Awaited<ReturnType<typeof run>>["result"]): ItemKey[] {
+  return result.groups.flatMap((group) =>
+    group.items.map((item) => ({
+      group: group.group,
+      key: `${item.relativePath}:${String(item.startLine)}-${String(item.endLine)}:${item.kind}:${item.symbol ?? ""}:${item.relatedSymbol ?? ""}`,
+    })),
+  );
+}
+
+function groupsOf(result: Awaited<ReturnType<typeof run>>["result"]): string[] {
+  return result.groups.map((group) => group.group);
+}
+
+const EXPECTED_GROUPS: Record<string, readonly string[]> = {
+  tests: ["test"],
+  callers: ["caller"],
+  impact: ["caller"],
+  flow: ["dependency", "caller"],
+  related: ["caller"],
+};
+
+describe("multi-intent retrieval", () => {
+  test("each single intent returns its own evidence group", async () => {
+    for (const intent of CANONICAL) {
+      const { result } = await run(PHRASES[intent], [intent]);
+      for (const group of EXPECTED_GROUPS[intent] ?? []) {
+        assert.ok(groupsOf(result).includes(group), `${intent}: group ${group} in ${groupsOf(result).join(",")}`);
+      }
+    }
+  });
+
+  test("every explicit pair returns both groups, deduped, with one relationship direction set", async () => {
+    for (let i = 0; i < CANONICAL.length; i += 1) {
+      for (let j = i + 1; j < CANONICAL.length; j += 1) {
+        const pair = [CANONICAL[i]!, CANONICAL[j]!];
+        const query = combined(pair);
+        const { result, structural } = await run(query, detectEvidenceIntents(query));
+        const expected = [...new Set(pair.flatMap((intent) => EXPECTED_GROUPS[intent] ?? []))];
+        for (const group of expected) {
+          assert.ok(groupsOf(result).includes(group), `${pair.join("+")}: group ${group} in ${groupsOf(result).join(",")}`);
+        }
+        const keys = itemKeys(result).map((entry) => entry.key);
+        assert.equal(new Set(keys).size, keys.length, `${pair.join("+")}: no duplicate candidate across groups`);
+        const definitions = itemKeys(result).filter(
+          (entry) => entry.group === "primary" && entry.key.includes(":symbol:refreshSession"),
+        );
+        assert.equal(definitions.length, 1, `${pair.join("+")}: definition delivered once`);
+        const calleesAsked = structural.relations.some((entry) => entry.direction === "callees");
+        assert.equal(calleesAsked, pair.includes("flow"), `${pair.join("+")}: callees only when flow requested`);
+      }
+    }
+  });
+
+  test("combined answers equal the union of sequential single answers modulo ordering", async () => {
+    for (let i = 0; i < CANONICAL.length; i += 1) {
+      for (let j = i + 1; j < CANONICAL.length; j += 1) {
+        const pair = [CANONICAL[i]!, CANONICAL[j]!];
+        const query = combined(pair);
+        const combinedRun = await run(query, pair);
+        const sequential = new Set<string>();
+        for (const intent of pair) {
+          const single = await run(PHRASES[intent], [intent]);
+          for (const entry of itemKeys(single.result)) sequential.add(`${entry.group}|${entry.key}`);
+        }
+        const combinedKeys = new Set(itemKeys(combinedRun.result).map((entry) => `${entry.group}|${entry.key}`));
+        assert.deepEqual([...combinedKeys].sort(), [...sequential].sort(), pair.join("+"));
+      }
+    }
+  });
+
+  test("triples and the mega query keep every requested group", async () => {
+    for (const subset of [
+      ["tests", "callers", "impact"] as const,
+      ["tests", "flow", "related"] as const,
+      [...CANONICAL] as readonly EvidenceIntent[],
+    ]) {
+      const query = combined(subset);
+      const { result } = await run(query, detectEvidenceIntents(query));
+      const expected = [...new Set(subset.flatMap((intent) => EXPECTED_GROUPS[intent] ?? []))];
+      for (const group of expected) {
+        assert.ok(groupsOf(result).includes(group), `${subset.join("+")}: group ${group}`);
+      }
+      const callerCoverage = result.coverage.unresolved.filter((entry) => entry.includes("caller evidence"));
+      assert.ok(callerCoverage.length <= 1, `${subset.join("+")}: caller coverage stated once: ${callerCoverage.join(";")}`);
+    }
+  });
+
+  test("a missing requested group is partial with per-intent unresolved wording, never complete", async () => {
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [definition()] : []),
+      relationships: () => evidenceResult([]),
+    });
+    const result = await retrieveExploration(
+      {
+        query: combined(["tests", "callers"]),
+        requestedEvidence: ["tests", "callers"],
+        ctx: contextFor(fixture.root),
+      },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    assert.equal(result.coverage.completeness, "partial");
+    assert.ok(
+      result.coverage.unresolved.some((entry) => entry.includes("tests") && entry.includes("unresolved")),
+      result.coverage.unresolved.join(";"),
+    );
+    assert.ok(
+      result.coverage.unresolved.some((entry) => entry.includes("callers") && entry.includes("unresolved")),
+      result.coverage.unresolved.join(";"),
+    );
+  });
+
+  test("redundant caller intents state the missing caller coverage once", async () => {
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [definition()] : []),
+      relationships: () => evidenceResult([]),
+    });
+    const result = await retrieveExploration(
+      {
+        query: combined(["callers", "impact", "related"]),
+        requestedEvidence: ["callers", "impact", "related"],
+        ctx: contextFor(fixture.root),
+      },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    const callerEntries = result.coverage.unresolved.filter((entry) => entry.includes("caller"));
+    assert.equal(callerEntries.length, 1, callerEntries.join(";"));
+    assert.equal(result.coverage.completeness, "partial");
+  });
+
+  test("reserved slots keep requested groups from starving behind many primary definitions", async () => {
+    const manyDefinitions: Evidence[] = [];
+    const files = [
+      ["src/session.ts", 1, 3],
+      ["src/session.ts", 6, 8],
+      ["src/session.ts", 10, 12],
+      ["src/middleware.ts", 1, 1],
+      ["src/middleware.ts", 3, 5],
+    ] as const;
+    files.forEach(([path, start, end], index) => {
+      manyDefinitions.push({
+        id: `codegraph:primary-${String(index)}:${path}`,
+        kind: "symbol",
+        provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+        confidence: "verified",
+        freshness: "current",
+        refs: [refTo(workspaceIdFor(fixture.root), hashes[path] ?? "", path, start, end, "refreshSession")],
+        name: "refreshSession",
+        symbolKind: "function",
+      });
+    });
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [...manyDefinitions, testSymbol()] : []),
+      relationships: (query) =>
+        evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+    });
+    const result = await retrieveExploration(
+      {
+        // No enumeration/relation wording: the caller's own tight item budget stands.
+        query: "refreshSession tests callers",
+        requestedEvidence: ["tests", "callers"],
+        ctx: contextFor(fixture.root),
+      },
+      {
+        structural,
+        textual: fakeTextual(() => evidenceResult([])),
+        now: () => 0,
+        budgets: { maxItems: 6, primarySlots: 5, maxModelTokens: 2_000 },
+      },
+    );
+    assert.ok(groupsOf(result).includes("primary"), groupsOf(result).join(","));
+    assert.ok(groupsOf(result).includes("test"), `test group starved: ${groupsOf(result).join(",")}`);
+    assert.ok(groupsOf(result).includes("caller"), `caller group starved: ${groupsOf(result).join(",")}`);
+    const total = result.groups.reduce((count, group) => count + group.items.length, 0);
+    assert.ok(total <= 6, `item budget honoured: ${String(total)}`);
+  });
+
+  test("without requested evidence the shipped retrieval is unchanged for a flow question", async () => {
+    const { structural, textual } = providers();
+    const result = await retrieveExploration(
+      { query: PHRASES.flow, ctx: contextFor(fixture.root) },
+      { structural, textual, now: () => 0 },
+    );
+    assert.ok(groupsOf(result).includes("dependency"), groupsOf(result).join(","));
+    assert.ok(structural.relations.some((entry) => entry.direction === "callees"));
+  });
+
+  test("multi-anchor wording is not detected: one query, one anchor contract", async () => {
+    // Detection is per-query over one anchor phrase set; a second anchor does not create a
+    // second retrieval question inside one call (the description tells callers to split).
+    assert.deepEqual(detectEvidenceIntents("which tests cover refreshSession and who calls validateSession?"), ["tests", "callers"]);
+    const { result } = await run("which tests cover refreshSession and who calls validateSession?", ["tests", "callers"]);
+    // The structural lookup still keys on the named strong terms; the assertion that matters
+    // is that no extra anchor group is fabricated beyond the mapped evidence groups.
+    for (const group of groupsOf(result)) {
+      assert.ok(["primary", "test", "caller", "dependency", "contract", "reference"].includes(group), group);
+    }
+  });
+});

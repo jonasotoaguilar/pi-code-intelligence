@@ -12,6 +12,7 @@ import type {
   ExploreResult,
 } from "../../../contracts/tools.ts";
 import { explicitPathTerms, resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
+import { evidenceGroupsForIntents, type EvidenceIntent } from "../intent/requested.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
 import {
   dedupeCandidates,
@@ -97,6 +98,14 @@ export interface ExploreRequest {
    * provider is reached and no knowledge state is reported, so the result stays what it was.
    */
   readonly content?: ExploreContent;
+  /**
+   * The evidence intents one query explicitly requested (multi-intent search). Absent is the
+   * shipped call: expansion follows the resolved intent and selection keeps its order. When
+   * present, expansion follows the requested direction union (flow callees only when flow is
+   * requested), the requested groups lead selection, and a group with no evidence is named
+   * unresolved instead of the answer claiming completeness.
+   */
+  readonly requestedEvidence?: readonly EvidenceIntent[];
   readonly ctx: RequestContext;
 }
 
@@ -966,6 +975,7 @@ export async function retrieveExploration(
       intent,
       budgets,
       remaining,
+      request.requestedEvidence,
     );
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
@@ -1041,6 +1051,10 @@ export async function retrieveExploration(
       publishKnowledge();
     }
 
+    const requestedGroups =
+      request.requestedEvidence !== undefined
+        ? evidenceGroupsForIntents(request.requestedEvidence)
+        : undefined;
     const selection = selectGroups(verified, {
       terms: intent.terms,
       primarySlots: budgets.primarySlots,
@@ -1048,6 +1062,9 @@ export async function retrieveExploration(
       textFirst: textLeading,
       testsFirst: asksForTests(request.query),
       knowledgeFirst: routing.knowledgeFirst,
+      ...(requestedGroups === undefined || requestedGroups.length === 0
+        ? {}
+        : { priorityGroups: requestedGroups }),
       ...(redundant.size === 0 ? {} : { redundant }),
     });
     // A per-kind reservation, so a pool of code matches can never consume the whole answer when the
@@ -1065,17 +1082,44 @@ export async function retrieveExploration(
       0,
     );
 
+    // A requested-evidence reservation, beside the knowledge one above: each requested group
+    // present in the selection keeps its first slots (and their location tokens) from being
+    // consumed by primary definitions or an earlier requested group, so no explicitly
+    // requested evidence type starves behind unrequested context. Absent a multi-intent
+    // request every reserve is zero and shaping is exactly as shipped.
+    const REQUESTED_RESERVE_SLOTS = 2;
+    const reserveByGroupIndex = new Map<number, number>();
+    if (requestedGroups !== undefined) {
+      selection.groups.forEach((group, index) => {
+        if (group.knowledge === undefined && requestedGroups.includes(group.group)) {
+          reserveByGroupIndex.set(index, Math.min(REQUESTED_RESERVE_SLOTS, group.items.length));
+        }
+      });
+    }
+    const laterRequestedReserve = (groupIndex: number): number => {
+      let total = 0;
+      for (const [index, slots] of reserveByGroupIndex) {
+        if (index > groupIndex) total += slots;
+      }
+      return total;
+    };
+
     let estimated = 0;
     let shown = 0;
     let snippets = 0;
     const groups: ExploreGroup[] = [];
     let stop = false;
-    for (const group of selection.groups) {
+    for (const [groupIndex, group] of selection.groups.entries()) {
       const items: ExploreItem[] = [];
+      const laterReserve = laterRequestedReserve(groupIndex);
+      const isRequestedGroup = reserveByGroupIndex.has(groupIndex);
       const itemLimit =
-        group.knowledge === undefined ? Math.max(shown, budgets.maxItems - reserved) : budgets.maxItems;
-      for (const candidate of group.items) {
-        if (shown >= itemLimit) {
+        group.knowledge === undefined
+          ? Math.max(shown, budgets.maxItems - reserved - laterReserve)
+          : budgets.maxItems;
+      for (const [itemIndex, candidate] of group.items.entries()) {
+        const isReservedItem = isRequestedGroup && itemIndex < REQUESTED_RESERVE_SLOTS;
+        if (shown >= itemLimit && !isReservedItem) {
           state.truncated = true;
           state.limits.push(`item-budget:${String(budgets.maxItems)}`);
           break;
@@ -1109,11 +1153,16 @@ export async function retrieveExploration(
           }
         }
         const cost = snippet === undefined ? LOCATION_TOKEN_COST : Math.ceil(Buffer.byteLength(snippet, "utf8") / 4);
-        if (estimated + cost > budgets.maxModelTokens && shown > 0) {
+        const tokenLimit = budgets.maxModelTokens - laterReserve * LOCATION_TOKEN_COST;
+        if (estimated + cost > tokenLimit && shown > 0) {
           state.truncated = true;
           state.limits.push(`token-budget:${String(budgets.maxModelTokens)}`);
-          stop = true;
-          break;
+          if (!isReservedItem) {
+            stop = true;
+            break;
+          }
+          // A reserved slot is shown even past the token bound the earlier groups already
+          // spent; the limit above keeps the overage reported instead of silent.
         }
         estimated += cost;
         shown += 1;
@@ -1164,6 +1213,25 @@ export async function retrieveExploration(
       );
     }
 
+    // Per-intent coverage honesty: a requested group with no evidence in the shaped answer is
+    // named unresolved (merged by group, so redundant caller intents state it once), which
+    // keeps completeness partial instead of claiming the combined answer was complete. A
+    // test-path relation stays in the test group, so it never satisfies caller coverage.
+    if (request.requestedEvidence !== undefined && requestedGroups !== undefined) {
+      const present = new Set(groups.map((group) => group.group));
+      for (const group of requestedGroups) {
+        if (present.has(group)) {
+          continue;
+        }
+        const needing = request.requestedEvidence.filter((intent) =>
+          evidenceGroupsForIntents([intent]).includes(group),
+        );
+        state.unresolved.push(
+          `requested ${needing.join("+")} evidence unresolved: no ${group} evidence found within scope/coverage`,
+        );
+      }
+    }
+
     const result = baseResult(
       request,
       evidenceSelection.intent,
@@ -1207,6 +1275,7 @@ async function expand(
   intent: ResolvedIntent,
   budgets: ExploreBudgets,
   remaining: () => number,
+  requestedEvidence?: readonly EvidenceIntent[],
 ): Promise<"ok" | "cancelled"> {
   const structural = deps.structural;
   if (structural === undefined || remaining() <= 0) {
@@ -1246,7 +1315,10 @@ async function expand(
     return "ok";
   }
 
-  const flow = intent.task === "flow";
+  // With requested evidence the directions are the union the intents map to (flow callees
+  // only when flow was requested); without it the shipped rule stands (flow task → callees
+  // first, every other intent → callers only).
+  const flow = requestedEvidence !== undefined ? requestedEvidence.includes("flow") : intent.task === "flow";
   let ambiguous: Candidate | undefined;
   const callees: Candidate[] = [];
 
@@ -1311,7 +1383,17 @@ async function expand(
 
   // A flow question asks how execution travels, so the forward path gets the bounded plan
   // first; callers fill in afterwards. Other intents only ever ask for callers.
-  const directions: ReadonlyArray<"callers" | "callees"> = flow ? ["callees", "callers"] : ["callers"];
+  const requestedDirectionGroups =
+    requestedEvidence === undefined ? undefined : evidenceGroupsForIntents(requestedEvidence);
+  const directions: ReadonlyArray<"callers" | "callees"> =
+    requestedDirectionGroups === undefined
+      ? flow
+        ? ["callees", "callers"]
+        : ["callers"]
+      : [
+          ...(requestedDirectionGroups.includes("dependency") ? (["callees"] as const) : []),
+          ...(requestedDirectionGroups.includes("caller") ? (["callers"] as const) : []),
+        ];
   for (const direction of directions) {
     for (const target of targets) {
       if (ctx.signal.aborted) {

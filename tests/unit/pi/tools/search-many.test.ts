@@ -134,6 +134,8 @@ describe("search_many surface", () => {
     assert.match(tool.description, /quoted literal term searches/, "literal text is advertised");
     assert.match(tool.description, /path or glob lists matching files/, "path/glob is advertised");
     assert.equal(tool.description.includes("unsupported"), false, "no stale unsupported wording");
+    assert.match(tool.description, /combine evidence types for the same anchor \(tests\+callers, tests\+impact, callers\+flow\)/, "combined asks are advertised");
+    assert.match(tool.description, /callers are direct edges only and tests are static candidates, not proof of coverage/);
     assert.match(tool.description, /Codemode script/, "the example is framed for scripts, not direct calls");
   });
 
@@ -166,6 +168,29 @@ describe("search_many surface", () => {
 });
 
 describe("search_many execution", () => {
+  test("a combined query carries both evidence groups, per-type coverage and the intents suffix", async () => {
+    const tool = createSearchManyTool(deps()) as unknown as Tool;
+    const outcome = await tool.execute("c-combined", { queries: [
+      { query: "who calls refreshSession?" },
+      { query: "which tests and calls cover refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const structured = outcome["structuredContent"] as ManyResult;
+    assert.equal(Value.Check(SearchManyOutputSchema, structured), true, "no schema break for a combined query");
+    const combined = structured.queries[1];
+    assert.equal(combined?.mode, "tests", "mode enum keeps the precedence winner");
+    const groups = combined?.hits.map((hit) => hit["group"]);
+    assert.ok(groups?.includes("caller"), `caller hits present: ${JSON.stringify(groups)}`);
+    assert.ok(groups?.includes("primary"), `definition hits present: ${JSON.stringify(groups)}`);
+    assert.ok(
+      combined?.coverage.unresolved.some((entry) => entry.includes("requested tests evidence unresolved")),
+      `per-type coverage names the missing tests group: ${combined?.coverage.unresolved.join(";")}`,
+    );
+    const lines = textOf(outcome).split("\n");
+    assert.equal(lines[0]?.includes("intents="), false, "single-intent line carries no suffix");
+    assert.match(lines[1] ?? "", /mode=tests intents=tests\+callers outcome=/, "multi-intent line carries the canonical suffix");
+  });
+
   test("2+ structural queries preserve order, typed hits without snippets, per-query coverage", async () => {
     const tool = createSearchManyTool(deps()) as unknown as Tool;
     const outcome = await tool.execute("c1", { queries: [

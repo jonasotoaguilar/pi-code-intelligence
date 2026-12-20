@@ -180,6 +180,35 @@ describe("grouping, primary reservation and dedup", () => {
     );
   });
 
+  test("priorityGroups lead after primary, deduped, ahead of the existing order", () => {
+    const primary = candidate({ id: "primary", relativePath: "src/session.ts", rank: 0 });
+    const tests = candidate({ id: "test", relativePath: "tests/session.test.ts", symbol: "refreshSession", rank: 1 });
+    const caller = candidate({
+      id: "caller",
+      relativePath: "src/middleware.ts",
+      kind: "relation",
+      relation: "calls",
+      direction: "callers",
+      symbol: "requireSession",
+      relatedSymbol: "refreshSession",
+    });
+    const dependency = candidate({
+      id: "dependency",
+      relativePath: "src/tokens.ts",
+      kind: "relation",
+      relation: "calls",
+      direction: "callees",
+      symbol: "issueToken",
+      relatedSymbol: "refreshSession",
+    });
+    const hits = [dependency, caller, tests, primary];
+    const prioritized = selectGroups(hits, { terms: TERMS, priorityGroups: ["caller", "test", "caller"] });
+    assert.deepEqual(prioritized.groups.map((group) => group.group), ["primary", "caller", "test", "dependency"]);
+    // Without a multi-intent request the shipped tests-first order is preserved.
+    const shipped = selectGroups(hits, { terms: TERMS, testsFirst: true });
+    assert.deepEqual(shipped.groups.map((group) => group.group), ["primary", "test", "caller", "dependency"]);
+  });
+
   test("relations become caller and dependency groups with both ends named", () => {
     const caller = candidate({
       id: "caller",

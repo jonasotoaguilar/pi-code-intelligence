@@ -6,6 +6,8 @@
  * instead of being hidden.
  */
 
+import { TEST_DEMAND_PATTERN } from "../intent/requested.ts";
+
 export interface ExploreBudgets {
   /** Candidate bound per provider call. */
   readonly initialCandidates: number;
@@ -92,19 +94,11 @@ export function widenForExplicitPaths(explicitPaths: readonly string[], budgets:
   return { ...budgets, maxTerms: required };
 }
 
-/** A question explicitly asking for test evidence, distinct from a bare symbol named `tests`. */
-const TEST_DEMAND_PATTERN = new RegExp(
-  [
-    // Interrogatives may name one test (`which test covers X`); action verbs need the plural so
-    // a symbol lookup like `find spec` is not reclassified as a tests request.
-    String.raw`\b(?:which|what)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests?|specs?)\b`,
-    String.raw`\b(?:list|find|show|give)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests|specs)\b`,
-    String.raw`\bwhere\s+(?:are|is)\s+(?:(?:the|any|all)\s+)*(?:tests|specs)\b`,
-    String.raw`\b(?:tests?|specs?|test\s+(?:cases?|files?|suites?))\s+(?:that|which|cover(?:ing|s)?|exercise(?:s)?|test(?:s)?|verify|verifies|check(?:s)?|for|of)\b`,
-    String.raw`\b(?:test\s+coverage|covered\s+by\s+(?:tests?|specs?)|regression\s+tests?)\b`,
-  ].join("|"),
-  "i",
-);
+/**
+ * A question explicitly asking for test evidence, distinct from a bare symbol named `tests`.
+ * The pattern itself lives with the other requested-evidence cues in the intent module, so
+ * multi-intent detection and this shipped precedence read the one definition.
+ */
 
 /** Whether the question asks for tests, so test candidates deserve bounded priority. */
 export function asksForTests(query: string): boolean {

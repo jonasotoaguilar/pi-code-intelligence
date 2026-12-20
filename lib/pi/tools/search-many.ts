@@ -34,6 +34,8 @@ import {
 } from "../../../contracts/tools.ts";
 import { ConfidenceSchema, FreshnessSchema } from "../../../contracts/evidence.ts";
 import type { Evidence, EvidenceOutcome } from "../../../contracts/evidence.ts";
+import { resolveIntent } from "../../intelligence/intent/resolve.ts";
+import { detectEvidenceIntents } from "../../intelligence/intent/requested.ts";
 import { mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { TEXTUAL_PROVIDER_NAME, retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
@@ -62,7 +64,10 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "Run up to four independent searches in one typed batch inside a Codemode script. " +
   "Each query routes automatically like `search`: a bare identifier finds its definition, a relationship " +
   "question returns callers/impact/flow/related/tests/question evidence, a quoted literal term searches " +
-  "file contents, and a path or glob lists matching files. Each query returns typed hits with ranges and " +
+  "file contents, and a path or glob lists matching files. " +
+  "One query may explicitly combine evidence types for the same anchor (tests+callers, tests+impact, callers+flow) " +
+  "and returns both groups with per-type coverage; callers are direct edges only and tests are static candidates, not proof of coverage. " +
+  "Each query returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "An unavailable provider returns `unavailable`, never an empty proof. " +
   "Example in a Codemode script: `search_many({queries:[{query:\"refreshSession\"},{query:\"who calls refreshSession?\",scope:\"src\"},{query:\"src/**/*.ts\"}]})`.";
@@ -792,6 +797,11 @@ export function createSearchManyTool(
       // One authorization snapshot for the whole batch, before workspace resolution or any provider.
       const plan = resolveSearchPlan(deps);
       const modes = queries.map((q) => resolveAutoMode(q.query));
+      const intentsList = queries.map((q) => detectEvidenceIntents(q.query, resolveIntent(q.query)));
+      const intentsSuffix = (index: number): string => {
+        const intents = intentsList[index] ?? [];
+        return intents.length > 1 ? ` intents=${intents.join("+")}` : "";
+      };
       if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
         const denial = plan.status === "denied" ? plan.denial : {
           code: "tool-inactive",
@@ -811,7 +821,7 @@ export function createSearchManyTool(
           };
         });
         return {
-          content: [{ type: "text", text: results.map((r, i) => `[search_many ${i + 1}/${results.length} mode=${r.mode} outcome=denied] Denied: ${r.message}`).join("\n") }],
+          content: [{ type: "text", text: results.map((r, i) => `[search_many ${i + 1}/${results.length} mode=${r.mode}${intentsSuffix(i)} outcome=denied] Denied: ${r.message}`).join("\n") }],
           details: { outcomes: results.map((r) => r.outcome) },
           structuredContent: { queries: results } satisfies SearchManyOutput,
           isError: true,
@@ -937,11 +947,13 @@ export function createSearchManyTool(
           }
           const content: ExploreContent | undefined =
             deps.knowledgeRetrieval === true ? deps.defaultContent : undefined;
+          const queryIntents = intentsList[index] ?? [];
           const result: ExploreResult = await retrieveExploration(
             {
               query: structuralQueryFor(mode, input.query),
               ...(scopePath === undefined ? {} : { scope: scopePath }),
               ...(content === undefined ? {} : { content }),
+              ...(queryIntents.length > 1 ? { requestedEvidence: queryIntents } : {}),
               ctx: requestContext,
             },
             { ...plan.providers, budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
@@ -1006,7 +1018,7 @@ export function createSearchManyTool(
       }
       const allFailed = results.length > 0 && results.every((r) => r.outcome === "denied" || r.outcome === "error");
       const text = results
-        .map((r, i) => `[search_many ${i + 1}/${results.length} mode=${r.mode} outcome=${r.outcome} hits=${r.hits.length} omitted=${r.omittedHits}]${r.message === undefined ? "" : ` ${r.message}`}`)
+        .map((r, i) => `[search_many ${i + 1}/${results.length} mode=${r.mode}${intentsSuffix(i)} outcome=${r.outcome} hits=${r.hits.length} omitted=${r.omittedHits}]${r.message === undefined ? "" : ` ${r.message}`}`)
         .join("\n");
       return {
         content: [{ type: "text", text }],

@@ -38,6 +38,14 @@ import type { AuthorizedScope, RequestContext, WorkspaceIdentity } from "../../.
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
+import {
+  CALLERS_QUERY,
+  FLOW_QUERY,
+  IMPACT_QUERY,
+  RELATED_QUERY,
+  detectEvidenceIntents,
+  type EvidenceIntent,
+} from "../../intelligence/intent/requested.ts";
 import { asksForTests, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
@@ -92,21 +100,24 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Ask search first with the whole question, or with the exact term, file or path, instead of chaining bash grep, rg, sed or cat. " +
+  "Ask search first with the whole question, or the exact term, file or path, instead of bash grep, rg, sed or cat. " +
   "The query shape routes automatically: " +
   'search({query:"application/json"}) is a literal text search inside file contents; ' +
   'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
   'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
-  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end); ' +
-  'search({query:"which tests cover refreshSession?"}) requests test candidates (static matches, not proof of coverage). ' +
-  "Wrap exact text in quotes when a word must match literal contents. " +
-  "One call answers one question: do not split it into many term searches; after the answer, use `read` for missing ranges only. " +
-  "If the result reports partial or missing evidence, query the named gap before claiming a complete answer. " +
-  "Results are bounded and state coverage and limits; empty means no match within scope/coverage, not proof of absence. " +
-  "`scope` limits inside the current workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
-  "another workspace or linked worktree (its containing workspace is searched, then `scope` applies inside it: " +
-  "`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). When the structural index is missing or cannot answer, a structural " +
-  "query falls back to literal text or path matching and says so.";
+  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges; ' +
+  'search({query:"which tests cover refreshSession?"}) requests test candidates. ' +
+  "Quotes mean literal contents. " +
+  "One query can ask for several evidence types about the same anchor — tests, callers, impact, flow, related — " +
+  "in one bounded grouped answer with per-type coverage; do not split same-anchor asks. " +
+  "Split when anchors differ, the result guides the next query, or the shared budget would truncate it. " +
+  "Callers are direct edges only (re-export closure is a named gap); tests are static candidates, not proof of coverage. " +
+  "Then use `read` for missing ranges only. " +
+  "Query any named gap before claiming a complete answer. " +
+  "Empty means no match within scope/coverage, not proof of absence. " +
+  "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
+  "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
+  "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -114,14 +125,14 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Literal text (quote to search a word literally), path/glob, identifier or relationship question, e.g. "application/json", "\\"refreshSession\\"", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
+        'Literal text (quote: literal), path/glob, identifier or relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
     }),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'Workspace-relative file or directory that limits the search, e.g. "src"; omit for the whole workspace. A scope escaping the workspace is refused.',
+          'Workspace-relative file or directory limiting the search, e.g. "src"; omit for the whole workspace. Escaping scopes are refused.',
       }),
     ),
     workdir: Type.Optional(
@@ -129,7 +140,7 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'Optional working directory for this search, such as another linked worktree or path; a relative path resolves against the call cwd. Defaults to the call cwd.',
+          'Optional working directory, e.g. another linked worktree; a relative path resolves against the call cwd. Defaults to the call cwd.',
       }),
     ),
   },
@@ -138,20 +149,22 @@ export const SearchInputSchema = Type.Object(
 export type SearchInput = Static<typeof SearchInputSchema>;
 
 export interface SearchToolDetails {
-  /** The route actually taken, visible without telemetry: adoption is not evidence. */
+  /** The route actually taken (the precedence winner), visible without telemetry: adoption is not evidence. */
   readonly mode: ConcreteSearchMode;
+  /** Set only for a multi-intent query, naming every explicitly requested evidence intent. */
+  readonly intents?: readonly EvidenceIntent[];
   /** Set only when a structural call fell back, naming the matching that answered instead. */
   readonly fallback?: "text" | "path";
 }
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
 export const SEARCH_PROMPT_SNIPPET =
-  "Search with search: literal text, file paths, definitions, callers and impact in one call";
+  "Search with search: literal text, paths, definitions, callers, impact and combined tests+callers in one call";
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the whole question or a bare literal, path/glob or identifier; do not use bash grep, rg, sed or cat to find or read code.",
-  "After search, use read only for ranges or blocks it did not show; lines search showed in full count as read. If search reports partial coverage, query or inspect the named gap before claiming a complete answer.",
+  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code.",
+  "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -245,11 +258,8 @@ export function resolveSearchPlan(deps: SearchToolDeps): ExplorePlan {
 /* Mode routing: the query shape decides, an explicit mode only disambiguates  */
 /* -------------------------------------------------------------------------- */
 
-const CALLERS_QUERY = /\b(who calls|who uses|who invokes|callers? of|list (?:the )?callers?|find (?:the )?callers?|all callers?)\b/i;
-const IMPACT_QUERY = /\b(what breaks|breaks if|impact(?:ed)?(?: of| by)?|affected by|what is affected|what's affected)\b/i;
-const RELATED_QUERY =
-  /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|list (?:every|all)|complete set)\b/i;
-const FLOW_QUERY = /\b(flows?|flowing|reaches?|reach(?:es|ing)?|chains?|pipeline|execution through|trace(?:s)? through)\b/i;
+// The relation cues live in the requested-evidence module now, shared with multi-intent
+// detection; the patterns themselves are byte-identical to the shipped routing cues.
 const GLOB_CHARS = /[*?[]/;
 
 /** A path or glob shape, read with the retrieval pipeline's own intent resolver. */
@@ -581,8 +591,12 @@ export function createSearchTool(
     mode: ConcreteSearchMode,
     signal: AbortSignal | undefined,
     ctx: unknown,
+    intents: readonly EvidenceIntent[],
   ): Promise<SearchOutcome> {
-    const header = `[search: mode=${mode}]`;
+    // A multi-intent query appends its canonical intents to the route header; a single-intent
+    // query keeps the shipped header byte-identical.
+    const header =
+      intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
     // The authorization snapshot is taken exactly once, before the workspace and before every
     // provider or host tool, so a session change during the call cannot widen what it uses.
     const plan = resolveSearchPlan(deps);
@@ -779,6 +793,9 @@ export function createSearchTool(
           query: structuralQueryFor(mode, params.query),
           ...(scopePath === undefined ? {} : { scope: scopePath }),
           ...(content === undefined ? {} : { content }),
+          // Requested evidence is detected from the raw query, so the precedence-winning
+          // route's transformed query cannot lose the other explicit asks.
+          ...(intents.length > 1 ? { requestedEvidence: intents } : {}),
           ctx: requestContext,
         },
         retrieveDeps,
@@ -864,19 +881,26 @@ export function createSearchTool(
           isError: true,
         };
       }
+      const intents = detectEvidenceIntents(params.query, resolveIntent(params.query));
+      const withIntents = (details: SearchToolDetails): SearchToolDetails =>
+        intents.length > 1 ? { ...details, intents } : details;
       try {
-        const outcome = await run(toolCallId, params, mode, signal ?? toolContext?.signal, ctx);
+        const outcome = await run(
+          toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents,
+        );
         return {
           content: [{ type: "text", text: outcome.text }],
-          details: outcome.details,
+          details: withIntents(outcome.details),
           ...(outcome.structured === undefined ? {} : { structuredContent: outcome.structured }),
           ...(outcome.isError === true ? { isError: true } : {}),
         };
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
+        const header =
+          intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
         return {
-          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${detail}` }],
-          details: { mode },
+          content: [{ type: "text", text: `${header}\nError: ${detail}` }],
+          details: withIntents({ mode }),
           isError: true,
         };
       }

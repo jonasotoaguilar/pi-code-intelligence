@@ -1,0 +1,132 @@
+/**
+ * Requested-evidence detection for multi-intent queries (search-multi-intent T1, S1–S3).
+ *
+ * One query may explicitly ask for several evidence types about the same anchor
+ * ("which tests and calls cover refreshSession?"). Each strict cue is detected
+ * independently, so any subset of the five intents can be requested at once; the
+ * single-intent routing precedence in `search` is unchanged and still decides the
+ * headline mode. A broad caller cue (`calls`, `called`, …) only joins when a strict
+ * intent is already present, so "what calls X?" stays a plain question and
+ * "which tests cover X?" stays tests-only. Quoted, bare-identifier, literal and
+ * path shapes name no intent at all: their established routes are untouched.
+ */
+
+import type { ExploreGroupName } from "../../../contracts/tools.ts";
+import { resolveIntent, type ResolvedIntent } from "./resolve.ts";
+
+/** The evidence types one query can explicitly request, in canonical order. */
+export const EVIDENCE_INTENTS = ["tests", "callers", "impact", "flow", "related"] as const;
+export type EvidenceIntent = (typeof EVIDENCE_INTENTS)[number];
+
+/** The evidence group(s) each intent maps to; redundant caller-group intents merge. */
+const INTENT_GROUPS: Readonly<Record<EvidenceIntent, readonly ExploreGroupName[]>> = {
+  tests: ["test"],
+  callers: ["caller"],
+  impact: ["caller"],
+  flow: ["dependency", "caller"],
+  related: ["caller"],
+};
+
+/** The deduped evidence groups a set of requested intents needs, in first-mention order. */
+export function evidenceGroupsForIntents(
+  intents: readonly EvidenceIntent[],
+): readonly ExploreGroupName[] {
+  const groups: ExploreGroupName[] = [];
+  for (const intent of intents) {
+    for (const group of INTENT_GROUPS[intent]) {
+      if (!groups.includes(group)) {
+        groups.push(group);
+      }
+    }
+  }
+  return groups;
+}
+
+/**
+ * An explicit tests request, distinct from a bare symbol named `tests` or `find spec`.
+ * Moved here verbatim from `budgets.ts` so detection and the shipped tests-first
+ * precedence read the one pattern; `asksForTests` re-exports this behaviour.
+ */
+export const TEST_DEMAND_PATTERN = new RegExp(
+  [
+    // Interrogatives may name one test (`which test covers X`); action verbs need the plural so
+    // a symbol lookup like `find spec` is not reclassified as a tests request.
+    String.raw`\b(?:which|what)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests?|specs?)\b`,
+    String.raw`\b(?:list|find|show|give)\s+(?:(?:the|any|all|regression|existing|relevant)\s+)*(?:tests|specs)\b`,
+    String.raw`\bwhere\s+(?:are|is)\s+(?:(?:the|any|all)\s+)*(?:tests|specs)\b`,
+    String.raw`\b(?:tests?|specs?|test\s+(?:cases?|files?|suites?))\s+(?:that|which|cover(?:ing|s)?|exercise(?:s)?|test(?:s)?|verify|verifies|check(?:s)?|for|of)\b`,
+    String.raw`\b(?:test\s+coverage|covered\s+by\s+(?:tests?|specs?)|regression\s+tests?)\b`,
+  ].join("|"),
+  "i",
+);
+
+/** The shipped single-intent cues, preserved byte-for-byte from `search`'s routing. */
+export const CALLERS_QUERY = /\b(who calls|who uses|who invokes|callers? of|list (?:the )?callers?|find (?:the )?callers?|all callers?)\b/i;
+export const IMPACT_QUERY = /\b(what breaks|breaks if|impact(?:ed)?(?: of| by)?|affected by|what is affected|what's affected)\b/i;
+export const RELATED_QUERY =
+  /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|list (?:every|all)|complete set)\b/i;
+export const FLOW_QUERY = /\b(flows?|flowing|reaches?|reach(?:es|ing)?|chains?|pipeline|execution through|trace(?:s)? through)\b/i;
+
+/** A caller word that is evidence only beside a strict intent ("which tests and calls…"). */
+const BROAD_CALLER_QUERY = /\b(?:callers?|calls?|called|calling|invokes?|invoked|invoking|invocations?|uses?|used|using)\b/gi;
+
+/** Shapes whose established routes (literal text, path, bare definition) name no intent. */
+const NO_INTENT_SHAPES: ReadonlySet<ResolvedIntent["shape"]> = new Set([
+  "literal",
+  "stack-trace",
+  "file-path",
+  "glob",
+  "identifier",
+  "qualified-identifier",
+]);
+
+const NEGATION_BEFORE = /(?:\b(?:no|not|without|exclude|excluding|except|never)\s+(?:[\w'-]+\s+){0,2})$/i;
+
+/** True when at least one match of `pattern` is not immediately negated ("no tests cover…"). */
+function hasUnnegatedMatch(query: string, pattern: RegExp): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const global = new RegExp(pattern.source, flags);
+  for (let match = global.exec(query); match !== null; match = global.exec(query)) {
+    const prefix = query.slice(Math.max(0, match.index - 40), match.index);
+    if (!NEGATION_BEFORE.test(prefix)) {
+      return true;
+    }
+    if (match[0].length === 0) {
+      global.lastIndex += 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * The explicit evidence intents a query requests, in canonical order. Each strict cue
+ * is detected independently; the broad caller cue joins only beside a strict intent.
+ */
+export function detectEvidenceIntents(
+  query: string,
+  intent: ResolvedIntent = resolveIntent(query),
+): readonly EvidenceIntent[] {
+  if (NO_INTENT_SHAPES.has(intent.shape)) {
+    return [];
+  }
+  const found = new Set<EvidenceIntent>();
+  if (hasUnnegatedMatch(query, TEST_DEMAND_PATTERN)) {
+    found.add("tests");
+  }
+  if (hasUnnegatedMatch(query, CALLERS_QUERY)) {
+    found.add("callers");
+  }
+  if (hasUnnegatedMatch(query, IMPACT_QUERY)) {
+    found.add("impact");
+  }
+  if (intent.task === "flow" || hasUnnegatedMatch(query, FLOW_QUERY)) {
+    found.add("flow");
+  }
+  if (hasUnnegatedMatch(query, RELATED_QUERY)) {
+    found.add("related");
+  }
+  if (found.size > 0 && hasUnnegatedMatch(query, BROAD_CALLER_QUERY)) {
+    found.add("callers");
+  }
+  return EVIDENCE_INTENTS.filter((candidate) => found.has(candidate));
+}

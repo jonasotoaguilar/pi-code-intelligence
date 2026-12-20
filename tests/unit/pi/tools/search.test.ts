@@ -178,6 +178,7 @@ function textOf(outcome: Record<string, unknown>): string {
 interface Details {
   readonly mode?: string;
   readonly fallback?: string;
+  readonly intents?: readonly string[];
 }
 
 describe("search tool surface", () => {
@@ -357,6 +358,57 @@ describe("search tool routing", () => {
       "call-quoted-tests", { query: '"which tests cover refreshSession?"' }, undefined, undefined, toolContext(fixture.root),
     );
     assert.equal((quoted["details"] as Details).mode, "text");
+  });
+
+  test("a combined tests+callers query returns both asks under the precedence-winning route", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of [
+      "which tests and calls cover refreshSession?",
+      "who calls refreshSession and which tests cover it?",
+    ]) {
+      const outcome = await tool.execute("call-combined", { query }, undefined, undefined, toolContext(fixture.root));
+      const text = textOf(outcome);
+      const details = outcome["details"] as Details;
+      assert.equal(details.mode, "tests", `${query}: tests keeps routing precedence`);
+      assert.deepEqual(details.intents, ["tests", "callers"], `${query}: canonical intents in details`);
+      assert.match(text, /^\[search: mode=tests intents=tests\+callers\]/m, query);
+      assert.match(text, /Caller: src\/middleware\.ts:3-5/, `${query}: caller evidence returned`);
+      assert.equal(outcome["isError"], undefined);
+    }
+  });
+
+  test("a single-intent query keeps the shipped header and details byte-identical", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-single", { query: "which tests cover refreshSession?" }, undefined, undefined, toolContext(fixture.root),
+    );
+    const firstLine = textOf(outcome).split("\n")[0];
+    assert.equal(firstLine, "[search: mode=tests]");
+    assert.equal((outcome["details"] as Details).intents, undefined, "no intents field for one intent");
+  });
+
+  test("the description advertises combined asks within the exact prompt budget", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    assert.match(tool.description, /several evidence types about the same anchor/);
+    assert.match(tool.description, /per-type coverage/);
+    assert.match(tool.description, /Split when anchors differ/);
+    assert.match(tool.description, /direct edges only/);
+    assert.equal(tool.description.includes("One call answers one question"), false);
+    assert.equal(tool.description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
+    const snippet = tool.promptSnippet ?? "";
+    assert.match(snippet, /combined tests\+callers/);
+    assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests, callers, impact, flow or related for one anchor/);
+    const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
+    const properties = (
+      JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
+    ).properties;
+    const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
+    // Exact shipped arithmetic: description 1451 + snippet 108 + guidelines 364 + parameters 427 = 2350 <= 2400.
+    assert.equal(bytes(tool.description), 1451);
+    assert.equal(bytes(snippet), 108);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 364);
+    assert.equal(bytes(parameterBytes), 427);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 2350);
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
