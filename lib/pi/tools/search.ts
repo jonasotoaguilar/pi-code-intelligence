@@ -982,6 +982,12 @@ export function createSearchTool(
       validateSearchPathQuery(authorizedScope, workspace, scopeRoot ?? workspace.root, query);
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
+    // Paginated fallback bodies decide emptiness from the parsed outcome (`empty`): a valid
+    // row must never trip the omitted-route prefix check (e.g. a scope literally named
+    // `no files here` restores a row starting with `no files`). With options omitted the
+    // paginator leaves `empty` undefined and the legacy prefix note stays byte-identical.
+    const fallbackNote = (paged: { readonly body: string; readonly empty?: boolean }): string =>
+      paged.empty === undefined ? noteIfEmpty(paged.body) : paged.empty ? `\n${EMPTY_NOTE}` : "";
 
     /**
      * Generic `limit`/`offset` pagination for a structural fallback body (T3): the host body is
@@ -997,7 +1003,7 @@ export function createSearchTool(
     const paginateFallbackBody = (
       body: string,
       unit: "matches" | "files",
-    ): { readonly body: string; readonly pastEndTotal?: number } => {
+    ): { readonly body: string; readonly pastEndTotal?: number; readonly empty?: boolean } => {
       if (params.limit === undefined && params.offset === undefined) return { body };
       // Empty host responses are standalone whole-body notices only ("No matches found" /
       // "No files found matching pattern"): a body that parses as a match row — including
@@ -1005,7 +1011,7 @@ export function createSearchTool(
       // is never an empty response. The whole-body equality makes a parsed row impossible.
       const trimmedBody = body.trim();
       if (trimmedBody === "" || /^(?:No matches found|No files found matching pattern)$/i.test(trimmedBody)) {
-        return offset > 0 ? { body, pastEndTotal: 0 } : { body };
+        return offset > 0 ? { body, pastEndTotal: 0 } : { body, empty: true };
       }
       // Genuine host cap/truncation notices are a single bracketed line whose segments are
       // the host's own notice forms (grep: "<n> matches limit reached. Use limit=<2n> for
@@ -1116,6 +1122,7 @@ export function createSearchTool(
               ...footers,
               `[search: offset=${String(offset)} lies beyond the ${String(total)} ${unit} delivered by the capped host fallback; the exact total is unresolved]`,
             ].join("\n"),
+            empty: false,
           };
         }
         return { body, pastEndTotal: total };
@@ -1135,7 +1142,7 @@ export function createSearchTool(
             : `[search: limit=${String(params.limit)} reached; ${String(omitted)} more ${unit} omitted]`,
         );
       }
-      return { body: [...windowedLines, ...footers, ...extraFooters].join("\n") };
+      return { body: [...windowedLines, ...footers, ...extraFooters].join("\n"), empty: total === 0 && footers.length === 0 };
     };
 
     const hasGranularity = presentGranularityFields(params).length > 0;
@@ -1487,7 +1494,7 @@ export function createSearchTool(
             return {
               text:
                 `${scopedHeader} fallback=path\n` +
-                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${noteIfEmpty(paged.body)}`,
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${fallbackNote(paged)}`,
               details: { mode, fallback: "path" },
               structured: result,
             };
@@ -1521,7 +1528,7 @@ export function createSearchTool(
         return {
           text:
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${noteIfEmpty(paged.body)}`,
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${fallbackNote(paged)}`,
           details: { mode, fallback: "text" },
           structured: result,
         };

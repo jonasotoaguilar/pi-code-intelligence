@@ -1442,6 +1442,50 @@ describe("search granularity options (T1 S1-S4)", () => {
     }
   });
 
+  test("T3: a scoped fallback row is not an empty notice after prefix restoration", async () => {
+    await fixture.write("no files here/ordinary.ts", "refreshSession scoped prefix\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const out = await tool.execute(
+      "t3-scope-empty-note",
+      { query: "refreshSession", scope: "no files here", limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.match(textOf(out), /^no files here\/ordinary\.ts:1: refreshSession scoped prefix$/m);
+    assert.doesNotMatch(textOf(out), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+  });
+
+  test("T3: paginated fallback keeps the empty note only for a genuine host-empty response", async () => {
+    await fixture.write("packages/zero-note/empty.ts", "");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const zeroByte = await tool.execute(
+      "t3-zero-note",
+      { query: "refreshSession", scope: "packages/zero-note", limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(zeroByte["isError"], undefined, textOf(zeroByte));
+    assert.match(textOf(zeroByte), /^No matches found$/m, textOf(zeroByte));
+    assert.match(textOf(zeroByte), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+    const past = await tool.execute(
+      "t3-zero-past",
+      { query: "refreshSession", scope: "packages/zero-note", offset: 1, limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(past["isError"], undefined, textOf(past));
+    assert.match(textOf(past), /offset=1 is past the end \(0 matches\); no entries at this offset/, textOf(past));
+    assert.doesNotMatch(textOf(past), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+  });
+
   test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
