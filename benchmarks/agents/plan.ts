@@ -6,6 +6,7 @@ import {
   MEASURABLE_K_ARMS,
   PROMPT_ARMS,
   REPLACEMENT_ARMS,
+  SEARCH_ADOPTION_ARMS,
   SEARCH_WORKFLOW_ARMS,
   armById,
 } from "./arms.ts";
@@ -92,7 +93,13 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
     // replacement surface: the three cells an architecture discovery task compares.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, armById("S"), armById("Q")],
+    selectableArms: [
+      ...SEARCH_WORKFLOW_ARMS,
+      ...AUTOTEST_ARMS,
+      ...SEARCH_ADOPTION_ARMS,
+      armById("S"),
+      armById("Q"),
+    ],
   },
   hard: {
     name: "hard",
@@ -124,6 +131,8 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Workflow pilot plan",
     tasks: WORKFLOW_TASKS,
     arms: [armById("A"), armById("S")],
+    // The search-adoption experiments are selectable here without changing the default A/S plan.
+    selectableArms: [...SEARCH_ADOPTION_ARMS],
   },
 };
 

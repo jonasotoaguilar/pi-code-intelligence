@@ -52,7 +52,7 @@ launched) with the names that exist.
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
-| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable Q | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
+| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
@@ -207,6 +207,62 @@ npm run bench:agents:plan -- --suite arch --arms A,S --repetitions 3 --max-attem
 ```
 
 Use identical task prompts that do not name `search`. Compare verified success, turns and wall time (including cold index work); report tokens and cost separately. A declaration is not adoption: inspect `search` calls and the resulting evidence before attributing any change to retrieval. Report architecture tasks that hit a ceiling separately from composite tasks, with their sample sizes and any failed cells. This plan does not authorize a live run.
+
+### Search-adoption experiments (`SB`, `SG`, `SX`)
+
+`SEARCH_ADOPTION_ARMS` is a separate list, never appended to `ARMS`, `SEARCH_WORKFLOW_ARMS` or any
+recorded list, so every default suite plan and cell count is unchanged. All three arms sit on the
+`S` base: production default feature layer `{}` (like `S`/`Q`, never `search: false`), the same
+`integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the ownership recorder
+loads), and the production read/edit/bash replacement surface. They are selectable with `--arms` on
+`arch` and `workflow`.
+
+| Arm | Mechanism | Extensions | Tools vs `S` |
+|---|---|---|---|
+| `SB` | Strict prohibition prompt section + bash→search/read bridge examples | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
+| `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
+| `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
+
+**Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 780 UTF-8 bytes, budget 1200)
+through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
+prohibits bash `cat`/`grep`/`rg`/`sed`/`find`/`ls`/`awk` for exploring, reading or editing source
+(builds, tests and git remain bash) and maps bash chains to one production-shaped call each:
+`search({query:"X"})` / `search({query:"who calls X?"})` for grep exploration,
+one combined same-anchor `search({query:"who calls X and which tests cover X?"})` instead of separate
+definition+callers+tests commands, `search({query:"src/**/*.ts"})` for path/glob listings, and
+`read({path:"big.ts",outline:true})` then one `read({reads:[{path:"big.ts",offset:10,limit:20}]})`
+for large-file ranges. Caveats are stated in the section (direct callers only; tests are static
+candidates) and it carries no trust-without-verifying instruction.
+
+**Mechanical guard (`SG`)** registers a Pi 1.10 `tool_call` hook (plus `session_start` reset). It
+blocks only the first top-level discovery-class bash command per session (`cat`/`grep`/`rg`/`sed`/
+`find`/`ls`/`awk` as the command word of the command or an `&&`/`||`/`;`/newline segment, leading
+environment assignments skipped) and returns `{block: true, reason}` naming the `search`/`outline`
+equivalents and the next step. A single `|` does not open a segment, so `npm test | grep ...` is an
+output filter and stays allowed, as do builds, tests and git. Nested calls (`parentToolCallId` or a
+`<parent>/<n>` id) are skipped and malformed arguments are allowed through; after the one block,
+all later bash is allowed, so it cannot loop.
+
+**Alias (`SX`)** registers `bash_exploring` from the parameterized benchmark unified-search factory:
+`query` is the primary, question-oriented input (`bash_exploring({query:"who calls X?"})`), with the
+same routing, coverage and caveats as bench `search` as closely as the shared factory allows. The
+arm's `tools`/`backendTools` swap `bash_exploring` for `search` cleanly (the plain bench search
+extension is not loaded), the production read/edit/bash replacements and ownership recorder are
+unchanged, and the runner's declared-tools guard still applies. **Confound:** production
+`lib/pi/tools/search.ts` is not parameterized by name and its factory needs product-owned
+authorization/telemetry deps, so the alias reuses the older benchmark search implementation, not
+production search — SX measures alias name + question framing over bench search, not aliasing over
+production search. No production file is modified.
+
+Screening (exploratory only; no production promotion until pass/turns evidence is reviewed —
+this plan does not authorize a live run):
+
+```sh
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX --repetitions 1 --max-attempts 40 --budget-usd 5 --keep-raw --model example/model
+```
+
+That prints `8 tasks x 5 arms = 40 cells, one run per cell`. The live form drops `--dry-run` and
+needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
 

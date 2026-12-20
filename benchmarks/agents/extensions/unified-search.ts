@@ -151,6 +151,16 @@ export interface UnifiedSearchDeps {
   readonly runText?: (request: SearchTextRequest) => Promise<string>;
   readonly runPath?: (request: SearchPathRequest) => Promise<string>;
   readonly now?: () => number;
+  /**
+   * Published tool identity. Absent keeps the recorded `search` surface byte-identical; the SX
+   * benchmark alias (`bash_exploring`) overrides these without forking the retrieval behaviour,
+   * so coverage, routing and caveats stay shared with `search`.
+   */
+  readonly toolName?: string;
+  readonly label?: string;
+  readonly description?: string;
+  readonly promptSnippet?: string;
+  readonly promptGuidelines?: readonly string[];
 }
 
 export interface UnifiedSearchDetails {
@@ -319,6 +329,7 @@ export function createUnifiedSearchTool(
   const resolveWorkspace = deps.resolveWorkspace ?? defaultResolveWorkspace;
   const runText = deps.runText ?? nativeTextSearch;
   const runPath = deps.runPath ?? nativePathSearch;
+  const toolName = deps.toolName ?? SEARCH_TOOL_NAME;
 
   async function fallback(
     raw: string,
@@ -341,7 +352,7 @@ export function createUnifiedSearchTool(
         ctx,
       });
       return {
-        text: `[search: structural retrieval unavailable; fell back to path matching for "${raw}"]\n${text}`,
+        text: `[${toolName}: structural retrieval unavailable; fell back to path matching for "${raw}"]\n${text}`,
         mode: "symbol",
         fallback: "path",
       };
@@ -357,7 +368,7 @@ export function createUnifiedSearchTool(
       ctx,
     });
     return {
-      text: `[search: structural retrieval unavailable; fell back to text search for "${raw}"]\n${text}`,
+      text: `[${toolName}: structural retrieval unavailable; fell back to text search for "${raw}"]\n${text}`,
       mode: "symbol",
       fallback: "text",
     };
@@ -375,7 +386,7 @@ export function createUnifiedSearchTool(
     const resolution = await resolveWorkspace(cwd);
     if (resolution.status !== "resolved") {
       return {
-        text: `search: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        text: `${toolName}: the workspace of ${cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
         mode,
       };
     }
@@ -385,8 +396,8 @@ export function createUnifiedSearchTool(
       workspace,
       ctx,
       toolCallId,
-      toolName: SEARCH_TOOL_NAME,
-      policyVersion: `${SEARCH_TOOL_NAME}:${mode}`,
+      toolName,
+      policyVersion: `${toolName}:${mode}`,
       deadlineMs: STRUCTURAL_RETRIEVAL_DEADLINE_MS,
       signal,
     });
@@ -457,7 +468,7 @@ export function createUnifiedSearchTool(
     if (resolvedMode === "text") {
       const pattern = params.pattern ?? params.query;
       if (pattern === undefined) {
-        return { text: 'search: "pattern" or "query" is required for mode "text".', mode: "text" };
+        return { text: `${toolName}: "pattern" or "query" is required for mode "text".`, mode: "text" };
       }
       const targetPath = params.path ?? params.scope;
       const text = await runText({
@@ -480,17 +491,17 @@ export function createUnifiedSearchTool(
     }
     const raw = params.query ?? params.pattern;
     if (raw === undefined) {
-      return { text: `search: "query" is required for mode "${resolvedMode}".`, mode: resolvedMode };
+      return { text: `${toolName}: "query" is required for mode "${resolvedMode}".`, mode: resolvedMode };
     }
     return await structuralMode(resolvedMode, raw, params, cwd, toolCallId, signal, ctx);
   }
 
   return {
-    name: SEARCH_TOOL_NAME,
-    label: "Search",
-    description: SEARCH_TOOL_DESCRIPTION,
-    promptSnippet: SEARCH_PROMPT_SNIPPET,
-    promptGuidelines: [...SEARCH_PROMPT_GUIDELINES],
+    name: toolName,
+    label: deps.label ?? "Search",
+    description: deps.description ?? SEARCH_TOOL_DESCRIPTION,
+    promptSnippet: deps.promptSnippet ?? SEARCH_PROMPT_SNIPPET,
+    promptGuidelines: [...(deps.promptGuidelines ?? SEARCH_PROMPT_GUIDELINES)],
     parameters: UnifiedSearchInputSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       try {
@@ -503,7 +514,7 @@ export function createUnifiedSearchTool(
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         return {
-          content: [{ type: "text" as const, text: `search: ${detail}` }],
+          content: [{ type: "text" as const, text: `${toolName}: ${detail}` }],
           details: {
             mode: params.mode === undefined || params.mode === "auto" ? "symbol" : params.mode,
           } as UnifiedSearchDetails,

@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  ARMS,
+  SEARCH_ADOPTION_ARMS,
+  SEARCH_WORKFLOW_ARMS,
+  armById,
+  armExtensionPaths,
+  featureLayerForArm,
+} from "../../../../benchmarks/agents/arms.ts";
+import { SUITES, buildPlan } from "../../../../benchmarks/agents/plan.ts";
+import { main, type PilotDependencies } from "../../../../benchmarks/agents/runner.ts";
+import { createFakeLauncher } from "./support/fake-rpc.ts";
+
+/**
+ * Search-adoption experimental arms SB/SG/SX on the S base: separate selectable list, production
+ * default feature layer `{}`, arch/workflow selectable without changing any default suite count.
+ */
+
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const MODEL = "example/model";
+
+const EXPECTED_DEFAULT_CELLS: Readonly<Record<string, number>> = {
+  agents: 64,
+  "non-code": 48,
+  repos: 52,
+  headroom: 12,
+  scale: 18,
+  arch: 24,
+  hard: 12,
+  autotest: 9,
+  "autotest-tdd": 24,
+  workflow: 8,
+};
+
+test("SB/SG/SX are a separate list, never appended to ARMS, with S-base surface and {} layer", () => {
+  assert.deepEqual(
+    SEARCH_ADOPTION_ARMS.map((arm) => arm.id),
+    ["SB", "SG", "SX"],
+  );
+  assert.deepEqual(ARMS.map((arm) => arm.id), ["A", "B", "C", "D"], "gate screen unchanged");
+  for (const arm of SEARCH_ADOPTION_ARMS) {
+    assert.equal(ARMS.some((c) => c.id === arm.id), false, `${arm.id} out of ARMS`);
+    assert.equal(SEARCH_WORKFLOW_ARMS.some((c) => c.id === arm.id), false, `${arm.id} in its own list`);
+    assert.equal(armById(arm.id), arm, `${arm.id} resolves by id`);
+    assert.deepEqual(featureLayerForArm(arm), {}, `${arm.id} gets production defaults like S/Q`);
+    assert.equal(
+      (featureLayerForArm(arm) as { features?: unknown }).features,
+      undefined,
+      `${arm.id} layer is exactly {} (no search:false)`,
+    );
+    assert.deepEqual(arm.features, armById("S").features, `${arm.id} features match S`);
+    assert.deepEqual(arm.integration, armById("S").integration, `${arm.id} keeps S replacement bash`);
+    assert.deepEqual(arm.cellEnv, armById("S").cellEnv, `${arm.id} keeps S quiet-tools cellEnv`);
+    for (const ext of arm.extensions) {
+      assert.ok(existsSync(resolve(PACKAGE_ROOT, ext)), `${ext} exists`);
+    }
+  }
+  const sb = armById("SB");
+  assert.deepEqual(sb.tools, armById("S").tools, "SB tool surface is S");
+  assert.deepEqual(sb.backendTools, ["search"]);
+  assert.ok(sb.extensions.includes("benchmarks/agents/extensions/search-strict-rule.ts"));
+  const sg = armById("SG");
+  assert.deepEqual(sg.tools, armById("S").tools, "SG tool surface is S");
+  assert.deepEqual(sg.backendTools, ["search"]);
+  assert.ok(sg.extensions.includes("benchmarks/agents/extensions/bash-discovery-guard.ts"));
+  // Ownership recorder still appended for the claiming (integration) arms.
+  for (const arm of SEARCH_ADOPTION_ARMS) {
+    assert.ok(
+      armExtensionPaths(arm, PACKAGE_ROOT, {}).some((p) => p.endsWith("tool-owner.ts")),
+      `${arm.id} loads the ownership recorder`,
+    );
+  }
+});
+
+test("default suite cell counts are unchanged with the new arms present", () => {
+  for (const [name, expected] of Object.entries(EXPECTED_DEFAULT_CELLS)) {
+    const suite = SUITES[name as keyof typeof SUITES];
+    assert.ok(suite !== undefined, name);
+    const plan = buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: suite.name });
+    assert.equal(plan.cells.length, expected, `${name} default cells`);
+  }
+  assert.deepEqual(SUITES.workflow.arms.map((a) => a.id), ["A", "S"]);
+  assert.deepEqual(SUITES.arch.arms.map((a) => a.id), ["A", "C", "R"]);
+});
+
+test("SB/SG/SX are selectable on arch and workflow, and the screening plan sizes correctly", () => {
+  for (const name of ["arch", "workflow"] as const) {
+    const selectable = SUITES[name].selectableArms ?? [];
+    for (const id of ["SB", "SG", "SX"]) {
+      assert.ok(selectable.some((a) => a.id === id), `${name} selects ${id}`);
+    }
+  }
+  const arch = SUITES.arch;
+  const arms = ["A", "S", "SB", "SG", "SX"].map((id) => armById(id as never));
+  const plan = buildPlan({ tasks: arch.tasks, arms, model: MODEL, suite: "arch", repetitions: 1 });
+  assert.equal(plan.cells.length, 8 * 5, "arch screening: 8 tasks x 5 arms x 1 repetition = 40 cells");
+});
+
+function fakeDeps(): PilotDependencies {
+  const { launch } = createFakeLauncher({
+    prompt: () => [{ type: "agent_settled", aborted: false }],
+    stats: () => ({ type: "response", command: "get_session_stats", success: true, data: {} }),
+  });
+  return {
+    now: () => 1_000,
+    hostVersion: () => "1.10.0-test",
+    prepare: async () => {
+      throw new Error("dry run must not prepare a worktree");
+    },
+    indexPrep: async () => ({ ms: 0 }),
+    launch,
+    verify: async (task) => ({ passed: true, probe: task.verifier.probe, exitCode: 0, failures: [], output: "" }),
+  };
+}
+
+test("dry-run screening command plans A,S,SB,SG,SX on arch at 40 cells and launches nothing", async () => {
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--dry-run",
+      "--suite",
+      "arch",
+      "--arms",
+      "A,S,SB,SG,SX",
+      "--repetitions",
+      "1",
+      "--max-attempts",
+      "40",
+      "--budget-usd",
+      "5",
+      "--model",
+      MODEL,
+    ],
+    { env: {}, deps: fakeDeps(), write: (line) => lines.push(line), writeError: (line) => lines.push(line) },
+  );
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(printed.includes("8 tasks x 5 arms = 40 cells"), printed);
+  for (const id of ["arm SB", "arm SG", "arm SX"]) {
+    assert.ok(printed.includes(id), `${id} planned: ${printed}`);
+  }
+
+  const workflowLines: string[] = [];
+  const workflowExit = await main(
+    ["--dry-run", "--suite", "workflow", "--arms", "A,S,SB,SG,SX", "--model", MODEL],
+    {
+      env: {},
+      deps: fakeDeps(),
+      write: (line) => workflowLines.push(line),
+      writeError: (line) => workflowLines.push(line),
+    },
+  );
+  assert.equal(workflowExit, 0, workflowLines.join("\n"));
+  assert.ok(workflowLines.join("\n").includes("4 tasks x 5 arms = 20 cells"), workflowLines.join("\n"));
+});
+
+test("no production file is touched by the adoption arms (extensions stay bench-scoped except the package entry)", () => {
+  for (const arm of SEARCH_ADOPTION_ARMS) {
+    for (const ext of arm.extensions) {
+      assert.ok(
+        ext === "extensions/index.ts" || ext.startsWith("benchmarks/agents/extensions/"),
+        `${arm.id} extension ${ext} is package entry or bench-scoped`,
+      );
+    }
+  }
+  const readme = readFileSync(resolve(PACKAGE_ROOT, "benchmarks/agents/README.md"), "utf8");
+  assert.ok(readme.includes("--arms A,S,SB,SG,SX"), "README carries the screening command");
+  assert.ok(readme.includes("bash_exploring"), "README documents the SX alias");
+});

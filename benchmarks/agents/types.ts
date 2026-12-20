@@ -49,7 +49,10 @@ export type ArmId =
   | "AT"
   | "ATG"
   | "ATD"
-  | "ATC";
+  | "ATC"
+  | "SB"
+  | "SG"
+  | "SX";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

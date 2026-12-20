@@ -45,6 +45,9 @@ const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
 const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
 const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-search-routing.ts";
 const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
+const SEARCH_STRICT_RULE_EXTENSION = "benchmarks/agents/extensions/search-strict-rule.ts";
+const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
+const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -544,6 +547,78 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   ...AUTOTEST_POLICY_ARMS,
 ];
 
+/* -------------------------------------------------------------------------- */
+/* Search-adoption experiments: SB, SG, SX on the S base (benchmark only)    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Arm SB: arm S (production defaults, `search` selected) plus one strict prohibition-style
+ * prompt section with bash→search/read bridge examples, emitted by a bench extension only while
+ * `search` is selected. No production change.
+ */
+const PRODUCT_SEARCH_STRICT_RULE: ArmDefinition = {
+  id: "SB",
+  label: "product-search-strict-rule",
+  summary:
+    "Arm S plus a benchmark-only strict prompt section: bash discovery commands are prohibited for " +
+    "source exploration, with bash-to-search/read bridge examples; production untouched.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SG: arm S plus a benchmark-only Pi `tool_call` guard that blocks the first discovery-class
+ * bash command per session (builds/tests/git untouched, nested calls skipped), then allows all.
+ */
+const PRODUCT_SEARCH_GUARD: ArmDefinition = {
+  id: "SG",
+  label: "product-search-bash-guard",
+  summary:
+    "Arm S plus a benchmark-only tool_call guard blocking the first discovery-class bash command " +
+    "per session with a search/outline redirect; builds, tests and git untouched.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, BASH_DISCOVERY_GUARD_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SX: arm S with `search` swapped for the benchmark-only `bash_exploring` alias (question-
+ * oriented `query` input over the parameterized bench unified-search factory). Confound: the alias
+ * reuses the older benchmark search implementation, not production search; see the extension.
+ */
+const PRODUCT_BASH_EXPLORING: ArmDefinition = {
+  id: "SX",
+  label: "product-bash-exploring",
+  summary:
+    "Arm S with `search` replaced by the benchmark-only `bash_exploring` alias: an exploring-only, " +
+    "question-first search over the parameterized bench search factory (documented confound vs " +
+    "production search); read/edit/bash replacement surface unchanged.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, BASH_EXPLORING_EXTENSION],
+  tools: [...NATIVE_TOOLS, "bash_exploring"],
+  backendTools: ["bash_exploring"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The search-adoption experimental arms, kept in their own list and out of `ARMS` and every
+ * recorded list so default suite plans and cell counts keep their meaning. Selectable through
+ * `selectableArms` on `arch` and `workflow`.
+ */
+export const SEARCH_ADOPTION_ARMS: readonly ArmDefinition[] = [
+  PRODUCT_SEARCH_STRICT_RULE,
+  PRODUCT_SEARCH_GUARD,
+  PRODUCT_BASH_EXPLORING,
+];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -570,6 +645,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...REPLACEMENT_ARMS,
     ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
+    ...SEARCH_ADOPTION_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -582,7 +658,12 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
-  if (arm.id === PRODUCT_SEARCH.id || arm.id === PRODUCT_SEARCH_ONLY.id) return {};
+  if (
+    arm.id === PRODUCT_SEARCH.id ||
+    arm.id === PRODUCT_SEARCH_ONLY.id ||
+    SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
+  )
+    return {};
 
   return {
     // The shipped layer has prompts off; the arm that measures it writes the layer explicitly.
