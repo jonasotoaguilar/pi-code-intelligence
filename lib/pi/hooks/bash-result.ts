@@ -472,7 +472,8 @@ async function structuralDefinition(
 
 /**
  * The definition the graph actually verified, or the provider's own state. A missing, unready,
- * denied or failed provider is not an empty answer: it is the one line that names `explore`.
+ * denied or failed provider is not an empty answer: it is reported with the provider's state,
+ * naming no optional tool.
  */
 function definitionOf(result: ExploreResult, symbol: string): BashDefinition {
   const provider = result.coverage.providers.find((entry) => entry.role === "structural");
