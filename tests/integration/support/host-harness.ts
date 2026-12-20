@@ -26,8 +26,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createLineFramer, type RpcRecord } from "../../../benchmarks/agents/rpc.ts";
+import { writeRunBundle, type BundleRecordInput, type RunBundleOptions } from "./run-bundle.ts";
 
 export type { RpcRecord } from "../../../benchmarks/agents/rpc.ts";
+export type { BundleRecordInput, RunBundleOptions } from "./run-bundle.ts";
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -359,12 +361,20 @@ export interface ScriptedHostInput {
   readonly signal?: AbortSignal;
   /** Written to `<agentDir>/code-intelligence/config.json` when present. */
   readonly config?: unknown;
+  /**
+   * Opt-in run bundle (see `./run-bundle.ts`): when given, a bounded sanitized NDJSON bundle is
+   * written to `bundle.dir` on completion and as a partial on timeout/abort/spawn error.
+   * Omitted (the default) writes no bundle anywhere.
+   */
+  readonly bundle?: RunBundleOptions;
 }
 
 export interface ScriptedHostRun {
   readonly outcome: ProcessOutcome;
   readonly planPath: string;
   readonly outPath: string;
+  /** Where the opt-in bundle was written; `undefined` when not requested or the write failed. */
+  readonly bundlePath?: string;
 }
 
 /**
@@ -404,18 +414,86 @@ export async function runTextHost(input: ScriptedHostInput): Promise<ScriptedHos
     "text",
   ];
 
-  const outcome = await runProcess(input.binary, args, {
-    cwd: input.workDir,
-    env: childEnvironment({
-      [input.planEnv]: planPath,
-      [input.outEnv]: outPath,
-      ...input.env,
-    }),
-    timeoutMs: input.timeoutMs ?? DEFAULT_TEXT_TIMEOUT_MS,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  const timeoutMs = input.timeoutMs ?? DEFAULT_TEXT_TIMEOUT_MS;
+  const childEnv = childEnvironment({
+    [input.planEnv]: planPath,
+    [input.outEnv]: outPath,
+    ...input.env,
+  });
+  const startedAtMs = Date.now();
+
+  const writeBundle = (fields: {
+    status: string;
+    complete: boolean;
+    outcome?: ProcessOutcome;
+    error?: unknown;
+  }): string | undefined => {
+    if (input.bundle === undefined) return undefined;
+    let observations: unknown[] = [];
+    try {
+      observations = readRecords(outPath);
+    } catch {
+      observations = [];
+    }
+    const records: BundleRecordInput[] = observations.map((data) => ({ source: "observation", data }));
+    const stdout = fields.outcome?.stdout.toString("utf8") ?? "";
+    const stderr = fields.outcome?.stderr.toString("utf8") ?? "";
+    if (stdout.length > 0) records.push({ source: "stdout", data: stdout });
+    if (stderr.length > 0) records.push({ source: "stderr", data: stderr });
+    return writeRunBundle({
+      options: input.bundle,
+      startedAtMs,
+      metadata: {
+        mode: "text",
+        command: input.binary.split("/").pop() ?? input.binary,
+        args,
+        provider: input.provider.provider,
+        model: input.provider.model,
+        tools: input.tools ?? null,
+        extensions: 1 + (input.extensionPaths?.length ?? 0),
+        timeoutMs,
+        // Environment variable names only — values never enter a bundle.
+        envNames: Object.keys(childEnv).sort(),
+      },
+      records,
+      outcome: {
+        complete: fields.complete,
+        status: fields.status,
+        ...(fields.outcome === undefined
+          ? {}
+          : {
+              exitCode: fields.outcome.exitCode,
+              signal: fields.outcome.signal,
+              timedOut: fields.outcome.timedOut,
+              aborted: fields.outcome.aborted,
+            }),
+        ...(fields.error === undefined
+          ? {}
+          : { error: fields.error instanceof Error ? fields.error.message : String(fields.error) }),
+        durationMs: Date.now() - startedAtMs,
+      },
+    });
+  };
+
+  let outcome: ProcessOutcome;
+  try {
+    outcome = await runProcess(input.binary, args, {
+      cwd: input.workDir,
+      env: childEnv,
+      timeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+  } catch (error) {
+    writeBundle({ status: "error", complete: false, error });
+    throw error;
+  }
+  const bundlePath = writeBundle({
+    status: outcome.timedOut ? "timeout" : outcome.aborted ? "aborted" : "completed",
+    complete: !(outcome.timedOut || outcome.aborted),
+    outcome,
   });
 
-  return { outcome, planPath, outPath };
+  return { outcome, planPath, outPath, ...(bundlePath === undefined ? {} : { bundlePath }) };
 }
 
 function writeHostConfig(agentDir: string, config: unknown): void {
@@ -457,6 +535,11 @@ export interface SessionInput {
   readonly exitTimeoutMs?: number;
   /** Aborting kills the host and fails every pending wait. */
   readonly signal?: AbortSignal;
+  /**
+   * Opt-in run bundle (see `./run-bundle.ts`): when given, a partial bundle is flushed when the
+   * host is killed (timeout/abort) and a final one on `close()`. Omitted writes nothing.
+   */
+  readonly bundle?: RunBundleOptions;
 }
 
 interface Waiter {
@@ -482,6 +565,9 @@ export class HostSession<TRecord = unknown> {
   private readonly exitTimeoutMs: number;
   private stderrText = "";
   private exitCodeValue: number | null | undefined;
+  private readonly bundleOptions?: RunBundleOptions;
+  private readonly bundleMetadata?: Readonly<Record<string, unknown>>;
+  private readonly startedAtMs = Date.now();
 
   constructor(input: {
     child: ChildProcess;
@@ -489,12 +575,15 @@ export class HostSession<TRecord = unknown> {
     workDir: string;
     waitTimeoutMs: number;
     exitTimeoutMs: number;
+    bundle?: { options: RunBundleOptions; metadata: Readonly<Record<string, unknown>> };
   }) {
     this.child = input.child;
     this.outPath = input.outPath;
     this.workDir = input.workDir;
     this.waitTimeoutMs = input.waitTimeoutMs;
     this.exitTimeoutMs = input.exitTimeoutMs;
+    this.bundleOptions = input.bundle?.options;
+    this.bundleMetadata = input.bundle?.metadata;
 
     const { stdout, stderr } = this.child;
     if (stdout === null || stderr === null) {
@@ -641,6 +730,27 @@ export class HostSession<TRecord = unknown> {
     return this.exitCodeValue ?? null;
   }
 
+  /** Best-effort partial/final bundle flush; a no-op without the opt-in. Never throws. */
+  private flushBundle(status: string, complete: boolean): void {
+    if (this.bundleOptions === undefined) return;
+    const records: BundleRecordInput[] = [
+      ...this.received.map((data) => ({ source: "rpc" as const, data })),
+      ...this.observations().map((data) => ({ source: "observation" as const, data })),
+    ];
+    writeRunBundle({
+      options: this.bundleOptions,
+      startedAtMs: this.startedAtMs,
+      metadata: this.bundleMetadata ?? {},
+      records,
+      outcome: {
+        complete,
+        status,
+        exitCode: this.exitCodeValue ?? null,
+        durationMs: Date.now() - this.startedAtMs,
+      },
+    });
+  }
+
   /** Kills the host process group; pending waits then fail with the exit diagnostic. */
   kill(): void {
     if (this.exitCodeValue !== undefined) return;
@@ -648,12 +758,14 @@ export class HostSession<TRecord = unknown> {
     if (pid !== undefined) {
       try {
         process.kill(-pid, "SIGKILL");
-        return;
       } catch {
         // The group is gone; fall through to the direct child.
+        this.child.kill("SIGKILL");
       }
+    } else {
+      this.child.kill("SIGKILL");
     }
-    this.child.kill("SIGKILL");
+    this.flushBundle("killed", false);
   }
 
   async close(): Promise<void> {
@@ -679,6 +791,7 @@ export class HostSession<TRecord = unknown> {
       clearTimeout(waiter.timer);
       waiter.resolve();
     }
+    this.flushBundle("closed", this.exitCodeValue === 0);
   }
 }
 
@@ -754,6 +867,22 @@ export async function startHost<TRecord = unknown>(input: SessionInput): Promise
     workDir,
     waitTimeoutMs: input.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
     exitTimeoutMs: input.exitTimeoutMs ?? DEFAULT_EXIT_TIMEOUT_MS,
+    ...(input.bundle === undefined
+      ? {}
+      : {
+          bundle: {
+            options: input.bundle,
+            metadata: {
+              mode: "rpc",
+              command: input.host.command.split("/").pop() ?? input.host.command,
+              args,
+              provider: input.provider.provider,
+              model: input.provider.model,
+              tools: input.tools ?? "read",
+              envNames: Object.keys(env).sort(),
+            },
+          },
+        }),
   });
   if (input.signal?.aborted === true) {
     session.kill();

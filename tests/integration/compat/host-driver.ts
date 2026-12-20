@@ -21,6 +21,7 @@ import {
   readRecords,
   runTextHost,
   textOutcome,
+  type RunBundleOptions,
   type TextProcessOutcome,
 } from "../support/host-harness.ts";
 import {
@@ -53,17 +54,25 @@ export interface HostRunInput {
   /** `--tools` value; omitted keeps Pi's default selection. */
   tools?: string;
   env?: Record<string, string | undefined>;
+  /**
+   * Opt-in run bundle (see `../support/run-bundle.ts`): a bounded sanitized NDJSON bundle is
+   * written to `bundle.dir` on completion or as a partial on timeout/abort/error. Omitted
+   * (the default) writes no bundle anywhere.
+   */
+  bundle?: RunBundleOptions;
 }
 
 export interface HostRun {
   outcome: ProcessOutcome;
   records: ProbeRecord[];
   runDir: string;
+  /** Where the opt-in bundle was written; `undefined` when not requested or the write failed. */
+  bundlePath?: string;
 }
 
 export async function runHost(input: HostRunInput): Promise<HostRun> {
   const runDir = join(input.scratchDir, "observation");
-  const { outPath, outcome } = await runTextHost({
+  const { outPath, outcome, bundlePath } = await runTextHost({
     binary: input.binary,
     probe: PROBE_EXTENSION,
     ...(input.extensionPaths === undefined ? {} : { extensionPaths: input.extensionPaths }),
@@ -78,9 +87,15 @@ export async function runHost(input: HostRunInput): Promise<HostRun> {
     ...(input.tools === undefined ? {} : { tools: input.tools }),
     ...(input.config === undefined ? {} : { config: input.config }),
     env: { [WIRING_ENV]: input.wiring === true ? "1" : "0", ...input.env },
+    ...(input.bundle === undefined ? {} : { bundle: input.bundle }),
   });
 
-  return { outcome: textOutcome(outcome), records: readRecords<ProbeRecord>(outPath), runDir };
+  return {
+    outcome: textOutcome(outcome),
+    records: readRecords<ProbeRecord>(outPath),
+    runDir,
+    ...(bundlePath === undefined ? {} : { bundlePath }),
+  };
 }
 
 /** The tool inventory recorded at `session_start`, or an empty list. */
