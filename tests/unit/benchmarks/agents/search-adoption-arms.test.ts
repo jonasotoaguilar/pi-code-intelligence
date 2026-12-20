@@ -40,7 +40,7 @@ const EXPECTED_DEFAULT_CELLS: Readonly<Record<string, number>> = {
 test("SB/SG/SX are a separate list, never appended to ARMS, with S-base surface and {} layer", () => {
   assert.deepEqual(
     SEARCH_ADOPTION_ARMS.map((arm) => arm.id),
-    ["SB", "SG", "SX"],
+    ["SB", "SG", "SX", "SI"],
   );
   assert.deepEqual(ARMS.map((arm) => arm.id), ["A", "B", "C", "D"], "gate screen unchanged");
   for (const arm of SEARCH_ADOPTION_ARMS) {
@@ -91,7 +91,7 @@ test("default suite cell counts are unchanged with the new arms present", () => 
 test("SB/SG/SX are selectable on arch and workflow, and the screening plan sizes correctly", () => {
   for (const name of ["arch", "workflow"] as const) {
     const selectable = SUITES[name].selectableArms ?? [];
-    for (const id of ["SB", "SG", "SX"]) {
+    for (const id of ["SB", "SG", "SX", "SI"]) {
       assert.ok(selectable.some((a) => a.id === id), `${name} selects ${id}`);
     }
   }

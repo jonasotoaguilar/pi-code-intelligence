@@ -52,7 +52,7 @@ launched) with the names that exist.
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
-| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
+| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX, SI | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
@@ -208,20 +208,21 @@ npm run bench:agents:plan -- --suite arch --arms A,S --repetitions 3 --max-attem
 
 Use identical task prompts that do not name `search`. Compare verified success, turns and wall time (including cold index work); report tokens and cost separately. A declaration is not adoption: inspect `search` calls and the resulting evidence before attributing any change to retrieval. Report architecture tasks that hit a ceiling separately from composite tasks, with their sample sizes and any failed cells. This plan does not authorize a live run.
 
-### Search-adoption experiments (`SB`, `SG`, `SX`)
+### Search-adoption experiments (`SB`, `SG`, `SX`, `SI`)
 
 `SEARCH_ADOPTION_ARMS` is a separate list, never appended to `ARMS`, `SEARCH_WORKFLOW_ARMS` or any
-recorded list, so every default suite plan and cell count is unchanged. All three arms sit on the
+recorded list, so every default suite plan and cell count is unchanged. All four arms sit on the
 `S` base: production default feature layer `{}` (like `S`/`Q`, never `search: false`), the same
 `integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the ownership recorder
 loads), and the production read/edit/bash replacement surface. They are selectable with `--arms` on
-`arch` and `workflow`.
+`arch` and `workflow` (`SI` likewise).
 
 | Arm | Mechanism | Extensions | Tools vs `S` |
 |---|---|---|---|
 | `SB` | Strict prohibition prompt section + bash→search/read bridge examples | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
+| `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`impact`/`context`, single or deduped array) on required `query` | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | `search` swapped for `search_intents`; `backendTools: ["search_intents"]` |
 
 **Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 780 UTF-8 bytes, budget 1200)
 through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
@@ -254,14 +255,31 @@ authorization/telemetry deps, so the alias reuses the older benchmark search imp
 production search — SX measures alias name + question framing over bench search, not aliasing over
 production search. No production file is modified.
 
+**Command intents (`SI`)** registers `search_intents` from the benchmark unified-search factory with
+schema `{query (required), command?}` where `command` is `"grep"|"symbols"|"tests"|"impact"|"context"`
+or an array of them (deduped, <=5, nonempty; unknown/empty/malformed refused by name before any
+backend runs). Bridge examples in the tool description: `grep -rn X` becomes
+`search_intents({query:"X", command:"grep"})`; definition+tests+impact for one anchor become
+`search_intents({query:"X", command:["symbols", "tests", "impact"]})`; a relation question is
+`command:"impact"` and bundled related context is `command:"context"`. Omitting `command` keeps auto
+routing. Multiple commands run their underlying bench modes and return one section per distinct mode
+in requested order (`tests` and `context` share the related bundle), per-command reservations
+(`answered` / `partial(fallback)` / `unresolved`), line dedupe with a reported count, and a coverage
+footer — combined results are never claimed complete and caveats (direct callers only; tests are
+static candidates) are carried. **Confounds:** it wraps the older benchmark search, not production
+search; bench has no dedicated `tests` mode so `tests` maps to the related bundle; and the tool is
+named `search_intents` (not `search`) because the S-base `{}` layer registers production `search`,
+whose name a bench tool cannot also take. No production file is modified.
+
 Screening (exploratory only; no production promotion until pass/turns evidence is reviewed —
 this plan does not authorize a live run):
 
 ```sh
-node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX --repetitions 1 --max-attempts 40 --budget-usd 5 --keep-raw --model example/model
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX,SI --repetitions 1 --max-attempts 48 --budget-usd 5 --keep-raw --model example/model
 ```
 
-That prints `8 tasks x 5 arms = 40 cells, one run per cell`. The live form drops `--dry-run` and
+That prints `8 tasks x 6 arms = 48 cells, one run per cell` (the earlier five-arm screen without
+`SI` prints 40 cells). The live form drops `--dry-run` and
 needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)

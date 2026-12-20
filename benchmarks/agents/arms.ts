@@ -48,6 +48,7 @@ const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contr
 const SEARCH_STRICT_RULE_EXTENSION = "benchmarks/agents/extensions/search-strict-rule.ts";
 const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
+const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -609,6 +610,28 @@ const PRODUCT_BASH_EXPLORING: ArmDefinition = {
 };
 
 /**
+ * Arm SI: arm S with `search` swapped for the benchmark-only `search_intents` tool — required
+ * `query` plus optional multi-valued `command` (`grep|symbols|tests|impact|context`, single or
+ * deduped array) combining evidence intents in one call over the bench unified-search factory.
+ * Confounds (bench implementation, `tests`→related bundle, `search_intents` name to avoid the
+ * production `search` the S layer registers) are documented in the extension; production untouched.
+ */
+const PRODUCT_SEARCH_INTENTS: ArmDefinition = {
+  id: "SI",
+  label: "product-search-intents",
+  summary:
+    "Arm S with `search` replaced by the benchmark-only `search_intents` tool: required query plus " +
+    "optional single/array command (grep, symbols, tests, impact, context) combining evidence " +
+    "intents with per-command coverage over the bench search factory; production untouched.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_INTENTS_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search_intents"],
+  backendTools: ["search_intents"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
  * The search-adoption experimental arms, kept in their own list and out of `ARMS` and every
  * recorded list so default suite plans and cell counts keep their meaning. Selectable through
  * `selectableArms` on `arch` and `workflow`.
@@ -617,6 +640,7 @@ export const SEARCH_ADOPTION_ARMS: readonly ArmDefinition[] = [
   PRODUCT_SEARCH_STRICT_RULE,
   PRODUCT_SEARCH_GUARD,
   PRODUCT_BASH_EXPLORING,
+  PRODUCT_SEARCH_INTENTS,
 ];
 
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
