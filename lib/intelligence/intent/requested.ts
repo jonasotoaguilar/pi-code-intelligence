@@ -67,8 +67,23 @@ export const RELATED_QUERY =
   /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|list (?:every|all)|complete set)\b/i;
 export const FLOW_QUERY = /\b(flows?|flowing|reaches?|reach(?:es|ing)?|chains?|pipeline|execution through|trace(?:s)? through)\b/i;
 
-/** A caller word that is evidence only beside a strict intent ("which tests and calls…"). */
-const BROAD_CALLER_QUERY = /\b(?:callers?|calls?|called|calling|invokes?|invoked|invoking|invocations?|uses?|used|using)\b/gi;
+/**
+ * Explicit related-context phrases for multi-intent detection. The shipped `RELATED_QUERY`
+ * also carries generic enumeration cues (`list every/all`) that route a single-intent query;
+ * counting those here would add a spurious related intent to "list all callers of X".
+ */
+const RELATED_EXPLICIT_QUERY =
+  /\b(related context|related (?:to|for)|context (?:of|for)|everything about|all about|full context|complete set)\b/i;
+
+/** Flow-task words the intent resolver also recognises; used only to honour flow negation. */
+const FLOW_TASK_WORDS =
+  /\b(?:flows?|flowing|reaches?|reach(?:es|ing)?|chains?|pipeline|through|end[- ]to[- ]end|sequence|journey|travels?|propagat(?:e|es|ed|ing)|steps?|paths?)\b/gi;
+
+/**
+ * A caller word that is evidence only beside a strict intent ("which tests and calls…").
+ * Generic use/verify wording does not count: "tests used to verify X" asks for tests only.
+ */
+const BROAD_CALLER_QUERY = /\b(?:callers?|calls?|called|calling|invokes?|invoked|invoking|invocations?|importers?)\b/gi;
 
 /** Shapes whose established routes (literal text, path, bare definition) name no intent. */
 const NO_INTENT_SHAPES: ReadonlySet<ResolvedIntent["shape"]> = new Set([
@@ -119,14 +134,99 @@ export function detectEvidenceIntents(
   if (hasUnnegatedMatch(query, IMPACT_QUERY)) {
     found.add("impact");
   }
-  if (intent.task === "flow" || hasUnnegatedMatch(query, FLOW_QUERY)) {
+  // A negated flow mention ("no flow", "not flow") suppresses flow even when the intent
+  // resolver's broader task words fired on the same word.
+  if (
+    hasUnnegatedMatch(query, FLOW_QUERY) ||
+    (intent.task === "flow" && hasUnnegatedMatch(query, FLOW_TASK_WORDS))
+  ) {
     found.add("flow");
   }
-  if (hasUnnegatedMatch(query, RELATED_QUERY)) {
+  if (hasUnnegatedMatch(query, RELATED_EXPLICIT_QUERY)) {
     found.add("related");
   }
   if (found.size > 0 && hasUnnegatedMatch(query, BROAD_CALLER_QUERY)) {
     found.add("callers");
   }
   return EVIDENCE_INTENTS.filter((candidate) => found.has(candidate));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Distinct anchors: a combined query must name one anchor to claim completeness */
+/* -------------------------------------------------------------------------- */
+
+const ANCHOR_TOKEN_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*/g;
+const CUE_OBJECT_PATTERNS: readonly RegExp[] = [
+  /\bwho\s+(?:calls|uses|invokes)\s+(?:the\s+)?([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\bcallers?\s+of\s+(?:the\s+)?([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\btests?\s+(?:that\s+|which\s+)?(?:cover|covering|covers|exercise|verify|verifies|check|for)\s+(?:the\s+)?([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\bbreaks\s+if\b[^?\n]*?\b(?:change|rename|renaming|edit|modify|update|remove|move)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\bimpact(?:ed)?\s+(?:of|by)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\bflows?\s+through\s+([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\brelated\s+(?:context\s+)?(?:to|for)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+  /\bcontext\s+(?:of|for)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*)/gi,
+];
+const NON_ANCHOR_TOKENS: ReadonlySet<string> = new Set([
+  "the", "a", "an", "it", "its", "this", "that", "any", "all", "i", "we", "you", "change",
+]);
+
+function bareAnchor(token: string): string | undefined {
+  if (resolveIntent(token).shape === "file-path") {
+    return undefined;
+  }
+  const bare = token.split(/\.|::/).at(-1);
+  if (bare === undefined || NON_ANCHOR_TOKENS.has(bare.toLowerCase())) {
+    return undefined;
+  }
+  return bare;
+}
+
+/** A token shaped like code (qualified, snake_case, digit-bearing or camelCase), not prose. */
+function isStrongAnchorToken(token: string): boolean {
+  if (resolveIntent(token).shape === "file-path") {
+    return false;
+  }
+  return (
+    /(?:\.|::)/.test(token) ||
+    token.includes("_") ||
+    /\d/.test(token) ||
+    /[a-z][A-Z]/.test(token)
+  );
+}
+
+/**
+ * The distinct code anchors a query names, in first-mention order: strong code tokens
+ * anywhere, plus the named object of an explicit relation cue (which may be a plain
+ * lowercase identifier). Path words (`src/session.ts`) and prose name no anchor, so a
+ * one-anchor combined query mentioning its file stays one anchor.
+ */
+export function distinctCodeAnchors(
+  query: string,
+  intent: ResolvedIntent = resolveIntent(query),
+): readonly string[] {
+  if (NO_INTENT_SHAPES.has(intent.shape)) {
+    return [];
+  }
+  const anchors: string[] = [];
+  const add = (token: string): void => {
+    const bare = bareAnchor(token);
+    if (bare !== undefined && !anchors.includes(bare)) {
+      anchors.push(bare);
+    }
+  };
+  for (const token of query.match(ANCHOR_TOKEN_PATTERN) ?? []) {
+    if (isStrongAnchorToken(token)) {
+      add(token);
+    }
+  }
+  for (const pattern of CUE_OBJECT_PATTERNS) {
+    for (let match = pattern.exec(query); match !== null; match = pattern.exec(query)) {
+      const token = match[1] ?? "";
+      // A token immediately followed by `/` is a path segment (`cover src/session.ts`).
+      if (query[match.index + match[0].length] !== "/") {
+        add(token);
+      }
+    }
+  }
+  return anchors;
 }

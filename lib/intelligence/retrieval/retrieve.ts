@@ -12,7 +12,12 @@ import type {
   ExploreResult,
 } from "../../../contracts/tools.ts";
 import { explicitPathTerms, resolveIntent, structuralLookupTerms, wantsStructural, type ResolvedIntent } from "../intent/resolve.ts";
-import { evidenceGroupsForIntents, type EvidenceIntent } from "../intent/requested.ts";
+import {
+  detectEvidenceIntents,
+  distinctCodeAnchors,
+  evidenceGroupsForIntents,
+  type EvidenceIntent,
+} from "../intent/requested.ts";
 import { reciprocalRankFusion, type RankedInput } from "../ranking/rrf.ts";
 import {
   dedupeCandidates,
@@ -1108,7 +1113,6 @@ export async function retrieveExploration(
     let shown = 0;
     let snippets = 0;
     const groups: ExploreGroup[] = [];
-    let stop = false;
     for (const [groupIndex, group] of selection.groups.entries()) {
       const items: ExploreItem[] = [];
       const laterReserve = laterRequestedReserve(groupIndex);
@@ -1158,7 +1162,8 @@ export async function retrieveExploration(
           state.truncated = true;
           state.limits.push(`token-budget:${String(budgets.maxModelTokens)}`);
           if (!isReservedItem) {
-            stop = true;
+            // Skip the rest of this group, not the whole answer: later requested groups
+            // still hold reserved slots within the tokens that remain.
             break;
           }
           // A reserved slot is shown even past the token bound the earlier groups already
@@ -1185,9 +1190,6 @@ export async function retrieveExploration(
       }
       if (items.length > 0) {
         groups.push({ group: group.group, label: group.label, items });
-      }
-      if (stop) {
-        break;
       }
     }
 
@@ -1229,6 +1231,21 @@ export async function retrieveExploration(
         state.unresolved.push(
           `requested ${needing.join("+")} evidence unresolved: no ${group} evidence found within scope/coverage`,
         );
+      }
+    }
+
+    // A combined query naming more than one distinct anchor cannot claim same-anchor
+    // completeness: the evidence gathered is kept, but coverage stays partial and names
+    // the anchors so the caller splits into one query per anchor.
+    {
+      const effectiveIntents = request.requestedEvidence ?? detectEvidenceIntents(request.query, intent);
+      if (effectiveIntents.length > 1) {
+        const anchors = distinctCodeAnchors(request.query, intent);
+        if (anchors.length > 1) {
+          state.unresolved.push(
+            `multi-anchor query: requested evidence spans distinct anchors ${anchors.join(", ")}; split into one query per anchor before claiming complete same-anchor coverage`,
+          );
+        }
       }
     }
 

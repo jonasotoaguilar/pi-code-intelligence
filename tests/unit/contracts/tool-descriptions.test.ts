@@ -142,6 +142,7 @@ describe("the search multi-intent contract text", () => {
       "total 2350 (cap 2400",
       "direct edges only",
       "requested <intents> evidence unresolved",
+      "the multi-intent example below illustrates the form; it is not part of the description text",
     ]) {
       assert.ok(CONTRACT.includes(text), `the contract states: ${text}`);
     }

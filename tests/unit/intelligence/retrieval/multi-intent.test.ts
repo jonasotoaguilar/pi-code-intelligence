@@ -103,6 +103,23 @@ describe("detectEvidenceIntents: every explicit subset", () => {
     );
   });
 
+  test("verifier regressions: list-all-callers, used-to-verify tests, and negated flow", () => {
+    assert.deepEqual(detectEvidenceIntents("List all callers of refreshSession."), ["callers"]);
+    assert.deepEqual(detectEvidenceIntents("Which tests are used to verify refreshSession?"), ["tests"]);
+    assert.deepEqual(detectEvidenceIntents("Which tests cover refreshSession? No flow, please."), ["tests"]);
+    assert.deepEqual(detectEvidenceIntents("Which tests cover refreshSession? Not flow."), ["tests"]);
+    assert.deepEqual(
+      detectEvidenceIntents("how does execution flow through refreshSession and which tests cover it?"),
+      ["tests", "flow"],
+      "a real flow ask beside tests still counts",
+    );
+    assert.deepEqual(detectEvidenceIntents("everything about refreshSession"), ["related"]);
+    assert.deepEqual(
+      detectEvidenceIntents("related context for refreshSession and who calls refreshSession"),
+      ["callers", "related"],
+    );
+  });
+
   test("group mapping merges redundant caller intents once", () => {
     assert.deepEqual(evidenceGroupsForIntents(["tests"]), ["test"]);
     assert.deepEqual(evidenceGroupsForIntents(["callers"]), ["caller"]);
@@ -399,6 +416,72 @@ describe("multi-intent retrieval", () => {
     );
     assert.ok(groupsOf(result).includes("dependency"), groupsOf(result).join(","));
     assert.ok(structural.relations.some((entry) => entry.direction === "callees"));
+  });
+
+  test("a multi-anchor combined query keeps evidence but is partial and tells the caller to split by anchor", async () => {
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [definition(), testSymbol()] : []),
+      relationships: (query) => evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+    });
+    const query = "Which tests cover refreshSession and who invokes revokeToken?";
+    const result = await retrieveExploration(
+      { query, requestedEvidence: detectEvidenceIntents(query), ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    assert.ok(groupsOf(result).includes("caller"), "evidence for the answered anchor is preserved");
+    assert.equal(result.coverage.completeness, "partial");
+    const splitEntry = result.coverage.unresolved.find((entry) => entry.includes("distinct anchors"));
+    assert.ok(splitEntry, result.coverage.unresolved.join(";"));
+    assert.match(splitEntry, /split/);
+    assert.match(splitEntry, /refreshSession/);
+    assert.match(splitEntry, /revokeToken/);
+    // One-anchor control: same intents, one anchor — no split entry, no false partial from anchors.
+    const control = await run("which tests and calls cover refreshSession?", ["tests", "callers"]);
+    assert.ok(
+      !control.result.coverage.unresolved.some((entry) => entry.includes("distinct anchors")),
+      control.result.coverage.unresolved.join(";"),
+    );
+  });
+
+  test("token reservation: a non-reserved overflow skips to the reserved caller group", async () => {
+    const testAt = (line: number): Evidence => ({
+      id: `codegraph:tests/session.test.ts:t${String(line)}`,
+      kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceIdFor(fixture.root), hashes["tests/session.test.ts"] ?? "", "tests/session.test.ts", line, line, "testRefresh")],
+      name: "testRefresh",
+      symbolKind: "function",
+    });
+    const structural = fakeStructural({
+      search: (query) =>
+        evidenceResult(query.term === "refreshSession" ? [definition(), testAt(1), testAt(3), testAt(4)] : []),
+      relationships: (query) =>
+        evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+    });
+    const result = await retrieveExploration(
+      {
+        query: combined(["tests", "callers"]),
+        requestedEvidence: ["tests", "callers"],
+        ctx: contextFor(fixture.root),
+      },
+      {
+        structural,
+        textual: fakeTextual(() => evidenceResult([])),
+        now: () => 0,
+        budgets: { maxModelTokens: 32, snippetMaxItems: 0 },
+      },
+    );
+    assert.deepEqual(groupsOf(result), ["primary", "test", "caller"]);
+    assert.equal(result.coverage.estimatedTokens, 32);
+    assert.equal(result.coverage.truncated, true);
+    assert.equal(result.groups.find((group) => group.group === "test")?.items.length, 2);
+    assert.equal(result.groups.find((group) => group.group === "caller")?.items.length, 1);
+    assert.ok(
+      !result.coverage.unresolved.some((entry) => entry.startsWith("requested ")),
+      `no false requested-unresolved: ${result.coverage.unresolved.join(";")}`,
+    );
   });
 
   test("multi-anchor wording is not detected: one query, one anchor contract", async () => {

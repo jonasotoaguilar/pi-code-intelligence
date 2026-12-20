@@ -377,6 +377,19 @@ describe("search tool routing", () => {
     }
   });
 
+  test("a multi-anchor combined query stays truthful: intents labeled, split-by-anchor unresolved", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const query = "Which tests cover refreshSession and who invokes revokeToken?";
+    const outcome = await tool.execute("call-multi-anchor", { query }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=tests intents=tests\+callers\]/m);
+    assert.deepEqual((outcome["details"] as Details).intents, ["tests", "callers"]);
+    assert.match(text, /distinct anchors/, text);
+    assert.match(text, /split/, text);
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(structured.coverage.completeness, "partial");
+  });
+
   test("a single-intent query keeps the shipped header and details byte-identical", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(
@@ -395,6 +408,11 @@ describe("search tool routing", () => {
     assert.match(tool.description, /direct edges only/);
     assert.equal(tool.description.includes("One call answers one question"), false);
     assert.equal(tool.description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
+    assert.equal(
+      tool.description.includes('search({query:"which tests and calls cover refreshSession?"})'),
+      false,
+      "the contract's combined example is illustrative, not quoted from the description",
+    );
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /combined tests\+callers/);
     assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests, callers, impact, flow or related for one anchor/);

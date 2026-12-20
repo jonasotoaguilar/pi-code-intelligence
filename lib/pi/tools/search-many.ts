@@ -66,7 +66,7 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "question returns callers/impact/flow/related/tests/question evidence, a quoted literal term searches " +
   "file contents, and a path or glob lists matching files. " +
   "One query may explicitly combine evidence types for the same anchor (tests+callers, tests+impact, callers+flow) " +
-  "and returns both groups with per-type coverage; callers are direct edges only and tests are static candidates, not proof of coverage. " +
+  "and returns the requested groups within the shared budget with per-type coverage (no completeness is claimed); callers are direct edges only and tests are static candidates, not proof of coverage. " +
   "Each query returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "An unavailable provider returns `unavailable`, never an empty proof. " +
