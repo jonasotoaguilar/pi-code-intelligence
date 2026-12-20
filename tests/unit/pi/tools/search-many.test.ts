@@ -766,6 +766,19 @@ describe("search_many granularity options (T1)", () => {
     assert.match(s2.queries[0]?.message ?? "", /offset=99: no entries at this offset/);
   });
 
+  test("verifier: a text-rerouted item does not advertise structural intents", async () => {
+    const textual = fakeTextual((q) => evidenceResult([textHit("src/session.ts", 10, hashes["src/session.ts"] ?? "", q.pattern)]));
+    const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;
+    const rerouted = await tool.execute("v-intents-1", { queries: [{ query: "which tests and calls cover refreshSession?", regex: false }] }, undefined, undefined, toolContext());
+    const s = rerouted["structuredContent"] as ManyResult;
+    assert.equal(s.queries[0]?.mode, "text");
+    assert.match(textOf(rerouted), /^\[search_many 1\/1 mode=text outcome=/m, textOf(rerouted));
+    assert.doesNotMatch(textOf(rerouted), /intents=/, "effective text route suppresses detected structural intents");
+    assert.match(tool.description, /text-only option on a path-like query routes text/, "description preserves the path-route exception");
+    const structural = await tool.execute("v-intents-2", { queries: [{ query: "which tests and calls cover refreshSession?" }] }, undefined, undefined, toolContext());
+    assert.match(textOf(structural), /mode=tests intents=tests\+callers outcome=/, "structural route keeps its intents suffix");
+  });
+
   test("invalid granularity values fail the whole call before any provider", async () => {
     const textual = fakeTextual(() => evidenceResult([]));
     const tool = createSearchManyTool(deps({ textual })) as unknown as Tool;

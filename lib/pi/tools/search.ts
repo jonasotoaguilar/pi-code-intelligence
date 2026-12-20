@@ -400,7 +400,7 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text; limit/offset paginate any route (regex, ignoreCase, context, output_mode, include/exclude).",
+  "Ask search first with the question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text (path-honoured options keep the path route on path-like queries); limit/offset paginate any route.",
   "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
 ];
 
@@ -899,6 +899,8 @@ export function createSearchTool(
       scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
       scopeRoot = guarded.realPath;
     }
+    const scopeIsFile =
+      scopeRoot !== undefined && (await stat(scopeRoot).catch(() => undefined))?.isFile() === true;
 
     // Include/exclude patterns are validated against the authorized roots before anything runs:
     // a pattern whose literal prefix escapes (including through a symlink) is refused by name.
@@ -982,25 +984,109 @@ export function createSearchTool(
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 
     /**
-     * Generic `limit`/`offset` pagination for a structural fallback body (T3): host grep/find
-     * lines are the entries (bracketed footer lines are not), sliced in host order. With no
-     * pagination option present the body is returned byte-identical.
+     * Generic `limit`/`offset` pagination for a structural fallback body (T3): the host body is
+     * parsed structurally — grep match lines (`path:line:text`), context lines
+     * (`path-line-text`), `--` group separators and the host's own bracketed limit/truncation
+     * notices — never by a leading-character guess, so a bracket-leading filename such as
+     * `[entry].ts` is an entry, not a footer. Scoped rows regain their workspace prefix (the
+     * host answered relative to the scope root). A capped/truncated host body proves no exact
+     * total: an offset beyond the delivered entries surfaces the host cap footer plus an
+     * unresolved notice instead of a false past-end claim. With no pagination option present
+     * the body is returned byte-identical.
      */
-    const paginateFallbackBody = (body: string, unit: "matches" | "files"): { readonly body: string; readonly pastEndTotal?: number } => {
+    const paginateFallbackBody = (
+      body: string,
+      unit: "matches" | "files",
+    ): { readonly body: string; readonly pastEndTotal?: number } => {
       if (params.limit === undefined && params.offset === undefined) return { body };
       if (body === "" || /^(?:no matches|no files)/i.test(body)) {
         return offset > 0 ? { body, pastEndTotal: 0 } : { body };
       }
-      const lines = body.split("\n");
-      const entries = lines.filter((line) => !line.startsWith("["));
-      const footers = lines.filter((line) => line.startsWith("["));
-      const total = entries.length;
-      if (offset > 0 && offset >= total) return { body, pastEndTotal: total };
-      const windowed = entries.slice(offset, params.limit === undefined ? undefined : offset + params.limit);
+      const isHostNotice = (line: string): boolean =>
+        /^\[.*\]$/.test(line) && (/limit reached/.test(line) || line.startsWith("[Some lines truncated"));
+      const isCapNotice = (line: string): boolean =>
+        /^\[(?:\d+ (?:matches|results|entries) limit reached|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached)/.test(line);
+      const basename = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+      const scopedPathOf = (p: string): string => {
+        if (scopePath === undefined) return p;
+        if (p === scopePath || p.startsWith(`${scopePath}/`)) return p;
+        if (scopeIsFile) return p === basename(scopePath) ? scopePath : `${scopePath}/${p}`;
+        return `${scopePath}/${p}`;
+      };
+      const footers: string[] = [];
+      let capped = false;
+      let sawSeparator = false;
+      const groups: string[][] = [];
+      if (unit === "matches") {
+        const matchLine = /^(.+?):(\d+):(.*)$/;
+        const contextLine = /^(.+?)-(\d+)-(.*)$/;
+        let current: string[] | undefined;
+        let leadContext: string[] = [];
+        for (const line of body.split("\n")) {
+          if (line === "") continue;
+          if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
+          if (line === "--") {
+            sawSeparator = true;
+            if (current !== undefined) { groups.push(current); current = undefined; }
+            leadContext = [];
+            continue;
+          }
+          const match = matchLine.exec(line);
+          const context = match === null ? contextLine.exec(line) : null;
+          const parsed = match ?? context;
+          if (parsed === null) {
+            // Unrecognised host line: keep it with the group it trails rather than counting it.
+            if (current !== undefined) current.push(line); else leadContext.push(line);
+            continue;
+          }
+          const rendered = `${scopedPathOf(parsed[1]!)}${match === null ? "-" : ":"}${parsed[2]!}${match === null ? "-" : ":"}${parsed[3]!}`;
+          if (match !== null) {
+            if (current !== undefined) groups.push(current);
+            current = [...leadContext, rendered];
+            leadContext = [];
+          } else if (current !== undefined) {
+            current.push(rendered);
+          } else {
+            leadContext.push(rendered);
+          }
+        }
+        if (current !== undefined) groups.push(current);
+        else if (leadContext.length > 0 && groups.length === 0) groups.push(leadContext);
+      } else {
+        for (const line of body.split("\n")) {
+          if (line === "") continue;
+          if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
+          groups.push([scopedPathOf(line)]);
+        }
+      }
+      const total = groups.length;
+      if (offset > 0 && offset >= total) {
+        if (capped) {
+          return {
+            body: [
+              ...footers,
+              `[search: offset=${String(offset)} lies beyond the ${String(total)} ${unit} delivered by the capped host fallback; the exact total is unresolved]`,
+            ].join("\n"),
+          };
+        }
+        return { body, pastEndTotal: total };
+      }
+      const windowed = groups.slice(offset, params.limit === undefined ? undefined : offset + params.limit);
       const omitted = total - offset - windowed.length;
-      const limitFooter =
-        omitted > 0 && params.limit !== undefined ? [`[search: limit=${String(params.limit)} reached; ${String(omitted)} more ${unit} omitted]`] : [];
-      return { body: [...windowed, ...footers, ...limitFooter].join("\n") };
+      const windowedLines: string[] = [];
+      windowed.forEach((group, i) => {
+        if (i > 0 && sawSeparator) windowedLines.push("--");
+        windowedLines.push(...group);
+      });
+      const extraFooters: string[] = [];
+      if (params.limit !== undefined && omitted > 0) {
+        extraFooters.push(
+          capped
+            ? `[search: limit=${String(params.limit)} reached; more ${unit} omitted (host fallback capped)]`
+            : `[search: limit=${String(params.limit)} reached; ${String(omitted)} more ${unit} omitted]`,
+        );
+      }
+      return { body: [...windowedLines, ...footers, ...extraFooters].join("\n") };
     };
 
     const hasGranularity = presentGranularityFields(params).length > 0;
@@ -1173,7 +1259,7 @@ export function createSearchTool(
     /**
      * The granularity path route: a bounded typed walk of the validated anchor (symlinks and
      * `.git`/`node_modules` never descended), never host find/ls display text. Candidates are
-     * anchor-relative file paths (plain directory: its immediate entries), filtered by
+     * workspace-relative file paths (plain directory: its immediate entries), filtered by
      * include/exclude on their workspace-relative spelling, sorted, deduped and capped.
      */
     const walkerPathOutcome = async (patternIn: string): Promise<SearchOutcome> => {
@@ -1206,7 +1292,7 @@ export function createSearchTool(
         if (outputMode === "count") return { text: `${scopedHeader}\ncount: ${String(filtered.length)}${footer}`, details: { mode } };
         return { text: `${scopedHeader}\n${windowed.map((c) => c.display).join("\n")}${footer}`, details: { mode } };
       };
-      const toCandidate = (abs: string): Candidate => ({ abs, display: relative(anchor, abs).split("\\").join("/") });
+      const toCandidate = (abs: string): Candidate => ({ abs, display: relative(workspace.root, abs).split("\\").join("/") });
       if (!GLOB_CHARS.test(patternIn)) {
         const target = patternIn === "." ? anchor : join(anchor, patternIn);
         const workspaceRelative = relative(workspace.root, target).split("\\").join("/");
@@ -1242,7 +1328,7 @@ export function createSearchTool(
           }
           if (!entry.isFile()) continue;
           const anchorRelative = relative(anchor, abs).split("\\").join("/");
-          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: anchorRelative });
+          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: relative(workspace.root, abs).split("\\").join("/") });
         }
       }
       return finish(matches, walkTruncated);

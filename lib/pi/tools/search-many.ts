@@ -76,7 +76,7 @@ export const SEARCH_MANY_TOOL_DESCRIPTION =
   "Each query returns typed hits with ranges and " +
   "per-query coverage; snippets are omitted, so call `read` for needed lines. " +
   "An unavailable provider returns `unavailable`, never an empty proof. " +
-  "Per-query text controls select text search on any query and limit/offset paginate any route; context and output_mode are not supported here (named per-query error). " +
+  "Per-query text controls select text search (a text-only option on a path-like query routes text; path-honoured options keep the path route) and limit/offset paginate any route; context and output_mode are not supported here (named per-query error). " +
   "Example in a Codemode script: `search_many({queries:[{query:\"refreshSession\"},{query:\"who calls refreshSession?\",scope:\"src\"},{query:\"src/**/*.ts\"}]})`.";
 
 export const SEARCH_MANY_PROMPT_SNIPPET =
@@ -770,8 +770,11 @@ export function createSearchManyTool(
       const abortSignal = signal ?? toolContext?.signal;
       // One authorization snapshot for the whole batch, before workspace resolution or any provider.
       const plan = resolveSearchPlan(deps);
-      const modes = queries.map((q) => resolveEffectiveSearchMode(resolveAutoMode(q.query), q as unknown as Record<string, unknown>));
-      const intentsList = queries.map((q) => detectEvidenceIntents(q.query, resolveIntent(q.query)));
+      const autoModes = queries.map((q) => resolveAutoMode(q.query));
+      const modes = queries.map((q, i) => resolveEffectiveSearchMode(autoModes[i] ?? resolveAutoMode(q.query), q as unknown as Record<string, unknown>));
+      // Exactly as direct search: an item rerouted away from its auto mode advertises no
+      // structural intents, even though the raw query phrasing detected some.
+      const intentsList = queries.map((q, i) => (modes[i] !== undefined && modes[i] === autoModes[i] ? detectEvidenceIntents(q.query, resolveIntent(q.query)) : []));
       const intentsSuffix = (index: number): string => {
         const intents = intentsList[index] ?? [];
         return intents.length > 1 ? ` intents=${intents.join("+")}` : "";

@@ -1322,5 +1322,73 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(tool.description, /grep -rl/);
     assert.match(tool.description, /grep -c/);
     assert.match(tool.description, /include/);
+    assert.match((tool.promptGuidelines ?? []).join("\n"), /path-honoured options keep the path route/, "guideline preserves the path-route exception");
+  });
+
+  test("verifier: scoped structural fallback paginates bracket-leading filenames and keeps the scope prefix", async () => {
+    await fixture.write("packages/core/[entry].ts", "export const entryNeedle = 'refreshSessionEntry';\n");
+    await fixture.write("packages/core/z.ts", "export const zNeedle = 'refreshSessionZed';\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const base = { query: "refreshSession", scope: "packages/core" };
+    const page1 = await tool.execute("v-fb-1", { ...base, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(page1["isError"], undefined, textOf(page1));
+    const rows1 = textOf(page1).split("\n").filter((l) => !l.startsWith("[search") && /:\d+: /.test(l));
+    assert.equal(rows1.length, 1, `limit:1 returns exactly one fallback row:\n${textOf(page1)}`);
+    assert.match(rows1[0] ?? "", /^packages\/core\//, "scoped fallback row keeps the workspace prefix");
+    // Host traversal order across files is not promised, so cross-page disjointness is not
+    // asserted; a wide page proves both bracket-leading and plain rows survive with prefix.
+    const wide = await tool.execute("v-fb-2", { ...base, limit: 10 }, undefined, undefined, toolContext(fixture.root));
+    const wideRows = textOf(wide).split("\n").filter((l) => !l.startsWith("[search") && /:\d+: /.test(l));
+    assert.equal(wideRows.length, 2, textOf(wide));
+    assert.deepEqual(new Set(wideRows.map((l) => l.split(":")[0])), new Set(["packages/core/[entry].ts", "packages/core/z.ts"]));
+    const past = await tool.execute("v-fb-3", { ...base, offset: 2, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=2 is past the end \(2 matches\); no entries at this offset/, textOf(past));
+    const omitted = await tool.execute("v-fb-4", base, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(omitted), /^\[entry\]\.ts:\d+:/m, "omitted options keep the shipped host baseline byte-identical");
+    assert.match(textOf(omitted), /^z\.ts:\d+:/m);
+  });
+
+  test("verifier: capped structural fallback never claims an exact past-end offset", async () => {
+    await fixture.write("packages/cap/many.txt", Array.from({ length: 105 }, (_, i) => `refreshSession cap line ${String(i + 1)}`).join("\n") + "\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const base = { query: "refreshSession", scope: "packages/cap" };
+    const beyond = await tool.execute("v-cap-1", { ...base, offset: 104, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(beyond["isError"], undefined, textOf(beyond));
+    assert.doesNotMatch(textOf(beyond), /offset=104 is past the end/, "a capped host fallback cannot prove the exact total");
+    assert.match(textOf(beyond), /100 matches limit reached/, "the host cap footer is surfaced");
+    assert.match(textOf(beyond), /unresolved/, textOf(beyond));
+    const first = await tool.execute("v-cap-2", { ...base, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const matchRows = textOf(first).split("\n").filter((l) => /^packages\/cap\/many\.txt:\d+:/.test(l));
+    assert.equal(matchRows.length, 1, textOf(first));
+    assert.match(textOf(first), /100 matches limit reached/, "cap footer survives a within-window page");
+    const line100 = await tool.execute("v-cap-3", { ...base, offset: 99, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(line100), /packages\/cap\/many\.txt:100: refreshSession cap line 100/);
+  });
+
+  test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(filtered["isError"], undefined, textOf(filtered));
+    assert.match(textOf(filtered), /^packages\/core\/\[entry\]\.ts$/m, "option route keeps the workspace prefix");
+    assert.doesNotMatch(textOf(filtered), /^\[entry\]\.ts$/m);
+    assert.doesNotMatch(textOf(filtered), /z\.ts/);
+    const counted = await tool.execute("v-walk-2", { query: "*.ts", scope: "packages/core", output_mode: "count", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(counted), /count: 1$/m, textOf(counted));
+    const page2 = await tool.execute("v-walk-3", { query: "*.ts", scope: "packages/core", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(page2), /^packages\/core\/z\.ts$/m, textOf(page2));
+    assert.doesNotMatch(textOf(page2), /^z\.ts$/m);
+    const omitted = await tool.execute("v-walk-4", { query: "*.ts", scope: "packages/core" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(omitted), /^\[entry\]\.ts$/m, "omitted options keep the shipped scoped host baseline");
+    assert.match(textOf(omitted), /^z\.ts$/m);
   });
 });
