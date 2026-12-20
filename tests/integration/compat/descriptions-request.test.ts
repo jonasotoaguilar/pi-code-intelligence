@@ -34,6 +34,7 @@ import {
   BASH_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
+  WRITE_DESCRIPTION_LINE,
 } from "../../../contracts/tools.ts";
 import { TOOL_DESCRIPTION_CARRIER } from "../../../lib/pi/prompts/descriptions.ts";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -57,8 +58,8 @@ import { LOADOUT_NEIGHBOR_EXTENSION } from "../visibility/support.ts";
 const PACKAGE_EXTENSION = fileURLToPath(new URL("../../../extensions/index.ts", import.meta.url));
 const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts", import.meta.url));
 
-/** The native tools this seam addresses, plus every tool the three lines name. */
-const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "search"] as const;
+/** The native tools this seam addresses, plus every tool the four lines name. */
+const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "write", "search"] as const;
 
 /** The same surface with the loadout carrier admitted, which is what lets the hook run at all. */
 const SURFACE_WITH_CARRIER = [...SURFACE, TOOL_DESCRIPTION_CARRIER].join(", ");
@@ -171,6 +172,7 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
       ["bash", BASH_DESCRIPTION_LINE],
       ["find", FIND_DESCRIPTION_LINE],
       ["ls", LS_DESCRIPTION_LINE],
+      ["write", WRITE_DESCRIPTION_LINE],
     ] as const) {
       const host_ = native.find((tool) => tool.name === name);
       const shipped = named(request, name);
@@ -190,6 +192,7 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
 
     // The tools this seam does not address keep the host's own words, byte for byte.
     for (const name of ["read", "grep", "edit", "search"]) {
+      assert.ok(named(request, name), `${name} is declared`);
       assert.equal(named(request, name)?.description, native.find((tool) => tool.name === name)?.description);
     }
 
@@ -290,7 +293,8 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
   }
   // The configuration most installs run once replacement mode is on: `read`, `grep`, `edit` and
   // `bash` are declared because this package owns them, so one of them carries the hook and the
-  // host's tool selection needs no name of ours at all. `--tools` is exactly the six native names.
+  // host's tool selection needs no name of ours at all. `--tools` names the host's declared set,
+  // including native `write` whose line this seam adds.
   const owned = { integration: { mode: "replacement", replaceTools: ["read", "grep", "edit", "bash"] } };
   const settled = { GENTLE_PI_QUIET_TOOLS: "0" };
 
@@ -321,7 +325,7 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
     assert.deepEqual(
       declarations(request).map((tool) => tool.name),
       [...SURFACE],
-      "the request declares exactly the six native names",
+      "the request declares exactly the seven native names",
     );
 
     // The two declarations only this seam can still change gained their line.

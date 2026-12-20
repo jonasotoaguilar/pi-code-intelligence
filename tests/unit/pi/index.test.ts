@@ -1532,17 +1532,17 @@ describe("extension wiring", () => {
     assert.equal(host.handlers.get("agent_start"), undefined, "no agent_start handler at factory load");
     assert.equal(host.handlers.get("tool_result")?.length, 3, "no verification observer at factory load");
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    // The guidance turn reset plus the verification nudge's own reset; prompts still off.
-    assert.equal(host.handlers.get("before_agent_start")?.length, 2);
-    // The verification observer joins the three load-time tool_result handlers, lazily.
-    assert.equal(host.handlers.get("tool_result")?.length, 4);
-    assert.equal(host.handlers.get("turn_end")?.length, 1, "one verification nudge boundary handler");
-    assert.equal(host.handlers.get("agent_start")?.length, 1, "one verification episode reset");
+    // The guidance turn reset plus the verification and retry nudges' own resets; prompts still off.
+    assert.equal(host.handlers.get("before_agent_start")?.length, 3);
+    // The verification and retry observers join the three load-time tool_result handlers, lazily.
+    assert.equal(host.handlers.get("tool_result")?.length, 5);
+    assert.equal(host.handlers.get("turn_end")?.length, 2, "one boundary handler per nudge");
+    assert.equal(host.handlers.get("agent_start")?.length, 2, "one episode reset per nudge");
     assert.equal(host.handlers.get("session_start")?.length, 2, "the composition handler resets state and is the only new step");
     await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(host.handlers.get("before_agent_start")?.length, 2, "a reload registers no second handler");
-    assert.equal(host.handlers.get("tool_result")?.length, 4);
-    assert.equal(host.handlers.get("turn_end")?.length, 1);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 3, "a reload registers no second handler");
+    assert.equal(host.handlers.get("tool_result")?.length, 5);
+    assert.equal(host.handlers.get("turn_end")?.length, 2);
     assert.equal(host.handlers.get("session_start")?.length, 2);
   });
 
@@ -1678,6 +1678,102 @@ describe("extension wiring", () => {
       ),
       undefined,
     );
+  });
+
+  test("with augmentation on three identical bash failures earn one hidden retry continuation, once", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const failing = (id: string) => ({
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: id,
+      input: { command: "make frobnicate" },
+      content: [{ type: "text", text: "boom\n" }],
+      isError: true,
+      structuredContent: { output: "boom\n", truncated: false, exit_code: 1 },
+    });
+    for (const id of ["retry-1", "retry-2", "retry-3"]) {
+      assert.equal(await emit(host, "tool_result", failing(id), ctx), undefined, "tool results stay untouched");
+    }
+    const turnEnd = {
+      type: "turn_end",
+      turnIndex: 1,
+      outcome: "completed",
+      toolResults: [] as unknown[],
+      entries: [] as unknown[],
+      continue: false,
+      message: { role: "assistant" },
+      messageEntryId: "entry-1",
+      toolResultEntryIds: [],
+      context: {},
+    };
+    const handlers = host.handlers.get("turn_end") ?? [];
+    const results: Array<{ entries: Array<Record<string, unknown>>; continue?: boolean }> = [];
+    for (const handler of handlers) {
+      const value = (await handler(turnEnd as never, ctx as never)) as
+        | { entries: Array<Record<string, unknown>>; continue?: boolean }
+        | undefined;
+      if (value !== undefined) results.push(value);
+    }
+    assert.equal(results.length, 1, "exactly one boundary handler proposes");
+    const result = results[0] as { entries: Array<Record<string, unknown>>; continue?: boolean };
+    assert.equal(result.continue, true);
+    assert.equal(result.entries.length, 1);
+    assert.equal(result.entries[0]?.["type"], "custom_message");
+    assert.equal(result.entries[0]?.["display"], false);
+    assert.equal(result.entries[0]?.["customType"], "pi-code-intelligence-retry-nudge");
+    assert.equal(String(result.entries[0]?.["content"]).includes("make frobnicate"), false, "the command is never quoted");
+    // No second delivery for the same episode from any boundary handler.
+    for (const handler of handlers) {
+      assert.equal(await handler(turnEnd as never, ctx as never), undefined);
+    }
+  });
+
+  test("session compact and shutdown reset a pending retry episode", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const failing = (id: string) => ({
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: id,
+      input: { command: "make frobnicate" },
+      content: [{ type: "text", text: "boom\n" }],
+      isError: true,
+      structuredContent: { output: "boom\n", truncated: false, exit_code: 1 },
+    });
+    const turnEnd = () => ({
+      type: "turn_end",
+      turnIndex: 1,
+      outcome: "completed",
+      toolResults: [],
+      entries: [],
+      continue: false,
+      message: { role: "assistant" },
+      messageEntryId: "entry-1",
+      toolResultEntryIds: [],
+      context: {},
+    });
+    const retryResult = async () => {
+      for (const handler of host.handlers.get("turn_end") ?? []) {
+        const value = (await handler(turnEnd() as never, ctx as never)) as
+          | { entries: Array<Record<string, unknown>> }
+          | undefined;
+        if (value?.entries.some((entry) => entry["customType"] === "pi-code-intelligence-retry-nudge")) return value;
+      }
+      return undefined;
+    };
+    await emit(host, "tool_result", failing("c-1"), ctx);
+    await emit(host, "tool_result", failing("c-2"), ctx);
+    await emit(host, "tool_result", failing("c-3"), ctx);
+    await emit(host, "session_compact", { type: "session_compact" }, ctx);
+    assert.equal(await retryResult(), undefined, "compact cleared the armed streak");
+    await emit(host, "tool_result", failing("s-1"), ctx);
+    await emit(host, "tool_result", failing("s-2"), ctx);
+    await emit(host, "tool_result", failing("s-3"), ctx);
+    await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+    assert.equal(await retryResult(), undefined, "shutdown cleared the armed streak");
   });
 
   test("with prompts enabled the hook is registered once and appends one namespaced section", async () => {

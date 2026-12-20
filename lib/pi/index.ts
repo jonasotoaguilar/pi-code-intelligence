@@ -54,6 +54,7 @@ import {
   registerWriteAutoTestHook,
 } from "./hooks/auto-test.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
+import { createRetryNudgeState, registerRetryNudgeHook } from "./hooks/retry-nudge.ts";
 import { createVerificationNudgeState, registerVerificationNudgeHook } from "./hooks/verification-nudge.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
@@ -742,6 +743,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // T2: the bounded verification nudge's episode state. Pure data until the augmentation
   // arm enables its handlers at session start; resetting it registers nothing.
   const verificationNudge = createVerificationNudgeState();
+  // T1 (adaptive-retry-guidance): the retry-loop episode state, same arm and same lazy moment.
+  const retryNudge = createRetryNudgeState();
   const autoTestController = createAutoTestController({
     enabled: () => box.state.config.features.autoTest === true,
     trusted: () => box.state.loaded?.projectTrusted === true,
@@ -1044,6 +1047,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
   let verificationNudgeRegistered = false;
+  let retryNudgeRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
   let bashResult: BashResultRegistration | undefined;
@@ -1137,6 +1141,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_compact", () => {
     deliveredFunctions.clearAll();
     readSnapshots.clearAll();
+    retryNudge.reset();
   });
 
   // A pending rewrite plan belongs to the transcript position that issued it: navigating the
@@ -1149,6 +1154,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     serialized(async () => {
       bashResult?.resetGuidance();
       verificationNudge.reset();
+      retryNudge.reset();
       deliveredFunctions.clearAll();
       readSnapshots.clearAll();
       rewriteTool.clearPendingPlan();
@@ -1282,9 +1288,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       if (box.state.config.features.augmentation === true) {
         bashResult?.enableTurnReset();
       }
-      // T2: the verification nudge belongs to the same arm and the same lazy moment: one
+      // T1/T2: the retry nudge belongs to the same arm and the same lazy moment: one
       // registration here, after session start, and none at factory load or with the arm off.
       // The handlers read the flag live, so a reload that turns the arm off leaves them inert.
+      if (box.state.config.features.augmentation === true && !retryNudgeRegistered) {
+        retryNudgeRegistered = registerRetryNudgeHook(pi, retryNudge, () =>
+          box.state.config.features.augmentation === true,
+        ).registered;
+      }
       if (box.state.config.features.augmentation === true && !verificationNudgeRegistered) {
         verificationNudgeRegistered = registerVerificationNudgeHook(pi, verificationNudge, () =>
           box.state.config.features.augmentation === true,
@@ -1316,6 +1327,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     serialized(async () => {
       readSnapshots.clearAll();
       rewriteTool.clearPendingPlan();
+      retryNudge.reset();
       await releaseSession(box);
     }),
   );
