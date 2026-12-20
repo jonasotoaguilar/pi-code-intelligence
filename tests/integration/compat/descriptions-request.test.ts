@@ -34,6 +34,7 @@ import {
   BASH_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
+  WRITE_DESCRIPTION_LINE,
 } from "../../../contracts/tools.ts";
 import { TOOL_DESCRIPTION_CARRIER } from "../../../lib/pi/prompts/descriptions.ts";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -57,8 +58,8 @@ import { LOADOUT_NEIGHBOR_EXTENSION } from "../visibility/support.ts";
 const PACKAGE_EXTENSION = fileURLToPath(new URL("../../../extensions/index.ts", import.meta.url));
 const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts", import.meta.url));
 
-/** The native tools this seam addresses, plus every tool the three lines name. */
-const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "search"] as const;
+/** The native tools this seam addresses, plus every tool the four lines name. */
+const SURFACE = ["read", "grep", "edit", "bash", "find", "ls", "write", "search"] as const;
 
 /** The same surface with the loadout carrier admitted, which is what lets the hook run at all. */
 const SURFACE_WITH_CARRIER = [...SURFACE, TOOL_DESCRIPTION_CARRIER].join(", ");
@@ -171,6 +172,7 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
       ["bash", BASH_DESCRIPTION_LINE],
       ["find", FIND_DESCRIPTION_LINE],
       ["ls", LS_DESCRIPTION_LINE],
+      ["write", WRITE_DESCRIPTION_LINE],
     ] as const) {
       const host_ = native.find((tool) => tool.name === name);
       const shipped = named(request, name);
@@ -190,6 +192,7 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
 
     // The tools this seam does not address keep the host's own words, byte for byte.
     for (const name of ["read", "grep", "edit", "search"]) {
+      assert.ok(named(request, name), `${name} is declared`);
       assert.equal(named(request, name)?.description, native.find((tool) => tool.name === name)?.description);
     }
 
@@ -237,6 +240,49 @@ test("another loadout hook hiding codemode does not leave guidance for it on edi
     assert.ok(control, `${name} is declared in the control`);
     assert.deepEqual(named(hidden, name), control, `${name} must not advertise hidden codemode`);
   }
+});
+
+test("a neighbor hook hiding edit leaves the tool-free write line valid and naming no unavailable tool", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  // Risk 3 regression: every loadout hook runs against the same pre-hide snapshot, so this
+  // seam cannot react to another hook's `hiddenDeclarations`. The write line therefore names
+  // no tool at all; hiding `edit` must leave it valid, present once, and unchanged.
+  const tools = `read,edit,write,${META_TOOL_NAME},${TOOL_DESCRIPTION_CARRIER}`;
+  async function capture(hide?: string): Promise<ProbeRecord> {
+    const { session } = await open({
+      config: augmentation(true),
+      tools,
+      neighbors: [LOADOUT_NEIGHBOR_EXTENSION],
+      env: { GENTLE_PI_QUIET_TOOLS: "0", [META_HIDE_ENV]: hide },
+    });
+    try {
+      await session.prompt("say done");
+      return firstRequest(session);
+    } finally {
+      await session.close();
+    }
+  }
+  const control = await capture();
+  const hidden = await capture("edit");
+  assert.ok(named(control, "edit"), "control declares edit");
+  assert.equal(named(hidden, "edit"), undefined, "the neighbor hide omits edit from the provider request");
+  const writeControl = named(control, "write");
+  const writeHidden = named(hidden, "write");
+  assert.ok(writeControl, "control declares write");
+  assert.ok(writeHidden, "hidden case still declares write");
+  assert.equal(writeHidden.description, writeControl.description, "write's declaration is unchanged by the neighbor hide");
+  assert.ok(writeControl.description.endsWith(WRITE_DESCRIPTION_LINE), "write carries its line in the control");
+  assert.equal(writeHidden.description.split(WRITE_DESCRIPTION_LINE).length - 1, 1, "the line appears exactly once");
+  assert.doesNotMatch(WRITE_DESCRIPTION_LINE, /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i, "the line names no other tool");
+  assert.doesNotMatch(writeHidden.description, /use edit\b/i, "no guidance for the hidden tool remains");
+  assert.doesNotMatch(
+    writeHidden.description,
+    /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i,
+    "the whole write declaration mentions no unavailable tool",
+  );
 });
 
 test("with the arm off and the carrier admitted, the first request is byte-identical to the host's: no owned tool here", async (t) => {
@@ -290,7 +336,8 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
   }
   // The configuration most installs run once replacement mode is on: `read`, `grep`, `edit` and
   // `bash` are declared because this package owns them, so one of them carries the hook and the
-  // host's tool selection needs no name of ours at all. `--tools` is exactly the six native names.
+  // host's tool selection needs no name of ours at all. `--tools` names the host's declared set,
+  // including native `write` whose line this seam adds.
   const owned = { integration: { mode: "replacement", replaceTools: ["read", "grep", "edit", "bash"] } };
   const settled = { GENTLE_PI_QUIET_TOOLS: "0" };
 
@@ -321,8 +368,16 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
     assert.deepEqual(
       declarations(request).map((tool) => tool.name),
       [...SURFACE],
-      "the request declares exactly the six native names",
+      "the request declares exactly the seven native names",
     );
+
+    // Native `write` (not owned here) gains exactly its tool-free line over its arm-off declaration.
+    const offWrite = offDeclarations.find((tool) => tool.name === "write");
+    assert.ok(offWrite, "the arm-off request declares write");
+    assert.deepEqual(named(request, "write"), {
+      ...offWrite,
+      description: `${offWrite.description} ${WRITE_DESCRIPTION_LINE}`,
+    });
 
     // The two declarations only this seam can still change gained their line.
     assert.equal(

@@ -8,6 +8,7 @@ import {
   BASH_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
+  WRITE_DESCRIPTION_LINE,
 } from "../../../../contracts/tools.ts";
 import { registerCodeIntelligence } from "../../../../lib/pi/index.ts";
 import { BASH_PURPOSE_CLAUSE } from "../../../../lib/pi/tools/bash.ts";
@@ -45,6 +46,7 @@ const HOST_READ = "Read the contents of a file. Supports text files and images."
 const HOST_GREP = "Search file contents for a pattern. Returns matching lines with file paths.";
 const HOST_EDIT = "Edit a single file using exact text replacement.";
 const HOST_SEARCH = "Search the workspace with one query.";
+const HOST_WRITE = "Write a file to disk.";
 
 function hostDeclarations(): Declaration[] {
   return [
@@ -55,6 +57,7 @@ function hostDeclarations(): Declaration[] {
     { name: "grep", description: HOST_GREP },
     { name: "find", description: HOST_FIND },
     { name: "ls", description: HOST_LS },
+    { name: "write", description: HOST_WRITE },
   ];
 }
 
@@ -122,6 +125,25 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   const ls = described.find((tool) => tool.name === "ls");
   assert.equal(find?.description, `${HOST_FIND} ${FIND_DESCRIPTION_LINE}`);
   assert.equal(ls?.description, `${HOST_LS} ${LS_DESCRIPTION_LINE}`);
+  const write = described.find((tool) => tool.name === "write");
+  assert.equal(write?.description, `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`, "write gains exactly its one line");
+});
+
+test("without edit declared the tool-free write line still appears, and a write already carrying it is untouched", () => {
+  const seam = carrier({ enabled: true });
+  const withoutEdit = hostDeclarations().filter((tool) => tool.name !== "edit");
+  const changes = seam.changes(withoutEdit);
+  assert.equal(
+    changes.descriptions?.["write"],
+    `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`,
+    "the line names no tool, so no edit means no withholding",
+  );
+  const withoutWrite = hostDeclarations().filter((tool) => tool.name !== "write");
+  assert.equal(seam.changes(withoutWrite).descriptions?.["write"], undefined, "withheld only when write itself is absent");
+  const already = hostDeclarations().map((tool) =>
+    tool.name === "write" ? { ...tool, description: `${tool.description} ${WRITE_DESCRIPTION_LINE}` } : tool,
+  );
+  assert.equal(seam.changes(already).descriptions?.["write"], undefined, "idempotent: the line is not appended twice");
 });
 
 test("the seam appends its line after an owned bash purpose clause and leaves it alone with the arm off", () => {
@@ -242,6 +264,7 @@ test("an owned tool carries the hook and hides nothing: it is a real declaration
   assert.equal(described.find((tool) => tool.name === "find")?.description, `${HOST_FIND} ${FIND_DESCRIPTION_LINE}`);
   assert.equal(described.find((tool) => tool.name === "ls")?.description, `${HOST_LS} ${LS_DESCRIPTION_LINE}`);
   assert.equal(described.find((tool) => tool.name === "bash")?.description, `${HOST_BASH} ${BASH_DESCRIPTION_LINE}`);
+  assert.equal(described.find((tool) => tool.name === "write")?.description, `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`, "the owned carrier also carries write's line");
 
   // Everything the owned definition already was survives the wrap: name, words, schema, execution.
   const source = ownedDefinition("read");

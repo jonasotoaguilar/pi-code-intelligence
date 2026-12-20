@@ -9,6 +9,7 @@ import {
   LOADOUT_DESCRIPTION_MAX_ADDED_BYTES,
   LOADOUT_DESCRIPTION_NEIGHBORS,
   LS_DESCRIPTION_LINE,
+  WRITE_DESCRIPTION_LINE,
   loadoutDescriptionChanges,
 } from "../../../contracts/tools.ts";
 
@@ -25,7 +26,7 @@ const CONTRACT = readFileSync(new URL("../../../contracts/TOOL_CONTRACTS.md", im
 
 /** The section the three lines live in, so an assertion cannot be satisfied by another tool's text. */
 function descriptionSection(): string {
-  const start = CONTRACT.indexOf("### The loadout seam's three lines");
+  const start = CONTRACT.indexOf("### The loadout seam's four lines");
   const end = CONTRACT.indexOf("### write, find, ls\n");
   assert.ok(start !== -1 && end > start, "the contract carries the loadout description section");
   return CONTRACT.slice(start, end);
@@ -37,8 +38,8 @@ function hostDeclaration(name: string): { name: string; description: string } {
 }
 
 describe("the loadout description text", () => {
-  test("exactly one line per tool, and only the three tools that stay native", () => {
-    assert.deepEqual(Object.keys(LOADOUT_DESCRIPTION_LINES).sort(), ["bash", "find", "ls"]);
+  test("exactly one line per tool, and only the four tools that stay native", () => {
+    assert.deepEqual(Object.keys(LOADOUT_DESCRIPTION_LINES).sort(), ["bash", "find", "ls", "write"]);
     for (const [name, line] of Object.entries(LOADOUT_DESCRIPTION_LINES)) {
       assert.equal(line, line.trim(), `${name}: no surrounding whitespace`);
       assert.ok(!line.includes("\n"), `${name}: one line, not a paragraph`);
@@ -70,7 +71,25 @@ describe("the loadout description text", () => {
     }
   });
 
-  test("the three lines stay inside the stated byte budget", () => {
+  test("the write line is the exact bounded guidance and stays inside the budget", () => {
+    assert.equal(
+      WRITE_DESCRIPTION_LINE,
+      "Use write only to create a new file or replace the whole file.",
+    );
+    assert.equal(LOADOUT_DESCRIPTION_LINES["write"], WRITE_DESCRIPTION_LINE);
+    const addedBytes = Buffer.byteLength(` ${WRITE_DESCRIPTION_LINE}`, "utf8");
+    assert.equal(addedBytes, 63, "one joining space plus the line");
+    assert.ok(addedBytes <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "the write line alone fits the total budget");
+  });
+
+  test("the write line names no other tool, so a neighbor hide can never strand it", () => {
+    for (const tool of ["read", "grep", "edit", "bash", "find", "ls", "search", "explore", "recall"]) {
+      assert.ok(!new RegExp(`\\b${tool}\\b`, "i").test(WRITE_DESCRIPTION_LINE), `no other tool is named: ${tool}`);
+    }
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["write"] ?? [])], [], "write waits for no neighbor");
+  });
+
+  test("the four lines stay inside the stated byte budget", () => {
     const added = Object.values(LOADOUT_DESCRIPTION_LINES).reduce(
       (total, line) => total + Buffer.byteLength(` ${line}`),
       0,
@@ -79,7 +98,7 @@ describe("the loadout description text", () => {
       added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES,
       `${String(added)} bytes added, budget is ${String(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES)}`,
     );
-    assert.ok(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES <= 512, "three lines, not a rewritten tool");
+    assert.ok(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES <= 512, "four lines, not a rewritten tool");
     assert.ok(
       descriptionSection().includes(String(LOADOUT_DESCRIPTION_MAX_ADDED_BYTES)),
       "the contract states the budget the suite enforces",
@@ -95,7 +114,7 @@ describe("the loadout description text", () => {
       (total, line) => total + Buffer.byteLength(` ${line}`),
       0,
     );
-    assert.equal(added, 224, "the seam still adds exactly the three shipped lines");
+    assert.equal(added, 287, "the seam adds exactly the four shipped lines: 54 + 83 + 87 + 63");
     assert.ok(added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "inside the 512-byte loadout budget");
   });
 
@@ -126,11 +145,31 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
   });
 
   test("read, grep and edit are never rewritten: they already carry their own metadata", () => {
-    const changes = loadoutDescriptionChanges(["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration));
+    const changes = loadoutDescriptionChanges(["bash", "read", "search", "edit", "write", "grep", "find", "ls"].map(hostDeclaration));
     for (const name of ["read", "grep", "edit"]) {
       assert.equal(changes[name], undefined, `${name} keeps the host's own description`);
     }
-    assert.deepEqual(Object.keys(changes).sort(), ["bash", "find", "ls"]);
+    assert.deepEqual(Object.keys(changes).sort(), ["bash", "find", "ls", "write"]);
+    assert.equal(changes["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
+  });
+
+  test("the write line is present without edit, withheld only without write, and never added twice", () => {
+    const withEdit = ["bash", "read", "search", "edit", "write", "grep", "find", "ls"].map(hostDeclaration);
+    assert.equal(loadoutDescriptionChanges(withEdit)["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
+    // Pre-hide snapshot: another hook may hide `edit` after this seam runs; the line names no
+    // tool, so it stays valid whether or not `edit` is declared in the snapshot.
+    const withoutEdit = withEdit.filter((entry) => entry.name !== "edit");
+    assert.equal(
+      loadoutDescriptionChanges(withoutEdit)["write"],
+      `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`,
+      "no edit in the snapshot: the tool-free write line still appears",
+    );
+    const withoutWrite = withEdit.filter((entry) => entry.name !== "write");
+    assert.equal(loadoutDescriptionChanges(withoutWrite)["write"], undefined, "no write declared: no write line");
+    const already = withEdit.map((entry) =>
+      entry.name === "write" ? { ...entry, description: `${entry.description} ${WRITE_DESCRIPTION_LINE}` } : entry,
+    );
+    assert.equal(loadoutDescriptionChanges(already)["write"], undefined, "a write description already carrying the line is untouched");
   });
 
   test("every line waits for the tools it names: find and ls for grep, bash for read, search and edit", () => {
