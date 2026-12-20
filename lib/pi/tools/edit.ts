@@ -59,7 +59,7 @@ import {
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExplorePlan } from "./explore.ts";
 import { cwdOf } from "./session-context.ts";
-import { resolveSymbolRange } from "./read.ts";
+import { SYMBOL_RESOLUTION_NEXT_STEP, resolveSymbolRange } from "./read.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
 
@@ -215,9 +215,13 @@ export function editRangeFormUnknownFieldMessage(field: string): string {
 }
 
 export function editRangeOutOfRangeMessage(path: string, startLine: number, endLine: number, totalLines: number): string {
+  const retry =
+    totalLines > 0
+      ? `re-read the file and retry within 1..${String(totalLines)}`
+      : "re-read the file (it has no lines to retry)";
   return (
     `edit: range ${String(startLine)}-${String(endLine)} is out of range for ${path} ` +
-    `(${String(totalLines)} line(s)); nothing was changed.`
+    `(${String(totalLines)} line(s)); ${retry}; nothing was changed.`
   );
 }
 
@@ -226,11 +230,11 @@ export function editRangeInvalidUtf8Message(path: string): string {
 }
 
 export function editRangeChangedMessage(path: string): string {
-  return `edit: range file changed after it was read in ${path}; nothing was changed.`;
+  return `edit: range file changed after it was read in ${path}; re-read the file and retry fresh; nothing was changed.`;
 }
 
 export function editRangeNoChangeMessage(path: string): string {
-  return `edit: range produced no change in ${path}; nothing was changed.`;
+  return `edit: range produced no change in ${path}; check that newText differs from the selected lines; nothing was changed.`;
 }
 
 /** The success text of one range edit: the lines it replaced, by number. */
@@ -1186,7 +1190,9 @@ export function createEditReplacementTool(
           ];
           const first = distinct[0];
           if (first === undefined) {
-            throw new Error(`edit: symbol "${symbol}" was not found in ${resolved.relativePath}`);
+            throw new Error(
+              `edit: symbol "${symbol}" was not found in ${resolved.relativePath}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
+            );
           }
           if (distinct.length > 1) {
             throw new Error(

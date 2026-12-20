@@ -934,6 +934,14 @@ export type SymbolRangeOutcome =
   | { readonly status: "cancelled" };
 
 /**
+ * The next step every symbol-resolution refusal carries (T3): the file can still be inspected
+ * directly, or the identifier searched, without naming a tool the session may not have. Tool-
+ * agnostic wording, so the same clause serves the `edit`-prefixed mirrors of these refusals.
+ */
+export const SYMBOL_RESOLUTION_NEXT_STEP =
+  "read the file with plain offset/limit or search for the identifier";
+
+/**
  * The pre-host-read half of symbol resolution, shared by `read` (`symbol`) and `edit` (`symbol`):
  * the same structural port and retrieval pipeline `explore` uses, scoped to this file, with the
  * index write off. No index is created here — a familiar tool must not pay a hidden index build —
@@ -958,10 +966,12 @@ export async function resolveSymbolRange(
   if (deps.resolveWorkspace === undefined) {
     const plan = symbolPlanOf(deps);
     if (plan.status === "refused") {
-      return reject(`${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: ${plan.reason}`);
+      return reject(
+        `${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: ${plan.reason}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
+      );
     }
     return reject(
-      `${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: no workspace resolver is composed`,
+      `${tool}: symbol "${call.symbol}" cannot be resolved from ${call.path}: no workspace resolver is composed; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
     );
   }
   const resolution = await deps.resolveWorkspace(cwd);
@@ -975,7 +985,9 @@ export async function resolveSymbolRange(
   const relativePath = relative(workspace.root, absolute) || ".";
   const plan = symbolPlanOf(deps);
   if (plan.status === "refused") {
-    return reject(`${tool}: symbol "${call.symbol}" cannot be resolved from ${relativePath}: ${plan.reason}`);
+    return reject(
+      `${tool}: symbol "${call.symbol}" cannot be resolved from ${relativePath}: ${plan.reason}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
+    );
   }
   const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
   const controller = new AbortController();
@@ -1011,18 +1023,22 @@ export async function resolveSymbolRange(
     }
     const report = structuralReport(result);
     if (report.status === "no-matches") {
-      return reject(`${tool}: symbol "${call.symbol}" was not found in ${relativePath}`);
+      return reject(
+        `${tool}: symbol "${call.symbol}" was not found in ${relativePath}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
+      );
     }
     if (report.status !== "answered") {
       const detail = report.detail === undefined ? "" : `: ${report.detail}`;
       return reject(
         `${tool}: symbol "${call.symbol}" cannot be resolved from ${relativePath}: the structural ` +
-          `provider ${report.status}${detail}`,
+          `provider ${report.status}${detail}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
       );
     }
     const definitions = definitionsIn(result, relativePath);
     if (definitions.length === 0) {
-      return reject(`${tool}: symbol "${call.symbol}" was not found in ${relativePath}`);
+      return reject(
+        `${tool}: symbol "${call.symbol}" was not found in ${relativePath}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
+      );
     }
     return { status: "resolved", relativePath, definitions };
   } catch (error) {
@@ -1031,7 +1047,7 @@ export async function resolveSymbolRange(
     }
     const detail = error instanceof Error ? error.message : String(error);
     return reject(
-      `${tool}: symbol "${call.symbol}" could not be resolved from ${relativePath}: ${detail}`,
+      `${tool}: symbol "${call.symbol}" could not be resolved from ${relativePath}: ${detail}; ${SYMBOL_RESOLUTION_NEXT_STEP}`,
     );
   } finally {
     call.signal?.removeEventListener("abort", abort);

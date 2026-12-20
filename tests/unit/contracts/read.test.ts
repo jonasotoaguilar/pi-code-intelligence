@@ -158,6 +158,18 @@ describe("read contract", () => {
     assert.match(section, /section-not-found:x/);
   });
 
+  test("the symbol refusals are quoted with their plain-read/search next step", () => {
+    const section = readSection();
+    for (const message of [
+      'read: symbol "x" was not found in <path>; read the file with plain offset/limit or search for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]; read the file with plain offset/limit or search for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: <denial reason>; read the file with plain offset/limit or search for the identifier',
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the symbol refusal: ${message}`);
+    }
+  });
+
   test("the sentences an earlier round could not back are gone", () => {
     const section = readSection();
     for (const withdrawn of WITHDRAWN) {

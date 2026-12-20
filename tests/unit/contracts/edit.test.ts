@@ -168,7 +168,9 @@ describe("edit contract", () => {
       'edit: "range" must be an object with integer "startLine" and "endLine".',
       'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.',
       "edit: range file is not valid UTF-8 in <path>; nothing was changed.",
-      "edit: range produced no change in <path>; nothing was changed.",
+      "edit: range <start>-<end> is out of range for <path> (<n> line(s)); re-read the file and retry within 1..<n>; nothing was changed.",
+      "edit: range file changed after it was read in <path>; re-read the file and retry fresh; nothing was changed.",
+      "edit: range produced no change in <path>; check that newText differs from the selected lines; nothing was changed.",
       "Successfully edited lines <start>-<end> in <path>.",
     ]) {
       assert.ok(section.includes(message), `the contract quotes the range text: ${message}`);
@@ -190,8 +192,8 @@ describe("edit contract", () => {
       'edit: "symbol" requires a string "newText" (use "" to delete the symbol\'s lines).',
       'edit: "symbol" requires a non-empty string "symbol".',
       'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".',
-      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed',
-      'edit: symbol "x" was not found in <path>',
+      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "x" was not found in <path>; read the file with plain offset/limit or search for the identifier',
       "primary definitions (lines <ranges>); pass \"range\" with explicit lines instead; nothing was changed.",
       'Successfully edited symbol "<name>" lines <start>-<end> in <path>.',
     ]) {
