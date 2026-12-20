@@ -163,6 +163,8 @@ describe("edit contract", () => {
       'edit: "range" and "replace_all" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
       'edit: "range" requires a non-empty "path".',
       'edit: "range" requires a string "newText" (use "" to delete the selected lines).',
+      'edit: "newText" contains an unpaired surrogate and is not well-formed UTF-16; pass valid text instead.',
+      'edit: unknown field "oldText" beside "range"; pass only "path", "range" and "newText".',
       'edit: "range" must be an object with integer "startLine" and "endLine".',
       'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.',
       "edit: range file is not valid UTF-8 in <path>; nothing was changed.",
@@ -171,6 +173,9 @@ describe("edit contract", () => {
     ]) {
       assert.ok(section.includes(message), `the contract quotes the range text: ${message}`);
     }
+    assert.match(section, /three forms are exclusive in the handler/);
+    assert.equal(section.includes("The two forms are exclusive"), false, "the contract no longer claims two forms");
+    assert.match(section, /bypass the host's `prepareArguments` legacy rewrite/);
     assert.match(section, /empty deletes the selected lines and their terminators/);
     assert.match(section, /final unterminated line gains none/);
     assert.match(section, /`details` `\{range:\{startLine,endLine\}, replacedLines\}`/);

@@ -4,8 +4,9 @@
  *
  * ADR-0012 is the permission: one extension registering a built-in's name supersedes it silently.
  * This tool therefore *is* the contract, and it does not reproduce the host's edit: `path` and
- * `edits` are the host's own schema objects with one form sentence each, `prepareArguments`, the
- * renderers, the description and the prompt text are spread from the host's definition, and a call
+ * `edits` are the host's own schema objects with one form sentence each, `prepareArguments` (the
+ * host's own, wrapped below so a `range` call bypasses its legacy `oldText` rewrite), the
+ * renderers and the description are spread from the host's definition, and a call
  * that names `path` is handed to the host's own definition's `execute`. Matching, fuzzy
  * normalization, BOM and CRLF splicing, the diff, `details` and every error string are therefore
  * the host's, byte for byte.
@@ -188,6 +189,9 @@ export const EDIT_RANGE_AND_REPLACE_ALL_MESSAGE =
 
 export const EDIT_RANGE_REQUIRES_NEWTEXT_MESSAGE =
   'edit: "range" requires a string "newText" (use "" to delete the selected lines).';
+
+export const EDIT_RANGE_NEWTEXT_MALFORMED_MESSAGE =
+  'edit: "newText" contains an unpaired surrogate and is not well-formed UTF-16; pass valid text instead.';
 
 export const EDIT_RANGE_REQUIRES_PATH_MESSAGE = 'edit: "range" requires a non-empty "path".';
 
@@ -512,6 +516,26 @@ type EditExecute = NonNullable<
 >;
 type EditExecuteResult = Awaited<ReturnType<EditExecute>>;
 
+/**
+ * The host's own `prepareArguments`, with one bypass: when the raw call carries `range`, the
+ * legacy rewrite must not run, because it folds a top-level `oldText`/`newText` pair into
+ * `edits` and would turn the exact unknown-field refusal for `oldText` beside `range` into a
+ * misleading mutual-exclusion error. Every call without `range` — including the legacy
+ * `{path, oldText, newText}` form and `edits` sent as a JSON string — is prepared by the host's
+ * own function, byte-identically.
+ */
+function prepareEditReplacementArguments(input: unknown): unknown {
+  if (
+    input !== null &&
+    typeof input === "object" &&
+    !Array.isArray(input) &&
+    (input as { readonly range?: unknown }).range !== undefined
+  ) {
+    return input;
+  }
+  return nativeEdit.prepareArguments === undefined ? input : nativeEdit.prepareArguments(input);
+}
+
 /** The host's definition for this call, so `ctx.cwd` resolves paths exactly as the host does. */
 function definitionFor(deps: EditReplacementDeps, ctx: unknown): NativeEditDefinition {
   const cwd = cwdOf(ctx) ?? process.cwd();
@@ -820,6 +844,9 @@ function validateRangeForm(params: EditReplacementInput): {
   if (params.replace_all !== undefined) throw new Error(EDIT_RANGE_AND_REPLACE_ALL_MESSAGE);
   if (params.range === undefined) throw new Error(EDIT_NEWTEXT_REQUIRES_RANGE_MESSAGE);
   if (typeof params.newText !== "string") throw new Error(EDIT_RANGE_REQUIRES_NEWTEXT_MESSAGE);
+  // Encoding to UTF-8 would silently replace an unpaired surrogate with U+FFFD, changing the
+  // bytes the caller asked for; refuse malformed UTF-16 before any IO instead.
+  if (!params.newText.isWellFormed()) throw new Error(EDIT_RANGE_NEWTEXT_MALFORMED_MESSAGE);
   if (typeof params.path !== "string" || params.path.length === 0) throw new Error(EDIT_RANGE_REQUIRES_PATH_MESSAGE);
   const range: unknown = params.range;
   if (typeof range !== "object" || range === null || Array.isArray(range)) {
@@ -1148,6 +1175,7 @@ export function createEditReplacementTool(
       "may set its own replace_all. Set \"range\" with \"newText\" to replace 1-based inclusive lines.",
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
+    prepareArguments: prepareEditReplacementArguments,
     parameters: EditReplacementInputSchema,
     execute,
   };

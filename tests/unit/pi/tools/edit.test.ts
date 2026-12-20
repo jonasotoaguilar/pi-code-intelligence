@@ -90,6 +90,7 @@ interface Registered {
   readonly promptSnippet?: string;
   readonly promptGuidelines?: readonly string[];
   readonly outputSchema?: unknown;
+  readonly prepareArguments?: (args: unknown) => unknown;
   readonly parameters?: { properties?: Record<string, unknown> };
   execute: (
     id: string,
@@ -1321,6 +1322,7 @@ describe("range replaces selected lines only, lexically", () => {
       ["mixed replace_all true", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", replace_all: true }, RANGE_AND_REPLACE_ALL],
       ["mixed replace_all false", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", replace_all: false }, RANGE_AND_REPLACE_ALL],
       ["unknown top-level field", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", bogus: 1 } as unknown as EditReplacementInput, 'edit: unknown field "bogus" beside "range"; pass only "path", "range" and "newText".'],
+      ["legacy oldText beside range", { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "x", oldText: "ALPHA" } as unknown as EditReplacementInput, 'edit: unknown field "oldText" beside "range"; pass only "path", "range" and "newText".'],
     ];
     for (const [label, params, expected] of cases) {
       assert.equal(await rejection(tool, params, root), expected, label);
@@ -1343,6 +1345,54 @@ describe("range replaces selected lines only, lexically", () => {
     assert.equal(writes, 0);
     assert.equal(bytesOf(root, "bad.txt").equals(bad), true);
     assert.match(await rejection(harness(), { path: "missing.txt", range: { startLine: 1, endLine: 1 }, newText: "x" }, root), /^Could not edit file: missing\.txt\./);
+  });
+
+  test("unpaired surrogates in newText refuse before IO; a paired astral character still writes", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", SAMPLE);
+    const before = bytesOf(root, "sample.txt");
+    const beforeHash = digest(root, "sample.txt");
+    let reads = 0;
+    let writes = 0;
+    const tool = harness({ replaceAllFileIo: { readFile: async (p) => { reads += 1; return await fsReadFile(p); }, writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); } } });
+    const expected = 'edit: "newText" contains an unpaired surrogate and is not well-formed UTF-16; pass valid text instead.';
+    for (const [label, newText] of [["lone high", "\ud800"], ["lone low", "\udc00"], ["multi-line", "ok\n\ud800tail"], ["paired then lone", "\ud83d\ude00\ud800"]] as const) {
+      assert.equal(
+        await rejection(tool, { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText }, root),
+        expected,
+        label,
+      );
+      assert.equal(bytesOf(root, "sample.txt").equals(before), true, `${label} left bytes unchanged`);
+      assert.equal(digest(root, "sample.txt"), beforeHash, `${label} left digest unchanged`);
+    }
+    assert.equal(reads, 0, "surrogate refusals happen before any IO");
+    assert.equal(writes, 0);
+    // A well-formed astral pair is valid text and writes its exact UTF-8 bytes.
+    await call(harness(), { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "\ud83d\ude00" }, root);
+    assert.equal(bytesOf(root, "sample.txt").equals(Buffer.from("\ud83d\ude00\nBETA\nGAMMA\n", "utf8")), true);
+  });
+
+  test("prepareArguments bypasses the legacy oldText rewrite only for range calls", () => {
+    const tool = harness();
+    assert.equal(typeof tool.prepareArguments, "function");
+    const prepare = tool.prepareArguments as (args: unknown) => Record<string, unknown>;
+    // With `range`, the raw arguments reach range validation untouched: no synthetic `edits`
+    // is built from a legacy `oldText`/`newText` pair, so the unknown-field refusal names it.
+    const rangeCall = { path: "sample.txt", range: { startLine: 1, endLine: 1 }, newText: "must not write", oldText: "ALPHA" };
+    assert.deepEqual(prepare(rangeCall), rangeCall);
+    assert.equal("edits" in (prepare({ ...rangeCall }) as Record<string, unknown>), false);
+    // Without `range`, the host's legacy mapping is byte-identical to the native definition.
+    const legacy = { path: "sample.txt", oldText: "ALPHA", newText: "alpha" };
+    assert.deepEqual(prepare({ ...legacy }), { path: "sample.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] });
+    assert.deepEqual(prepare(legacy), prepare({ ...legacy }));
+    // The host's other preparation (edits sent as a JSON string) is likewise preserved.
+    assert.deepEqual(
+      prepare({ path: "sample.txt", edits: '[{"oldText":"ALPHA","newText":"alpha"}]' }),
+      { path: "sample.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] },
+    );
+    // And it is the host's own function doing that work: same output as the native definition.
+    const theirs = native(process.cwd()).prepareArguments as (args: unknown) => unknown;
+    assert.deepEqual(prepare({ ...legacy }), theirs({ ...legacy }));
   });
 
   test("an external byte change between read and write refuses without writing", async () => {
