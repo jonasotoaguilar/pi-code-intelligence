@@ -276,6 +276,15 @@ function sanitizedNodeText(node: AstNodeLike): string {
   return out + full.slice(cursor);
 }
 
+/**
+ * A signature node's text under the caller's body policy: the explicit outline sanitizes nested
+ * executable bodies away, while the automatic tail footer keeps the legacy raw signature byte
+ * for byte (its contract predates the explicit listing and is byte-unchanged).
+ */
+function signatureNodeText(node: AstNodeLike, sanitize: boolean): string {
+  return sanitize ? sanitizedNodeText(node) : node.text();
+}
+
 function truncateChars(text: string, maxChars: number): string {
   const chars = [...text];
   return chars.length <= maxChars ? text : `${chars.slice(0, maxChars - 1).join("")}…`;
@@ -378,10 +387,10 @@ function declaredName(node: AstNodeLike): string | undefined {
 }
 
 /** `(params): Return` for a function or method node (or the function value a declarator holds). */
-function functionSignature(node: AstNodeLike): string {
+function functionSignature(node: AstNodeLike, sanitize = true): string {
   const paramsNode = node.field("parameters");
   const parameters =
-    paramsNode === undefined || paramsNode === null ? "" : collapseWhitespace(sanitizedNodeText(paramsNode));
+    paramsNode === undefined || paramsNode === null ? "" : collapseWhitespace(signatureNodeText(paramsNode, sanitize));
   if (parameters === "") {
     return "";
   }
@@ -402,7 +411,7 @@ function functionSignature(node: AstNodeLike): string {
  * maps. Ranges use the enclosing `export`/`declare` statement when there is one, so a declaration
  * that starts on the `export` line is reported from that line, not from the keyword after it.
  */
-function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined): ReadOutlineSymbol | undefined {
+function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined, sanitize = true): ReadOutlineSymbol | undefined {
   const rangeNode =
     parent !== undefined && (parent.kind() === "export_statement" || parent.kind() === "ambient_declaration")
       ? parent
@@ -416,7 +425,7 @@ function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined): ReadOut
       return undefined;
     }
     const signature =
-      directKind === "function" || directKind === "method" ? functionSignature(node) : "";
+      directKind === "function" || directKind === "method" ? functionSignature(node, sanitize) : "";
     return { kind: directKind, name, signature, startLine, endLine };
   }
 
@@ -436,7 +445,7 @@ function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined): ReadOut
     if (value.kind() === "class") {
       return { kind: "class", name, signature: "", startLine, endLine };
     }
-    return { kind: "function", name, signature: functionSignature(value), startLine, endLine };
+    return { kind: "function", name, signature: functionSignature(value, sanitize), startLine, endLine };
   }
   return undefined;
 }
@@ -524,12 +533,12 @@ function paramsNodeOf(node: AstNodeLike): AstNodeLike | undefined {
  * collapsed text of the children between it and the body (`-> T`, a Go result, a C++ qualifier).
  * The suffix stops at the body, `;`, `=` or `=>`, so endless definitions never leak their value.
  */
-function genericSignature(node: AstNodeLike, params?: AstNodeLike): string {
-  const paramsNode = params ?? paramsNodeOf(node);
+function genericSignature(node: AstNodeLike, sanitize = true): string {
+  const paramsNode = paramsNodeOf(node);
   if (paramsNode === undefined) {
     return "";
   }
-  const parameters = collapseWhitespace(sanitizedNodeText(paramsNode));
+  const parameters = collapseWhitespace(signatureNodeText(paramsNode, sanitize));
   if (parameters === "") {
     return "";
   }
@@ -555,7 +564,7 @@ function genericSignature(node: AstNodeLike, params?: AstNodeLike): string {
     if (kind === ":") {
       continue;
     }
-    const text = collapseWhitespace(sanitizedNodeText(child));
+    const text = collapseWhitespace(signatureNodeText(child, sanitize));
     if (text !== "") {
       parts.push(text);
     }
@@ -565,12 +574,12 @@ function genericSignature(node: AstNodeLike, params?: AstNodeLike): string {
 }
 
 /** A lambda's signature: its parameter text, parenthesised when the grammar writes it bare. */
-function lambdaSignature(lambda: AstNodeLike): string {
+function lambdaSignature(lambda: AstNodeLike, sanitize = true): string {
   const paramsNode = paramsNodeOf(lambda);
   if (paramsNode === undefined) {
     return "";
   }
-  const parameters = collapseWhitespace(sanitizedNodeText(paramsNode));
+  const parameters = collapseWhitespace(signatureNodeText(paramsNode, sanitize));
   if (parameters === "") {
     return "";
   }
@@ -670,6 +679,7 @@ function genericSymbolOf(
   parent: AstNodeLike | undefined,
   ancestors: Ancestor | undefined,
   grammar: AstGrammarId,
+  sanitize = true,
 ): ReadOutlineSymbol | undefined {
   const { startLine, endLine } = lineRange(rangeNodeFor(node, parent));
   const kind = node.kind();
@@ -719,14 +729,14 @@ function genericSymbolOf(
     if (left !== undefined && left !== null && left.kind() === "identifier" && right !== undefined && right !== null) {
       const name = validSymbolName(collapseWhitespace(left.text())) ? collapseWhitespace(left.text()) : undefined;
       if (name !== undefined && right.kind() === "lambda") {
-        return make("function", name, lambdaSignature(right));
+        return make("function", name, lambdaSignature(right, sanitize));
       }
       if (grammar === "ruby" && name !== undefined && right.kind() === "call") {
         const first = right.namedChildren()[0];
         if (first !== undefined && first.kind() === "identifier" && first.text() === "lambda") {
           const block = right.children().find((child) => child.kind() === "block");
           const params = block?.children().find((child) => child.kind() === "block_parameters");
-          return make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(sanitizedNodeText(params)), 80));
+          return make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(signatureNodeText(params, sanitize)), 80));
         }
       }
     }
@@ -748,7 +758,7 @@ function genericSymbolOf(
       return undefined;
     }
     const name = collapseWhitespace(nameNode.text());
-    return validSymbolName(name) ? make("function", name, genericSignature(value)) : undefined;
+    return validSymbolName(name) ? make("function", name, genericSignature(value, sanitize)) : undefined;
   }
   if (grammar === "lua" && kind === "field") {
     const nameNode = node.field("name");
@@ -764,7 +774,7 @@ function genericSymbolOf(
       return undefined;
     }
     const name = genericName(node);
-    return name === undefined ? undefined : make("function", name, genericSignature(value));
+    return name === undefined ? undefined : make("function", name, genericSignature(value, sanitize));
   }
   if (grammar === "go" && kind === "var_spec") {
     const nameNode = node.field("name");
@@ -774,7 +784,7 @@ function genericSymbolOf(
       return undefined;
     }
     const name = genericName(node);
-    return name === undefined ? undefined : make("function", name, genericSignature(literal));
+    return name === undefined ? undefined : make("function", name, genericSignature(literal, sanitize));
   }
   if (grammar === "go" && (kind === "short_var_declaration" || kind === "assignment_statement")) {
     const lists = node.children().filter((child) => child.kind() === "expression_list");
@@ -784,7 +794,7 @@ function genericSymbolOf(
       return undefined;
     }
     const name = collapseWhitespace(left.text());
-    return validSymbolName(name) ? make("function", name, genericSignature(literal)) : undefined;
+    return validSymbolName(name) ? make("function", name, genericSignature(literal, sanitize)) : undefined;
   }
 
   // C / C++ functions and function declarations (prototypes), C++ lambdas in declarations.
@@ -798,7 +808,7 @@ function genericSymbolOf(
       return undefined;
     }
     const asMethod = hasAncestor(ancestors, CLASS_ANCESTORS) || name.includes("::");
-    return make(asMethod ? "method" : "function", name, genericSignature(declarator));
+    return make(asMethod ? "method" : "function", name, genericSignature(declarator, sanitize));
   }
   if ((grammar === "c" || grammar === "cpp") && kind === "declaration") {
     const init = node.namedChildren().find((child) => child.kind() === "init_declarator");
@@ -817,7 +827,7 @@ function genericSymbolOf(
         const name = collapseWhitespace(nameNode.text());
         const params = cppLambdaParams(value);
         return validSymbolName(name)
-          ? make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(sanitizedNodeText(params)), 80))
+          ? make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(signatureNodeText(params, sanitize)), 80))
           : undefined;
       }
       return undefined;
@@ -832,7 +842,7 @@ function genericSymbolOf(
       return undefined;
     }
     const asMethod = hasAncestor(ancestors, CLASS_ANCESTORS);
-    return make(asMethod ? "method" : "function", name, genericSignature(declarator));
+    return make(asMethod ? "method" : "function", name, genericSignature(declarator, sanitize));
   }
   if (grammar === "cpp" && kind === "field_declaration") {
     const declarator = node.field("declarator");
@@ -840,7 +850,7 @@ function genericSymbolOf(
       return undefined;
     }
     const name = declaratorName(declarator);
-    return name === undefined ? undefined : make("method", name, genericSignature(declarator));
+    return name === undefined ? undefined : make("method", name, genericSignature(declarator, sanitize));
   }
   if ((grammar === "c" || grammar === "cpp") &&
       (kind === "struct_specifier" || kind === "union_specifier" || kind === "enum_specifier" || kind === "class_specifier")) {
@@ -914,7 +924,7 @@ function genericSymbolOf(
     if (name === undefined || !validSymbolName(name)) {
       return undefined;
     }
-    return make("method", name, genericSignature(node));
+    return make("method", name, genericSignature(node, sanitize));
   }
 
   // Language function/method forms whose name field and parameters were probed.
@@ -924,7 +934,7 @@ function genericSymbolOf(
       return undefined;
     }
     const nearest = nearestAncestorKind(ancestors, new Set(["class_definition", "function_definition"]));
-    return make(nearest === "class_definition" ? "method" : "function", name, genericSignature(node));
+    return make(nearest === "class_definition" ? "method" : "function", name, genericSignature(node, sanitize));
   }
   if (grammar === "bash" && kind === "function_definition") {
     const name = genericName(node);
@@ -939,11 +949,11 @@ function genericSymbolOf(
     if (!validSymbolName(name)) {
       return undefined;
     }
-    return make(nameNode.kind() === "method_index_expression" ? "method" : "function", name, genericSignature(node));
+    return make(nameNode.kind() === "method_index_expression" ? "method" : "function", name, genericSignature(node, sanitize));
   }
   if (grammar === "go" && kind === "function_declaration") {
     const name = genericName(node);
-    return name === undefined ? undefined : make("function", name, genericSignature(node));
+    return name === undefined ? undefined : make("function", name, genericSignature(node, sanitize));
   }
   if (kind === "function_item" || kind === "function_signature_item") {
     const name = genericName(node);
@@ -954,11 +964,11 @@ function genericSymbolOf(
       ancestors,
       new Set(["function_item", "function_signature_item", "impl_item", "trait_item"]),
     );
-    return make(nearest === "impl_item" || nearest === "trait_item" ? "method" : "function", name, genericSignature(node));
+    return make(nearest === "impl_item" || nearest === "trait_item" ? "method" : "function", name, genericSignature(node, sanitize));
   }
   if (kind === "method_declaration" || kind === "constructor_declaration") {
     const name = genericName(node);
-    return name === undefined ? undefined : make("method", name, genericSignature(node));
+    return name === undefined ? undefined : make("method", name, genericSignature(node, sanitize));
   }
   if (kind === "method") {
     const nameNode =
@@ -975,15 +985,15 @@ function genericSymbolOf(
       ancestors,
       new Set(["class", "module", "method", "singleton_method"]),
     );
-    return make(nearest === "class" || nearest === "module" ? "method" : "function", name, genericSignature(node));
+    return make(nearest === "class" || nearest === "module" ? "method" : "function", name, genericSignature(node, sanitize));
   }
   if (kind === "singleton_method") {
     const name = genericName(node);
-    return name === undefined ? undefined : make("method", name, genericSignature(node));
+    return name === undefined ? undefined : make("method", name, genericSignature(node, sanitize));
   }
   if (kind === "delegate_declaration") {
     const name = genericName(node);
-    return name === undefined ? undefined : make("type", name, genericSignature(node));
+    return name === undefined ? undefined : make("type", name, genericSignature(node, sanitize));
   }
 
   const directKind = DIRECT_NAME_KINDS[kind];
@@ -1036,7 +1046,10 @@ export type ExtractSymbolsOutcome =
  * unavailable backend, and a backend whose grammar cannot be ensured or whose parse throws is
  * `grammar-unavailable` — a parse that returns a tree is then trusted or refused on the tree
  * alone (a non-root kind for the grammar, any `ERROR` node, `MISSING` recovery nodes and
- * zero-width empty leaves outside the builtin grammars are `parser-failure`). The one empty
+ * zero-width empty leaves outside the builtin grammars are `parser-failure`). Signatures are
+ * body-sanitized by default (the explicit outline's contract); `sanitizeSignatures: false`
+ * reproduces the legacy raw signatures the automatic tail footer has always quoted, byte for
+ * byte. The one empty
  * leaf a valid tree may legitimately carry is the root itself: an empty, whitespace-only or
  * comment-only file parses to an empty root leaf in the dynamic grammars (probed: python
  * `module* [0-0] ""`), which is an empty valid tree, not a missing recovery leaf.
@@ -1046,7 +1059,9 @@ export async function extractSymbolsDetailed(
   source: string,
   backend?: AstGrepBackend | null,
   signal?: AbortSignal,
+  options?: { readonly sanitizeSignatures?: boolean },
 ): Promise<ExtractSymbolsOutcome> {
+  const sanitize = options?.sanitizeSignatures ?? true;
   const resolved = backend === undefined ? await loadDefaultAstGrepBackend() : backend;
   if (resolved === null) {
     return { status: "grammar-unavailable" };
@@ -1102,8 +1117,8 @@ export async function extractSymbolsDetailed(
       return { status: "parser-failure" };
     }
     const symbol = builtin
-      ? tsSymbolOf(node, parent)
-      : genericSymbolOf(node, parent, ancestors, language);
+      ? tsSymbolOf(node, parent, sanitize)
+      : genericSymbolOf(node, parent, ancestors, language, sanitize);
     if (symbol !== undefined) {
       symbols.push(symbol);
     }
@@ -1161,6 +1176,8 @@ function entryLine(symbol: ReadOutlineSymbol): string {
  * or over-cap capture, undecodable bytes, a failed parse, an unsupported extension, or no mapped
  * symbol in (or straddling) the omitted tail. Bounded to {@link READ_OUTLINE_MAX_SYMBOLS} entries
  * and {@link READ_OUTLINE_MAX_FOOTER_BYTES} bytes, with the omitted count stated when clipped.
+ * Signatures here are the legacy raw declaration text, byte for byte as baselined — the
+ * body-free sanitization is the explicit listing's contract only, not the footer's.
  */
 export async function buildReadOutlineFooter(request: ReadOutlineRequest): Promise<string | undefined> {
   if (!request.complete || request.bytes.byteLength > READ_OUTLINE_MAX_CAPTURE_BYTES) {
@@ -1179,10 +1196,13 @@ export async function buildReadOutlineFooter(request: ReadOutlineRequest): Promi
   } catch {
     return undefined;
   }
-  const symbols = await extractSymbols(language, source);
-  if (symbols === undefined) {
+  const outcome = await extractSymbolsDetailed(language, source, undefined, undefined, {
+    sanitizeSignatures: false,
+  });
+  if (outcome.status !== "ok") {
     return undefined;
   }
+  const symbols = outcome.symbols;
   const firstOmittedLine = request.shownLines + 1;
   const relevant = symbols.filter((symbol) => symbol.endLine >= firstOmittedLine);
   if (relevant.length === 0) {

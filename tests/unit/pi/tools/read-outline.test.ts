@@ -1637,6 +1637,33 @@ describe("verifier blockers: signatures never carry nested executable bodies", (
     assert.equal(String(result["structuredContent"]).includes("BODY_IN_DEFAULT"), false, "body leaked into structuredContent");
   });
 
+  test("the automatic tail footer keeps the legacy raw signature byte for byte, explicit stays sanitized", async () => {
+    const lines: string[] = Array.from({ length: 2100 }, (_line, index) => `// filler ${String(index + 1)}`);
+    lines[2049] = 'function f(x = () => { return "BODY_IN_DEFAULT"; }) {';
+    lines[2050] = "  return 1;";
+    lines[2051] = "}";
+    write("leak-tail.ts", `${lines.join("\n")}\n`);
+    // Baseline footer, byte for byte: the automatic map quotes the declaration's raw signature.
+    const expectedFooter =
+      "[read outline: symbols in the omitted tail of leak-tail.ts; next offset=2001]\n" +
+      '- 2050-2052 function f(x = () => { return "BODY_IN_DEFAULT"; })';
+    const footer = await buildReadOutlineFooter({
+      path: "leak-tail.ts",
+      bytes: Buffer.from(`${lines.join("\n")}\n`, "utf8"),
+      complete: true,
+      shownLines: 2000,
+      nextOffset: 2001,
+    });
+    assert.equal(footer, expectedFooter);
+    assert.equal(Buffer.byteLength(footer ?? "", "utf8"), Buffer.byteLength(expectedFooter, "utf8"));
+    const plain = textOf(await call(harness(), { path: "leak-tail.ts" }));
+    assert.equal(plain.slice(plain.indexOf(READ_OUTLINE_MARKER)), expectedFooter, plain.slice(-400));
+    // The explicit listing of the very same file remains body-free in every output surface.
+    const explicit = await call(harness(), { path: "leak-tail.ts", outline: true });
+    assert.ok(textOf(explicit).includes("- 2050-2052 function f(x = () => {\u2026})"), textOf(explicit));
+    assert.equal(JSON.stringify(explicit).includes("BODY_IN_DEFAULT"), false, "explicit outline leaked the nested body");
+  });
+
   test("TS defaults: expression bodies, callbacks, objects, methods and class methods are body-free", async () => {
     const cases: ReadonlyArray<readonly [string, string, string]> = [
       ['function f(x = () => "BODY_EXPR") {}\n', "f", "(x = () => \u2026)"],

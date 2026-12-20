@@ -66,7 +66,7 @@ function payloadBytes(surface: Surface): number {
  * property (+118: its 107-byte JSON schema plus the key and comma), named `outline` in the
  * snippet (+11), rewrote the second guideline around the outline-then-ranges workflow
  * (+95 net), and after verifier fixes changed the guideline wording again (+30 net; joined
- * guidelines 456 of 512): read 917. read 917 + grep 54 + edit 1476 + bash 460 = 2907 bytes,
+ * guidelines 504 of 512): read 917. read 917 + grep 54 + edit 1476 + bash 460 = 2907 bytes,
  * so the total budget is raised minimally from 2700 to 2910 for this named addition.
  */
 const TOTAL_BUDGET_BYTES = 2910;
