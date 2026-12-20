@@ -30,3 +30,5 @@ L1 — Owner request:
 > deja todo pr y mergeado y termina lo pendiente te pedi
 
 L2 — Parent scope decision: implement the remaining concrete backlog items — retry-loop guidance hook and the neighbor-guarded `write` loadout line — while explicitly documenting what is blocked by Pi 1.10 (deep dynamic lifecycle/snippet/parameter changes) and what is already covered for native `write` (snapshot refresh, auto-test hook, host-owned execution). No new parameters, no global prompt, no benchmark. Threshold 3 consecutive identical direct Bash non-zero exits; one hint per episode; no command text in hint. T1/T2 require deterministic tests and pinned-host checks where applicable.
+
+L7 — Superseded under the owner's single base-surface design (`fd035c6`): the tool-free `write` workaround is retired; `WRITE_DESCRIPTION_LINE` again names `edit` explicitly and neighbor withholding is removed, with positive edit/write guidance restored naming base tools. Retry nudge T1 is unchanged.
