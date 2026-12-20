@@ -129,11 +129,17 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   assert.equal(write?.description, `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`, "write gains exactly its one line");
 });
 
-test("without edit declared the write line is withheld, and a write already carrying it is untouched", () => {
+test("without edit declared the tool-free write line still appears, and a write already carrying it is untouched", () => {
   const seam = carrier({ enabled: true });
   const withoutEdit = hostDeclarations().filter((tool) => tool.name !== "edit");
   const changes = seam.changes(withoutEdit);
-  assert.equal(changes.descriptions?.["write"], undefined, "the line names edit, so no edit means no line");
+  assert.equal(
+    changes.descriptions?.["write"],
+    `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`,
+    "the line names no tool, so no edit means no withholding",
+  );
+  const withoutWrite = hostDeclarations().filter((tool) => tool.name !== "write");
+  assert.equal(seam.changes(withoutWrite).descriptions?.["write"], undefined, "withheld only when write itself is absent");
   const already = hostDeclarations().map((tool) =>
     tool.name === "write" ? { ...tool, description: `${tool.description} ${WRITE_DESCRIPTION_LINE}` } : tool,
   );

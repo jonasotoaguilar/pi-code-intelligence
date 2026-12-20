@@ -77,7 +77,7 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "E02 (selective annotation of read and Bash search results) is delivered behind this key and is " +
       "now read by the owned `read` and by the Bash result hook, so it is no longer inert. T4 adds the " +
       "same arm's declaration half: one line each for `bash`, `find`, `ls` and `write` through `prepareLoadout` " +
-      "(`lib/pi/prompts/descriptions.ts`), 318 bytes across the four descriptions and unmeasured as " +
+      "(`lib/pi/prompts/descriptions.ts`), 287 bytes across the four descriptions and unmeasured as " +
       "text. It shipped " +
       "`true` only while nothing read it; a default that changes model-facing results may not be " +
       "promoted before B02's interface measurement, and none has run (owner decision: pilot off for now)",

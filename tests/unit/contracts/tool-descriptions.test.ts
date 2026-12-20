@@ -74,12 +74,19 @@ describe("the loadout description text", () => {
   test("the write line is the exact bounded guidance and stays inside the budget", () => {
     assert.equal(
       WRITE_DESCRIPTION_LINE,
-      "Use write only to create a new file or replace the whole file; use edit for targeted changes.",
+      "Use write only to create a new file or replace the whole file.",
     );
     assert.equal(LOADOUT_DESCRIPTION_LINES["write"], WRITE_DESCRIPTION_LINE);
     const addedBytes = Buffer.byteLength(` ${WRITE_DESCRIPTION_LINE}`, "utf8");
-    assert.equal(addedBytes, 94, "one joining space plus the line");
+    assert.equal(addedBytes, 63, "one joining space plus the line");
     assert.ok(addedBytes <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "the write line alone fits the total budget");
+  });
+
+  test("the write line names no other tool, so a neighbor hide can never strand it", () => {
+    for (const tool of ["read", "grep", "edit", "bash", "find", "ls", "search", "explore", "recall"]) {
+      assert.ok(!new RegExp(`\\b${tool}\\b`, "i").test(WRITE_DESCRIPTION_LINE), `no other tool is named: ${tool}`);
+    }
+    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["write"] ?? [])], [], "write waits for no neighbor");
   });
 
   test("the four lines stay inside the stated byte budget", () => {
@@ -107,7 +114,7 @@ describe("the loadout description text", () => {
       (total, line) => total + Buffer.byteLength(` ${line}`),
       0,
     );
-    assert.equal(added, 318, "the seam adds exactly the four shipped lines: 54 + 83 + 87 + 94");
+    assert.equal(added, 287, "the seam adds exactly the four shipped lines: 54 + 83 + 87 + 63");
     assert.ok(added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "inside the 512-byte loadout budget");
   });
 
@@ -146,12 +153,19 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     assert.equal(changes["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
   });
 
-  test("the write line waits for edit and is never added twice", () => {
+  test("the write line is present without edit, withheld only without write, and never added twice", () => {
     const withEdit = ["bash", "read", "search", "edit", "write", "grep", "find", "ls"].map(hostDeclaration);
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["write"] ?? [])], ["edit"]);
     assert.equal(loadoutDescriptionChanges(withEdit)["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
+    // Pre-hide snapshot: another hook may hide `edit` after this seam runs; the line names no
+    // tool, so it stays valid whether or not `edit` is declared in the snapshot.
     const withoutEdit = withEdit.filter((entry) => entry.name !== "edit");
-    assert.equal(loadoutDescriptionChanges(withoutEdit)["write"], undefined, "no write line without edit declared");
+    assert.equal(
+      loadoutDescriptionChanges(withoutEdit)["write"],
+      `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`,
+      "no edit in the snapshot: the tool-free write line still appears",
+    );
+    const withoutWrite = withEdit.filter((entry) => entry.name !== "write");
+    assert.equal(loadoutDescriptionChanges(withoutWrite)["write"], undefined, "no write declared: no write line");
     const already = withEdit.map((entry) =>
       entry.name === "write" ? { ...entry, description: `${entry.description} ${WRITE_DESCRIPTION_LINE}` } : entry,
     );

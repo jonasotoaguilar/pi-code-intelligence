@@ -244,6 +244,25 @@ describe("retry nudge streak", () => {
     assert.equal(host.handlers.get("session_shutdown"), undefined);
   });
 
+  test("ignored results neither advance nor break a normalized retry streak", async () => {
+    const { host } = setup();
+    // Verifier case: trimmed fail, nested fail, no-exit fail, plain fail — only the two
+    // direct reported failures count, and the ignored results do not break the streak.
+    await emit(host, "tool_result", bashEvent({ command: "  make frobnicate  ", exitCode: 1 }));
+    await emit(host, "tool_result", bashEvent({ command: "make frobnicate", exitCode: 1, parentToolCallId: "outer/1" }));
+    await emit(host, "tool_result", bashNoExitEvent("make frobnicate"));
+    await fail(host);
+    assert.equal(await finishCompleted(host), undefined, "two counted failures do not arm");
+    // A third whitespace variant reaches the normalized threshold and fires.
+    await emit(host, "tool_result", bashEvent({ command: "make frobnicate ", exitCode: 1 }));
+    assert.equal((await finishCompleted(host))?.continue, true);
+    // Three failures of another command start a new streak but never a second hint.
+    await fail(host, "other fixture command");
+    await fail(host, "other fixture command");
+    await fail(host, "other fixture command");
+    assert.equal(await finishCompleted(host), undefined, "no second hint in the spent episode");
+  });
+
   test("further identical failures after firing do not re-fire until a reset condition", async () => {
     const { host } = setup();
     await fail(host);

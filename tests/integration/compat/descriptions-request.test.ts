@@ -242,6 +242,49 @@ test("another loadout hook hiding codemode does not leave guidance for it on edi
   }
 });
 
+test("a neighbor hook hiding edit leaves the tool-free write line valid and naming no unavailable tool", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  // Risk 3 regression: every loadout hook runs against the same pre-hide snapshot, so this
+  // seam cannot react to another hook's `hiddenDeclarations`. The write line therefore names
+  // no tool at all; hiding `edit` must leave it valid, present once, and unchanged.
+  const tools = `read,edit,write,${META_TOOL_NAME},${TOOL_DESCRIPTION_CARRIER}`;
+  async function capture(hide?: string): Promise<ProbeRecord> {
+    const { session } = await open({
+      config: augmentation(true),
+      tools,
+      neighbors: [LOADOUT_NEIGHBOR_EXTENSION],
+      env: { GENTLE_PI_QUIET_TOOLS: "0", [META_HIDE_ENV]: hide },
+    });
+    try {
+      await session.prompt("say done");
+      return firstRequest(session);
+    } finally {
+      await session.close();
+    }
+  }
+  const control = await capture();
+  const hidden = await capture("edit");
+  assert.ok(named(control, "edit"), "control declares edit");
+  assert.equal(named(hidden, "edit"), undefined, "the neighbor hide omits edit from the provider request");
+  const writeControl = named(control, "write");
+  const writeHidden = named(hidden, "write");
+  assert.ok(writeControl, "control declares write");
+  assert.ok(writeHidden, "hidden case still declares write");
+  assert.equal(writeHidden.description, writeControl.description, "write's declaration is unchanged by the neighbor hide");
+  assert.ok(writeControl.description.endsWith(WRITE_DESCRIPTION_LINE), "write carries its line in the control");
+  assert.equal(writeHidden.description.split(WRITE_DESCRIPTION_LINE).length - 1, 1, "the line appears exactly once");
+  assert.doesNotMatch(WRITE_DESCRIPTION_LINE, /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i, "the line names no other tool");
+  assert.doesNotMatch(writeHidden.description, /use edit\b/i, "no guidance for the hidden tool remains");
+  assert.doesNotMatch(
+    writeHidden.description,
+    /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i,
+    "the whole write declaration mentions no unavailable tool",
+  );
+});
+
 test("with the arm off and the carrier admitted, the first request is byte-identical to the host's: no owned tool here", async (t) => {
   if (host === undefined) {
     t.skip(SKIP_HOST);
@@ -327,6 +370,14 @@ test("in replacement mode an owned tool carries the seam: the lines arrive with 
       [...SURFACE],
       "the request declares exactly the seven native names",
     );
+
+    // Native `write` (not owned here) gains exactly its tool-free line over its arm-off declaration.
+    const offWrite = offDeclarations.find((tool) => tool.name === "write");
+    assert.ok(offWrite, "the arm-off request declares write");
+    assert.deepEqual(named(request, "write"), {
+      ...offWrite,
+      description: `${offWrite.description} ${WRITE_DESCRIPTION_LINE}`,
+    });
 
     // The two declarations only this seam can still change gained their line.
     assert.equal(

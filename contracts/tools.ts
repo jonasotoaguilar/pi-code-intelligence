@@ -358,11 +358,12 @@ export const LS_DESCRIPTION_LINE =
   "Use it for directory entries; use `grep` for content with file paths and line numbers.";
 
 /**
- * `write` stays native and host-executed; this line only steers the choice between whole-file
- * writes and targeted edits. It names `edit`, so it is added only while `edit` is declared.
+ * `write` stays native and host-executed; this line only steers whole-file use. It names no
+ * other tool on purpose: every loadout hook runs against the same pre-hide snapshot, so
+ * another hook's `hiddenDeclarations` can remove a named neighbor after this seam has run
+ * (Risk 3). A tool-free line stays valid in that case and needs no neighbor.
  */
-export const WRITE_DESCRIPTION_LINE =
-  "Use write only to create a new file or replace the whole file; use edit for targeted changes.";
+export const WRITE_DESCRIPTION_LINE = "Use write only to create a new file or replace the whole file.";
 
 /** The four tools, and the one line each gains. No other tool is rewritten by this seam. */
 export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({
@@ -376,13 +377,13 @@ export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Objec
  * The tools each line names. A line is added only when all of them are declared: guidance that names
  * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
  * is absent is withheld rather than half-true. `bash` names `read`, `grep` and `edit`; `find` and
- * `ls` name `grep`; `write` names `edit`.
+ * `ls` name `grep`; `write` names no tool and waits for none.
  */
 export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   bash: Object.freeze(["read", "search", "edit"]),
   find: Object.freeze(["grep"]),
   ls: Object.freeze(["grep"]),
-  write: Object.freeze(["edit"]),
+  write: Object.freeze([]),
 });
 
 /** One declaration as a `prepareLoadout` hook sees it: the name, and the host's own words. */
