@@ -2048,6 +2048,36 @@ describe("extension wiring", () => {
     }
   });
 
+  test("a populated toolcall_start has actual tool content before a later toolcall_end", async () => {
+    const { host, ctx, notifications, setNow } = await responseHarness({});
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    try {
+      const message = assistantMessage({ timestamp: 1_000_000 });
+      await emit(host, "message_start", { type: "message_start", message }, ctx);
+      setNow(1_000_050);
+      const toolCall = { type: "toolCall", id: "call-fixture", name: "read", arguments: { path: "fixture.txt" } };
+      const partial = { ...message, content: [toolCall] };
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial },
+      }, ctx);
+      setNow(1_000_100);
+      await emit(host, "message_update", {
+        type: "message_update", message: partial,
+        assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial, toolCall },
+      }, ctx);
+      setNow(1_000_150);
+      await emit(host, "message_end", {
+        type: "message_end",
+        message: assistantMessage({ timestamp: 1_000_000, stopReason: "toolUse" }),
+      }, ctx);
+      await emitCommand(host, ctx);
+      assert.match(notifications.at(-1) ?? "", /ttft: avg 50 ms over 1 response\(s\), max 50 ms/);
+    } finally {
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+    }
+  });
+
   test("telemetry off records no provider response and no rows", async () => {
     const probe = await responseHarness({ features: { recall: true, outputShaping: true }, telemetry: { enabled: false } });
     const { host, ctx, notifications, agentDir } = probe;

@@ -822,13 +822,55 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    * session swap, tree navigation or shutdown abandons the unfinished probe silently.
    */
   /**
-   * Whether a streamed update carries actual first content. Pinned block `*_start` events are
-   * empty by contract and an aborted empty block is not a token, so only a non-empty delta, a
-   * non-empty completed text/thinking block, or a completed tool call marks TTFT. `start`,
-   * `done` and `error` updates never do.
+   * Whether one partial content block already carries actual content — non-empty text or
+   * thinking, or a tool call with an id, name or argument keys. Only shapes and lengths are
+   * inspected; no argument or text value is ever read into a record.
+   */
+  const blockHasActualContent = (block: unknown): boolean => {
+    if (typeof block !== "object" || block === null || Array.isArray(block)) {
+      return false;
+    }
+    const fields = block as Record<string, unknown>;
+    const nonEmpty = (value: unknown): boolean => typeof value === "string" && value.length > 0;
+    switch (fields["type"]) {
+      case "text":
+        return nonEmpty(fields["text"]);
+      case "thinking":
+        return nonEmpty(fields["thinking"]) || nonEmpty(fields["text"]);
+      case "toolCall": {
+        if (nonEmpty(fields["id"]) || nonEmpty(fields["name"])) {
+          return true;
+        }
+        const args = fields["arguments"];
+        return (
+          typeof args === "object" &&
+          args !== null &&
+          !Array.isArray(args) &&
+          Object.keys(args).length > 0
+        );
+      }
+      default:
+        return false;
+    }
+  };
+  /**
+   * Whether a streamed update carries actual first content. A non-empty delta, a non-empty
+   * completed text/thinking block, or a completed tool call marks TTFT — as does a `*_start`
+   * whose partial already carries a populated block (some providers deliver the tool call at
+   * start). An empty block start (the pinned shape, and the aborted-empty case) never does,
+   * and neither do `start`, `done` or `error` updates.
    */
   const hasFirstContent = (
-    update: { type?: unknown; delta?: unknown; content?: unknown; toolCall?: unknown } | undefined,
+    update:
+      | {
+          type?: unknown;
+          delta?: unknown;
+          content?: unknown;
+          toolCall?: unknown;
+          partial?: unknown;
+          contentIndex?: unknown;
+        }
+      | undefined,
   ): boolean => {
     switch (update?.type) {
       case "text_delta":
@@ -840,6 +882,24 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         return typeof update.content === "string" && update.content.length > 0;
       case "toolcall_end":
         return typeof update.toolCall === "object" && update.toolCall !== null;
+      case "text_start":
+      case "thinking_start":
+      case "toolcall_start": {
+        const partial =
+          typeof update.partial === "object" && update.partial !== null
+            ? (update.partial as { content?: unknown })
+            : undefined;
+        const blocks = Array.isArray(partial?.content) ? partial.content : [];
+        const index =
+          typeof update.contentIndex === "number" &&
+          Number.isInteger(update.contentIndex) &&
+          update.contentIndex >= 0
+            ? update.contentIndex
+            : undefined;
+        const candidates =
+          index !== undefined && blocks[index] !== undefined ? [blocks[index]] : blocks;
+        return candidates.some(blockHasActualContent);
+      }
       default:
         return false;
     }
@@ -931,7 +991,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         return undefined;
       }
       const update = (event as {
-        assistantMessageEvent?: { type?: unknown; delta?: unknown; content?: unknown; toolCall?: unknown };
+        assistantMessageEvent?: {
+          type?: unknown;
+          delta?: unknown;
+          content?: unknown;
+          toolCall?: unknown;
+          partial?: unknown;
+          contentIndex?: unknown;
+        };
       } | undefined)?.assistantMessageEvent;
       if (hasFirstContent(update)) {
         probe.firstTokenAtMs = probe.recorder.now();

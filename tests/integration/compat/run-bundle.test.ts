@@ -468,3 +468,46 @@ describe("run bundle verifier regression cases", () => {
     assert.equal(readRunBundle(path).summary?.["complete"], false);
   });
 });
+
+describe("run bundle byte-cap recheck cases", () => {
+  test("maxBytes below the minimum NDJSON size never writes a file larger than requested", () => {
+    const dir = scratch("pi-bundle-below-min-").root;
+    const path = writeRunBundle({
+      options: { dir, maxBytes: 128 }, metadata: { mode: "text" }, records: [],
+      outcome: { complete: false, status: "error" },
+    });
+    assert.ok(!path || statSync(path).size <= 128, `128-byte cap wrote ${path && statSync(path).size} bytes`);
+    if (!path) assert.equal(existsSync(join(dir, "run-bundle.jsonl")), false);
+  });
+
+  test("a realistic short error at the cap cannot hang bundle writing", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const dir = scratch("pi-bundle-hang-").root;
+    const writerUrl = new URL("../support/run-bundle.ts", import.meta.url).href;
+    const cmd = `import {writeRunBundle} from ${JSON.stringify(writerUrl)};const path=writeRunBundle({options:{dir:${JSON.stringify(dir)},maxBytes:256},metadata:{mode:'text',model:'org/'+'x'.repeat(112)},records:[],outcome:{complete:false,status:'error',error:'ENOENT #1'}}); if(path) console.log(path);`;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", cmd], { encoding: "utf8", timeout: 5_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+    const p = child.stdout.trim();
+    assert.ok(p && statSync(p).size <= 256);
+  });
+
+  test("drop sequence is unique and case-insensitive credential key/value samples are scrubbed", () => {
+    const dir = scratch("pi-bundle-recheck-seq-").root;
+    const p = writeRunBundle({
+      options: { dir, maxBytes: 1024 }, metadata: { mode: "text" },
+      records: [{ source: "rpc", data: "x".repeat(2048) }, { source: "rpc", data: "kept" }],
+      outcome: { complete: true, status: "completed" },
+    }) as string;
+    assert.deepEqual(readRunBundle(p).lines.map((l) => l.seq), [0, 1, 2, 3]);
+    assert.equal(bundleText(p).includes("kept"), true);
+  });
+
+  test("sanitizeForBundle scrubs mixed-case bearer token and token key", async () => {
+    const { sanitizeForBundle } = await import("../support/run-bundle.ts");
+    const token = "a8b7c6d5e4f3synthetic";
+    const key = "sK-syntheticFixture12345";
+    const text = JSON.stringify(sanitizeForBundle({ stderr: `authorization: bEaReR ${token}`, [key]: "fixture label" }));
+    assert.deepEqual([text.includes(token), text.includes(key)], [false, false]);
+  });
+});

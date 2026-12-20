@@ -203,7 +203,11 @@ function lineOf(record: Readonly<Record<string, unknown>>): string {
  */
 export function writeRunBundle(input: RunBundleWriteInput): string | undefined {
   try {
-    const maxBytes = Math.max(256, Math.floor(input.options.maxBytes ?? DEFAULT_BUNDLE_MAX_BYTES));
+    // The requested cap is honored exactly (no silent minimum): a cap below the smallest
+    // valid bundle writes nothing and returns undefined (see the minimal check below).
+    const maxBytes =
+      input.options.maxBytes === undefined ? DEFAULT_BUNDLE_MAX_BYTES : Math.floor(input.options.maxBytes);
+    if (!Number.isFinite(maxBytes)) return undefined;
     const maxLines = Math.max(MIN_LINES, Math.floor(input.options.maxLines ?? DEFAULT_BUNDLE_MAX_LINES));
     const metadata = sanitizeForBundle(input.metadata) as Record<string, unknown>;
     const outcome = sanitizeForBundle(input.outcome) as Record<string, unknown>;
@@ -243,6 +247,26 @@ export function writeRunBundle(input: RunBundleWriteInput): string | undefined {
       }
       retained.push({ atMs: record.atMs ?? index, source: record.source, data });
       usedBytes += lineBytes;
+    }
+
+    // Smallest well-formed bundle: minimal header + minimal summary. If even that does not
+    // fit the requested cap, writing anything would exceed it — write nothing.
+    const minimalLinesFor = (complete: boolean, droppedCount: number): string[] => [
+      lineOf({ kind: "header", version: RUN_BUNDLE_VERSION, seq: 0, metadata: { truncated: true } }),
+      lineOf({
+        kind: "summary",
+        seq: 1,
+        complete,
+        status: "",
+        recordCount: 0,
+        droppedRecords: droppedCount,
+        truncated: droppedCount > 0,
+      }),
+    ];
+    const byteLengthOf = (candidate: readonly string[]): number =>
+      Buffer.byteLength(candidate.join("\n"), "utf8") + 1;
+    if (byteLengthOf(minimalLinesFor(outcome["complete"] === true, 0)) > maxBytes) {
+      return undefined;
     }
 
     const summaryOutcome: Record<string, unknown> = { ...outcome };
@@ -287,7 +311,12 @@ export function writeRunBundle(input: RunBundleWriteInput): string | undefined {
       includeMarker = false;
       lines = buildLines();
     }
-    while (totalBytes(lines) > maxBytes) {
+    // Shrink the longest summary string by more than the excess each round. Character
+    // length strictly decreases every iteration (no floor), so this always terminates;
+    // the guard is a backstop that falls through to the minimal bundle below.
+    let guard = 0;
+    while (totalBytes(lines) > maxBytes && guard < 1024) {
+      guard += 1;
       let longestKey: string | undefined;
       let longestValue = "";
       for (const [key, value] of Object.entries(summaryOutcome)) {
@@ -296,29 +325,19 @@ export function writeRunBundle(input: RunBundleWriteInput): string | undefined {
           longestValue = value;
         }
       }
-      if (longestKey === undefined || longestValue.length <= 8) break;
+      if (longestKey === undefined || longestValue.length === 0) break;
       const excess = totalBytes(lines) - maxBytes;
-      const keep = Math.max(8, longestValue.length - excess - 16);
-      summaryOutcome[longestKey] = `${longestValue.slice(0, keep)}…`;
+      const keep = Math.max(0, longestValue.length - excess - 4);
+      summaryOutcome[longestKey] = keep === 0 ? "" : `${longestValue.slice(0, keep - 1)}…`;
       lines = buildLines();
     }
     if (totalBytes(lines) > maxBytes) {
-      // Smallest well-formed bundle that fits: minimal header + minimal summary.
-      headerMetadata = minimalMetadata;
-      const minimalSummary = {
-        kind: "summary",
-        seq: 1,
-        complete: summaryOutcome["complete"] === true,
-        status: typeof summaryOutcome["status"] === "string" ? summaryOutcome["status"].slice(0, 16) : "",
-        droppedRecords: dropped,
-        truncated: dropped > 0,
-      };
-      const minimalLines = [headerLine(minimalMetadata), lineOf(minimalSummary)];
-      if (totalBytes(minimalLines) > maxBytes) {
-        lines = [lineOf({ kind: "header", version: RUN_BUNDLE_VERSION, seq: 0, metadata: minimalMetadata }), lineOf({ ...minimalSummary, status: "" })];
-      } else {
-        lines = minimalLines;
-      }
+      lines = minimalLinesFor(summaryOutcome["complete"] === true, dropped);
+    }
+    if (totalBytes(lines) > maxBytes) {
+      // Even the minimal bundle exceeds the cap (e.g. dropped-count digits grew it):
+      // write nothing rather than exceed the requested cap.
+      return undefined;
     }
 
     const path = bundleFilePath(input.options);

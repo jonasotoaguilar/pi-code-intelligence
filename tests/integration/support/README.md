@@ -25,8 +25,12 @@ RPC spawn ENOENT, after which the baseline diagnostic still propagates), so the 
 inspected without re-running. Everything is sanitized before writing: secret-looking keys,
 secret-shaped keys (case-insensitive bearer credentials, token-shaped keys) and values, and
 user-home/tmp paths are redacted, and environment values never appear. The byte cap is strict
-even for degenerate caps and oversized trailers. Writing is best-effort — a failed write
-returns `undefined` and never masks the host result.
+even for degenerate caps and oversized trailers: enforcement sheds records, then the marker,
+then long summary strings, then falls back to a minimal header+summary bundle. The requested
+cap is honored exactly with no silent minimum — if it is below the smallest valid bundle
+(roughly 180 bytes), nothing is written and the writer returns `undefined`, exactly like a
+failed write. Writing is best-effort — a failed write returns `undefined` and never masks
+the host result.
 
 Without the opt-in (the default) nothing changes: no bundle file is written anywhere and the
 existing artifacts/API are untouched.
