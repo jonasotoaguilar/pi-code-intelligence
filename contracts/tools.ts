@@ -289,15 +289,16 @@ export const BASH_ANNOTATION_MAX_BYTES = 768;
 export const BASH_ANNOTATION_DEADLINE_MS = 2_000;
 
 /**
- * The tool that does each recognized job with structure (S10). Every line names the tool explicitly
- * and says what it returns, so the addition is the instruction and never a second result.
+ * The tool that does each recognized job with structure (S10). Every line names a base tool
+ * explicitly and says what it returns, so the addition is the instruction and never a second
+ * result. No optional non-base tool (such as `explore`) is ever named: the single base-surface
+ * design covers base tools only.
  */
 export const BASH_SEARCH_ALTERNATIVE =
   "the `grep` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
-  "definition, callers and tests; `explore` answers who calls it and what a change breaks.";
+  "definition, callers and tests.";
 export const BASH_PATH_SEARCH_ALTERNATIVE =
-  "the native `find` and `ls` answer a path listing unchanged, and `explore` answers which file " +
-  "defines or references a symbol.";
+  "the native `find` and `ls` answer a path listing unchanged.";
 export const BASH_READ_ALTERNATIVE =
   "the `read` tool returns the same bytes with `symbol`, `section` and `key` selectors and several " +
   "files in one call; the graph lists no per-file symbols, so no range is guessed here.";
@@ -306,11 +307,12 @@ export const BASH_RANGED_READ_ALTERNATIVE =
   "resolves a whole definition with `symbol` when the name is known.";
 
 /**
- * The one line a graph that cannot answer leaves behind: the alternative, named, and the explicit
- * statement that no range was invented for it. A missing, unready or denied provider all land here.
+ * The one line a graph that cannot answer leaves behind: the provider's state and the explicit
+ * statement that no range was invented for it. It names no optional tool. A missing, unready or
+ * denied provider all land here.
  */
 export function bashGraphSkippedLine(detail: string): string {
-  return `the structural provider ${detail}; use \`explore\` for the definition - no range was guessed.`;
+  return `the structural provider ${detail}; no range was guessed.`;
 }
 
 /** The verified range line, printed only for an item the graph marked current. */
@@ -358,12 +360,12 @@ export const LS_DESCRIPTION_LINE =
   "Use it for directory entries; use `grep` for content with file paths and line numbers.";
 
 /**
- * `write` stays native and host-executed; this line only steers whole-file use. It names no
- * other tool on purpose: every loadout hook runs against the same pre-hide snapshot, so
- * another hook's `hiddenDeclarations` can remove a named neighbor after this seam has run
- * (Risk 3). A tool-free line stays valid in that case and needs no neighbor.
+ * `write` stays native and host-executed; this line steers whole-file use and names `edit` for
+ * targeted changes. Base tools are always declared in the single product design, so the line is
+ * added whenever `write` itself is declared and the augmentation arm is on.
  */
-export const WRITE_DESCRIPTION_LINE = "Use write only to create a new file or replace the whole file.";
+export const WRITE_DESCRIPTION_LINE =
+  "Use write to create a new file or replace the whole file; use edit for targeted changes.";
 
 /** The four tools, and the one line each gains. No other tool is rewritten by this seam. */
 export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Object.freeze({
@@ -371,19 +373,6 @@ export const LOADOUT_DESCRIPTION_LINES: Readonly<Record<string, string>> = Objec
   find: FIND_DESCRIPTION_LINE,
   ls: LS_DESCRIPTION_LINE,
   write: WRITE_DESCRIPTION_LINE,
-});
-
-/**
- * The tools each line names. A line is added only when all of them are declared: guidance that names
- * a tool the session cannot call is the defect `TOOL_CONTRACTS.md` §1.1 forbids, so a line whose tool
- * is absent is withheld rather than half-true. `bash` names `read`, `grep` and `edit`; `find` and
- * `ls` name `grep`; `write` names no tool and waits for none.
- */
-export const LOADOUT_DESCRIPTION_NEIGHBORS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  bash: Object.freeze(["read", "search", "edit"]),
-  find: Object.freeze(["grep"]),
-  ls: Object.freeze(["grep"]),
-  write: Object.freeze([]),
 });
 
 /** One declaration as a `prepareLoadout` hook sees it: the name, and the host's own words. */
@@ -394,9 +383,10 @@ export interface LoadoutDeclaration {
 
 /**
  * The `descriptions` change for one loadout: the host's own description with exactly one line
- * appended, for each declared tool whose line names only declared tools and whose description does
- * not already carry that line. Everything else is absent from the map, so the host keeps its own
- * words byte for byte; an empty map means no change.
+ * appended, for each declared tool whose description does not already carry that line. Under the
+ * single base-surface design a line is added whenever its target tool is declared; it never waits
+ * for any other tool. Everything else is absent from the map, so the host keeps its own words byte
+ * for byte; an empty map means no change.
  *
  * The second condition is the replacement-mode case for `bash` (T18): the owned tool appends
  * {@link LOADOUT_DESCRIPTION_LINES}' own constant to the host's description, so the seam must not
@@ -409,10 +399,6 @@ export function loadoutDescriptionChanges(
   const changes: Record<string, string> = {};
   for (const [name, line] of Object.entries(LOADOUT_DESCRIPTION_LINES)) {
     if (!names.has(name)) {
-      continue;
-    }
-    const neighbors = LOADOUT_DESCRIPTION_NEIGHBORS[name] ?? [];
-    if (!neighbors.every((neighbor) => names.has(neighbor))) {
       continue;
     }
     const tool = declared.find((candidate) => candidate.name === name);

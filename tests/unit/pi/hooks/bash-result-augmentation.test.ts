@@ -153,7 +153,7 @@ describe("a command that is not a literal search or read is left alone", () => {
     const annotation = annotationOf(text);
     assert.ok(annotation, `the capture is annotated: ${text}`);
     assert.match(annotation, /`grep` tool/, "the block names the tool that answers the pattern");
-    assert.match(annotation, /`explore`/, "the block names the tool that answers the relations");
+    assert.doesNotMatch(annotation, /`explore`/, "optional explore is never advertised");
     assert.equal(text.startsWith(capture), true, "the host's own bytes are an exact prefix");
   });
 

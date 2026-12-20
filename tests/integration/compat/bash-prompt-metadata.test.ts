@@ -9,10 +9,12 @@
  * Rounds 1-3 of this task tried to keep the replacement honest about *which* tools the session has,
  * and each round closed one way the text could name an absent tool while opening another, because
  * the set is changed by other extensions after this package has spoken (L53). The shipped text now
- * names no tool at all, so the last part of this file is the reproduction set that used to break it:
+ * snippet names no other tool, so the last part of this file is the reproduction set that used to break it:
  * a narrow allowlist, a `session_start` deactivation, a deactivation from another extension's own
  * `before_agent_start`, a `prepareLoadout` that hides one declaration, and the full set. In every
- * one, what the request carries about `bash` is the same text, and it names nothing.
+ * one, what the request carries about `bash` is the same text. Under the single base-surface
+ * design the owned purpose clause and the seam line name the base tools (`read`, `search`,
+ * `edit`) unconditionally.
  *
  * The harness is the context-visibility probe (`tests/integration/visibility/`), which registers an
  * in-process scripted transport and records, per request, the transcript and the rendered leading
@@ -202,9 +204,9 @@ test("with only bash declared, the row is the same text and still names no tool"
     t.skip(SKIP_HOST);
     return;
   }
-  // `--tools bash` is the narrowest session there is. Because the shipped text names no tool, it is
-  // the same text here as in a full session — there is no second version to drift, and nothing in
-  // the declaration points at a tool this model cannot call.
+  // `--tools bash` is the narrowest session there is. The snippet names no other tool, and under
+  // the single design the owned clause names the base tools unconditionally, so the text is the
+  // same here as in a full session — there is no second version to drift.
   const session = await open(replacement(["bash"]), "bash");
   try {
     await session.prompt("run the seed command");
@@ -238,8 +240,8 @@ test("with the arm on, the loadout seam states the sentence once on the owned ba
     t.skip(SKIP_HOST);
     return;
   }
-  // The sentence is the loadout seam's; it is appended when the tools it names (read, search, edit)
-  // and `bash` are declared, which this session's selection includes.
+  // The sentence is the loadout seam's; it is appended when `bash` is declared and the arm is on,
+  // which this session's selection includes.
   const session = await open(replacement(["bash"], true), "read, grep, edit, bash, find, ls, search");
   try {
     await session.prompt("run the seed command");
@@ -268,8 +270,8 @@ test("with codemode declared and search hidden, the first request's bash keeps t
   // T8: the host's codemode prepare hook rewrites declared descriptions from the initial
   // definitions, so a boundary carried only by this package's loadout seam can be lost there.
   // The clause is in the owned definition, so it survives that rewrite with the arm off and with
-  // `search` not declared at all: it names no neighbouring tool, so nothing here depends on the
-  // declared set. The seam's named sentence is absent: with the arm off nothing appends it, and
+  // `search` not declared in this request: under the single design it names the base tools
+  // unconditionally. The seam's named sentence is absent: with the arm off nothing appends it, and
   // the codemode rewrite does not add it.
   const session = await open(replacement(["bash"]), "read, grep, edit, bash, codemode");
   try {
@@ -392,16 +394,13 @@ interface Scenario {
   readonly fixture?: keyof typeof FIXTURES;
   /** The names the first request declares, in the host's own order. */
   readonly declared: readonly string[];
-  /** Whether the seam appends the bash sentence: it names read, search and edit, so it needs all three. */
+  /** Whether the seam appends the bash sentence: under the single design it appears whenever `bash` is declared and the arm is on. */
   readonly bashLine: boolean;
 }
 
 /**
- * The reproduction set, one real host each. The bash sentence now names `read`, `grep` and `edit`,
- * and the seam adds it only when all three are admitted: the three narrowing scenarios drop at least
- * one of them, so they must not see the sentence. Hiding one request declaration does not narrow the
- * admitted set the seam sees, so the sentence still appears there naming a tool the request hides —
- * the documented cost of naming tools, kept visible in this case.
+ * The reproduction set, one real host each. Under the single base-surface design the seam adds
+ * the bash sentence whenever `bash` is declared and the arm is on, in every scenario here.
  */
 const SCENARIOS: readonly Scenario[] = [
   {
@@ -415,21 +414,21 @@ const SCENARIOS: readonly Scenario[] = [
     tools: "bash,read,grep,edit,find",
     fixture: "sessionStartDeactivate",
     declared: ["bash"],
-    bashLine: false,
+    bashLine: true,
   },
   {
     label: "an extension that narrows the set in its own before_agent_start",
     tools: "bash,read,grep,edit,find",
     fixture: "beforeAgentDeactivate",
     declared: ["bash"],
-    bashLine: false,
+    bashLine: true,
   },
   {
     label: "an extension that reassigns the prompt's selected tools in its own before_agent_start",
     tools: "bash,read,grep,edit,find",
     fixture: "beforeAgentSelect",
     declared: ["bash"],
-    bashLine: false,
+    bashLine: true,
   },
   {
     label: "a loadout that hides one declaration from the request",
@@ -441,7 +440,7 @@ const SCENARIOS: readonly Scenario[] = [
 ];
 
 for (const scenario of SCENARIOS) {
-  test(`the bash row, guidelines and description name no tool: ${scenario.label}`, async (t) => {
+  test(`the bash row and guidelines name no other tool and the description carries the base guidance: ${scenario.label}`, async (t) => {
     if (host === undefined) {
       t.skip(SKIP_HOST);
       return;
@@ -472,14 +471,13 @@ for (const scenario of SCENARIOS) {
         assert.deepEqual(forbiddenIn(guideline), [], `${scenario.label}: ${guideline}`);
       }
 
-      // The declaration carries the seam's sentence only when every tool it names is declared:
-      // bash names read, search and edit, so a scenario that narrowed them away must not see it.
+      // The declaration carries the seam's sentence whenever bash is declared and the arm is on.
       const bash = declared(request, "bash");
       assert.ok(bash, `${scenario.label}: bash is declared`);
       assert.equal(
         bash.description.endsWith(BASH_DESCRIPTION_LINE),
         scenario.bashLine,
-        `${scenario.label}: the sentence is appended only when its tools are declared: ${bash.description}`,
+        `${scenario.label}: the sentence is appended for a declared bash with the arm on: ${bash.description}`,
       );
       if (scenario.bashLine) {
         assert.equal(

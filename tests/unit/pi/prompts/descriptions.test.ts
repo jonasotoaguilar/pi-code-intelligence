@@ -129,14 +129,14 @@ test("(a) the rewritten description reaches the declared tool and names the anti
   assert.equal(write?.description, `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`, "write gains exactly its one line");
 });
 
-test("without edit declared the tool-free write line still appears, and a write already carrying it is untouched", () => {
+test("without edit declared the write line still appears, and a write already carrying it is untouched", () => {
   const seam = carrier({ enabled: true });
   const withoutEdit = hostDeclarations().filter((tool) => tool.name !== "edit");
   const changes = seam.changes(withoutEdit);
   assert.equal(
     changes.descriptions?.["write"],
     `${HOST_WRITE} ${WRITE_DESCRIPTION_LINE}`,
-    "the line names no tool, so no edit means no withholding",
+    "declared-tool delivery: the line appears whenever write is declared",
   );
   const withoutWrite = hostDeclarations().filter((tool) => tool.name !== "write");
   assert.equal(seam.changes(withoutWrite).descriptions?.["write"], undefined, "withheld only when write itself is absent");
@@ -204,26 +204,21 @@ test("a configuration that turns the arm off mid-session stops rewriting", () =>
   assert.deepEqual([...(off.hiddenDeclarations ?? [])], [TOOL_DESCRIPTION_CARRIER], "the carrier stays hidden");
 });
 
-test("a session without the neighbouring tools gets no line that names one, bash included", () => {
+test("every declared target gains its line even when other base tools are not in the declaration list", () => {
   const declared = hostDeclarations().filter((tool) => tool.name !== "grep" && tool.name !== "search");
   const changes = carrier({ enabled: true }).changes(declared);
-  assert.equal(changes.descriptions?.["find"], undefined, "find's line names grep, which is absent");
-  assert.equal(changes.descriptions?.["ls"], undefined);
-  // Every line now names the tools it points at: bash names read, search and edit, so without
-  // search it would name a tool the session cannot call. The condition withholds it instead.
-  assert.equal(changes.descriptions?.["bash"], undefined, "bash's line names grep, which is absent");
+  const byName = (name: string): string => declared.find((tool) => tool.name === name)?.description ?? "";
+  assert.equal(changes.descriptions?.["find"], `${HOST_FIND} ${FIND_DESCRIPTION_LINE}`, "find's line appears for a declared find");
+  assert.equal(changes.descriptions?.["ls"], `${HOST_LS} ${LS_DESCRIPTION_LINE}`, "ls's line appears for a declared ls");
+  assert.equal(changes.descriptions?.["bash"], `${byName("bash")} ${BASH_DESCRIPTION_LINE}`, "bash's line appears for a declared bash");
+  assert.equal(changes.descriptions?.["write"], `${byName("write")} ${WRITE_DESCRIPTION_LINE}`, "write's line appears for a declared write");
   const withAll = carrier({ enabled: true }).changes(hostDeclarations());
   const bash = hostDeclarations().find((tool) => tool.name === "bash");
   assert.ok(bash !== undefined);
   assert.equal(withAll.descriptions?.["bash"], `${bash.description} ${BASH_DESCRIPTION_LINE}`);
-  const described = declaredAfter(declared, changes);
-  for (const name of ["read", "edit", "find", "ls", "grep"]) {
-    assert.equal(
-      described.find((tool) => tool.name === name)?.description,
-      declared.find((tool) => tool.name === name)?.description,
-      `${name} is untouched`,
-    );
-  }
+  // A target that is not declared gains nothing.
+  const lone = carrier({ enabled: true }).changes([declared.find((tool) => tool.name === "bash") as Declaration]);
+  assert.deepEqual(Object.keys(lone.descriptions ?? {}), ["bash"], "only the declared target is rewritten");
 });
 
 /* -------------------------------------------------------------------------- */

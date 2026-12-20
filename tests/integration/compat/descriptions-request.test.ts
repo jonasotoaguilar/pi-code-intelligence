@@ -115,8 +115,7 @@ async function open(input: {
 
 /**
  * The arm this seam ships behind: `features.augmentation`, nothing else. Pinned to the historical
- * `augmented` surface (native read/grep/edit/bash, no replacements) while keeping `search` on, so
- * the bash loadout line's declared neighbors (`read`, `search`, `edit`) are present; an owned
+ * `augmented` surface (native read/grep/edit/bash, no replacements) while keeping `search` on; an owned
  * `bash` would itself carry this seam, changing what the control measures.
  */
 function augmentation(enabled: boolean): unknown {
@@ -242,14 +241,14 @@ test("another loadout hook hiding codemode does not leave guidance for it on edi
   }
 });
 
-test("a neighbor hook hiding edit leaves the tool-free write line valid and naming no unavailable tool", async (t) => {
+test("a neighbor hook hiding edit leaves the write line naming edit under the single base-surface design", async (t) => {
   if (host === undefined) {
     t.skip(SKIP_HOST);
     return;
   }
-  // Risk 3 regression: every loadout hook runs against the same pre-hide snapshot, so this
-  // seam cannot react to another hook's `hiddenDeclarations`. The write line therefore names
-  // no tool at all; hiding `edit` must leave it valid, present once, and unchanged.
+  // Single base-surface design: base tools are always declared in the product design, and the
+  // write line names `edit` explicitly. A neighbor hide of `edit` in this probe does not change
+  // the published line: it stays present once and unchanged.
   const tools = `read,edit,write,${META_TOOL_NAME},${TOOL_DESCRIPTION_CARRIER}`;
   async function capture(hide?: string): Promise<ProbeRecord> {
     const { session } = await open({
@@ -276,13 +275,8 @@ test("a neighbor hook hiding edit leaves the tool-free write line valid and nami
   assert.equal(writeHidden.description, writeControl.description, "write's declaration is unchanged by the neighbor hide");
   assert.ok(writeControl.description.endsWith(WRITE_DESCRIPTION_LINE), "write carries its line in the control");
   assert.equal(writeHidden.description.split(WRITE_DESCRIPTION_LINE).length - 1, 1, "the line appears exactly once");
-  assert.doesNotMatch(WRITE_DESCRIPTION_LINE, /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i, "the line names no other tool");
-  assert.doesNotMatch(writeHidden.description, /use edit\b/i, "no guidance for the hidden tool remains");
-  assert.doesNotMatch(
-    writeHidden.description,
-    /\b(?:read|grep|edit|bash|find|ls|search|explore|recall)\b/i,
-    "the whole write declaration mentions no unavailable tool",
-  );
+  assert.match(WRITE_DESCRIPTION_LINE, /use edit for targeted changes\./, "the line names edit explicitly");
+  assert.match(writeHidden.description, /use edit for targeted changes\./, "the published guidance is unconditional under the single design");
 });
 
 test("with the arm off and the carrier admitted, the first request is byte-identical to the host's: no owned tool here", async (t) => {

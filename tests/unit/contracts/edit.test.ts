@@ -168,8 +168,8 @@ describe("edit contract", () => {
       'edit: "range" must be an object with integer "startLine" and "endLine".',
       'edit: "range" startLine and endLine must be integers >= 1 with startLine <= endLine.',
       "edit: range file is not valid UTF-8 in <path>; nothing was changed.",
-      "edit: range <start>-<end> is out of range for <path> (<n> line(s)); re-read the file and retry within 1..<n>; nothing was changed.",
-      "edit: range file changed after it was read in <path>; re-read the file and retry fresh; nothing was changed.",
+      "edit: range <start>-<end> is out of range for <path> (<n> line(s)); use `read` to re-read the file and retry within 1..<n>; nothing was changed.",
+      "edit: range file changed after it was read in <path>; use `read` to re-read the file and retry fresh; nothing was changed.",
       "edit: range produced no change in <path>; check that newText differs from the selected lines; nothing was changed.",
       "Successfully edited lines <start>-<end> in <path>.",
     ]) {
@@ -192,8 +192,8 @@ describe("edit contract", () => {
       'edit: "symbol" requires a string "newText" (use "" to delete the symbol\'s lines).',
       'edit: "symbol" requires a non-empty string "symbol".',
       'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".',
-      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
-      'edit: symbol "x" was not found in <path>; read the file with plain offset/limit or search for the identifier',
+      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'edit: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
       "primary definitions (lines <ranges>); pass \"range\" with explicit lines instead; nothing was changed.",
       'Successfully edited symbol "<name>" lines <start>-<end> in <path>.',
     ]) {
@@ -204,6 +204,28 @@ describe("edit contract", () => {
     assert.match(section, /`details` `\{symbol, relativePath, range:\{startLine,endLine\}, replacedLines\}`/);
     assert.match(section, /`symbol` is an optional non-empty string/);
     assert.match(section, /\{ path: string; symbol: string; newText: string \}/);
+  });
+
+  test("error quotes containing backticked tool names are one double-backtick code span", () => {
+    // A single-backtick span around a quote that itself contains `read`/`search` renders split
+    // and strips the literal tool markers; the double-backtick span keeps one code span.
+    for (const line of CONTRACT.split("\n")) {
+      for (const match of line.matchAll(/``[^`]*`(read|search)`[^`]*``/g)) {
+        assert.ok(match[0].startsWith("``") && match[0].endsWith("``"), `double-backtick span: ${match[0]}`);
+      }
+    }
+    for (const message of [
+      'edit: range <start>-<end> is out of range for <path> (<n> line(s)); use `read` to re-read the file and retry within 1..<n>; nothing was changed.',
+      'edit: range file changed after it was read in <path>; use `read` to re-read the file and retry fresh; nothing was changed.',
+      'edit: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'edit: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: <denial reason>; use `read` with offset/limit or `search` for the identifier',
+    ]) {
+      assert.ok(CONTRACT.includes("``" + message + "``"), `one double-backtick span quotes: ${message}`);
+    }
   });
 
   test("the inventory row names edit's additive batch, and write stays preserved", () => {

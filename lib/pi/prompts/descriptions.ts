@@ -25,9 +25,9 @@
  * `descriptions` map, so every description this seam would rewrite is byte-identical to the host's,
  * and a default install gains no byte from the seam. The guarantee stops there, because it cannot
  * reach a tool this package owns: an owned replacement carries its own `<tools>` metadata in either
- * arm, since the arm gates a line and the registration of the fallback carrier, never a same-name replacement. The `bash` line is the seam's
- * and names no tool, so it is added whenever the arm is on and `bash` is declared — there is no set
- * it could be wrong about. `contracts/TOOL_CONTRACTS.md` §"the loadout seam's four lines" states
+ * arm, since the arm gates a line and the registration of the fallback carrier, never a same-name replacement. Under the single
+ * base-surface design each line is added whenever its target tool is declared and the arm is on;
+ * no line waits for any other tool. `contracts/TOOL_CONTRACTS.md` §"the loadout seam's four lines" states
  * that split.
  *
  * The carrier is also the *last* resort. In `integration.mode: "replacement"` this package already

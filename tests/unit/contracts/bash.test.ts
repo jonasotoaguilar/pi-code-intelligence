@@ -42,9 +42,19 @@ describe("bash annotation: bounds", () => {
 describe("bash annotation: the tools it names", () => {
   test("every literal job names the tool that answers it", () => {
     assert.match(BASH_SEARCH_ALTERNATIVE, /`grep`/);
-    assert.match(BASH_SEARCH_ALTERNATIVE, /`explore`/);
+    assert.doesNotMatch(BASH_SEARCH_ALTERNATIVE, /`explore`/, "optional explore is never advertised");
     assert.match(BASH_PATH_SEARCH_ALTERNATIVE, /`find`/);
-    assert.match(BASH_PATH_SEARCH_ALTERNATIVE, /`explore`/);
+    assert.doesNotMatch(BASH_PATH_SEARCH_ALTERNATIVE, /`explore`/, "optional explore is never advertised");
+    for (const line of [
+      BASH_SEARCH_ALTERNATIVE,
+      BASH_PATH_SEARCH_ALTERNATIVE,
+      BASH_READ_ALTERNATIVE,
+      BASH_RANGED_READ_ALTERNATIVE,
+    ]) {
+      for (const optional of ["explore", "recall", "codemode"]) {
+        assert.equal(line.includes("`" + optional + "`"), false, `optional ${optional} never named: ${line}`);
+      }
+    }
     assert.match(BASH_READ_ALTERNATIVE, /`read`/);
     assert.match(BASH_READ_ALTERNATIVE, /`symbol`/);
     assert.match(BASH_RANGED_READ_ALTERNATIVE, /`read`/);
@@ -67,9 +77,9 @@ describe("bash annotation: the tools it names", () => {
 });
 
 describe("bash annotation: a graph that cannot answer", () => {
-  test("names the alternative and states that no range was guessed", () => {
+  test("states the provider state and that no range was guessed, naming no optional tool", () => {
     const line = bashGraphSkippedLine("is not-initialized: no index for this workspace");
-    assert.match(line, /`explore`/);
+    assert.doesNotMatch(line, /`explore`/, "optional explore is never advertised");
     assert.match(line, /no range was guessed/);
     assert.match(line, /not-initialized/);
     assert.ok(line.length < MAX_ANNOTATION_LINE_CHARS);

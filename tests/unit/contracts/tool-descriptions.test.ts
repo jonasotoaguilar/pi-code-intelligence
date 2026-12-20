@@ -7,7 +7,6 @@ import {
   FIND_DESCRIPTION_LINE,
   LOADOUT_DESCRIPTION_LINES,
   LOADOUT_DESCRIPTION_MAX_ADDED_BYTES,
-  LOADOUT_DESCRIPTION_NEIGHBORS,
   LS_DESCRIPTION_LINE,
   WRITE_DESCRIPTION_LINE,
   loadoutDescriptionChanges,
@@ -74,19 +73,20 @@ describe("the loadout description text", () => {
   test("the write line is the exact bounded guidance and stays inside the budget", () => {
     assert.equal(
       WRITE_DESCRIPTION_LINE,
-      "Use write only to create a new file or replace the whole file.",
+      "Use write to create a new file or replace the whole file; use edit for targeted changes.",
     );
     assert.equal(LOADOUT_DESCRIPTION_LINES["write"], WRITE_DESCRIPTION_LINE);
     const addedBytes = Buffer.byteLength(` ${WRITE_DESCRIPTION_LINE}`, "utf8");
-    assert.equal(addedBytes, 63, "one joining space plus the line");
+    assert.equal(addedBytes, 89, "one joining space plus the 88-byte line");
     assert.ok(addedBytes <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "the write line alone fits the total budget");
   });
 
-  test("the write line names no other tool, so a neighbor hide can never strand it", () => {
-    for (const tool of ["read", "grep", "edit", "bash", "find", "ls", "search", "explore", "recall"]) {
+  test("the write line names edit for targeted changes under the single base-surface design", () => {
+    assert.match(WRITE_DESCRIPTION_LINE, /\buse edit for targeted changes\./, "edit is named explicitly");
+    assert.match(WRITE_DESCRIPTION_LINE, /create a new file or replace the whole file/, "whole-file use is stated");
+    for (const tool of ["read", "grep", "bash", "find", "ls", "search", "explore", "recall"]) {
       assert.ok(!new RegExp(`\\b${tool}\\b`, "i").test(WRITE_DESCRIPTION_LINE), `no other tool is named: ${tool}`);
     }
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["write"] ?? [])], [], "write waits for no neighbor");
   });
 
   test("the four lines stay inside the stated byte budget", () => {
@@ -114,7 +114,7 @@ describe("the loadout description text", () => {
       (total, line) => total + Buffer.byteLength(` ${line}`),
       0,
     );
-    assert.equal(added, 287, "the seam adds exactly the four shipped lines: 54 + 83 + 87 + 63");
+    assert.equal(added, 313, "the seam adds exactly the four shipped lines: 54 + 83 + 87 + 89");
     assert.ok(added <= LOADOUT_DESCRIPTION_MAX_ADDED_BYTES, "inside the 512-byte loadout budget");
   });
 
@@ -129,7 +129,7 @@ describe("the loadout description text", () => {
   });
 });
 
-describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
+describe("loadoutDescriptionChanges: host bytes kept, declared-tool delivery", () => {
   test("the host's description stays an exact prefix and one line is appended", () => {
     const declared = ["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration);
     const changes = loadoutDescriptionChanges(declared);
@@ -153,16 +153,16 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     assert.equal(changes["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
   });
 
-  test("the write line is present without edit, withheld only without write, and never added twice", () => {
+  test("the write line is present whether or not edit is declared, withheld only without write, and never added twice", () => {
     const withEdit = ["bash", "read", "search", "edit", "write", "grep", "find", "ls"].map(hostDeclaration);
     assert.equal(loadoutDescriptionChanges(withEdit)["write"], `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`);
-    // Pre-hide snapshot: another hook may hide `edit` after this seam runs; the line names no
-    // tool, so it stays valid whether or not `edit` is declared in the snapshot.
+    // Single base-surface design: base tools are always declared, and the line is added whenever
+    // `write` itself is declared.
     const withoutEdit = withEdit.filter((entry) => entry.name !== "edit");
     assert.equal(
       loadoutDescriptionChanges(withoutEdit)["write"],
       `HOST WORDS for write. Output is truncated. ${WRITE_DESCRIPTION_LINE}`,
-      "no edit in the snapshot: the tool-free write line still appears",
+      "declared-tool delivery does not depend on any other tool being declared",
     );
     const withoutWrite = withEdit.filter((entry) => entry.name !== "write");
     assert.equal(loadoutDescriptionChanges(withoutWrite)["write"], undefined, "no write declared: no write line");
@@ -172,24 +172,22 @@ describe("loadoutDescriptionChanges: host bytes kept, neighbors proved", () => {
     assert.equal(loadoutDescriptionChanges(already)["write"], undefined, "a write description already carrying the line is untouched");
   });
 
-  test("every line waits for the tools it names: find and ls for grep, bash for read, search and edit", () => {
+  test("every declared target gains its line without waiting for any other tool", () => {
     const bashLine = `HOST WORDS for bash. Output is truncated. ${BASH_DESCRIPTION_LINE}`;
     const all = ["bash", "read", "search", "edit", "grep", "find", "ls"].map(hostDeclaration);
-    assert.equal(loadoutDescriptionChanges(all)["bash"], bashLine, "all three declared: the line appears");
-    // Missing any one of the three: the guidance would name a tool the session does not have.
-    for (const missing of ["read", "search", "edit"]) {
+    assert.equal(loadoutDescriptionChanges(all)["bash"], bashLine, "all declared: the line appears");
+    // Single base-surface design: missing any named base tool withholds nothing.
+    for (const missing of ["read", "search", "edit", "grep"]) {
       const declared = all.filter((entry) => entry.name !== missing);
       const changes = loadoutDescriptionChanges(declared);
-      assert.equal(changes["bash"], undefined, `no bash line without ${missing}`);
+      assert.equal(changes["bash"], bashLine, `bash line appears without ${missing}`);
+      assert.equal(changes["find"], `HOST WORDS for find. Output is truncated. ${FIND_DESCRIPTION_LINE}`, `find line appears without ${missing}`);
+      assert.equal(changes["ls"], `HOST WORDS for ls. Output is truncated. ${LS_DESCRIPTION_LINE}`, `ls line appears without ${missing}`);
     }
+    // A lone declared target still gains its line.
+    assert.deepEqual(loadoutDescriptionChanges([hostDeclaration("bash")]), { bash: bashLine });
     // An empty declaration set is the arm-off case: nothing is produced at all.
     assert.deepEqual(loadoutDescriptionChanges([]), {});
-  });
-
-  test("the dependency map is the reason a line is withheld, and a line already present is the other", () => {
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["bash"] ?? [])], ["read", "search", "edit"]);
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["find"] ?? [])], ["grep"]);
-    assert.deepEqual([...(LOADOUT_DESCRIPTION_NEIGHBORS["ls"] ?? [])], ["grep"]);
   });
 
   /**

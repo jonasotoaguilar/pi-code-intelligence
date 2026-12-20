@@ -40,7 +40,6 @@ import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { selectAdapter } from "../../output/adapters/index.ts";
 import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
 import { classifyScript, type ScriptClassification } from "../../shell/classification.ts";
-import { validatedToolList } from "../host/capabilities.ts";
 import type { ExplorePlan } from "../tools/explore.ts";
 import {
   createGuidanceLatch,
@@ -147,12 +146,6 @@ export interface BashResultDeps {
    * it. Absent or denied, the block states the alternative and never a range.
    */
   authorization?: () => ExplorePlan;
-  /**
-   * The host's current active tool names, when the composition can report them. Absent or
-   * `undefined` means unknown: the annotation then keeps its existing naming (fail open on
-   * unknown state). A known list is a hard bound: no annotation names a tool outside it.
-   */
-  activeTools?: () => readonly string[] | undefined;
   /**
    * The one-shot guidance latch (T1). Absent, the registration creates its own; a failure-shaped
    * caller may inject one to share the slice state. A latch is set only when an annotation is
@@ -366,106 +359,13 @@ type BashDefinition =
     }
   | { readonly status: "skipped"; readonly detail: string };
 
-/**
- * The alternative sentence for a lane. With every named tool available — or the active set
- * unknown (`available` undefined, the fail-open legacy path) — the published constants stand
- * byte for byte. With a known set, clauses naming absent tools are dropped, and a lane with
- * no available named tool falls back to a tool-agnostic sentence rather than naming a tool
- * the session cannot call.
- */
-function alternativeOf(kind: LiteralKind, available?: ReadonlySet<string>): string {
-  if (available === undefined) {
-    switch (kind) {
-      case "search":
-        return BASH_SEARCH_ALTERNATIVE;
-      case "path-search":
-        return BASH_PATH_SEARCH_ALTERNATIVE;
-      case "read":
-        return BASH_READ_ALTERNATIVE;
-      case "ranged-read":
-        return BASH_RANGED_READ_ALTERNATIVE;
-    }
-  }
-  const has = (tool: string): boolean => available.has(tool);
-  switch (kind) {
-    case "search": {
-      const clauses: string[] = [];
-      if (has("grep")) {
-        clauses.push(
-          "the `grep` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
-            "definition, callers and tests",
-        );
-      } else if (has("search")) {
-        clauses.push(
-          "the `search` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
-            "definition, callers and tests",
-        );
-      }
-      if (has("explore")) {
-        clauses.push("`explore` answers who calls it and what a change breaks");
-      }
-      return clauses.length === 0
-        ? "a structured search tool answers the same pattern with a definition, callers and tests for one identifier."
-        : `${clauses.join("; ")}.`;
-    }
-    case "path-search": {
-      const native = (["find", "ls"] as const).filter((tool) => has(tool));
-      const clauses: string[] = [];
-      if (native.length === 2) {
-        clauses.push("the native `find` and `ls` answer a path listing unchanged");
-      } else if (native.length === 1) {
-        clauses.push(`the native \`${native[0]}\` tool answers a path listing unchanged`);
-      }
-      if (has("explore")) {
-        clauses.push("`explore` answers which file defines or references a symbol");
-      }
-      return clauses.length === 0
-        ? "a structured path tool answers which files match a path listing."
-        : `${clauses.join(", and ")}.`;
-    }
-    case "read":
-      return has("read")
-        ? BASH_READ_ALTERNATIVE
-        : "a structured file reader returns the same bytes with selectors and several files in one call; no range is guessed here.";
-    case "ranged-read":
-      return has("read")
-        ? BASH_RANGED_READ_ALTERNATIVE
-        : "a structured file reader returns exactly that range with an offset and limit and the host's own " +
-            "notices, and resolves a whole definition by symbol when the name is known.";
-  }
-}
-
-/**
- * The host's active tool set when an existing dependency reports it: the composition's
- * `activeTools` first, else the authorization plan's validated tool list (in the composition
- * root that list is copied from the host's active set). `undefined` means unknown, never an
- * empty permission claim smuggled in as knowledge.
- */
-function knownActiveTools(deps: BashResultDeps): ReadonlySet<string> | undefined {
-  try {
-    const declared = deps.activeTools?.();
-    if (declared !== undefined) {
-      const tools = validatedToolList(declared);
-      if (tools !== undefined) {
-        return new Set(tools);
-      }
-    }
-  } catch {
-    // A failed read is unknown, not a licence to name tools or to suppress them.
-  }
-  try {
-    const plan = deps.authorization?.();
-    if (plan?.status === "authorized") {
-      const tools = validatedToolList(plan.tools);
-      if (tools !== undefined) {
-        return new Set(tools);
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
+/** The published alternative sentence for each lane, unconditional under the single base-surface design. */
+const LITERAL_ALTERNATIVES: Readonly<Record<LiteralKind, string>> = {
+  search: BASH_SEARCH_ALTERNATIVE,
+  "path-search": BASH_PATH_SEARCH_ALTERNATIVE,
+  read: BASH_READ_ALTERNATIVE,
+  "ranged-read": BASH_RANGED_READ_ALTERNATIVE,
+};
 
 /**
  * The one block a literal capture gains: the tool that does this job with structure, then the graph's
@@ -478,11 +378,9 @@ export function bashLiteralAnnotation(input: {
   readonly commandWord?: string;
   readonly definition?: BashDefinition;
   readonly statement?: readonly string[];
-  /** The known active tool set; absent means unknown and the published alternatives stand. */
-  readonly availableTools?: ReadonlySet<string>;
 }): string | undefined {
   const subject = input.commandWord === undefined ? "Search" : `\`${input.commandWord}\``;
-  const lines = [`${subject}: ${alternativeOf(input.kind, input.availableTools)}`];
+  const lines = [`${subject}: ${LITERAL_ALTERNATIVES[input.kind]}`];
   if (input.definition?.status === "answered") {
     lines.push(
       bashDefinitionLine({
@@ -493,13 +391,7 @@ export function bashLiteralAnnotation(input: {
       }),
     );
   } else if (input.definition !== undefined) {
-    // The skipped-provider line names `explore`; with a known set that lacks it, the claim
-    // stays but the absent tool is not named.
-    lines.push(
-      input.availableTools !== undefined && !input.availableTools.has("explore")
-        ? `the structural provider ${input.definition.detail}; no range was guessed.`
-        : bashGraphSkippedLine(input.definition.detail),
-    );
+    lines.push(bashGraphSkippedLine(input.definition.detail));
   }
   if (input.statement !== undefined) {
     lines.push(...input.statement);
@@ -580,7 +472,8 @@ async function structuralDefinition(
 
 /**
  * The definition the graph actually verified, or the provider's own state. A missing, unready,
- * denied or failed provider is not an empty answer: it is the one line that names `explore`.
+ * denied or failed provider is not an empty answer: it is reported with the provider's state,
+ * naming no optional tool.
  */
 function definitionOf(result: ExploreResult, symbol: string): BashDefinition {
   const provider = result.coverage.providers.find((entry) => entry.role === "structural");
@@ -634,8 +527,6 @@ async function bashAnnotation(input: {
     if (input.latch?.isLatched(capture.kind) === true) {
       return { block: undefined, lane: capture.kind };
     }
-    const availableTools = knownActiveTools(input.deps);
-    const available = availableTools === undefined ? {} : { availableTools };
     const definition =
       capture.symbol === undefined ? undefined : await structuralDefinition(input.deps, input.toolCallId, capture.symbol);
     const statement = bashSearchObservation({
@@ -651,7 +542,6 @@ async function bashAnnotation(input: {
         commandWord: capture.commandWord,
         ...(definition === undefined ? {} : { definition }),
         ...(statement === undefined ? {} : { statement: blockLines(statement) }),
-        ...available,
       }),
       lane: capture.kind,
     };
@@ -664,8 +554,6 @@ async function bashAnnotation(input: {
   if (input.latch?.isLatched("search") === true) {
     return { block: undefined, lane: "search" };
   }
-  const availableTools = knownActiveTools(input.deps);
-  const available = availableTools === undefined ? {} : { availableTools };
   const normalized = input.shape.normalized;
   const counts =
     normalized !== undefined && normalized.kind === "search"
@@ -676,7 +564,6 @@ async function bashAnnotation(input: {
     block: bashLiteralAnnotation({
       kind: "search",
       ...(statement === undefined ? {} : { statement: blockLines(statement) }),
-      ...available,
     }),
     lane: "search",
   };

@@ -161,12 +161,28 @@ describe("read contract", () => {
   test("the symbol refusals are quoted with their plain-read/search next step", () => {
     const section = readSection();
     for (const message of [
-      'read: symbol "x" was not found in <path>; read the file with plain offset/limit or search for the identifier',
-      'read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]; read the file with plain offset/limit or search for the identifier',
-      'read: symbol "x" cannot be resolved from <path>: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
-      'read: symbol "x" cannot be resolved from <path>: <denial reason>; read the file with plain offset/limit or search for the identifier',
+      'read: symbol "x" was not found in <path>; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: the structural provider <status>[: <detail>]; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: no structural provider is composed; use `read` with offset/limit or `search` for the identifier',
+      'read: symbol "x" cannot be resolved from <path>: <denial reason>; use `read` with offset/limit or `search` for the identifier',
     ]) {
       assert.ok(section.includes(message), `the contract quotes the symbol refusal: ${message}`);
+    }
+  });
+
+  test("published read and edit errors preserve literal tool-name backticks", () => {
+    const quotes = [...CONTRACT.matchAll(/(?<!`)``(?!`)([^\n]+?)``(?!`)/g)]
+      .map((match) => match[1] ?? "");
+    const next = "use `read` with offset/limit or `search` for the identifier";
+    assert.equal(quotes.filter((q) => q.startsWith('read: symbol "x"') && q.endsWith(next)).length, 4);
+    assert.ok(quotes.some((q) => q.startsWith('edit: symbol "x"') && q.endsWith(next)));
+    for (const start of [
+      "edit: range <start>-<end> is out of range",
+      "edit: range file changed after it was read",
+    ]) {
+      assert.ok(quotes.some((q) =>
+        q.startsWith(start) && q.includes("use `read`") && q.endsWith("nothing was changed."),
+      ), start);
     }
   });
 
