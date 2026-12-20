@@ -29,6 +29,7 @@ export const CELL_OUTCOMES: readonly CellOutcome[] = [
   "verified-fail",
   "turn-limit",
   "wall-clock-limit",
+  "inactivity-timeout",
   "aborted",
   "error",
 ];
@@ -113,6 +114,12 @@ export interface PairedDifferences {
   readonly tokens: PairedDifference;
   readonly costUsd: PairedDifference;
   readonly wallTimeMs: PairedDifference;
+  // Optional pre-first-successful-mutation diffs; absent when neither cell in the pair mutated.
+  readonly preMutationTimeToFirstSuccessfulMutationMs?: PairedDifference;
+  readonly preMutationToolCalls?: PairedDifference;
+  readonly preMutationSourceExposureBytes?: PairedDifference;
+  readonly preMutationTokens?: PairedDifference;
+  readonly preMutationCostUsd?: PairedDifference;
   // Optional T10 instrumentation diffs; absent when neither cell in the pair carries the field.
   readonly testCommandsTotal?: PairedDifference;
   readonly testCommandsFull?: PairedDifference;
@@ -257,6 +264,7 @@ function zeroOutcomes(): Record<CellOutcome, number> {
     "verified-fail": 0,
     "turn-limit": 0,
     "wall-clock-limit": 0,
+    "inactivity-timeout": 0,
     aborted: 0,
     error: 0,
   };
@@ -357,6 +365,11 @@ interface PairedExtraDefinition {
 }
 
 const PAIRED_EXTRA_DEFINITIONS: readonly PairedExtraDefinition[] = [
+  { key: "preMutationTimeToFirstSuccessfulMutationMs", read: (cell) => cell.metrics.preMutation?.timeToFirstSuccessfulMutationMs },
+  { key: "preMutationToolCalls", read: (cell) => cell.metrics.preMutation?.toolCallsBeforeMutation },
+  { key: "preMutationSourceExposureBytes", read: (cell) => cell.metrics.preMutation?.sourceExposureBytes },
+  { key: "preMutationTokens", read: (cell) => cell.metrics.preMutation?.usage.total },
+  { key: "preMutationCostUsd", read: (cell) => cell.metrics.preMutation?.usage.costUsd },
   { key: "testCommandsTotal", read: (cell) => cell.metrics.testCommandsTotal },
   { key: "testCommandsFull", read: (cell) => cell.metrics.testCommandsFull },
   { key: "testCommandsFiltered", read: (cell) => cell.metrics.testCommandsFiltered },

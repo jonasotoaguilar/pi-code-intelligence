@@ -119,6 +119,14 @@ function copyTreeInto(source: string, target: string): void {
   }
 }
 const CELLS_DIRECTORY = "cells";
+/**
+ * Default stall bound: a cell whose host produces no RPC record for this long is killed and
+ * recorded as `inactivity-timeout`. Two minutes is far beyond a normal gap between records
+ * (provider streaming and tool starts arrive constantly) yet well under every task's wall
+ * limit, so a wedged host stops costing attempts long before the wall clock would. Override
+ * with `--inactivity-timeout-ms` (0 disables the guard).
+ */
+export const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const STATS_TIMEOUT_MS = 5_000;
 const EXIT_TIMEOUT_MS = 5_000;
 const EXIT_STOPPED = 3;
@@ -156,6 +164,11 @@ export interface PilotOptions {
   readonly env: Readonly<Record<string, string | undefined>>;
   /** Persist per-cell raw RPC records JSONL beside the cell; default off. */
   readonly keepRaw?: boolean;
+  /**
+   * Stall bound per cell: no RPC record for this long kills the host as `inactivity-timeout`.
+   * Every record resets it. Absent uses {@link DEFAULT_INACTIVITY_TIMEOUT_MS}; `0` disables it.
+   */
+  readonly inactivityTimeoutMs?: number;
 }
 
 export interface PilotSummary {
@@ -449,7 +462,7 @@ async function runCell(
     });
 
     let turns = 0;
-    let limit: "turn-limit" | "wall-clock-limit" | undefined;
+    let limit: "turn-limit" | "wall-clock-limit" | "inactivity-timeout" | undefined;
     let missingTools: readonly string[] | undefined;
     let toolsChecked = false;
     const assessCellOwnership = (inventory: unknown): void => {
@@ -476,7 +489,34 @@ async function runCell(
       exitResolve = resolveExit;
     });
 
+    // The stall guard beside the wall timer below: re-armed by every record (and once at the
+    // prompt), it kills a host that has gone silent instead of letting it burn the whole wall
+    // budget. It is deliberately not unref'd and is cleared the moment the cell settles, like
+    // `settleOrTimeout`'s timer, so a silent host cannot end the process before it fires.
+    const inactivityTimeoutMs = options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+    let inactivityTimer: NodeJS.Timeout | undefined;
+    const resetInactivityTimer = (): void => {
+      if (inactivityTimer !== undefined) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = undefined;
+      }
+      if (settled || !(inactivityTimeoutMs > 0)) {
+        return;
+      }
+      inactivityTimer = setTimeout(() => {
+        if (settled || limit !== undefined) {
+          return;
+        }
+        limit = "inactivity-timeout";
+        errors.push(
+          `no RPC record for ${inactivityTimeoutMs} ms; the host was killed as stalled (inactivity-timeout)`,
+        );
+        child.kill();
+      }, inactivityTimeoutMs);
+    };
+
     child.onRecord((record) => {
+      resetInactivityTimer();
       records.push({ record, atMs: deps.now() });
       // Pi drops a `--tools` name no extension registers and says nothing about it. The system
       // message is where the host declares what the model can really call, so a cell whose arm
@@ -525,6 +565,10 @@ async function runCell(
     });
     let exited = false;
     child.onExit(() => {
+      if (inactivityTimer !== undefined) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = undefined;
+      }
       exited = true;
       exitResolve?.();
       if (!settled) {
@@ -551,9 +595,14 @@ async function runCell(
     }, task.limits.wallTimeMs);
     wallTimer.unref?.();
 
+    resetInactivityTimer();
     child.send({ id: "prompt-1", type: "prompt", message: task.prompt });
     if (!settled) {
       await settlePromise;
+    }
+    if (inactivityTimer !== undefined) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = undefined;
     }
     clearTimeout(wallTimer);
     if (killTimer !== undefined) {
@@ -806,7 +855,7 @@ interface ParsedArguments extends LaunchOptions {
 
 const USAGE = [
   "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
 ].join("\n");
 
@@ -820,6 +869,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let budgetUsd: number | undefined;
   let budgetTokens: number | undefined;
   let repetitions: number | undefined;
+  let inactivityTimeoutMs: number | undefined;
   let arms: string[] | undefined;
   let dryRun = false;
   let keepRaw = false;
@@ -874,7 +924,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       case "--max-attempts":
       case "--budget-usd":
       case "--budget-tokens":
-      case "--repetitions": {
+      case "--repetitions":
+      case "--inactivity-timeout-ms": {
         if (value === undefined) {
           return `${flag} needs a value`;
         }
@@ -885,6 +936,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
           budgetUsd = parsed;
         } else if (flag === "--repetitions") {
           repetitions = parsed;
+        } else if (flag === "--inactivity-timeout-ms") {
+          inactivityTimeoutMs = parsed;
         } else {
           budgetTokens = parsed;
         }
@@ -906,6 +959,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(budgetUsd === undefined ? {} : { budgetUsd }),
     ...(budgetTokens === undefined ? {} : { budgetTokens }),
     ...(repetitions === undefined ? {} : { repetitions }),
+    ...(inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
     ...(keepRaw ? { keepRaw: true } : {}),
@@ -1002,6 +1056,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       maxAttempts: decision.maxAttempts ?? plan.cells.length,
       ...(decision.budgetUsd === undefined ? {} : { budgetUsd: decision.budgetUsd }),
       ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
+      ...(decision.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: decision.inactivityTimeoutMs }),
       ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
       outDir,
       env: context.env,

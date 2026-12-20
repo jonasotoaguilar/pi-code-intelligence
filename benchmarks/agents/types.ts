@@ -365,6 +365,30 @@ export interface ArgumentCounts {
   readonly commandCd: { readonly calls: number; readonly first: number };
 }
 
+/**
+ * What a cell had spent before its first successful mutation landed. The snapshot is taken when
+ * that mutation call started (its decision point), so later activity never enters it. Absent on
+ * `CellMetrics` when no mutation ever succeeded: an unmutated cell has no pre-mutation cost to
+ * report, and inventing whole-run totals there would mislabel them.
+ */
+export interface PreMutationMetrics {
+  /** Prompt accepted to the successful mutation's `tool_execution_end`; the moment it landed. */
+  readonly timeToFirstSuccessfulMutationMs: number;
+  /** Tool calls (direct and nested) that started before the successful mutation call did. */
+  readonly toolCallsBeforeMutation: number;
+  /**
+   * UTF-8 bytes of model-visible text from completed non-error, non-mutation tool results before the
+   * successful mutation call started: the source the model had been shown by then. Mutation-tool
+   * results (including failed attempts) never count as exposure.
+   */
+  readonly sourceExposureBytes: number;
+  /** Assistant usage reported before the mutation decision; `costUsd` undefined when unreported. */
+  readonly usage: TokenUsage;
+  readonly usageSource: UsageSource;
+  /** `provider-billed`, `catalog-estimate` (estimated, not billed) or `unreported`, as whole-run usage. */
+  readonly costSource: CostSource;
+}
+
 /** Summary lines appended by the auto-test hook, detected in tool results or event text. */
 export interface AutoTestSummarySignals {
   readonly total: number;
@@ -449,6 +473,8 @@ export interface CellMetrics {
   readonly repeatedTestCommands?: number;
   readonly repeatedTestCommandGroups?: number;
   readonly autoTest?: AutoTestMetrics;
+  /** Pre-first-successful-mutation snapshot; absent when no edit/write/rewrite ever succeeded. */
+  readonly preMutation?: PreMutationMetrics;
 }
 
 /** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
@@ -504,6 +530,7 @@ export type CellOutcome =
   | "verified-fail"
   | "turn-limit"
   | "wall-clock-limit"
+  | "inactivity-timeout"
   | "aborted"
   | "error";
 

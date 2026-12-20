@@ -8,6 +8,7 @@ import type {
   CellMetrics,
   CostSource,
   ObservedRecord,
+  PreMutationMetrics,
   TokenUsage,
   ToolResultSummary,
 } from "./types.ts";
@@ -30,6 +31,12 @@ import type {
  *
  * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
  * for before that window opened, which is also kept as its own field.
+ *
+ * When a mutation first succeeds, a snapshot of the spend at that call's decision point is kept as
+ * `preMutation`: calls started before it, non-mutation result bytes shown before it, and the
+ * usage/cost reported before it. A mutation is a completed `edit`, `write` or applied `rewrite`
+ * (batch, range, symbol and `replace_all` edits are still `edit`) whose result is not an error
+ * and does not report that nothing changed; a `rewrite` preview lands nothing and never counts.
  */
 
 export interface MetricInput {
@@ -43,6 +50,12 @@ export interface MetricInput {
   readonly indexPrepMs?: number;
   readonly backendTools: readonly string[];
 }
+
+/** Tool names whose successful completion is a mutation of the worktree. */
+export const MUTATION_TOOL_NAMES: readonly string[] = ["edit", "write", "rewrite"];
+
+/** Result text our own mutation tools use when a call changed nothing; such a call never counts. */
+const NO_CHANGE_RESULT = /nothing was (changed|applied|scanned)|produced no change/i;
 
 interface UsageAccumulator {
   input: number;
@@ -153,6 +166,61 @@ function contentText(content: unknown): string {
     }
   }
   return parts.join("");
+}
+
+function tokenUsageOf(usage: UsageAccumulator): TokenUsage {
+  return {
+    input: usage.input,
+    output: usage.output,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    reasoning: usage.reasoningReported ? usage.reasoning : undefined,
+    total: usage.total,
+    costUsd: usage.reported ? usage.cost : undefined,
+  };
+}
+
+function costSourceOf(usage: UsageAccumulator): CostSource {
+  return usage.reported
+    ? usage.costFromProvider
+      ? "provider-billed"
+      : "catalog-estimate"
+    : "unreported";
+}
+
+/**
+ * Whether a finalized tool result is a mutation that landed: a mutation tool, not an error, and
+ * no report that nothing changed. An applied `rewrite` says so in its structured outcome; a
+ * preview (structured outcome or an unapplied scope/text form) mutated nothing.
+ */
+function landedMutation(record: Record<string, unknown>, startArgs: unknown): boolean {
+  const toolName = stringAt(record["toolName"]);
+  if (toolName === undefined || !MUTATION_TOOL_NAMES.includes(toolName)) {
+    return false;
+  }
+  if (record["isError"] === true) {
+    return false;
+  }
+  const result = objectAt(record["result"]);
+  const text = contentText(result?.["content"]);
+  if (NO_CHANGE_RESULT.test(text)) {
+    return false;
+  }
+  if (toolName === "rewrite") {
+    const outcome = stringAt(objectAt(result?.["structuredContent"])?.["outcome"]);
+    if (outcome !== undefined) {
+      return outcome === "applied";
+    }
+    const args = objectAt(startArgs);
+    const isApplyForm = stringAt(args?.["planRef"]) !== undefined;
+    const isPreviewForm =
+      args !== undefined &&
+      ("scope" in args || "oldText" in args || "newText" in args || "pattern" in args || "replacement" in args);
+    if (isPreviewForm && !isApplyForm) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cacheHitRatioFor(input: number, cacheRead: number, cacheWrite: number): number | undefined {
@@ -345,6 +413,19 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const testCommandCounts = new Map<string, number>();
   const pendingTestStarts = new Map<string, number>();
   const testCommandIntervals: Array<{ readonly start: number; readonly end: number }> = [];
+  // Pre-mutation snapshot state: every tool start counted, non-mutation result bytes shown, and
+  // one decision-point snapshot per mutation call still in flight (matched by id on its end).
+  let toolStarts = 0;
+  let sourceExposureBytes = 0;
+  let preMutation: PreMutationMetrics | undefined;
+  const pendingMutations: Array<{
+    readonly callId: string | undefined;
+    readonly toolName: string;
+    readonly toolCallsBefore: number;
+    readonly sourceExposureBytes: number;
+    readonly usage: UsageAccumulator;
+    readonly args: unknown;
+  }> = [];
 
   for (const observed of input.records) {
     const record = observed.record;
@@ -358,6 +439,17 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           timeToFirstToolMs = Math.max(0, observed.atMs - input.startedAtMs);
         }
         const toolName = stringAt(record["toolName"]) ?? "unknown";
+        if (preMutation === undefined && MUTATION_TOOL_NAMES.includes(toolName)) {
+          pendingMutations.push({
+            callId: stringAt(record["toolCallId"]),
+            toolName,
+            toolCallsBefore: toolStarts,
+            sourceExposureBytes,
+            usage: { ...usage },
+            args: record["args"],
+          });
+        }
+        toolStarts += 1;
         if (toolName === "edit" || toolName === "write") {
           hasSeenEdit = true;
           lastEditTurn = currentTurn;
@@ -448,6 +540,33 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           testCommandIntervals.push({ start: startedAt, end: observed.atMs });
           pendingTestStarts.delete(callId);
         }
+        const endToolName = stringAt(record["toolName"]);
+        if (endToolName !== undefined && MUTATION_TOOL_NAMES.includes(endToolName)) {
+          const pendingIndex = pendingMutations.findIndex(
+            (pending) =>
+              (callId !== undefined && pending.callId === callId) ||
+              (callId === undefined && pending.toolName === endToolName),
+          );
+          const pending = pendingIndex >= 0 ? pendingMutations.splice(pendingIndex, 1)[0] : undefined;
+          if (preMutation === undefined && landedMutation(record, pending?.args)) {
+            // An end with no matching start falls back to the accumulators as they stand now:
+            // every start seen so far is a prior call, and no mutation call was among them.
+            const snapshot =
+              pending ?? { toolCallsBefore: toolStarts, sourceExposureBytes, usage: { ...usage } };
+            preMutation = {
+              timeToFirstSuccessfulMutationMs: Math.max(0, observed.atMs - input.startedAtMs),
+              toolCallsBeforeMutation: snapshot.toolCallsBefore,
+              sourceExposureBytes: snapshot.sourceExposureBytes,
+              usage: tokenUsageOf(snapshot.usage),
+              usageSource: snapshot.usage.reported ? "message-usage" : "unreported",
+              costSource: costSourceOf(snapshot.usage),
+            };
+            pendingMutations.length = 0;
+          }
+        } else if (preMutation === undefined && record["isError"] !== true) {
+          const result = objectAt(record["result"]);
+          sourceExposureBytes += Buffer.byteLength(contentText(result?.["content"]), "utf8");
+        }
         break;
       }
       case "message_end": {
@@ -470,20 +589,8 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const summarySignals = extractAutoTestSummarySignals(input.records);
   const autoTest = summarySignals.total > 0 ? zeroAutoTestMetrics(summarySignals, false) : undefined;
 
-  const totals: TokenUsage = {
-    input: usage.input,
-    output: usage.output,
-    cacheRead: usage.cacheRead,
-    cacheWrite: usage.cacheWrite,
-    reasoning: usage.reasoningReported ? usage.reasoning : undefined,
-    total: usage.total,
-    costUsd: usage.reported ? usage.cost : undefined,
-  };
-  const costSource: CostSource = usage.reported
-    ? usage.costFromProvider
-      ? "provider-billed"
-      : "catalog-estimate"
-    : "unreported";
+  const totals: TokenUsage = tokenUsageOf(usage);
+  const costSource: CostSource = costSourceOf(usage);
 
   return {
     turns,
@@ -520,6 +627,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     repeatedTestCommands,
     repeatedTestCommandGroups: repeatedGroups,
     ...(autoTest === undefined ? {} : { autoTest }),
+    ...(preMutation === undefined ? {} : { preMutation }),
   };
 }
 

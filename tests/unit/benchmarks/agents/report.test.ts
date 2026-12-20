@@ -36,6 +36,13 @@ function cell(overrides: {
   readonly front?: TaskFront;
   readonly floor?: boolean;
   readonly partialScore?: number;
+  readonly preMutation?: {
+    readonly timeToFirstSuccessfulMutationMs: number;
+    readonly toolCallsBeforeMutation: number;
+    readonly sourceExposureBytes: number;
+    readonly tokens: number;
+    readonly costUsd: number;
+  };
 }): CellResult {
   const outcome = overrides.outcome ?? "verified-pass";
   const turns = overrides.turns ?? 4;
@@ -89,6 +96,26 @@ function cell(overrides: {
       usageSource: "session-stats",
       costSource: "session-total",
       cacheHitRatio: 50 / 150,
+      ...(overrides.preMutation === undefined
+        ? {}
+        : {
+            preMutation: {
+              timeToFirstSuccessfulMutationMs: overrides.preMutation.timeToFirstSuccessfulMutationMs,
+              toolCallsBeforeMutation: overrides.preMutation.toolCallsBeforeMutation,
+              sourceExposureBytes: overrides.preMutation.sourceExposureBytes,
+              usage: {
+                input: overrides.preMutation.tokens,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                reasoning: undefined,
+                total: overrides.preMutation.tokens,
+                costUsd: overrides.preMutation.costUsd,
+              },
+              usageSource: "message-usage" as const,
+              costSource: "catalog-estimate" as const,
+            },
+          }),
     },
     verifier: { passed: outcome === "verified-pass", probe: "p.test.ts", exitCode: 0, failures: [], output: "" },
     ownership: { read: "native", grep: "native", edit: "native", bash: "native" },
@@ -104,6 +131,7 @@ test("outcomes are kept in separate buckets per arm x task and arm x tier/front"
     "verified-fail",
     "turn-limit",
     "wall-clock-limit",
+    "inactivity-timeout",
     "aborted",
     "error",
   ];
@@ -118,10 +146,11 @@ test("outcomes are kept in separate buckets per arm x task and arm x tier/front"
     "verified-fail": 1,
     "turn-limit": 1,
     "wall-clock-limit": 1,
+    "inactivity-timeout": 1,
     aborted: 1,
     error: 1,
   });
-  assert.equal(task.cells, 6);
+  assert.equal(task.cells, 7);
   assert.equal(task.passStats.count, 1, "only verified-pass cells enter passStats");
   const group = report.byArmAndTierFront.find((entry) => entry.armId === "A" && entry.key === "small/exploration");
   assert.deepEqual(group?.outcomes, task.outcomes);
@@ -284,6 +313,35 @@ test("paired verdicts are computed for allTasks and for decision, which excludes
   const line = formatReportSummary(report);
   assert.match(line, /allTasks/);
   assert.match(line, /decision/);
+});
+
+test("pre-mutation metrics enter paired differences only when a cell carries them", () => {
+  const pre = (time: number, calls: number, bytes: number, tokens: number, costUsd: number) => ({
+    timeToFirstSuccessfulMutationMs: time,
+    toolCallsBeforeMutation: calls,
+    sourceExposureBytes: bytes,
+    tokens,
+    costUsd,
+  });
+  const cells = [
+    cell({ taskId: "t1", armId: "A", preMutation: pre(1_000, 3, 100, 180, 0.03) }),
+    cell({ taskId: "t1", armId: "B", preMutation: pre(1_500, 5, 260, 300, 0.06) }),
+  ];
+  const pair = buildReport(cells).pairs.find((entry) => entry.armA === "A" && entry.armB === "B");
+  assert.ok(pair);
+  const diffs = pair.pairedDifferences as unknown as Record<string, { mean: number | null }>;
+  assert.equal(diffs["preMutationTimeToFirstSuccessfulMutationMs"]?.mean, 500, "B minus A time to first successful mutation");
+  assert.equal(diffs["preMutationToolCalls"]?.mean, 2);
+  assert.equal(diffs["preMutationSourceExposureBytes"]?.mean, 160);
+  assert.equal(diffs["preMutationTokens"]?.mean, 120);
+  assert.ok(Math.abs((diffs["preMutationCostUsd"]?.mean ?? -1) - 0.03) < 1e-12);
+
+  const plain = buildReport([
+    cell({ taskId: "t1", armId: "A" }),
+    cell({ taskId: "t1", armId: "B" }),
+  ]);
+  const plainDiffs = plain.pairs[0]?.pairedDifferences as unknown as Record<string, unknown>;
+  assert.equal(plainDiffs["preMutationTimeToFirstSuccessfulMutationMs"], undefined, "older cells keep the previous report shape");
 });
 
 test("partialScore is rolled up per arm as median among all scored cells and among failures", () => {

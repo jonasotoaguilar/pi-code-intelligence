@@ -234,6 +234,8 @@ export interface LaunchOptions {
   readonly maxAttempts?: number;
   readonly budgetUsd?: number;
   readonly budgetTokens?: number;
+  /** Stall bound per cell in ms; `0` disables it, absent uses the runner default. */
+  readonly inactivityTimeoutMs?: number;
 }
 
 export interface LaunchDecision {
@@ -243,6 +245,7 @@ export interface LaunchDecision {
   readonly maxAttempts: number | undefined;
   readonly budgetUsd: number | undefined;
   readonly budgetTokens: number | undefined;
+  readonly inactivityTimeoutMs?: number;
 }
 
 function isPositiveInteger(value: number): boolean {
@@ -276,6 +279,12 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
   }
   if (options.budgetTokens !== undefined && !isPositiveInteger(options.budgetTokens)) {
     refusals.push("--budget-tokens must be a positive integer");
+  }
+  if (
+    options.inactivityTimeoutMs !== undefined &&
+    (!Number.isInteger(options.inactivityTimeoutMs) || options.inactivityTimeoutMs < 0)
+  ) {
+    refusals.push("--inactivity-timeout-ms must be a non-negative integer (0 disables the stall guard)");
   }
   if (
     options.maxAttempts !== undefined &&
@@ -347,6 +356,7 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     maxAttempts: options.maxAttempts,
     budgetUsd: options.budgetUsd,
     budgetTokens: options.budgetTokens,
+    ...(options.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: options.inactivityTimeoutMs }),
   };
 }
 
@@ -367,6 +377,7 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
     `repetitions: ${repetitions} (indices 0..${repetitions - 1}, grouped per task)`,
     `estimated attempts: ${cells}`,
     `caps: attempts ${decision.maxAttempts ?? "(unset)"}, budget ${budgetLabel(decision)} (per run: one cap across every cell and every repetition, never per repetition)`,
+    `inactivity timeout: ${decision.inactivityTimeoutMs === undefined ? "runner default" : decision.inactivityTimeoutMs === 0 ? "disabled" : `${decision.inactivityTimeoutMs} ms`} (a cell with no RPC record for that long is killed as inactivity-timeout)`,
     repetitions === DEFAULT_REPETITIONS
       ? "order: rotated per task (every task starts one arm later than the previous one)"
       : `order: rotated per task and repetition (${COUNTERBALANCE_RULE}; every repetition starts one arm later)`,
