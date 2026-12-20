@@ -23,6 +23,11 @@
  *
  * `@ast-grep/napi` is an optionalDependency, loaded lazily through that backend: a missing native
  * backend omits the map instead of breaking the plain read.
+ *
+ * The same extraction also backs the explicit `read({path, outline: true})` listing: one bounded
+ * capture of the current bytes is decoded and parsed once, and a capped, body-free symbol list is
+ * formatted from it (see `buildExplicitReadOutline` below). Unlike the footer, an explicit request
+ * refuses by name when no exact listing exists.
  */
 
 import { open as fsOpen } from "node:fs/promises";
@@ -927,7 +932,7 @@ const BUILTIN_GRAMMARS: ReadonlySet<AstGrammarId> = new Set(["TypeScript", "Tsx"
  * non-root kind for the grammar, or any `ERROR` node (plus `MISSING` recovery nodes outside the
  * builtin grammars) — and the caller omits the map rather than presenting recovered ranges as exact.
  */
-async function extractSymbols(
+export async function extractSymbols(
   language: AstGrammarId,
   source: string,
 ): Promise<ReadOutlineSymbol[] | undefined> {
@@ -1080,4 +1085,110 @@ export async function buildReadOutlineFooter(request: ReadOutlineRequest): Promi
   }
   const footer = lines.join("\n");
   return Buffer.byteLength(footer, "utf8") <= READ_OUTLINE_MAX_FOOTER_BYTES ? footer : undefined;
+}
+
+/* -------------------------------------------------------------------------- */
+/* The explicit outline listing (`read({path, outline: true})`)                */
+/* -------------------------------------------------------------------------- */
+
+/** Symbols one explicit outline may list. */
+export const READ_EXPLICIT_OUTLINE_MAX_SYMBOLS = 100;
+
+/** UTF-8 bytes one explicit outline listing may occupy, header, entries and clipping line included. */
+export const READ_EXPLICIT_OUTLINE_MAX_BYTES = 8192;
+
+/**
+ * The explicit listing formatted from already-extracted symbols: exact duplicates collapse (same
+ * kind, name, signature and range stated once), then at most
+ * {@link READ_EXPLICIT_OUTLINE_MAX_SYMBOLS} entries within {@link READ_EXPLICIT_OUTLINE_MAX_BYTES}
+ * bytes, with the exact omitted count stated when clipped. No file body is ever part of an entry:
+ * a line is a range, a kind, a name and a bounded signature only.
+ */
+export function formatExplicitReadOutline(
+  path: string,
+  symbols: readonly ReadOutlineSymbol[],
+): { readonly text: string; readonly symbols: readonly ReadOutlineSymbol[]; readonly omitted: number } {
+  const seen = new Set<string>();
+  const unique: ReadOutlineSymbol[] = [];
+  for (const symbol of symbols) {
+    const key = JSON.stringify([symbol.kind, symbol.name, symbol.signature, symbol.startLine, symbol.endLine]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(symbol);
+    }
+  }
+  const header = `${READ_OUTLINE_MARKER} ${path}]`;
+  if (unique.length === 0) {
+    return { text: `${header}\n(no symbols)`, symbols: [], omitted: 0 };
+  }
+  const clippedLine = (omitted: number): string => `… and ${String(omitted)} more symbols omitted`;
+  const lines: string[] = [header];
+  let shown = 0;
+  for (const symbol of unique) {
+    if (shown >= READ_EXPLICIT_OUTLINE_MAX_SYMBOLS) {
+      break;
+    }
+    const entry = entryLine(symbol);
+    const omittedAfter = unique.length - shown - 1;
+    const reserve = omittedAfter > 0 ? Buffer.byteLength(clippedLine(omittedAfter), "utf8") + 1 : 0;
+    const candidateBytes = Buffer.byteLength(lines.join("\n"), "utf8") + 1 + Buffer.byteLength(entry, "utf8");
+    if (candidateBytes + reserve > READ_EXPLICIT_OUTLINE_MAX_BYTES) {
+      break;
+    }
+    lines.push(entry);
+    shown += 1;
+  }
+  let omitted = unique.length - shown;
+  while (omitted > 0 && Buffer.byteLength([...lines, clippedLine(omitted)].join("\n"), "utf8") > READ_EXPLICIT_OUTLINE_MAX_BYTES) {
+    lines.pop();
+    shown -= 1;
+    omitted += 1;
+    if (shown === 0) {
+      break;
+    }
+  }
+  if (omitted > 0) {
+    lines.push(clippedLine(omitted));
+  }
+  return { text: lines.join("\n"), symbols: unique.slice(0, shown), omitted };
+}
+
+/** Why an explicit outline refused, named so the caller can say exactly which bound or state refused it. */
+export type ExplicitReadOutlineResult =
+  | { readonly status: "ok"; readonly text: string; readonly symbols: readonly ReadOutlineSymbol[]; readonly omitted: number }
+  | { readonly status: "unsupported-language" | "incomplete" | "over-cap" | "invalid-utf8" | "parser-failure" };
+
+/**
+ * The explicit outline for one captured byte buffer, or the named reason none exists: an incomplete
+ * capture, bytes past {@link READ_OUTLINE_MAX_CAPTURE_BYTES}, an extension with no registered
+ * grammar, bytes that are not valid UTF-8, or a parse the extractor cannot trust. The caller owns
+ * the single bounded capture; this function never touches disk.
+ */
+export async function buildExplicitReadOutline(request: {
+  readonly path: string;
+  readonly bytes: Buffer;
+  readonly complete: boolean;
+}): Promise<ExplicitReadOutlineResult> {
+  if (!request.complete) {
+    return { status: "incomplete" };
+  }
+  if (request.bytes.byteLength > READ_OUTLINE_MAX_CAPTURE_BYTES) {
+    return { status: "over-cap" };
+  }
+  const language = langForReadPath(request.path);
+  if (language === undefined) {
+    return { status: "unsupported-language" };
+  }
+  let source: string;
+  try {
+    source = new TextDecoder("utf-8", { fatal: true }).decode(request.bytes);
+  } catch {
+    return { status: "invalid-utf8" };
+  }
+  const symbols = await extractSymbols(language, source);
+  if (symbols === undefined) {
+    return { status: "parser-failure" };
+  }
+  const formatted = formatExplicitReadOutline(request.path, symbols);
+  return { status: "ok", text: formatted.text, symbols: formatted.symbols, omitted: formatted.omitted };
 }

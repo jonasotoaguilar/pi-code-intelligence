@@ -61,11 +61,18 @@ function payloadBytes(surface: Surface): number {
  * (+87 +14 = +101: edit 1476) and named `read`, `search` and `edit` in the owned `bash`
  * purpose clause (+17: bash 460): read 663 + grep 54 + edit 1476 + bash 460 = 2653 bytes,
  * so the total budget is raised minimally from 2600 to 2700 for this named addition.
+ *
+ * The explicit outline (read-outline-selector T1) added the `outline` boolean schema
+ * property (+118: its 107-byte JSON schema plus the key and comma), named `outline` in the
+ * snippet (+11) and rewrote the second guideline around the outline-then-batch workflow
+ * (+95 net; the joined guidelines are now 474 of their 512-byte budget): read 887.
+ * read 887 + grep 54 + edit 1476 + bash 460 = 2877 bytes, so the total budget is raised
+ * minimally from 2700 to 2900 for this named addition.
  */
-const TOTAL_BUDGET_BYTES = 2700;
-const EXPECTED_TOTAL_BYTES = 2653;
+const TOTAL_BUDGET_BYTES = 2900;
+const EXPECTED_TOTAL_BYTES = 2877;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 663, grep: 54, edit: 1476, bash: 460 } as const;
+const EXPECTED_DELTAS = { read: 887, grep: 54, edit: 1476, bash: 460 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -112,7 +119,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "663 + 54 + 1476 + 460 = 2653");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "887 + 54 + 1476 + 460 = 2877");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,

@@ -11,7 +11,7 @@
  * one delimited annotation block to the model-facing text and leaves `details` and
  * `structuredContent` the host's own.
  *
- * The additions are selectors and a batch form: `section` and `key` resolve through the knowledge
+ * The additions are selectors, a batch form and an explicit whole-file `outline`: `section` and `key` resolve through the knowledge
  * provider's public surface, `symbol` resolves through the same structural pipeline `explore` uses
  * (never a second retrieval path), and `reads` reads several items under one hard byte budget with
  * per-item results. Nothing is guessed: a selector that cannot be resolved is a reported state.
@@ -63,6 +63,7 @@ import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import { validatedToolList } from "../host/capabilities.ts";
 import type { ExplorePlan } from "./explore.ts";
 import {
+  buildExplicitReadOutline,
   buildReadOutlineFooter,
   capturedBytes,
   createReadCapture,
@@ -71,6 +72,7 @@ import {
   readLocalFileChunks,
   teeReadChunks,
   type ReadCapture,
+  type ReadOutlineSymbol,
 } from "./read-outline.ts";
 import { cwdOf, sessionIdsOf, type ToolSessionContext } from "./session-context.ts";
 
@@ -90,24 +92,29 @@ export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range 
 
 export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each item is a `path` and at most one selector.";
 
+export const READ_OUTLINE_PARAMETER_DESCRIPTION =
+  "List this file's symbols without reading its contents; single-file only.";
+
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `symbol`";
+export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `symbol`, `outline`";
 
 /**
  * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
- * bullet carries the concrete forms (T2): a direct range, the `reads` batch, one selector per item,
- * and the automatic tail-outline footer — with no `outline` parameter to name. This text ships only
- * with the owned replacement, so the selector forms it names exist exactly where it is declared.
+ * bullet carries the concrete forms (T2): the explicit outline-first workflow, a direct range, the
+ * `reads` batch (several symbols or ranges of one file in one call), one selector per item, and the
+ * automatic tail-outline footer. This text ships only with the owned replacement, so the selector
+ * forms it names exist exactly where it is declared.
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
   "Lines already shown in full count as read; read only missing ranges. " +
-    "Range: `read({path,offset:10,limit:20})`; batch: `read({reads:[{path},{path,symbol:\"f\"}]})`; " +
+    "Outline: `read({path:\"big.ts\",outline:true})`, then one `read({reads:[{path,symbol:\"f\"},{path,offset:10,limit:20}]})` " +
+    "reads several symbols/ranges (max 10 items / 51200 bytes). Range: `read({path,offset:10,limit:20})`; " +
     "selectors `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item. " +
-    "A truncated plain read may add an automatic tail-outline footer; no `outline` parameter exists.",
+    "A truncated plain read may add an automatic tail-outline footer.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -127,8 +134,56 @@ export const READ_BATCH_AND_PATH_MESSAGE =
 
 export const READ_BATCH_EMPTY_MESSAGE = 'read: "reads" is empty; name at least one file to read.';
 
+export const READ_OUTLINE_AND_READS_MESSAGE =
+  'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+
+/** One field an explicit outline cannot honour beside it, refused by name before anything is read. */
+export function readOutlineConflictMessage(field: string): string {
+  return (
+    `read: "outline" cannot be combined with "${field}"; outline lists a whole file's symbols ` +
+    "without reading its contents."
+  );
+}
+
+/** The outline refusals: one named sentence per state, so an explicit request never fails silently. */
+export function readOutlineUnsupportedMessage(path: string): string {
+  return (
+    `read: outline is not supported for ${path} (unsupported-language: no registered grammar for this ` +
+    "extension); use a plain read with offset/limit or search for the identifier."
+  );
+}
+
+export function readOutlineOverCapMessage(path: string): string {
+  return (
+    `read: outline for ${path} exceeds the ${String(READ_OUTLINE_MAX_CAPTURE_BYTES)}-byte capture cap ` +
+    "and was refused; use a plain read with offset/limit instead."
+  );
+}
+
+export function readOutlineInvalidUtf8Message(path: string): string {
+  return `read: outline for ${path} was refused: the captured bytes are not valid UTF-8.`;
+}
+
+export function readOutlineParserFailureMessage(path: string): string {
+  return (
+    `read: outline for ${path} was refused: parser failure (the file does not parse under its ` +
+    "registered grammar)."
+  );
+}
+
+export function readOutlineIncompleteMessage(path: string): string {
+  return `read: outline for ${path} was refused: the file could not be captured completely.`;
+}
+
+export function readOutlineReadFailureMessage(path: string, detail: string): string {
+  return `read: outline for ${path} could not be read: ${detail}`;
+}
+
 /** The fields only the single-file form takes, so a call carrying one is that form. */
 const SINGLE_FILE_FIELDS = ["offset", "limit", "section", "key", "symbol"] as const;
+
+/** The fields an explicit outline cannot be combined with, in the order a conflict is named. */
+const OUTLINE_CONFLICT_FIELDS = ["offset", "limit", "section", "key", "symbol"] as const;
 
 /**
  * The host's own rejection for a `read` without `path`, byte for byte. Its validator prints
@@ -226,6 +281,7 @@ const readParameters = {
   section: readSectionParameter,
   key: readKeyParameter,
   symbol: readSymbolParameter,
+  outline: Type.Optional(Type.Boolean({ description: READ_OUTLINE_PARAMETER_DESCRIPTION })),
   reads: Type.Optional(
     Type.Array(ReadBatchItemSchema, { minItems: 1, description: READ_READS_PARAMETER_DESCRIPTION }),
   ),
@@ -258,6 +314,7 @@ export interface ReadReplacementInput {
   readonly section?: string;
   readonly key?: string;
   readonly symbol?: string;
+  readonly outline?: boolean;
   readonly reads?: readonly ReadBatchItem[];
 }
 
@@ -280,11 +337,23 @@ export interface ReadSelectorDetails {
   readonly propertyPath?: string;
 }
 
+/**
+ * What an explicit outline returned: the capped listing's own metadata and nothing else — no file
+ * contents and no digest, because no body bytes were ever shown to arm a later guard.
+ */
+export interface ReadOutlineDetails {
+  readonly selector: "outline";
+  readonly path: string;
+  readonly symbols: readonly ReadOutlineSymbol[];
+  readonly omitted: number;
+}
+
 export type ReadReplacementDetails =
   | ReadToolDetails
   | ReadSelectorDetails
   | ReadSymbolDetails
   | ReadBatchDetails
+  | ReadOutlineDetails
   | undefined;
 
 /**
@@ -1324,6 +1393,14 @@ function readBatchItemFieldMessage(index: number, field: string, expected: strin
   return `read: "reads" item ${String(index)}: "${field}" must be ${expected}.`;
 }
 
+/** An `outline` field inside a batch item: the explicit outline is a single-file form only. */
+export function readBatchItemOutlineMessage(index: number): string {
+  return (
+    `read: "reads" item ${String(index)}: "outline" is not a batch item field; pass "outline": true ` +
+    "alone for a single-file outline."
+  );
+}
+
 /**
  * Validates every batch item before anything is read, mirroring what the removed nested object
  * schema enforced: an object with a string `path`, a number for paging, and strings for selectors;
@@ -1339,6 +1416,9 @@ function validateReadBatchItems(batch: readonly unknown[]): void {
     const record = item as Record<string, unknown>;
     if (typeof record["path"] !== "string") {
       throw new Error(readBatchItemShapeMessage(index));
+    }
+    if (record["outline"] !== undefined) {
+      throw new Error(readBatchItemOutlineMessage(index));
     }
     const fields: readonly (readonly [string, "number" | "string" | "non-empty string"])[] = [
       ["offset", "number"],
@@ -1391,6 +1471,81 @@ interface ReadOutcome {
 export function createReadReplacementTool(
   deps: ReadReplacementDeps,
 ): ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails> {
+  /**
+   * The explicit outline: one bounded capture of the current bytes (the host-stream chunk
+   * semantics, stopped as soon as the capture cap is crossed), decoded and parsed once, and a
+   * capped body-free listing returned. No second disk read, no temp copy, and no read snapshot:
+   * an outline shows no body bytes, so it must not arm or refresh the snapshot guard. Every state
+   * that cannot produce an exact listing is a named refusal.
+   */
+  async function readExplicitOutline(
+    path: string,
+    signal: AbortSignal | undefined,
+    ctx: Parameters<ReadExecute>[4],
+  ): Promise<ReadExecuteResult> {
+    if (aborted(signal)) {
+      throw new Error("Operation aborted");
+    }
+    if (langForReadPath(path) === undefined) {
+      throw new Error(readOutlineUnsupportedMessage(path));
+    }
+    const cwd = cwdOf(ctx) ?? process.cwd();
+    const absolute = isAbsolute(path) ? resolvePath(path) : resolvePath(cwd, path);
+    const capture = createReadCapture();
+    let sawAbort = false;
+    try {
+      for await (const _chunk of teeReadChunks(capture, readLocalFileChunks(absolute))) {
+        if (aborted(signal)) {
+          sawAbort = true;
+          break;
+        }
+        if (capture.overCap) {
+          break;
+        }
+      }
+    } catch (error) {
+      if (aborted(signal)) {
+        throw new Error("Operation aborted");
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(readOutlineReadFailureMessage(path, detail));
+    }
+    if (sawAbort || aborted(signal)) {
+      throw new Error("Operation aborted");
+    }
+    if (capture.overCap) {
+      throw new Error(readOutlineOverCapMessage(path));
+    }
+    const built = await buildExplicitReadOutline({
+      path,
+      bytes: capturedBytes(capture),
+      complete: capture.complete,
+    });
+    switch (built.status) {
+      case "ok":
+        return {
+          content: [{ type: "text" as const, text: built.text }],
+          details: {
+            selector: "outline",
+            path,
+            symbols: built.symbols,
+            omitted: built.omitted,
+          },
+          structuredContent: built.text,
+        };
+      case "unsupported-language":
+        throw new Error(readOutlineUnsupportedMessage(path));
+      case "over-cap":
+        throw new Error(readOutlineOverCapMessage(path));
+      case "invalid-utf8":
+        throw new Error(readOutlineInvalidUtf8Message(path));
+      case "parser-failure":
+        throw new Error(readOutlineParserFailureMessage(path));
+      case "incomplete":
+        throw new Error(readOutlineIncompleteMessage(path));
+    }
+  }
+
   /** One item, whichever form it asks for; the caller decides how it is framed. */
   async function readOne(
     toolCallId: string,
@@ -1670,6 +1825,23 @@ export function createReadReplacementTool(
 
   const execute: ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"] =
     async (toolCallId, params, signal, onUpdate, ctx) => {
+      if (params.outline === true) {
+        // The explicit outline is a single-file form, refused by name before anything is opened:
+        // beside a batch it could only be dropped, and beside a selector or paging field the
+        // answer would be ambiguous between contents and a listing.
+        if (params.reads !== undefined) {
+          throw new Error(READ_OUTLINE_AND_READS_MESSAGE);
+        }
+        for (const field of OUTLINE_CONFLICT_FIELDS) {
+          if (params[field] !== undefined) {
+            throw new Error(readOutlineConflictMessage(field));
+          }
+        }
+        if (params.path === undefined) {
+          throw new Error(readMissingPathMessage(params));
+        }
+        return await readExplicitOutline(params.path, signal, ctx);
+      }
       const batch = params.reads;
       if (batch === undefined) {
         if (params.path === undefined) {

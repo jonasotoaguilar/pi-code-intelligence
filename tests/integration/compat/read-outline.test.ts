@@ -36,6 +36,8 @@ const PLAN: CompatProbePlan = {
     {
       calls: [
         { tool: "read", args: { path: BIG }, callId: "outline-direct" },
+        { tool: "read", args: { path: BIG, outline: true }, callId: "outline-explicit" },
+        { tool: "read", args: { path: BIG, outline: true, symbol: "tailFn" }, callId: "outline-mixed" },
         { tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-batch" },
         { tool: "codemode", args: { code: NESTED_SCRIPT }, callId: "outline-nested" },
       ],
@@ -121,6 +123,21 @@ describe("on the real host a truncated direct read gains the outline, batch and 
     assert.ok(direct.includes("- 2050-2050 function tailArrow(value: number): number"), direct.slice(-600));
     assert.ok(direct.includes("- 2060-2062 function tailFn(value: number): number"), direct.slice(-600));
     assert.match(direct.slice(outlineAt), /next offset=2001/);
+
+    const explicit = text(resultOf(run, "probe-outline-explicit"));
+    assert.ok(explicit.startsWith("[read outline: src/big.ts]"), explicit.slice(0, 300));
+    assert.ok(explicit.includes("- 2050-2050 function tailArrow(value: number): number"), explicit.slice(-400));
+    assert.ok(explicit.includes("- 2060-2062 function tailFn(value: number): number"), explicit.slice(-400));
+    assert.equal(explicit.includes("// filler"), false, "the explicit outline leaked file body");
+    assert.equal(explicit.includes("return value;"), false, "the explicit outline leaked a symbol body");
+    assert.equal(explicit.includes("omitted tail"), false, "the explicit outline is not the automatic footer");
+
+    const mixed = resultOf(run, "probe-outline-mixed");
+    assert.equal(mixed?.isError, true, "outline beside symbol is reported as an error");
+    assert.equal(
+      text(mixed),
+      'read: "outline" cannot be combined with "symbol"; outline lists a whole file\'s symbols without reading its contents.',
+    );
 
     const batch = text(resultOf(run, "probe-outline-batch"));
     assert.equal(batch.includes("[read outline:"), false, "a batch item gained an outline footer");

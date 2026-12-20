@@ -47,7 +47,7 @@ const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', " 
 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
 const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
-const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "reads", "section", "symbol"];
+const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "outline", "path", "reads", "section", "symbol"];
 const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "newText", "path", "range", "replace_all", "symbol"];
 
 let binary: string | undefined;

@@ -58,7 +58,7 @@ describe("read contract", () => {
   test("the description is the host's own and the additive capabilities ride in prompt metadata", () => {
     const section = readSection();
     assert.match(section, /the host's own description, byte for byte/);
-    for (const name of ["section", "key", "symbol", "reads"]) {
+    for (const name of ["section", "key", "symbol", "reads", "outline"]) {
       assert.ok(READ_PROMPT_SNIPPET.includes(name), `the snippet names ${name}: ${READ_PROMPT_SNIPPET}`);
     }
     assert.equal(section.includes("Also reads a Markdown"), false, "the appended description sentence is gone");
@@ -86,7 +86,7 @@ describe("read contract", () => {
     assert.ok(section.includes(READ_BATCH_REQUIRED_MESSAGE), "the contract quotes the empty-call refusal");
     assert.ok(section.includes('Validation failed for tool "read":'), "the contract quotes the host refusal");
     assert.ok(section.includes("{offset:1}"), "the contract names the single-file call without path");
-    assert.ok(section.includes("read.ts:1322-1328"), "the contract cites the missing-path branch");
+    assert.ok(section.includes("read.ts:1847-1853"), "the contract cites the missing-path branch");
   });
 
   test("the bound is one budget and one item count, stated the same way everywhere", () => {
@@ -209,6 +209,20 @@ describe("read contract", () => {
     for (const guideline of READ_PROMPT_GUIDELINES) {
       assert.ok(section.includes(guideline), `the contract quotes: ${guideline}`);
     }
-    assert.ok(section.includes("`outline` is not shipped"), "the gap is stated, not implied");
+    assert.equal(section.includes("`outline` is not shipped"), false, "the explicit outline shipped");
+    assert.equal(section.includes("no `outline` parameter exists"), false, "the narrowing clause is gone");
+    assert.ok(section.includes('read({path:"big.ts",outline:true})'), "the contract shows the outline-first workflow");
+    assert.ok(section.includes("100 symbols"), "the contract states the symbol cap");
+    assert.ok(section.includes("8192"), "the contract states the listing byte cap");
+    assert.ok(section.includes("1 MiB"), "the contract states the source capture cap");
+    assert.ok(section.includes("unsupported-language"), "the contract names the unsupported refusal");
+    for (const message of [
+      'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.',
+      'read: "outline" cannot be combined with "<field>"; outline lists a whole file\'s symbols without reading its contents.',
+      "read: outline for <path> was refused: the captured bytes are not valid UTF-8.",
+      "read: outline for <path> was refused: parser failure (the file does not parse under its registered grammar).",
+    ]) {
+      assert.ok(section.includes(message), `the contract quotes the outline refusal: ${message}`);
+    }
   });
 });

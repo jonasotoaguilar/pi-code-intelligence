@@ -218,11 +218,17 @@ describe("the plain read is the host's own contract", () => {
       "key",
       "limit",
       "offset",
+      "outline",
       "path",
       "reads",
       "section",
       "symbol",
     ]);
+    const outlineProperty = tool.parameters.properties?.["outline"] as { type?: unknown; description?: string };
+    assert.equal(outlineProperty.type, "boolean", "outline is a boolean flag, not a symbols array");
+    assert.match(String(outlineProperty.description), /symbols/);
+    assert.match(String(outlineProperty.description), /without reading its contents/);
+    assert.equal("symbols" in (tool.parameters.properties ?? {}), false, "no top-level symbols[] parameter");
     // The native properties are the host's own objects: `offset` and `limit` byte for byte, and
     // `path` the host's object plus the form sentence the flattened root can no longer state.
     for (const name of ["offset", "limit"]) {
@@ -300,26 +306,73 @@ describe("the plain read is the host's own contract", () => {
     assert.ok(guidelines.includes("Use read instead of cat or sed."));
   });
 
-  test("the guidelines carry concrete range, batch, selector and automatic-outline forms (T2)", () => {
+  test("the guidelines carry concrete range, batch, selector, outline and automatic-outline forms (T2)", () => {
     const tool = harness();
     const guidelines = tool.promptGuidelines ?? [];
     const joined = guidelines.join("\n");
     for (const example of [
       "`read({path,offset:10,limit:20})`",
-      '`read({reads:[{path},{path,symbol:"f"}]})`',
+      '`read({path:"big.ts",outline:true})`',
+      '`read({reads:[{path,symbol:"f"},{path,offset:10,limit:20}]})`',
+      "reads several symbols/ranges",
+      "max 10 items / 51200 bytes",
       "`section` (heading)",
       "`key` (JSON Pointer)",
       "`symbol` (definition), one per item",
       "automatic tail-outline footer",
-      "no `outline` parameter exists",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
+    assert.equal(joined.includes("no `outline` parameter exists"), false, "the old narrowing clause is gone");
     assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
     ).properties;
-    assert.equal("outline" in properties, false, "there is no outline parameter to name");
+    assert.equal("outline" in properties, true, "the explicit outline parameter is declared");
+    assert.equal("symbols" in properties, false, "no top-level symbols[] parameter");
+  });
+
+  test("outline:false follows the normal read byte for byte", async () => {
+    const tool = harness();
+    const native = createReadToolDefinition(root);
+    const ours = await call(tool, { path: "sample.txt", outline: false });
+    const theirs = await native.execute("call-1", { path: "sample.txt" }, undefined, undefined, toolContext() as never);
+    assert.deepEqual(ours, theirs as unknown as Record<string, unknown>);
+    const pagedOurs = await call(tool, { path: "sample.txt", outline: false, offset: 2, limit: 1 });
+    const pagedTheirs = await native.execute(
+      "call-1",
+      { path: "sample.txt", offset: 2, limit: 1 },
+      undefined,
+      undefined,
+      toolContext() as never,
+    );
+    assert.deepEqual(pagedOurs, pagedTheirs as unknown as Record<string, unknown>);
+  });
+
+  test("outline:true is mutually exclusive with every paging, selector and batch field, by name, before any read", async () => {
+    const tool = harness();
+    const conflict = (field: string): string =>
+      `read: "outline" cannot be combined with "${field}"; outline lists a whole file's symbols without reading its contents.`;
+    for (const params of [
+      { path: "sample.txt", outline: true, offset: 1 }, { path: "sample.txt", outline: true, limit: 1 },
+      { path: "sample.txt", outline: true, section: "Intro" }, { path: "sample.txt", outline: true, key: "/a" },
+      { path: "sample.txt", outline: true, symbol: "f" },
+    ] as ReadReplacementInput[]) {
+      const field = ["offset", "limit", "section", "key", "symbol"].find((name) => (params as Record<string, unknown>)[name] !== undefined) ?? "";
+      assert.equal(await rejection(tool, params), conflict(field), field);
+    }
+    const readsMessage = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+    assert.equal(await rejection(tool, { outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), readsMessage, "even an empty reads list");
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
+  });
+
+  test("outline:true without a path is refused in the host's own missing-path words", async () => {
+    const tool = harness();
+    assert.equal(
+      await rejection(tool, { outline: true }),
+      'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "outline": true\n}',
+    );
   });
 
   test("a whole-file read returns the native bytes and shape", async () => {

@@ -291,6 +291,15 @@ function assertPackageRead(request: HostRequest): void {
     read.parameterKeys.includes("reads"),
     `the declared read is this package's (S2/S9): parameter keys ${read.parameterKeys.join(",")}`,
   );
+  assert.ok(
+    read.parameterKeys.includes("outline"),
+    `the declared read carries the explicit outline (read-outline-selector T1): parameter keys ${read.parameterKeys.join(",")}`,
+  );
+  assert.equal(
+    read.parameterKeys.includes("symbols"),
+    false,
+    `no top-level symbols array is declared: parameter keys ${read.parameterKeys.join(",")}`,
+  );
 }
 
 /** Requirement 2, `edit`: the package's multifile property. */

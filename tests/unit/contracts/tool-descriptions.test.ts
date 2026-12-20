@@ -107,7 +107,7 @@ describe("the loadout description text", () => {
 
   test("T2 examples live in tool-owned surfaces, never in the loadout seam", () => {
     const lines = Object.values(LOADOUT_DESCRIPTION_LINES).join("\n");
-    for (const marker of ["search_many", "tail-outline", "planRef", "{oldText", "which tests cover"]) {
+    for (const marker of ["search_many", "tail-outline", "outline:true", "planRef", "{oldText", "which tests cover"]) {
       assert.equal(lines.includes(marker), false, `the loadout seam names no T2 example: ${marker}`);
     }
     const added = Object.values(LOADOUT_DESCRIPTION_LINES).reduce(
