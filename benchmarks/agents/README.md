@@ -212,17 +212,18 @@ Use identical task prompts that do not name `search`. Compare verified success, 
 
 `SEARCH_ADOPTION_ARMS` is a separate list, never appended to `ARMS`, `SEARCH_WORKFLOW_ARMS` or any
 recorded list, so every default suite plan and cell count is unchanged. All four arms sit on the
-`S` base: production default feature layer `{}` (like `S`/`Q`, never `search: false`), the same
-`integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the ownership recorder
-loads), and the production read/edit/bash replacement surface. They are selectable with `--arms` on
-`arch` and `workflow` (`SI` likewise).
+`S` base: the same `integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the
+ownership recorder loads) and the production read/edit/bash replacement surface. `SB`/`SG`/`SX` get
+the production default feature layer `{}` (like `S`/`Q`); `SI` instead gets `{features:{search:false}}`,
+which suppresses the package's production `search` registration so its bench extension can register
+the real tool name `search` (see below). They are selectable with `--arms` on `arch` and `workflow`.
 
 | Arm | Mechanism | Extensions | Tools vs `S` |
 |---|---|---|---|
 | `SB` | Strict prohibition prompt section + bash→search/read bridge examples | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
-| `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`impact`/`context`, single or deduped array) on required `query` | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | `search` swapped for `search_intents`; `backendTools: ["search_intents"]` |
+| `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`callers`/`impact`/`related`/`flow`, single or deduped array) extending the production `search` schema | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | same as `S` (real tool name `search`); `backendTools: ["search"]`; layer `{features:{search:false}}` |
 
 **Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 780 UTF-8 bytes, budget 1200)
 through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
@@ -255,21 +256,29 @@ authorization/telemetry deps, so the alias reuses the older benchmark search imp
 production search — SX measures alias name + question framing over bench search, not aliasing over
 production search. No production file is modified.
 
-**Command intents (`SI`)** registers `search_intents` from the benchmark unified-search factory with
-schema `{query (required), command?}` where `command` is `"grep"|"symbols"|"tests"|"impact"|"context"`
-or an array of them (deduped, <=5, nonempty; unknown/empty/malformed refused by name before any
-backend runs). Bridge examples in the tool description: `grep -rn X` becomes
-`search_intents({query:"X", command:"grep"})`; definition+tests+impact for one anchor become
-`search_intents({query:"X", command:["symbols", "tests", "impact"]})`; a relation question is
-`command:"impact"` and bundled related context is `command:"context"`. Omitting `command` keeps auto
-routing. Multiple commands run their underlying bench modes and return one section per distinct mode
-in requested order (`tests` and `context` share the related bundle), per-command reservations
-(`answered` / `partial(fallback)` / `unresolved`), line dedupe with a reported count, and a coverage
-footer — combined results are never claimed complete and caveats (direct callers only; tests are
-static candidates) are carried. **Confounds:** it wraps the older benchmark search, not production
-search; bench has no dedicated `tests` mode so `tests` maps to the related bundle; and the tool is
-named `search_intents` (not `search`) because the S-base `{}` layer registers production `search`,
-whose name a bench tool cannot also take. No production file is modified.
+**Command intents (`SI`)** suppresses the package's production `search` registration
+(`{features:{search:false}}`) and registers the bench tool under the real name `search`, built over
+the production `createSearchTool` handler with the production `SearchInputSchema` properties plus an
+optional `command`: `"grep"|"symbols"|"tests"|"callers"|"impact"|"related"|"flow"`, single or an array of
+them (deduped preserving order, 1..7, nonempty; unknown/empty/malformed refused by name before any
+backend runs; grep keeps text controls such as `regex`/`ignoreCase`/`context`/`output_mode`/
+`include`/`exclude` passing through). Bridge examples in the tool description: `grep -rn X` becomes
+`search({query:"X", command:"grep"})`; definition+tests+impact for one anchor become
+`search({query:"X", command:["symbols", "tests", "impact"]})`; direct callers are `command:"callers"`,
+related context is `command:"related"` and execution flow is `command:"flow"`. Omitting `command`
+invokes the production handler with untouched params and returns its result verbatim (content and
+details), so the control path stays byte-identical to production `search`. Explicit commands
+transform the query into the shape production auto-routing routes to the matching mode (`grep` ->
+text, `symbols` -> symbol, `tests` -> tests, `callers` -> callers, `impact` -> impact, `related` ->
+related, `flow` -> flow) and run sequentially per requested command, returning one section per
+command in requested order, per-command reservations (`answered` / `partial(fallback)` /
+`unresolved`), cross-section line dedupe with a reported count, and a coverage footer — combined
+results are never claimed complete and caveats (direct callers only; tests are static candidates)
+are carried. **Confounds:** the bench instance uses the bench search provider composition
+(`defaultSearchProviders`/`defaultResolveWorkspace`) rather than the product keeper/telemetry/
+delivered composition, and the `search_many` companion is not advertised; there is no name-collision
+confound because production registration is suppressed for this arm alone. No production file is
+modified, and no promotion is claimed from this arm.
 
 Screening (exploratory only; no production promotion until pass/turns evidence is reviewed —
 this plan does not authorize a live run):

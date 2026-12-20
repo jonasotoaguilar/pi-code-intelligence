@@ -37,7 +37,7 @@ const EXPECTED_DEFAULT_CELLS: Readonly<Record<string, number>> = {
   workflow: 8,
 };
 
-test("SB/SG/SX are a separate list, never appended to ARMS, with S-base surface and {} layer", () => {
+test("SB/SG/SX/SI are a separate list, never appended to ARMS, with S-base surface; SI suppresses production search", () => {
   assert.deepEqual(
     SEARCH_ADOPTION_ARMS.map((arm) => arm.id),
     ["SB", "SG", "SX", "SI"],
@@ -47,12 +47,16 @@ test("SB/SG/SX are a separate list, never appended to ARMS, with S-base surface 
     assert.equal(ARMS.some((c) => c.id === arm.id), false, `${arm.id} out of ARMS`);
     assert.equal(SEARCH_WORKFLOW_ARMS.some((c) => c.id === arm.id), false, `${arm.id} in its own list`);
     assert.equal(armById(arm.id), arm, `${arm.id} resolves by id`);
-    assert.deepEqual(featureLayerForArm(arm), {}, `${arm.id} gets production defaults like S/Q`);
-    assert.equal(
-      (featureLayerForArm(arm) as { features?: unknown }).features,
-      undefined,
-      `${arm.id} layer is exactly {} (no search:false)`,
-    );
+    if (arm.id === "SI") {
+      assert.deepEqual(featureLayerForArm(arm), { features: { search: false } }, "SI suppresses production search only");
+    } else {
+      assert.deepEqual(featureLayerForArm(arm), {}, `${arm.id} gets production defaults like S/Q`);
+      assert.equal(
+        (featureLayerForArm(arm) as { features?: unknown }).features,
+        undefined,
+        `${arm.id} layer is exactly {} (no search:false)`,
+      );
+    }
     assert.deepEqual(arm.features, armById("S").features, `${arm.id} features match S`);
     assert.deepEqual(arm.integration, armById("S").integration, `${arm.id} keeps S replacement bash`);
     assert.deepEqual(arm.cellEnv, armById("S").cellEnv, `${arm.id} keeps S quiet-tools cellEnv`);
@@ -68,6 +72,12 @@ test("SB/SG/SX are a separate list, never appended to ARMS, with S-base surface 
   assert.deepEqual(sg.tools, armById("S").tools, "SG tool surface is S");
   assert.deepEqual(sg.backendTools, ["search"]);
   assert.ok(sg.extensions.includes("benchmarks/agents/extensions/bash-discovery-guard.ts"));
+  const si = armById("SI");
+  assert.deepEqual(si.tools, armById("S").tools, "SI keeps the real search tool name");
+  assert.deepEqual(si.backendTools, ["search"]);
+  assert.ok(si.tools.includes("search"));
+  assert.ok(!si.tools.includes("search_intents"));
+  assert.ok(si.extensions.includes("benchmarks/agents/extensions/search-intents.ts"));
   // Ownership recorder still appended for the claiming (integration) arms.
   for (const arm of SEARCH_ADOPTION_ARMS) {
     assert.ok(
@@ -169,6 +179,7 @@ test("no production file is touched by the adoption arms (extensions stay bench-
     }
   }
   const readme = readFileSync(resolve(PACKAGE_ROOT, "benchmarks/agents/README.md"), "utf8");
-  assert.ok(readme.includes("--arms A,S,SB,SG,SX"), "README carries the screening command");
+  assert.ok(readme.includes("--arms A,S,SB,SG,SX,SI"), "README carries the screening command");
   assert.ok(readme.includes("bash_exploring"), "README documents the SX alias");
+  assert.ok(readme.includes("search({query:"), "README documents SI command bridges on search");
 });

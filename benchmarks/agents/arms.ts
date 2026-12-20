@@ -610,23 +610,25 @@ const PRODUCT_BASH_EXPLORING: ArmDefinition = {
 };
 
 /**
- * Arm SI: arm S with `search` swapped for the benchmark-only `search_intents` tool — required
- * `query` plus optional multi-valued `command` (`grep|symbols|tests|impact|context`, single or
- * deduped array) combining evidence intents in one call over the bench unified-search factory.
- * Confounds (bench implementation, `tests`→related bundle, `search_intents` name to avoid the
- * production `search` the S layer registers) are documented in the extension; production untouched.
+ * Arm SI: arm S with production `search` registration suppressed (`features.search: false`) and
+ * this benchmark-only extension registering the real tool name `search` over production
+ * `createSearchTool` plus optional multi-valued `command` (`grep|symbols|tests|callers|impact|
+ * related|flow`, single or deduped array). Omitting `command` returns the production handler's
+ * untouched result; explicit commands combine evidence with per-command coverage over the bench
+ * provider composition (documented confound: bench providers/keeper rather than the product
+ * composition). Production untouched.
  */
 const PRODUCT_SEARCH_INTENTS: ArmDefinition = {
   id: "SI",
   label: "product-search-intents",
   summary:
-    "Arm S with `search` replaced by the benchmark-only `search_intents` tool: required query plus " +
-    "optional single/array command (grep, symbols, tests, impact, context) combining evidence " +
-    "intents with per-command coverage over the bench search factory; production untouched.",
+    "Arm S with production search suppressed and the benchmark-only tool named search extended with " +
+    "optional single/array command (grep, symbols, tests, callers, impact, related, flow); omitted " +
+    "command returns production search verbatim, multi commands combine evidence with coverage.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, SEARCH_INTENTS_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search_intents"],
-  backendTools: ["search_intents"],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
@@ -682,6 +684,9 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
+  // SI suppresses the package's production search registration so its bench extension can own
+  // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
+  if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
   if (
     arm.id === PRODUCT_SEARCH.id ||
     arm.id === PRODUCT_SEARCH_ONLY.id ||
