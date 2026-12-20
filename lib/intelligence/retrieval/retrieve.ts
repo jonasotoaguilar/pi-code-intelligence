@@ -21,7 +21,7 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -52,6 +52,29 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
 
 export const STRUCTURAL_PROVIDER_NAME = "codegraph";
 export const TEXTUAL_PROVIDER_NAME = "ripgrep";
+
+/**
+ * A query that asks for callers across re-exports (or transitive callers) names a set the one
+ * bounded direct `relationships` round cannot prove: the provider reports direct callers of the
+ * definition, and joining re-exported bindings to call sites would fabricate edges. Both halves
+ * are required, so an ordinary "who calls X?" or a re-export-only question keeps its contract.
+ */
+const RE_EXPORT_DEMAND = /\b(?:re-?export(?:s|ed|ing)?|transitive(?:ly)?|barrel(?:s)?(?:\s+files?)?|indirect(?:ly)?)\b/i;
+const CALLER_DEMAND = /\b(?:callers?|calls?|called|calling|imports?|importers?|invokes?|uses?|using|used)\b/i;
+const EXCLUSION_CONNECTORS =
+  String.raw`(?:(?:via|through|across|by|using|going\s+through|counting|including|with|any|the|all|of|from|or|and|just|only|callers?|calls?|transitive|indirect)\s+){0,4}`;
+const EXCLUSIVE_CLAUSE = String.raw`re-?exports?|transitive(?:\s+callers?)?|barrel(?:\s+files?)?|indirect(?:\s+callers?)?`;
+const EXPLICIT_NON_TRANSITIVE = new RegExp(
+  String.raw`\b(?:not|no|without|exclude|excluding|except|omitting|omit|ignore|ignoring|rather\s+than|instead\s+of)\s+${EXCLUSION_CONNECTORS}(?:${EXCLUSIVE_CLAUSE})\b` +
+    String.raw`|\b(?:${EXCLUSIVE_CLAUSE})\b[^?.]{0,24}\b(?:excluded|omitted|not\s+(?:included|required|wanted))\b`,
+  "i",
+);
+
+function asksForTransitiveCallers(query: string): boolean {
+  // A direct-only request excludes this limitation; common English paraphrases still name
+  // either a caller/import/use demand and a re-export/transitive/barrel route to closure.
+  return !EXPLICIT_NON_TRANSITIVE.test(query) && RE_EXPORT_DEMAND.test(query) && CALLER_DEMAND.test(query);
+}
 
 export interface ExploreRetrievalDeps {
   readonly structural?: StructuralProvider;
@@ -1023,6 +1046,7 @@ export async function retrieveExploration(
       primarySlots: budgets.primarySlots,
       perGroupLimit: budgets.perGroupLimit,
       textFirst: textLeading,
+      testsFirst: asksForTests(request.query),
       knowledgeFirst: routing.knowledgeFirst,
       ...(redundant.size === 0 ? {} : { redundant }),
     });
@@ -1116,6 +1140,28 @@ export async function retrieveExploration(
       if (stop) {
         break;
       }
+    }
+
+    // A transitive re-export caller demand is reported beside the exact direct evidence instead
+    // of being claimed complete: the gap names the unproven portion and what to check, without
+    // accusing the returned evidence of missing known data. Only a result that would otherwise
+    // claim completeness gets the note, so an already-partial answer is not restated.
+    if (
+      intent.shape !== "literal" &&
+      asksForTransitiveCallers(request.query) &&
+      state.limits.length === 0 &&
+      state.unresolved.length === 0 &&
+      state.stale.length === 0 &&
+      !state.truncated
+    ) {
+      const symbol =
+        groups.find((group) => group.group === "primary")?.items[0]?.symbol ??
+        structuralLookupTerms(intent)[0];
+      state.limits.push(
+        symbol === undefined
+          ? "direct-callers-only; check re-exported bindings for transitive callers"
+          : `direct-callers-only:${symbol}; check re-exported bindings for transitive callers`,
+      );
     }
 
     const result = baseResult(

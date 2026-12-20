@@ -21,6 +21,7 @@ import {
   registerReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
+import { createReadSnapshots, READ_SNAPSHOT_MAX_BYTES, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 import { fakeStructural, type StructuralScript } from "../../intelligence/support.ts";
 
@@ -115,6 +116,7 @@ interface HarnessOptions {
   readonly knowledge?: () => KnowledgeProvider;
   readonly resolveWorkspace?: (cwd: string) => Promise<WorkspaceResolution>;
   readonly authorization?: () => ExplorePlan;
+  readonly snapshots?: ReadSnapshots;
 }
 
 function harness(options: HarnessOptions = {}): Registered {
@@ -122,6 +124,7 @@ function harness(options: HarnessOptions = {}): Registered {
     resolveWorkspace: options.resolveWorkspace ?? (async () => resolved()),
     ...(options.knowledge === undefined ? {} : { knowledge: options.knowledge }),
     ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
+    ...(options.snapshots === undefined ? {} : { snapshots: options.snapshots }),
   }) as unknown as Registered;
 }
 
@@ -295,6 +298,28 @@ describe("the plain read is the host's own contract", () => {
     }
     // The host's own guideline is restated, not dropped: it is the rule the model already follows.
     assert.ok(guidelines.includes("Use read instead of cat or sed."));
+  });
+
+  test("the guidelines carry concrete range, batch, selector and automatic-outline forms (T2)", () => {
+    const tool = harness();
+    const guidelines = tool.promptGuidelines ?? [];
+    const joined = guidelines.join("\n");
+    for (const example of [
+      "`read({path,offset:10,limit:20})`",
+      '`read({reads:[{path},{path,symbol:"f"}]})`',
+      "`section` (heading)",
+      "`key` (JSON Pointer)",
+      "`symbol` (definition), one per item",
+      "automatic tail-outline footer",
+      "no `outline` parameter exists",
+    ]) {
+      assert.ok(joined.includes(example), `guideline carries: ${example}`);
+    }
+    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+    const properties = (
+      JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
+    ).properties;
+    assert.equal("outline" in properties, false, "there is no outline parameter to name");
   });
 
   test("a whole-file read returns the native bytes and shape", async () => {
@@ -816,6 +841,62 @@ describe("a symbol resolves to its verified definition range", () => {
       await rejection(harness(), { path: "src/session.ts", symbol: "validateSession", section: "Usage" }),
       'read: "symbol" and "section" are mutually exclusive; pass exactly one of them.',
     );
+  });
+});
+
+describe("read snapshots (T1): exact host-stream bytes, internal only", () => {
+  const shaOf = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
+
+  test("a plain direct full read records exact raw bytes incl. BOM/CRLF/unicode; output stays native and digest-free", async () => {
+    const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("héllo €😀\r\nsecond\r\n", "utf8")]);
+    writeFileSync(join(root, "snap.txt"), bytes);
+    const snapshots = createReadSnapshots();
+    const tool = harness({ snapshots });
+    const ours = await call(tool, { path: "snap.txt" });
+    const native = createReadToolDefinition(root);
+    const theirs = await native.execute("call-1", { path: "snap.txt" }, undefined, undefined, toolContext(root) as never);
+    assert.deepEqual(ours, theirs as unknown as Record<string, unknown>, "output byte-for-byte native");
+    assert.equal(snapshots.lookup(join(root, "snap.txt")), shaOf(bytes));
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(ours)), false, "no digest in output");
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false, "no digest in schema");
+  });
+
+  test("a truncated display still records the whole streamed file", async () => {
+    const lines = Array.from({ length: 2100 }, (_l, i) => `line ${String(i + 1)}`);
+    const content = `${lines.join("\n")}\n`;
+    write("snap-big.txt", content);
+    const snapshots = createReadSnapshots();
+    const result = await call(harness({ snapshots }), { path: "snap-big.txt" });
+    assert.ok(textOf(result).includes("Showing lines") || textOf(result).includes("more lines"), textOf(result).slice(-300));
+    assert.equal(snapshots.lookup(join(root, "snap-big.txt")), shaOf(Buffer.from(content, "utf8")));
+  });
+
+  test("paged, selector and nested codemode reads record nothing", async () => {
+    write("docs/handbook.md", HANDBOOK);
+    write("sample.txt", SAMPLE_TEXT);
+    const snapshots = createReadSnapshots();
+    const tool = harness({ snapshots });
+    await call(tool, { path: "sample.txt", offset: 2 });
+    assert.equal(snapshots.lookup(join(root, "sample.txt")), undefined, "paged excluded");
+    await call(tool, { path: "docs/handbook.md", section: "Project handbook" });
+    assert.equal(snapshots.lookup(join(root, "docs/handbook.md")), undefined, "selector excluded");
+    const nestedCtx = { ...(toolContext(root) as Record<string, unknown>), parentToolCallId: "parent-1" };
+    await tool.execute("call-2", { path: "sample.txt" }, undefined, undefined, nestedCtx);
+    assert.equal(snapshots.lookup(join(root, "sample.txt")), undefined, "nested excluded");
+    // A failed read records nothing either.
+    await rejection(tool, { path: "docs/handbook.md", section: "Absent heading" });
+    assert.equal(snapshots.lookup(join(root, "docs/handbook.md")), undefined);
+  });
+
+  test("a file over the 2 MiB snapshot cap is not recorded (and forgets a prior snapshot)", async () => {
+    write("snap-over.txt", "small\n");
+    const snapshots = createReadSnapshots();
+    const tool = harness({ snapshots });
+    await call(tool, { path: "snap-over.txt" });
+    assert.ok(snapshots.lookup(join(root, "snap-over.txt")) !== undefined);
+    writeFileSync(join(root, "snap-over.txt"), Buffer.alloc(READ_SNAPSHOT_MAX_BYTES + 1, 0x61));
+    await call(tool, { path: "snap-over.txt" });
+    assert.equal(snapshots.lookup(join(root, "snap-over.txt")), undefined);
   });
 });
 

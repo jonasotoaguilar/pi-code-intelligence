@@ -214,6 +214,9 @@ describe("search tool surface", () => {
       'search({query:"src/**/*.ts"})',
       'search({query:"refreshSession"})',
       'search({query:"who calls refreshSession?"})',
+      'search({query:"refreshSession",scope:"src"})',
+      'search({query:"refreshSession",workdir:"../wt",scope:"src"})',
+      'search({query:"which tests cover refreshSession?"})',
     ]) {
       assert.ok(description.includes(call), `description carries ${call}`);
     }
@@ -224,12 +227,15 @@ describe("search tool surface", () => {
     assert.match(description, /whole question/i, "the workflow asks the whole question first");
     assert.match(description, /quotes/i, "exact word text is quoted");
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
+    assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
+    assert.equal(description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
 
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /\bsearch\b/);
     assert.equal(snippet.includes("\n"), false, "one line");
     assert.ok(Buffer.byteLength(snippet, "utf8") <= 160, "snippet within budget");
     const guidelines = tool.promptGuidelines ?? [];
+    assert.equal((snippet + guidelines.join("\n")).includes("search_many"), false, "no direct prompt surface names the Codemode-only tool");
     assert.ok(guidelines.length >= 1 && guidelines.length <= 3, "at most three guidelines");
     for (const guideline of guidelines) {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
@@ -323,6 +329,44 @@ describe("search tool routing", () => {
     const structured = outcome["structuredContent"] as ExploreResult;
     assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
     assert.equal(structured.outcome, "found");
+  });
+
+  test("bare identifiers that are also routing words still request their definitions", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["flow", "impact", "pipeline"]) {
+      const result = await tool.execute("routing-word", { query }, undefined, undefined, toolContext(fixture.root));
+      assert.equal((result["details"] as Details).mode, "symbol", query);
+      assert.equal((result["structuredContent"] as ExploreResult).query, query);
+      assert.equal(result["isError"], undefined);
+    }
+  });
+
+  test("a tests-demand question routes to tests without rewriting the query; bare tests stays a symbol", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["which tests cover refreshSession?", "find tests for refreshSession"]) {
+      const outcome = await tool.execute("call-tests", { query }, undefined, undefined, toolContext(fixture.root));
+      const details = outcome["details"] as Details;
+      assert.equal(details.mode, "tests", query);
+      assert.match(textOf(outcome), /^\[search: mode=tests\]/m, query);
+      assert.equal((outcome["structuredContent"] as ExploreResult).query, query);
+      assert.equal(outcome["isError"], undefined);
+    }
+    const bare = await tool.execute("call-bare-tests", { query: "tests" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((bare["details"] as Details).mode, "symbol");
+    const quoted = await tool.execute(
+      "call-quoted-tests", { query: '"which tests cover refreshSession?"' }, undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal((quoted["details"] as Details).mode, "text");
+  });
+
+  test("symbol-like test or spec definition questions keep the question route", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const query of ["where is test defined?", "where is spec defined?", "find spec"]) {
+      const outcome = await tool.execute("call-symbol-test", { query }, undefined, undefined, toolContext(fixture.root));
+      assert.equal((outcome["details"] as Details).mode, "question", query);
+      assert.equal((outcome["structuredContent"] as ExploreResult).query, query);
+      assert.equal(outcome["isError"], undefined);
+    }
   });
 
   test('{query:"who calls refreshSession?"} returns the verified caller relationship', async () => {
@@ -629,6 +673,134 @@ describe("search tool routing", () => {
     );
     assert.match(textOf(scoped), /^\[search: mode=symbol scope=src\] fallback=text/m);
     assert.match(textOf(scoped), /no match within scope\/coverage; empty is not proof of absence/);
+  });
+
+  test("real relation phrasing still routes to its relation after the bare-identifier fix", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const [query, mode] of [
+      ["how does execution flow through refreshSession?", "flow"],
+      ["what breaks if I change refreshSession?", "impact"],
+      ["who calls refreshSession?", "callers"],
+    ] as const) {
+      const outcome = await tool.execute("relation-phrasing", { query }, undefined, undefined, toolContext(fixture.root));
+      assert.equal((outcome["details"] as Details).mode, mode, query);
+      assert.equal(outcome["isError"], undefined);
+    }
+  });
+
+  test("an unavailable index does not grep a filename taken from a generic question", async () => {
+    await fixture.write("fallback-anchor.txt", "see index.ts for details\nwho calls it?\nstringify(value)\nSession.refresh(input)\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const question = await tool.execute(
+      "fallback-question",
+      { query: "which middleware index.ts re-export a factory from a sibling ts file?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const questionText = textOf(question);
+    assert.match(questionText, /^\[search: mode=question\]/m);
+    assert.match(questionText, /structural retrieval unavailable/i);
+    assert.match(questionText, /no usable code anchor/i);
+    assert.match(questionText, /exact identifier/i);
+    assert.match(questionText, /scope|glob/i);
+    assert.doesNotMatch(questionText, /fallback=text/, "no guessed-term lexical search ran");
+    assert.doesNotMatch(questionText, /fallback-anchor\.txt/, "the filename index.ts was not grepped for generic hits");
+    assert.equal((question["details"] as Details).fallback, undefined);
+    assert.equal(question["isError"], undefined);
+
+    const pronoun = await tool.execute(
+      "fallback-pronoun",
+      { query: "who calls it?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const pronounText = textOf(pronoun);
+    assert.match(pronounText, /^\[search: mode=callers\]/m);
+    assert.match(pronounText, /no usable code anchor/i);
+    assert.doesNotMatch(pronounText, /fallback-anchor\.txt/, "the whole sentence was not grepped");
+    assert.equal((pronoun["details"] as Details).fallback, undefined);
+  });
+
+  test("relation fallback skips prose words and keeps the named code anchor lexical-only", async () => {
+    await fixture.write("fallback-prose.txt", "we change into this subsystem\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    const impact = await tool.execute(
+      "fallback-impact-we",
+      { query: "What breaks if we change refreshSession?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const impactText = textOf(impact);
+    assert.match(impactText, /^\[search: mode=impact\] fallback=text/m);
+    assert.match(impactText, /fell back to literal text search for "refreshSession"/);
+    assert.match(impactText, /lexical-only; not verified structural evidence/);
+    assert.match(impactText, /src\/session\.ts:\d+:.*refreshSession/);
+    assert.doesNotMatch(impactText, /fallback-prose\.txt/, "question words were not used as anchors");
+    assert.equal((impact["details"] as Details).fallback, "text");
+
+    const prose = await tool.execute(
+      "fallback-prose-prose",
+      { query: "Who calls into the session subsystem?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    const proseText = textOf(prose);
+    assert.doesNotMatch(proseText, /fell back to literal text search for "into"/);
+    assert.doesNotMatch(proseText, /fallback-prose\.txt/, "unrelated prose is not treated as a code anchor");
+  });
+
+  test("relation fallback skips prose words: a prose noun after skipped words and a path segment are not anchors", async () => {
+    await fixture.write("fallback-prose-session.txt", "files are grouped into the session directory\n");
+    await fixture.write("docs/path-note.md", "The src directory contains session code.\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const prose = textOf(await tool.execute(
+      "prose-noun", { query: "Who calls into the session subsystem?" }, undefined, undefined, toolContext(fixture.root),
+    ));
+    assert.doesNotMatch(prose, /fallback-prose-session\.txt/);
+    for (const query of ["Who calls src/session.ts?", "What breaks if we change src/session.ts?"]) {
+      const path = textOf(await tool.execute(
+        "path-segment", { query }, undefined, undefined, toolContext(fixture.root),
+      ));
+      assert.doesNotMatch(path, /fallback=text/, query);
+      assert.doesNotMatch(path, /docs\/path-note\.md/, query);
+    }
+  });
+
+  test("an unavailable index still falls back to the exact anchor a relation names", async () => {
+    await fixture.write("fallback-anchor.txt", "see index.ts for details\nwho calls it?\nstringify(value)\nSession.refresh(input)\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+
+    for (const [query, hit] of [
+      ["who calls refreshSession?", /src\/session\.ts:\d+:.*refreshSession/],
+      ["who calls stringify?", /fallback-anchor\.txt:\d+: stringify\(value\)/],
+      ["who calls Session.refresh?", /fallback-anchor\.txt:\d+: Session\.refresh\(input\)/],
+    ] as const) {
+      const outcome = await tool.execute("fallback-anchor", { query }, undefined, undefined, toolContext(fixture.root));
+      const text = textOf(outcome);
+      assert.match(text, /fallback=text/, query);
+      assert.match(text, /fell back to literal text search/i, `${query}: lexical fallback is labelled, not verified structural evidence`);
+      assert.match(text, hit, query);
+      assert.equal((outcome["details"] as Details).fallback, "text", query);
+      assert.equal(outcome["isError"], undefined);
+    }
   });
 });
 

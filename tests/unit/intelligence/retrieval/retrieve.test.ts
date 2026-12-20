@@ -270,6 +270,137 @@ describe("explore retrieval", () => {
     assert.equal(result.coverage.limits.some((limit) => limit.startsWith("expansion-depth")), false);
   });
 
+  test("a demand for callers through re-exports keeps the direct callers and reports the transitive portion unproven", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: callersOf({
+        refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+      }),
+    });
+    const result = await retrieveExploration(
+      {
+        query: "List every file that calls refreshSession, including callers across re-exports",
+        ctx: contextFor(fixture.root),
+      },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+
+    assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.deepEqual(
+      primary?.items.map((item) => [item.relativePath, item.symbol]),
+      [["src/session.ts", "refreshSession"]],
+    );
+    const caller = result.groups.find((group) => group.group === "caller");
+    assert.deepEqual(
+      caller?.items.map((item) => [item.relativePath, item.symbol, item.relatedSymbol]),
+      [["src/middleware.ts", "requireSession", "refreshSession"]],
+      "the exact direct caller evidence is returned unchanged",
+    );
+    assert.deepEqual(
+      structural.relations,
+      [{ direction: "callers", symbol: "refreshSession", limit: 10 }],
+      "only the one bounded direct relationships round is spent; no transitive walk is fabricated",
+    );
+    assert.equal(result.coverage.completeness, "partial", JSON.stringify(result.coverage));
+    assert.ok(
+      result.coverage.limits.some(
+        (limit) => limit.includes("direct-callers-only:refreshSession") && /re-exported bindings/.test(limit),
+      ),
+      result.coverage.limits.join(" | "),
+    );
+    assert.deepEqual(result.coverage.unresolved, [], "the gap names the unproven portion, not supposedly missing known data");
+  });
+
+  test("explicit re-export caller demand is not complete under common wording and direct-only asks stay complete", async () => {
+    const run = (query: string) =>
+      retrieveExploration(
+        { query, ctx: contextFor(fixture.root) },
+        {
+          structural: fakeStructural({
+            search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+            relationships: callersOf({
+              refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+            }),
+          }),
+          textual: fakeTextual(),
+          now: () => 0,
+        },
+      );
+    for (const query of [
+      "Which functions use refreshSession through re-exports?",
+      "Who calls refreshSession through barrel files?",
+    ]) {
+      const result = await run(query);
+      assert.equal(result.coverage.completeness, "partial", query);
+      assert.ok(
+        result.coverage.limits.some((limit) => limit.startsWith("direct-callers-only:refreshSession")),
+        `${query}: ${result.coverage.limits.join(" | ")}`,
+      );
+    }
+    for (const query of [
+      "Who calls refreshSession directly, not via re-exports?",
+      "Who calls refreshSession without using re-exports?",
+      "Who calls refreshSession, not including re-exports?",
+      "Who calls refreshSession directly, not by re-exports?",
+      "Who calls refreshSession without going through barrel files?",
+      "Who are the only direct callers of refreshSession, not counting re-exports?",
+    ]) {
+      const direct = await run(query);
+      assert.equal(direct.coverage.completeness, "complete-within-scope", query);
+      assert.equal(
+        direct.coverage.limits.some((limit) => limit.startsWith("direct-callers-only")),
+        false,
+        query,
+      );
+    }
+  });
+
+  test("a tests request keeps test candidates inside a tight item budget", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: callersOf({
+        refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+      }),
+    });
+    const textual = fakeTextual(() =>
+      evidenceResult([textMatch("tests/session.test.ts", 4, "  refreshSession({ id: \"a\", expiresAt: 0 });")]),
+    );
+    const result = await retrieveExploration(
+      { query: "tests covering refreshSession", ctx: contextFor(fixture.root) },
+      { structural, textual, budgets: { maxItems: 2, snippetMaxItems: 0 }, now: () => 0 },
+    );
+    assert.deepEqual(result.groups.map((group) => group.group), ["primary", "test"]);
+    assert.ok(
+      result.groups.find((group) => group.group === "test")?.items.some(
+        (item) => item.relativePath === "tests/session.test.ts",
+      ),
+      JSON.stringify(result.groups),
+    );
+  });
+
+  test("an ordinary direct-caller question and a related-context question keep complete coverage", async () => {
+    const build = () =>
+      fakeStructural({
+        search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+        relationships: callersOf({
+          refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+        }),
+      });
+    for (const query of ["who calls refreshSession?", "related context for refreshSession"]) {
+      const result = await retrieveExploration(
+        { query, ctx: contextFor(fixture.root) },
+        { structural: build(), textual: fakeTextual(), now: () => 0 },
+      );
+      assert.equal(result.coverage.completeness, "complete-within-scope", `${query}: ${JSON.stringify(result.coverage)}`);
+      assert.equal(
+        result.coverage.limits.some((limit) => limit.startsWith("direct-callers-only")),
+        false,
+        `${query}: ${result.coverage.limits.join(" | ")}`,
+      );
+    }
+  });
+
   test("a structural provider that is not initialized falls back to text and says so", async () => {
     const structural = fakeStructural({
       open: { status: "missing", detail: "CodeGraph index is not initialized" },

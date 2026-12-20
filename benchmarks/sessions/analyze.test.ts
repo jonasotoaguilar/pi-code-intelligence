@@ -242,6 +242,57 @@ describe("aggregation, behavior classification and hook modeling", () => {
     }
   });
 
+  it("counts conservative cross-response missed action batches and excludes non-candidates", async () => {
+    const batchFixtures = path.join(HERE, "fixtures", "action-batches");
+    const parse = async (name: string) =>
+      parseSessionFile(path.join(batchFixtures, name), { harness: "synthetic", fileId: name.replace(".jsonl", "") });
+    const qualifying = await parse("qualifying.jsonl");
+    const boundary = await parse("boundary.jsonl");
+    const excluded = await parse("excluded.jsonl");
+    // Three sequential single-action responses, same user turn, disjoint known paths, ok results.
+    assert.equal(qualifying.missedActionBatchRuns, 1);
+    assert.equal(qualifying.missedActionBatchCalls, 3);
+    // A user boundary flushes the first singleton; only the post-boundary pair counts.
+    assert.equal(boundary.missedActionBatchRuns, 1);
+    assert.equal(boundary.missedActionBatchCalls, 2);
+    // Same-response siblings, error/missing results, read/test breaks, opaque codemode,
+    // missing path and same/ancestor overlapping paths are never proven misses.
+    assert.equal(excluded.missedActionBatchRuns, 0);
+    assert.equal(excluded.missedActionBatchCalls, 0);
+    assert.equal(excluded.codemodeCalls, 1);
+    // Pre-existing fixtures keep their previous (zero) candidate result.
+    const basic = await parseSessionFile(path.join(FIXTURES, "basic.jsonl"), { harness: "synthetic", fileId: "basic" });
+    assert.equal(basic.missedActionBatchRuns, 0);
+    assert.equal(basic.missedActionBatchCalls, 0);
+
+    const report = aggregateSessions([qualifying, boundary, excluded], {
+      sources: {
+        roots: [{ label: "synthetic", kind: "fixture", files: 3 }],
+        discoveredFiles: 3,
+        analyzedFiles: 3,
+        malformedLines: 0,
+        sampling: { enabled: false, analyzed: 3, discovered: 3, method: "all" },
+      },
+      generatedAt: "2026-01-04T00:00:00.000Z",
+    });
+    assert.equal(report.totals.missedActionBatchRuns, 2);
+    assert.equal(report.totals.missedActionBatchCalls, 5);
+    const batching = report.behavior.missedActionBatching as Record<string, any>;
+    assert.equal(batching.missedActionBatchRuns, 2);
+    assert.equal(batching.missedActionBatchCalls, 5);
+    assert.equal(batching.sessionsWithMissedActionBatchRuns, 2);
+    assert.equal(batching.denominators.nativeActionCalls, report.totals.editCalls);
+    assert.equal(batching.denominators.sessionsParsed, 3);
+    assert.equal(batching.shareOfNativeActionCalls, 5 / (report.totals.editCalls as number));
+    assert.equal(batching.codemodeCallsNotInspected, 1);
+    assert.equal(batching.sameResponseGroupedActionCalls, 2);
+    const combined = `${JSON.stringify(report)}\n${renderMarkdown(report)}`;
+    assert.ok(combined.includes("missedActionBatchRuns"));
+    assert.ok(!combined.includes("src/a.ts"));
+    assert.ok(!combined.includes("secret-token-nested"));
+    assert.ok(!combined.includes("secret-token-codemode"));
+  });
+
   it("discovers JSONL files in scoped roots only", async () => {
     const files = await discoverSessionFiles([{ label: "synthetic", kind: "fixture", dir: FIXTURES }]);
     assert.equal(files.length, 3);

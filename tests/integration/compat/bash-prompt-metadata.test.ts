@@ -26,8 +26,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+
 import { BASH_DESCRIPTION_LINE } from "../../../contracts/tools.ts";
-import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
+import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET, BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
 import {
   assertTempPath,
   findHost,
@@ -44,6 +46,9 @@ const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts
 
 /** The host's own line, the one this task exists to replace. */
 const HOST_BASH_SNIPPET = "Execute bash commands (ls, grep, find, etc.)";
+
+/** The host's own `bash` description: the owned one must keep it as an exact prefix. */
+const HOST_BASH_DESCRIPTION = createBashToolDefinition(process.cwd()).description;
 
 const SKIP_HOST =
   "the pinned Pi host cannot run (its CLI bundle or `pi --version` failed): the bash prompt-metadata case skipped";
@@ -181,6 +186,11 @@ test("the <tools> section carries our bash snippet in replacement mode, not the 
     const bash = declared(request, "bash");
     assert.ok(bash, "bash is declared");
     assert.equal(bash.description.includes(BASH_DESCRIPTION_LINE), false, bash.description);
+    assert.equal(
+      bash.description,
+      `${HOST_BASH_DESCRIPTION} ${BASH_PURPOSE_CLAUSE}`,
+      "arm off: the owned definition carries the purpose clause on the native words, without the seam's line",
+    );
     assert.deepEqual(bash.parameterKeys, ["command", "timeout", "workdir"], "the owned schema: the host's two plus `workdir`");
   } finally {
     await session.close();
@@ -215,6 +225,7 @@ test("with only bash declared, the row is the same text and still names no tool"
     // The arm is off in this run, so the declaration is the host's own words: the sentence is the
     // seam's and no arm means no sentence, which is what keeps the arm the only gate on it.
     assert.equal(bash.description.includes(BASH_DESCRIPTION_LINE), false, bash.description);
+    assert.equal(bash.description, `${HOST_BASH_DESCRIPTION} ${BASH_PURPOSE_CLAUSE}`, "the purpose clause is in the definition itself");
     assert.deepEqual(forbiddenIn(bash.description), [], bash.description);
     assert.deepEqual(bash.parameterKeys, ["command", "timeout", "workdir"], "the owned schema: the host's two plus `workdir`");
   } finally {
@@ -239,6 +250,49 @@ test("with the arm on, the loadout seam states the sentence once on the owned ba
       1,
       `the sentence appears once with the arm on: ${bash.description}`,
     );
+    assert.equal(
+      bash.description,
+      `${HOST_BASH_DESCRIPTION} ${BASH_PURPOSE_CLAUSE} ${BASH_DESCRIPTION_LINE}`,
+      "arm on: native words, owned clause, then the seam's sentence",
+    );
+  } finally {
+    await session.close();
+  }
+});
+
+test("with codemode declared and search hidden, the first request's bash keeps the owned purpose clause (arm off)", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  // T8: the host's codemode prepare hook rewrites declared descriptions from the initial
+  // definitions, so a boundary carried only by this package's loadout seam can be lost there.
+  // The clause is in the owned definition, so it survives that rewrite with the arm off and with
+  // `search` not declared at all: it names no neighbouring tool, so nothing here depends on the
+  // declared set. The seam's named sentence is absent: with the arm off nothing appends it, and
+  // the codemode rewrite does not add it.
+  const session = await open(replacement(["bash"]), "read, grep, edit, bash, codemode");
+  try {
+    await session.prompt("run the seed command");
+    const request = firstRequest(session.observations());
+    assert.ok(declared(request, "codemode"), "codemode is declared in this request");
+    assert.equal(declared(request, "search"), undefined, "search is not declared in this request");
+    const bash = declared(request, "bash");
+    assert.ok(bash, "bash is declared");
+    assert.ok(
+      bash.description.startsWith(HOST_BASH_DESCRIPTION),
+      `the native description is an exact prefix: ${bash.description}`,
+    );
+    assert.ok(
+      bash.description.includes(BASH_PURPOSE_CLAUSE),
+      `the owned purpose clause reaches the first request: ${bash.description}`,
+    );
+    assert.equal(
+      bash.description.includes(BASH_DESCRIPTION_LINE),
+      false,
+      `the seam's sentence is not what carries the boundary here: ${bash.description}`,
+    );
+    assert.deepEqual(forbiddenIn(bash.description), [], bash.description);
   } finally {
     await session.close();
   }
@@ -434,6 +488,14 @@ for (const scenario of SCENARIOS) {
           `${scenario.label}: the sentence appears once`,
         );
       }
+      assert.ok(
+        bash.description.includes(BASH_PURPOSE_CLAUSE),
+        `${scenario.label}: the owned purpose clause is present in every scenario: ${bash.description}`,
+      );
+      assert.ok(
+        bash.description.startsWith(HOST_BASH_DESCRIPTION),
+        `${scenario.label}: the native description stays an exact prefix: ${bash.description}`,
+      );
       assert.deepEqual(
         forbiddenIn(bash.description),
         [],

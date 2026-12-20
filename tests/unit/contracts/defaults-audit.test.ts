@@ -155,6 +155,16 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "policy, tighten-only for project layers, trusted workspaces only; ships off until T4/T6 measure selection " +
       "recall and loop savings",
   },
+  "features.rewrite": {
+    value: true,
+    status: "alive",
+    evidence:
+      "multifile-rewrite T2 and owner decision: the scoped literal multifile rewrite tool ships on by " +
+      "default behind its own tighten-only flag; any user, global or trusted project layer may pin it off " +
+      "and no untrusted layer may turn it on; host permissions, active-tool membership and canonical " +
+      "workspace checks govern use",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.rewrite" }],
+  },
   "autotest.trigger": {
     value: "all-edits",
     status: "documented",
@@ -355,7 +365,12 @@ describe("shipped defaults (B04 audit)", () => {
     const alive = Object.entries(AUDITED_DEFAULTS)
       .filter(([, entry]) => entry.status === "alive")
       .map(([path]) => path);
-    assert.deepEqual(alive.sort(), ["features.incrementalResults", "features.outputShaping", "features.search"]);
+    assert.deepEqual(alive.sort(), [
+      "features.incrementalResults",
+      "features.outputShaping",
+      "features.rewrite",
+      "features.search",
+    ]);
 
     for (const path of alive) {
       const readers = AUDITED_DEFAULTS[path]?.readers ?? [];

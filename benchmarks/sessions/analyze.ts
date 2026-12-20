@@ -172,6 +172,9 @@ export interface ParsedSession {
   bashCalls: number;
   bashBackgroundCalls: number;
   codemodeCalls: number;
+  missedActionBatchRuns: number;
+  missedActionBatchCalls: number;
+  sameResponseGroupedActionCalls: number;
   editCalls: number;
   writeCalls: number;
   codeEditCalls: number;
@@ -1518,6 +1521,8 @@ export async function parseSessionFile(filePath: string, meta: { harness: string
 
   const wallMs = firstTs !== null && lastTs !== null ? Math.max(0, lastTs - firstTs) : null;
 
+  const batchStats = computeMissedActionBatches(toolCalls, results, assistantMessages);
+
   const parsed: ParsedSession = {
     fileId: meta.fileId,
     harness: meta.harness,
@@ -1536,6 +1541,9 @@ export async function parseSessionFile(filePath: string, meta: { harness: string
     bashCalls,
     bashBackgroundCalls,
     codemodeCalls,
+    missedActionBatchRuns: batchStats.missedActionBatchRuns,
+    missedActionBatchCalls: batchStats.missedActionBatchCalls,
+    sameResponseGroupedActionCalls: batchStats.sameResponseGroupedActionCalls,
     editCalls,
     writeCalls,
     codeEditCalls,
@@ -1578,6 +1586,92 @@ export async function parseSessionFile(filePath: string, meta: { harness: string
   parsed.behavior = computeSessionBehavior(editEvents, testCommands);
   parsed.hook = computeSessionHookModel(editEvents, testCommands, null);
   return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// Conservative missed-action-batch candidates
+// ---------------------------------------------------------------------------
+
+interface MissedActionBatchStats {
+  missedActionBatchRuns: number;
+  missedActionBatchCalls: number;
+  sameResponseGroupedActionCalls: number;
+}
+
+interface NormalizedActionPath {
+  segments: string[];
+  absolute: boolean;
+}
+
+function normalizeActionPath(raw: string | null): NormalizedActionPath | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.endsWith("/") || trimmed.endsWith("\\")) return null;
+  // Glob, variable or escaping targets are ambiguous and never qualify.
+  if (/[*?[\]{}!$\0]/.test(trimmed)) return null;
+  const normalized = trimmed.replaceAll("\\", "/");
+  const segments = normalized.split("/").filter((part) => part !== "" && part !== ".");
+  if (segments.length === 0 || segments.some((part) => part === "..")) return null;
+  return { segments, absolute: normalized.startsWith("/") };
+}
+
+function actionPathsConflict(a: NormalizedActionPath, b: NormalizedActionPath): boolean {
+  // Mixed absolute/relative forms cannot be proven disjoint.
+  if (a.absolute !== b.absolute) return true;
+  const shorter = a.segments.length <= b.segments.length ? a.segments : b.segments;
+  const longer = shorter === a.segments ? b.segments : a.segments;
+  return shorter.every((segment, index) => segment === longer[index]);
+}
+
+function computeMissedActionBatches(
+  toolCalls: readonly RawToolCall[],
+  results: ReadonlyMap<string, RawToolResult>,
+  assistantMessages: number,
+): MissedActionBatchStats {
+  const byStep = new Map<number, RawToolCall[]>();
+  for (const call of toolCalls) {
+    if (call.stepIndex === null) continue;
+    const list = byStep.get(call.stepIndex) ?? [];
+    list.push(call);
+    byStep.set(call.stepIndex, list);
+  }
+  let missedActionBatchRuns = 0;
+  let missedActionBatchCalls = 0;
+  let sameResponseGroupedActionCalls = 0;
+  let current: Array<NormalizedActionPath & { taskTurn: number }> = [];
+  const flush = (): void => {
+    if (current.length >= 2) {
+      missedActionBatchRuns += 1;
+      missedActionBatchCalls += current.length;
+    }
+    current = [];
+  };
+  for (let step = 0; step < assistantMessages; step += 1) {
+    const responseCalls = byStep.get(step) ?? [];
+    const actionCalls = responseCalls.filter((call) => EDIT_TOOL_NAMES.has(call.name));
+    if (actionCalls.length >= 2) sameResponseGroupedActionCalls += actionCalls.length;
+    let qualifying: (NormalizedActionPath & { taskTurn: number }) | null = null;
+    if (responseCalls.length === 1) {
+      const call = responseCalls[0] as RawToolCall;
+      if (EDIT_TOOL_NAMES.has(call.name) && call.taskTurn !== null) {
+        const path = normalizeActionPath(extractStringField(call.args, ["path", "file_path", "filePath", "file", "target_file"]));
+        const result = results.get(call.id);
+        // Without an associated non-error result, success is uncertain: never qualify.
+        // Opaque codemode/shell forms are not parsed here and never reach this branch.
+        if (path && result && !result.isError) qualifying = { ...path, taskTurn: call.taskTurn };
+      }
+    }
+    if (!qualifying) {
+      flush();
+      continue;
+    }
+    if (current.length > 0 && (current[0]?.taskTurn !== qualifying.taskTurn || current.some((prior) => actionPathsConflict(prior, qualifying)))) {
+      flush();
+    }
+    current.push(qualifying);
+  }
+  flush();
+  return { missedActionBatchRuns, missedActionBatchCalls, sameResponseGroupedActionCalls };
 }
 
 // ---------------------------------------------------------------------------
@@ -1765,6 +1859,9 @@ export function aggregateSessions(sessions: readonly ParsedSession[], options: A
     bashCalls: 0,
     bashBackgroundCalls: 0,
     codemodeCalls: 0,
+    missedActionBatchRuns: 0,
+    missedActionBatchCalls: 0,
+    sameResponseGroupedActionCalls: 0,
     editCalls: 0,
     writeCalls: 0,
     codeEditCalls: 0,
@@ -1860,6 +1957,9 @@ export function aggregateSessions(sessions: readonly ParsedSession[], options: A
     totals.bashCalls += session.bashCalls;
     totals.bashBackgroundCalls += session.bashBackgroundCalls;
     totals.codemodeCalls += session.codemodeCalls;
+    totals.missedActionBatchRuns += session.missedActionBatchRuns;
+    totals.missedActionBatchCalls += session.missedActionBatchCalls;
+    totals.sameResponseGroupedActionCalls += session.sameResponseGroupedActionCalls;
     totals.editCalls += session.editCalls;
     totals.writeCalls += session.writeCalls;
     totals.codeEditCalls += session.codeEditCalls;
@@ -2028,6 +2128,9 @@ export function aggregateSessions(sessions: readonly ParsedSession[], options: A
       bashCalls: session.bashCalls,
       bashBackgroundCalls: session.bashBackgroundCalls,
       codemodeCalls: session.codemodeCalls,
+      missedActionBatchRuns: session.missedActionBatchRuns,
+      missedActionBatchCalls: session.missedActionBatchCalls,
+      sameResponseGroupedActionCalls: session.sameResponseGroupedActionCalls,
       editCalls: session.editCalls,
       codeEditCalls: session.codeEditCalls,
       testCommands: session.testCommands.length,
@@ -2171,6 +2274,31 @@ export function aggregateSessions(sessions: readonly ParsedSession[], options: A
   };
 
   const totalBehaviorTests = totals.testCommands;
+  const sessionsWithMissedActionBatchRuns = sessions.filter((session) => session.missedActionBatchRuns > 0).length;
+  const missedActionBatching = {
+    missedActionBatchRuns: totals.missedActionBatchRuns,
+    missedActionBatchCalls: totals.missedActionBatchCalls,
+    definition:
+      "missedActionBatchRuns counts maximal runs of at least two consecutive qualifying assistant responses in the same user turn; a qualifying response has exactly one native edit/write call and no other tool calls, a known non-glob/non-escaping target path, and an associated non-error result; run targets must be pairwise non-conflicting (distinct paths, neither an ancestor of the other, same absolute/relative form). missedActionBatchCalls counts the qualifying actions in those runs and is NOT alleged savings.",
+    caveats: [
+      "One assistant response with multiple native action siblings is already grouped, not a miss; those calls are counted separately as sameResponseGroupedActionCalls and break a candidate run.",
+      "Any intervening read/search/test/bash/codemode/unknown or text-only response, a missing or error result, an ambiguous/missing/glob/escaping path, mixed absolute/relative forms, conflicting paths, or a user-turn boundary breaks or excludes a run; excluded sequences are not proven misses.",
+      "Codemode and shell/batch scripts are opaque: nested calls are not parsed statically as runtime evidence and unknown nested activity is not treated as zero. codemodeCallsNotInspected retains the existing codemode count and non-inspection disclosure.",
+      "Without an associated result, success is uncertain and the call never qualifies.",
+    ],
+    sessionsWithMissedActionBatchRuns,
+    shareOfSessionsWithMissedActionBatchRuns: rate(sessionsWithMissedActionBatchRuns, sessions.length),
+    shareOfNativeActionCalls: rate(totals.missedActionBatchCalls, totals.editCalls),
+    sameResponseGroupedActionCalls: totals.sameResponseGroupedActionCalls,
+    codemodeCallsNotInspected: totals.codemodeCalls,
+    denominators: {
+      nativeActionCalls: totals.editCalls,
+      assistantResponses: totals.assistantMessages,
+      userMessages: totals.userMessages,
+      sessionsParsed: sessions.length,
+      codemodeCallsNotInspected: totals.codemodeCalls,
+    },
+  };
   const behavior = {
     definition: {
       assistantTurn: "one assistant model response message (all tool calls in that message share it)",
@@ -2180,7 +2308,9 @@ export function aggregateSessions(sessions: readonly ParsedSession[], options: A
       laterAssistantTurn: "edit/write occurred in an earlier assistant message (same or later user turn)",
       afterLastEdit: "test command after the final edit/write tool call in the session (final verification)",
       editToTestCycle: "a run of one or more edits followed by one or more tests before the next edit",
+      missedActionBatch: missedActionBatching.definition,
     },
+    missedActionBatching,
     relativeToEdits: {
       beforeAnyEdit: totals.totalTestsBeforeAnyEdit,
       afterEditSameAssistantTurn: totals.totalTestsAfterEditSameTurn,
@@ -2475,6 +2605,7 @@ function buildLimitations(sessions: readonly ParsedSession[], sources: Aggregate
   const missingDurations = sessions.reduce((acc, session) => acc + session.testMissingDurationCount, 0);
   const background = sessions.reduce((acc, session) => acc + session.backgroundTestCommands, 0);
   const codemode = sessions.reduce((acc, session) => acc + session.codemodeCalls, 0);
+  const missedActionBatchRuns = sessions.reduce((acc, session) => acc + session.missedActionBatchRuns, 0);
   const malformed = sessions.reduce((acc, session) => acc + session.malformedLines, 0);
   return [
     `Sample coverage: ${sources.analyzedFiles} of ${sources.discoveredFiles} discovered JSONL session files analyzed across ${sources.roots.map((root) => `${root.label}(${root.kind},${root.files})`).join(", ") || "no roots"}; sampling=${sources.sampling.enabled ? `${sources.sampling.analyzed}/${sources.sampling.discovered} (${sources.sampling.method})` : "none (all discovered files)"}.`,
@@ -2488,6 +2619,7 @@ function buildLimitations(sessions: readonly ParsedSession[], sources: Aggregate
     "Time between last edit and test is wall-clock delta between the edit tool-call timestamp and the test tool-call timestamp, so it includes model latency, user think time and any intervening non-edit tools, not just active editing time.",
     "Hook model is an estimate, not a measurement: one hook run per edit/write to a source-code-like extension (including test files), capped at 50 runs per session, each costing the observed median filtered test-command duration, with no hook selection/caching/map overhead. It does not model whether a hook result would have changed the agent's next action or replaced an agent command; replaceable counts treat filtered tests after code edits as potentially covered and full-suite trailing tests as still needed. Perf baseline hook timings, when present, come from a separate benchmark on temp fixture repos and are shown only as an external reference.",
     "Project labels are derived from session cwd basenames (worktree directories grouped to their parent repo); generic home/dev/worktree roots become <other>, missing cwd becomes <unknown>, and session ids are short hashes. Sessions with missing cwd still contribute to totals.",
+    `Missed action batching (${missedActionBatchRuns} runs) is a conservative candidate count, not alleged savings: only maximal runs of at least two consecutive single-action native edit/write responses in the same user turn, with known pairwise non-conflicting disjoint paths and associated non-error results, are counted. Same-response native siblings are already grouped and excluded; reads/tests/errors/failed or unassociated mutations, ambiguous paths and user boundaries exclude or break runs. Codemode/shell nested activity is opaque and not inspected (${codemode} codemode calls not inspected), so unknown nested activity is not zero.`,
   ];
 }
 
@@ -2582,6 +2714,7 @@ export function renderMarkdown(report: AggregatedReport): string {
         ["Hook model: modeled runs / median focused duration / added wall time", `${fmtNumber(hook.totalEstimatedHookRuns)} runs / ${fmtMs(hook.medianFocusedDurationMs)} / ${fmtMs(hook.estimatedAddedWallMs)}`],
         ["Hook model: replaceable filtered tests / code edits without following test", `${fmtNumber(hook.potentiallyReplaceableFilteredTestCommands)} tests / ${fmtNumber(hook.editsWithoutFollowingTest)} edits`],
         ["Hook model: net wall if filtered tests replaced", fmtMs(hook.estimatedNetWallMsIfReplacesFiltered)],
+        ["Missed action batch candidates (runs / calls, not savings)", `${fmtNumber(behavior.missedActionBatching?.missedActionBatchRuns)} / ${fmtNumber(behavior.missedActionBatching?.missedActionBatchCalls)} (${fmtPct(behavior.missedActionBatching?.shareOfNativeActionCalls)} of native action calls)`],
       ],
     ),
   );
@@ -2673,6 +2806,28 @@ export function renderMarkdown(report: AggregatedReport): string {
   lines.push(
     "Definitions: assistant turn = one assistant response message; user turn = messages between actual user prompts. Test commands before any edit include sessions with no edits; after-last-edit requires at least one edit.",
   );
+  lines.push("");
+
+  lines.push("## Action batching (conservative candidates, not savings)");
+  lines.push("");
+  const batchingMd = (behavior.missedActionBatching ?? {}) as Record<string, any>;
+  lines.push(
+    markdownTable(
+      ["Metric", "Value"],
+      [
+        ["missedActionBatchRuns", fmtNumber(batchingMd.missedActionBatchRuns)],
+        ["missedActionBatchCalls (not alleged savings)", fmtNumber(batchingMd.missedActionBatchCalls)],
+        ["Sessions with at least one run", `${fmtNumber(batchingMd.sessionsWithMissedActionBatchRuns)} / ${fmtNumber(batchingMd.denominators?.sessionsParsed)} (${fmtPct(batchingMd.shareOfSessionsWithMissedActionBatchRuns)})`],
+        ["Share of native action calls", `${fmtPct(batchingMd.shareOfNativeActionCalls)} (denominator ${fmtNumber(batchingMd.denominators?.nativeActionCalls)} native edit/write calls)`],
+        ["Same-response grouped native action calls (already batched, excluded)", fmtNumber(batchingMd.sameResponseGroupedActionCalls)],
+        ["Codemode calls not inspected (opaque nested activity, not zero)", fmtNumber(batchingMd.codemodeCallsNotInspected)],
+      ],
+    ),
+  );
+  lines.push("");
+  lines.push(String(batchingMd.definition ?? "No missed-action-batch definition available."));
+  lines.push("");
+  for (const caveat of (batchingMd.caveats as string[] | undefined) ?? []) lines.push(`- ${caveat}`);
   lines.push("");
 
   lines.push("## Cost, tokens and time");

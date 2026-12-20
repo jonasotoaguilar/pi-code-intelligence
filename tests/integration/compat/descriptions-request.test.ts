@@ -29,13 +29,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
+import { DEFAULT_CONFIG } from "../../../contracts/config.ts";
 import {
   BASH_DESCRIPTION_LINE,
   FIND_DESCRIPTION_LINE,
   LS_DESCRIPTION_LINE,
 } from "../../../contracts/tools.ts";
 import { TOOL_DESCRIPTION_CARRIER } from "../../../lib/pi/prompts/descriptions.ts";
-import { BASH_PROMPT_SNIPPET } from "../../../lib/pi/tools/bash.ts";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+
+import { BASH_PROMPT_SNIPPET, BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
 
 /** The host's own `<tools>` line for `bash`, the one owning the name replaces. */
 const HOST_BASH_SNIPPET = "Execute bash commands (ls, grep, find, etc.)";
@@ -47,7 +50,9 @@ import {
   type HostSession,
   type Scratch,
 } from "../support/host-harness.ts";
+import { META_HIDE_ENV, META_TOOL_NAME } from "../visibility/loadout-neighbor.ts";
 import type { DeclaredTool, ProbeRecord } from "../visibility/probe-extension.ts";
+import { LOADOUT_NEIGHBOR_EXTENSION } from "../visibility/support.ts";
 
 const PACKAGE_EXTENSION = fileURLToPath(new URL("../../../extensions/index.ts", import.meta.url));
 const VISIBILITY_PROBE = fileURLToPath(new URL("../visibility/probe-extension.ts", import.meta.url));
@@ -83,6 +88,7 @@ async function open(input: {
   readonly config: unknown;
   readonly tools: string;
   readonly env?: Record<string, string | undefined>;
+  readonly neighbors?: readonly string[];
 }): Promise<Run> {
   if (host === undefined) throw new Error("host case started without a host");
   const scratch = makeScratch("pi-descriptions-request-");
@@ -94,7 +100,7 @@ async function open(input: {
     host,
     scratch,
     probe: VISIBILITY_PROBE,
-    neighbors: [PACKAGE_EXTENSION],
+    neighbors: [PACKAGE_EXTENSION, ...(input.neighbors ?? [])],
     plan: { responses: [{ text: "done" }], finalText: "done" },
     planEnv: "PI_VIS_PLAN",
     outEnv: "PI_VIS_OUT",
@@ -196,6 +202,40 @@ test("with the arm on and the carrier admitted, the first request's bash, find a
     );
   } finally {
     await run.session.close();
+  }
+});
+
+test("another loadout hook hiding codemode does not leave guidance for it on edit or write", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  const tools = `read,edit,write,${META_TOOL_NAME}`;
+  async function capture(selected: string, hide?: string): Promise<ProbeRecord> {
+    const { session } = await open({
+      config: DEFAULT_CONFIG,
+      tools: selected,
+      neighbors: [LOADOUT_NEIGHBOR_EXTENSION],
+      env: { GENTLE_PI_QUIET_TOOLS: "0", [META_HIDE_ENV]: hide },
+    });
+    try {
+      await session.prompt("say done");
+      return firstRequest(session);
+    } finally {
+      await session.close();
+    }
+  }
+
+  const omitted = await capture(tools);
+  const hidden = await capture(`${tools},codemode`, "codemode");
+  for (const request of [omitted, hidden]) {
+    assert.ok(named(request, META_TOOL_NAME), "the neighbor's loadout hook was admitted");
+    assert.equal(named(request, "codemode"), undefined, "the provider receives no codemode declaration");
+  }
+  for (const name of ["edit", "write"] as const) {
+    const control = named(omitted, name);
+    assert.ok(control, `${name} is declared in the control`);
+    assert.deepEqual(named(hidden, name), control, `${name} must not advertise hidden codemode`);
   }
 });
 
@@ -352,9 +392,9 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
     const editDescription = named(request, "edit")?.description ?? "";
     assert.ok(editDescription.startsWith(nativeEdit), "edit keeps the host's own description as prefix");
     assert.match(editDescription, /replace_all/, "the appended sentence advertises replace_all");
-    // `bash` is owned in a different way: its declaration follows the seam (the sentence is the
-    // seam's line, so with the arm off the description is the host's own), and its own metadata is
-    // the `<tools>` line, which no arm controls.
+    // `bash` is owned in a different way: its declaration carries the owned purpose clause in
+    // either arm (T8), while the seam's sentence still follows the arm and is absent here. Its own
+    // metadata is also the `<tools>` line, which no arm controls.
     const prompt = request.systemPrompt ?? "";
     assert.equal(prompt.includes(`- bash: ${BASH_PROMPT_SNIPPET}`), true, "the owned <tools> line survives the arm");
     assert.equal(
@@ -366,6 +406,11 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
       named(request, "bash")?.description.includes(BASH_DESCRIPTION_LINE),
       false,
       "the sentence is the seam's: with the arm off it is absent, as on any tool",
+    );
+    assert.equal(
+      named(request, "bash")?.description,
+      `${createBashToolDefinition(process.cwd()).description} ${BASH_PURPOSE_CLAUSE}`,
+      "the owned bash description is the native words plus its purpose clause, arm off",
     );
 
     for (const name of ["find", "ls"]) {

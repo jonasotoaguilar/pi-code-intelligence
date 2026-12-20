@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { DEFAULT_EXPLORE_BUDGETS, widenForEnumeration } from "../../../../lib/intelligence/retrieval/budgets.ts";
+import { DEFAULT_EXPLORE_BUDGETS, asksForTests, widenForEnumeration } from "../../../../lib/intelligence/retrieval/budgets.ts";
 
 // The measured defect (odd/tasks/explore-capability.md, L6): a 28-file enumeration came back as 8
 // files because `initialCandidates: 50` and `perGroupLimit: 8` cut the answer before ranking mattered.
@@ -34,6 +34,37 @@ describe("enumeration questions widen the caps that cut a set answer", () => {
   it("never narrows a caller's own wider budget", () => {
     const wider = { ...DEFAULT_EXPLORE_BUDGETS, initialCandidates: 900, perGroupLimit: 90, maxItems: 300 };
     assert.equal(widenForEnumeration("which files import the Context type", wider), wider);
+  });
+});
+
+describe("test-demand questions are recognized for evidence precedence", () => {
+  it("recognizes direct and paraphrase requests for tests", () => {
+    for (const query of [
+      "which tests cover refreshSession?",
+      "What tests exercise refreshSession?",
+      "find tests for refreshSession",
+      "Test coverage for refreshSession",
+      "tests that verify refreshSession",
+      "regression tests for token-budget enforcement",
+    ]) {
+      assert.equal(asksForTests(query), true, query);
+    }
+  });
+
+  it("does not treat a bare symbol or an unrelated question as a tests request", () => {
+    for (const query of [
+      "tests",
+      "refreshSession",
+      "who calls refreshSession?",
+      "where is createServer defined",
+      "where is test defined?",
+      "where is spec defined?",
+      "where is test defined in src/session.ts",
+      "find spec",
+      "which files contain tests?",
+    ]) {
+      assert.equal(asksForTests(query), false, query);
+    }
   });
 });
 

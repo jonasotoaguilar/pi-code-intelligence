@@ -7,10 +7,11 @@
  */
 
 import assert from "node:assert/strict";
-import { dirname } from "node:path";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import {
   addFixtureWorktree,
@@ -41,6 +42,59 @@ import type { ExploreProbePlan, ProbeCall } from "./probe-extension.ts";
 
 const GATE_ARMS = { features: { explore: true } };
 const DISABLED = { features: { explore: false } };
+
+// keeper-daemon-exemption:start
+/** Pids to exempt: the official daemon itself plus its direct children (its watchdog). */
+function keeperDaemonExemptPids(daemonPid: number, ppidByPid: ReadonlyMap<number, number>): Set<number> {
+  const exempt = new Set<number>([daemonPid]);
+  for (const [pid, ppid] of ppidByPid) {
+    if (ppid === daemonPid) exempt.add(pid);
+  }
+  return exempt;
+}
+
+/** Drops exempt pids from `ps -eo pid,command` lines; every other line survives verbatim. */
+function withoutOfficialDaemon(lines: readonly string[], exempt: ReadonlySet<number>): string[] {
+  return lines.filter((line) => {
+    const pid = Number(line.trim().split(/\s+/, 1)[0]);
+    return !Number.isInteger(pid) || !exempt.has(pid);
+  });
+}
+// keeper-daemon-exemption:end
+
+/**
+ * The exempt pid set for one fixture root: the live daemon pid recorded in
+ * `<root>/.codegraph/daemon.pid` (through the managed symlink when present)
+ * plus its direct children by ppid. Any unreadable/absent pid file exempts
+ * nothing, so the leftover assertion keeps its original force.
+ */
+async function officialDaemonExemptPids(root: string): Promise<Set<number>> {
+  let daemonPid: number | undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(root, ".codegraph", "daemon.pid"), "utf8"));
+    if (typeof parsed === "object" && parsed !== null && "pid" in parsed && typeof parsed.pid === "number") {
+      daemonPid = parsed.pid;
+    }
+  } catch {
+    return new Set();
+  }
+  if (daemonPid === undefined) return new Set();
+  const ppidByPid = new Map<number, number>();
+  try {
+    const out = execFileSync("ps", ["-eo", "pid,ppid"], { encoding: "utf8" });
+    for (const line of out.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length === 2) {
+        const pid = Number(parts[0]);
+        const ppid = Number(parts[1]);
+        if (Number.isInteger(pid) && Number.isInteger(ppid)) ppidByPid.set(pid, ppid);
+      }
+    }
+  } catch {
+    return new Set();
+  }
+  return keeperDaemonExemptPids(daemonPid, ppidByPid);
+}
 
 const scratch: string[] = [];
 const fixtures: Fixture[] = [];
@@ -525,6 +579,17 @@ describe("explore on the installed host", () => {
     // The structural evidence proves a codegraph child really ran for this checkout.
     assert.ok(items(structured(resultOf(run.records, "probe-leave"))).some((item) => item.provenance.provider === "codegraph"));
 
-    assert.deepEqual(await noProcessesWithin(fixture.root, 5_000), [], "a child of this checkout survived");
+    // The keeper now attaches an official `serve --mcp` proxy on touched roots, which
+    // starts the shared per-root daemon. That daemon (and its direct-child watchdog)
+    // legitimately outlives the run — it idle-exits after 300s by official design and
+    // is never killed by this package — so exactly those pids are exempt here. A
+    // leaked plugin proxy/keeper child has a different pid and is no child of the
+    // daemon, so it still fails this assertion below.
+    const leftovers = await noProcessesWithin(fixture.root, 5_000);
+    assert.deepEqual(
+      withoutOfficialDaemon(leftovers, await officialDaemonExemptPids(fixture.root)),
+      [],
+      "a child of this checkout survived",
+    );
   });
 });

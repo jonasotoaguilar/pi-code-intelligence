@@ -6,7 +6,15 @@ import {
   processBashResult,
   readBashFacts,
   registerBashResultHook,
+  type BashResultRegistration,
 } from "../../../../lib/pi/hooks/bash-result.ts";
+import {
+  createGuidanceLatch,
+  rearmLatchForResultEvent,
+  rearmLanesForTool,
+  successfulDirectToolName,
+} from "../../../../lib/pi/hooks/guidance-latch.ts";
+import type { ExplorePlan } from "../../../../lib/pi/tools/explore.ts";
 import { fixture } from "../../output/support.ts";
 import { createFakeHost, createRecordingRecallService, emit, type FakeHost } from "../support.ts";
 
@@ -15,26 +23,39 @@ const FAILING_VITEST = fixture("vitest/failing-5-of-100.txt");
 interface HookSetup {
   host: FakeHost;
   recall: ReturnType<typeof createRecordingRecallService>;
-  features: { outputShaping: boolean; recall: boolean };
+  features: { outputShaping: boolean; recall: boolean; augmentation?: boolean };
   /** Set to undefined to simulate a store that could not be opened. */
   service?: ReturnType<typeof createRecordingRecallService>;
+  registration: BashResultRegistration;
 }
 
-function setup(options: { outputShaping?: boolean; recall?: boolean; storeUnavailable?: boolean } = {}): HookSetup {
+function setup(
+  options: {
+    outputShaping?: boolean;
+    recall?: boolean;
+    storeUnavailable?: boolean;
+    augmentation?: boolean;
+    activeTools?: () => readonly string[] | undefined;
+    authorization?: () => ExplorePlan;
+  } = {},
+): HookSetup {
   const host = createFakeHost();
   const recall = createRecordingRecallService();
   const features = {
     outputShaping: options.outputShaping ?? true,
     recall: options.recall ?? true,
+    ...(options.augmentation === undefined ? {} : { augmentation: options.augmentation }),
   };
-  const state: HookSetup = { host, recall, features };
+  const state = { host, recall, features } as HookSetup;
   if (options.storeUnavailable !== true) {
     state.service = recall;
   }
-  registerBashResultHook(host.pi as never, {
+  state.registration = registerBashResultHook(host.pi as never, {
     features: () => state.features,
     recallService: () => state.service,
     scope: () => ({ workspaceId: "ws-alpha", sessionId: "session-a", branchId: "branch-1" }),
+    ...(options.activeTools === undefined ? {} : { activeTools: options.activeTools }),
+    ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
   });
   return state;
 }
@@ -381,5 +402,230 @@ describe("the bash result hook", () => {
     const state = setup({ outputShaping: true, recall: false });
     const event = bashEvent({ command: "seq 1 3", contentText: "1\n2\n3\n", structuredContent: { output: "1\n2\n3\n", truncated: false, exit_code: 0 } });
     assert.equal(await emit(state.host, "tool_result", event), undefined);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* One-shot guidance latch (T1): a literal capture is annotated once per lane */
+/* -------------------------------------------------------------------------- */
+
+const ANNOTATION_OPEN = "[pi-code-intelligence annotation]";
+let guidanceSeq = 0;
+
+function guidanceSetup(options: {
+  activeTools?: () => readonly string[] | undefined;
+  authorization?: () => ExplorePlan;
+} = {}): HookSetup {
+  return setup({ outputShaping: false, recall: false, augmentation: true, ...options });
+}
+
+/** Delivered text of one literal bash capture, or undefined when the hook passed it through. */
+async function bashCapture(
+  state: HookSetup,
+  command: string,
+  options: { parentToolCallId?: string } = {},
+): Promise<string | undefined> {
+  guidanceSeq += 1;
+  const patch = (await emit(
+    state.host,
+    "tool_result",
+    bashEvent({ toolCallId: `guide-${guidanceSeq}`, command, parentToolCallId: options.parentToolCallId }),
+  )) as Record<string, unknown> | undefined;
+  return (patch?.["content"] as Array<{ text: string }> | undefined)?.[0]?.text;
+}
+
+function annotated(text: string | undefined): boolean {
+  return text !== undefined && text.includes(ANNOTATION_OPEN);
+}
+
+/** One direct-or-nested structured result of another tool, as the host reports it. */
+async function toolResult(
+  state: HookSetup,
+  toolName: string,
+  options: { isError?: boolean; parentToolCallId?: string } = {},
+): Promise<void> {
+  guidanceSeq += 1;
+  await emit(state.host, "tool_result", {
+    type: "tool_result",
+    toolName,
+    toolCallId: `${toolName}-${guidanceSeq}`,
+    input: {},
+    content: [{ type: "text", text: "ok\n" }],
+    isError: options.isError ?? false,
+    structuredContent: { output: "ok\n" },
+    ...(options.parentToolCallId === undefined ? {} : { parentToolCallId: options.parentToolCallId }),
+  });
+}
+
+describe("the literal-capture annotation is one-shot per lane", () => {
+  test("the first qualifying capture is annotated and an identical second capture is not", async () => {
+    const state = guidanceSetup();
+    const first = await bashCapture(state, "grep -rn timeout lib");
+    assert.equal(annotated(first), true, `first capture annotated: ${String(first)}`);
+    assert.equal(first?.startsWith("visible text\n"), true, "host bytes stay an exact prefix");
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "second capture gets no annotation");
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "repeated captures do not rearm");
+  });
+
+  test("lanes are independent: latching search does not latch read or path-search", async () => {
+    const state = guidanceSetup();
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true);
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true, "read lane still open");
+    assert.equal(annotated(await bashCapture(state, "find src -name a.ts")), true, "path-search lane still open");
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "search stays latched");
+    assert.equal(await bashCapture(state, "cat src/a.ts"), undefined, "read stays latched");
+  });
+
+  test("a successful direct search result re-arms search; failed, nested and unrelated results do not", async () => {
+    const state = guidanceSetup();
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true);
+    await toolResult(state, "search", { isError: true });
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "a failed search does not rearm");
+    await toolResult(state, "search", { parentToolCallId: "outer/1" });
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "a nested search does not rearm");
+    await toolResult(state, "edit");
+    await toolResult(state, "write");
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "edit/write do not rearm");
+    await toolResult(state, "search");
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true, "a direct successful search re-arms");
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "and latches again at once");
+  });
+
+  test("a successful read re-arms both read lanes, and ls/find re-arm path-search", async () => {
+    const state = guidanceSetup();
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true);
+    assert.equal(annotated(await bashCapture(state, "sed -n 1,3p src/a.ts")), true);
+    assert.equal(annotated(await bashCapture(state, "find src -name a.ts")), true);
+    await toolResult(state, "read");
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true, "read re-armed");
+    assert.equal(annotated(await bashCapture(state, "sed -n 1,3p src/a.ts")), true, "ranged-read re-armed by read");
+    assert.equal(await bashCapture(state, "find src -name a.ts"), undefined, "read does not rearm path-search");
+    await toolResult(state, "ls");
+    assert.equal(annotated(await bashCapture(state, "find src -name a.ts")), true, "ls re-arms path-search");
+  });
+
+  test("a new user prompt (before_agent_start) clears every latch once the turn reset is enabled", async () => {
+    const state = guidanceSetup();
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true);
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined);
+    state.registration.enableTurnReset();
+    await emit(state.host, "before_agent_start", {});
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true, "the new prompt re-arms");
+  });
+
+  test("resetGuidance() clears every latch (the composition calls it from session_start)", async () => {
+    const state = guidanceSetup();
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true);
+    assert.equal(await bashCapture(state, "cat src/a.ts"), undefined);
+    state.registration.resetGuidance();
+    assert.equal(annotated(await bashCapture(state, "cat src/a.ts")), true, "the reset re-arms");
+  });
+
+  test("registration adds no lifecycle handler and the turn reset enables lazily, exactly once", async () => {
+    const state = guidanceSetup();
+    assert.equal(state.host.handlers.get("session_start"), undefined, "no session_start handler at load");
+    assert.equal(state.host.handlers.get("before_agent_start"), undefined, "no before_agent_start handler at load");
+    assert.deepEqual(state.registration.enableTurnReset(), { registered: true });
+    assert.equal(state.host.handlers.get("before_agent_start")?.length, 1);
+    assert.deepEqual(state.registration.enableTurnReset(), { registered: false });
+    assert.equal(state.host.handlers.get("before_agent_start")?.length, 1, "a second enable registers nothing");
+    assert.equal(state.host.handlers.get("session_start"), undefined, "still no session_start handler");
+  });
+
+  test("no latch is set unless an annotation is actually appended", async () => {
+    const state = guidanceSetup();
+    assert.equal(await bashCapture(state, "git log --oneline -8"), undefined, "a non-literal command gets nothing");
+    assert.equal(
+      await bashCapture(state, "grep -rn timeout lib", { parentToolCallId: "outer/1" }),
+      undefined,
+      "a nested capture is never annotated",
+    );
+    state.features.augmentation = false;
+    assert.equal(await bashCapture(state, "grep -rn timeout lib"), undefined, "arm off: nothing appended");
+    state.features.augmentation = true;
+    assert.equal(annotated(await bashCapture(state, "grep -rn timeout lib")), true, "none of the above latched search");
+  });
+});
+
+describe("the annotation never names a tool the known active set does not contain", () => {
+  test("with grep and explore absent, a search capture falls back to a tool-agnostic line", async () => {
+    const state = guidanceSetup({ activeTools: () => ["read"] });
+    const text = await bashCapture(state, "grep -rn timeout lib");
+    assert.equal(annotated(text), true, `still annotated, agnostically: ${String(text)}`);
+    assert.doesNotMatch(text ?? "", /`grep` tool/);
+    assert.doesNotMatch(text ?? "", /`explore`/);
+  });
+
+  test("with read absent, a read capture names no read tool", async () => {
+    const state = guidanceSetup({ activeTools: () => [] });
+    const text = await bashCapture(state, "cat src/a.ts");
+    assert.equal(annotated(text), true, `still annotated, agnostically: ${String(text)}`);
+    assert.doesNotMatch(text ?? "", /`read` tool/);
+  });
+
+  test("the authorization plan's tool set is a known set too", async () => {
+    const state = guidanceSetup({
+      authorization: () => ({
+        status: "authorized",
+        tools: ["read"],
+        providers: {},
+        defaults: { role: "default", modelProfile: "universal" },
+      }),
+    });
+    const text = await bashCapture(state, "grep -rn timeout lib");
+    assert.equal(annotated(text), true);
+    assert.doesNotMatch(text ?? "", /`explore`/);
+    assert.doesNotMatch(text ?? "", /`grep` tool/);
+  });
+
+  test("an unknown active set keeps the existing naming (fail open on unknown state)", async () => {
+    const state = guidanceSetup();
+    const text = await bashCapture(state, "grep -rn timeout lib");
+    assert.match(text ?? "", /`grep` tool/);
+    assert.match(text ?? "", /`explore`/);
+  });
+});
+
+describe("the guidance latch itself", () => {
+  test("lanes latch and release independently, and reset clears all", () => {
+    const latch = createGuidanceLatch();
+    assert.equal(latch.isLatched("search"), false);
+    latch.acquire("search");
+    latch.acquire("read");
+    assert.equal(latch.isLatched("search"), true);
+    latch.release("search");
+    assert.equal(latch.isLatched("search"), false);
+    assert.equal(latch.isLatched("read"), true, "releasing one lane leaves the others");
+    latch.reset();
+    assert.equal(latch.isLatched("read"), false);
+  });
+
+  test("only the lane's own direct successful tools re-arm it", () => {
+    assert.deepEqual(rearmLanesForTool("search"), ["search"]);
+    assert.deepEqual(rearmLanesForTool("find"), ["path-search"]);
+    assert.deepEqual(rearmLanesForTool("read"), ["read", "ranged-read"]);
+    for (const tool of ["bash", "edit", "write", "explore", "codemode"]) {
+      assert.deepEqual(rearmLanesForTool(tool), [], `${tool} re-arms nothing`);
+    }
+    const latch = createGuidanceLatch();
+    latch.acquire("search");
+    const cleared = rearmLatchForResultEvent(latch, {
+      toolName: "edit",
+      toolCallId: "x-1",
+      isError: false,
+    });
+    assert.deepEqual(cleared, []);
+    assert.equal(latch.isLatched("search"), true);
+  });
+
+  test("a failed, cancelled-shape or nested result is not a successful direct result", () => {
+    assert.equal(successfulDirectToolName({ toolName: "search", toolCallId: "x", isError: false }), "search");
+    assert.equal(successfulDirectToolName({ toolName: "search", toolCallId: "x", isError: true }), undefined);
+    assert.equal(
+      successfulDirectToolName({ toolName: "search", toolCallId: "x", isError: false, parentToolCallId: "outer" }),
+      undefined,
+    );
+    assert.equal(successfulDirectToolName({ toolName: "search", isError: false }), undefined);
+    assert.equal(successfulDirectToolName(null), undefined);
   });
 });

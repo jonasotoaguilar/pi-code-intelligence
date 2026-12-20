@@ -88,6 +88,20 @@ export interface DoctorExploreState {
   };
 }
 
+/**
+ * Read-only keeper state: the touched roots this session's CodeGraph keeper holds
+ * (attached proxy, degraded spawn, or a gate refusal) — never a daemon pid, which
+ * this package neither reads nor signals.
+ */
+export interface DoctorCodegraphKeeperState {
+  roots: readonly {
+    root: string;
+    status: string;
+    relation?: string;
+    error?: string;
+  }[];
+}
+
 /** The configuration this session actually resolved, and where it came from. */
 export interface DoctorConfigState {
   config: Config;
@@ -165,6 +179,8 @@ export interface DoctorReport {
   prefetch?: DoctorPrefetchState;
   /** Whether the loadout description seam can reach a request, and what carries it (T4). */
   descriptionLoadout?: DoctorDescriptionLoadoutState;
+  /** CodeGraph keeper roots this session holds; absent when no root was ever touched. */
+  codegraphKeeper?: DoctorCodegraphKeeperState;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -187,6 +203,18 @@ export interface DoctorDeps {
   descriptionLoadout?(): DoctorDescriptionLoadoutState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
+  /** Optional: this session's CodeGraph keeper snapshot (touched roots and their state). */
+  codegraphKeeper?(): DoctorCodegraphKeeperState | undefined;
+}
+
+/** One bounded line: how many touched roots the keeper holds and in what state. */
+function codegraphKeeperLine(state: DoctorCodegraphKeeperState): string {
+  const parts = state.roots.map((root) => {
+    const detail = root.status === "degraded" && root.error !== undefined ? `: ${root.error.slice(0, 80)}` : "";
+    const relation = root.relation === undefined ? "" : `, ${root.relation}`;
+    return `${root.root} (${root.status}${relation}${detail})`;
+  });
+  return `codegraph keeper: ${String(state.roots.length)} touched root(s): ${parts.join("; ")}`;
 }
 
 function exploreLine(explore: DoctorExploreState | undefined): string {
@@ -462,11 +490,15 @@ export function formatDoctorReport({
   visibility,
   prefetch,
   descriptionLoadout,
+  codegraphKeeper,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
   if (explore !== undefined || exploreUnreadable === true) {
     lines.push(exploreLine(exploreUnreadable === true ? undefined : explore));
+  }
+  if (codegraphKeeper !== undefined && codegraphKeeper.roots.length > 0) {
+    lines.push(codegraphKeeperLine(codegraphKeeper));
   }
   lines.push("host capabilities:");
   for (const name of HOST_CAPABILITIES) {
@@ -536,6 +568,7 @@ function usageText(): string {
 }
 
 interface SafeReport {
+  codegraphKeeper?: DoctorCodegraphKeeperState;
   features?: Record<string, boolean>;
   storage?: DoctorStorageState;
   explore?: DoctorExploreState;
@@ -609,7 +642,15 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     descriptionLoadout = undefined;
   }
+  let codegraphKeeper: DoctorCodegraphKeeperState | undefined;
+  try {
+    const keeper = deps.codegraphKeeper?.();
+    codegraphKeeper = keeper !== undefined && keeper.roots.length > 0 ? keeper : undefined;
+  } catch {
+    codegraphKeeper = undefined;
+  }
   return {
+    ...(codegraphKeeper === undefined ? {} : { codegraphKeeper }),
     ...(features === undefined ? {} : { features }),
     storage,
     ...(explore === undefined ? {} : { explore }),

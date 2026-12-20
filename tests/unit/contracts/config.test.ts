@@ -28,6 +28,7 @@ describe("DEFAULT_CONFIG", () => {
         outputShaping: false,
         knowledgeRetrieval: false,
         autoTest: false,
+        rewrite: true,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -58,6 +59,16 @@ describe("DEFAULT_CONFIG", () => {
     const resolved = resolve();
     assert.equal(resolved.config.features.autoTest, false);
     assert.equal(resolved.sources["features.autoTest"], "default");
+  });
+
+  it("ships rewrite on by default, with an explicit layer able to pin it off", () => {
+    assert.equal(DEFAULT_CONFIG.features.rewrite, true);
+    const resolved = resolve();
+    assert.equal(resolved.config.features.rewrite, true);
+    assert.equal(resolved.sources["features.rewrite"], "default");
+    const disabled = resolve({ projectTrusted: true, global: { features: { rewrite: false } } });
+    assert.equal(disabled.config.features.rewrite, false);
+    assert.equal(disabled.sources["features.rewrite"], "global");
   });
 
   it("ships search on by default, with an explicit layer able to pin it off", () => {
@@ -410,6 +421,27 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(tighten.config.features.autoTest, false);
     assert.equal(tighten.sources["features.autoTest"], "project");
     assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project tighten the rewrite flag off but never turn it on", () => {
+    const tighten = resolve({
+      projectTrusted: true,
+      project: { features: { rewrite: false } },
+    });
+    assert.equal(tighten.config.features.rewrite, false);
+    assert.equal(tighten.sources["features.rewrite"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+
+    const widen = resolve({
+      projectTrusted: true,
+      global: { features: { rewrite: false } },
+      project: { features: { rewrite: true } },
+    });
+    assert.equal(widen.config.features.rewrite, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.rewrite"],
+    );
   });
 
   it("lets a project layer turn search off but never widen it", () => {

@@ -6,6 +6,8 @@ import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
 import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
+import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-mcp-client.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
@@ -25,12 +27,13 @@ interface Harness {
 
 /**
  * The historical surface these wiring tests were written against, pinned explicitly: the shipped
- * baseline now defaults `search` on and requests `bash` replacement, so a test that asserts the
- * old tool lists says so in its configuration instead of depending on the new defaults.
+ * baseline now defaults `search` and `rewrite` on and requests `bash` replacement, so a test that
+ * asserts the old tool lists says so in its configuration instead of depending on the new defaults.
+ * The rewrite tests that prove the shipped default use the unpinned harness instead.
  */
 const LEGACY_SURFACE_PIN = {
   integration: { mode: "augmented", replaceTools: [] as string[] },
-  features: { search: false },
+  features: { search: false, rewrite: false },
 };
 
 async function harness(baseline = false): Promise<Harness> {
@@ -60,6 +63,9 @@ async function harness(baseline = false): Promise<Harness> {
     "explore",
     "search",
     "recall",
+    // The rewrite routes below execute on a session whose host lists it active; tests that pin
+    // the membership gate replace this fixture for their own call instead of weakening it.
+    "rewrite",
   ];
   const notifications: string[] = [];
   const diagnostics: PromptHookDiagnostics[] = [];
@@ -107,7 +113,7 @@ async function enableGateArms(agentDir: string): Promise<void> {
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(
     path,
-    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, recall: true, outputShaping: true } }),
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, rewrite: false, recall: true, outputShaping: true } }),
     "utf8",
   );
 }
@@ -117,7 +123,7 @@ async function enableExplore(agentDir: string): Promise<void> {
   await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
   await writeFile(
     path,
-    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, explore: true } }),
+    JSON.stringify({ ...LEGACY_SURFACE_PIN, features: { search: false, rewrite: false, explore: true } }),
     "utf8",
   );
 }
@@ -361,9 +367,239 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0);
   });
 
-  test("search never spends a tool call creating a missing structural index", async () => {
+  test("search_many registers once beside search with codemode exposure when the host reports exposure", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const many = tools(host).filter((candidate) => candidate.name === "search_many");
+    assert.equal(many.length, 1);
+    assert.equal((many[0] as unknown as { exposure?: string }).exposure, "codemode");
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 1, "registered once");
+  });
+
+  test("search_many is not registered when search is absent from the host active tools", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "never advertised when direct search is not active");
+  });
+
+  test("search_many withdraws to hidden when search leaves the active set on reload and returns when it comes back", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
+      { name: "search", exposure: "direct" },
+    ];
+    let active = ["read", "search", "codemode"];
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => active;
+    const exposures = () =>
+      tools(host)
+        .filter((candidate) => candidate.name === "search_many")
+        .map((candidate) => (candidate as unknown as { exposure?: string }).exposure);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.deepEqual(exposures(), ["codemode"]);
+    active = ["read", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(exposures().at(-1), "hidden", "withdrawn by re-registering hidden (tools cannot unregister)");
+    active = ["read", "search", "codemode"];
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(exposures().at(-1), "codemode", "re-registering the codemode definition re-enables it");
+  });
+
+  test("search_many fails closed when the host inventory carries no exposure field", async () => {
+    const { host, ctx } = await harness(true);
+    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [{ name: "search" }];
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "direct search still registers");
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "no direct declaration on an exposure-blind host");
+  });
+
+  test("rewrite is registered by default, once, with no configuration and no project trust", async () => {
+    // The unpinned harness: no config layer at all, and the host reports the project untrusted.
+    // Pi trust gates project-local settings/extensions, never tool access, so neither matters.
+    const { host, ctx } = await harness(true);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1);
+  });
+
+  test("with features.rewrite explicitly off no rewrite tool appears", async () => {
+    const { agentDir, host, ctx } = await harness(true);
+    await configure(agentDir, { features: { rewrite: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 0);
+  });
+
+  test("by default rewrite registers once and previews then applies exactly", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    await writeFile(join(cwd, "a.txt"), "OLD here\nOLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planned = preview["structuredContent"] as { outcome: string; planRef?: string };
+    assert.equal(planned.outcome, "preview");
+    assert.equal(typeof planned.planRef, "string");
+    assert.equal(preview["isError"], undefined);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD here\nOLD\n", "preview writes nothing");
+    const applied = await tool.execute("call-2", { planRef: planned.planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "applied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "NEW here\nNEW\n");
+  });
+
+  test("tree navigation clears a pending rewrite plan", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    await emit(host, "session_tree", { type: "session_tree" }, ctx);
+    const applied = await tool.execute("call-2", { planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(applied["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("session shutdown clears a pending rewrite plan", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const preview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    const applied = await tool.execute("call-2", { planRef }, undefined, undefined, ctx);
+    assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite denies a call cwd outside the current workspace", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    const other = await mkdtemp(join(tmpdir(), "pi-ci-rewrite-other-"));
+    roots.push(other);
+    await writeFile(join(other, "a.txt"), "OLD\n", "utf8");
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    const outcome = await tool.execute(
+      "call-1",
+      { scope: ".", oldText: "OLD", newText: "NEW" },
+      undefined,
+      undefined,
+      { ...ctx, cwd: other },
+    );
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(other, "a.txt"), "utf8"), "OLD\n");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite denies execute when the host active tool set is unknown", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    delete (host.pi as unknown as Record<string, unknown>)["getActiveTools"];
+    const outcome = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("rewrite registers before it is listed, but execute requires it to be an active tool", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    // Registration happens while the host's known active set does not name rewrite yet: listing
+    // is the host's answer to a registration, never a precondition for making one.
+    const withoutRewrite = ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall"];
+    const setActive = (names: string[]) => {
+      (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => names;
+    };
+    setActive(withoutRewrite);
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === "rewrite").length, 1, "registration must not require listing");
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+
+    // Known-but-not-listed denies execute before any file is touched.
+    const deniedPreview = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((deniedPreview["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(deniedPreview["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+
+    // Listed, the same call previews and issues its plan.
+    setActive([...withoutRewrite, "rewrite"]);
+    const preview = await tool.execute("call-2", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    const planRef = (preview["structuredContent"] as { planRef?: string }).planRef;
+    assert.ok(planRef);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n", "preview writes nothing");
+
+    // Unlisted again, apply is denied before any write, and the consumed ref stays consumed.
+    setActive(withoutRewrite);
+    const deniedApply = await tool.execute("call-3", { planRef }, undefined, undefined, ctx);
+    assert.equal((deniedApply["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(deniedApply["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+    setActive([...withoutRewrite, "rewrite"]);
+    const retry = await tool.execute("call-4", { planRef }, undefined, undefined, ctx);
+    assert.equal((retry["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("a rewrite preview that resolves after its session ended is denied, not authorized by the captured state", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    // The call's admission awaits the canonical resolver; ending the session while it is in
+    // flight replaces the session state, so the captured authority must not survive it.
+    const inFlight = tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    const outcome = await inFlight;
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(outcome["isError"], true);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("with features.rewrite off on reload the registered tool denies every call", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await configure(agentDir, { features: { rewrite: true } });
+    await writeFile(join(cwd, "a.txt"), "OLD\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "rewrite");
+    assert.ok(tool);
+    await configure(agentDir, { features: { rewrite: false } });
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    const outcome = await tool.execute("call-1", { scope: ".", oldText: "OLD", newText: "NEW" }, undefined, undefined, ctx);
+    assert.equal((outcome["structuredContent"] as { outcome: string }).outcome, "denied");
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("search initializes a missing index on the safe session root (bounded) and falls back honestly when init fails", async () => {
     const { cwd, host, ctx } = await harness(true);
     const random = await mkdtemp(join(tmpdir(), "pi-ci-search-bin-"));
     roots.push(random);
@@ -375,19 +611,163 @@ describe("extension wiring", () => {
       { mode: 0o755 },
     );
     const previousPath = process.env["PATH"];
+    const previousStoreEnv = process.env[CODEGRAPH_STORE_ENV];
     process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    process.env[CODEGRAPH_STORE_ENV] = join(random, "store");
     try {
       await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
       await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
       const tool = tools(host).find((candidate) => candidate.name === "search");
       assert.ok(tool, "the search tool was registered");
       const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-      assert.notEqual(outcome["isError"], true, "missing index falls back instead of failing the call");
+      // Owner contract (always initialized): on the safe session root the search call
+      // makes one bounded init attempt under the lease/store lock. This fake CLI
+      // refuses it, so the call falls back to text instead of failing — never stale.
+      assert.notEqual(outcome["isError"], true, "a refused init falls back instead of failing the call");
       const log = await readFile(calls, "utf8");
       assert.match(log, /^status /m, "the provider inspected the unindexed workspace");
-      assert.doesNotMatch(log, /^init /m, "search must not initialize a missing index inside the call");
+      assert.equal((log.match(/^init /gm) ?? []).length, 1, "exactly one bounded init attempt for the safe session root");
       const entries = await readdir(cwd);
-      assert.ok(!entries.includes(".codegraph"), "no index binding was created by the search call");
+      assert.ok(entries.includes(".codegraph"), "the guarded init bound the managed index link before running the CLI");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+      if (previousStoreEnv === undefined) delete process.env[CODEGRAPH_STORE_ENV];
+      else process.env[CODEGRAPH_STORE_ENV] = previousStoreEnv;
+    }
+  });
+
+  test("search on an initialized reindex-recommended index performs no maintenance and answers with a truthful limit", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-search-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":true,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  init|sync|index) printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-wal"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-shm" ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const indexFiles = {
+        db: join(cwd, ".codegraph", "codegraph.db"),
+        wal: join(cwd, ".codegraph", "codegraph.db-wal"),
+        shm: join(cwd, ".codegraph", "codegraph.db-shm"),
+      };
+      await writeFile(indexFiles.db, "OLD-DB", "utf8");
+      await writeFile(indexFiles.wal, "OLD-WAL", "utf8");
+      await writeFile(indexFiles.shm, "OLD-SHM", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, "a stale index degrades the answer instead of failing the call");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^status /m, "the provider inspected the initialized workspace");
+      assert.doesNotMatch(log, /^(init|sync|index) /m, "search must not maintain an existing index inside the call");
+      assert.equal(await readFile(indexFiles.db, "utf8"), "OLD-DB", "the database bytes are unchanged");
+      assert.equal(await readFile(indexFiles.wal, "utf8"), "OLD-WAL", "the WAL bytes are unchanged");
+      assert.equal(await readFile(indexFiles.shm, "utf8"), "OLD-SHM", "the SHM bytes are unchanged");
+      const indexEntries = await readdir(join(cwd, ".codegraph"));
+      assert.ok(
+        !indexEntries.some((name) => name.startsWith("rebuild-backup-")),
+        "no rebuild backup was created",
+      );
+      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
+      assert.ok(
+        structured.coverage.limits.includes("reindex-recommended"),
+        `the truthful limit is reported: ${JSON.stringify(structured.coverage.limits)}`,
+      );
+      const text = (outcome["content"] as Array<{ text?: unknown }>).map((block) => String(block.text ?? "")).join("\n");
+      assert.match(text, /refreshSession/, "the limited structural evidence still answers");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  test("explore on an initialized reindex-recommended index still rebuilds it", async () => {
+    const { agentDir, cwd, host, ctx } = await harness();
+    await enableExplore(agentDir);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-explore-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const rebuilt = join(random, "rebuilt");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const db = join(cwd, ".codegraph", "codegraph.db");
+      await writeFile(db, "OLD-DB", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "explore");
+      assert.ok(tool, "the explore tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, "explore answers after rebuilding");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^index /m, "explore keeps its bounded maintenance rebuild");
+      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
+      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
+      assert.ok(
+        !structured.coverage.limits.includes("reindex-recommended"),
+        `a rebuilt index no longer reports the limit: ${JSON.stringify(structured.coverage.limits)}`,
+      );
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  test("a read symbol on an initialized reindex-recommended index keeps its previous maintenance", async () => {
+    const { cwd, host, ctx } = await harness(true);
+    const random = await mkdtemp(join(tmpdir(), "pi-ci-read-reindex-bin-"));
+    roots.push(random);
+    const calls = join(random, "calls.log");
+    const rebuilt = join(random, "rebuilt");
+    const binary = join(random, "codegraph");
+    const queryNode =
+      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
+    await writeFile(
+      binary,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+    try {
+      await mkdir(join(cwd, ".codegraph"), { recursive: true });
+      const db = join(cwd, ".codegraph", "codegraph.db");
+      await writeFile(db, "OLD-DB", "utf8");
+      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "read");
+      assert.ok(tool, "the read replacement was registered");
+      const outcome = await tool.execute(
+        "call-1",
+        { path: "seed.txt", symbol: "refreshSession" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.notEqual(outcome["isError"], true, "the symbol read resolves after the previous maintenance");
+      const log = await readFile(calls, "utf8");
+      assert.match(log, /^index /m, "only search is read-only; the read symbol keeps rebuilding a stale index");
+      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
     } finally {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
@@ -635,6 +1015,7 @@ describe("extension wiring", () => {
       "session_compact",
       "session_shutdown",
       "session_start",
+      "session_tree",
       "tool_execution_end",
       "tool_execution_start",
       "tool_result",
@@ -1143,6 +1524,162 @@ describe("extension wiring", () => {
     assert.deepEqual(diagnostics, []);
   });
 
+  test("with augmentation on the Bash turn reset registers lazily once and adds no session_start handler", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    assert.equal(host.handlers.get("before_agent_start"), undefined, "nothing at factory load");
+    assert.equal(host.handlers.get("turn_end"), undefined, "no verification nudge handler at factory load");
+    assert.equal(host.handlers.get("agent_start"), undefined, "no agent_start handler at factory load");
+    assert.equal(host.handlers.get("tool_result")?.length, 3, "no verification observer at factory load");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    // The guidance turn reset plus the verification nudge's own reset; prompts still off.
+    assert.equal(host.handlers.get("before_agent_start")?.length, 2);
+    // The verification observer joins the three load-time tool_result handlers, lazily.
+    assert.equal(host.handlers.get("tool_result")?.length, 4);
+    assert.equal(host.handlers.get("turn_end")?.length, 1, "one verification nudge boundary handler");
+    assert.equal(host.handlers.get("agent_start")?.length, 1, "one verification episode reset");
+    assert.equal(host.handlers.get("session_start")?.length, 2, "the composition handler resets state and is the only new step");
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(host.handlers.get("before_agent_start")?.length, 2, "a reload registers no second handler");
+    assert.equal(host.handlers.get("tool_result")?.length, 4);
+    assert.equal(host.handlers.get("turn_end")?.length, 1);
+    assert.equal(host.handlers.get("session_start")?.length, 2);
+  });
+
+  test("with augmentation off no verification handler ever registers and counts stay exact", async () => {
+    const { host, ctx } = await harness();
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(host.handlers.get("turn_end"), undefined);
+    assert.equal(host.handlers.get("agent_start"), undefined);
+    assert.equal(host.handlers.get("before_agent_start"), undefined);
+    assert.equal(host.handlers.get("tool_result")?.length, 3);
+    assert.equal(host.handlers.get("session_start")?.length, 2);
+  });
+
+  test("with augmentation on a mutation finishing without verification earns one hidden continuation", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    const mutation = {
+      type: "tool_result",
+      toolName: "write",
+      toolCallId: "write-1",
+      input: { path: "src/a.ts" },
+      content: [{ type: "text", text: "wrote" }],
+      isError: false,
+      details: { path: "src/a.ts" },
+    };
+    assert.equal(await emit(host, "tool_result", mutation, ctx), undefined, "tool results stay untouched");
+
+    const turnEnd = (entries: unknown[] = []) => ({
+      type: "turn_end",
+      turnIndex: 1,
+      outcome: "completed",
+      toolResults: [],
+      entries,
+      continue: false,
+      message: { role: "assistant" },
+      messageEntryId: "entry-1",
+      toolResultEntryIds: [],
+      context: {},
+    });
+    const prior = { type: "custom", customType: "other-hook" };
+    const result = (await emit(host, "turn_end", turnEnd([prior]), ctx)) as {
+      entries: Array<Record<string, unknown>>;
+      continue?: boolean;
+    };
+    assert.equal(result.continue, true);
+    assert.equal(result.entries.length, 2);
+    assert.equal(result.entries[0], prior, "chained entries preserved exactly");
+    assert.equal(result.entries[1]?.["type"], "custom_message");
+    assert.equal(result.entries[1]?.["display"], false);
+    assert.equal(result.entries[1]?.["customType"], "pi-code-intelligence-verification-nudge");
+    assert.equal(await emit(host, "turn_end", turnEnd(), ctx), undefined, "no second nudge in the episode");
+  });
+
+  test("with augmentation on executed verification evidence leaves the finish untouched", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(
+      host,
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        input: { path: "src/a.ts" },
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        details: { path: "src/a.ts", patch: "@@\n-a\n+b\n" },
+      },
+      ctx,
+    );
+    await emit(host, "tool_result", bashResultEvent("npm test", "pass\n"), ctx);
+    assert.equal(
+      await emit(
+        host,
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 1,
+          outcome: "completed",
+          toolResults: [],
+          entries: [],
+          continue: false,
+          message: { role: "assistant" },
+          messageEntryId: "entry-1",
+          toolResultEntryIds: [],
+          context: {},
+        },
+        ctx,
+      ),
+      undefined,
+    );
+  });
+
+  test("a session start resets a pending verification episode", async () => {
+    const { agentDir, host, ctx } = await harness();
+    await configure(agentDir, { features: { augmentation: true } });
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    await emit(
+      host,
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "write-1",
+        input: { path: "src/a.ts" },
+        content: [{ type: "text", text: "wrote" }],
+        isError: false,
+        details: { path: "src/a.ts" },
+      },
+      ctx,
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(
+      await emit(
+        host,
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 1,
+          outcome: "completed",
+          toolResults: [],
+          entries: [],
+          continue: false,
+          message: { role: "assistant" },
+          messageEntryId: "entry-1",
+          toolResultEntryIds: [],
+          context: {},
+        },
+        ctx,
+      ),
+      undefined,
+    );
+  });
+
   test("with prompts enabled the hook is registered once and appends one namespaced section", async () => {
     const { agentDir, host, ctx, diagnostics } = await harness();
     await configure(agentDir, {
@@ -1315,6 +1852,104 @@ describe("extension wiring", () => {
       notifications.at(-1),
       "cleanup: refused (no store database at the recall store root; nothing was deleted)",
     );
+  });
+});
+
+describe("codegraph keeper wiring (T1)", () => {
+  test("first touched resolution attaches one fake proxy for the session root; shutdown closes only that child", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-keeper-"));
+    roots.push(root);
+    const cwd = join(root, "project");
+    await mkdir(join(cwd, ".codegraph"), { recursive: true });
+    await writeFile(join(cwd, "seed.ts"), "export const keeperSeed = 1;\n", "utf8");
+    const binDir = join(root, "bin");
+    await mkdir(binDir, { recursive: true });
+    await writeFile(
+      join(binDir, "codegraph"),
+      `#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.7","state":"complete","reindexRecommended":false,"filesWithParseErrors":0}}\n' "$3"
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const transports: Array<CodegraphProxyTransport & { closeCalls: number }> = [];
+    let nextPid = 60_000;
+    const spawner = (_request: { root: string; binary: string }): CodegraphProxyTransport => {
+      const lines: string[] = [];
+      const lineCallbacks: Array<(line: string) => void> = [];
+      const exitCallbacks: Array<(code: number | null) => void> = [];
+      const transport = {
+        pid: nextPid++,
+        lines,
+        closeCalls: 0,
+        exited: false,
+        write(line: string): void {
+          lines.push(line);
+          const message = JSON.parse(line) as { id?: number; method?: string };
+          if (message.method === "ping") {
+            queueMicrotask(() => {
+              const reply = JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} });
+              for (const cb of lineCallbacks) cb(reply);
+            });
+          }
+          if (message.method === "initialize") {
+            queueMicrotask(() => {
+              const reply = JSON.stringify({
+                jsonrpc: "2.0",
+                id: message.id,
+                result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "codegraph", version: "1.6.7" } },
+              });
+              for (const cb of lineCallbacks) cb(reply);
+            });
+          }
+        },
+        onLine(cb: (line: string) => void): void { lineCallbacks.push(cb); },
+        onExit(cb: (code: number | null) => void): void { exitCallbacks.push(cb); },
+        async close(_graceMs: number): Promise<void> {
+          transport.closeCalls += 1;
+          transport.exited = true;
+          for (const cb of exitCallbacks) cb(0);
+        },
+      };
+      transports.push(transport);
+      return transport;
+    };
+    const agentDir = join(root, "agent");
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    // No config file: shipped defaults (search on) are what the keeper warm keys on.
+    const host = createFakeHost();
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall", "rewrite"];
+    const previousPath = process.env["PATH"];
+    process.env["PATH"] = `${binDir}:${previousPath ?? ""}`;
+    try {
+      registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir, codegraphKeeperSpawner: spawner });
+      const ctx = {
+        cwd,
+        model: { provider: "example", id: "model-default" },
+        sessionManager: { getSessionId: () => "session-keeper", getLeafId: () => "leaf-1" },
+        isProjectTrusted: () => false,
+        ui: { notify: () => undefined },
+      };
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      assert.equal(transports.length, 0, "session_start alone spawns nothing and probes no CLI");
+      const tool = (host.tools as unknown as Array<{ name: string; execute: Function }>).find((c) => c.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      await tool.execute("call-1", { query: "keeperSeed" }, undefined, undefined, ctx);
+      // The touched resolution attaches exactly one proxy for the session root.
+      const deadline = Date.now() + 5_000;
+      while (transports.length === 0 && Date.now() < deadline) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+      }
+      assert.equal(transports.length, 1, "session_start attached one keeper proxy");
+      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
+      assert.equal(transports[0]?.closeCalls, 1, "shutdown closed only this session's proxy child");
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
   });
 });
 

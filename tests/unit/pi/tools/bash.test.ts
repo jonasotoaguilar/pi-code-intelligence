@@ -11,6 +11,7 @@ import { BASH_DESCRIPTION_LINE } from "../../../../contracts/tools.ts";
 import {
   BASH_PROMPT_GUIDELINES,
   BASH_PROMPT_SNIPPET,
+  BASH_PURPOSE_CLAUSE,
   BASH_REPLACEMENT_TOOL_NAME,
   createBashReplacementTool,
   normalizeShellPath,
@@ -243,13 +244,19 @@ describe("the declared surface is the host's own definition", () => {
     assert.equal(serialized.includes('"~'), false, `no serialized ~ key reaches the provider: ${serialized}`);
   });
 
-  test("the description is the host's own and the prompt metadata is ours, and nothing else changes", () => {
+  test("the description keeps the host's words as prefix plus the owned purpose clause, and the prompt metadata is ours", () => {
     const tool = harness() as unknown as { description: string; promptSnippet?: string; promptGuidelines?: string[] };
     const native = createBashToolDefinition(root);
-    // The anti-pattern sentence is the loadout seam's, because only the seam is handed the *active*
-    // declarations it would name. The owned definition declares no sentence of its own.
-    assert.equal(tool.description, native.description);
-    assert.equal(tool.description.includes(BASH_DESCRIPTION_LINE), false);
+    // T8: the purpose boundary is in the owned definition itself, not only in the loadout seam's
+    // transient line, so a later hook that rewrites a description from the initial definition
+    // cannot drop it. The host's own words stay an exact prefix; the seam's sentence stays absent here.
+    const expectedClause =
+      "Use bash for builds, tests, Git, programs; use available file tools.";
+    assert.equal(BASH_PURPOSE_CLAUSE, expectedClause);
+    assert.equal(tool.description, `${native.description} ${expectedClause}`);
+    assert.ok(tool.description.startsWith(native.description), "the native description is an exact prefix");
+    assert.equal(tool.description.includes(BASH_DESCRIPTION_LINE), false, "the seam's line is not baked into the definition");
+    assert.deepEqual(namedFileToolsIn(BASH_PURPOSE_CLAUSE), [], "the clause names no specific neighbouring tool");
     assert.equal(tool.promptSnippet, BASH_PROMPT_SNIPPET);
     assert.deepEqual(tool.promptGuidelines, [...BASH_PROMPT_GUIDELINES]);
     // The host's own `<tools>` line is what this rests on being replaced.
@@ -533,6 +540,7 @@ describe("the shipped bash guidance names read, search and edit and no other too
       (guideline, index) => [`guideline ${String(index + 1)}`, guideline] as [string, string],
     ),
     ["the description sentence", BASH_DESCRIPTION_LINE],
+    ["the owned purpose clause", BASH_PURPOSE_CLAUSE],
   ];
 
   test("no shipped text names a tool outside read, search and edit", () => {
@@ -564,9 +572,13 @@ describe("the shipped bash guidance names read, search and edit and no other too
     assert.ok(BASH_PROMPT_GUIDELINES.length <= 3, "at most three short bullets");
     assert.ok(
       BASH_PROMPT_GUIDELINES.includes(
-        "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+        'Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:"npm test",workdir:"app"})`.',
       ),
-      "the workdir guideline is declared",
+      "the workdir guideline carries a concrete call form",
+    );
+    assert.ok(
+      Buffer.byteLength(BASH_PROMPT_GUIDELINES.join("\n"), "utf8") <= 512,
+      "guidelines stay inside the 512-byte budget",
     );
     const all = BASH_PROMPT_GUIDELINES.join("\n");
     for (const command of ["cat", "sed", "rg", "python"]) {

@@ -353,6 +353,17 @@ function assertSurface(request: HostRequest, expected: readonly string[], option
   if (named(request, "edit") !== undefined) assertPackageEdit(request);
   if (named(request, "grep") !== undefined) assertPackageGrep(request);
   if (named(request, "bash") !== undefined) assertPackageBash(request);
+  if (named(request, "rewrite") !== undefined) assertPackageRewrite(request);
+}
+
+/** Requirement 2, `rewrite`: the additive tool carries this package's preview/apply schema. */
+function assertPackageRewrite(request: HostRequest): void {
+  const rewrite = named(request, "rewrite");
+  assert.ok(rewrite !== undefined, "rewrite is declared");
+  assert.ok(
+    rewrite.parameterKeys.includes("scope") && rewrite.parameterKeys.includes("planRef"),
+    `the declared rewrite is this package's: parameter keys ${rewrite.parameterKeys.join(",")}`,
+  );
 }
 
 test("(a) the host's default active set declares each replaced name once, and it is this package's", async (t) => {
@@ -367,9 +378,9 @@ test("(a) the host's default active set declares each replaced name once, and it
   // here rather than assumed, and it is the load-bearing half of L41's consequence (1) — our `grep`
   // is in a default session's surface without the model or the user naming it.
   assertSurface(request, ["read", "grep", "edit", "bash"], []);
-  // The measured surface, verbatim: the host's four default builtins plus our `grep`, and nothing
-  // else — no second entry under another name and no carrier.
-  assert.deepEqual(names(request).sort(), ["bash", "edit", "grep", "read", "write"]);
+  // The measured surface, verbatim: the host's four default builtins plus our default-on `grep`
+  // and additive `rewrite`, and nothing else — no second entry under another name and no carrier.
+  assert.deepEqual(names(request).sort(), ["bash", "edit", "grep", "read", "rewrite", "write"]);
   // L45: with `grep` selected, the host's own "use bash for ls, rg, find" rule cannot fire.
   assertNoProBashRule(request, "scenario (a)");
   // What the request says about bash instead of that rule, verbatim.
@@ -400,7 +411,7 @@ test("(b) --tools read,write,edit,bash,find,grep,ls declares the whole surface o
   assertNoProBashRule(request, "scenario (b)");
 });
 
-test("(c) --no-builtin-tools together with the package still declares the four replacements, ours", async (t) => {
+test("(c) --no-builtin-tools together with the package still declares the replacements and rewrite, ours", async (t) => {
   if (host === undefined) {
     t.skip(SKIP_HOST);
     return;
@@ -415,8 +426,9 @@ test("(c) --no-builtin-tools together with the package still declares the four r
   t.diagnostic(`scenario (c) on host ${host.version} declared: ${names(request).join(",")}`);
   assertSurface(request, [...REPLACED], []);
   // The flag empties the default active list only (L41): the builtins are registered but inactive,
-  // and the extension tools this package registered are what the request declares.
-  assert.deepEqual(names(request).sort(), ["bash", "edit", "grep", "read"]);
+  // and the extension tools this package registered — including default-on `rewrite` — are what
+  // the request declares.
+  assert.deepEqual(names(request).sort(), ["bash", "edit", "grep", "read", "rewrite"]);
 });
 
 test("(d) --tools read declares read once, and it is still this package's", async (t) => {

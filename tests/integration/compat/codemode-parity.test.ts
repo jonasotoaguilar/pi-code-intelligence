@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 
+import { BASH_DESCRIPTION_LINE } from "../../../contracts/tools.ts";
 import { AUGMENTATION_ANNOTATION_OPEN } from "../../../lib/intelligence/augmentation/index.ts";
+import { BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
 import { resultOf, runHost, type HostRun } from "./host-driver.ts";
 import type { CompatProbePlan } from "./probe-extension.ts";
 import { findPi, makeScratch, type Scratch } from "./support.ts";
@@ -84,6 +88,22 @@ const VIA_SCRIPT: CompatProbePlan = {
   finalText: "codemode script complete",
 };
 
+const BASH_SCRIPT = `
+const apiBash = await api("bash");
+text("APIBASH>>>" + JSON.stringify(apiBash));
+const descBash = await describeTool("bash");
+text("DESCBASH>>>" + JSON.stringify(descBash));
+text("TYPEOF>>>" + typeof tools.bash);
+const ran = await tools.bash({ command: "printf 'HOSTBYTES\\n'; head -n 1 short.md", workdir: "cap" });
+text("RAN>>>" + JSON.stringify(ran));
+text("BYTESOK>>>" + String(ran?.output === "HOSTBYTES\\n# Short\\n" && ran?.exit_code === 0));
+`;
+
+const VIA_BASH_SCRIPT: CompatProbePlan = {
+  steps: [{ calls: [{ tool: "codemode", args: { code: BASH_SCRIPT }, callId: "script" }] }],
+  finalText: "codemode bash complete",
+};
+
 const DIRECT: CompatProbePlan = {
   steps: [{ calls: [{ tool: "read", args: { path: DOCS }, callId: "direct" }] }],
   finalText: "codemode parity complete",
@@ -99,6 +119,9 @@ const REPLACEMENTS = {
   integration: { mode: "replacement", replaceTools: ["read", "grep", "edit"] },
 } as const;
 const AUGMENTED = { ...REPLACEMENTS, features: { augmentation: true } } as const;
+const REPLACEMENTS_WITH_BASH = {
+  integration: { mode: "replacement", replaceTools: ["read", "grep", "edit", "bash"] },
+} as const;
 
 let binary: string | undefined;
 let binarySkip: string | undefined;
@@ -131,8 +154,10 @@ async function runCase(options: {
   readonly label: string;
   readonly config: unknown;
   readonly plan: CompatProbePlan;
+  readonly tools?: string;
+  readonly binary?: string;
 }): Promise<HostRun> {
-  const binaryPath = binary;
+  const binaryPath = options.binary ?? binary;
   if (binaryPath === undefined) throw new Error("host run requested without a binary");
   const root = makeScratch(`pi-codemode-${options.label}-`);
   cases.push(root);
@@ -154,7 +179,7 @@ async function runCase(options: {
     plan: options.plan,
     wiring: true,
     config: options.config,
-    tools: "read,grep,edit,codemode",
+    tools: options.tools ?? "read,grep,edit,codemode",
     env: SETTLED_ENV,
   });
 }
@@ -223,5 +248,38 @@ describe("in replacement mode a codemode script reaches the same replacements", 
     // so the arm contributes nothing there. Pinned as the observed behaviour: a fallback nobody
     // measured would be worse than a stated gap (own task), and a silent change shows up here.
     assert.equal(doc.includes(AUGMENTATION_ANNOTATION_OPEN), false, "the block reached a scripted call");
+  });
+
+  test("script introspection sees the owned bash purpose clause and tools.bash keeps host bytes and workdir", async (t) => {
+    // The introspection globals (`api`/`describeTool`) are pinned-host APIs: `findPi` falls back
+    // to whatever `pi` is on PATH, so this case selects the repo's pinned bundle explicitly and
+    // skips, as a stated proof gap, when that bundle cannot run.
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: script-introspection case skipped");
+      return;
+    }
+
+    // Arm off and owned bash: the only place the boundary can come from is the owned definition
+    // itself, which is also what the codemode catalog and `api()`/`describeTool()` answer from.
+    const run = await runCase({
+      label: "bash-introspection",
+      config: REPLACEMENTS_WITH_BASH,
+      plan: VIA_BASH_SCRIPT,
+      tools: "read,grep,edit,bash,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+
+    for (const marker of ["APIBASH", "DESCBASH"]) {
+      const section = sectionOf(result, marker);
+      assert.ok(section.includes(BASH_PURPOSE_CLAUSE), `${marker} does not carry the owned purpose clause: ${section}`);
+      assert.equal(section.includes(BASH_DESCRIPTION_LINE), false, `${marker} carries the seam's sentence with the arm off: ${section}`);
+    }
+    assert.ok(sectionOf(result, "TYPEOF").startsWith("function"), "tools.bash is the callable script tool");
+    assert.ok(sectionOf(result, "BYTESOK").startsWith("true"), `tools.bash did not return the host bytes from workdir cap: ${result}`);
   });
 });

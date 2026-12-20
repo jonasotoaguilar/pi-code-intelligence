@@ -218,6 +218,29 @@ describe("formatExploreResult", () => {
     assert.doesNotMatch(text, /\| /);
   });
 
+  test("an unproven transitive-caller limit is rendered beside partial coverage", () => {
+    const limit = "direct-callers-only:refreshSession; check re-exported bindings for transitive callers";
+    const text = formatExploreResult(
+      result({
+        coverage: {
+          completeness: "partial",
+          unresolved: [],
+          limits: [limit],
+          providers: [
+            { name: "codegraph", role: "structural", status: "answered" },
+            { name: "ripgrep", role: "textual", status: "answered" },
+          ],
+          estimatedTokens: 42,
+          truncated: false,
+          deadlineMs: 30_000,
+        },
+      }),
+    );
+    assert.match(text, /^Limitations: direct-callers-only:refreshSession; check re-exported bindings for transitive callers$/m);
+    assert.match(text, /^Coverage: partial$/m);
+    assert.ok(text.includes("Caller: src/middleware.ts:3-5 — requireSession → refreshSession"), text);
+  });
+
   test("a scope is shown so the reader knows what was covered", () => {
     const text = formatExploreResult(result({ scope: "lib" }));
     assert.match(text, /^Scope: lib$/m);

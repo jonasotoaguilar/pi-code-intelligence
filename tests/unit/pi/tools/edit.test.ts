@@ -14,6 +14,7 @@ import { after, describe, test } from "node:test";
 import { createEditToolDefinition, type EditOperations } from "@earendil-works/pi-coding-agent";
 import Value from "typebox/value";
 
+import { createReadSnapshots, readSnapshotStaleMessage, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import {
   createEditReplacementTool,
   EDIT_BATCH_AND_EDITS_MESSAGE,
@@ -717,6 +718,19 @@ describe("edit prompt metadata", () => {
     assert.deepEqual([...(harness().promptGuidelines ?? [])], [...EDIT_PROMPT_GUIDELINES]);
   });
 
+  test("the guideline carries concrete single, batch and stale-retry forms (T2)", () => {
+    const joined = EDIT_PROMPT_GUIDELINES.join("\n");
+    for (const example of [
+      "`edit({path,edits:[{oldText,newText}]})`",
+      "`edit({files:[{path,edits:[…]}]})`",
+      "Stale refusal (changed since read)",
+      "re-read the file and retry fresh",
+    ]) {
+      assert.ok(joined.includes(example), `guideline carries: ${example}`);
+    }
+    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+  });
+
   test("the guidelines state that the files are not applied atomically", () => {
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /not atomic/);
     assert.match(EDIT_PROMPT_GUIDELINES.join("\n"), /`files`/);
@@ -764,7 +778,7 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.equal(details.occurrences, 3);
   });
 
-  test("edits apply sequentially on the evolving text, non-overlapping", async () => {
+  test("replace_all edits match the original snapshot, not text created by an earlier edit", async () => {
     const root = scratchRoot();
     write(root, "sample.txt", "foo bar foo\naaaa\naaa\n");
     const result = await call(
@@ -780,10 +794,74 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
       },
       root,
     );
-    // foo->bar (2), then every bar->baz (3 incl. the pre-existing one), then aa non-overlapping.
-    assert.equal(read(root, "sample.txt"), "baz baz baz\nbb\nba\n");
+    // foo->bar (2), the pre-existing bar only (1), and aa non-overlapping (3) on the same original.
+    assert.equal(read(root, "sample.txt"), "bar baz bar\nbb\nba\n");
     const details = result["details"] as { readonly replacements?: readonly number[] };
-    assert.deepEqual(details.replacements, [2, 3, 3]);
+    assert.deepEqual(details.replacements, [2, 1, 3]);
+  });
+
+  test("a later replace_all edit cannot match text introduced by an earlier edit", async () => {
+    const root = scratchRoot();
+    write(root, "created.txt", "foo\n");
+    const before = bytesOf(root, "created.txt");
+    const message = await rejection(
+      harness(),
+      {
+        path: "created.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "bar", newText: "baz" },
+        ],
+      },
+      root,
+    );
+    assert.equal(message, editReplaceAllNotFoundMessage("created.txt", 1));
+    assert.equal(bytesOf(root, "created.txt").equals(before), true, "a refused second edit leaves the first unwritten");
+  });
+
+  test("overlapping replace_all edits refuse before writing", async () => {
+    const root = scratchRoot();
+    write(root, "sample.txt", "foo foo\n");
+    const before = bytesOf(root, "sample.txt");
+    const message = await rejection(
+      harness(),
+      {
+        path: "sample.txt",
+        replace_all: true,
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "foo foo", newText: "baz" },
+        ],
+      },
+      root,
+    );
+    assert.match(message, /overlaps another replacement range/i);
+    assert.equal(bytesOf(root, "sample.txt").equals(before), true);
+  });
+
+  test("replace_all rechecks the bytes inside the queue before writing", async () => {
+    const root = scratchRoot();
+    write(root, "changed.txt", "foo foo\n");
+    const before = bytesOf(root, "changed.txt");
+    const reads = [Buffer.from("foo foo\n", "utf8"), Buffer.from("external writer\n", "utf8")];
+    let writeCalls = 0;
+    const tool = harness({
+      replaceAllFileIo: {
+        readFile: async () => reads.shift() ?? Buffer.from("unexpected third read", "utf8"),
+        writeFile: async () => {
+          writeCalls += 1;
+        },
+      },
+    } as EditReplacementDeps);
+    const message = await rejection(
+      tool,
+      { path: "changed.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+      root,
+    );
+    assert.match(message, /changed.*nothing was changed/i);
+    assert.equal(writeCalls, 0, "the external change was not overwritten");
+    assert.equal(bytesOf(root, "changed.txt").equals(before), true);
   });
 
   test("zero occurrences refuses, names it, and leaves the bytes unchanged", async () => {
@@ -932,6 +1010,71 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.deepEqual((result["details"] as { replacements?: readonly number[] }).replacements, [1]);
   });
 
+  test("replace_all refuses invalid UTF-8 without writing, preserving the exact bytes", async () => {
+    const root = scratchRoot();
+    const cases: Array<{ name: string; bytes: Buffer }> = [
+      {
+        name: "bad.txt",
+        bytes: Buffer.concat([Buffer.from("foo ", "utf8"), Buffer.from([0xff]), Buffer.from(" foo\n", "utf8")]),
+      },
+      {
+        name: "bom-crlf.txt",
+        bytes: Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("foo\r\n", "utf8"),
+          Buffer.from([0x80]),
+          Buffer.from("foo\r\n", "utf8"),
+        ]),
+      },
+    ];
+    for (const { name, bytes } of cases) {
+      writeFileSync(join(root, name), bytes);
+      let writeCalls = 0;
+      const tool = harness({
+        replaceAllFileIo: {
+          readFile: async (path) => await fsReadFile(path),
+          writeFile: async (path, content, encoding) => {
+            writeCalls += 1;
+            await fsWriteFile(path, content, encoding);
+          },
+        },
+      } as EditReplacementDeps);
+      const message = await rejection(
+        tool,
+        { path: name, edits: [{ oldText: "foo", newText: "bar" }], replace_all: true },
+        root,
+      );
+      assert.equal(message, `edit: replace_all file is not valid UTF-8 in ${name}; nothing was changed.`);
+      assert.equal(writeCalls, 0, `${name}: no write happened`);
+      assert.equal(bytesOf(root, name).equals(bytes), true, `${name}: exact input bytes preserved`);
+    }
+    // The batch replace_all item shares the same queue path and must refuse the same way.
+    const batchBytes = Buffer.concat([Buffer.from("foo ", "utf8"), Buffer.from([0xff]), Buffer.from(" foo\n", "utf8")]);
+    writeFileSync(join(root, "batch.txt"), batchBytes);
+    let batchWrites = 0;
+    const batchTool = harness({
+      replaceAllFileIo: {
+        readFile: async (path) => await fsReadFile(path),
+        writeFile: async (path, content, encoding) => {
+          batchWrites += 1;
+          await fsWriteFile(path, content, encoding);
+        },
+      },
+    } as EditReplacementDeps);
+    const batchResult = await call(
+      batchTool,
+      { files: [{ path: "batch.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }] },
+      root,
+    );
+    assert.equal(batchResult["isError"], true, textOf(batchResult));
+    assert.ok(
+      textOf(batchResult).includes("edit: replace_all file is not valid UTF-8 in batch.txt; nothing was changed."),
+      textOf(batchResult),
+    );
+    assert.equal(batchWrites, 0, "batch.txt: no write happened");
+    assert.equal(bytesOf(root, "batch.txt").equals(batchBytes), true, "batch.txt: exact input bytes preserved");
+  });
+
   test("two concurrent replace_all calls on one file both land through the queue", async () => {
     const root = scratchRoot();
     write(root, "race.txt", "ONE ONE\nTWO TWO\n");
@@ -943,6 +1086,116 @@ describe("replace_all replaces every literal occurrence, only when asked", () =>
     assert.equal(read(root, "race.txt"), "one one\ntwo two\n");
     assert.equal(first["isError"], undefined);
     assert.equal(second["isError"], undefined);
+  });
+});
+
+describe("stale edit guard (T1): internal read snapshots, no model-visible hash", () => {
+  function seeded(rootDir: string, relativePath: string, content: string): ReadSnapshots {
+    write(rootDir, relativePath, content);
+    const snapshots = createReadSnapshots();
+    snapshots.record(relativePath, Buffer.from(content, "utf8"), rootDir);
+    return snapshots;
+  }
+
+  test("single native edit refuses a stale file with the exact message and writes nothing; digest absent", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "alpha.txt", SAMPLE);
+    write(root, "alpha.txt", "ALPHA\nBETA-CHANGED\nGAMMA\n");
+    const before = bytesOf(root, "alpha.txt");
+    const tool = harness({ snapshots });
+    const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }, root);
+    assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+    assert.equal(bytesOf(root, "alpha.txt").equals(before), true);
+    assert.equal(/[0-9a-f]{64}/.test(message), false);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false);
+  });
+
+  test("no snapshot fails open to native behaviour; a fresh snapshot allows the edit and refreshes it", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", SAMPLE);
+    const snapshots = createReadSnapshots();
+    const tool = harness({ snapshots });
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, root);
+    assert.equal(result["isError"], undefined);
+    assert.equal(read(root, "alpha.txt"), "ALPHA\nbeta\nGAMMA\n");
+    // Refreshed: a later external change is now stale against the post-edit bytes.
+    assert.equal(snapshots.lookup("alpha.txt", root), digest(root, "alpha.txt"));
+    write(root, "alpha.txt", "ALPHA\nbeta\nGAMMA external\n");
+    const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }, root);
+    assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+  });
+
+  test("batch: a stale file is refused per-file while other files still apply (partial semantics preserved)", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "a.txt", "foo a\n");
+    write(root, "b.txt", "foo b\n");
+    snapshots.record("b.txt", Buffer.from("foo b\n"), root);
+    write(root, "a.txt", "foo a external\n");
+    const tool = harness({ snapshots });
+    const result = await call(
+      tool,
+      {
+        files: [
+          { path: "a.txt", edits: [{ oldText: "foo", newText: "bar" }] },
+          { path: "b.txt", edits: [{ oldText: "foo", newText: "bar" }] },
+        ],
+      },
+      root,
+    );
+    assert.equal(result["isError"], true, textOf(result));
+    assert.ok(textOf(result).includes(readSnapshotStaleMessage("a.txt")), textOf(result));
+    assert.equal(read(root, "a.txt"), "foo a external\n", "stale file unchanged");
+    assert.equal(read(root, "b.txt"), "bar b\n", "fresh file applied");
+    const details = result["details"] as { files: Array<{ path: string; status: string; error?: string }>; edited: number; failed: number };
+    assert.equal(details.edited, 1);
+    assert.equal(details.failed, 1);
+    assert.equal(details.files[1]?.status, "edited");
+    assert.equal(snapshots.lookup("b.txt", root), digest(root, "b.txt"), "edited batch file refreshed");
+  });
+
+  test("replace_all: stale guard fires inside the queue before any write, single and batch", async () => {
+    for (const batch of [false, true]) {
+      const root = scratchRoot();
+      const snapshots = seeded(root, "alpha.txt", "foo foo\n");
+      write(root, "alpha.txt", "foo foo external\n");
+      let writes = 0;
+      const tool = harness({
+        snapshots,
+        replaceAllFileIo: {
+          readFile: async (p) => await fsReadFile(p),
+          writeFile: async (p, c, e) => { writes += 1; await fsWriteFile(p, c, e); },
+        },
+      });
+      if (!batch) {
+        const message = await rejection(tool, { path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }, root);
+        assert.equal(message, readSnapshotStaleMessage("alpha.txt"));
+      } else {
+        const result = await call(tool, { files: [{ path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }] }, root);
+        assert.equal(result["isError"], true, textOf(result));
+        assert.ok(textOf(result).includes(readSnapshotStaleMessage("alpha.txt")), textOf(result));
+      }
+      assert.equal(writes, 0);
+      assert.equal(read(root, "alpha.txt"), "foo foo external\n");
+    }
+  });
+
+  test("replace_all success refreshes the snapshot from the final bytes", async () => {
+    const root = scratchRoot();
+    const snapshots = seeded(root, "alpha.txt", "foo foo\n");
+    const tool = harness({ snapshots });
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "foo", newText: "bar" }], replace_all: true }, root);
+    assert.equal(result["isError"], undefined, textOf(result));
+    assert.equal(read(root, "alpha.txt"), "bar bar\n");
+    assert.equal(snapshots.lookup("alpha.txt", root), digest(root, "alpha.txt"));
+  });
+
+  test("without a registry the schema and results are unchanged (no digest anywhere)", async () => {
+    const root = scratchRoot();
+    write(root, "alpha.txt", SAMPLE);
+    const tool = harness();
+    const result = await call(tool, { path: "alpha.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, root);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(result)), false);
+    assert.equal(/[0-9a-f]{64}/.test(JSON.stringify(tool.parameters)), false);
   });
 });
 

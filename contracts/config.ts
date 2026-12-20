@@ -48,6 +48,8 @@ const features = Type.Object(
     knowledgeRetrieval: Type.Boolean(),
     /** Auto-test hook and test-result store; trusted workspaces only, default off. */
     autoTest: Type.Boolean(),
+    /** Scoped multifile literal rewrite tool; default on, tighten-only in project layers. */
+    rewrite: Type.Boolean(),
   },
   strict,
 );
@@ -165,6 +167,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     outputShaping: false,
     knowledgeRetrieval: false,
     autoTest: false,
+    rewrite: true,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -213,6 +216,7 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.outputShaping",
   "features.knowledgeRetrieval",
   "features.autoTest",
+  "features.rewrite",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

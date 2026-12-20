@@ -44,6 +44,12 @@ export interface SelectOptions {
    */
   readonly knowledgeFirst?: boolean;
   /**
+   * A query explicitly asking for tests keeps Primary implementation first and puts Test candidate
+   * items next, ahead of other context that the item/token budget could otherwise use. It changes
+   * order only; test candidates remain static matches, never proof of coverage.
+   */
+  readonly testsFirst?: boolean;
+  /**
    * Knowledge unit ids that add nothing new. They stay available but are ranked after the units of
    * their own kind that do carry something new, so a restatement never takes a reserved slot first.
    */
@@ -74,6 +80,16 @@ const LEADING_TEXT_ORDER: readonly ExploreGroupName[] = [
   "caller",
   "dependency",
   "test",
+];
+
+/** For an explicit tests request: primary definitions first, then tests, then other context. */
+const TESTS_FIRST_ORDER: readonly ExploreGroupName[] = [
+  "primary",
+  "test",
+  "contract",
+  "caller",
+  "dependency",
+  "reference",
 ];
 
 const GROUP_LABELS: Readonly<Record<ExploreGroupName, string>> = {
@@ -375,7 +391,12 @@ export function selectGroups(ordered: readonly Candidate[], options: SelectOptio
       push("reference", KNOWLEDGE_LABELS[kind], knowledge.get(kind) ?? [], kind);
     }
   };
-  const order = options.textFirst === true ? LEADING_TEXT_ORDER : GROUP_ORDER;
+  const order =
+    options.textFirst === true
+      ? LEADING_TEXT_ORDER
+      : options.testsFirst === true
+        ? TESTS_FIRST_ORDER
+        : GROUP_ORDER;
   for (const group of order) {
     if (group === "reference") {
       if (options.knowledgeFirst !== true) {

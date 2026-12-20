@@ -37,12 +37,16 @@
  * properties by reference and adds optional `workdir` (a non-empty string). No composition keyword is
  * used at the root (T34/L46/L56), and `Type.Unsafe` keeps the optional marker out of the wire schema.
  *
- * The description is not ours either: the anti-pattern sentence is the loadout seam's
- * (`BASH_DESCRIPTION_LINE`), delivered behind `features.augmentation`. Keeping it there is the
- * simplest correct place, because the arm is resolved per session — at `session_start` and on reload —
- * while the definition is built once at load, so a sentence baked into the definition would freeze a
- * decision the arm is allowed to change. The seam already owns the other two lines and `doctor`
- * reports its states, so nothing new is needed to carry it.
+ * The description keeps the host's words as an exact prefix and adds one owned purpose clause
+ * (`BASH_PURPOSE_CLAUSE`, T8): the shell runs builds, tests, Git and programs, and available
+ * file tools are preferred for files. The clause names no neighbouring tool, so it cannot point at one a narrowed
+ * session hides, and living in the definition means a later hook that rewrites a declaration from
+ * the initial definition — the host's own codemode hook does — cannot drop it. The seam's named
+ * anti-pattern sentence (`BASH_DESCRIPTION_LINE`) is unchanged and still appended behind
+ * `features.augmentation` for the arm-on and native-fallback cases; it is no longer the only
+ * carrier of the boundary. (An earlier version kept the description wholly the host's so the arm
+ * alone gated every added word; T8 reverses that for this one clause, and the arm-off fixtures
+ * now pin the clause as the single owned addition.)
  *
  * Registered only by the composition, only in `integration.mode: "replacement"`, and only after the
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
@@ -73,6 +77,13 @@ export const BASH_REPLACEMENT_TOOL_NAME = "bash";
 export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 
 /**
+ * T8: the generic purpose boundary carried by the owned `bash` definition itself. It names no
+ * neighbouring tool, so it is correct in a session that declares none of them.
+ */
+export const BASH_PURPOSE_CLAUSE =
+  "Use bash for builds, tests, Git, programs; use available file tools.";
+
+/**
  * Three short bullets (S7), each naming `bash`. The first names `read`, `grep` and `edit`
  * explicitly as the tools to use instead of `cat`, `sed`, `rg` and python one-liners (reversing L53
  * for measurement); the second restates the host's own `PI_*` rule rather than dropping it; the
@@ -81,7 +92,7 @@ export const BASH_PROMPT_SNIPPET = "Run shell commands with bash";
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
   "Use bash for builds, tests, Git; use read, search, edit for files, not cat, sed, rg, python.",
   "Use bash to inspect PI_* variables.",
-  "Each bash call is a fresh shell: never use `cd`; pass `workdir`.",
+  "Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:\"npm test\",workdir:\"app\"})`.",
 ];
 
 /** The host's own definition, read once for the parts that must not diverge. */
@@ -188,7 +199,8 @@ function hostBashOf(deps: BashReplacementDeps): ReturnType<typeof createBashTool
 
 /**
  * The same-name tool: the host's definition, its prompt metadata replaced by this package's text
- * (the snippet names only `bash`; the guidelines name `read`, `grep` and `edit`), and its `execute`
+ * (the snippet names only `bash`; the guidelines name `read`, `grep` and `edit`; the description
+ * keeps the host's words and adds the tool-free purpose clause), and its `execute`
  * replaced by a delegating wrapper that carries the session's shell settings.
  *
  * The metadata is a value, not a getter, because it does not depend on anything the host learns
@@ -220,8 +232,10 @@ export function createBashReplacementTool(
   };
   return {
     ...nativeBash,
-    // The description stays the host's: the sentence is the loadout seam's line, and the seam is the
-    // only place the arm is known and re-read.
+    // The host's description as an exact prefix, plus the owned purpose clause (T8). The seam's
+    // sentence, when the arm appends it, lands after the clause; with the arm off the clause is
+    // the only addition to the host's words.
+    description: `${nativeBash.description} ${BASH_PURPOSE_CLAUSE}`,
     parameters: BashReplacementInputSchema,
     promptSnippet: BASH_PROMPT_SNIPPET,
     promptGuidelines: [...BASH_PROMPT_GUIDELINES],

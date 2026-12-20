@@ -27,10 +27,9 @@
  * pre-registration environment gate allowed it (`lib/pi/compat/replacement-gate.ts`).
  */
 
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
-import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve as nodeResolve } from "node:path";
+import { access as fsAccess, open as fsOpen, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
 
 import {
   createEditToolDefinition,
@@ -42,7 +41,18 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 
+import {
+  READ_SNAPSHOT_MAX_BYTES,
+  readSnapshotStaleMessage,
+  resolveSnapshotPath,
+  type ReadSnapshots,
+} from "../../context/read-snapshots.ts";
 import { appendSummaryToResult } from "../hooks/auto-test.ts";
+import {
+  applyNormalizedReplacements,
+  findLiteralOccurrences,
+  normalizeToLF,
+} from "./literal-replacements.ts";
 import { cwdOf } from "./session-context.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
@@ -70,10 +80,16 @@ export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: 
  */
 export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files in one call";
 
-/** One short bullet naming the tool (S7); the host's rules and the batch form are kept. */
+/**
+ * One short bullet naming the tool (S7); the host's rules and the batch form are kept, with the
+ * concrete single and `files` call forms and the stale-read retry (T2): a refusal because the file
+ * changed since it was read is answered by reading again, never by retrying the stale `oldText`.
+ */
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
   "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
-    "For known literal repeats use edit (not python/sed) with `replace_all: true` for every occurrence in the named file.",
+    "For literal repeats use edit (not python/sed) with `replace_all:true` for every occurrence. " +
+    "E.g. `edit({path,edits:[{oldText,newText}]})`, `edit({files:[{path,edits:[…]}]})`. " +
+    "Stale refusal (changed since read): re-read the file and retry fresh.",
 ];
 
 export const EDIT_BATCH_REQUIRED_MESSAGE =
@@ -131,6 +147,18 @@ export function editReplaceAllIdenticalMessage(path: string, editIndex: number):
 
 export function editReplaceAllNotFoundMessage(path: string, editIndex: number): string {
   return `edit: replace_all found 0 occurrences of edits[${String(editIndex)}] in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllOverlapMessage(path: string, editIndex: number): string {
+  return `edit: replace_all edits[${String(editIndex)}] overlaps another replacement range in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllChangedMessage(path: string): string {
+  return `edit: replace_all file changed after it was read in ${path}; nothing was changed.`;
+}
+
+export function editReplaceAllInvalidUtf8Message(path: string): string {
+  return `edit: replace_all file is not valid UTF-8 in ${path}; nothing was changed.`;
 }
 
 export function editReplaceAllNoChangeMessage(path: string): string {
@@ -312,7 +340,21 @@ export interface EditAutoTestRequest {
   readonly signal?: AbortSignal;
 }
 
+export interface EditReplaceAllFileIo {
+  /** Test seam; absent means the real `fs/promises` read and write. */
+  readFile?(absolutePath: string): Promise<Buffer>;
+  writeFile?(absolutePath: string, content: string, encoding: "utf-8"): Promise<void>;
+}
+
 export interface EditReplacementDeps {
+  /** Test seam for the two checks inside the replace_all mutation queue; absent means real FS IO. */
+  replaceAllFileIo?: EditReplaceAllFileIo;
+  /**
+   * The session read-snapshot registry (T1). When wired, an edit of a file whose on-disk bytes
+   * no longer hash to the snapshot taken at read time is refused before writing; successful
+   * mutations refresh the snapshot. Absent, behaviour is exactly the host's.
+   */
+  snapshots?: ReadSnapshots;
   /**
    * The host's own edit definition for one call cwd. Absent means the host's factory, which is what
    * ships; the seam exists so a test can observe the operations the host's own execution performs,
@@ -446,113 +488,136 @@ function validateBatchFiles(files: readonly unknown[]): void {
 /* replace_all: literal replacement inside the host's per-file queue          */
 /* -------------------------------------------------------------------------- */
 
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
-/** The host's `resolveToCwd`, replicated for the queue key: unicode spaces, `@` prefix, `~`. */
-function resolveEditPath(filePath: string, cwd: string): string {
-  let normalized = filePath.replace(UNICODE_SPACES, " ");
-  if (normalized.startsWith("@")) normalized = normalized.slice(1);
-  if (normalized === "~") return homedir();
-  if (normalized.startsWith("~/") || normalized.startsWith("~\\")) {
-    return join(homedir(), normalized.slice(2));
-  }
-  return isAbsolute(normalized) ? nodeResolve(normalized) : nodeResolve(cwd, normalized);
-}
-
-function normalizeToLF(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-/** Line ending of the line containing `offset`, as the host's splice chooses it. */
-function lineEndingAt(content: string, offset: number): string {
-  let lineFeed = content.indexOf("\n", offset);
-  if (lineFeed === -1) lineFeed = content.lastIndexOf("\n", offset);
-  if (lineFeed === -1) return content.includes("\r") ? "\r" : "\n";
-  return content[lineFeed - 1] === "\r" ? "\r\n" : "\n";
-}
-
-interface NormalizedReplacement {
-  readonly matchIndex: number;
-  readonly matchLength: number;
-  readonly newText: string;
-}
-
 /**
- * Splices replacements matched in the LF-normalized text into the original text, so untouched
- * lines keep their bytes (BOM excluded by the caller, CRLF included). The normalized offset map
- * is built by scanning the original once: a CRLF or a lone CR is one normalized character.
+ * The host's `resolveToCwd`, replicated for the queue key: unicode spaces, `@` prefix, `~`.
+ * Delegates to the snapshot registry's resolver so read, edit and observer keys always agree.
  */
-function applyNormalizedReplacements(original: string, replacements: readonly NormalizedReplacement[]): string {
-  if (!original.includes("\r")) {
-    let result = original;
-    for (let at = replacements.length - 1; at >= 0; at--) {
-      const replacement = replacements[at] as NormalizedReplacement;
-      result =
-        result.slice(0, replacement.matchIndex) +
-        replacement.newText +
-        result.slice(replacement.matchIndex + replacement.matchLength);
-    }
-    return result;
-  }
-  const offsets: number[] = [];
-  let originalOffset = 0;
-  let normalizedOffset = 0;
-  while (originalOffset < original.length) {
-    offsets[normalizedOffset] = originalOffset;
-    if (original.startsWith("\r\n", originalOffset)) originalOffset += 2;
-    else originalOffset += 1;
-    normalizedOffset += 1;
-  }
-  offsets[normalizedOffset] = original.length;
-  const parts: string[] = [];
-  let position = 0;
-  for (const replacement of replacements) {
-    const start = offsets[replacement.matchIndex] ?? original.length;
-    const end = offsets[replacement.matchIndex + replacement.matchLength] ?? original.length;
-    parts.push(original.slice(position, start));
-    const ending = lineEndingAt(original, start);
-    parts.push(ending === "\n" ? replacement.newText : replacement.newText.replaceAll("\n", ending));
-    position = end;
-  }
-  parts.push(original.slice(position));
-  return parts.join("");
-}
-
-/** Non-overlapping occurrence offsets of a literal needle. */
-function findOccurrences(text: string, needle: string): number[] {
-  const found: number[] = [];
-  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) {
-    found.push(at);
-  }
-  return found;
+function resolveEditPath(filePath: string, cwd: string): string {
+  return resolveSnapshotPath(filePath, cwd);
 }
 
 /**
- * The whole replace_all computation, before any byte is written: each edit in order against the
- * evolving text. A refusal here (empty, identical, or zero occurrences) throws before the write,
- * so the file is left exactly as it was — including when a later edit is the one that refuses.
+ * The file's current raw bytes when they fit the snapshot cap, read without ever holding more
+ * than the cap: `undefined` past the cap, and an IO failure propagates to the caller that
+ * decides what it means (guard: fail open to the host's own error; refresh: forget).
+ */
+async function readBytesBounded(absolutePath: string, maxBytes: number): Promise<Buffer | undefined> {
+  const handle = await fsOpen(absolutePath, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of handle.createReadStream()) {
+      total += chunk.byteLength;
+      if (total > maxBytes) return undefined;
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The stale guard for a native (host-executed) edit: when a snapshot exists and the file's
+ * current raw bytes hash differently, refuse before the host runs. No snapshot, an over-cap
+ * file (forgotten), or an unreadable file (the host's own error stands) all fail open.
+ */
+async function assertSnapshotFresh(
+  snapshots: ReadSnapshots | undefined,
+  displayPath: string,
+  cwd: string,
+): Promise<void> {
+  if (snapshots === undefined) return;
+  const absolutePath = resolveEditPath(displayPath, cwd);
+  let recorded: string | undefined;
+  try {
+    recorded = snapshots.lookup(absolutePath);
+  } catch {
+    return;
+  }
+  if (recorded === undefined) return;
+  let current: Buffer | undefined;
+  try {
+    current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
+  } catch {
+    return;
+  }
+  if (current === undefined) {
+    snapshots.forget(absolutePath);
+    return;
+  }
+  if (snapshots.isStale(absolutePath, current)) {
+    throw new Error(readSnapshotStaleMessage(displayPath));
+  }
+}
+
+/**
+ * Refreshes a snapshot after a successful mutation, from the final bytes when they are known
+ * or a bounded read of disk otherwise. Any failure forgets the snapshot and never surfaces:
+ * a refresh must not change a result the mutation already earned. Over-cap forgets.
+ */
+async function refreshSnapshot(
+  snapshots: ReadSnapshots | undefined,
+  displayPath: string,
+  cwd: string,
+  finalBytes?: Uint8Array,
+): Promise<void> {
+  if (snapshots === undefined) return;
+  const absolutePath = resolveEditPath(displayPath, cwd);
+  try {
+    if (finalBytes !== undefined) {
+      snapshots.record(absolutePath, finalBytes);
+      return;
+    }
+    const current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
+    if (current === undefined) {
+      snapshots.forget(absolutePath);
+      return;
+    }
+    snapshots.record(absolutePath, current);
+  } catch {
+    try {
+      snapshots.forget(absolutePath);
+    } catch {
+      // Forgetting is best-effort too; the mutation result stands regardless.
+    }
+  }
+}
+
+/**
+ * The whole replace_all computation against one original snapshot, before any byte is written. Every
+ * edit matches the original text, so a later edit cannot consume text created by an earlier one;
+ * overlapping ranges across edits refuse. A refusal throws before the write, leaving the file as is.
  */
 function computeReplaceAll(
   original: string,
   edits: EditReplacementEdits,
   path: string,
 ): { readonly text: string; readonly counts: readonly number[] } {
-  let current = original;
+  const normalizedOriginal = normalizeToLF(original);
+  const replacements: Array<{ matchIndex: number; matchLength: number; newText: string; editIndex: number }> = [];
   const counts: number[] = [];
   for (const [index, edit] of edits.entries()) {
     const oldText = normalizeToLF(edit.oldText);
     const newText = normalizeToLF(edit.newText);
     if (oldText.length === 0) throw new Error(editReplaceAllEmptyMessage(path, index));
     if (oldText === newText) throw new Error(editReplaceAllIdenticalMessage(path, index));
-    const occurrences = findOccurrences(normalizeToLF(current), oldText);
+    const occurrences = findLiteralOccurrences(normalizedOriginal, oldText);
     if (occurrences.length === 0) throw new Error(editReplaceAllNotFoundMessage(path, index));
     counts.push(occurrences.length);
-    current = applyNormalizedReplacements(
-      current,
-      occurrences.map((matchIndex) => ({ matchIndex, matchLength: oldText.length, newText })),
-    );
+    for (const matchIndex of occurrences) {
+      replacements.push({ matchIndex, matchLength: oldText.length, newText, editIndex: index });
+    }
   }
-  return { text: current, counts };
+  replacements.sort((left, right) => left.matchIndex - right.matchIndex || left.editIndex - right.editIndex);
+  for (let index = 1; index < replacements.length; index += 1) {
+    const previous = replacements[index - 1] as (typeof replacements)[number];
+    const current = replacements[index] as (typeof replacements)[number];
+    if (current.matchIndex < previous.matchIndex + previous.matchLength) {
+      throw new Error(editReplaceAllOverlapMessage(path, current.editIndex));
+    }
+  }
+  return { text: applyNormalizedReplacements(original, replacements), counts };
 }
 
 /** A single-file replace_all list, validated before the queue is entered. */
@@ -584,8 +649,12 @@ async function executeReplaceAllFile(
   edits: EditReplacementEdits,
   cwd: string,
   signal: AbortSignal | undefined,
+  io?: EditReplaceAllFileIo,
+  snapshots?: ReadSnapshots,
 ): Promise<{ readonly counts: readonly number[]; readonly occurrences: number }> {
   const absolutePath = resolveEditPath(path, cwd);
+  const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
+  const writeFile = io?.writeFile ?? ((file: string, content: string, encoding: "utf-8") => fsWriteFile(file, content, encoding));
   return withFileMutationQueue(absolutePath, async () => {
     const throwIfAborted = (): void => {
       if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
@@ -600,15 +669,32 @@ async function executeReplaceAllFile(
       throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
     }
     throwIfAborted();
-    const raw = (await fsReadFile(absolutePath)).toString("utf-8");
+    const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    // T1 stale guard, inside the queue on the bytes just read (no extra IO): a snapshot that
+    // no longer matches refuses before anything is computed or written.
+    if (snapshots !== undefined && snapshots.isStale(absolutePath, rawBytes)) {
+      throw new Error(readSnapshotStaleMessage(path));
+    }
+    // A lossy decode could rewrite invalid bytes outside every match.
+    if (!isUtf8(rawBytes)) {
+      throw new Error(editReplaceAllInvalidUtf8Message(path));
+    }
+    const raw = rawBytes.toString("utf-8");
     const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
     const content = bom === "" ? raw : raw.slice(1);
     const { text, counts } = computeReplaceAll(content, edits, path);
     const finalContent = bom + text;
     if (finalContent === raw) throw new Error(editReplaceAllNoChangeMessage(path));
     throwIfAborted();
-    await fsWriteFile(absolutePath, finalContent, "utf-8");
+    // Narrow an external writer's window: the queue serialises host tool calls, but bytes can
+    // still change between our read and write. Compare what is on disk right before writing.
+    const freshBytes = await readFile(absolutePath);
+    if (!freshBytes.equals(rawBytes)) throw new Error(editReplaceAllChangedMessage(path));
+    throwIfAborted();
+    await writeFile(absolutePath, finalContent, "utf-8");
+    // Refresh from the exact final bytes; an over-cap result forgets. Never alters the outcome.
+    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"));
     // A write already committed must report success; a late abort cannot un-write the bytes.
     return { counts, occurrences: counts.reduce((sum, count) => sum + count, 0) };
   });
@@ -639,18 +725,24 @@ async function editOneFile(
   onUpdate: Parameters<EditExecute>[3],
   ctx: Parameters<EditExecute>[4],
   cwd: string,
+  replaceAllIo?: EditReplaceAllFileIo,
+  snapshots?: ReadSnapshots,
 ): Promise<{ readonly block: string; readonly details: EditBatchFileDetails }> {
   const { index, total } = position;
   try {
     if (file.replace_all === true) {
-      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal);
+      const { counts, occurrences } = await executeReplaceAllFile(file.path, file.edits, cwd, signal, replaceAllIo, snapshots);
       return {
         block: editBatchReplaceAllFileLine(index, total, file.path, counts),
         details: { path: file.path, status: "edited", replaced: occurrences, replacements: counts, occurrences },
       };
     }
+    // T1 stale guard at the top of this file's turn: a stale file refuses here while the
+    // rest of the batch still applies (partial semantics unchanged).
+    await assertSnapshotFresh(snapshots, file.path, cwd);
     // The host's own execution, which is also what carries the per-file mutation queue.
     await definition.execute(toolCallId, nativeInput(file.path, file.edits), signal, onUpdate, ctx);
+    await refreshSnapshot(snapshots, file.path, cwd);
     const replaced = editsOf(file).length;
     return {
       block: editBatchFileLine(index, total, file.path, replaced),
@@ -705,6 +797,8 @@ export function createEditReplacementTool(
           edits,
           cwdOf(ctx) ?? process.cwd(),
           signal,
+          deps.replaceAllFileIo,
+          deps.snapshots,
         );
         const result: Record<string, unknown> = {
           content: [{ type: "text" as const, text: editReplaceAllSuccessText(filePath, counts) }],
@@ -713,6 +807,8 @@ export function createEditReplacementTool(
         const summary = await autoTestSummaryFor(deps, [filePath], cwdOf(ctx), toolCallId, signal);
         return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
       }
+      // T1 stale guard before the host runs; no snapshot fails open to native behaviour.
+      await assertSnapshotFresh(deps.snapshots, path ?? "", cwdOf(ctx) ?? process.cwd());
       // The host's own call: its validation, its queue, its errors and its result object.
       const result = (await definition.execute(
         toolCallId,
@@ -722,6 +818,9 @@ export function createEditReplacementTool(
         ctx,
       )) as EditExecuteResult;
       if (result === undefined || result === null || typeof result !== "object") return result;
+      if ((result as { isError?: unknown }).isError !== true) {
+        await refreshSnapshot(deps.snapshots, path ?? "", cwdOf(ctx) ?? process.cwd());
+      }
       const summary = await autoTestSummaryFor(
         deps,
         changedFilesFromSingleEdit(params, result as unknown as Record<string, unknown>),
@@ -759,6 +858,8 @@ export function createEditReplacementTool(
         onUpdate,
         ctx,
         cwdOf(ctx) ?? process.cwd(),
+        deps.replaceAllFileIo,
+        deps.snapshots,
       );
       blocks.push(outcome.block);
       files.push(outcome.details);

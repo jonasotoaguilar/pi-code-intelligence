@@ -34,11 +34,11 @@ import {
   splitDeliveredLines,
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
-import type { RequestContext } from "../../../contracts/workspace.ts";
+import type { AuthorizedScope, RequestContext, WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
-import { mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { asksForTests, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
@@ -58,6 +58,7 @@ export type ConcreteSearchMode =
   | "impact"
   | "flow"
   | "related"
+  | "tests"
   | "question";
 export type StructuralSearchMode = Exclude<ConcreteSearchMode, "text" | "path">;
 
@@ -96,13 +97,15 @@ export const SEARCH_TOOL_DESCRIPTION =
   'search({query:"application/json"}) is a literal text search inside file contents; ' +
   'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
   'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
-  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end). ' +
+  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges (path:start-end); ' +
+  'search({query:"which tests cover refreshSession?"}) requests test candidates (static matches, not proof of coverage). ' +
   "Wrap exact text in quotes when a word must match literal contents. " +
   "One call answers one question: do not split it into many term searches; after the answer, use `read` for missing ranges only. " +
   "If the result reports partial or missing evidence, query the named gap before claiming a complete answer. " +
   "Results are bounded and state coverage and limits; empty means no match within scope/coverage, not proof of absence. " +
-  "Optional `scope` limits the workspace-relative search; optional `workdir` targets another path or linked worktree " +
-  "(the workspace containing it is searched). When the structural index is missing or cannot answer, a structural " +
+  "`scope` limits inside the current workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
+  "another workspace or linked worktree (its containing workspace is searched, then `scope` applies inside it: " +
+  "`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). When the structural index is missing or cannot answer, a structural " +
   "query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
@@ -208,8 +211,8 @@ function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
   };
 }
 
-/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. */
-function resolvePlan(deps: SearchToolDeps): ExplorePlan {
+/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. Shared with `search_many`, which takes the same one snapshot for its whole batch. */
+export function resolveSearchPlan(deps: SearchToolDeps): ExplorePlan {
   const decide = deps.authorization;
   if (decide !== undefined) {
     try {
@@ -258,8 +261,8 @@ function isPathLikeOrGlob(value: string): boolean {
   return GLOB_CHARS.test(value) && !/\s/.test(value);
 }
 
-/** The route a query's shape selects. */
-function resolveAutoMode(query: string): ConcreteSearchMode {
+/** The route a query's shape selects. Shared with `search_many` so both tools route identically. */
+export function resolveAutoMode(query: string): ConcreteSearchMode {
   const intent = resolveIntent(query);
   // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
   // resolver already classifies a quoted shape as literal, so it wins over the path/glob check.
@@ -269,6 +272,17 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   }
   if (isPathLikeOrGlob(query)) {
     return "path";
+  }
+  // A bare identifier is an exact definition lookup even when the name is also a routing word
+  // (`flow`, `impact`, `pipeline`): relation routes need phrasing around the anchor, not the
+  // anchor alone. Quoted literals and paths/globs above keep their precedence.
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return "symbol";
+  }
+  // A test-evidence request outranks a generic relation cue so the one retrieval call can keep
+  // test candidates ahead of other context; the raw query is preserved for the intrinsic intent.
+  if (asksForTests(query)) {
+    return "tests";
   }
   if (intent.task === "flow" || FLOW_QUERY.test(query)) {
     return "flow";
@@ -282,9 +296,6 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   if (RELATED_QUERY.test(query)) {
     return "related";
   }
-  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
-    return "symbol";
-  }
   if (intent.mode === "textual") {
     return "text";
   }
@@ -293,11 +304,73 @@ function resolveAutoMode(query: string): ConcreteSearchMode {
   return "question";
 }
 
-/** The query text each structural mode sends through the explore intent resolver. */
-function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
+/** True when the value carries a glob metacharacter. Shared with `search_many`. */
+export function hasGlobChars(value: string): boolean {
+  return GLOB_CHARS.test(value);
+}
+
+/**
+ * The literal term a text query searches for: matching surrounding single, double or backtick
+ * quotes are stripped from a trimmed copy used only for detection; never trim an unquoted input,
+ * whose surrounding spaces are part of the term. An empty inner (e.g. `""`) keeps the original
+ * value, so it searches the raw two-character literal instead of matching every line. Shared
+ * with `search_many` so both tools search the same literal the direct tool would.
+ */
+export function literalSearchTerm(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith("`") && trimmed.endsWith("`")))
+  ) {
+    const inner = trimmed.slice(1, -1);
+    return inner.length > 0 ? inner : value;
+  }
+  return value;
+}
+
+/**
+ * Validates a path/glob query against the authorized read roots before anything is listed: no
+ * `..` segment, no absolute escape, and a glob's literal directory prefix must itself resolve
+ * inside the workspace, so a symlinked segment cannot smuggle the search outside the scope.
+ * Shared with `search_many`, which lists through its own bounded walk instead of host text.
+ */
+export async function validateSearchPathQuery(
+  authorizedScope: AuthorizedScope,
+  workspace: WorkspaceIdentity,
+  anchor: string,
+  query: string,
+): Promise<{ readonly pattern: string } | { readonly denied: string }> {
+  if (query.split(/[\\/]+/).includes("..")) {
+    return { denied: `path query "${query}" escapes the workspace with '..'` };
+  }
+  if (isAbsolute(query)) {
+    const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
+    if (guarded.status === "denied") {
+      return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
+    }
+    // Native find interprets the pattern relative to its search root, not the workspace.
+    return { pattern: relative(anchor, guarded.realPath) || "." };
+  }
+  const literalPrefix = query.split(/[*?[]/)[0] ?? "";
+  const prefixDir = literalPrefix.slice(0, Math.max(literalPrefix.lastIndexOf("/"), literalPrefix.lastIndexOf("\\")) + 1);
+  const prefixPath = prefixDir.replace(/\\/g, "/").replace(/\/$/, "");
+  if (prefixPath.length > 0) {
+    const guarded = await resolveReadablePath(authorizedScope, workspace, prefixPath);
+    if (guarded.status === "denied") {
+      return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
+    }
+  }
+  return { pattern: query };
+}
+
+/** The query text each structural mode sends through the explore intent resolver. Shared with `search_many`. */
+export function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
     case "question":
     case "symbol":
+    case "tests":
       return raw;
     case "callers":
       return /\b(who calls|who uses|callers of)\b/i.test(raw) ? raw : `who calls ${raw}`;
@@ -314,15 +387,87 @@ function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   }
 }
 
-/** The identifier-like term a question names, for the literal fallback search. */
-function fallbackTermFor(value: string): string {
-  const intent = resolveIntent(value);
-  const term = intent.terms.find((candidate) => /^[A-Za-z_$][A-Za-z0-9_$.-]*$/.test(candidate));
-  return term ?? value.trim();
+const ANCHOR_TOKEN = String.raw`[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)*`;
+/** Words that fill the object slot of a relation but name nothing to look up (`who calls it?`). */
+const NON_ANCHOR_WORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "it", "its", "this", "that", "these", "those", "them", "they", "he", "she", "him", "her",
+  "i", "we", "you", "us", "one", "someone", "something", "anyone", "anything", "all", "any", "some",
+  "into", "onto", "through", "thru", "across", "via", "from", "to", "by", "for", "of", "about", "with", "without",
+  "using", "use", "used", "uses", "within", "inside", "outside", "on", "in", "at", "as", "is", "are", "was", "were",
+  "be", "been", "being", "do", "does", "did", "done", "can", "could", "should", "would", "may", "might", "will", "shall", "must",
+  "change", "changes", "changing", "changed", "modify", "modifies", "modifying", "modified", "update", "updates",
+  "updating", "updated", "rename", "renames", "renaming", "renamed", "edit", "edits", "editing", "edited", "move",
+  "moves", "moving", "moved", "remove", "removes", "removing", "removed", "alter", "alters", "altering", "altered",
+  "add", "adds", "adding", "added", "create", "creates", "creating", "created", "include", "includes", "including", "included",
+  "function", "functions", "file", "files", "method", "methods", "caller", "callers", "call", "calls", "called", "calling",
+  "who", "what", "where", "which", "how", "why", "when", "if", "and", "or", "but", "not", "no", "only", "also", "just",
+  "then", "than", "more", "most", "less", "least", "directly", "indirectly", "automatically", "usually",
+]);
+/** Relation cues: the code anchor is the first non-prose token after the cue, never a guessed term. */
+const RELATION_CUES: readonly RegExp[] = [
+  /\b(?:who calls|who uses|who invokes)\b/i,
+  /\bcallers?\s+of\b/i,
+  /\b(?:list|find|all)\s+(?:the\s+)?callers?(?:\s+of)?\b/i,
+  /\b(?:what breaks if|breaks if|impact(?:ed)?(?:\s+(?:of|by))?|affected\s+by)\b/i,
+  /\b(?:how does execution flow through|execution\s+(?:flow\s+)?through|flows?\s+through|flowing\s+through|trace(?:s)?\s+through|reach(?:es)?\s+through)\b/i,
+  /\b(?:related\s+(?:context\s+)?(?:to|for)|context\s+(?:of|for))\b/i,
+];
+// Keep paths whole (`src/session.ts`) so their segments cannot pass as a plain identifier.
+const SCAN_TOKEN_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|[./])[A-Za-z0-9_$-]+)*/g;
+
+function eligibleAnchor(token: string): boolean {
+  return !NON_ANCHOR_WORDS.has(token.toLowerCase()) && !isPathTerm(token);
 }
 
-/** True when the structural provider was not composed or could not answer this call. */
-function structuralUnavailable(result: ExploreResult): boolean {
+function isPathTerm(token: string): boolean {
+  return resolveIntent(token).shape === "file-path";
+}
+
+/** A token shaped like code (camelCase, snake_case, digit-bearing or qualified), not prose. */
+function isStrongCodeToken(token: string): boolean {
+  if (isPathTerm(token)) {
+    return false;
+  }
+  const qualified = new RegExp(`^${ANCHOR_TOKEN}$`).test(token) && /(?:\.|::)/.test(token);
+  return qualified || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(token) && (token.includes("_") || /\d/.test(token) || /[a-z][A-Z]/.test(token));
+}
+
+/**
+ * The one exact term the literal fallback may grep, or `undefined` when the query names no usable
+ * code anchor. A bare or qualified identifier and the explicit object of a relation question
+ * (`who calls stringify?`) are anchors; a filename (`index.ts` in a generic question), ordinary
+ * prose and pronouns are not, so they never become a guessed search term.
+ */
+function fallbackAnchorFor(value: string): string | undefined {
+  const intent = resolveIntent(value);
+  if (intent.shape === "identifier" || intent.shape === "qualified-identifier") {
+    return intent.terms[0];
+  }
+  for (const cue of RELATION_CUES) {
+    const match = cue.exec(value);
+    if (match === null) {
+      continue;
+    }
+    const tail = value.slice(match.index + match[0].length);
+    let skippedProse = false;
+    for (const token of tail.match(SCAN_TOKEN_PATTERN) ?? []) {
+      if (!eligibleAnchor(token)) {
+        skippedProse = true;
+        continue;
+      }
+      // A lowercase prose-shaped word directly after the cue (`who calls stringify?`) is the
+      // named object; after skipping prose or a path it must be unmistakably code-shaped.
+      if (!skippedProse || isStrongCodeToken(token)) {
+        return token;
+      }
+      skippedProse = true;
+    }
+  }
+  return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
+}
+
+/** True when the structural provider was not composed or could not answer this call. Shared with `search_many`. */
+export function structuralUnavailable(result: ExploreResult): boolean {
   const report = result.coverage.providers.find((provider) => provider.role === "structural");
   if (report === undefined) {
     return true;
@@ -342,7 +487,7 @@ interface SearchOutcome {
   readonly structured?: ExploreResult;
 }
 
-function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
+export function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
   return {
     outcome: "denied",
     query,
@@ -440,7 +585,7 @@ export function createSearchTool(
     const header = `[search: mode=${mode}]`;
     // The authorization snapshot is taken exactly once, before the workspace and before every
     // provider or host tool, so a session change during the call cannot widen what it uses.
-    const plan = resolvePlan(deps);
+    const plan = resolveSearchPlan(deps);
     if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
       const denial = plan.status === "denied" ? plan.denial : {
         code: "tool-inactive",
@@ -511,23 +656,7 @@ export function createSearchTool(
     const scopedHeader =
       scopePath === undefined ? header : header.replace(/\]$/, ` scope=${scopePath}]`);
 
-    // Strip matching surrounding single, double or backtick quotes from a trimmed copy used
-    // only for detection; never trim an unquoted input, whose surrounding spaces are part of
-    // the term. An empty inner (e.g. `""`) keeps the original value, so it searches the raw
-    // two-character literal instead of matching every line.
-    const literalTerm = (value: string): string => {
-      const trimmed = value.trim();
-      if (
-        trimmed.length >= 2 &&
-        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-          (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-          (trimmed.startsWith("`") && trimmed.endsWith("`")))
-      ) {
-        const inner = trimmed.slice(1, -1);
-        return inner.length > 0 ? inner : value;
-      }
-      return value;
-    };
+    const literalTerm = literalSearchTerm;
 
     const hostText = async (pattern: string): Promise<string> => {
       const definition = createGrepToolDefinition(workspace.root);
@@ -581,35 +710,9 @@ export function createSearchTool(
       isError: true,
     });
 
-    /** A path query may not escape: no `..` segment, no absolute outside path, literal prefix inside. */
-    const validatePathQuery = async (
-      query: string,
-    ): Promise<{ readonly pattern: string } | { readonly denied: string }> => {
-      if (query.split(/[\\/]+/).includes("..")) {
-        return { denied: `path query "${query}" escapes the workspace with '..'` };
-      }
-      if (isAbsolute(query)) {
-        const anchor = scopeRoot ?? workspace.root;
-        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, query);
-        if (guarded.status === "denied") {
-          return { denied: `path query "${query}" is outside the search scope (${guarded.detail})` };
-        }
-        // Native find interprets the pattern relative to its search root, not the workspace.
-        return { pattern: relative(anchor, guarded.realPath) || "." };
-      }
-      // A glob's literal directory prefix must itself resolve inside the workspace, so a
-      // symlinked segment cannot smuggle the search outside the scope.
-      const literalPrefix = query.split(/[*?[]/)[0] ?? "";
-      const prefixDir = literalPrefix.slice(0, Math.max(literalPrefix.lastIndexOf("/"), literalPrefix.lastIndexOf("\\")) + 1);
-      const prefixPath = prefixDir.replace(/\\/g, "/").replace(/\/$/, "");
-      if (prefixPath.length > 0) {
-        const guarded = await resolveReadablePath(authorizedScope, workspace, prefixPath);
-        if (guarded.status === "denied") {
-          return { denied: `path query "${query}" is outside every authorized read root (${guarded.detail})` };
-        }
-      }
-      return { pattern: query };
-    };
+    /** A path query may not escape; the shared validator states the same refusals for both tools. */
+    const validatePathQuery = (query: string) =>
+      validateSearchPathQuery(authorizedScope, workspace, scopeRoot ?? workspace.root, query);
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
 
@@ -693,7 +796,7 @@ export function createSearchTool(
         !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
         result.groups.length === 0 && structuralUnavailable(result)
       ) {
-        const term = fallbackTermFor(params.query);
+        const term = fallbackAnchorFor(params.query);
         if (isPathLikeOrGlob(params.query)) {
           const checked = await validatePathQuery(params.query);
           if (!("denied" in checked)) {
@@ -708,11 +811,23 @@ export function createSearchTool(
           }
           return deniedPath(checked.denied);
         }
+        if (term === undefined) {
+          // No usable code anchor: say so and name the next action instead of grepping a
+          // filename or the whole sentence and presenting generic hits as an answer.
+          return {
+            text:
+              `${scopedHeader}\n` +
+              `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
+              `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
+            details: { mode },
+            structured: result,
+          };
+        }
         const text = await hostText(term);
         return {
           text:
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}"]\n${text}${noteIfEmpty(text)}`,
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${text}${noteIfEmpty(text)}`,
           details: { mode, fallback: "text" },
           structured: result,
         };

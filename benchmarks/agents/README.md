@@ -37,7 +37,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves nine suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves ten suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -52,6 +52,7 @@ launched) with the names that exist.
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
+| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable Q | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
@@ -122,6 +123,27 @@ node benchmarks/agents/runner.ts --dry-run --suite autotest-tdd \
 
 That prints `6 tasks x 6 arms x 3 repetitions = 108 cells, one run per cell`. Existing default counts
 stay 64, 48, 52, 12, 18, 24, 12 and 9.
+
+### The workflow suite (`workflow`)
+
+Four realistic cases composed from tasks that already exist and already grade deterministically,
+so the suite adds a plan, not a second copy of any fixture, probe or materializer:
+
+| Case | Task | Source and grading |
+|---|---|---|
+| implement a feature | `repo-express-impl-timeout` (verbatim from `repos`) | pinned public Express clone; validated response timeout across `lib/utils.js`, `lib/application.js` and `lib/response.js`, graded through the repository's own module |
+| behaviour-preserving refactor | `autotest-tdd-refactor-normal` (verbatim) | rename across seven files of the committed pricing/order fixture; existing probe checks exports, callers and the shipped tests |
+| fix an observed symptom | `autotest-tdd-fix-normal` (verbatim) | the planted order-total defect breaks the shipped tests; only `src/order.mjs` may change |
+| open-ended evidence question | `workflow-hono-middleware-split` | outcome-first variant of `arch-hono-middleware-reexports` on the pinned public Hono clone: the prompt states the maintenance question and the exact `{"middleware": [...]}` schema but names no path, symbol or route to the answer, and the arch probe and its gold grade it unchanged |
+
+Realism, stated plainly: the Express and Hono cases run on pinned public repositories. The refactor
+and fix cases run on the committed synthetic `corpus/autotest-tdd/fixture` — realistic,
+test-backed behaviour, but not a public repository. Because only the evidence case changes its
+prompt, only it carries a new task id; the other three are the very task objects their home suites
+use. The default plan is native Pi (`A`) against the shipped product surface (`S`) only — 4 tasks x
+2 arms = 8 cells at one repetition. Registering the suite launches nothing: any live run requires the
+existing explicit approval env var, attempt cap and budget, and existing suites keep their tasks,
+arms, prompts, caps and default cell counts.
 
 ### The architecture suite (`arch`)
 

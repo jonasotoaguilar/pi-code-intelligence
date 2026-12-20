@@ -3,11 +3,17 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
-import type { RequestContext } from "../../contracts/workspace.ts";
+import type { RequestContext, WorkspaceIdentity } from "../../contracts/workspace.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
+import {
+  CodegraphKeeperRegistry,
+  evaluateCodegraphKeeperGate,
+} from "../providers/codegraph-keeper.ts";
+import type { CodegraphProxySpawner } from "../providers/codegraph-mcp-client.ts";
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
+import { inspectCodegraphIndexBinding } from "../workspace/codegraph-store.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { openAutotestStore, type AutotestStore } from "../autotest/store.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
@@ -19,12 +25,14 @@ import {
 } from "../intelligence/prefetch/index.ts";
 import type { RecallService } from "../context/recall/service.ts";
 import { createDeliveredFunctions } from "../context/delivered-functions.ts";
+import { createReadSnapshots } from "../context/read-snapshots.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
   type DoctorConfigState,
   type DoctorExploreState,
   type DoctorStorageState,
+  type DoctorCodegraphKeeperState,
   type DoctorTelemetryState,
 } from "./commands/doctor.ts";
 import { cleanupRecallStore } from "./commands/cleanup.ts";
@@ -39,13 +47,14 @@ import {
 import { readCompatibilityReport, type CompatibilityReport } from "./compat/session.ts";
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
-import { registerBashResultHook } from "./hooks/bash-result.ts";
+import { registerBashResultHook, type BashResultRegistration } from "./hooks/bash-result.ts";
 import {
   createAutoTestController,
   registerAutoTestGuidanceHook,
   registerWriteAutoTestHook,
 } from "./hooks/auto-test.ts";
 import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
+import { createVerificationNudgeState, registerVerificationNudgeHook } from "./hooks/verification-nudge.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
 import { registerPromptHook, type PromptHookDiagnostics } from "./prompts/index.ts";
 import { registerToolDescriptionLoadout, TOOL_DESCRIPTION_CARRIER, withDescriptionLoadout } from "./prompts/descriptions.ts";
@@ -53,13 +62,16 @@ import type { PrefetchTaskRequest } from "./prompts/prefetch.ts";
 import type { ModelSignal } from "../policy/models.ts";
 import { openRecallRuntime, type RecallRuntime } from "./recall/runtime.ts";
 import { registerExploreTool } from "./tools/explore.ts";
-import { registerSearchTool } from "./tools/search.ts";
+import { SEARCH_TOOL_NAME, registerSearchTool } from "./tools/search.ts";
+import { registerSearchManyTool, withdrawSearchManyTool } from "./tools/search-many.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
 import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
+import { createRewriteTool } from "./tools/rewrite-tool.ts";
+import { REWRITE_TOOL_NAME } from "./tools/rewrite.ts";
 import { registerTestEvidenceTool } from "./tools/test-evidence.ts";
 import { createTelemetryRecorder, type TelemetryRecorder } from "../telemetry/recorder.ts";
 import {
@@ -95,6 +107,10 @@ export interface RegisterOptions {
   agentDir?: () => string;
   /** Receives effective prompt composition diagnostics; never prompt text. */
   onPromptDiagnostics?: (diagnostics: PromptHookDiagnostics) => void;
+  /** Test seam: replaces the real `codegraph serve --mcp` proxy spawner for the keeper. */
+  codegraphKeeperSpawner?: CodegraphProxySpawner;
+  /** Test seam: the CodeGraph binary the keeper proxies spawn. */
+  codegraphBinary?: string;
 }
 
 interface SessionState {
@@ -127,6 +143,13 @@ interface SessionState {
    * write a measurement into the store that was just closed.
    */
   released?: boolean;
+  /**
+   * This session's CodeGraph freshness keeper (one registry per session/process, created
+   * lazily, closed — own proxies only — at release) and the session workspace it
+   * measures touched roots against. Nothing is spawned until a root is touched.
+   */
+  keeper?: CodegraphKeeperRegistry;
+  keeperSessionWorkspace?: WorkspaceIdentity;
 }
 
 /** The session the handlers and the registered tool read; one box per registration. */
@@ -320,23 +343,71 @@ function leaseOptions(state: SessionState): CodegraphLeaseOptions | undefined {
 
 /**
  * The structural provider is configured for the one automatic index write a caller may accept.
- * `explore` may create its index lazily inside its own bound; every other caller passes `false`, so
- * a familiar tool never pays a hidden build. `syncMs` bounds creation and later syncs. When a
- * session store is open the creation and every later sync run under the workspace lease, so a second
- * owner is refused through the reportable outcome instead of writing concurrently.
+ * `explore` may create its index lazily inside its own bound and sync or rebuild a stale one;
+ * every other caller passes `false` for lazy creation, so a familiar tool never pays a hidden
+ * build. Only `search` additionally passes `syncBeforeQuery: false` and gains the freshness
+ * backstop instead: on a keeper-gated safe root it may initialize a missing index and sync a
+ * dirty one (bounded, under the lease/store lock), serving still-unusable indexes as limited
+ * evidence; on unsafe/unrelated-untrusted roots it stays missing/limited with no marker. Every
+ * other caller keeps the provider default and its previous sync/rebuild behavior. `syncMs`
+ * bounds creation and later syncs. When a session store is open creation and syncs run under
+ * the workspace lease, so a second owner is refused through the reportable outcome instead of
+ * writing concurrently.
  */
-function structuralProviders(state: SessionState, allowLazyIndex = true): StructuralProvider | undefined {
+function structuralProviders(
+  state: SessionState,
+  allowLazyIndex = true,
+  syncBeforeQuery?: boolean,
+  keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
+): StructuralProvider | undefined {
   if (state.config.providers.structural !== "codegraph") {
     return undefined;
   }
   const lease = leaseOptions(state);
+  const keeper = keeperFor(state, keeperOptions);
   return createCodegraphProvider({
     allowLazyIndex,
+    ...(syncBeforeQuery === undefined ? {} : { syncBeforeQuery }),
+    // The read-only search arm (`syncBeforeQuery: false`) gains the freshness backstop:
+    // drain-poll the watcher, then a bounded sync fallback — never a lazy init/reindex.
+    ...(syncBeforeQuery === false ? { freshnessBackstop: true } : {}),
+    keeper,
+    ...(state.keeperSessionWorkspace === undefined
+      ? {}
+      : { keeperSessionWorkspace: state.keeperSessionWorkspace }),
     syncTimeoutMs: EXPLORE_LAZY_INDEX_MS,
     statusTimeoutMs: 5_000,
     queryTimeoutMs: 10_000,
     ...(lease === undefined ? {} : { lease }),
   });
+}
+
+/** This session's keeper registry, created once per session state; spawning happens on touch. */
+function keeperFor(
+  state: SessionState,
+  options: { spawner?: CodegraphProxySpawner; binary?: string } = {},
+): CodegraphKeeperRegistry {
+  if (state.keeper === undefined) {
+    state.keeper = new CodegraphKeeperRegistry({
+      ...(options.spawner === undefined ? {} : { spawner: options.spawner }),
+      ...(options.binary === undefined ? {} : { binary: options.binary }),
+    });
+  }
+  return state.keeper;
+}
+
+/** Doctor's keeper snapshot; `undefined` (no line) until a root was actually touched. */
+function keeperSnapshotOf(state: SessionState): DoctorCodegraphKeeperState | undefined {
+  const roots = state.keeper?.snapshot() ?? [];
+  if (roots.length === 0) return undefined;
+  return {
+    roots: roots.map((root) => ({
+      root: root.root,
+      status: root.status,
+      relation: root.relation,
+      ...(root.error === undefined ? {} : { error: root.error }),
+    })),
+  };
 }
 
 function textualProviders(config: Config): TextSearchProvider | undefined {
@@ -535,7 +606,8 @@ async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
  * reload in the same process) must not abandon the open store: only resources this session opened
  * are closed, and the ephemeral bytes are purged exactly as a shutdown purges them (W-03).
  */
-function releaseSession(box: SessionBox): void {
+async function releaseSession(box: SessionBox): Promise<void> {
+  const keeper = box.state.keeper;
   try {
     // Everything the recorder still holds is written before the store closes.
     box.state.telemetry?.flush();
@@ -544,6 +616,13 @@ function releaseSession(box: SessionBox): void {
   }
   // From here on the store is going away: a call still in flight writes no measurement into it.
   box.state.released = true;
+  try {
+    // This session's CodeGraph proxies only: other sessions on the same root keep
+    // their own proxy (and the shared official daemon) untouched.
+    await keeper?.closeAll();
+  } catch {
+    // A proxy that cannot be closed is left to the daemon's dead-peer sweep.
+  }
   try {
     box.state.store?.close();
   } catch {
@@ -564,15 +643,19 @@ function releaseSession(box: SessionBox): void {
  * can neither widen nor swap them; unknown means denied. Shared by every tool this package
  * registers, so one call cannot be authorized differently from another.
  *
- * Only direct `explore` calls allow bounded lazy index preparation. `search` stays read-only: a
- * structural query on an unindexed workspace reports a missing index and falls back to literal
- * text/path matching instead of paying a hidden index build. Hooks and replacements read an
- * existing index or report that it is missing.
+ * Only direct `explore` calls allow bounded lazy index preparation. `search` additionally
+ * disables sync-before-query and gains the freshness backstop instead: a structural query on
+ * an unindexed safe (gated) workspace initializes it boundedly under lease+lock before
+ * answering; on unsafe/unrelated-untrusted roots it still reports missing and falls back to
+ * literal text/path matching. Hooks
+ * and replacements keep their previous behavior: no lazy creation, but the provider's default
+ * sync/rebuild of an existing stale index.
  */
 function authorizationPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
-  options: { readonly lazyIndex: boolean },
+  options: { readonly lazyIndex: boolean; readonly syncBeforeQuery?: boolean },
+  keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
 ): ExplorePlan {
   const read = readActiveTools(host);
   if (read.status === "unknown") {
@@ -585,7 +668,7 @@ function authorizationPlan(
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
-      structural: structuralProviders(state, options.lazyIndex),
+      structural: structuralProviders(state, options.lazyIndex, options.syncBeforeQuery, keeperOptions),
       textual: textualProviders(state.config),
       ...(knowledge === undefined ? {} : { knowledge }),
       lazyIndex: options.lazyIndex,
@@ -597,13 +680,16 @@ function authorizationPlan(
 
 /**
  * The `search` plan: the same single read authorization as `explore`, without lazy-index
- * preparation, gated by search's own flag (`features.search`, on by default). A host that does
+ * preparation and without sync-before-query (the freshness backstop supplies bounded
+ * safe-root init/sync instead), gated by
+ * search's own flag (`features.search`, on by default). A host that does
  * not report its active tools is denied by `authorizationPlan` exactly as explore is; the flag
  * check only ever denies.
  */
 function searchPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
+  keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
 ): ExplorePlan {
   if (state.config.features.search !== true) {
     return {
@@ -611,7 +697,7 @@ function searchPlan(
       denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: false });
+  return authorizationPlan(state, host, { lazyIndex: false, syncBeforeQuery: false }, keeperOptions);
 }
 
 /**
@@ -621,6 +707,7 @@ function searchPlan(
 function explorePlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
+  keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
 ): ExplorePlan {
   if (state.features.explore !== true) {
     return {
@@ -628,12 +715,16 @@ function explorePlan(
       denial: { code: "feature-off", reason: "the explore arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: true });
+  return authorizationPlan(state, host, { lazyIndex: true }, keeperOptions);
 }
 
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
   const agentDir = options.agentDir ?? getAgentDir;
   const box: SessionBox = { state: idleState() };
+  const keeperFactoryOptions = {
+    ...(options.codegraphKeeperSpawner === undefined ? {} : { spawner: options.codegraphKeeperSpawner }),
+    ...(options.codegraphBinary === undefined ? {} : { binary: options.codegraphBinary }),
+  };
   /**
    * Same-name replacement, decided before anything else registers (ADR-0012). With the default
    * `augmented` mode this asks no question and registers nothing, so the shipped surface is
@@ -648,6 +739,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
   // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
   const mutations = createMutationTracker();
+  // T2: the bounded verification nudge's episode state. Pure data until the augmentation
+  // arm enables its handlers at session start; resetting it registers nothing.
+  const verificationNudge = createVerificationNudgeState();
   const autoTestController = createAutoTestController({
     enabled: () => box.state.config.features.autoTest === true,
     trusted: () => box.state.loaded?.projectTrusted === true,
@@ -656,6 +750,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     policy: () => box.state.config.autotest,
   });
   const deliveredFunctions = createDeliveredFunctions();
+  const readSnapshots = createReadSnapshots();
   /** Tool call ids a nested call (codemode script) issued, tracked from the host's own events. */
   const nestedToolCallIds = new Set<string>();
   pi.on("tool_execution_start", (event: unknown) => {
@@ -678,8 +773,124 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   });
   const resolveWorkspaceFresh = (cwd: string) =>
     resolveWorkspaceIdentity({ cwd, runner: createCommandRunner() });
+  /**
+   * Every successful workspace resolution is a keeper touch (T1): sessions started in a
+   * worktree, the main checkout reaching a linked worktree or an unrelated `workdir`,
+   * and delegated child sessions in another cwd all land here through the cache and the
+   * search tools' fresh resolver. The touch itself is background and deduped by the
+   * registry; the safety gate is the only thing deciding init-vs-keep-vs-refuse, and a
+   * failure here can never fail the resolution that triggered it.
+   */
+  const resolveAndTouch = async (cwd: string) => {
+    const resolution = await resolveWorkspaceFresh(cwd);
+    if (resolution.status === "resolved") {
+      // Learn the session workspace first (once per session): providers created for
+      // this call snapshot their keeper options at authorization time, so the
+      // registry must know the session root before they gate any touched root.
+      // Fail-closed until this lands — refusals are recorded, nothing initializes.
+      await sessionWorkspaceOf(box.state).catch(() => undefined);
+      void touchResolvedWorkspace(resolution.workspace).catch(() => undefined);
+    }
+    return resolution;
+  };
+
+  async function touchResolvedWorkspace(workspace: WorkspaceIdentity): Promise<void> {
+    const state = box.state;
+    if (state.released === true || state.config.providers.structural !== "codegraph") return;
+    if (state.features.search !== true && state.features.explore !== true) return;
+    const registry = keeperFor(state, keeperFactoryOptions);
+    if (registry.isAttached(workspace.root)) return;
+    const known = registry.snapshot().find((root) => root.root === workspace.root);
+    if (known?.status === "attaching" || known?.status === "degraded" || known?.status === "refused") return;
+    const sessionWorkspace = await sessionWorkspaceOf(state);
+    if (sessionWorkspace === undefined || box.state !== state) return;
+    if ((state as { released?: boolean }).released === true) return;
+    // Attach-only background touch: initialization belongs to the maintaining provider
+    // paths (explore/sync), which init-before-keep under the lease/store lock and then
+    // attach through the same registry. Here we only attach to an index that already
+    // exists — decided from the on-disk binding, with no CLI call and no marker mutation.
+    let initialized = false;
+    try {
+      const binding = await inspectCodegraphIndexBinding(workspace);
+      initialized = binding.status === "local" || binding.status === "managed";
+    } catch {
+      return;
+    }
+    const gate = evaluateCodegraphKeeperGate({ workspace, sessionWorkspace, initialized });
+    if (!gate.allowed) {
+      await registry.touch({ workspace, sessionWorkspace, initialized });
+      return;
+    }
+    if (!initialized) return;
+    // Release race guard: binding inspection awaited above, so recheck before touching;
+    // the sealed registry is the final guard even if release lands after this check.
+    if ((state as { released?: boolean }).released === true || box.state !== state) return;
+    await registry.touch({ workspace, sessionWorkspace, initialized: true });
+  }
+
+  /** The session workspace the keeper gate measures relation against; resolved once. */
+  async function sessionWorkspaceOf(state: SessionState): Promise<WorkspaceIdentity | undefined> {
+    if (state.keeperSessionWorkspace !== undefined) return state.keeperSessionWorkspace;
+    if (state.cwd === "") return undefined;
+    const resolution = await resolveWorkspaceFresh(state.cwd);
+    if (resolution.status !== "resolved") return undefined;
+    state.keeperSessionWorkspace = resolution.workspace;
+    // From now on this session's registry can prove relations fail-closed for every
+    // touched root, including providers constructed before this resolution landed.
+    keeperFor(state, keeperFactoryOptions).setSessionWorkspace(resolution.workspace);
+    return resolution.workspace;
+  }
+
+  /**
+   * The `rewrite` tool's one admission dependency (T2): the current active workspace, resolved
+   * fresh on every call through the same canonical resolver the other tools use. It fails
+   * closed — feature off, no live session, a host active-tool set that is unknown or does not
+   * name `rewrite`, or a call cwd that resolves to any workspace other than this session's all
+   * deny before a file is touched. Host project trust is not a condition here: Pi trust gates
+   * loading project-local settings and extensions, never tool access, and the feature flag
+   * (default on, tighten-only in project layers) is this package's own switch. Execute
+   * requires the active membership; registration deliberately does not, because a host can
+   * only list a tool after it exists. The captured session state is rechecked after the
+   * resolver returns (identity, feature, release and active membership), so a session that
+   * ends or reloads while resolution is in flight cannot authorize the call it captured. There
+   * is no `process.cwd()` fallback: the session cwd comes from the host's session context at
+   * `session_start`, and an idle or released session has none.
+   */
+  const rewriteTool = createRewriteTool({
+    activeWorkspace: async (cwd?: string) => {
+      const state = box.state;
+      const admitted = (): boolean => {
+        if (state.config.features.rewrite !== true) return false;
+        if (state.released === true) return false;
+        const active = readActiveTools(pi);
+        return active.status === "known" && active.tools.includes(REWRITE_TOOL_NAME);
+      };
+      if (!admitted()) return undefined;
+      const sessionCwd = state.cwd;
+      if (sessionCwd === "") return undefined;
+      const requestedCwd = cwd ?? sessionCwd;
+      try {
+        const [sessionResolution, requestedResolution] =
+          requestedCwd === sessionCwd
+            ? await Promise.all([resolveWorkspaceFresh(sessionCwd)])
+            : await Promise.all([resolveWorkspaceFresh(sessionCwd), resolveWorkspaceFresh(requestedCwd)]);
+        // The resolver awaited: a session that ended or reloaded replaced `box.state`, and its
+        // captured authority ends with it; re-reading the same state object rechecks the rest.
+        if (box.state !== state || !admitted()) return undefined;
+        if (sessionResolution.status !== "resolved") return undefined;
+        const requested = requestedResolution ?? sessionResolution;
+        if (requested.status !== "resolved") return undefined;
+        if (requested.workspace.root !== sessionResolution.workspace.root) return undefined;
+        if (requested.workspace.id !== sessionResolution.workspace.id) return undefined;
+        return requested.workspace;
+      } catch {
+        return undefined;
+      }
+    },
+    snapshots: readSnapshots,
+  });
   const workspaceCache = createWorkspaceResolutionCache({
-    resolve: resolveWorkspaceFresh,
+    resolve: resolveAndTouch,
     invalidated: () => mutations.take(),
   });
 
@@ -748,13 +959,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
+          snapshots: readSnapshots,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
           }),
           // The `symbol` selector takes the same authorization `explore` and `grep` take, without
           // explore's own arm or its index write: a read never pays a hidden index build.
-          authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
+          authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }, keeperFactoryOptions),
           // E02: the annotation arm, read live so a reloaded configuration is obeyed.
           augmentation: () => box.state.config.features.augmentation,
         }),
@@ -773,7 +986,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // The same authorization `explore` takes, without explore's own arm or its index write:
           // the structural block of a grep call belongs to grep's registration, and a familiar tool
           // never pays a hidden index build.
-          authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
+          authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }, keeperFactoryOptions),
         }),
         descriptionLoadout,
       ),
@@ -788,6 +1002,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       withDescriptionLoadout(
         createEditReplacementTool({
           autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
+          snapshots: readSnapshots,
         }),
         descriptionLoadout,
       ),
@@ -818,11 +1033,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let recallToolRegistered = false;
   let exploreToolRegistered = false;
   let searchToolRegistered = false;
+  let searchManyToolRegistered = false;
   let testEvidenceToolRegistered = false;
+  let rewriteToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
+  let verificationNudgeRegistered = false;
   let promptHookRegistered = false;
   let descriptionLoadoutRegistered = false;
+  let bashResult: BashResultRegistration | undefined;
   /** One lifecycle step at a time per box, so two starts can never interleave their stores. */
   let lifecycle: Promise<void> = Promise.resolve();
 
@@ -875,6 +1094,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // The newest prefetch decision of this session; the flag and prompt state `doctor` reports
     // come from the effective configuration, so a hook that never ran still explains itself.
     prefetch: () => box.state.prefetch,
+    // This session's touched-root keeper snapshot (attached/degraded/refused only).
+    codegraphKeeper: () => keeperSnapshotOf(box.state),
     // T4: whether the description seam can reach a request at all. `readToolInventory` is the same
     // read the mode adapter takes, and it answers the first half of the only question that decides
     // reachability: did the host's own tool selection admit a carrier? A registered tool it does not
@@ -910,12 +1131,23 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
 
   pi.on("session_compact", () => {
     deliveredFunctions.clearAll();
+    readSnapshots.clearAll();
+  });
+
+  // A pending rewrite plan belongs to the transcript position that issued it: navigating the
+  // tree abandons it, exactly like a session start or shutdown below.
+  pi.on("session_tree", () => {
+    rewriteTool.clearPendingPlan();
   });
 
   pi.on("session_start", (_event, ctx) =>
     serialized(async () => {
+      bashResult?.resetGuidance();
+      verificationNudge.reset();
       deliveredFunctions.clearAll();
-      releaseSession(box);
+      readSnapshots.clearAll();
+      rewriteTool.clearPendingPlan();
+      await releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
       workspaceCache.invalidate();
       try {
@@ -931,6 +1163,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         agentDir(),
         gateReport,
       );
+      // Freshness (T1): no keeper work at session start beyond what the first touched
+      // resolution attaches in the background (see resolveAndTouch); initialization
+      // stays with the maintaining provider paths, never a start-time CLI probe.
       if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
         // Read through the live box, so a store closed at shutdown answers `unavailable`.
         recallToolRegistered = registerRecallTool(pi, {
@@ -965,7 +1200,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       if (box.state.features.explore === true && !exploreToolRegistered) {
         exploreToolRegistered = registerExploreTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
-          authorization: () => explorePlan(box.state, pi),
+          authorization: () => explorePlan(box.state, pi, keeperFactoryOptions),
           telemetry: () => box.state.telemetry,
           // The selector is part of this tool's own registration, so it is decided here.
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
@@ -978,20 +1213,78 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         // `features.explore` opt-in above is unchanged.
         searchToolRegistered = registerSearchTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
-          resolveWorkspaceFresh,
+          resolveWorkspaceFresh: resolveAndTouch,
           delivered: deliveredFunctions,
           isNestedCall: (id) => nestedToolCallIds.has(id),
-          authorization: () => searchPlan(box.state, pi),
+          authorization: () => searchPlan(box.state, pi, keeperFactoryOptions),
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
+      }
+      {
+        // The Codemode-only typed companion (typed-search-many T1): advertised only while
+        // direct `search` is itself active in the host selection (known set containing it)
+        // and its arm is on, with the same deps as `search`; `registerSearchManyTool` also
+        // fails closed when the host inventory carries no `exposure` field. When `search`
+        // later leaves the active set (or the arm turns off on reload), an already-registered
+        // companion is withdrawn by re-registering it `hidden`; re-enabling re-registers the
+        // codemode definition. Tools cannot unregister, and the host registry keys by name.
+        const activeTools = readActiveTools(pi);
+        const advertiseSearchMany =
+          box.state.config.features.search === true &&
+          activeTools.status === "known" &&
+          activeTools.tools.includes(SEARCH_TOOL_NAME);
+        const searchManyDeps = {
+          resolveWorkspace: (cwd: string) => workspaceCache.resolve(cwd),
+          resolveWorkspaceFresh: resolveAndTouch,
+          delivered: deliveredFunctions,
+          isNestedCall: (id: string) => nestedToolCallIds.has(id),
+          authorization: () => searchPlan(box.state, pi, keeperFactoryOptions),
+          telemetry: () => box.state.telemetry,
+          knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
+          defaultContent: box.state.config.explore.defaultContent,
+        };
+        if (advertiseSearchMany) {
+          if (!searchManyToolRegistered) {
+            searchManyToolRegistered = registerSearchManyTool(pi, searchManyDeps).registered;
+          }
+        } else if (searchManyToolRegistered) {
+          withdrawSearchManyTool(pi, searchManyDeps);
+          searchManyToolRegistered = false;
+        }
+      }
+      if (
+        box.state.config.features.rewrite === true &&
+        readActiveTools(pi).status === "known" &&
+        !rewriteToolRegistered
+      ) {
+        // T2: registration follows the feature flag (`features.rewrite`, on by default) behind
+        // a host that reports its active tools; every execute re-checks the flag, the active
+        // membership and the live session through the handle's `activeWorkspace`, so a reload
+        // that turns the flag off (or a host that stops reporting, or stops listing `rewrite`)
+        // denies the already-registered tool without unregistering it.
+        pi.registerTool(rewriteTool.definition as never);
+        rewriteToolRegistered = true;
       }
       // T4: `bash`, `find` and `ls` get one line each, carried by a tool of this package because a
       // loadout hook only runs for a declared tool. The arm is `features.augmentation`, read live:
       // with it off nothing registers and every declaration stays the host's own. In replacement
       // mode an owned tool already carries the hook (`withDescriptionLoadout`), so this fallback
       // carrier exists only for the session that owns nothing.
+      // The Bash annotation's turn reset belongs to the augmentation arm too: enabled lazily
+      // here, once, so factory load and an augmentation-off session register no handler.
+      if (box.state.config.features.augmentation === true) {
+        bashResult?.enableTurnReset();
+      }
+      // T2: the verification nudge belongs to the same arm and the same lazy moment: one
+      // registration here, after session start, and none at factory load or with the arm off.
+      // The handlers read the flag live, so a reload that turns the arm off leaves them inert.
+      if (box.state.config.features.augmentation === true && !verificationNudgeRegistered) {
+        verificationNudgeRegistered = registerVerificationNudgeHook(pi, verificationNudge, () =>
+          box.state.config.features.augmentation === true,
+        ).registered;
+      }
       if (box.state.config.features.augmentation === true && !descriptionLoadoutRegistered && loadoutCarriers.length === 0) {
         descriptionLoadoutRegistered = registerToolDescriptionLoadout(pi, {
           enabled: () => box.state.config.features.augmentation,
@@ -1014,11 +1307,17 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }),
   );
 
-  pi.on("session_shutdown", () => serialized(async () => releaseSession(box)));
+  pi.on("session_shutdown", () =>
+    serialized(async () => {
+      readSnapshots.clearAll();
+      rewriteTool.clearPendingPlan();
+      await releaseSession(box);
+    }),
+  );
 
   // An observer, not a rewriter: it records the pending invalidation and never changes a result.
-  registerMutationResultHook(pi, mutations);
-  registerBashResultHook(pi, {
+  registerMutationResultHook(pi, mutations, { snapshots: readSnapshots });
+  bashResult = registerBashResultHook(pi, {
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,
       recall: box.state.config.features.recall,
@@ -1034,7 +1333,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // T10: the annotation's one graph query takes the same authorization `grep` and `read` take, and
     // never explore's own index write: a `bash` call reads an index that already exists or reports
     // it missing, so the annotation can never pay a hidden build.
-    authorization: () => authorizationPlan(box.state, pi, { lazyIndex: false }),
+    authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }, keeperFactoryOptions),
     scope: () => ({
       workspaceId: box.state.store?.scope.workspaceId ?? "",
       sessionId: box.state.store?.scope.sessionId ?? "",

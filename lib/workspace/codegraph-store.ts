@@ -1150,6 +1150,21 @@ async function gcWorktreeState(
   return { state: "active", reason: "active" };
 }
 
+/**
+ * A managed dir whose official daemon is still alive holds live artifacts
+ * (daemon.pid/socket/db-wal through the symlink). GC must never remove it
+ * out from under the running daemon, whatever the metadata age says.
+ */
+async function managedDaemonLive(managedDir: string): Promise<boolean> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(managedDir, "daemon.pid"), "utf8"));
+    if (!isRecord(parsed) || typeof parsed["pid"] !== "number") return false;
+    return processAlive(parsed["pid"]) === "live";
+  } catch {
+    return false;
+  }
+}
+
 function lockCurrentlyFree(lockPath: string, now: number): Promise<boolean> {
   return inspectLock(lockPath, DEFAULT_LOCK_STALE_MS, now).then((inspection) => !inspection.held || inspection.stale);
 }
@@ -1337,6 +1352,10 @@ export async function garbageCollectCodegraphIndexes(
       }
       if (currentState.state !== "stale") {
         skip(currentState.reason);
+        continue;
+      }
+      if (await managedDaemonLive(managedDir)) {
+        skip("daemon-live");
         continue;
       }
       await rm(managedDir, { recursive: true, force: true });

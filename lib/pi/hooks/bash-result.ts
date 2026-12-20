@@ -40,7 +40,13 @@ import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { selectAdapter } from "../../output/adapters/index.ts";
 import { executionOutcome, shapeBashResult, type ShapeBashOutput } from "../../output/pipeline.ts";
 import { classifyScript, type ScriptClassification } from "../../shell/classification.ts";
+import { validatedToolList } from "../host/capabilities.ts";
 import type { ExplorePlan } from "../tools/explore.ts";
+import {
+  createGuidanceLatch,
+  rearmLatchForResultEvent,
+  type GuidanceLatch,
+} from "./guidance-latch.ts";
 import {
   createIncrementalResults,
   type IncrementalComparisonRequest,
@@ -141,6 +147,18 @@ export interface BashResultDeps {
    * it. Absent or denied, the block states the alternative and never a range.
    */
   authorization?: () => ExplorePlan;
+  /**
+   * The host's current active tool names, when the composition can report them. Absent or
+   * `undefined` means unknown: the annotation then keeps its existing naming (fail open on
+   * unknown state). A known list is a hard bound: no annotation names a tool outside it.
+   */
+  activeTools?: () => readonly string[] | undefined;
+  /**
+   * The one-shot guidance latch (T1). Absent, the registration creates its own; a failure-shaped
+   * caller may inject one to share the slice state. A latch is set only when an annotation is
+   * actually appended, and cleared only as `guidance-latch.ts` states.
+   */
+  guidanceLatch?: GuidanceLatch;
   /**
    * The conservative classifier, injected only so a fixture can count parses: the arm must not
    * classify a capture the output pipeline already classified, and never classifies one twice.
@@ -348,17 +366,105 @@ type BashDefinition =
     }
   | { readonly status: "skipped"; readonly detail: string };
 
-function alternativeOf(kind: LiteralKind): string {
-  switch (kind) {
-    case "search":
-      return BASH_SEARCH_ALTERNATIVE;
-    case "path-search":
-      return BASH_PATH_SEARCH_ALTERNATIVE;
-    case "read":
-      return BASH_READ_ALTERNATIVE;
-    case "ranged-read":
-      return BASH_RANGED_READ_ALTERNATIVE;
+/**
+ * The alternative sentence for a lane. With every named tool available — or the active set
+ * unknown (`available` undefined, the fail-open legacy path) — the published constants stand
+ * byte for byte. With a known set, clauses naming absent tools are dropped, and a lane with
+ * no available named tool falls back to a tool-agnostic sentence rather than naming a tool
+ * the session cannot call.
+ */
+function alternativeOf(kind: LiteralKind, available?: ReadonlySet<string>): string {
+  if (available === undefined) {
+    switch (kind) {
+      case "search":
+        return BASH_SEARCH_ALTERNATIVE;
+      case "path-search":
+        return BASH_PATH_SEARCH_ALTERNATIVE;
+      case "read":
+        return BASH_READ_ALTERNATIVE;
+      case "ranged-read":
+        return BASH_RANGED_READ_ALTERNATIVE;
+    }
   }
+  const has = (tool: string): boolean => available.has(tool);
+  switch (kind) {
+    case "search": {
+      const clauses: string[] = [];
+      if (has("grep")) {
+        clauses.push(
+          "the `grep` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
+            "definition, callers and tests",
+        );
+      } else if (has("search")) {
+        clauses.push(
+          "the `search` tool answers the same pattern and, for one identifier, reports each matched symbol's " +
+            "definition, callers and tests",
+        );
+      }
+      if (has("explore")) {
+        clauses.push("`explore` answers who calls it and what a change breaks");
+      }
+      return clauses.length === 0
+        ? "a structured search tool answers the same pattern with a definition, callers and tests for one identifier."
+        : `${clauses.join("; ")}.`;
+    }
+    case "path-search": {
+      const native = (["find", "ls"] as const).filter((tool) => has(tool));
+      const clauses: string[] = [];
+      if (native.length === 2) {
+        clauses.push("the native `find` and `ls` answer a path listing unchanged");
+      } else if (native.length === 1) {
+        clauses.push(`the native \`${native[0]}\` tool answers a path listing unchanged`);
+      }
+      if (has("explore")) {
+        clauses.push("`explore` answers which file defines or references a symbol");
+      }
+      return clauses.length === 0
+        ? "a structured path tool answers which files match a path listing."
+        : `${clauses.join(", and ")}.`;
+    }
+    case "read":
+      return has("read")
+        ? BASH_READ_ALTERNATIVE
+        : "a structured file reader returns the same bytes with selectors and several files in one call; no range is guessed here.";
+    case "ranged-read":
+      return has("read")
+        ? BASH_RANGED_READ_ALTERNATIVE
+        : "a structured file reader returns exactly that range with an offset and limit and the host's own " +
+            "notices, and resolves a whole definition by symbol when the name is known.";
+  }
+}
+
+/**
+ * The host's active tool set when an existing dependency reports it: the composition's
+ * `activeTools` first, else the authorization plan's validated tool list (in the composition
+ * root that list is copied from the host's active set). `undefined` means unknown, never an
+ * empty permission claim smuggled in as knowledge.
+ */
+function knownActiveTools(deps: BashResultDeps): ReadonlySet<string> | undefined {
+  try {
+    const declared = deps.activeTools?.();
+    if (declared !== undefined) {
+      const tools = validatedToolList(declared);
+      if (tools !== undefined) {
+        return new Set(tools);
+      }
+    }
+  } catch {
+    // A failed read is unknown, not a licence to name tools or to suppress them.
+  }
+  try {
+    const plan = deps.authorization?.();
+    if (plan?.status === "authorized") {
+      const tools = validatedToolList(plan.tools);
+      if (tools !== undefined) {
+        return new Set(tools);
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -372,9 +478,11 @@ export function bashLiteralAnnotation(input: {
   readonly commandWord?: string;
   readonly definition?: BashDefinition;
   readonly statement?: readonly string[];
+  /** The known active tool set; absent means unknown and the published alternatives stand. */
+  readonly availableTools?: ReadonlySet<string>;
 }): string | undefined {
   const subject = input.commandWord === undefined ? "Search" : `\`${input.commandWord}\``;
-  const lines = [`${subject}: ${alternativeOf(input.kind)}`];
+  const lines = [`${subject}: ${alternativeOf(input.kind, input.availableTools)}`];
   if (input.definition?.status === "answered") {
     lines.push(
       bashDefinitionLine({
@@ -385,7 +493,13 @@ export function bashLiteralAnnotation(input: {
       }),
     );
   } else if (input.definition !== undefined) {
-    lines.push(bashGraphSkippedLine(input.definition.detail));
+    // The skipped-provider line names `explore`; with a known set that lacks it, the claim
+    // stays but the absent tool is not named.
+    lines.push(
+      input.availableTools !== undefined && !input.availableTools.has("explore")
+        ? `the structural provider ${input.definition.detail}; no range was guessed.`
+        : bashGraphSkippedLine(input.definition.detail),
+    );
   }
   if (input.statement !== undefined) {
     lines.push(...input.statement);
@@ -492,23 +606,36 @@ function definitionOf(result: ExploreResult, symbol: string): BashDefinition {
   };
 }
 
+/** One annotation block and the lane it belongs to; a latched lane yields no block at all. */
+interface BashAnnotation {
+  readonly block: string | undefined;
+  readonly lane: LiteralKind | undefined;
+}
+
 /**
- * What the annotation arm says about one capture, or `undefined` when the capture is not a literal
- * search or read. The classifier is asked at most once, and not at all when the output pipeline
- * already classified the same bytes.
+ * What the annotation arm says about one capture. The classifier is asked at most once, and not at
+ * all when the output pipeline already classified the same bytes. A lane the guidance latch has
+ * already annotated in this task/session slice yields no block — checked before the one graph
+ * query is spent — and the caller sets the latch only once the block is actually appended.
  */
 async function bashAnnotation(input: {
   readonly deps: BashResultDeps;
   readonly toolCallId: string;
   readonly classify: () => ScriptClassification;
   readonly shape: ShapeBashOutput | undefined;
-}): Promise<string | undefined> {
+  readonly latch?: GuidanceLatch;
+}): Promise<BashAnnotation> {
   if (input.shape === undefined) {
     const classification = input.classify();
     const capture = literalCaptureOf(classification);
     if (capture === undefined) {
-      return undefined;
+      return { block: undefined, lane: undefined };
     }
+    if (input.latch?.isLatched(capture.kind) === true) {
+      return { block: undefined, lane: capture.kind };
+    }
+    const availableTools = knownActiveTools(input.deps);
+    const available = availableTools === undefined ? {} : { availableTools };
     const definition =
       capture.symbol === undefined ? undefined : await structuralDefinition(input.deps, input.toolCallId, capture.symbol);
     const statement = bashSearchObservation({
@@ -518,28 +645,41 @@ async function bashAnnotation(input: {
         ? {}
         : { commandWord: classification.words[0].replace(/^.*\//u, "") }),
     });
-    return bashLiteralAnnotation({
-      kind: capture.kind,
-      commandWord: capture.commandWord,
-      ...(definition === undefined ? {} : { definition }),
-      ...(statement === undefined ? {} : { statement: blockLines(statement) }),
-    });
+    return {
+      block: bashLiteralAnnotation({
+        kind: capture.kind,
+        commandWord: capture.commandWord,
+        ...(definition === undefined ? {} : { definition }),
+        ...(statement === undefined ? {} : { statement: blockLines(statement) }),
+        ...available,
+      }),
+      lane: capture.kind,
+    };
   }
   // The pipeline already classified the capture, so no command word and no pattern exist here and
   // the arm never parses the same bytes twice; a recognised search report is still named.
   if (input.shape.attribution.adapter !== "search") {
-    return undefined;
+    return { block: undefined, lane: undefined };
   }
+  if (input.latch?.isLatched("search") === true) {
+    return { block: undefined, lane: "search" };
+  }
+  const availableTools = knownActiveTools(input.deps);
+  const available = availableTools === undefined ? {} : { availableTools };
   const normalized = input.shape.normalized;
   const counts =
     normalized !== undefined && normalized.kind === "search"
       ? { matches: normalized.matches.length, files: normalized.fileCount }
       : undefined;
   const statement = bashSearchObservation({ simple: true, recognized: true, ...(counts ?? {}) });
-  return bashLiteralAnnotation({
-    kind: "search",
-    ...(statement === undefined ? {} : { statement: blockLines(statement) }),
-  });
+  return {
+    block: bashLiteralAnnotation({
+      kind: "search",
+      ...(statement === undefined ? {} : { statement: blockLines(statement) }),
+      ...available,
+    }),
+    lane: "search",
+  };
 }
 
 /**
@@ -657,13 +797,20 @@ export async function processBashResult(
   deps: BashResultDeps | undefined,
   processed: Set<string>,
   incremental?: IncrementalResults,
+  latch?: GuidanceLatch,
 ): Promise<ToolResultEventResult | undefined> {
   if (deps === undefined) {
     return undefined;
   }
+  const guidance = latch ?? deps.guidanceLatch;
+  if (guidance !== undefined) {
+    // A successful direct result of a lane's own tool re-arms that lane. Every other result
+    // (failed, cancelled, nested, malformed, unrelated, and `bash` itself) clears nothing.
+    rearmLatchForResultEvent(guidance, event);
+  }
   const span = beginBashSpan(telemetryRecorder(deps), event);
   const session = incremental ?? deps.incremental;
-  const observed = await observeBashResult(event, deps, processed, span?.recording === true, session);
+  const observed = await observeBashResult(event, deps, processed, span?.recording === true, session, guidance);
   endBashSpan(span, observed);
   return observed.result;
 }
@@ -674,6 +821,7 @@ async function observeBashResult(
   processed: Set<string>,
   recording: boolean,
   incremental: IncrementalResults | undefined,
+  latch?: GuidanceLatch,
 ): Promise<ObservedBashResult> {
   try {
     const features = deps.features();
@@ -708,6 +856,7 @@ async function observeBashResult(
      */
     let classification: ScriptClassification | undefined;
     let observation: string | undefined;
+    let annotationLane: LiteralKind | undefined;
     let observed = false;
     const withAnnotation = async (text: string, shape: ShapeBashOutput | undefined): Promise<string> => {
       if (!augment || nested) {
@@ -715,14 +864,22 @@ async function observeBashResult(
       }
       if (!observed) {
         observed = true;
-        observation = await bashAnnotation({
+        const annotation = await bashAnnotation({
           deps,
           toolCallId,
           classify: () => (classification ??= (deps.classify ?? classifyScript)(facts.command)),
           shape,
+          ...(latch === undefined ? {} : { latch }),
         });
+        observation = annotation.block;
+        annotationLane = annotation.lane;
       }
-      return appendAnnotation(text, observation);
+      const appended = appendAnnotation(text, observation);
+      if (appended !== text && observation !== undefined && annotationLane !== undefined) {
+        // The latch is set only here: a block was computed for a lane and is actually appended.
+        latch?.acquire(annotationLane);
+      }
+      return appended;
     };
     const shapeFor = (recallId?: string): ShapeBashOutput =>
       shapeBashResult({
@@ -968,6 +1125,14 @@ const MAX_TRACKED_CALLS = 1_000;
 export interface BashResultRegistration {
   /** Kept for `doctor`: how many results the hook has processed this session. */
   processed(): number;
+  /** Clears every guidance lane. Called by the composition's own `session_start` handler. */
+  resetGuidance(): void;
+  /**
+   * Lazily registers the one `before_agent_start` turn-reset handler, only when the
+   * composition enables the augmentation arm. Registration itself adds no reset handler:
+   * factory load stays hook-neutral for this arm, and a second call registers nothing.
+   */
+  enableTurnReset(): { registered: boolean };
 }
 
 /** Registers the `tool_result` handler. Registers a handler only; no I/O here. */
@@ -976,6 +1141,11 @@ export function registerBashResultHook(
   deps: BashResultDeps,
 ): BashResultRegistration {
   const processed = new Set<string>();
+  // One guidance latch per registration. A successful direct result of a lane's own tool
+  // re-arms that lane (handled in `processBashResult`); the turn/session resets are exposed
+  // on the handle instead of registered here, so loading the hook adds no lifecycle handler.
+  const guidance = deps.guidanceLatch ?? createGuidanceLatch();
+  let turnResetRegistered = false;
   // One record per registration, so the session's own renders are the only baseline it compares.
   const incremental =
     deps.incremental ??
@@ -994,7 +1164,30 @@ export function registerBashResultHook(
         processed.add(id);
       }
     }
-    return processBashResult(event, deps, processed, incremental);
+    return processBashResult(event, deps, processed, incremental, guidance);
   });
-  return { processed: () => processed.size };
+  return {
+    processed: () => processed.size,
+    resetGuidance: () => {
+      guidance.reset();
+    },
+    enableTurnReset: () => {
+      if (turnResetRegistered) {
+        return { registered: false };
+      }
+      turnResetRegistered = true;
+      pi.on("before_agent_start", (event: unknown) => {
+        void event;
+        try {
+          if (deps.features().augmentation === true) {
+            guidance.reset();
+          }
+        } catch {
+          // A failed feature read resets nothing; the result stream is unaffected.
+        }
+        return undefined;
+      });
+      return { registered: true };
+    },
+  };
 }

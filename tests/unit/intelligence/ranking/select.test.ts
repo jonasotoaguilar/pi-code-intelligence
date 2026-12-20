@@ -143,6 +143,43 @@ describe("grouping, primary reservation and dedup", () => {
     assert.ok(selection.groups.some((group) => group.group === "reference"));
   });
 
+  test("a tests request places test candidates after primary definitions and ahead of other context", () => {
+    const primary = candidate({ id: "primary", relativePath: "src/session.ts", rank: 0 });
+    const tests = candidate({ id: "test", relativePath: "tests/session.test.ts", symbol: "refreshSession", rank: 1 });
+    const caller = candidate({
+      id: "caller",
+      relativePath: "src/middleware.ts",
+      kind: "relation",
+      relation: "calls",
+      direction: "callers",
+      symbol: "requireSession",
+      relatedSymbol: "refreshSession",
+    });
+    const dependency = candidate({
+      id: "dependency",
+      relativePath: "src/tokens.ts",
+      kind: "relation",
+      relation: "calls",
+      direction: "callees",
+      symbol: "issueToken",
+      relatedSymbol: "refreshSession",
+    });
+    const hits = [caller, dependency, tests, primary];
+
+    const ordinary = selectGroups(hits, { terms: TERMS });
+    assert.deepEqual(ordinary.groups.map((group) => group.group), ["primary", "caller", "dependency", "test"]);
+    const requested = selectGroups(hits, { terms: TERMS, testsFirst: true });
+    assert.deepEqual(requested.groups.map((group) => group.group), ["primary", "test", "caller", "dependency"]);
+    assert.deepEqual(
+      requested.groups.find((group) => group.group === "test")?.items.map((item) => item.id),
+      ["test"],
+    );
+    assert.deepEqual(
+      requested.groups.find((group) => group.group === "primary")?.items.map((item) => item.id),
+      ["primary"],
+    );
+  });
+
   test("relations become caller and dependency groups with both ends named", () => {
     const caller = candidate({
       id: "caller",
