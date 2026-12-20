@@ -246,8 +246,8 @@ describe("one alternative workflow across exploration, implementation and verifi
     // Exploration: the glob lists every candidate, including the unrelated file (the control
     // that makes the bounded read's exclusion observable rather than vacuous).
     const glob = resultOf(run, "probe-glob");
-    assert.equal(glob?.isError, false);
     const globText = text(glob);
+    assert.equal(glob?.isError, false, `search glob probe failed: ${globText}`);
     assert.match(globText, /^\[search: mode=path\b/m, `the glob did not route to path search: ${globText}`);
     for (const path of [ALPHA, BETA, UNRELATED]) {
       assert.ok(globText.includes(path), `the glob did not list ${path}: ${globText}`);
