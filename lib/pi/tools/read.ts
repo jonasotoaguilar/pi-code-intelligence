@@ -111,8 +111,8 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
   "Lines already shown in full count as read; read only missing ranges. " +
-    "Outline: `read({path:\"big.ts\",outline:true})`, then one `read({reads:[{path,symbol:\"f\"},{path,offset:10,limit:20}]})` " +
-    "reads several symbols/ranges (max 10 items / 51200 bytes). Range: `read({path,offset:10,limit:20})`; " +
+    "Outline: `read({path:\"big.ts\",outline:true})`, `read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})` " +
+    "reads ranges graph-free (max 10 items / 51200 bytes); `symbol` needs the structural graph. Range: `read({path,offset:10,limit:20})`; " +
     "selectors `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item. " +
     "A truncated plain read may add an automatic tail-outline footer.",
 ];
@@ -162,6 +162,13 @@ export function readOutlineOverCapMessage(path: string): string {
 
 export function readOutlineInvalidUtf8Message(path: string): string {
   return `read: outline for ${path} was refused: the captured bytes are not valid UTF-8.`;
+}
+
+export function readOutlineGrammarUnavailableMessage(path: string): string {
+  return (
+    `read: outline for ${path} was refused: grammar unavailable (grammar-unavailable: the optional parser ` +
+    "grammar/backend for this extension could not be loaded); use a plain read with offset/limit or search for the identifier."
+  );
 }
 
 export function readOutlineParserFailureMessage(path: string): string {
@@ -1516,11 +1523,14 @@ export function createReadReplacementTool(
     if (capture.overCap) {
       throw new Error(readOutlineOverCapMessage(path));
     }
-    const built = await buildExplicitReadOutline({
-      path,
-      bytes: capturedBytes(capture),
-      complete: capture.complete,
-    });
+    const built = await buildExplicitReadOutline(
+      {
+        path,
+        bytes: capturedBytes(capture),
+        complete: capture.complete,
+      },
+      { signal },
+    );
     switch (built.status) {
       case "ok":
         return {
@@ -1541,6 +1551,8 @@ export function createReadReplacementTool(
         throw new Error(readOutlineInvalidUtf8Message(path));
       case "parser-failure":
         throw new Error(readOutlineParserFailureMessage(path));
+      case "grammar-unavailable":
+        throw new Error(readOutlineGrammarUnavailableMessage(path));
       case "incomplete":
         throw new Error(readOutlineIncompleteMessage(path));
     }

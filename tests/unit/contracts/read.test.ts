@@ -221,6 +221,8 @@ describe("read contract", () => {
       'read: "outline" cannot be combined with "<field>"; outline lists a whole file\'s symbols without reading its contents.',
       "read: outline for <path> was refused: the captured bytes are not valid UTF-8.",
       "read: outline for <path> was refused: parser failure (the file does not parse under its registered grammar).",
+      "read: outline for <path> was refused: grammar unavailable (grammar-unavailable: the optional parser grammar/backend for this extension could not be loaded); use a plain read with offset/limit or search for the identifier.",
+      "Operation aborted",
     ]) {
       assert.ok(section.includes(message), `the contract quotes the outline refusal: ${message}`);
     }

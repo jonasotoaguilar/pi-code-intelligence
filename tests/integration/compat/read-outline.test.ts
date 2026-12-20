@@ -42,6 +42,11 @@ const PLAN: CompatProbePlan = {
         { tool: "codemode", args: { code: NESTED_SCRIPT }, callId: "outline-nested" },
       ],
     },
+    // One call per step, like the schema-forms case: a validation refusal is synthesized by
+    // the host before dispatch, so it produces no tool events of its own to assert on.
+    { calls: [{ tool: "read", args: { reads: [] }, callId: "outline-empty-reads" }] },
+    { calls: [{ tool: "read", args: { path: BIG, outline: true, reads: [] }, callId: "outline-empty-mixed" }] },
+    { calls: [{ tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-after" }] },
   ],
   finalText: "read outline complete",
 };
@@ -141,6 +146,24 @@ describe("on the real host a truncated direct read gains the outline, batch and 
 
     const batch = text(resultOf(run, "probe-outline-batch"));
     assert.equal(batch.includes("[read outline:"), false, "a batch item gained an outline footer");
+
+    // Legacy schema behavior, preserved exactly: `reads` keeps `minItems: 1`, so on the real
+    // host an empty list fails host validation before dispatch — alone, and beside
+    // `outline: true` alike. The handler's named refusals are what a direct call reaches
+    // (pinned in the unit suite); on the host the empty list never dispatches at all: no
+    // `tool_call` and no `tool_result` record exists for either id, while the provider turns
+    // carrying them were served (4 steps + final) and later calls still execute.
+    for (const callId of ["probe-outline-empty-reads", "probe-outline-empty-mixed"]) {
+      const dispatched = run.records.some((record) => record.event === "tool_call" && record.toolCallId === callId);
+      assert.equal(dispatched, false, `${callId} never dispatched: minItems refused it pre-dispatch`);
+      assert.equal(resultOf(run, callId), undefined, `${callId} produced no handler result`);
+    }
+    assert.deepEqual(
+      run.records.filter((record) => record.event === "provider_request").map((record) => record.requestIndex),
+      [1, 2, 3, 4, 5],
+      "every step, including the two refused empty lists, was served",
+    );
+    assert.ok(text(resultOf(run, "probe-outline-after")).includes("[read 1/1: src/big.ts]"), "calls after the refused empty lists still execute");
 
     const nested = text(resultOf(run, "probe-outline-nested"));
     assert.match(nested, /Script completed/, `the codemode script did not complete: ${nested.slice(0, 400)}`);

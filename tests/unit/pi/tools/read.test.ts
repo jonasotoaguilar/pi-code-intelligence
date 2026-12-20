@@ -276,7 +276,23 @@ describe("the plain read is the host's own contract", () => {
     const tool = harness();
     const ours = tool.parameters as never;
     assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt" }] }), true);
-    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails validation");
+    // Legacy behavior preserved: the declared schema keeps `minItems: 1`, so on the real host an
+    // empty batch (alone or beside outline) fails host validation before dispatch, exactly as
+    // the baseline did. The handler still refuses both shapes by name when called directly
+    // (unit calls bypass host validation): empty alone is the empty-reads refusal, and an
+    // empty list beside `outline: true` is the named outline/reads conflict, before any read.
+    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails schema validation (legacy minItems: 1)");
+    assert.equal(
+      Value.Check(ours, { path: "sample.txt", outline: true, reads: [] }),
+      false,
+      "outline beside an empty reads list also fails pre-dispatch on the host",
+    );
+    const readsProperty = tool.parameters.properties?.["reads"] as Record<string, unknown>;
+    assert.equal(readsProperty["minItems"], 1, "the reads schema keeps minItems: 1");
+    assert.equal(await rejection(tool, { reads: [] }), 'read: "reads" is empty; name at least one file to read.');
+    const outlineReads = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), outlineReads);
+    assert.equal(await rejection(tool, { path: "missing.ts", outline: true, reads: [] }), outlineReads, "conflict precedes file access");
     // The item schema is compact and the handler owns item validation: malformed items reach it.
     assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt", section: 7 }] }), true);
     assert.equal(Value.Check(ours, { reads: ["not an object"] }), true);
@@ -313,8 +329,9 @@ describe("the plain read is the host's own contract", () => {
     for (const example of [
       "`read({path,offset:10,limit:20})`",
       '`read({path:"big.ts",outline:true})`',
-      '`read({reads:[{path,symbol:"f"},{path,offset:10,limit:20}]})`',
-      "reads several symbols/ranges",
+      '`read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})`',
+      "reads ranges graph-free",
+      "`symbol` needs the structural graph",
       "max 10 items / 51200 bytes",
       "`section` (heading)",
       "`key` (JSON Pointer)",

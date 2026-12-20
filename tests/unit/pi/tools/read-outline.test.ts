@@ -16,12 +16,16 @@ import {
 } from "../../../../lib/context/delivered-functions.ts";
 import {
   createReadReplacementTool,
+  readOutlineGrammarUnavailableMessage,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
 import { createReadSnapshots, READ_SNAPSHOT_MAX_BYTES, type ReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import {
+  buildExplicitReadOutline,
   buildReadOutlineFooter,
   capturedBytes,
+  extractSymbols,
+  extractSymbolsDetailed,
   createReadCapture,
   langForReadPath,
   READ_OUTLINE_MARKER,
@@ -1480,6 +1484,249 @@ describe("explicit outline formatting caps and dedup (shared helper)", () => {
   });
 });
 
+describe("verifier blockers: empty or comment-only valid trees list no symbols", () => {
+  const emptyCases: ReadonlyArray<readonly [string, string]> = [
+    ["empty.py", ""],
+    ["empty.rs", ""],
+    ["empty.go", ""],
+    ["empty.lua", ""],
+    ["empty.yaml", ""],
+    ["empty.json", ""],
+    ["blank.py", "  \n\n"],
+    ["blank.rs", "   \n"],
+    ["comment.py", "# only a comment\n"],
+    ["comment.rs", "// only a comment\n"],
+    ["comment.lua", "-- only a comment\n"],
+    ["comment.yaml", "# only a comment\n"],
+  ];
+
+  test("the direct helper returns an ok (no symbols) listing for empty/blank/comment-only files", async () => {
+    for (const [path, source] of emptyCases) {
+      const result = await buildExplicitReadOutline({ path, bytes: Buffer.from(source, "utf8"), complete: true });
+      assert.deepEqual(
+        result,
+        { status: "ok", text: `[read outline: ${path}]\n(no symbols)`, symbols: [], omitted: 0 },
+        path,
+      );
+    }
+  });
+
+  test("the read tool returns the (no symbols) listing in text, details and structuredContent", async () => {
+    write("empty.py", "");
+    const result = await call(harness(), { path: "empty.py", outline: true });
+    const text = textOf(result);
+    assert.equal(text, "[read outline: empty.py]\n(no symbols)");
+    assert.equal(result["structuredContent"], text);
+    assert.deepEqual(result["details"], { selector: "outline", path: "empty.py", symbols: [], omitted: 0 });
+    write("blank.py", "  \n\n");
+    assert.equal(textOf(await call(harness(), { path: "blank.py", outline: true })), "[read outline: blank.py]\n(no symbols)");
+    write("comment.py", "# only a comment\n");
+    assert.equal(textOf(await call(harness(), { path: "comment.py", outline: true })), "[read outline: comment.py]\n(no symbols)");
+  });
+
+  test("a missing grammar/backend is grammar-unavailable for valid source, distinct from parser failure", async () => {
+    const missingGrammar = {
+      parse: (): never => {
+        throw new Error("grammar not registered");
+      },
+      pattern: (): never => {
+        throw new Error("grammar not registered");
+      },
+      ensureLanguage: async (): Promise<boolean> => false,
+    } as never;
+    const validPython = Buffer.from("def alpha():\n    pass\n", "utf8");
+    assert.deepEqual(
+      await buildExplicitReadOutline({ path: "valid.py", bytes: validPython, complete: true }, { backend: missingGrammar }),
+      { status: "grammar-unavailable" },
+      "valid Python with an unavailable grammar must not be diagnosed as a parse failure",
+    );
+    assert.deepEqual(
+      await buildExplicitReadOutline({ path: "valid.py", bytes: validPython, complete: true }, { backend: null }),
+      { status: "grammar-unavailable" },
+      "a missing native backend is backend-unavailable, not a parse failure",
+    );
+    assert.deepEqual(await extractSymbolsDetailed("python", "def alpha():\n    pass\n", missingGrammar), {
+      status: "grammar-unavailable",
+    });
+    assert.equal(
+      readOutlineGrammarUnavailableMessage("valid.py"),
+      "read: outline for valid.py was refused: grammar unavailable (grammar-unavailable: the optional parser " +
+        "grammar/backend for this extension could not be loaded); use a plain read with offset/limit or search for the identifier.",
+    );
+    // The same valid source parses when the grammar is present, and real malformed source still fails as a parse.
+    assert.equal(((await buildExplicitReadOutline({ path: "valid.py", bytes: validPython, complete: true })) as { status: string }).status, "ok");
+    assert.deepEqual(
+      await buildExplicitReadOutline({ path: "broken.py", bytes: Buffer.from("def broken(:\n    pass\n", "utf8"), complete: true }),
+      { status: "parser-failure" },
+    );
+    assert.deepEqual(await extractSymbolsDetailed("python", "def broken(:\n    pass\n"), { status: "parser-failure" });
+  });
+
+  test("an abort raised while the grammar resolves cancels instead of returning a listing", async () => {
+    const controller = new AbortController();
+    const slowGrammar = {
+      parse: (): never => {
+        throw new Error("unreachable: the abort must land first");
+      },
+      pattern: (): never => {
+        throw new Error("unreachable: the abort must land first");
+      },
+      ensureLanguage: async (): Promise<boolean> => {
+        controller.abort();
+        return true;
+      },
+    } as never;
+    await assert.rejects(
+      async () =>
+        await buildExplicitReadOutline(
+          { path: "valid.py", bytes: Buffer.from("def alpha():\n    pass\n", "utf8"), complete: true },
+          { backend: slowGrammar, signal: controller.signal },
+        ),
+      /Operation aborted/,
+    );
+    // A signal aborted before the call rejects the same way, before any grammar work.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      async () =>
+        await buildExplicitReadOutline(
+          { path: "valid.py", bytes: Buffer.from("def alpha():\n    pass\n", "utf8"), complete: true },
+          { signal: preAborted.signal },
+        ),
+      /Operation aborted/,
+    );
+  });
+
+  test("a real malformed parse is still a parser failure, not an empty listing", async () => {
+    const broken = await buildExplicitReadOutline({
+      path: "broken.py",
+      bytes: Buffer.from("def broken(:\n    pass\n", "utf8"),
+      complete: true,
+    });
+    assert.deepEqual(broken, { status: "parser-failure" });
+    const truncatedJson = await buildExplicitReadOutline({
+      path: "broken.json",
+      bytes: Buffer.from("{\n", "utf8"),
+      complete: true,
+    });
+    assert.deepEqual(truncatedJson, { status: "parser-failure" });
+    // A nonempty Python file still lists its symbols beside the empty cases.
+    const live = await extractSymbols("python", "def alpha():\n    pass\n");
+    assert.deepEqual(live?.map((symbol) => symbol.name), ["alpha"]);
+  });
+});
+
+describe("verifier blockers: signatures never carry nested executable bodies", () => {
+  async function signatureOf(language: Parameters<typeof extractSymbols>[0], source: string, name: string): Promise<string> {
+    const symbols = await extractSymbols(language, source);
+    assert.ok(symbols !== undefined, `${language}: parse refused for ${source}`);
+    const symbol = symbols.find((entry) => entry.name === name);
+    assert.ok(symbol !== undefined, `${language}: ${name} missing from ${JSON.stringify(symbols)}`);
+    return symbol.signature;
+  }
+
+  test("a TS default arrow-function body never reaches the signature, helper or tool output", async () => {
+    const source = 'function f(x = () => { return "BODY_IN_DEFAULT"; }) { return 1; }\n';
+    assert.equal(await signatureOf("TypeScript", source, "f"), "(x = () => {\u2026})");
+    write("leak.ts", source);
+    const result = await call(harness(), { path: "leak.ts", outline: true });
+    const text = textOf(result);
+    assert.ok(text.includes("- 1-1 function f(x = () => {\u2026})"), text);
+    assert.equal(text.includes("BODY_IN_DEFAULT"), false, "body leaked into outline text");
+    assert.equal(JSON.stringify(result["details"]).includes("BODY_IN_DEFAULT"), false, "body leaked into details");
+    assert.equal(String(result["structuredContent"]).includes("BODY_IN_DEFAULT"), false, "body leaked into structuredContent");
+  });
+
+  test("TS defaults: expression bodies, callbacks, objects, methods and class methods are body-free", async () => {
+    const cases: ReadonlyArray<readonly [string, string, string]> = [
+      ['function f(x = () => "BODY_EXPR") {}\n', "f", "(x = () => \u2026)"],
+      ['function f(x = register(() => "BODY_CALL")) {}\n', "f", "(x = register(() => \u2026))"],
+      ['function f(opts = { cb: () => "BODY_OBJ" }) {}\n', "f", "(opts = { cb: () => \u2026 })"],
+      ['function f(opts = { m() { return "BODY_OBJ_METHOD"; } }) {}\n', "f", "(opts = { m() {\u2026} })"],
+      ['const h = (x = () => "BODY_ARROW_DEF") => x;\n', "h", "(x = () => \u2026)"],
+    ];
+    for (const [source, name, expected] of cases) {
+      assert.equal(await signatureOf("TypeScript", source, name), expected, source);
+    }
+    assert.equal(
+      await signatureOf("TypeScript", 'class C { m(x = () => { return "BODY_METHOD"; }) { return x; } }\n', "m"),
+      "(x = () => {\u2026})",
+    );
+    const classSig = await signatureOf("TypeScript", 'function f(x = class { m() { return "BODY_CLASS"; } }) {}\n', "f");
+    assert.ok(classSig.includes("class"), classSig);
+    assert.equal(classSig.includes("BODY_CLASS"), false, classSig);
+    const nested = await signatureOf("TypeScript", 'function f(x = () => () => "BODY_NESTED") {}\n', "f");
+    assert.equal(nested.includes("BODY_NESTED"), false, nested);
+  });
+
+  test("meaningful TS signature detail is retained: simple defaults and callback types", async () => {
+    const signature = await signatureOf(
+      "TypeScript",
+      'function g(a = 1, b = "keep_str", cb: (x: number) => number = (y) => y + 1) { return a; }\n',
+      "g",
+    );
+    assert.equal(signature, '(a = 1, b = "keep_str", cb: (x: number) => number = (y) => \u2026)');
+  });
+
+  test("Python lambda defaults are body-free while simple defaults survive", async () => {
+    assert.equal(await signatureOf("python", "def f(cb=lambda: 'BODY_PY'):\n    pass\n", "f"), "(cb=lambda: \u2026)");
+    assert.equal(await signatureOf("python", "def g(a=1, b='keep'):\n    pass\n", "g"), "(a=1, b='keep')");
+    assert.equal(
+      await signatureOf("python", "class C:\n    def m(self, cb=lambda: 'BODY_PY_M'):\n        pass\n", "m"),
+      "(self, cb=lambda: \u2026)",
+    );
+    assert.equal(
+      await signatureOf("python", "lam = lambda cb=lambda: 'BODY_PY_LAM': cb()\n", "lam"),
+      "(cb=lambda: \u2026)",
+    );
+  });
+
+  test("other grammars: callback/lambda defaults are body-free, callback types are retained", async () => {
+    const ruby = await signatureOf("ruby", "def f(cb = ->(q) { 'BODY_RB' })\n  nil\nend\n", "f");
+    assert.ok(ruby.includes("->(q) {\u2026}"), ruby);
+    assert.equal(ruby.includes("BODY_RB"), false, ruby);
+    const rubyCall = await signatureOf("ruby", "def f(cb = lambda { 'BODY_RB2' })\n  nil\nend\n", "f");
+    assert.ok(rubyCall.includes("lambda {\u2026}"), rubyCall);
+    assert.equal(rubyCall.includes("BODY_RB2"), false, rubyCall);
+    assert.equal(
+      await signatureOf("cpp", "int g(int x = []{ return 42; }()) { return x; }\n", "g"),
+      "(int x = []{\u2026}())",
+    );
+    const csharp = await signatureOf(
+      "csharp",
+      "class C { void M(System.Func<int> f = () => 42) { } }\n",
+      "M",
+    );
+    assert.ok(csharp.includes("() => \u2026"), csharp);
+    assert.equal(csharp.includes("42"), false, csharp);
+    // Callback/function types carry no executable body and stay exact.
+    assert.equal(
+      await signatureOf("rust", "pub fn f(cb: impl Fn(i32) -> i32) -> i32 { cb(1) }\n", "f"),
+      "(cb: impl Fn(i32) -> i32) -> i32",
+    );
+    assert.equal(
+      await signatureOf("rust", "pub fn g(f: fn(i32) -> i32) {}\n", "g"),
+      "(f: fn(i32) -> i32)",
+    );
+    assert.equal(
+      await signatureOf("go", "package p\nfunc F(cb func(int) int) int { return cb(1) }\n", "F"),
+      "(cb func(int) int) int",
+    );
+    assert.equal(
+      await signatureOf("java", "class C { int m(java.util.function.Supplier<Integer> s) { return 1; } }\n", "m"),
+      "(java.util.function.Supplier<Integer> s)",
+    );
+    assert.equal(
+      await signatureOf("c", "int f(int (*cb)(int)) { return cb(1); }\n", "f"),
+      "(int (*cb)(int))",
+    );
+    assert.equal(
+      await signatureOf("lua", "local function f(cb) return cb() end\n", "f"),
+      "(cb)",
+    );
+  });
+});
+
 describe("one reads batch reads several symbols or ranges of the same file", () => {
   const MULTI_SOURCE = [
     "export function alphaFn(): number {",
@@ -1543,6 +1790,45 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
     const details = result["details"] as { items: Array<Record<string, unknown>>; omitted: number };
     assert.deepEqual(details.items.map((item) => item["status"]), ["read", "read"]);
     assert.equal(details.omitted, 0);
+  });
+
+  test("the outline-first workflow needs no structural provider; symbol items name the missing provider", async () => {
+    // No authorization is composed here, so no structural provider exists: outline-derived
+    // offset/limit ranges must still work, in one reads call, with no graph involved.
+    const outlined = await call(harness(), { path: "multi.ts", outline: true });
+    const outlineText = textOf(outlined);
+    assert.ok(outlineText.includes("- 1-3 function alphaFn(): number"), outlineText);
+    assert.ok(outlineText.includes("- 5-7 function betaFn(): number"), outlineText);
+    const ranged = await call(harness(), {
+      reads: [
+        { path: "multi.ts", offset: 1, limit: 3 },
+        { path: "multi.ts", offset: 5, limit: 3 },
+      ],
+    });
+    assert.ok(textOf(ranged).includes("RANGE_ALPHA_BODY"), textOf(ranged));
+    assert.ok(textOf(ranged).includes("RANGE_BETA_BODY"), textOf(ranged));
+    assert.deepEqual(
+      (ranged["details"] as { items: Array<Record<string, unknown>> }).items.map((item) => item["status"]),
+      ["read", "read"],
+    );
+    // A mixed batch whose first item asks by symbol refuses that item by name (no provider composed),
+    // while the outline-derived range item beside it still reads.
+    const mixed = await call(harness(), {
+      reads: [
+        { path: "multi.ts", symbol: "alphaFn" },
+        { path: "multi.ts", offset: 5, limit: 3 },
+      ],
+    });
+    const mixedText = textOf(mixed);
+    const symbolError =
+      'read: symbol "alphaFn" cannot be resolved from multi.ts: no structural provider is composed; ' +
+      "use `read` with offset/limit or `search` for the identifier";
+    assert.ok(mixedText.includes(symbolError), mixedText);
+    assert.ok(mixedText.includes("RANGE_BETA_BODY"), mixedText);
+    const mixedDetails = mixed["details"] as { items: Array<Record<string, unknown>> };
+    assert.equal(mixedDetails.items[0]?.["status"], "error");
+    assert.equal(mixedDetails.items[0]?.["error"], symbolError);
+    assert.equal(mixedDetails.items[1]?.["status"], "read");
   });
 
   test("two {path,symbol} items of one file in one reads call both return their bodies", async () => {

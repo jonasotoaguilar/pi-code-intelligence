@@ -33,7 +33,7 @@
 import { open as fsOpen } from "node:fs/promises";
 
 import { astGrammarForPath, type AstGrammarId } from "./ast-languages.ts";
-import { ensureAstLanguage, loadDefaultAstGrepBackend } from "./rewrite-ast.ts";
+import { ensureAstLanguage, loadDefaultAstGrepBackend, type AstGrepBackend } from "./rewrite-ast.ts";
 
 /** Marker opening the footer, so delivered-text checks and readers can name the block. */
 export const READ_OUTLINE_MARKER = "[read outline:";
@@ -189,6 +189,93 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/gu, " ").trim();
 }
 
+/** Node kinds whose `body` field is executable code a signature must never quote. */
+const NESTED_FUNCTION_KINDS: ReadonlySet<string> = new Set([
+  "arrow_function",
+  "function_expression",
+  "generator_function",
+  "lambda",
+  "closure_expression",
+  "func_literal",
+  "lambda_expression",
+  "function_definition",
+  "function_declaration",
+  "method_definition",
+  "method",
+  "anonymous_function",
+  "anonymous_method",
+]);
+
+/** Block-like node kinds that are executable bodies wherever they appear inside a signature. */
+const NESTED_BODY_KINDS: ReadonlySet<string> = new Set([
+  "statement_block",
+  "block",
+  "compound_statement",
+  "block_body",
+  "body_statement",
+  "class_body",
+  "constructor_body",
+]);
+
+/**
+ * `node`'s exact text with every nested executable body replaced by a placeholder: a block body
+ * becomes `{\u2026}` and an expression body (an arrow/lambda returning a value) becomes `\u2026`.
+ * Parameter defaults are where such bodies hide in a signature (`x = () => { return \u2026; }`,
+ * `cb=lambda: \u2026`, `[] { return \u2026; }()`); the declaration's own structure — names, types,
+ * simple defaults, callback types — is kept byte for byte. Ranges are JS string indices (the
+ * backend's documented unit), and the outermost replacement wins where bodies nest.
+ */
+function sanitizedNodeText(node: AstNodeLike): string {
+  const full = node.text();
+  const base = node.range().start.index;
+  const replacements: { readonly start: number; readonly end: number; readonly text: string }[] = [];
+  const placeholderFor = (body: AstNodeLike): string => (body.text().trimStart().startsWith("{") ? "{\u2026}" : "\u2026");
+  const stack: AstNodeLike[] = [...node.children()];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) {
+      break;
+    }
+    if (NESTED_FUNCTION_KINDS.has(current.kind())) {
+      const body = current.field("body");
+      if (body !== undefined && body !== null) {
+        replacements.push({
+          start: body.range().start.index - base,
+          end: body.range().end.index - base,
+          text: placeholderFor(body),
+        });
+      }
+    }
+    if (NESTED_BODY_KINDS.has(current.kind())) {
+      replacements.push({
+        start: current.range().start.index - base,
+        end: current.range().end.index - base,
+        text: placeholderFor(current),
+      });
+    }
+    stack.push(...current.children());
+  }
+  if (replacements.length === 0) {
+    return full;
+  }
+  replacements.sort((a, b) => a.start - b.start || b.end - a.end);
+  let out = "";
+  let cursor = 0;
+  for (const replacement of replacements) {
+    if (
+      replacement.start < cursor ||
+      replacement.start < 0 ||
+      replacement.end < replacement.start ||
+      replacement.end > full.length
+    ) {
+      continue;
+    }
+    out += full.slice(cursor, replacement.start) + replacement.text;
+    cursor = replacement.end;
+  }
+  return out + full.slice(cursor);
+}
+
 function truncateChars(text: string, maxChars: number): string {
   const chars = [...text];
   return chars.length <= maxChars ? text : `${chars.slice(0, maxChars - 1).join("")}…`;
@@ -292,7 +379,9 @@ function declaredName(node: AstNodeLike): string | undefined {
 
 /** `(params): Return` for a function or method node (or the function value a declarator holds). */
 function functionSignature(node: AstNodeLike): string {
-  const parameters = collapseWhitespace(node.field("parameters")?.text() ?? "");
+  const paramsNode = node.field("parameters");
+  const parameters =
+    paramsNode === undefined || paramsNode === null ? "" : collapseWhitespace(sanitizedNodeText(paramsNode));
   if (parameters === "") {
     return "";
   }
@@ -440,7 +529,7 @@ function genericSignature(node: AstNodeLike, params?: AstNodeLike): string {
   if (paramsNode === undefined) {
     return "";
   }
-  const parameters = collapseWhitespace(paramsNode.text());
+  const parameters = collapseWhitespace(sanitizedNodeText(paramsNode));
   if (parameters === "") {
     return "";
   }
@@ -466,7 +555,7 @@ function genericSignature(node: AstNodeLike, params?: AstNodeLike): string {
     if (kind === ":") {
       continue;
     }
-    const text = collapseWhitespace(child.text());
+    const text = collapseWhitespace(sanitizedNodeText(child));
     if (text !== "") {
       parts.push(text);
     }
@@ -481,7 +570,7 @@ function lambdaSignature(lambda: AstNodeLike): string {
   if (paramsNode === undefined) {
     return "";
   }
-  const parameters = collapseWhitespace(paramsNode.text());
+  const parameters = collapseWhitespace(sanitizedNodeText(paramsNode));
   if (parameters === "") {
     return "";
   }
@@ -637,7 +726,7 @@ function genericSymbolOf(
         if (first !== undefined && first.kind() === "identifier" && first.text() === "lambda") {
           const block = right.children().find((child) => child.kind() === "block");
           const params = block?.children().find((child) => child.kind() === "block_parameters");
-          return make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(params.text()), 80));
+          return make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(sanitizedNodeText(params)), 80));
         }
       }
     }
@@ -728,7 +817,7 @@ function genericSymbolOf(
         const name = collapseWhitespace(nameNode.text());
         const params = cppLambdaParams(value);
         return validSymbolName(name)
-          ? make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(params.text()), 80))
+          ? make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(sanitizedNodeText(params)), 80))
           : undefined;
       }
       return undefined;
@@ -926,33 +1015,68 @@ const ROOT_KIND_BY_GRAMMAR: Readonly<Record<AstGrammarId, string>> = {
 
 const BUILTIN_GRAMMARS: ReadonlySet<AstGrammarId> = new Set(["TypeScript", "Tsx", "JavaScript"]);
 
+/** Through a call, so an earlier check cannot narrow the signal for a later one (as in read.ts). */
+function signalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 /**
- * Every mapped declaration in one parse, in source order. `undefined` means the parse cannot be
- * trusted for ranges — a native import failure, a missing/unregistered grammar, a thrown parse, a
- * non-root kind for the grammar, or any `ERROR` node (plus `MISSING` recovery nodes outside the
- * builtin grammars) — and the caller omits the map rather than presenting recovered ranges as exact.
+ * Why an extraction answered as it did: `ok` with the mapped symbols, `grammar-unavailable` when
+ * the native backend or the language's optional grammar package could not be loaded/registered
+ * (never said about the source), or `parser-failure` when a grammar was present but the tree
+ * cannot be trusted for ranges. An explicit outline names the distinction; the footer omits either.
  */
-export async function extractSymbols(
+export type ExtractSymbolsOutcome =
+  | { readonly status: "ok"; readonly symbols: ReadOutlineSymbol[] }
+  | { readonly status: "grammar-unavailable" | "parser-failure" };
+
+/**
+ * Every mapped declaration in one parse, in source order, with the refusal named. The optional
+ * `backend` is the injection seam (tests): omitted loads the process backend, `null` is an
+ * unavailable backend, and a backend whose grammar cannot be ensured or whose parse throws is
+ * `grammar-unavailable` — a parse that returns a tree is then trusted or refused on the tree
+ * alone (a non-root kind for the grammar, any `ERROR` node, `MISSING` recovery nodes and
+ * zero-width empty leaves outside the builtin grammars are `parser-failure`). The one empty
+ * leaf a valid tree may legitimately carry is the root itself: an empty, whitespace-only or
+ * comment-only file parses to an empty root leaf in the dynamic grammars (probed: python
+ * `module* [0-0] ""`), which is an empty valid tree, not a missing recovery leaf.
+ */
+export async function extractSymbolsDetailed(
   language: AstGrammarId,
   source: string,
-): Promise<ReadOutlineSymbol[] | undefined> {
-  const backend = await loadDefaultAstGrepBackend();
-  if (backend === null) {
-    return undefined;
+  backend?: AstGrepBackend | null,
+  signal?: AbortSignal,
+): Promise<ExtractSymbolsOutcome> {
+  const resolved = backend === undefined ? await loadDefaultAstGrepBackend() : backend;
+  if (resolved === null) {
+    return { status: "grammar-unavailable" };
   }
+  if (signalAborted(signal)) {
+    throw new Error("Operation aborted");
+  }
+  // Grammar resolution is the first await a cold process spends inside an outline, and the
+  // backend/grammar load itself never consults the caller's signal: an abort raised while it
+  // is in flight must cancel here (the host's `Operation aborted`), not be answered with a
+  // listing for a call nobody is waiting on any more. Checked again after the parse returns.
   try {
-    await ensureAstLanguage(backend, language);
+    await ensureAstLanguage(resolved, language);
   } catch {
-    return undefined;
+    return { status: "grammar-unavailable" };
+  }
+  if (signalAborted(signal)) {
+    throw new Error("Operation aborted");
   }
   let root: AstNodeLike;
   try {
-    root = backend.parse(language, source).root() as unknown as AstNodeLike;
+    root = resolved.parse(language, source).root() as unknown as AstNodeLike;
   } catch {
-    return undefined;
+    return { status: "grammar-unavailable" };
+  }
+  if (signalAborted(signal)) {
+    throw new Error("Operation aborted");
   }
   if (root.kind() !== ROOT_KIND_BY_GRAMMAR[language]) {
-    return undefined;
+    return { status: "grammar-unavailable" };
   }
   const builtin = BUILTIN_GRAMMARS.has(language);
   const symbols: ReadOutlineSymbol[] = [];
@@ -968,12 +1092,14 @@ export async function extractSymbols(
     }
     const { node, parent, ancestors } = current;
     // Dynamic grammars can also recover with zero-width MISSING leaves (a `)` with empty text
-    // and no ERROR node, probed in python); an empty leaf is never a stated range, so refuse.
+    // and no ERROR node, probed in python); an empty leaf below the root is never a stated
+    // range, so refuse. The root's own empty leaf (parent undefined) is the empty-file tree
+    // probed above, not a recovery leaf, and is trusted as the valid empty listing.
     if (
       node.kind() === "ERROR" ||
-      (!builtin && (node.kind() === "MISSING" || (node.isLeaf() && node.text() === "")))
+      (!builtin && parent !== undefined && (node.kind() === "MISSING" || (node.isLeaf() && node.text() === "")))
     ) {
-      return undefined;
+      return { status: "parser-failure" };
     }
     const symbol = builtin
       ? tsSymbolOf(node, parent)
@@ -991,7 +1117,21 @@ export async function extractSymbols(
     }
   }
   symbols.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
-  return symbols;
+  return { status: "ok", symbols };
+}
+
+/**
+ * Every mapped declaration in one parse, in source order. `undefined` means no exact listing
+ * exists — an unavailable grammar/backend or a parse that cannot be trusted for ranges — and
+ * the footer caller omits the map rather than presenting recovered ranges as exact. Callers
+ * that must name the refusal use {@link extractSymbolsDetailed}.
+ */
+export async function extractSymbols(
+  language: AstGrammarId,
+  source: string,
+): Promise<ReadOutlineSymbol[] | undefined> {
+  const outcome = await extractSymbolsDetailed(language, source);
+  return outcome.status === "ok" ? outcome.symbols : undefined;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1156,19 +1296,27 @@ export function formatExplicitReadOutline(
 /** Why an explicit outline refused, named so the caller can say exactly which bound or state refused it. */
 export type ExplicitReadOutlineResult =
   | { readonly status: "ok"; readonly text: string; readonly symbols: readonly ReadOutlineSymbol[]; readonly omitted: number }
-  | { readonly status: "unsupported-language" | "incomplete" | "over-cap" | "invalid-utf8" | "parser-failure" };
+  | { readonly status: "unsupported-language" | "incomplete" | "over-cap" | "invalid-utf8" | "parser-failure" | "grammar-unavailable" };
 
 /**
  * The explicit outline for one captured byte buffer, or the named reason none exists: an incomplete
  * capture, bytes past {@link READ_OUTLINE_MAX_CAPTURE_BYTES}, an extension with no registered
- * grammar, bytes that are not valid UTF-8, or a parse the extractor cannot trust. The caller owns
+ * grammar, a registered grammar whose optional backend/package is unavailable, bytes that are
+ * not valid UTF-8, or a parse the extractor cannot trust. The caller owns
  * the single bounded capture; this function never touches disk.
  */
-export async function buildExplicitReadOutline(request: {
-  readonly path: string;
-  readonly bytes: Buffer;
-  readonly complete: boolean;
-}): Promise<ExplicitReadOutlineResult> {
+export async function buildExplicitReadOutline(
+  request: {
+    readonly path: string;
+    readonly bytes: Buffer;
+    readonly complete: boolean;
+  },
+  /** Injection seam (tests): the AST backend to extract with; omitted loads the process backend. */
+  options?: { readonly backend?: AstGrepBackend | null; readonly signal?: AbortSignal },
+): Promise<ExplicitReadOutlineResult> {
+  if (options?.signal?.aborted === true) {
+    throw new Error("Operation aborted");
+  }
   if (!request.complete) {
     return { status: "incomplete" };
   }
@@ -1185,10 +1333,11 @@ export async function buildExplicitReadOutline(request: {
   } catch {
     return { status: "invalid-utf8" };
   }
-  const symbols = await extractSymbols(language, source);
-  if (symbols === undefined) {
-    return { status: "parser-failure" };
+  const outcome = await extractSymbolsDetailed(language, source, options?.backend, options?.signal);
+  if (outcome.status !== "ok") {
+    return { status: outcome.status };
   }
+  const symbols = outcome.symbols;
   const formatted = formatExplicitReadOutline(request.path, symbols);
   return { status: "ok", text: formatted.text, symbols: formatted.symbols, omitted: formatted.omitted };
 }
