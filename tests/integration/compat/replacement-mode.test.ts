@@ -48,7 +48,7 @@ const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', " 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
 const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
 const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "path", "reads", "section", "symbol"];
-const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "path", "replace_all"];
+const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "newText", "path", "range", "replace_all", "symbol"];
 
 let binary: string | undefined;
 let binarySkip: string | undefined;
@@ -353,6 +353,146 @@ describe("in replacement mode this package answers with its own read payload", (
 
     const report = compat(run);
     assert.deepEqual(report.mode.replaced, ["edit"]);
+  });
+
+  test("edit range: a legacy oldText beside range is refused by name at the host boundary; without range the legacy mapping still edits", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "edit-range-oldtext",
+      config: replacementConfig(["edit"]),
+      env: SETTLED_ENV,
+      tools: "read, edit",
+      prepare: ({ workDir }) => {
+        writeFileSync(join(workDir, "seed.txt"), "ALPHA\nBETA\n", "utf8");
+      },
+      plan: {
+        steps: [
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: { path: "seed.txt", range: { startLine: 1, endLine: 1 }, newText: "must not write", oldText: "ALPHA" },
+                callId: "range-with-oldtext",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "after-refusal" }] },
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: {
+                  path: "seed.txt",
+                  range: { startLine: 1, endLine: 1 },
+                  newText: "must not write",
+                  edits: [{ oldText: "ALPHA", newText: "alpha" }],
+                },
+                callId: "range-with-edits",
+              },
+            ],
+          },
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: { path: "seed.txt", oldText: "ALPHA", newText: "alpha" },
+                callId: "legacy-oldtext",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "after-legacy" }] },
+        ],
+        finalText: "edit range oldText regression complete",
+      },
+    });
+    assertStarted(run);
+    assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns edit");
+
+    // The inherited host prepareArguments must not rewrite oldText into edits for a range call:
+    // the refusal names the raw unknown field, exactly, and nothing was written.
+    const refused = resultOf(run, "probe-range-with-oldtext");
+    assert.equal(refused?.isError, true, text(refused));
+    assert.equal(
+      text(refused),
+      'edit: unknown field "oldText" beside "range"; pass only "path", "range" and "newText".',
+      text(refused),
+    );
+    assert.equal(text(resultOf(run, "probe-after-refusal")), "ALPHA\nBETA\n");
+
+    // A genuinely mixed range+edits call still gets its mutual-exclusion refusal at the boundary.
+    const mixed = resultOf(run, "probe-range-with-edits");
+    assert.equal(mixed?.isError, true, text(mixed));
+    assert.equal(
+      text(mixed),
+      'edit: "range" and "edits" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
+      text(mixed),
+    );
+
+    // The same legacy pair without `range` keeps the host's baseline mapping and edits.
+    const legacy = resultOf(run, "probe-legacy-oldtext");
+    assert.equal(legacy?.isError, false, text(legacy));
+    assert.equal(text(resultOf(run, "probe-after-legacy")), "alpha\nBETA\n");
+  });
+
+  test("edit symbol: a legacy oldText beside symbol is refused by name at the host boundary, and without a usable graph the symbol form refuses instead of guessing", async (t) => {
+    const pi = requireHost(t);
+    if (pi === undefined) return;
+
+    const run = await runCase({
+      label: "edit-symbol",
+      config: replacementConfig(["edit"]),
+      env: SETTLED_ENV,
+      tools: "read, edit",
+      prepare: ({ workDir }) => {
+        writeFileSync(join(workDir, "seed.txt"), "ALPHA\nBETA\n", "utf8");
+      },
+      plan: {
+        steps: [
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: { path: "seed.txt", symbol: "target", newText: "must not write", oldText: "ALPHA" },
+                callId: "symbol-with-oldtext",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "after-refusal" }] },
+          {
+            calls: [
+              {
+                tool: "edit",
+                args: { path: "seed.txt", symbol: "target", newText: "must not write" },
+                callId: "symbol-no-graph",
+              },
+            ],
+          },
+          { calls: [{ tool: "read", args: { path: "seed.txt" }, callId: "after-symbol" }] },
+        ],
+        finalText: "edit symbol boundary regression complete",
+      },
+    });
+    assertStarted(run);
+    assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns edit");
+    assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
+
+    const refused = resultOf(run, "probe-symbol-with-oldtext");
+    assert.equal(refused?.isError, true, text(refused));
+    assert.equal(
+      text(refused),
+      'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".',
+      text(refused),
+    );
+    assert.equal(text(resultOf(run, "probe-after-refusal")), "ALPHA\nBETA\n");
+
+    // The scratch workspace has no usable structural index, so the symbol form must refuse by
+    // name (never guess a range, never fall back to text search) and write nothing.
+    const noGraph = resultOf(run, "probe-symbol-no-graph");
+    assert.equal(noGraph?.isError, true, text(noGraph));
+    assert.match(text(noGraph), /^edit: symbol "target" (cannot be resolved from seed\.txt|was not found in seed\.txt)/, text(noGraph));
+    assert.equal(text(resultOf(run, "probe-after-symbol")), "ALPHA\nBETA\n");
   });
 
   test("bash is requested: our prompt metadata is declared and the host's own execution answers", async (t) => {

@@ -170,7 +170,17 @@ export function rewriteReplacementTooLargeMessage(bytes: number): string {
 }
 
 export function rewriteScopeDeniedMessage(scope: string): string {
-  return `rewrite: scope "${scope}" is outside the workspace or resolves through a symlink; nothing was previewed.`;
+  return (
+    `rewrite: scope "${scope}" is outside the workspace or resolves through a symlink; ` +
+    "pass a workspace-relative path inside the workspace that is not a symlink; nothing was previewed."
+  );
+}
+
+export function rewriteScopeNotFoundMessage(scope: string): string {
+  return (
+    `rewrite: scope "${scope}" was not found in the workspace; ` +
+    "check that scope is an existing workspace-relative path; nothing was previewed."
+  );
 }
 
 export function rewriteTargetCapMessage(maxTargets: number): string {
@@ -818,7 +828,7 @@ export function createRewritePreviewTool(
       prefix = join(prefix, segment);
       const info = await lstat(prefix).catch(() => undefined);
       if (info === undefined) {
-        throw new Error(`rewrite: scope "${normalizedScope}" was not found in the workspace; nothing was previewed.`);
+        throw new Error(rewriteScopeNotFoundMessage(normalizedScope));
       }
       if (info.isSymbolicLink()) {
         throw new Error(rewriteScopeDeniedMessage(normalizedScope));
@@ -846,7 +856,7 @@ export function createRewritePreviewTool(
 
     const scopeInfo = await lstat(guarded.realPath).catch(() => undefined);
     if (scopeInfo === undefined) {
-      throw new Error(`rewrite: scope "${normalizedScope}" was not found in the workspace; nothing was previewed.`);
+      throw new Error(rewriteScopeNotFoundMessage(normalizedScope));
     }
     // Policy applies to an explicitly named scope too: a path through (or into) an ignored
     // or sensitive directory is surfaced as ineligible, never opened.

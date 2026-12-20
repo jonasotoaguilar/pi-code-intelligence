@@ -49,11 +49,17 @@ function payloadBytes(surface: Surface): number {
  * (read +257 range/batch/selector/outline, edit +130 forms and stale retry, bash +47 workdir
  * call): read 663 + grep 54 + edit 765 + bash 443 = 1,925 bytes, under the raised 1,950-byte
  * budget. The per-tool deltas stay exact-pinned, so any further byte fails here first.
+ *
+ * The range form (edit-range-targeting T1) added `range`/`newText` to `edit` (+428: the two
+ * schema properties and the description sentence naming them): edit 1193, total 2353.
+ *
+ * The symbol form (edit-range-targeting T2) added the `symbol` schema property and one
+ * description sentence naming it to `edit` (+182): edit 1375, total 2535, budget raised to 2600.
  */
-const TOTAL_BUDGET_BYTES = 1950;
-const EXPECTED_TOTAL_BYTES = 1925;
+const TOTAL_BUDGET_BYTES = 2600;
+const EXPECTED_TOTAL_BYTES = 2535;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 663, grep: 54, edit: 765, bash: 443 } as const;
+const EXPECTED_DELTAS = { read: 663, grep: 54, edit: 1375, bash: 443 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -100,7 +106,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "663 + 54 + 765 + 443 = 1925");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "663 + 54 + 1375 + 443 = 2535");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,

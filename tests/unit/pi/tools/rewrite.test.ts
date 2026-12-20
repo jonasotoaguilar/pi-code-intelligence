@@ -155,6 +155,10 @@ describe("rewrite preview: an explicit scope names its targets and writes nothin
       root,
     );
     assert.equal(message, rewriteScopeDeniedMessage("../outside.txt"));
+    assert.equal(
+      message,
+      'rewrite: scope "../outside.txt" is outside the workspace or resolves through a symlink; pass a workspace-relative path inside the workspace that is not a symlink; nothing was previewed.',
+    );
     assert.equal(bytesOf(parent, "outside.txt").equals(outsideBefore), true);
   });
 
@@ -243,6 +247,21 @@ describe("rewrite preview: an explicit scope names its targets and writes nothin
     ] as RewritePreviewInput[]) {
       assert.equal(await rejection(tool, params, root), REWRITE_SCOPE_REQUIRED_MESSAGE);
     }
+    assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "foo\n");
+  });
+
+  test("a scope that does not exist names the workspace-relative check and previews nothing", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "foo\n");
+    const message = await rejection(
+      harness(root),
+      { scope: "missing-dir", oldText: "foo", newText: "bar" },
+      root,
+    );
+    assert.equal(
+      message,
+      'rewrite: scope "missing-dir" was not found in the workspace; check that scope is an existing workspace-relative path; nothing was previewed.',
+    );
     assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "foo\n");
   });
 

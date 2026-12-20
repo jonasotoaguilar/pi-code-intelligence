@@ -806,7 +806,7 @@ describe("a symbol resolves to its verified definition range", () => {
     const { tool } = graph({});
     assert.equal(
       await rejection(tool, { path: "src/session.ts", symbol: "absentSession" }),
-      'read: symbol "absentSession" was not found in src/session.ts',
+      'read: symbol "absentSession" was not found in src/session.ts; read the file with plain offset/limit or search for the identifier',
     );
   });
 
@@ -817,14 +817,14 @@ describe("a symbol resolves to its verified definition range", () => {
     assert.equal(
       await rejection(tool, { path: "src/session.ts", symbol: "validateSession" }),
       'read: symbol "validateSession" cannot be resolved from src/session.ts: the structural provider ' +
-        "not-initialized: CodeGraph index is not initialized for /fixture",
+        "not-initialized: CodeGraph index is not initialized for /fixture; read the file with plain offset/limit or search for the identifier",
     );
   });
 
   test("a session with no graph composed says so instead of reading a range", async () => {
     assert.equal(
       await rejection(harness(), { path: "src/session.ts", symbol: "validateSession" }),
-      'read: symbol "validateSession" cannot be resolved from src/session.ts: no structural provider is composed',
+      'read: symbol "validateSession" cannot be resolved from src/session.ts: no structural provider is composed; read the file with plain offset/limit or search for the identifier',
     );
   });
 

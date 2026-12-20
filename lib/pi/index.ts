@@ -1003,6 +1003,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         createEditReplacementTool({
           autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
           snapshots: readSnapshots,
+          // The `symbol` form takes the same authorization `read` takes, without explore's own
+          // arm or its index write: an edit never pays a hidden index build or guesses a range.
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }, keeperFactoryOptions),
         }),
         descriptionLoadout,
       ),
