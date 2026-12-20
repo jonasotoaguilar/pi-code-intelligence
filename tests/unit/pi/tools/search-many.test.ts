@@ -637,6 +637,28 @@ describe("search_many path containment, glob parity and abort (verifier blockers
     assert.deepEqual(s.queries[0]?.hits, []);
   });
 
+  test("split guidance stays per query within a batch", async () => {
+    const structural = fakeStructural({
+      search: (q) => evidenceResult(
+        q.term === "session.refreshSession" ? [refreshDefinition(), sessionTestSymbol()] : [],
+      ),
+      relationships: (q) => evidenceResult(q.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const result = await tool.execute("mixed-anchor-batch", { queries: [
+      { query: "Which tests cover session.refreshSession and who invokes auth.refreshSession?" },
+      { query: "Which tests cover session.refreshSession and who invokes refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    const [mixed, control] = (result["structuredContent"] as ManyResult).queries;
+    assert.equal(mixed?.coverage.completeness, "partial");
+    assert.deepEqual(mixed?.coverage.unresolved, [
+      "multi-anchor query: requested evidence spans distinct anchors session.refreshSession, auth.refreshSession; split into one query per anchor before claiming complete same-anchor coverage",
+    ]);
+    assert.equal(control?.coverage.completeness, "complete-within-scope");
+    assert.deepEqual(control?.coverage.unresolved, []);
+    assert.deepEqual(mixed?.hits, control?.hits);
+  });
+
   test("deadline expiry after the final directory read times out instead of returning found", async () => {
     await fixture.write("timer2/only.ts", "export function onlySym2(): void {}\n");
     let calls = 0;
