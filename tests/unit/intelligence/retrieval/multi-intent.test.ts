@@ -4,6 +4,7 @@ import { after, before, describe, test } from "node:test";
 import type { Evidence } from "../../../../contracts/evidence.ts";
 import {
   detectEvidenceIntents,
+  distinctCodeAnchors,
   evidenceGroupsForIntents,
   type EvidenceIntent,
 } from "../../../../lib/intelligence/intent/requested.ts";
@@ -117,6 +118,27 @@ describe("detectEvidenceIntents: every explicit subset", () => {
     assert.deepEqual(
       detectEvidenceIntents("related context for refreshSession and who calls refreshSession"),
       ["callers", "related"],
+    );
+  });
+
+  test("distinct anchors preserve qualified names; bare collapses only into a single qualified", () => {
+    assert.deepEqual(
+      distinctCodeAnchors("Which tests cover session.refreshSession and who invokes auth.refreshSession?"),
+      ["session.refreshSession", "auth.refreshSession"],
+    );
+    assert.deepEqual(
+      distinctCodeAnchors("which tests cover refreshSession and who calls session.refreshSession?"),
+      ["session.refreshSession"],
+      "bare plus one qualified spelling of the same last segment stays one anchor",
+    );
+    assert.deepEqual(
+      distinctCodeAnchors("which tests cover session.refreshSession and who calls refreshSession?"),
+      ["session.refreshSession"],
+    );
+    assert.deepEqual(
+      distinctCodeAnchors("which tests cover session::refreshSession and who calls session.refreshSession?"),
+      ["session.refreshSession"],
+      "separator spelling does not split an anchor",
     );
   });
 
@@ -440,6 +462,43 @@ describe("multi-intent retrieval", () => {
     assert.ok(
       !control.result.coverage.unresolved.some((entry) => entry.includes("distinct anchors")),
       control.result.coverage.unresolved.join(";"),
+    );
+  });
+
+  test("two qualified anchors: evidence kept, partial, both anchors named with split advice", async () => {
+    const structural = fakeStructural({
+      search: (query) =>
+        evidenceResult(
+          query.term === "session.refreshSession" ? [definition(), testSymbol()] : [],
+        ),
+      relationships: (query) =>
+        evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+    });
+    const query = "Which tests cover session.refreshSession and who invokes auth.refreshSession?";
+    const result = await retrieveExploration(
+      { query, requestedEvidence: detectEvidenceIntents(query), ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    assert.ok(groupsOf(result).includes("caller"), "session-anchor evidence preserved");
+    assert.ok(groupsOf(result).includes("test"), "session-anchor test evidence preserved");
+    assert.equal(result.coverage.completeness, "partial", "never complete-within-scope for two anchors");
+    const entry = result.coverage.unresolved.find((text) => text.includes("distinct anchors"));
+    assert.ok(entry, result.coverage.unresolved.join(";"));
+    assert.match(entry, /session\.refreshSession/);
+    assert.match(entry, /auth\.refreshSession/);
+    assert.match(entry, /split/);
+    // Control: bare + qualified spelling of one anchor — no multi-anchor unresolved.
+    const control = await retrieveExploration(
+      {
+        query: "which tests cover refreshSession and who calls session.refreshSession?",
+        requestedEvidence: ["tests", "callers"],
+        ctx: contextFor(fixture.root),
+      },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    assert.ok(
+      !control.coverage.unresolved.some((text) => text.includes("distinct anchors")),
+      control.coverage.unresolved.join(";"),
     );
   });
 

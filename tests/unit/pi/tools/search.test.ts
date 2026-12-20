@@ -390,6 +390,27 @@ describe("search tool routing", () => {
     assert.equal(structured.coverage.completeness, "partial");
   });
 
+  test("two qualified anchors stay distinct in direct search: partial with both named", async () => {
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "session.refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const query = "Which tests cover session.refreshSession and who invokes auth.refreshSession?";
+    const outcome = await tool.execute("call-two-qualified", { query }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(outcome);
+    assert.match(text, /^\[search: mode=tests intents=tests\+callers\]/m);
+    assert.match(text, /distinct anchors session\.refreshSession, auth\.refreshSession/, text);
+    assert.match(text, /split into one query per anchor/, text);
+    assert.equal((outcome["structuredContent"] as ExploreResult).coverage.completeness, "partial");
+    const control = await tool.execute(
+      "call-one-qualified",
+      { query: "which tests cover refreshSession and who calls session.refreshSession?" },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.doesNotMatch(textOf(control), /distinct anchors/, "bare+qualified control stays one anchor");
+  });
+
   test("a single-intent query keeps the shipped header and details byte-identical", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(

@@ -170,7 +170,13 @@ const NON_ANCHOR_TOKENS: ReadonlySet<string> = new Set([
   "the", "a", "an", "it", "its", "this", "that", "any", "all", "i", "we", "you", "change",
 ]);
 
-function bareAnchor(token: string): string | undefined {
+/**
+ * The anchor identity a token names: the full qualified name (`session.refreshSession`
+ * and `auth.refreshSession` are distinct anchors), with `::` separators normalized to
+ * `.`. `undefined` for file paths and prose words. Identity is never collapsed to the
+ * bare last segment here — that is what conflated distinct qualified anchors.
+ */
+function anchorIdentity(token: string): string | undefined {
   if (resolveIntent(token).shape === "file-path") {
     return undefined;
   }
@@ -178,7 +184,11 @@ function bareAnchor(token: string): string | undefined {
   if (bare === undefined || NON_ANCHOR_TOKENS.has(bare.toLowerCase())) {
     return undefined;
   }
-  return bare;
+  return token.replaceAll("::", ".");
+}
+
+function lastSegment(identity: string): string {
+  return identity.split(".").at(-1) ?? identity;
 }
 
 /** A token shaped like code (qualified, snake_case, digit-bearing or camelCase), not prose. */
@@ -197,8 +207,12 @@ function isStrongAnchorToken(token: string): boolean {
 /**
  * The distinct code anchors a query names, in first-mention order: strong code tokens
  * anywhere, plus the named object of an explicit relation cue (which may be a plain
- * lowercase identifier). Path words (`src/session.ts`) and prose name no anchor, so a
- * one-anchor combined query mentioning its file stays one anchor.
+ * lowercase identifier). Qualified names keep their identity (`session.refreshSession`
+ * ≠ `auth.refreshSession`); a bare name collapses into a qualified spelling only when
+ * exactly one qualified anchor shares its last segment (bare + `session.refreshSession`
+ * stays one anchor, while bare beside two qualified spellings stays its own). Path
+ * words (`src/session.ts`) and prose name no anchor, so a one-anchor combined query
+ * mentioning its file stays one anchor.
  */
 export function distinctCodeAnchors(
   query: string,
@@ -207,16 +221,17 @@ export function distinctCodeAnchors(
   if (NO_INTENT_SHAPES.has(intent.shape)) {
     return [];
   }
-  const anchors: string[] = [];
-  const add = (token: string): void => {
-    const bare = bareAnchor(token);
-    if (bare !== undefined && !anchors.includes(bare)) {
-      anchors.push(bare);
+  const mentioned: Array<{ identity: string; position: number }> = [];
+  const mention = (token: string, position: number): void => {
+    const identity = anchorIdentity(token);
+    if (identity !== undefined) {
+      mentioned.push({ identity, position });
     }
   };
-  for (const token of query.match(ANCHOR_TOKEN_PATTERN) ?? []) {
-    if (isStrongAnchorToken(token)) {
-      add(token);
+  ANCHOR_TOKEN_PATTERN.lastIndex = 0;
+  for (let match = ANCHOR_TOKEN_PATTERN.exec(query); match !== null; match = ANCHOR_TOKEN_PATTERN.exec(query)) {
+    if (isStrongAnchorToken(match[0])) {
+      mention(match[0], match.index);
     }
   }
   for (const pattern of CUE_OBJECT_PATTERNS) {
@@ -224,8 +239,25 @@ export function distinctCodeAnchors(
       const token = match[1] ?? "";
       // A token immediately followed by `/` is a path segment (`cover src/session.ts`).
       if (query[match.index + match[0].length] !== "/") {
-        add(token);
+        mention(token, match.index + match[0].length - token.length);
       }
+    }
+  }
+  mentioned.sort((left, right) => left.position - right.position);
+  const qualified = new Set(
+    mentioned.map((entry) => entry.identity).filter((identity) => identity.includes(".")),
+  );
+  const anchors: string[] = [];
+  for (const { identity } of mentioned) {
+    let resolved = identity;
+    if (!identity.includes(".")) {
+      const matching = [...qualified].filter((candidate) => lastSegment(candidate) === identity);
+      if (matching.length === 1) {
+        resolved = matching[0]!;
+      }
+    }
+    if (!anchors.includes(resolved)) {
+      anchors.push(resolved);
     }
   }
   return anchors;

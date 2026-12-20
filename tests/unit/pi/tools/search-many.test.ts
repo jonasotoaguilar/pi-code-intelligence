@@ -26,6 +26,7 @@ before(async () => {
   hashes = {
     "src/session.ts": await fixture.hash("src/session.ts"),
     "src/middleware.ts": await fixture.hash("src/middleware.ts"),
+    "tests/session.test.ts": await fixture.hash("tests/session.test.ts"),
   };
 });
 after(async () => { await fixture.cleanup(); });
@@ -39,6 +40,15 @@ function refreshDefinition(): Evidence {
     confidence: "verified", freshness: "current",
     refs: [refTo(workspaceId(), hashes["src/session.ts"] ?? "", "src/session.ts", 10, 12, "refreshSession")],
     name: "refreshSession", symbolKind: "function",
+  };
+}
+function sessionTestSymbol(): Evidence {
+  return {
+    id: "codegraph:tests/session.test.ts:testRefresh", kind: "symbol",
+    provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+    confidence: "verified", freshness: "current",
+    refs: [refTo(workspaceId(), hashes["tests/session.test.ts"] ?? "", "tests/session.test.ts", 3, 5, "testRefresh")],
+    name: "testRefresh", symbolKind: "function",
   };
 }
 function refreshCaller(): Evidence {
@@ -168,6 +178,40 @@ describe("search_many surface", () => {
 });
 
 describe("search_many execution", () => {
+  test("two qualified anchors: partial naming both, evidence preserved; bare+qualified control complete", async () => {
+    const structural = fakeStructural({
+      search: (query) =>
+        evidenceResult(query.term === "session.refreshSession" ? [refreshDefinition(), sessionTestSymbol()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchManyTool(deps({ structural })) as unknown as Tool;
+    const outcome = await tool.execute("c-two-qualified", { queries: [
+      { query: "Which tests cover session.refreshSession and who invokes auth.refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    const structured = outcome["structuredContent"] as ManyResult;
+    const combined = structured.queries[0];
+    assert.equal(combined?.mode, "tests");
+    assert.ok(combined?.hits.some((hit) => hit["group"] === "caller"), "session-anchor caller evidence preserved");
+    assert.equal(combined?.coverage.completeness, "partial", "no false complete-within-scope");
+    const entry = combined?.coverage.unresolved.find((text) => text.includes("distinct anchors"));
+    assert.ok(entry, combined?.coverage.unresolved.join(";"));
+    assert.match(entry, /session\.refreshSession/);
+    assert.match(entry, /auth\.refreshSession/);
+    assert.match(entry, /split into one query per anchor/);
+    assert.match(textOf(outcome), /intents=tests\+callers/);
+    // Control: bare + one qualified spelling stays one anchor and may complete.
+    const control = await tool.execute("c-one-qualified", { queries: [
+      { query: "which tests cover refreshSession and who calls session.refreshSession?" },
+    ] }, undefined, undefined, toolContext());
+    const controlQuery = (control["structuredContent"] as ManyResult).queries[0];
+    assert.ok(
+      !controlQuery?.coverage.unresolved.some((text) => text.includes("distinct anchors")),
+      controlQuery?.coverage.unresolved.join(";"),
+    );
+    assert.equal(controlQuery?.coverage.completeness, "complete-within-scope");
+  });
+
   test("a combined query carries both evidence groups, per-type coverage and the intents suffix", async () => {
     const tool = createSearchManyTool(deps()) as unknown as Tool;
     const outcome = await tool.execute("c-combined", { queries: [
