@@ -255,12 +255,12 @@ describe("search tool surface", () => {
     const parameterBytes = Object.values(properties)
       .map((property) => property.description ?? "")
       .join("\n");
-    assert.ok(bytes(description) <= 3200, `description is ${String(bytes(description))} bytes`);
-    assert.ok(bytes(guidelines.join("\n")) <= 1200, "guidelines within budget");
+    assert.ok(bytes(description) <= 2300, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 900, "guidelines within budget");
     assert.ok(bytes(parameterBytes) <= 1200, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
-    assert.ok(total <= 5200, `total model-facing text is ${String(total)} bytes`);
+    assert.ok(total <= 4300, `total model-facing text is ${String(total)} bytes`);
   });
 });
 
@@ -444,12 +444,12 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the task-first rewrite: description 3101 + snippet 80 + guidelines 1047 + parameters 874 = 5102 <= 5200 (description/guidelines/total caps raised 2400->3200, 1000->1200, 4200->5200 solely to teach task-first evidence planning, same-anchor combined asks, distinct-anchor parallel calls and why search beats Bash loops; snippet/parameter caps unchanged at 160/1200).
-    assert.equal(bytes(tool.description), 3101);
+    // Exact arithmetic after the concise rewrite: description 2298 + snippet 80 + guidelines 858 + parameters 855 = 4091 <= 4300 (description/guidelines/total caps lowered 3200->2300, 1200->900, 5200->4300; guidance keeps task-first evidence planning, same-anchor combined asks, distinct-anchor parallel calls and concrete Bash bridges, with no why-it-is-better prose; snippet/parameter caps unchanged at 160/1200).
+    assert.equal(bytes(tool.description), 2298);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 1047);
-    assert.equal(bytes(parameterBytes), 874);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 5102);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 858);
+    assert.equal(bytes(parameterBytes), 855);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 4091);
   });
 
   test("description and guidelines teach the Bash-to-search map, structural intents and stop rule", () => {
@@ -464,8 +464,8 @@ describe("search tool routing", () => {
     assert.match(description, /implement/, "implement-feature evidence is named");
     assert.match(description, /review/, "review evidence is named");
     assert.match(description, /re-export origin/, "re-export origin evidence is named");
-    assert.match(description, /Why better/, "the description says why search beats the Bash loop");
-    assert.match(description, /symlink/, "scope/symlink safety is a stated reason");
+    assert.doesNotMatch(description, /Why better/, "no literal why-better sales paragraph");
+    assert.doesNotMatch(description, /workspace-relative refs\/hashes|scope\/symlink safety|shell noise|structured statements\/origins/, "no behind-the-scenes internals prose");
     assert.match(description, /Codemode/, "distinct anchors may batch through Codemode");
     assert.match(description, /0\.\.5/, "context range 0..5 is taught");
     assert.match(description, /textual-candidate/, "textual-candidate fallback is labelled");

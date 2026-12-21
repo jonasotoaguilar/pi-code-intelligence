@@ -101,23 +101,24 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Start from the task: name the evidence it needs, then pick the best search call/sequence (explain/flow: definition+chain; bugfix/debug: failing path, callers, tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text, paths, counts). " +
-  "Bash stays for builds, tests, git, scripts, running. Query shape routes automatically; ask the whole question: " +
+  "Start from the task: name evidence, pick best call(s). " +
+  "explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text/paths/counts. " +
+  "Bash stays for builds, tests, git, running. " +
+  "Query shape routes automatically; ask the whole question: " +
   'search({query:"application/json"}) literal; ' +
-  'search({query:"src/**/*.ts"}) lists files; ' +
-  'search({query:"refreshSession"}) its definition; ' +
+  'search({query:"src/**/*.ts"}) files; ' +
+  'search({query:"refreshSession"}) definition; ' +
   'search({query:"who calls refreshSession?"}) verified callers; ' +
-  'search({query:"which tests cover refreshSession?"}) test candidates (static, not proof of coverage). ' +
-  "Quotes mean literal. Structurally: who calls/imports X? (direct vs via re-export; callers direct edges only), what breaks if I change X?, how does X reach Y?, related context?. " +
-  "Same anchor, several evidence types: ask them together in ONE search query \u2014 " +
+  'search({query:"which tests cover refreshSession?"}) tests (static, not proof of coverage). ' +
+  "Quotes = literal. Ask who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
+  "Same anchor: ONE search query \u2014 " +
   'search({query:"who calls X, which tests cover X, what breaks if I change X, and related context?"})' +
-  " \u2014 callers+importers+tests+impact+related/flow, one bounded grouped answer (per-type coverage); never split into per-attribute Bash loops. " +
-  "Distinct anchors: parallel independent search calls in one turn (Codemode batching too) — not one huge ambiguous query or per-package loops; split when anchors differ, results guide the next query, or budget truncates. " +
-  "Bash-to-search bridges: grep -rn --include/--exclude X -> search({query:\"X\",regex:false,include:[...],exclude:[...],context:2}); grep -rl -> output_mode:\"files_with_matches\"; grep -c -> output_mode:\"count\"; grep -n -> output_mode:\"content\"; grep -C/-A/-B -> context; grep -E -> regex:true, -i -> ignoreCase:true; head/paging -> limit/offset. Pipelines (grep -v|cut|sort|head) and per-package loops -> one scoped search with filters, never a per-package loop. find/ls/git ls-files -> path/glob/files_with_matches; sed -n/cat -> read outline:true/reads only for missing bodies. " +
-  "Why better: verified workspace-relative refs/hashes, scope/symlink safety, structured statements/origins, compact coverage-honest output, no shell noise. " +
-  "context 0..5: bounded excerpt lines at text matches/structural references. output_mode/include/exclude/limit/offset shape sets/pagination on any route (total/nextOffset); text controls select text, path-honoured options keep the path route; output_mode conflicts (context>0 needs content) are named errors. " +
-  "Stop: complete-within-scope with no limits/unresolved = stop. Partial: obey the named limit once (narrow scope/include/exclude, offset by total/nextOffset), query gaps first, never re-grep/repeat loops. Empty/partial is not proof of absence; direct vs via-re-export callers carry labels/limits, tests are static candidates, verified > labelled textual-candidate. " +
-  "scope: in-workspace limit (search({query:\"refreshSession\",scope:\"src\"})); workdir: other workspace/worktree (search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})). read outline:true/reads only for undisplayed lines; fallback says so.";
+  " \u2014 callers+importers+tests+impact+related/flow (per-type coverage); never per-attribute Bash loops. " +
+  "Distinct anchors: parallel independent search calls in one turn (Codemode too); split if anchors differ/budget truncates; never per-package loops. " +
+  'Bridges: grep -rn --include/--exclude X -> search({query:"X",regex:false,include:[...],exclude:[...],context:2}); grep -E -> regex:true; -i -> ignoreCase:true; grep -C/-A/-B -> context 0..5; grep -rl -> output_mode:"files_with_matches"; grep -c -> output_mode:"count"; grep -n -> output_mode:"content"; pipelines (grep -v|cut|sort)/paging -> one scoped limit/offset search (total/nextOffset); find/ls/git ls-files -> path/glob or files_with_matches; sed -n/cat -> read outline:true/reads only for missing bodies. ' +
+  "context 0..5 = excerpt lines at matches/refs; output_mode/include/exclude/limit/offset shape any route (total/nextOffset); text options -> text, path-honoured keep path; context>0 needs content (conflicts = named errors). " +
+  'scope/workdir: search({query:"refreshSession",scope:"src"}); search({query:"refreshSession",workdir:"../wt",scope:"src"}). ' +
+  "Stop: complete-within-scope, no limits/unresolved = stop. Partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges not shown.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -159,7 +160,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 5,
         description:
-          "0-5 bounded excerpt lines at text matches/structural references (grep -C/-A/-B; default 0).",
+          "0-5 excerpt lines at matches/structural refs (grep -C/-A/-B; default 0).",
       }),
     ),
     limit: Type.Optional(
@@ -407,8 +408,8 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Think task-first, then search: explain/bugfix/refactor/implement/review/tests/docs need named evidence (definition, callers/importers, re-export origin, tests, impact, related, statements, paths/counts); same-anchor evidence together in ONE query, distinct anchors as parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
-  "Bridge Bash to search: grep -rn/-E/-i/-C/-A/-B/-rl/-c/-n -> query+regex/ignoreCase/context/output_mode; --include/--exclude -> include/exclude; head/paging -> limit/offset (total/nextOffset); find/ls/git ls-files -> path/glob; sed/cat/pipelines/per-package loops -> one scoped search, or read outline:true/reads only for missing bodies, never loops; path-honoured options keep the path route. Stop on complete-within-scope, no limits/unresolved; partial: obey named limit once (narrow/offset), query gaps first, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges search did not show (shown-in-full counts as read).",
+  "search task-first: name needed evidence (definition/callers/importers/re-export origin/tests/impact/related/statements/paths/counts); same-anchor = ONE combined query, distinct anchors = parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
+  "Bridge grep -rn/-E/-i/-C/-A/-B/-rl/-c/-n, --include/--exclude, head/paging, find/ls/git ls-files to query/path/glob + regex/ignoreCase/context/output_mode/include/exclude/limit/offset (path-honoured options keep the path route); sed/cat/pipelines/per-package loops -> one scoped search, or read outline:true/reads only for missing bodies. Stop on complete-within-scope, no limits/unresolved; partial: obey named limit once (narrow/offset via total/nextOffset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual-candidate.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
