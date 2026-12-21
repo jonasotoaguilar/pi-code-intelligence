@@ -153,3 +153,24 @@ When the knowledge front is wired (Context Plan / Knowledge provider phase):
   servers.
 - Engram unavailable at runtime: CIE/code exploration continues; knowledge provider reports
   `engram-unavailable`/fallback and does not fabricate memory.
+
+## 7. Coexistence with `gentle-engram` (Pi plugin) and Gentle Shell
+
+There is **one Engram core/store/server**, with layered ownership:
+
+| Componente | Qué posee | Qué NO debe hacer |
+|---|---|---|
+| **Engram Go core** (`engram`, `engram serve/run`, SQLite+FTS5, HTTP/MCP/CLI) | Binario, DB, HTTP/CLI/MCP endpoints, project/session storage | No es parte de `pi-code-intelligence`; no se empaqueta acá |
+| **`gentle-engram` Pi plugin** (`npm:gentle-engram`) | Registra las 25 tools nativas `mem_*` (con `exposure:"deferred"` para algunas), inyecta Memory Protocol en `before_agent_start`, maneja `session_start/shutdown/compact`, captura prompts/tool activity redacted, registra sesión/proyecto vía HTTP, y posee el spawn/conexión al core (`ENGRAM_URL` default `http://127.0.0.1:7437`, `ENGRAM_BIN`, modos compartido/session-owned, single-flight) | No duplicar tools/protocolo a mano; no agregar otra entrada MCP `engram` mientras el plugin nativo esté activo (colisiona `mem_*`) |
+| **Gentle Shell** (entorno/launcher compatible) | Provisiona/verifica el binario core y el paquete `npm:gentle-engram` si falta; reutiliza o inicia el server compartido tras verificar compatibilidad; pasa `ENGRAM_URL`/`ENGRAM_BIN=guard`/`ENGRAM_STARTUP_POLICY` al child Pi; **no** registra tools `mem_*`; elimina el bloque de protocolo file-based duplicado porque `gentle-engram` ya inyecta `MEMORY_INSTRUCTIONS`; usa provenance/active `mem_*` para permisos de escritura; respeta selección explícita de env y falla cerrado con su guard | No asumir que puede spawnear/reiniciar el core por su cuenta; no pisar `ENGRAM_BIN`/`ENGRAM_URL`; no duplicar instrucciones |
+| **`pi-code-intelligence` (nosotros)** | CIE/code evidence, tools `search`/`read`/etc. El adapter `lib/intelligence/context/engram.ts` es **contrato interno de librería** para el Context Engine | **No** registra tools `mem_*`, **no** inyecta Memory Protocol, **no** abre DB/spawnea servidor, **no** agrega MCP Engram; si Engram no está no inventa memoria; writes sólo por tools nativas del plugin |
+
+**Flujo cuando están los tres activos:** Gentle Shell lanza Pi con el server Engram verificado/guardado; `gentle-engram` conecta por HTTP y expone `mem_*` + instrucciones; Gentle Shell adapta compatibilidad/quiet-tools y no registra memoria; `pi-code-intelligence` sigue siendo sólo code-intelligence (el `EngramKnowledgeProvider` queda inerte hasta wiring opt-in). Todos comparten el mismo store/DB (`~/.engram/engram.db` o `ENGRAM_DATA_DIR`), no hay tres bases distintas.
+
+**Diseño de wiring futuro (aún no implementado):**
+
+- Cliente **read-only** inyectado en `lib/pi/index.ts`/Context Engine, detrás de feature gate, consumiendo el contrato HTTP del plugin (`GET /search`, `/context`, `/observations/:id` con `ENGRAM_URL`/headers de sesión si el core los requiere) o un bridge de host compartido si upstream lo expone; nunca spawn ni `ENGRAM_BIN` propio.
+- Resolver `project` server-side (`GET /project/current?cwd=...`) en vez de inventar basename; respetar `ENGRAM_STARTUP_POLICY` (ausente/`allow` según contrato del plugin) y devolver `unavailable` si está deshabilitado, en guard, o en modo session-owned con token interno inaccesible; nunca fallar ni abrir el DB directamente.
+- Mantener `allowWrites:false` en runtime: las escrituras curadas siguen siendo responsabilidad de las tools `mem_*` del plugin (con su classifier/provenance/session registration), no de nuestro adapter.
+- No duplicar `MEMORY_INSTRUCTIONS` ni un `engram` MCP entry; el plugin y Gentle Shell ya son dueños de esas superficies.
+- Si se necesita compartir sesión/identidad con más precisión, preferir un contrato/bridge oficial de `gentle-engram` antes que una segunda conexión independiente.
