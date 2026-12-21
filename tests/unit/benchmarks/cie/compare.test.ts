@@ -1,0 +1,194 @@
+/**
+ * Pure-helper tests for the CIE offline comparison harness.
+ * No external repos/tools are required: unavailable binaries and bounded-run
+ * timeouts are exercised against guaranteed-missing commands and the local
+ * node binary only.
+ */
+
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import {
+  buildGrepArgs,
+  buildRgArgs,
+  byteLen,
+  extractMatchFiles,
+  isSafeExecArgv,
+  languageForPath,
+  parseCompareArgs,
+  renderMarkdown,
+  runBounded,
+  selectBoundedFiles,
+  setMetrics,
+  tokenProxy,
+  type CompareReport,
+} from "../../../../benchmarks/cie/compare.ts";
+
+describe("metrics helpers", () => {
+  test("byteLen counts UTF-8 bytes; tokenProxy is bytes/4 rounded up", () => {
+    assert.equal(byteLen(""), 0);
+    assert.equal(byteLen("abc"), 3);
+    assert.equal(byteLen("é🎉"), 6);
+    assert.equal(tokenProxy(0), 0);
+    assert.equal(tokenProxy(1), 1);
+    assert.equal(tokenProxy(8), 2);
+    assert.equal(tokenProxy(9), 3);
+  });
+
+  test("setMetrics computes recall/precision/jaccard and missed/extra sets", () => {
+    const m = setMetrics(["a", "b", "c"], ["b", "c", "d"]);
+    assert.equal(m.expectedCount, 3);
+    assert.equal(m.actualCount, 3);
+    assert.equal(m.hits, 2);
+    assert.equal(m.recall, 2 / 3);
+    assert.equal(m.precision, 2 / 3);
+    assert.equal(m.jaccard, 0.5);
+    assert.deepEqual(m.missed, ["a"]);
+    assert.deepEqual(m.extra, ["d"]);
+    const perfect = setMetrics(["a"], ["a"]);
+    assert.equal(perfect.recall, 1);
+    assert.equal(perfect.precision, 1);
+    assert.equal(perfect.jaccard, 1);
+    const empty = setMetrics([], []);
+    assert.equal(empty.recall, 1);
+    assert.equal(empty.jaccard, 1);
+  });
+});
+
+describe("bounded file selection", () => {
+  test("sorts deterministically and respects file and byte caps", () => {
+    const files = [
+      { path: "b.ts", bytes: 100 },
+      { path: "a.ts", bytes: 100 },
+      { path: "c.ts", bytes: 100 },
+    ];
+    const byFiles = selectBoundedFiles(files, 2, 10_000);
+    assert.deepEqual(byFiles.selected.map((f) => f.path), ["a.ts", "b.ts"]);
+    assert.equal(byFiles.truncated, true);
+    const byBytes = selectBoundedFiles(files, 10, 250);
+    assert.deepEqual(byBytes.selected.map((f) => f.path), ["a.ts", "b.ts"]);
+    assert.equal(byBytes.totalBytes, 200);
+    assert.equal(byBytes.truncated, true);
+    const all = selectBoundedFiles(files, 10, 10_000);
+    assert.equal(all.selected.length, 3);
+    assert.equal(all.truncated, false);
+  });
+});
+
+describe("language classification", () => {
+  test("maps CIE grammar extensions and rejects unknown ones", () => {
+    assert.equal(languageForPath("src/app.ts"), "typescript");
+    assert.equal(languageForPath("app.tsx"), "typescript");
+    assert.equal(languageForPath("main.py"), "python");
+    assert.equal(languageForPath("lib.rs"), "rust");
+    assert.equal(languageForPath("main.go"), "go");
+    assert.equal(languageForPath("Main.cs"), "csharp");
+    assert.equal(languageForPath("data.json"), "json");
+    assert.equal(languageForPath("config.yaml"), "yaml");
+    assert.equal(languageForPath("notes.md"), null);
+    assert.equal(languageForPath("Makefile"), null);
+  });
+});
+
+describe("bounded command argv (no shell)", () => {
+  test("rg/grep builders pass the pattern as one arg after `--` guarding", () => {
+    const rg = buildRgArgs("stringify", "packages", 200);
+    assert.ok(rg.includes("stringify"));
+    assert.ok(rg.includes("--max-count"));
+    assert.equal(rg[rg.length - 2], "--");
+    assert.equal(rg[rg.length - 1], "packages");
+    const grep = buildGrepArgs("-evil", ".");
+    assert.equal(grep[grep.length - 2], "--");
+    assert.equal(grep[grep.length - 1], ".");
+  });
+
+  test("isSafeExecArgv rejects NUL/control characters and empty file", () => {
+    assert.equal(isSafeExecArgv("rg", ["-n", "x", "--", "."]), true);
+    assert.equal(isSafeExecArgv("", ["x"]), false);
+    assert.equal(isSafeExecArgv("rg", ["a\u0000b"]), false);
+    assert.equal(isSafeExecArgv("rg", ["a\nb"]), false);
+  });
+
+  test("extractMatchFiles parses rg/grep lines and dedupes", () => {
+    const out = "./lib/a.js:10:hit\nlib/a.js:20:hit2\nlib/b.ts:3:x\nno match line\n";
+    assert.deepEqual(extractMatchFiles(out), ["lib/a.js", "lib/b.ts"]);
+  });
+});
+
+describe("runBounded degradation", () => {
+  test("missing binary resolves unavailable instead of throwing", async () => {
+    const run = await runBounded("/definitely/not/a/real/binary-cie-compare", ["--version"], { timeoutMs: 2000, maxBufferBytes: 4096 });
+    assert.equal(run.status, "unavailable");
+  });
+
+  test("unsafe argv is rejected before spawn", async () => {
+    const run = await runBounded("rg", ["bad\u0000arg"], { timeoutMs: 2000, maxBufferBytes: 4096 });
+    assert.equal(run.status, "rejected-argv");
+  });
+
+  test("long-running child is bounded by timeout", async () => {
+    const run = await runBounded(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeoutMs: 150, maxBufferBytes: 4096 });
+    assert.equal(run.status, "timeout");
+    assert.ok(run.ms < 4000);
+  });
+});
+
+describe("args parsing", () => {
+  test("defaults are bounded and explicit values clamp", () => {
+    const d = parseCompareArgs([]);
+    assert.equal(d.repos, null);
+    assert.ok(d.maxFiles >= 1 && d.maxFiles <= 10_000);
+    assert.ok(d.maxBytes >= 1024);
+    assert.equal(d.codegraph, "auto");
+    assert.equal(d.includeSerena, true);
+    const clamped = parseCompareArgs(["--max-files=999999", "--max-bytes=1", "--lang-max-files=0", "--repos=vitest,nest", "--no-codegraph", "--no-serena", "--help"]);
+    assert.equal(clamped.maxFiles, 10_000);
+    assert.equal(clamped.maxBytes, 1024);
+    assert.equal(clamped.langMaxFiles, 1);
+    assert.deepEqual(clamped.repos, ["vitest", "nest"]);
+    assert.equal(clamped.codegraph, "off");
+    assert.equal(clamped.includeSerena, false);
+    assert.equal(clamped.help, true);
+  });
+});
+
+describe("markdown rendering", () => {
+  test("renders tools, per-case rows, defects, and caveats", () => {
+    const report: CompareReport = {
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      nodeVersion: "v22.0.0",
+      options: { maxFiles: 6000, maxBytes: 1000, langMaxFiles: 60, codegraph: "auto", includeSerena: true },
+      tools: {
+        rg: { available: true, version: "ripgrep 14" },
+        grep: { available: false, version: null },
+        codegraph: { available: false, version: null },
+      },
+      reposPresent: { vitest: true },
+      serenaPresent: false,
+      cases: [
+        {
+          id: "fallback-synthetic-js-ts",
+          kind: "fallback",
+          language: "typescript",
+          project: "embedded-fallback",
+          rootKind: "temp fixture",
+          filesScanned: 8,
+          sourceBytes: 123,
+          truncatedScope: false,
+          cie: { status: "partial", ms: 5, outputBytes: 40, tokensProxy: 10, calls: 1, answerFiles: ["src/user.ts"], answerLines: ["src/user.ts:1 call"], metrics: setMetrics(["src/user.ts"], ["src/user.ts"]), detail: "synthetic" },
+          bash: { status: "ok", ms: 7, outputBytes: 400, tokensProxy: 100, calls: 1, answerFiles: ["src/user.ts"], answerLines: [], detail: "rg search" },
+          codegraph: { status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0, answerFiles: [], detail: "codegraph CLI not on PATH" },
+          notes: ["note one"],
+        },
+      ],
+      summary: { totalCases: 1, goldCases: 1, cieWinsBytes: 1, bashWinsBytes: 0, defects: [] },
+    };
+    const md = renderMarkdown(report);
+    assert.ok(md.includes("# CIE vs Bash-equivalent vs CodeGraph"));
+    assert.ok(md.includes("fallback-synthetic-js-ts"));
+    assert.ok(md.includes("codegraph: unavailable"));
+    assert.ok(md.includes("CIE delivered fewer output bytes than Bash in 1 case(s)"));
+    assert.ok(md.includes("bytes/4"));
+    assert.ok(md.includes("n=1"));
+  });
+});

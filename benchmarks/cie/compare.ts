@@ -1,0 +1,1418 @@
+/**
+ * Offline CIE vs Bash-equivalent vs CodeGraph comparison harness (T7, S2-S3/S5/S7).
+ *
+ * Repeatable, local-only measurement on real public projects and fixtures:
+ * - CIE: committed syntax/multilang extractors + snapshot/query layer
+ *   (`lib/code-intelligence/{syntax,syntax-multilang,snapshot,query}.ts`), read-only.
+ * - Bash equivalent: bounded `rg` (else `grep`, else node fs) child processes with
+ *   argv arrays (never a shell), corresponding to the same questions.
+ * - CodeGraph: only on disposable temp copies (synthetic fixture + optionally the
+ *   small express cache) with bounded timeouts; never installed, downloaded, or
+ *   indexed in place. Unavailable/oversized cases degrade to a recorded skip.
+ *
+ * No network, no paid/model runs, no private material, no production changes.
+ * External inputs are optional: missing caches/Serena fixtures fall back to the
+ * self-contained embedded fixtures below, so the run never fails on absence.
+ *
+ * Run: `node benchmarks/cie/compare.ts [--help]`
+ * Outputs: `benchmarks/reports/cie-offline-compare.md` +
+ *          `benchmarks/cie/cie-offline-compare.json` (paths configurable).
+ */
+
+import { execFile } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  HONO_SPLIT_MIDDLEWARE,
+  NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS,
+  NEST_EXECUTION_CONTEXT_HOST_CALLERS,
+  NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS,
+  NEST_HELPERS_AFFECTED,
+  NEST_HELPERS_UNAFFECTED,
+  VITEST_FLOW,
+  VITEST_STRINGIFY_CALLERS,
+  FASTIFY_REQUEST_FLOW,
+} from "../agents/corpus/arch/tasks.ts";
+import { loadWorkspaceSnapshot } from "../../lib/code-intelligence/snapshot.ts";
+import {
+  buildQueryWorkspace,
+  isTestPath,
+  queryCallers,
+  queryImporters,
+  queryStatements,
+  type CieQueryWorkspace,
+} from "../../lib/code-intelligence/query.ts";
+import {
+  extractSyntaxFactsFromFile,
+  syntaxGrammarForPath,
+  type SyntaxFileFacts,
+} from "../../lib/code-intelligence/syntax.ts";
+import {
+  extractMultilangSyntaxFactsFromFile,
+  multilangGrammarForPath,
+  loadDefaultMultilangBackend,
+  type MultilangSyntaxFileFacts,
+} from "../../lib/code-intelligence/syntax-multilang.ts";
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested; no I/O)
+// ---------------------------------------------------------------------------
+
+/** UTF-8 byte length of a string — the harness's primary size metric. */
+export function byteLen(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+/** Token proxy used across this repo's probes: bytes / 4, rounded up. */
+export function tokenProxy(bytes: number): number {
+  return Math.ceil(Math.max(0, bytes) / 4);
+}
+
+export interface SetMetrics {
+  readonly expectedCount: number;
+  readonly actualCount: number;
+  readonly hits: number;
+  readonly recall: number;
+  readonly precision: number;
+  readonly jaccard: number;
+  readonly missed: readonly string[];
+  readonly extra: readonly string[];
+}
+
+/** Exact-set comparison of expected (gold) vs actual values. */
+export function setMetrics(expected: readonly string[], actual: readonly string[]): SetMetrics {
+  const exp = new Set(expected);
+  const act = new Set(actual);
+  const missed = [...exp].filter((v) => !act.has(v)).sort();
+  const extra = [...act].filter((v) => !exp.has(v)).sort();
+  const hits = exp.size - missed.length;
+  return {
+    expectedCount: exp.size,
+    actualCount: act.size,
+    hits,
+    recall: exp.size === 0 ? 1 : hits / exp.size,
+    precision: act.size === 0 ? 1 : hits / act.size,
+    jaccard: exp.size + act.size - hits === 0 ? 1 : hits / (exp.size + act.size - hits),
+    missed,
+    extra,
+  };
+}
+
+export function dedupeSorted(values: readonly string[]): readonly string[] {
+  return [...new Set(values)].sort();
+}
+
+export interface FileCandidate {
+  readonly path: string;
+  readonly bytes: number;
+}
+
+/**
+ * Deterministic bounded file selection: sort by path, take files until either
+ * the file-count cap or the total-bytes cap would be exceeded.
+ */
+export function selectBoundedFiles(
+  files: readonly FileCandidate[],
+  maxFiles: number,
+  maxBytes: number,
+): { readonly selected: readonly FileCandidate[]; readonly truncated: boolean; readonly totalBytes: number } {
+  const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const selected: FileCandidate[] = [];
+  let totalBytes = 0;
+  let truncated = sorted.length > 0 && maxFiles <= 0;
+  for (const file of sorted) {
+    if (selected.length >= maxFiles) {
+      truncated = true;
+      break;
+    }
+    if (totalBytes + file.bytes > maxBytes) {
+      truncated = true;
+      continue;
+    }
+    selected.push(file);
+    totalBytes += file.bytes;
+  }
+  if (selected.length < sorted.length && totalBytes >= 0 && maxBytes <= 0) truncated = true;
+  return { selected, truncated: truncated || selected.length < sorted.length, totalBytes };
+}
+
+/** Language label for a path, via the committed CIE grammar maps; null outside CIE grammars. */
+export function languageForPath(path: string): string | null {
+  if (syntaxGrammarForPath(path) !== null) return "typescript";
+  return multilangGrammarForPath(path);
+}
+
+/**
+ * argv safety for execFile (no shell is ever used): every arg must be a
+ * non-empty string without NUL/control characters. Pattern values that could
+ * look like flags are protected by a `--` separator at build time (buildRgArgs).
+ */
+export function isSafeExecArgv(file: string, args: readonly string[]): boolean {
+  if (file.length === 0 || /[\u0000-\u001f\u007f]/.test(file)) return false;
+  return args.every((a) => typeof a === "string" && !/[\u0000-\u001f\u007f]/.test(a));
+}
+
+/** Builds the bounded ripgrep argv for one word/alternation content search. */
+export function buildRgArgs(pattern: string, scopePath: string, maxCountPerFile: number): readonly string[] {
+  return ["-n", "--no-heading", "--max-count", String(Math.max(1, Math.floor(maxCountPerFile))), pattern, "--", scopePath];
+}
+
+/** Builds the bounded grep argv (fallback when rg is absent). */
+export function buildGrepArgs(pattern: string, scopePath: string): readonly string[] {
+  return ["-rnw", "--exclude-dir=node_modules", "--exclude-dir=.git", "--exclude-dir=.codegraph", "--exclude-dir=dist", "--exclude-dir=build", pattern, "--", scopePath];
+}
+
+/** Parses file paths out of `rg -n` / `grep -n` output lines (`path:line:text`). */
+export function extractMatchFiles(stdout: string): readonly string[] {
+  const files: string[] = [];
+  for (const line of stdout.split("\n")) {
+    const match = /^(.+?):\d+:(?:.*)$/.exec(line);
+    if (match?.[1] !== undefined) files.push(match[1].replace(/^\.\//, ""));
+  }
+  return dedupeSorted(files);
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+export interface CompareOptions {
+  readonly repos: readonly string[] | null;
+  readonly maxFiles: number;
+  readonly maxBytes: number;
+  readonly langMaxFiles: number;
+  readonly timeoutMs: number;
+  readonly bashTimeoutMs: number;
+  readonly maxBufferBytes: number;
+  readonly codegraph: "auto" | "off";
+  readonly includeSerena: boolean;
+  readonly outMd: string;
+  readonly outJson: string;
+  readonly help: boolean;
+}
+
+export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const DEFAULT_CACHE = join(process.env["HOME"] ?? tmpdir(), ".cache", "pi-code-intelligence", "bench-repos");
+const DEFAULT_SERENA = "/home/sv-home/dev/upstream/serena/test/resources/repos";
+
+export const KNOWN_REPOS: Readonly<Record<string, string>> = Object.freeze({
+  express: join(DEFAULT_CACHE, "github.com-expressjs-express"),
+  fastify: join(DEFAULT_CACHE, "github.com-fastify-fastify"),
+  hono: join(DEFAULT_CACHE, "github.com-honojs-hono"),
+  nest: join(DEFAULT_CACHE, "github.com-nestjs-nest"),
+  vitest: join(DEFAULT_CACHE, "github.com-vitest-dev-vitest"),
+});
+
+const KNOWN_LANGUAGES: readonly string[] = [
+  "python", "rust", "go", "java", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "typescript",
+];
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+export function parseCompareArgs(argv: readonly string[]): CompareOptions {
+  const value = (name: string): string | undefined => {
+    const prefix = `--${name}=`;
+    const hit = argv.find((a) => a.startsWith(prefix));
+    return hit === undefined ? undefined : hit.slice(prefix.length);
+  };
+  const flag = (name: string): boolean => argv.includes(`--${name}`);
+  const reposRaw = value("repos");
+  return {
+    repos: reposRaw === undefined || reposRaw === "" ? null : reposRaw.split(",").map((s) => s.trim()).filter((s) => s.length > 0),
+    maxFiles: clampInt(value("max-files"), 6000, 1, 10_000),
+    maxBytes: clampInt(value("max-bytes"), 128 * 1024 * 1024, 1024, 512 * 1024 * 1024),
+    langMaxFiles: clampInt(value("lang-max-files"), 60, 1, 500),
+    timeoutMs: clampInt(value("timeout-ms"), 180_000, 1_000, 600_000),
+    bashTimeoutMs: clampInt(value("bash-timeout-ms"), 30_000, 100, 300_000),
+    maxBufferBytes: clampInt(value("max-buffer-bytes"), 4 * 1024 * 1024, 4096, 64 * 1024 * 1024),
+    codegraph: flag("no-codegraph") ? "off" : "auto",
+    includeSerena: !flag("no-serena"),
+    outMd: value("out-md") ?? join(REPO_ROOT, "benchmarks", "reports", "cie-offline-compare.md"),
+    outJson: value("out-json") ?? join(REPO_ROOT, "benchmarks", "cie", "cie-offline-compare.json"),
+    help: flag("help") || argv.includes("-h"),
+  };
+}
+
+export const HELP_TEXT = [
+  "CIE vs Bash vs CodeGraph — offline comparison harness (T7)",
+  "",
+  "Usage: node benchmarks/cie/compare.ts [options]",
+  "  --repos=express,fastify,hono,nest,vitest  cached JS/TS repos to include (default: all present)",
+  "  --max-files=N        snapshot file cap per repo (default 6000, max 10000)",
+  "  --max-bytes=N        snapshot total-bytes cap per repo (default 134217728)",
+  "  --lang-max-files=N   files per multi-language fixture (default 60)",
+  "  --timeout-ms=N       per-phase timeout (default 180000)",
+  "  --bash-timeout-ms=N  per bash-command timeout (default 30000)",
+  "  --max-buffer-bytes=N output cap per child command (default 4194304)",
+  "  --no-codegraph       skip CodeGraph probes entirely",
+  "  --no-serena          skip the upstream Serena multi-language fixtures",
+  "  --out-md=PATH        markdown report path",
+  "  --out-json=PATH      JSON report path",
+  "",
+  "Safety: read-only on caches/fixtures; CodeGraph indexes only temp copies;",
+  "no network, no installs, no model runs, argv-only child processes (no shell).",
+].join("\n");
+
+// ---------------------------------------------------------------------------
+// Bounded child process runner (execFile, no shell)
+// ---------------------------------------------------------------------------
+
+export interface BoundedRunResult {
+  readonly status: "ok" | "exit-nonzero" | "timeout" | "unavailable" | "rejected-argv" | "output-truncated";
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly ms: number;
+  readonly bytes: number;
+  readonly exitCode: number | null;
+}
+
+export async function runBounded(
+  file: string,
+  args: readonly string[],
+  opts: { readonly cwd?: string; readonly timeoutMs: number; readonly maxBufferBytes: number },
+): Promise<BoundedRunResult> {
+  const started = Date.now();
+  if (!isSafeExecArgv(file, args)) {
+    return { status: "rejected-argv", stdout: "", stderr: "unsafe argv rejected", ms: 0, bytes: 0, exitCode: null };
+  }
+  return await new Promise<BoundedRunResult>((resolveRun) => {
+    execFile(
+      file,
+      [...args],
+      { cwd: opts.cwd, timeout: opts.timeoutMs, maxBuffer: opts.maxBufferBytes, shell: false, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        const out = typeof stdout === "string" ? stdout : "";
+        const err = typeof stderr === "string" ? stderr : "";
+        const ms = Date.now() - started;
+        if (error !== null && error !== undefined) {
+          const code = (error as NodeJS.ErrnoException).code;
+          const killed = (error as { killed?: boolean }).killed === true;
+          if (code === "ENOENT") {
+            resolveRun({ status: "unavailable", stdout: out, stderr: err, ms, bytes: byteLen(out), exitCode: null });
+          } else if (killed || (error as { signal?: string }).signal !== undefined) {
+            resolveRun({ status: "timeout", stdout: out, stderr: err, ms, bytes: byteLen(out), exitCode: null });
+          } else if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || /maxBuffer/i.test(error.message)) {
+            resolveRun({ status: "output-truncated", stdout: out, stderr: err, ms, bytes: byteLen(out), exitCode: null });
+          } else {
+            resolveRun({ status: "exit-nonzero", stdout: out, stderr: err, ms, bytes: byteLen(out), exitCode: typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : null });
+          }
+          return;
+        }
+        resolveRun({ status: "ok", stdout: out, stderr: err, ms, bytes: byteLen(out), exitCode: 0 });
+      },
+    );
+  });
+}
+
+async function probeTool(file: string, versionArgs: readonly string[], opts: CompareOptions): Promise<{ readonly available: boolean; readonly version: string | null }> {
+  const run = await runBounded(file, versionArgs, { timeoutMs: Math.min(5000, opts.bashTimeoutMs), maxBufferBytes: 64 * 1024 });
+  if (run.status !== "ok") return { available: false, version: null };
+  const first = (run.stdout.trim().split("\n")[0] ?? "").trim();
+  return { available: true, version: first === "" ? null : first.slice(0, 120) };
+}
+
+// ---------------------------------------------------------------------------
+// Report types
+// ---------------------------------------------------------------------------
+
+export interface ApproachResult {
+  readonly status: string;
+  readonly ms: number;
+  readonly outputBytes: number;
+  readonly tokensProxy: number;
+  readonly calls: number;
+  readonly answerFiles: readonly string[];
+  readonly answerLines: readonly string[];
+  readonly metrics?: SetMetrics;
+  readonly detail: string;
+}
+
+export interface CaseResult {
+  readonly id: string;
+  readonly kind: "gold-js" | "real-js" | "multilang" | "fallback";
+  readonly language: string;
+  readonly project: string;
+  readonly rootKind: string;
+  readonly filesScanned: number;
+  readonly sourceBytes: number;
+  readonly truncatedScope: boolean;
+  readonly cie: ApproachResult;
+  readonly bash: ApproachResult;
+  readonly codegraph: {
+    readonly status: string;
+    readonly available: boolean;
+    readonly initMs: number | null;
+    readonly queryMs: number | null;
+    readonly outputBytes: number;
+    readonly tokensProxy: number;
+    readonly answerFiles: readonly string[];
+    readonly detail: string;
+  };
+  readonly notes: readonly string[];
+}
+
+export interface CompareReport {
+  readonly generatedAt: string;
+  readonly nodeVersion: string;
+  readonly options: {
+    readonly maxFiles: number;
+    readonly maxBytes: number;
+    readonly langMaxFiles: number;
+    readonly codegraph: string;
+    readonly includeSerena: boolean;
+  };
+  readonly tools: {
+    readonly rg: { readonly available: boolean; readonly version: string | null };
+    readonly grep: { readonly available: boolean; readonly version: string | null };
+    readonly codegraph: { readonly available: boolean; readonly version: string | null };
+  };
+  readonly reposPresent: Readonly<Record<string, boolean>>;
+  readonly serenaPresent: boolean;
+  readonly cases: readonly CaseResult[];
+  readonly summary: {
+    readonly totalCases: number;
+    readonly goldCases: number;
+    readonly cieWinsBytes: number;
+    readonly bashWinsBytes: number;
+    readonly defects: readonly string[];
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Small filesystem helpers (read-only walks; writes only under temp dirs)
+// ---------------------------------------------------------------------------
+
+function toPosix(p: string): string {
+  return p.split(sep).join("/");
+}
+
+function walkFilesBounded(root: string, opts: { readonly maxFiles: number; readonly maxFileBytes: number; readonly accept: (rel: string) => boolean }): { readonly files: readonly string[]; readonly truncated: boolean } {
+  const out: string[] = [];
+  let truncated = false;
+  const queue: string[] = [root];
+  const skipDirs = new Set([".git", "node_modules", ".codegraph", "dist", "build", "coverage", "target", ".cache"]);
+  while (queue.length > 0) {
+    const dir = queue.shift() as string;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const entry of entries) {
+      const abs = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) queue.push(abs);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const rel = toPosix(relative(root, abs));
+      if (!opts.accept(rel)) continue;
+      let size = 0;
+      try {
+        size = statSync(abs).size;
+      } catch {
+        continue;
+      }
+      if (size > opts.maxFileBytes) continue;
+      if (out.length >= opts.maxFiles) {
+        truncated = true;
+        continue;
+      }
+      out.push(abs);
+    }
+  }
+  out.sort();
+  return { files: out, truncated };
+}
+
+function renderLines(lines: readonly string[]): { readonly outputBytes: number; readonly tokensProxy: number } {
+  const text = lines.join("\n") + (lines.length > 0 ? "\n" : "");
+  const bytes = byteLen(text);
+  return { outputBytes: bytes, tokensProxy: tokenProxy(bytes) };
+}
+
+function failedApproach(status: string, detail: string, ms = 0): ApproachResult {
+  return { status, ms, outputBytes: 0, tokensProxy: 0, calls: 0, answerFiles: [], answerLines: [], detail };
+}
+
+// ---------------------------------------------------------------------------
+// Bash-equivalent search
+// ---------------------------------------------------------------------------
+
+interface BashSearchOutcome {
+  readonly result: ApproachResult;
+  readonly files: readonly string[];
+}
+
+async function bashSearch(
+  root: string,
+  pattern: string,
+  opts: CompareOptions & { readonly tools: CompareReport["tools"]; readonly scopePath?: string; readonly word?: boolean; readonly goldFiles?: readonly string[] },
+): Promise<BashSearchOutcome> {
+  const scope = opts.scopePath ?? ".";
+  const started = Date.now();
+  let run: BoundedRunResult;
+  let toolName: string;
+  if (opts.tools.rg.available) {
+    toolName = "rg";
+    const args = opts.word === false
+      ? ["-n", "--no-heading", "--max-count", "200", pattern, "--", scope]
+      : buildRgArgs(pattern, scope, 200);
+    run = await runBounded("rg", args, { cwd: root, timeoutMs: opts.bashTimeoutMs, maxBufferBytes: opts.maxBufferBytes });
+  } else if (opts.tools.grep.available) {
+    toolName = "grep";
+    run = await runBounded("grep", buildGrepArgs(pattern, scope), { cwd: root, timeoutMs: opts.bashTimeoutMs, maxBufferBytes: opts.maxBufferBytes });
+  } else {
+    // Node-fs fallback: same word/alternation semantics over bounded files.
+    toolName = "node-fs";
+    const regex = new RegExp(pattern.split("|").map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    const walk = walkFilesBounded(root, {
+      maxFiles: opts.maxFiles,
+      maxFileBytes: 1024 * 1024,
+      accept: (rel) => languageForPath(rel) !== null,
+    });
+    const lines: string[] = [];
+    let bytes = 0;
+    for (const abs of walk.files) {
+      if (bytes > opts.maxBufferBytes) break;
+      let content: string;
+      try {
+        content = readFileSync(abs, "utf8");
+      } catch {
+        continue;
+      }
+      const rel = toPosix(relative(root, abs));
+      content.split("\n").forEach((line, i) => {
+        regex.lastIndex = 0;
+        if (regex.test(line)) lines.push(`${rel}:${String(i + 1)}:${line.slice(0, 300)}`);
+      });
+      bytes += byteLen(content);
+    }
+    const stdout = lines.join("\n");
+    const files = extractMatchFiles(stdout);
+    const result: ApproachResult = {
+      status: "ok",
+      ms: Date.now() - started,
+      outputBytes: byteLen(stdout),
+      tokensProxy: tokenProxy(byteLen(stdout)),
+      calls: 1,
+      answerFiles: files,
+      answerLines: lines,
+      ...(opts.goldFiles !== undefined ? { metrics: setMetrics(opts.goldFiles, files) } : {}),
+      detail: `${toolName} word search for ${JSON.stringify(pattern)} in ${scope}`,
+    };
+    return { result, files };
+  }
+  const files = extractMatchFiles(run.stdout);
+  const result: ApproachResult = {
+    status: run.status === "ok" || run.status === "output-truncated" ? "ok" : run.status,
+    ms: run.ms,
+    outputBytes: run.bytes,
+    tokensProxy: tokenProxy(run.bytes),
+    calls: 1,
+    answerFiles: files,
+    answerLines: run.stdout.split("\n").filter((l) => l.length > 0),
+    ...(opts.goldFiles !== undefined ? { metrics: setMetrics(opts.goldFiles, files) } : {}),
+    detail: `${toolName} search ${JSON.stringify(pattern)} in ${scope}; exit=${String(run.exitCode)}${run.status === "output-truncated" ? "; output truncated at cap" : ""}`,
+  };
+  return { result, files };
+}
+
+// ---------------------------------------------------------------------------
+// CIE workspace (JS/TS snapshot + query layer)
+// ---------------------------------------------------------------------------
+
+interface CieWorkspaceOutcome {
+  readonly ws: CieQueryWorkspace | null;
+  readonly filesScanned: number;
+  readonly sourceBytes: number;
+  readonly truncatedScope: boolean;
+  readonly buildMs: number;
+  readonly snapshotMs: number;
+  readonly detail: string;
+}
+
+async function buildCieWorkspace(root: string, opts: CompareOptions): Promise<CieWorkspaceOutcome> {
+  const t0 = Date.now();
+  const snapStart = Date.now();
+  const outcome = await loadWorkspaceSnapshot({ root, maxFiles: opts.maxFiles, maxBytes: opts.maxBytes, deadlineMs: opts.timeoutMs });
+  const snapshotMs = Date.now() - snapStart;
+  if (outcome.status !== "loaded") {
+    return { ws: null, filesScanned: 0, sourceBytes: 0, truncatedScope: false, buildMs: Date.now() - t0, snapshotMs, detail: `snapshot ${outcome.status}` };
+  }
+  const snap = outcome.snapshot;
+  const ws = await buildQueryWorkspace(snap.files);
+  return {
+    ws,
+    filesScanned: snap.stats.files,
+    sourceBytes: snap.stats.bytes,
+    truncatedScope: snap.truncated,
+    buildMs: Date.now() - t0,
+    snapshotMs,
+    detail: `snapshot ${snap.stats.files} files/${snap.stats.bytes} B in ${String(snapshotMs)} ms; truncated=${String(snap.truncated)}`,
+  };
+}
+
+function goldFlowDeclarationMetrics(ws: CieQueryWorkspace, flow: readonly string[]): { readonly hits: number; readonly total: number; readonly lines: readonly string[] } {
+  let hits = 0;
+  const lines: string[] = [];
+  for (const entry of flow) {
+    const parts = entry.split(":");
+    const name = parts[parts.length - 1] as string;
+    const line = Number(parts[parts.length - 2]);
+    const file = parts.slice(0, -2).join(":");
+    const facts = ws.factsByPath.get(file);
+    const hit = facts !== undefined && facts.declarations.some((d) => d.name === name && d.range.startLine === line);
+    if (hit) hits += 1;
+    lines.push(`${hit ? "hit" : "miss"} ${entry}`);
+  }
+  return { hits, total: flow.length, lines };
+}
+
+// ---------------------------------------------------------------------------
+// Embedded fallback fixtures (always available, no external input)
+// ---------------------------------------------------------------------------
+
+const FALLBACK_FILES: Readonly<Record<string, string>> = Object.freeze({
+  "package.json": JSON.stringify({ name: "cie-fallback", type: "module", exports: { "./display": "./src/display.ts", "./barrel": "./src/barrel.ts" } }, null, 2) + "\n",
+  "src/display.ts": "export function stringify(value: unknown): string {\n  return JSON.stringify(value);\n}\n",
+  "src/barrel.ts": "export { stringify } from \"./display\";\n",
+  "src/user.ts": "import { stringify as s } from \"./display\";\nexport function show(v: unknown) {\n  const a = s(v);\n  const b = JSON.stringify(v);\n  return a + b;\n}\n",
+  "src/host.ts": "import { stringify } from \"./display\";\nexport function render(v: unknown) {\n  return stringify(v);\n}\n",
+  "src/barrel-user.ts": "import { stringify } from \"./barrel\";\nexport const viaBarrel = stringify({});\n",
+  "src/import-only.ts": "import { stringify } from \"./display\";\nexport const alias = stringify;\n",
+  "src/show.test.ts": "import { stringify as ts } from \"./display\";\nexport function check(v: unknown) {\n  return ts(v);\n}\n",
+  "sample.py": "import os\nfrom collections import OrderedDict\n\ndef helper(x):\n    return str(x)\n\ndef greet(name):\n    return helper(name)\n",
+  "main.go": "package main\n\nimport \"fmt\"\n\nfunc Greet() string { return fmt.Sprint(\"hi\") }\n\nfunc main() { fmt.Println(Greet()) }\n",
+  "lib.rs": "use std::fmt;\n\npub fn greet() -> String { fmt::format(format_args!(\"hi\")) }\n\nfn main() { let _ = greet(); }\n",
+  "Main.java": "import java.util.List;\n\npublic class Main {\n    public static String greet() { return \"hi\"; }\n    public static void main(String[] args) { List.of(greet()); }\n}\n",
+  "Program.cs": "using System;\n\npublic class Program {\n    public static string Greet() { return \"hi\"; }\n    public static void Main() { Console.WriteLine(Greet()); }\n}\n",
+  "main.rb": "require_relative 'lib'\n\ndef greet(name)\n  helper(name)\nend\n",
+  "main.lua": "local mod = require(\"mod\")\n\nlocal function greet()\n  return mod.help()\nend\n\nreturn greet\n",
+  "run.sh": "#!/usr/bin/env bash\nsource ./utils.sh\nexport GREETING=hi\n\ngreet() {\n  echo \"$GREETING\"\n}\n\ngreet\n",
+  "demo.cpp": "#include <string>\n\nstd::string greet() { return \"hi\"; }\n\nint main() { return greet().empty() ? 1 : 0; }\n",
+  "data.json": "{\n  \"name\": \"cie-fallback\",\n  \"version\": \"0.1.0\",\n  \"private\": true\n}\n",
+  "config.yaml": "name: cie-fallback\nversion: 0.1.0\nfeatures:\n  cie: true\n",
+});
+
+const FALLBACK_GOLD_CALLERS: readonly string[] = ["src/barrel-user.ts", "src/host.ts", "src/user.ts"];
+const FALLBACK_GOLD_TESTS: readonly string[] = ["src/show.test.ts"];
+
+interface TempFixture {
+  readonly root: string;
+}
+
+function writeFallbackFixture(): TempFixture {
+  const root = mkdtempSync(join(tmpdir(), "cie-compare-fallback-"));
+  for (const [rel, content] of Object.entries(FALLBACK_FILES)) {
+    const abs = join(root, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+  }
+  return { root };
+}
+
+function cleanupTemp(root: string): void {
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch {
+    // Temp dir leftovers are named in the report notes by the caller when known.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CodeGraph probe (temp copies only)
+// ---------------------------------------------------------------------------
+
+interface CodegraphOutcome {
+  readonly status: string;
+  readonly available: boolean;
+  readonly initMs: number | null;
+  readonly queryMs: number | null;
+  readonly outputBytes: number;
+  readonly tokensProxy: number;
+  readonly answerFiles: readonly string[];
+  readonly detail: string;
+}
+
+const CODEGRAPH_SKIP: CodegraphOutcome = {
+  status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0,
+  answerFiles: [], detail: "codegraph unavailable or disabled",
+};
+
+function extractCodegraphFiles(stdout: string, root: string): readonly string[] {
+  const files = new Set<string>();
+  const quoted = /"file(?:Path)?"\s*:\s*"([^"]+)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = quoted.exec(stdout)) !== null) {
+    if (match[1] !== undefined) files.add(match[1].replace(/^\.\//, ""));
+  }
+  if (files.size === 0) {
+    for (const f of extractMatchFiles(stdout)) files.add(f);
+  }
+  // Some payloads carry absolute temp paths; relativize when possible.
+  const rel = [...files].map((f) => (f.startsWith(root) ? toPosix(relative(root, f)) : f.replace(/^\.\//, "")));
+  return dedupeSorted(rel);
+}
+
+async function codegraphOnTempCopy(
+  sourceRoot: string,
+  symbol: string,
+  opts: CompareOptions,
+  tools: CompareReport["tools"],
+  fileFilter: ((rel: string) => boolean) | null,
+): Promise<CodegraphOutcome> {
+  if (opts.codegraph === "off") return { ...CODEGRAPH_SKIP, detail: "codegraph disabled by --no-codegraph" };
+  if (!tools.codegraph.available) return { ...CODEGRAPH_SKIP, detail: "codegraph CLI not on PATH (install is out of scope for this offline harness)" };
+  const tempRoot = mkdtempSync(join(tmpdir(), "cie-compare-codegraph-"));
+  try {
+    const skipDirs = new Set([".git", "node_modules", ".codegraph", "dist", "build", "coverage", "target", ".cache"]);
+    cpSync(sourceRoot, tempRoot, {
+      recursive: true,
+      filter: (src) => {
+        const rel = toPosix(relative(sourceRoot, src));
+        if (rel === "") return true;
+        const parts = rel.split("/");
+        if (parts.some((p) => skipDirs.has(p))) return false;
+        return fileFilter === null || fileFilter(rel);
+      },
+    });
+    const init = await runBounded("codegraph", ["init", "-y", tempRoot], { timeoutMs: opts.timeoutMs, maxBufferBytes: opts.maxBufferBytes });
+    if (init.status !== "ok") {
+      return {
+        status: `init-${init.status}`, available: true, initMs: init.ms, queryMs: null,
+        outputBytes: init.bytes, tokensProxy: tokenProxy(init.bytes), answerFiles: [],
+        detail: `codegraph init on temp copy failed (${init.status}); no repo was indexed in place`,
+      };
+    }
+    const commands: readonly (readonly string[])[] = [
+      ["query", symbol, "-j", "-l", "10"],
+      ["callers", symbol, "-j", "-l", "20"],
+      ["impact", symbol, "-j", "-d", "2"],
+    ];
+    let totalMs = 0;
+    let totalBytes = 0;
+    const allFiles = new Set<string>();
+    const details: string[] = [];
+    for (const argv of commands) {
+      const run = await runBounded("codegraph", [...argv, "-p", tempRoot], { timeoutMs: opts.bashTimeoutMs, maxBufferBytes: opts.maxBufferBytes });
+      totalMs += run.ms;
+      totalBytes += run.bytes;
+      details.push(`${argv[0]}:${run.status}`);
+      if (run.stdout.length > 0) {
+        for (const f of extractCodegraphFiles(run.stdout, tempRoot)) allFiles.add(f);
+      }
+    }
+    return {
+      status: "ok", available: true, initMs: init.ms, queryMs: totalMs,
+      outputBytes: totalBytes, tokensProxy: tokenProxy(totalBytes),
+      answerFiles: dedupeSorted([...allFiles]),
+      detail: `temp-copy index (init ${String(init.ms)} ms); ${details.join(", ")}`,
+    };
+  } finally {
+    cleanupTemp(tempRoot);
+  }
+}
+
+function skippedCodegraph(reason: string): CodegraphOutcome {
+  return { ...CODEGRAPH_SKIP, detail: reason };
+}
+
+// ---------------------------------------------------------------------------
+// Case builders
+// ---------------------------------------------------------------------------
+
+function isGoldNonTestVitest(file: string): boolean {
+  if (isTestPath(file)) return false;
+  const segments = file.split("/");
+  if (segments.includes("test") || segments.includes("__tests__")) return false;
+  return true;
+}
+
+async function runGoldVitestStringify(root: string, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`];
+  let cie: ApproachResult;
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const callers = queryCallers(cieWs.ws, { targetFile: "packages/utils/src/display.ts", exportedName: "stringify", limit: 1000 });
+    const importers = queryImporters(cieWs.ws, { targetFile: "packages/utils/src/display.ts", exportedName: "stringify", limit: 1000 });
+    const ms = Date.now() - t0;
+    const files = dedupeSorted(callers.items.map((c) => c.file).filter(isGoldNonTestVitest));
+    const lines = callers.items.map((c) => `${c.file}:${String(c.range.startLine)} call ${c.calleeText} via=${c.via}`);
+    const rendered = renderLines(lines);
+    const metrics = setMetrics(VITEST_STRINGIFY_CALLERS, files);
+    cie = {
+      status: callers.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles: files, answerLines: lines, metrics,
+      detail: `queryCallers(stringify) direct+via=${String(importers.direct.total + importers.viaReexport.total)} importers; coverage=${callers.coverage}; unresolvedTotal=${String(callers.unresolvedTotal)}`,
+    };
+    if (metrics.missed.length > 0) notes.push(`CIE missed gold callers: ${metrics.missed.join(", ")}`);
+    if (metrics.extra.length > 0) notes.push(`CIE extra caller files vs gold: ${metrics.extra.join(", ")}`);
+  }
+  const bash = await bashSearch(root, "stringify", { ...opts, tools, scopePath: "packages", goldFiles: VITEST_STRINGIFY_CALLERS });
+  return {
+    id: "gold-vitest-stringify-callers", kind: "gold-js", language: "typescript", project: "vitest",
+    rootKind: "pinned-cache (read-only snapshot)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: skippedCodegraph("bounded budget: vitest cache too large for temp-copy indexing here; CodeGraph measured on fallback + express temp copies (see those cases)"),
+    notes,
+  };
+}
+
+async function runGoldNestExecutionContext(root: string, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`];
+  let cie: ApproachResult;
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const target = "packages/core/helpers/execution-context-host.ts";
+    const callers = queryCallers(cieWs.ws, { targetFile: target, exportedName: "ExecutionContextHost", limit: 1000 });
+    const importers = queryImporters(cieWs.ws, { targetFile: target, exportedName: "ExecutionContextHost", typeOnly: "include", limit: 1000 });
+    const ms = Date.now() - t0;
+    const nonTest = (f: string): boolean => !f.includes(".spec.") && !f.split("/").includes("test");
+    const callerFiles = dedupeSorted(callers.items.map((c) => c.file).filter(nonTest).filter((f) => f.startsWith("packages/")));
+    const directFiles = dedupeSorted(importers.direct.items.map((e) => e.file).filter(nonTest).filter((f) => f.startsWith("packages/")));
+    const viaFiles = dedupeSorted(importers.viaReexport.items.map((e) => e.file).filter(nonTest).filter((f) => f.startsWith("packages/")));
+    const callerMetrics = setMetrics(NEST_EXECUTION_CONTEXT_HOST_CALLERS, callerFiles);
+    const lines = [
+      ...callerFiles.map((f) => `caller ${f}`),
+      ...viaFiles.map((f) => `importer via-reexport ${f}`),
+      ...directFiles.map((f) => `importer direct ${f}`),
+    ].sort();
+    const rendered = renderLines(lines);
+    cie = {
+      status: callers.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles: callerFiles, answerLines: lines, metrics: callerMetrics,
+      detail: `queryCallers+queryImporters(typeOnly=include) callers=${String(callerFiles.length)} directImporters=${String(directFiles.length)} viaReexportImporters=${String(viaFiles.length)}; coverage=${callers.coverage}`,
+    };
+    const directMetrics = setMetrics(NEST_EXECUTION_CONTEXT_DIRECT_IMPORTERS, directFiles);
+    const viaMetrics = setMetrics(NEST_EXECUTION_CONTEXT_VIA_REEXPORT_IMPORTERS, viaFiles);
+    notes.push(`import partition vs gold: direct recall=${directMetrics.recall.toFixed(2)} via recall=${viaMetrics.recall.toFixed(2)}`);
+    if (callerMetrics.missed.length > 0) notes.push(`CIE missed gold callers: ${callerMetrics.missed.join(", ")}`);
+    if (callerMetrics.extra.length > 0) notes.push(`CIE extra caller files vs gold: ${callerMetrics.extra.join(", ")}`);
+  }
+  const bash = await bashSearch(root, "ExecutionContextHost", { ...opts, tools, scopePath: "packages", goldFiles: NEST_EXECUTION_CONTEXT_HOST_CALLERS });
+  return {
+    id: "gold-nest-execution-context", kind: "gold-js", language: "typescript", project: "nest",
+    rootKind: "pinned-cache (read-only snapshot)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: skippedCodegraph("bounded budget: nest cache too large for temp-copy indexing here; CodeGraph measured on fallback + express temp copies (see those cases)"),
+    notes,
+  };
+}
+
+async function runGoldNestHelpers(root: string, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`];
+  let cie: ApproachResult;
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const symbols: readonly (readonly [string, string])[] = [
+      ["packages/core/helpers/context-id-factory.ts", "ContextIdFactory"],
+      ["packages/core/helpers/http-adapter-host.ts", "HttpAdapterHost"],
+    ];
+    const affected = new Set<string>();
+    const unaffected = new Set<string>();
+    for (const [target, name] of symbols) {
+      const importers = queryImporters(cieWs.ws, { targetFile: target, exportedName: name, typeOnly: "include", limit: 1000 });
+      const nonTest = (f: string): boolean => !f.includes(".spec.") && !f.split("/").includes("test") && f.startsWith("packages/");
+      for (const e of importers.viaReexport.items) if (nonTest(e.file)) affected.add(e.file);
+      for (const e of importers.direct.items) if (nonTest(e.file)) unaffected.add(e.file);
+    }
+    affected.delete("packages/core/helpers/index.ts");
+    unaffected.delete("packages/core/helpers/index.ts");
+    const ms = Date.now() - t0;
+    const affectedFiles = dedupeSorted([...affected]);
+    const unaffectedFiles = dedupeSorted([...unaffected].filter((f) => !affected.has(f)));
+    const metrics = setMetrics(NEST_HELPERS_AFFECTED, affectedFiles);
+    const lines = [...affectedFiles.map((f) => `affected ${f}`), ...unaffectedFiles.map((f) => `unaffected ${f}`)].sort();
+    const rendered = renderLines(lines);
+    cie = {
+      status: "partial-or-complete", ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles: affectedFiles, answerLines: lines, metrics,
+      detail: `helpers impact: affected=${String(affectedFiles.length)} unaffected=${String(unaffectedFiles.length)} (gold affected=${String(NEST_HELPERS_AFFECTED.length)} unaffected=${String(NEST_HELPERS_UNAFFECTED.length)})`,
+    };
+    const unaffMetrics = setMetrics(NEST_HELPERS_UNAFFECTED, unaffectedFiles);
+    notes.push(`unaffected partition recall=${unaffMetrics.recall.toFixed(2)}`);
+  }
+  const bash = await bashSearch(root, "ContextIdFactory|HttpAdapterHost", { ...opts, tools, scopePath: "packages", word: false, goldFiles: NEST_HELPERS_AFFECTED });
+  return {
+    id: "gold-nest-helpers-impact", kind: "gold-js", language: "typescript", project: "nest",
+    rootKind: "pinned-cache (read-only snapshot)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: skippedCodegraph("bounded budget: same large-cache reason as gold-nest-execution-context"),
+    notes,
+  };
+}
+
+async function runGoldFlowCase(
+  id: string,
+  project: string,
+  root: string,
+  flow: readonly string[],
+  bashPattern: string,
+  bashScope: string,
+  opts: CompareOptions,
+  tools: CompareReport["tools"],
+): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`];
+  let cie: ApproachResult;
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const stmts = queryStatements(cieWs.ws, { kind: "declaration", includeDeclarations: true, limit: 1000 });
+    const flowResult = goldFlowDeclarationMetrics(cieWs.ws, flow);
+    const ms = Date.now() - t0;
+    const answerFiles = dedupeSorted(flow.map((e) => e.split(":").slice(0, -2).join(":")));
+    const metrics = setMetrics(answerFiles, dedupeSorted(flowResult.lines.filter((l) => l.startsWith("hit")).map((l) => l.slice(4).split(":").slice(0, -2).join(":"))));
+    const rendered = renderLines(flowResult.lines);
+    cie = {
+      status: stmts.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles, answerLines: flowResult.lines, metrics,
+      detail: `declaration lookup hits=${String(flowResult.hits)}/${String(flowResult.total)} exact file:line:name; statement coverage=${stmts.coverage}`,
+    };
+    if (flowResult.hits < flowResult.total) {
+      notes.push(`CIE declaration misses: ${flowResult.lines.filter((l) => l.startsWith("miss")).map((l) => l.slice(5)).join(", ")}`);
+    }
+  }
+  const bash = await bashSearch(root, bashPattern, { ...opts, tools, scopePath: bashScope, word: false });
+  return {
+    id, kind: "gold-js", language: project === "fastify" ? "javascript" : "typescript", project,
+    rootKind: "pinned-cache (read-only snapshot)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: skippedCodegraph("bounded budget: large-cache temp-copy indexing skipped here; CodeGraph measured on fallback + express temp copies"),
+    notes,
+  };
+}
+
+async function runGoldHonoMiddleware(root: string, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`];
+  let cie: ApproachResult;
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const dirs = new Set<string>();
+    const reexports = queryStatements(cieWs.ws, { kind: "re-export", scope: "src/middleware", limit: 1000 });
+    for (const item of reexports.items) {
+      if (!item.file.endsWith("/index.ts")) continue;
+      if (item.specifier === null || !item.specifier.startsWith("./")) continue;
+      const resolution = cieWs.ws.graph.resolveModule(item.file, item.specifier);
+      if (resolution.status !== "resolved" || resolution.targetFile === undefined) continue;
+      const targetFacts = cieWs.ws.factsByPath.get(resolution.targetFile);
+      if (targetFacts === undefined) continue;
+      const dir = item.file.slice(0, -"/index.ts".length);
+      const targetDir = resolution.targetFile.slice(0, resolution.targetFile.lastIndexOf("/"));
+      if (targetDir !== dir) continue;
+      const isFactory = item.bindings.some((b) => {
+        const name = b.sourceName;
+        if (name === null) return false;
+        return targetFacts.declarations.some(
+          (d) =>
+            d.exported &&
+            d.name === name &&
+            (d.kind === "function" ||
+              (d.kind === "variable" &&
+                (d.initializerKind === "call" || d.initializerKind === "arrow_function" || d.initializerKind === "function_expression"))),
+        );
+      });
+      if (isFactory) dirs.add(dir);
+    }
+    const ms = Date.now() - t0;
+    const answerFiles = dedupeSorted([...dirs]);
+    const metrics = setMetrics(HONO_SPLIT_MIDDLEWARE, answerFiles);
+    const rendered = renderLines(answerFiles);
+    cie = {
+      status: reexports.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles, answerLines: answerFiles, metrics,
+      detail: `re-export statements resolved over src/middleware; coverage=${reexports.coverage}`,
+    };
+    if (metrics.missed.length > 0) notes.push(`CIE missed gold middleware dirs: ${metrics.missed.join(", ")}`);
+    if (metrics.extra.length > 0) notes.push(`CIE extra middleware dirs vs gold: ${metrics.extra.join(", ")}`);
+  }
+  const bash = await bashSearch(root, "export\\s+\\{", { ...opts, tools, scopePath: "src/middleware", word: false, goldFiles: HONO_SPLIT_MIDDLEWARE.map((d) => `${d}/index.ts`) });
+  return {
+    id: "gold-hono-middleware-reexports", kind: "gold-js", language: "typescript", project: "hono",
+    rootKind: "pinned-cache (read-only snapshot)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: skippedCodegraph("bounded budget: temp-copy indexing skipped here; CodeGraph measured on fallback + express temp copies"),
+    notes,
+  };
+}
+
+async function runRealSymbolCase(
+  id: string,
+  project: string,
+  root: string,
+  targetFile: string,
+  symbol: string,
+  bashScope: string,
+  opts: CompareOptions,
+  tools: CompareReport["tools"],
+  withCodegraph: boolean,
+): Promise<CaseResult> {
+  const cieWs = await buildCieWorkspace(root, opts);
+  const notes: string[] = [`CIE ${cieWs.detail}`, "no full gold for this repo: sets compare CIE vs Bash agreement (Jaccard), not recall"];
+  let cie: ApproachResult;
+  let cieFiles: readonly string[] = [];
+  if (cieWs.ws === null) {
+    cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+  } else {
+    const t0 = Date.now();
+    const decls = queryStatements(cieWs.ws, { kind: "declaration", includeDeclarations: true, name: symbol, limit: 1000 });
+    const callers = queryCallers(cieWs.ws, { targetFile, exportedName: symbol, limit: 1000 });
+    const ms = Date.now() - t0;
+    cieFiles = dedupeSorted(decls.items.map((i) => i.file));
+    const lines = [
+      ...decls.items.map((i) => `${i.file}:${String(i.range.startLine)} declaration ${symbol}`),
+      ...callers.items.map((c) => `${c.file}:${String(c.range.startLine)} caller ${c.calleeText}`),
+    ];
+    const rendered = renderLines(lines);
+    cie = {
+      status: decls.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+      answerFiles: cieFiles, answerLines: lines,
+      detail: `declarations=${String(decls.total)} verifiedCallers=${String(callers.total)} unverified=${String(callers.unverified.length)}; coverage=${decls.coverage}`,
+    };
+    if (callers.total === 0 && decls.total > 0) {
+      notes.push(`CIE found declarations of ${symbol} but no verified callers (possible CJS/dynamic/export-shape limit; see query limits)`);
+    }
+  }
+  const bash = await bashSearch(root, symbol, { ...opts, tools, scopePath: bashScope });
+  const agreement = setMetrics(cieFiles, bash.files);
+  notes.push(`CIE-declaration files vs Bash match files Jaccard=${agreement.jaccard.toFixed(2)} (CIE ${String(cieFiles.length)} files, Bash ${String(bash.files.length)} files)`);
+  const cg = withCodegraph
+    ? await codegraphOnTempCopy(root, symbol, opts, tools, null)
+    : skippedCodegraph("bounded budget: large-cache temp-copy indexing skipped in this harness run");
+  return {
+    id, kind: "real-js", language: "javascript", project,
+    rootKind: "pinned-cache (read-only snapshot; CodeGraph on temp copy when run)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+    truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+    codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail },
+    notes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-language (Serena) cases
+// ---------------------------------------------------------------------------
+
+function serenaLanguageRoot(base: string, language: string): string | null {
+  const langDir = join(base, language);
+  if (!existsSync(langDir)) return null;
+  const preferred = join(langDir, "test_repo");
+  if (existsSync(preferred)) return preferred;
+  const entries = readdirSync(langDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  for (const name of entries) {
+    const candidate = join(langDir, name);
+    const walk = walkFilesBounded(candidate, { maxFiles: 1, maxFileBytes: 1024 * 1024, accept: () => true });
+    if (walk.files.length > 0) return candidate;
+  }
+  return null;
+}
+
+async function runMultilangCase(language: string, root: string, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const notes: string[] = ["no full gold: CIE declaration set vs Bash word-search agreement; parse-status counts are the primary evidence"];
+  const isTs = language === "typescript";
+  const walk = walkFilesBounded(root, {
+    maxFiles: opts.langMaxFiles,
+    maxFileBytes: 512 * 1024,
+    accept: (rel) => (isTs ? syntaxGrammarForPath(rel) !== null : multilangGrammarForPath(rel) === language),
+  });
+  const t0 = Date.now();
+  const statusCounts: Record<string, number> = {};
+  let declCount = 0;
+  let stmtCount = 0;
+  let callCount = 0;
+  let keyCount = 0;
+  let sourceBytes = 0;
+  const declLinesByName = new Map<string, string[]>();
+  const keyLinesByName = new Map<string, string[]>();
+  const filesByName = new Map<string, Set<string>>();
+  const noteFile = (name: string, rel: string): void => {
+    const set = filesByName.get(name) ?? new Set<string>();
+    set.add(rel);
+    filesByName.set(name, set);
+  };
+  if (isTs) {
+    for (const abs of walk.files) {
+      let facts: SyntaxFileFacts;
+      try {
+        facts = await extractSyntaxFactsFromFile(abs);
+      } catch {
+        continue;
+      }
+      statusCounts[facts.parseStatus] = (statusCounts[facts.parseStatus] ?? 0) + 1;
+      sourceBytes += facts.source.byteLength;
+      stmtCount += facts.statements.length;
+      callCount += facts.calls.length;
+      declCount += facts.declarations.length;
+      const rel = toPosix(relative(root, abs));
+      for (const d of facts.declarations) {
+        if (d.name === null) continue;
+        const arr = declLinesByName.get(d.name) ?? [];
+        arr.push(`${rel}:${String(d.range.startLine)}:${d.kind}:${d.name}`);
+        declLinesByName.set(d.name, arr);
+        noteFile(d.name, rel);
+      }
+    }
+  } else {
+    const backend = await loadDefaultMultilangBackend();
+    for (const abs of walk.files) {
+      let facts: MultilangSyntaxFileFacts;
+      try {
+        facts = backend === null
+          ? await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => null })
+          : await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => backend });
+      } catch {
+        continue;
+      }
+      statusCounts[facts.parseStatus] = (statusCounts[facts.parseStatus] ?? 0) + 1;
+      sourceBytes += facts.source.byteLength;
+      stmtCount += facts.statements.length;
+      callCount += facts.calls.length;
+      declCount += facts.declarations.length;
+      keyCount += facts.topLevelKeys.length;
+      const rel = toPosix(relative(root, abs));
+      for (const d of facts.declarations) {
+        if (d.name === null) continue;
+        const arr = declLinesByName.get(d.name) ?? [];
+        arr.push(`${rel}:${String(d.range.startLine)}:${d.kind}:${d.name}`);
+        declLinesByName.set(d.name, arr);
+        noteFile(d.name, rel);
+      }
+      for (const k of facts.topLevelKeys) {
+        const arr = keyLinesByName.get(k.name) ?? [];
+        arr.push(`${rel}:${String(k.range.startLine)}:key:${k.name}`);
+        keyLinesByName.set(k.name, arr);
+        noteFile(k.name, rel);
+      }
+    }
+  }
+  const buildMs = Date.now() - t0;
+  const isData = language === "json" || language === "yaml";
+  const byName = isData ? keyLinesByName : declLinesByName;
+  const minLen = isData ? 2 : 3;
+  // Deterministic representative target: most frequently declared name
+  // (tie-break alphabetical), so the lookup is a real symbol, not `ALL`/`add`.
+  const names = [...byName.keys()].filter((n) => n.length >= minLen).sort();
+  let target: string | null = null;
+  let targetCount = 0;
+  for (const name of names) {
+    const count = (byName.get(name) ?? []).length;
+    if (count > targetCount) {
+      target = name;
+      targetCount = count;
+    }
+  }
+  const answerLines = target === null ? [] : (byName.get(target) ?? []);
+  const answerFiles = target === null ? [] : dedupeSorted([...(filesByName.get(target) ?? [])]);
+  const rendered = renderLines(answerLines);
+  const statusDetail = Object.entries(statusCounts).map(([k, v]) => `${k}=${String(v)}`).join(" ");
+  const cie: ApproachResult = {
+    status: target === null ? "no-declarations" : "ok",
+    ms: buildMs, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+    answerFiles, answerLines,
+    detail: `MultilangFacts ${statusDetail}; declarations=${String(declCount)} statements=${String(stmtCount)} calls=${String(callCount)} topLevelKeys=${String(keyCount)}; target=${target ?? "(none)"}`,
+  };
+  if ((statusCounts["grammar-unavailable"] ?? 0) > 0) notes.push(`grammar-unavailable on ${String(statusCounts["grammar-unavailable"])} file(s) (optional @ast-grep/lang-* package missing/broken)`);
+  if ((statusCounts["parser-failure"] ?? 0) > 0) notes.push(`parser-failure on ${String(statusCounts["parser-failure"])} file(s)`);
+  let bashResult: ApproachResult = failedApproach("no-target", "no CIE declaration/key name to search for");
+  if (target !== null) {
+    const bash = await bashSearch(root, target, { ...opts, tools, scopePath: "." });
+    bashResult = bash.result;
+    const scannedRel = new Set(walk.files.map((abs) => toPosix(relative(root, abs))));
+    const bashInScope = bash.files.filter((f) => scannedRel.has(f));
+    const agreement = setMetrics(answerFiles, bashInScope);
+    notes.push(`target=${target} (${String(targetCount)} declarations); CIE decl files=${String(answerFiles.length)} Bash files(in scanned scope)=${String(bashInScope.length)}/${String(bash.files.length)} total Jaccard=${agreement.jaccard.toFixed(2)}`);
+  }
+  return {
+    id: `multilang-${language}`, kind: "multilang", language, project: `serena/${language}`,
+    rootKind: "upstream serena fixture (read-only)", filesScanned: walk.files.length, sourceBytes,
+    truncatedScope: walk.truncated, cie, bash: bashResult,
+    codegraph: skippedCodegraph("CodeGraph probed on JS/TS temp copies only in this harness; multi-language CodeGraph indexing is out of bounded scope"),
+    notes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fallback case (temp fixture; always runs)
+// ---------------------------------------------------------------------------
+
+async function runFallbackCase(opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const fixture = writeFallbackFixture();
+  const notes: string[] = [`temp fixture at ${fixture.root} (removed after run)`];
+  try {
+    const cieWs = await buildCieWorkspace(fixture.root, opts);
+    let cie: ApproachResult;
+    if (cieWs.ws === null) {
+      cie = failedApproach("snapshot-failed", cieWs.detail, cieWs.buildMs);
+    } else {
+      const t0 = Date.now();
+      const callers = queryCallers(cieWs.ws, { targetFile: "src/display.ts", exportedName: "stringify", limit: 1000 });
+      const tests = queryImporters(cieWs.ws, { targetFile: "src/display.ts", exportedName: "stringify", typeOnly: "include", limit: 1000 });
+      const ms = Date.now() - t0;
+      const files = dedupeSorted(callers.items.map((c) => c.file).filter((f) => !isTestPath(f)));
+      const testFiles = dedupeSorted([...tests.direct.items, ...tests.viaReexport.items].map((e) => e.file).filter((f) => isTestPath(f)));
+      const metrics = setMetrics(FALLBACK_GOLD_CALLERS, files);
+      const testMetrics = setMetrics(FALLBACK_GOLD_TESTS, testFiles);
+      const lines = [...callers.items.map((c) => `${c.file}:${String(c.range.startLine)} call ${c.calleeText} via=${c.via}`), ...testFiles.map((f) => `test-importer ${f}`)];
+      const rendered = renderLines(lines);
+      cie = {
+        status: callers.coverage, ms, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+        answerFiles: files, answerLines: lines, metrics,
+        detail: `queryCallers(stringify) caller files=${String(files.length)}; test importers=${String(testFiles.length)} (gold ${String(FALLBACK_GOLD_TESTS.length)}, recall=${testMetrics.recall.toFixed(2)})`,
+      };
+      if (metrics.missed.length > 0) notes.push(`CIE missed fallback gold callers: ${metrics.missed.join(", ")}`);
+    }
+    const bash = await bashSearch(fixture.root, "stringify", { ...opts, tools, scopePath: ".", goldFiles: FALLBACK_GOLD_CALLERS });
+    const cg = await codegraphOnTempCopy(fixture.root, "stringify", opts, tools, null);
+    return {
+      id: "fallback-synthetic-js-ts", kind: "fallback", language: "typescript", project: "embedded-fallback",
+      rootKind: "self-contained temp fixture (embedded in compare.ts)", filesScanned: cieWs.filesScanned, sourceBytes: cieWs.sourceBytes,
+      truncatedScope: cieWs.truncatedScope, cie, bash: bash.result,
+      codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail },
+      notes,
+    };
+  } finally {
+    cleanupTemp(fixture.root);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown rendering (pure over the report object)
+// ---------------------------------------------------------------------------
+
+function fmtMs(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${String(Math.round(ms))}ms`;
+}
+
+export function renderMarkdown(report: CompareReport): string {
+  const lines: string[] = [];
+  lines.push("# CIE vs Bash-equivalent vs CodeGraph — offline comparison");
+  lines.push("");
+  lines.push(`Generated ${report.generatedAt} by \`node benchmarks/cie/compare.ts\` on Node ${report.nodeVersion}.`);
+  lines.push("Offline/local only: no network, no installs, no paid/model runs, no private material.");
+  lines.push("Token figures are the bytes/4 proxy. Latencies are single-run (n=1, non-statistical); cold");
+  lines.push("CIE build time is reported separately from warm query time where applicable. CodeGraph runs");
+  lines.push("only on disposable temp copies; large caches are skipped with a recorded reason.");
+  lines.push("");
+  lines.push("## Tools");
+  lines.push("");
+  lines.push(`- rg: ${report.tools.rg.available ? `available (${report.tools.rg.version ?? "version unknown"})` : "unavailable (grep/node-fs fallback used)"}`);
+  lines.push(`- grep: ${report.tools.grep.available ? `available (${report.tools.grep.version ?? "version unknown"})` : "unavailable"}`);
+  lines.push(`- codegraph: ${report.tools.codegraph.available ? `available (${report.tools.codegraph.version ?? "version unknown"})` : "unavailable (recorded skip, never installed)"}`);
+  lines.push(`- repos present: ${Object.entries(report.reposPresent).map(([k, v]) => `${k}=${v ? "yes" : "no"}`).join(", ")}`);
+  lines.push(`- serena fixtures present: ${report.serenaPresent ? "yes" : "no (fallback fixtures used)"}`);
+  lines.push(`- bounds: maxFiles=${String(report.options.maxFiles)} maxBytes=${String(report.options.maxBytes)} langMaxFiles=${String(report.options.langMaxFiles)} codegraph=${report.options.codegraph}`);
+  lines.push("");
+  lines.push("## Per-case metrics");
+  lines.push("");
+  lines.push("| Case | Lang/Project | Files | CIE status · ms · bytes (~tok) | Bash status · ms · bytes (~tok) | CodeGraph | Gold/CIE recall |");
+  lines.push("|---|---|---:|---|---|---|---|");
+  for (const c of report.cases) {
+    const recall = c.cie.metrics !== undefined ? c.cie.metrics.recall.toFixed(2) : "—";
+    const cg = c.codegraph.available ? `${c.codegraph.status} · ${c.codegraph.queryMs === null ? "—" : fmtMs(c.codegraph.queryMs)} · ${String(c.codegraph.outputBytes)} B` : `skipped`;
+    lines.push(`| ${c.id} | ${c.language} / ${c.project} | ${String(c.filesScanned)} | ${c.cie.status} · ${fmtMs(c.cie.ms)} · ${String(c.cie.outputBytes)} (~${String(c.cie.tokensProxy)}) | ${c.bash.status} · ${fmtMs(c.bash.ms)} · ${String(c.bash.outputBytes)} (~${String(c.bash.tokensProxy)}) | ${cg} | ${recall} |`);
+  }
+  lines.push("");
+  lines.push("## Case details");
+  for (const c of report.cases) {
+    lines.push("");
+    lines.push(`### ${c.id} — ${c.language} / ${c.project}`);
+    lines.push("");
+    lines.push(`- Root: ${c.rootKind}; files scanned: ${String(c.filesScanned)} (${String(c.sourceBytes)} source bytes); scope truncated: ${c.truncatedScope ? "yes" : "no"}`);
+    lines.push(`- CIE: ${c.cie.detail}`);
+    lines.push(`- Bash: ${c.bash.detail}`);
+    lines.push(`- CodeGraph: ${c.codegraph.detail}`);
+    if (c.cie.metrics !== undefined) {
+      lines.push(`- CIE vs gold: recall=${c.cie.metrics.recall.toFixed(2)} precision=${c.cie.metrics.precision.toFixed(2)} hits=${String(c.cie.metrics.hits)}/${String(c.cie.metrics.expectedCount)}`);
+    }
+    if (c.bash.metrics !== undefined) {
+      lines.push(`- Bash vs gold: recall=${c.bash.metrics.recall.toFixed(2)} precision=${c.bash.metrics.precision.toFixed(2)} hits=${String(c.bash.metrics.hits)}/${String(c.bash.metrics.expectedCount)}`);
+    }
+    for (const note of c.notes) lines.push(`- Note: ${note}`);
+  }
+  lines.push("");
+  lines.push("## Summary");
+  lines.push("");
+  lines.push(`- Cases: ${String(report.summary.totalCases)} (${String(report.summary.goldCases)} with exact gold)`);
+  lines.push(`- CIE delivered fewer output bytes than Bash in ${String(report.summary.cieWinsBytes)} case(s); Bash fewer in ${String(report.summary.bashWinsBytes)} case(s).`);
+  lines.push("- Attempts/calls per answer: CIE 1 query (plus a separately timed cold snapshot/build), Bash 1 search command, CodeGraph 3 commands after a separately timed temp-copy init. These are call counts, not measured model turns.");
+  if (report.summary.defects.length === 0) {
+    lines.push("- Defects/limitations surfaced: none recorded by the harness checks.");
+  } else {
+    lines.push("- Defects/limitations surfaced:");
+    for (const d of report.summary.defects) lines.push(`  - ${d}`);
+  }
+  lines.push("");
+  lines.push("## Caveats");
+  lines.push("");
+  lines.push("- n=1 per measurement: latencies are descriptive, not statistical; re-run for variance.");
+  lines.push("- CIE cold snapshot/build cost is amortizable by a background indexer (not measured here); warm query ms is the marginal cost.");
+  lines.push("- Bash rows measure one bounded search command, not a full multi-turn agent exploration (which historically needs grep+read+classify loops).");
+  lines.push("- CIE bytes are rendered minimal-evidence lines; Bash/CodeGraph bytes are raw stdout. The contrast measures delivered evidence volume per question (the S2 question), not rendering-equivalent output.");
+  lines.push("- CodeGraph was not indexed on large caches in place; temp-copy/skip reasons are recorded per case.");
+  lines.push("- Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.");
+  lines.push("");
+  lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
+  lines.push("");
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function deriveDefects(cases: readonly CaseResult[]): readonly string[] {
+  const defects: string[] = [];
+  for (const c of cases) {
+    if (c.cie.metrics !== undefined && c.cie.metrics.recall < 1) {
+      defects.push(`${c.id}: CIE gold recall ${c.cie.metrics.recall.toFixed(2)} (missed: ${c.cie.metrics.missed.join(", ") || "none"})`);
+    }
+    for (const note of c.notes) {
+      if (/CIE missed|grammar-unavailable on|parser-failure on|no verified callers/.test(note)) {
+        defects.push(`${c.id}: ${note}`);
+      }
+    }
+    if (c.codegraph.status.startsWith("init-")) {
+      defects.push(`${c.id}: CodeGraph temp-copy init did not complete (${c.codegraph.detail})`);
+    }
+  }
+  return dedupeSorted(defects);
+}
+
+export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
+  const tools = {
+    rg: await probeTool("rg", ["--version"], opts),
+    grep: await probeTool("grep", ["--version"], opts),
+    codegraph: await probeTool("codegraph", ["--version"], opts),
+  };
+  const reposPresent: Record<string, boolean> = {};
+  for (const name of Object.keys(KNOWN_REPOS)) {
+    const root = KNOWN_REPOS[name] as string;
+    reposPresent[name] = existsSync(root);
+  }
+  const selectedRepos = opts.repos ?? Object.keys(KNOWN_REPOS);
+  const cases: CaseResult[] = [];
+
+  const has = (name: string): boolean => selectedRepos.includes(name) && reposPresent[name] === true;
+
+  if (has("vitest")) cases.push(await runGoldVitestStringify(KNOWN_REPOS["vitest"] as string, opts, tools));
+  if (has("nest")) cases.push(await runGoldNestExecutionContext(KNOWN_REPOS["nest"] as string, opts, tools));
+  if (has("nest")) cases.push(await runGoldNestHelpers(KNOWN_REPOS["nest"] as string, opts, tools));
+  if (has("vitest")) {
+    cases.push(await runGoldFlowCase("gold-vitest-start-flow", "vitest", KNOWN_REPOS["vitest"] as string, VITEST_FLOW, "startVitest|prepareVitest|createVitest|resolveConfig|deepMerge", "packages", opts, tools));
+  }
+  if (has("fastify")) {
+    cases.push(await runGoldFlowCase("gold-fastify-request-flow", "fastify", KNOWN_REPOS["fastify"] as string, FASTIFY_REQUEST_FLOW, "routeHandler|runPreParsing|handleRequest|preValidationCallback|validationCompleted|preHandlerCallback|Reply\\.prototype\\.send", "lib", opts, tools));
+  }
+  if (has("hono")) cases.push(await runGoldHonoMiddleware(KNOWN_REPOS["hono"] as string, opts, tools));
+  if (has("hono")) {
+    cases.push(await runRealSymbolCase("real-hono-class", "hono", KNOWN_REPOS["hono"] as string, "src/hono-base.ts", "Hono", "src", opts, tools, false));
+  }
+  if (has("express")) {
+    cases.push(await runRealSymbolCase("real-express-createApplication", "express", KNOWN_REPOS["express"] as string, "lib/express.js", "createApplication", "lib", opts, tools, true));
+  }
+
+  const serenaPresent = existsSync(DEFAULT_SERENA);
+  if (opts.includeSerena && serenaPresent) {
+    for (const language of KNOWN_LANGUAGES) {
+      const root = serenaLanguageRoot(DEFAULT_SERENA, language);
+      if (root === null) continue;
+      cases.push(await runMultilangCase(language, root, opts, tools));
+    }
+  }
+
+  cases.push(await runFallbackCase(opts, tools));
+
+  let cieWins = 0;
+  let bashWins = 0;
+  for (const c of cases) {
+    if (c.cie.outputBytes > 0 && c.bash.outputBytes > 0) {
+      if (c.cie.outputBytes < c.bash.outputBytes) cieWins += 1;
+      else if (c.bash.outputBytes < c.cie.outputBytes) bashWins += 1;
+    }
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    options: {
+      maxFiles: opts.maxFiles,
+      maxBytes: opts.maxBytes,
+      langMaxFiles: opts.langMaxFiles,
+      codegraph: opts.codegraph,
+      includeSerena: opts.includeSerena,
+    },
+    tools,
+    reposPresent,
+    serenaPresent,
+    cases,
+    summary: {
+      totalCases: cases.length,
+      goldCases: cases.filter((c) => c.kind === "gold-js" || c.kind === "fallback").length,
+      cieWinsBytes: cieWins,
+      bashWinsBytes: bashWins,
+      defects: deriveDefects(cases),
+    },
+  };
+}
+
+async function main(argv: readonly string[]): Promise<number> {
+  const opts = parseCompareArgs(argv);
+  if (opts.help) {
+    console.log(HELP_TEXT);
+    return 0;
+  }
+  const report = await runCompare(opts);
+  const md = renderMarkdown(report);
+  mkdirSync(dirname(opts.outMd), { recursive: true });
+  mkdirSync(dirname(opts.outJson), { recursive: true });
+  writeFileSync(opts.outMd, md);
+  writeFileSync(opts.outJson, JSON.stringify(report, null, 2) + "\n");
+  console.log(`cie-compare: ${String(report.summary.totalCases)} cases (${String(report.summary.goldCases)} gold)`);
+  console.log(`CIE fewer bytes in ${String(report.summary.cieWinsBytes)} case(s), Bash fewer in ${String(report.summary.bashWinsBytes)} case(s)`);
+  for (const c of report.cases) {
+    console.log(`- ${c.id}: CIE ${c.cie.status} ${String(c.cie.outputBytes)}B/${fmtMs(c.cie.ms)} | Bash ${c.bash.status} ${String(c.bash.outputBytes)}B/${fmtMs(c.bash.ms)} | CG ${c.codegraph.status}`);
+  }
+  if (report.summary.defects.length > 0) {
+    console.log(`defects/limits: ${String(report.summary.defects.length)} (see report)`);
+  }
+  console.log(`report: ${opts.outMd}`);
+  console.log(`json: ${opts.outJson}`);
+  return 0;
+}
+
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    },
+  );
+}
