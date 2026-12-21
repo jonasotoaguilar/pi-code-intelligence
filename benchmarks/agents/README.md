@@ -52,7 +52,7 @@ launched) with the names that exist.
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
-| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX, SI | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
+| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX, SI, SC | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
@@ -208,15 +208,17 @@ npm run bench:agents:plan -- --suite arch --arms A,S --repetitions 3 --max-attem
 
 Use identical task prompts that do not name `search`. Compare verified success, turns and wall time (including cold index work); report tokens and cost separately. A declaration is not adoption: inspect `search` calls and the resulting evidence before attributing any change to retrieval. Report architecture tasks that hit a ceiling separately from composite tasks, with their sample sizes and any failed cells. This plan does not authorize a live run.
 
-### Search-adoption experiments (`SB`, `SG`, `SX`, `SI`)
+### Search-adoption experiments (`SB`, `SG`, `SX`, `SI`, `SC`)
 
 `SEARCH_ADOPTION_ARMS` is a separate list, never appended to `ARMS`, `SEARCH_WORKFLOW_ARMS` or any
-recorded list, so every default suite plan and cell count is unchanged. All four arms sit on the
+recorded list, so every default suite plan and cell count is unchanged. All five arms sit on the
 `S` base: the same `integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the
 ownership recorder loads) and the production read/edit/bash replacement surface. `SB`/`SG`/`SX` get
 the production default feature layer `{}` (like `S`/`Q`); `SI` instead gets `{features:{search:false}}`,
 which suppresses the package's production `search` registration so its bench extension can register
-the real tool name `search` (see below). They are selectable with `--arms` on `arch` and `workflow`.
+the real tool name `search` (see below). `SC` instead gets `{providers:{structural:"cie"}}` (see
+below) and lives in its own `SEARCH_CIE_ARMS` list, so `SEARCH_ADOPTION_ARMS` keeps its pinned
+four members. They are selectable with `--arms` on `arch` and `workflow`.
 
 | Arm | Mechanism | Extensions | Tools vs `S` |
 |---|---|---|---|
@@ -224,6 +226,7 @@ the real tool name `search` (see below). They are selectable with `--arms` on `a
 | `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
 | `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`callers`/`impact`/`related`/`flow`, single or deduped array) extending the production `search` schema | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | same as `S` (real tool name `search`); `backendTools: ["search"]`; layer `{features:{search:false}}` |
+| `SC` | `SB`'s strict rule on the `S` base with the opt-in first-party CIE structural provider (`providers.structural: "cie"`) as the primary provider | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S`/`SB` (`search`); `backendTools: ["search"]`; layer `{providers:{structural:"cie"}}` |
 
 **Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 1199 UTF-8 bytes, budget 1200)
 through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
@@ -289,15 +292,32 @@ delivered composition, and the `search_many` companion is not advertised; there 
 confound because production registration is suppressed for this arm alone. No production file is
 modified, and no promotion is claimed from this arm.
 
+**CIE strict search (`SC`, label `product-search-cie-strict`)** is `SB` exactly — same `S`-base surface, same strict-rule extension,
+same selected `search` tool — with one difference: its isolated global bench layer writes
+`{providers:{structural:"cie"}}`, so the opt-in first-party CIE provider is the primary structural
+provider for its cells. Only `SC` writes a `providers` section; `S`/`Q`/`SB`/`SG`/`SX` keep `{}` and
+`SI` keeps `{features:{search:false}}`, so every other arm's layer stays byte-identical and the
+shipped default remains `codegraph`. Selecting a structural provider is a global/user choice, so
+the project-layer tighten-only restriction on `providers.structural` is irrelevant here: the bench
+writes a global layer into each cell's isolated agent directory, never a project config. `SC` has
+no CodeGraph daemon dependency on its primary path: it prepares no CodeGraph index
+(`requiresCodegraphIndex` stays unset, so no index preparation runs for its cells) and the CIE
+provider answers structural queries first. An injected CodeGraph fallback, when the product
+composition supplies one, is still consulted only on a terminal CIE outcome (unsupported, denied or
+backend failure) and its evidence is labelled as fallback/partial — that is a safety net behind
+CIE, not the primary provider being measured. `SC` vs `SB` therefore isolates the provider
+(`cie` vs the shipped `codegraph` default) under the identical strict rule; no production default
+changes and no promotion is claimed from this arm.
+
 Screening (exploratory only; no production promotion until pass/turns evidence is reviewed —
 this plan does not authorize a live run):
 
 ```sh
-node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX,SI --repetitions 1 --max-attempts 48 --budget-usd 5 --keep-raw --model example/model
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX,SI,SC --repetitions 1 --max-attempts 56 --budget-usd 5 --keep-raw --model example/model
 ```
 
-That prints `8 tasks x 6 arms = 48 cells, one run per cell` (the earlier five-arm screen without
-`SI` prints 40 cells). The live form drops `--dry-run` and
+That prints `8 tasks x 7 arms = 56 cells, one run per cell` (the earlier six-arm screen without
+`SC` prints 48 cells, the five-arm screen without `SI` prints 40). The live form drops `--dry-run` and
 needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)

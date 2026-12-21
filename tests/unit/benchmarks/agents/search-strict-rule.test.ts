@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { armById, featureLayerForArm } from "../../../../benchmarks/agents/arms.ts";
 import {
   SEARCH_STRICT_RULE_SECTION_KEY,
   SEARCH_STRICT_RULE_TEXT,
@@ -95,6 +96,23 @@ test("SB section: only while search is selected, stable, and removes only its ow
   const before = JSON.stringify(active);
   emit(fake, active);
   assert.equal(JSON.stringify(active), before, "byte-identical on repeated turns");
+});
+
+test("SC reuses the SB strict rule: same extension, search selected, CIE provider layer only", () => {
+  const sc = armById("SC");
+  const sb = armById("SB");
+  assert.deepEqual(sc.extensions, sb.extensions, "SC loads the identical strict-rule extension as SB");
+  assert.ok(sc.tools.includes("search"), "SC selects search, so the section fires");
+  assert.deepEqual(featureLayerForArm(sc), { providers: { structural: "cie" } });
+  const fake = host();
+  searchStrictRuleExtension(fake.pi as never);
+  const active = event([...sc.tools]);
+  emit(fake, active);
+  assert.equal(
+    active.systemPromptOptions.sections[SEARCH_STRICT_RULE_SECTION_KEY],
+    SEARCH_STRICT_RULE_TEXT,
+    "strict section applies under SC exactly as under SB",
+  );
 });
 
 test("SB section: strict prohibition, bridge examples, exact production params, byte budget", () => {

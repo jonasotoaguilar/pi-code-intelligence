@@ -7,11 +7,13 @@ import { fileURLToPath } from "node:url";
 import {
   ARMS,
   SEARCH_ADOPTION_ARMS,
+  SEARCH_CIE_ARMS,
   SEARCH_WORKFLOW_ARMS,
   armById,
   armExtensionPaths,
   featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
+import { resolveConfig, validateConfigLayer } from "../../../../contracts/config.ts";
 import { SUITES, buildPlan } from "../../../../benchmarks/agents/plan.ts";
 import { main, type PilotDependencies } from "../../../../benchmarks/agents/runner.ts";
 import { createFakeLauncher } from "./support/fake-rpc.ts";
@@ -98,10 +100,56 @@ test("default suite cell counts are unchanged with the new arms present", () => 
   assert.deepEqual(SUITES.arch.arms.map((a) => a.id), ["A", "C", "R"]);
 });
 
+test("SC: strict rule on the S base with the opt-in CIE provider layer, and only SC writes providers", () => {
+  assert.deepEqual(SEARCH_CIE_ARMS.map((a) => a.id), ["SC"], "SC lives in its own list, keeping SEARCH_ADOPTION_ARMS pinned");
+  const sc = armById("SC");
+  assert.equal(sc, SEARCH_CIE_ARMS[0]);
+  assert.equal(sc.label, "product-search-cie-strict");
+  // S base surface + SB's strict-rule extension; no CodeGraph index/daemon is required.
+  assert.deepEqual(sc.features, armById("S").features);
+  assert.deepEqual(sc.integration, armById("S").integration, "SC keeps S replacement bash");
+  assert.deepEqual(sc.cellEnv, armById("S").cellEnv, "SC keeps S quiet-tools cellEnv");
+  assert.deepEqual(sc.tools, [...armById("S").tools], "SC selects search exactly as S does");
+  assert.deepEqual(sc.backendTools, ["search"]);
+  assert.deepEqual(sc.extensions, [
+    "extensions/index.ts",
+    "benchmarks/agents/extensions/search-strict-rule.ts",
+  ]);
+  assert.deepEqual(sc.extensions, armById("SB").extensions, "SC reuses SB's strict-rule extension");
+  assert.equal(sc.requiresCodegraphIndex, undefined, "SC needs no CodeGraph daemon/index for its primary path");
+  assert.equal(sc.externalProvider, undefined);
+  assert.ok(
+    armExtensionPaths(sc, PACKAGE_ROOT, {}).some((p) => p.endsWith("tool-owner.ts")),
+    "SC loads the ownership recorder",
+  );
+  assert.equal(ARMS.some((a) => a.id === "SC"), false, "SC out of ARMS");
+  assert.equal(SEARCH_ADOPTION_ARMS.some((a) => a.id === "SC"), false, "SC out of SEARCH_ADOPTION_ARMS");
+  assert.equal(SEARCH_WORKFLOW_ARMS.some((a) => a.id === "SC"), false, "SC out of SEARCH_WORKFLOW_ARMS");
+  // The global bench layer opts into the CIE structural provider; nothing else changes.
+  const layer = featureLayerForArm(sc);
+  assert.deepEqual(layer, { providers: { structural: "cie" } }, "SC layer is exactly the CIE provider opt-in");
+  assert.deepEqual(validateConfigLayer(layer), { ok: true, layer }, "ConfigLayer permits providers.structural=cie");
+  const resolved = resolveConfig({ global: layer, projectTrusted: true });
+  assert.equal(resolved.config.providers.structural, "cie");
+  assert.equal(resolved.config.providers.textual, "ripgrep", "textual provider stays the shipped default");
+  assert.equal(resolved.config.features.search, true, "production search stays on (unlike SI)");
+  assert.equal(resolved.diagnostics.length, 0, JSON.stringify(resolved.diagnostics));
+  // Every other adoption/product arm keeps its recorded layer byte-for-byte: no providers key.
+  for (const other of [armById("S"), armById("Q"), ...SEARCH_ADOPTION_ARMS]) {
+    assert.equal(
+      (featureLayerForArm(other) as { providers?: unknown }).providers,
+      undefined,
+      `${other.id} writes no providers section`,
+    );
+  }
+  assert.deepEqual(featureLayerForArm(armById("SB")), {});
+  assert.deepEqual(featureLayerForArm(armById("SI")), { features: { search: false } });
+});
+
 test("SB/SG/SX are selectable on arch and workflow, and the screening plan sizes correctly", () => {
   for (const name of ["arch", "workflow"] as const) {
     const selectable = SUITES[name].selectableArms ?? [];
-    for (const id of ["SB", "SG", "SX", "SI"]) {
+    for (const id of ["SB", "SG", "SX", "SI", "SC"]) {
       assert.ok(selectable.some((a) => a.id === id), `${name} selects ${id}`);
     }
   }
@@ -169,6 +217,29 @@ test("dry-run screening command plans A,S,SB,SG,SX on arch at 40 cells and launc
   assert.ok(workflowLines.join("\n").includes("4 tasks x 5 arms = 20 cells"), workflowLines.join("\n"));
 });
 
+test("dry-run full screening A,S,SB,SG,SX,SI,SC on arch plans 56 cells and launches nothing", async () => {
+  const lines: string[] = [];
+  const exitCode = await main(
+    [
+      "--dry-run", "--suite", "arch", "--arms", "A,S,SB,SG,SX,SI,SC", "--repetitions", "1",
+      "--max-attempts", "56", "--budget-usd", "5", "--model", MODEL,
+    ],
+    { env: {}, deps: fakeDeps(), write: (line) => lines.push(line), writeError: (line) => lines.push(line) },
+  );
+  const printed = lines.join("\n");
+  assert.equal(exitCode, 0, printed);
+  assert.ok(printed.includes("8 tasks x 7 arms = 56 cells"), printed);
+  assert.ok(printed.includes("arm SC (product-search-cie-strict)"), printed);
+
+  const workflowLines: string[] = [];
+  const workflowExit = await main(
+    ["--dry-run", "--suite", "workflow", "--arms", "A,S,SB,SC", "--model", MODEL],
+    { env: {}, deps: fakeDeps(), write: (line) => workflowLines.push(line), writeError: (line) => workflowLines.push(line) },
+  );
+  assert.equal(workflowExit, 0, workflowLines.join("\n"));
+  assert.ok(workflowLines.join("\n").includes("4 tasks x 4 arms = 16 cells"), workflowLines.join("\n"));
+});
+
 test("no production file is touched by the adoption arms (extensions stay bench-scoped except the package entry)", () => {
   for (const arm of SEARCH_ADOPTION_ARMS) {
     for (const ext of arm.extensions) {
@@ -179,7 +250,11 @@ test("no production file is touched by the adoption arms (extensions stay bench-
     }
   }
   const readme = readFileSync(resolve(PACKAGE_ROOT, "benchmarks/agents/README.md"), "utf8");
-  assert.ok(readme.includes("--arms A,S,SB,SG,SX,SI"), "README carries the screening command");
+  assert.ok(readme.includes("--arms A,S,SB,SG,SX,SI,SC"), "README carries the screening command");
   assert.ok(readme.includes("bash_exploring"), "README documents the SX alias");
   assert.ok(readme.includes("search({query:"), "README documents SI command bridges on search");
+  assert.ok(readme.includes("product-search-cie-strict"), "README names the SC arm");
+  assert.ok(readme.includes('{providers:{structural:"cie"}}'), "README documents the SC layer");
+  assert.ok(readme.includes("no CodeGraph daemon"), "README states SC needs no CodeGraph daemon");
+  assert.ok(readme.includes("8 tasks x 7 arms = 56 cells"), "README prints the full-screen cell count");
 });

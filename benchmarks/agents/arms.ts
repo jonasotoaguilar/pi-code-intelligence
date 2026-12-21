@@ -549,7 +549,7 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
 ];
 
 /* -------------------------------------------------------------------------- */
-/* Search-adoption experiments: SB, SG, SX on the S base (benchmark only)    */
+/* Search-adoption experiments: SB, SG, SX, SI, SC on the S base (bench only) */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -645,6 +645,37 @@ export const SEARCH_ADOPTION_ARMS: readonly ArmDefinition[] = [
   PRODUCT_SEARCH_INTENTS,
 ];
 
+/**
+ * Arm SC: arm SB's exact surface (S base plus the benchmark-only strict-rule extension) with the
+ * opt-in first-party CIE structural provider selected instead of the shipped CodeGraph default.
+ * {@link featureLayerForArm} writes `{ providers: { structural: "cie" } }` for this arm alone, so
+ * CIE is the primary structural provider; an injected CodeGraph fallback, when composed, is
+ * consulted only on a terminal CIE outcome. SC therefore has no CodeGraph daemon/index dependency
+ * on its primary path (`requiresCodegraphIndex` stays unset) — unlike arm B and the interception
+ * arm, no index is prepared for its cells. Benchmark only: production defaults stay `codegraph`.
+ * Kept in its own list (never appended to `ARMS` or `SEARCH_ADOPTION_ARMS`) so every recorded
+ * list the existing tests pin keeps its exact members; selectable through `selectableArms` on
+ * `arch` and `workflow`.
+ */
+const PRODUCT_SEARCH_CIE_STRICT: ArmDefinition = {
+  id: "SC",
+  label: "product-search-cie-strict",
+  summary:
+    "Arm SB (S base plus the strict prompt section) with providers.structural=cie in its global " +
+    "bench layer only, so the first-party CIE provider is primary; an injected CodeGraph fallback, " +
+    "when composed, runs only on a terminal CIE outcome, and no CodeGraph daemon or prepared index " +
+    "is a dependency of the arm.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/** The CIE strict-search arm, selectable by `--arms SC`; never merged into a recorded arm list. */
+export const SEARCH_CIE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CIE_STRICT];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -672,6 +703,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
     ...SEARCH_ADOPTION_ARMS,
+    ...SEARCH_CIE_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -687,6 +719,11 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // SC opts into the first-party CIE structural provider through the global bench layer; only
+  // this arm writes `providers`, so every other arm's layer stays byte-identical. Selecting a
+  // structural provider is a global/user choice — the project-layer tighten-only restriction on
+  // providers.structural does not apply to this isolated global layer.
+  if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
   if (
     arm.id === PRODUCT_SEARCH.id ||
     arm.id === PRODUCT_SEARCH_ONLY.id ||

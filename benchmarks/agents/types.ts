@@ -53,7 +53,8 @@ export type ArmId =
   | "SB"
   | "SG"
   | "SX"
-  | "SI";
+  | "SI"
+  | "SC";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

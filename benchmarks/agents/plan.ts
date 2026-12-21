@@ -7,6 +7,7 @@ import {
   PROMPT_ARMS,
   REPLACEMENT_ARMS,
   SEARCH_ADOPTION_ARMS,
+  SEARCH_CIE_ARMS,
   SEARCH_WORKFLOW_ARMS,
   armById,
 } from "./arms.ts";
@@ -97,6 +98,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...SEARCH_WORKFLOW_ARMS,
       ...AUTOTEST_ARMS,
       ...SEARCH_ADOPTION_ARMS,
+      ...SEARCH_CIE_ARMS,
       armById("S"),
       armById("Q"),
     ],
@@ -131,8 +133,9 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Workflow pilot plan",
     tasks: WORKFLOW_TASKS,
     arms: [armById("A"), armById("S")],
-    // The search-adoption experiments are selectable here without changing the default A/S plan.
-    selectableArms: [...SEARCH_ADOPTION_ARMS],
+    // The search-adoption experiments (and the CIE strict arm SC) are selectable here without
+    // changing the default A/S plan.
+    selectableArms: [...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS],
   },
 };
 
