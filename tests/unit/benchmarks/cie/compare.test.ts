@@ -11,6 +11,8 @@ import { describe, test } from "node:test";
 import {
   buildGrepArgs,
   buildRgArgs,
+  codegraphLanguageMatrix,
+  CODEGRAPH_LANGUAGES,
   byteLen,
   extractCodegraphCallerFiles,
   extractMatchFiles,
@@ -90,6 +92,7 @@ describe("language classification", () => {
     assert.equal(languageForPath("Main.cs"), "csharp");
     assert.equal(languageForPath("data.json"), "json");
     assert.equal(languageForPath("config.yaml"), "yaml");
+    assert.equal(languageForPath("src/FooTest.php"), "php");
     assert.equal(languageForPath("notes.md"), null);
     assert.equal(languageForPath("Makefile"), null);
   });
@@ -160,7 +163,7 @@ describe("args parsing", () => {
 describe("multilang gold cases (T21)", () => {
   test("covers every required language exactly once with hand-derived gold", () => {
     const languages = MULTILANG_GOLD_CASES.map((g) => g.language).sort();
-    assert.deepEqual(languages, ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "python", "ruby", "rust", "yaml"]);
+    assert.deepEqual(languages, ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "php", "python", "ruby", "rust", "yaml"]);
     const ids = MULTILANG_GOLD_CASES.map((g) => g.id);
     assert.equal(new Set(ids).size, ids.length);
     for (const gold of MULTILANG_GOLD_CASES) {
@@ -176,6 +179,7 @@ describe("multilang gold cases (T21)", () => {
       }
     }
     assert.equal(multilangGoldCaseForLanguage("rust")?.id, "gold-multilang-rust");
+    assert.equal(multilangGoldCaseForLanguage("php")?.id, "gold-multilang-php");
     assert.equal(multilangGoldCaseForLanguage("kotlin"), undefined);
   });
 
@@ -227,6 +231,33 @@ describe("multilang gold cases (T21)", () => {
   });
 });
 
+describe("codegraph language gap matrix (T22)", () => {
+  test("exact upstream list vs CIE coverage with installed optional packages", () => {
+    const rows = codegraphLanguageMatrix();
+    assert.equal(CODEGRAPH_LANGUAGES.length, 41);
+    assert.equal(rows.length, 41);
+    assert.equal(rows.filter((r) => r.codegraphExtractor).length, 31);
+    const covered = rows.filter((r) => r.cieGrammar !== null).map((r) => r.language).sort();
+    assert.deepEqual(covered, ["c", "cpp", "csharp", "go", "java", "javascript", "jsx", "lua", "php", "python", "ruby", "rust", "tsx", "typescript", "yaml"]);
+    const missing = rows.filter((r) => r.cieGrammar === null).map((r) => r.language);
+    assert.equal(missing.length, 26);
+    assert.deepEqual(missing, ["arkts", "razor", "swift", "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "luau", "objc", "r", "solidity", "nix", "twig", "xml", "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform"]);
+    const php = rows.find((r) => r.language === "php");
+    assert.deepEqual(php, { language: "php", codegraphExtractor: true, cieGrammar: "php", installedOptionalPackage: "@ast-grep/lang-php" });
+    assert.equal(languageForPath("src/a.php"), "php");
+  });
+
+  test("php gold case scopes the Serena fixture to the .php files", () => {
+    const php = multilangGoldCaseForLanguage("php") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.equal(php.targetFile, "helper.php");
+    assert.deepEqual(php.goldCallers, ["index.php"]);
+    assert.deepEqual(php.goldImporters, ["index.php"]);
+    assert.equal(multilangGoldScopeIncludes(php, "helper.php"), true);
+    assert.equal(multilangGoldScopeIncludes(php, "drupal_module.module"), false);
+    assert.equal(multilangGoldScopeIncludes(php, "diagnostics_sample.php"), false);
+  });
+});
+
 describe("markdown rendering", () => {
   test("renders tools, per-case rows, defects, and caveats", () => {
     const report: CompareReport = {
@@ -266,6 +297,8 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("bytes/4"));
     assert.ok(md.includes("n=1"));
     assert.ok(md.includes("CodeGraph vs gold: recall=0.00"));
-    assert.ok(md.includes("beyond CIE's 15 grammars"));
+    assert.ok(md.includes("CodeGraph language gap matrix"));
+    assert.ok(md.includes("| php | yes | php | @ast-grep/lang-php |"));
+    assert.ok(md.includes("| swift | yes | missing | none installed |"));
   });
 });

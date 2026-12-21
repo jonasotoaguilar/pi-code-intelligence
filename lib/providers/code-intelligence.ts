@@ -25,9 +25,9 @@
  * specifier actually resolves to the queried target file; unresolved entries
  * only count when they name the queried binding (or live in its file).
  *
- * Multi-language syntax tier: files the snapshot loads under the 12
+ * Multi-language syntax tier: files the snapshot loads under the 13
  * `syntax-multilang.ts` grammars (python/rust/go/java/c/cpp/csharp/ruby/lua/
- * bash/json/yaml) are parsed once per cached snapshot/open (eagerly at entry
+ * bash/json/yaml/php) are parsed once per cached snapshot/open (eagerly at entry
  * build, bounded, deadline-checked between files; never re-parsed per query,
  * no parse roots retained — only plain facts), and the committed
  * `resolver-multilang.ts` graph is built once over those facts and attached
@@ -111,6 +111,17 @@ import { MULTILANG_RESOLVER_LIMITS } from "../code-intelligence/resolver-multila
 
 /** Report label of the native CIE provider, in evidence provenance and coverage. */
 export const CODE_INTELLIGENCE_PROVIDER_NAME = "cie";
+
+/**
+ * Relationship-capable multilang grammars for this provider: the query-tier set
+ * plus `php` (T22 — the multilang resolver graph carries PHP relationships;
+ * the shared query-tier set in `query.ts` is extended here until that module
+ * is in scope for the same change).
+ */
+const MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP: ReadonlySet<string> = new Set([
+  ...MULTILANG_RELATIONSHIP_GRAMMARS,
+  "php",
+]);
 
 export interface CodeIntelligenceProviderOptions {
   /** Delegated to once on terminal CIE outcomes only; never consulted otherwise. */
@@ -828,7 +839,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   function multilangUnsupportedDetail(entry: CachedWorkspace, symbol: string): string | undefined {
     const multi = multilangDeclarationOf(entry, symbol);
     if (multi === undefined) return undefined;
-    if (MULTILANG_RELATIONSHIP_GRAMMARS.has(multi.grammar) && entry.ws.multilangGraph !== undefined) return undefined;
+    if (MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP.has(multi.grammar) && entry.ws.multilangGraph !== undefined) return undefined;
     return `multilang-relationships-unsupported: "${symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE has no code-relationship resolution for this grammar in this slice`;
   }
 
@@ -1060,7 +1071,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     const candidates = targetCandidates(entry, query.symbol);
     const unsupportedDetail = multilangUnsupportedDetail(entry, query.symbol);
-    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS.has(multilangGrammarForPath(c.file) ?? ""));
+    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP.has(multilangGrammarForPath(c.file) ?? ""));
     if (unsupportedDetail !== undefined && !hasCapableCandidate) {
       return { status: "unsupported", capability: "relationships", detail: unsupportedDetail };
     }
@@ -1239,7 +1250,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     const candidates = targetCandidates(entry, query.symbol);
     const unsupportedDetail = multilangUnsupportedDetail(entry, query.symbol);
-    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS.has(multilangGrammarForPath(c.file) ?? ""));
+    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP.has(multilangGrammarForPath(c.file) ?? ""));
     if (unsupportedDetail !== undefined && !hasCapableCandidate) {
       return { status: "unsupported", capability: "impact", detail: unsupportedDetail };
     }

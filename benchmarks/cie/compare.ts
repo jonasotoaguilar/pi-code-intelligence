@@ -211,7 +211,7 @@ export const KNOWN_REPOS: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const KNOWN_LANGUAGES: readonly string[] = [
-  "python", "rust", "go", "java", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "typescript",
+  "python", "rust", "go", "java", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "php", "typescript",
 ];
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -381,6 +381,8 @@ export interface CompareReport {
   };
   readonly reposPresent: Readonly<Record<string, boolean>>;
   readonly serenaPresent: boolean;
+  /** Exact CodeGraph-vs-CIE language coverage matrix (T22); see codegraphLanguageMatrix(). */
+  readonly codegraphLanguageGap?: readonly CodegraphLanguageRow[];
   readonly cases: readonly CaseResult[];
   readonly summary: {
     readonly totalCases: number;
@@ -823,11 +825,80 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldCallers: [], goldImporters: [], goldTests: [],
     excludeFiles: ["diagnostics_sample.yaml"],
   },
+  {
+    id: "gold-multilang-php", language: "php", serenaLanguage: "php", subpath: "",
+    targetFile: "helper.php", exportedName: "helperFunction",
+    definitions: [{ file: "helper.php", line: 3, name: "helperFunction" }],
+    goldCallers: ["index.php"], goldImporters: ["index.php"], goldTests: [],
+    excludeFiles: ["diagnostics_sample.php", "drupal_module.module"],
+    limitNote: "CIE resolves the require_once edge and the plain helperFunction() calls in index.php; PHP dynamic includes, inherited/trait method dispatch, and autoload-only (composer PSR-4 without a require) visibility are partial (see MULTILANG_RESOLVER_LIMITS.php)",
+  },
 ]);
 
 export function multilangGoldCaseForLanguage(language: string): MultilangGoldCase | undefined {
   return MULTILANG_GOLD_CASES.find((g) => g.language === language);
 }
+
+// ---------------------------------------------------------------------------
+// CodeGraph-vs-CIE language gap matrix (T22 audit, S2/S8/S10)
+//
+// Source of truth read read-only from upstream codegraph
+// (`src/types.ts` LANGUAGES = 42 entries incl. `unknown`, and
+// `src/extraction/languages/index.ts` EXTRACTORS = 31 keys). CIE coverage is
+// the builtin JS/TS grammars in `lib/code-intelligence/syntax.ts`
+// (typescript/tsx/javascript incl. .jsx) plus the 13 optional
+// `@ast-grep/lang-*` grammars in `syntax-multilang.ts`. No new grammars are
+// installed by this audit; `optionalPackage` names the package that WOULD be
+// needed (or the installed one) so the parent can plan follow-up slices.
+// ---------------------------------------------------------------------------
+
+export interface CodegraphLanguageRow {
+  readonly language: string;
+  /** Upstream CodeGraph ships a dedicated extractor for this language. */
+  readonly codegraphExtractor: boolean;
+  /** CIE grammar id covering it today, or null when missing from CIE. */
+  readonly cieGrammar: string | null;
+  /** Installed `@ast-grep/lang-*` package, or null (builtin / not installed). */
+  readonly installedOptionalPackage: string | null;
+}
+
+const CODEGRAPH_EXTRACTOR_LANGUAGES: ReadonlySet<string> = new Set([
+  "typescript", "tsx", "javascript", "jsx", "python", "go", "rust", "java", "c", "cpp", "csharp", "php", "ruby",
+  "swift", "kotlin", "dart", "pascal", "scala", "lua", "r", "luau", "objc", "cfscript", "cfquery", "cobol",
+  "vbnet", "erlang", "solidity", "terraform", "arkts", "nix",
+]);
+
+/** Upstream `LANGUAGES` order (types.ts), excluding the `unknown` sentinel. */
+export const CODEGRAPH_LANGUAGES: readonly string[] = Object.freeze([
+  "typescript", "javascript", "tsx", "jsx", "arkts", "python", "go", "rust", "java", "c", "cpp", "csharp", "razor",
+  "php", "ruby", "swift", "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "lua", "luau",
+  "objc", "r", "solidity", "nix", "yaml", "twig", "xml", "properties", "cfml", "cfscript", "cfquery", "cobol",
+  "vbnet", "erlang", "terraform",
+]);
+
+/** CIE grammar per CodeGraph language (null = missing from CIE today). */
+const CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE: Readonly<Record<string, string>> = Object.freeze({
+  typescript: "typescript", javascript: "javascript", tsx: "tsx", jsx: "javascript",
+  python: "python", go: "go", rust: "rust", java: "java", c: "c", cpp: "cpp", csharp: "csharp",
+  php: "php", ruby: "ruby", lua: "lua", yaml: "yaml",
+});
+
+/** Exact per-language matrix: every CodeGraph-supported language (41 excl. `unknown`) vs CIE coverage + installed optional deps. */
+export function codegraphLanguageMatrix(): readonly CodegraphLanguageRow[] {
+  return CODEGRAPH_LANGUAGES.map((language) => {
+    const cieGrammar = CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE[language] ?? null;
+    const builtin = cieGrammar !== null && (cieGrammar === "typescript" || cieGrammar === "tsx" || cieGrammar === "javascript");
+    return {
+      language,
+      codegraphExtractor: CODEGRAPH_EXTRACTOR_LANGUAGES.has(language),
+      cieGrammar,
+      installedOptionalPackage: cieGrammar !== null && !builtin ? `@ast-grep/lang-${cieGrammar}` : null,
+    };
+  });
+}
+
+/** CIE grammars with no CodeGraph language counterpart (documented asymmetry). */
+export const CIE_ONLY_GRAMMARS: readonly string[] = Object.freeze(["bash", "json"]);
 
 interface TempFixture {
   readonly root: string;
@@ -1648,6 +1719,21 @@ export function renderMarkdown(report: CompareReport): string {
     for (const d of report.summary.defects) lines.push(`  - ${d}`);
   }
   lines.push("");
+  lines.push("## CodeGraph language gap matrix (T22)");
+  lines.push("");
+  {
+    const rows = report.codegraphLanguageGap ?? codegraphLanguageMatrix();
+    const covered = rows.filter((r) => r.cieGrammar !== null);
+    const missing = rows.filter((r) => r.cieGrammar === null);
+    lines.push(`Upstream CodeGraph declares 42 languages incl. the \`unknown\` sentinel (41 real, below); ${String(CODEGRAPH_EXTRACTOR_LANGUAGES.size)} ship a dedicated extractor. CIE covers ${String(covered.length)} of them (builtin JS/TS + 13 optional \`@ast-grep/lang-*\` grammars incl. php since T22); ${String(missing.length)} are still missing from CIE and no grammar is installed for them in this slice: ${missing.map((r) => r.language).join(", ")}. CIE-only grammars with no CodeGraph counterpart: ${CIE_ONLY_GRAMMARS.join(", ")} (upstream list has no bash/json language).`);
+    lines.push("");
+    lines.push("| CodeGraph language | CodeGraph extractor | CIE grammar | Installed optional package |");
+    lines.push("|---|---|---|---|");
+    for (const r of rows) {
+      lines.push(`| ${r.language} | ${r.codegraphExtractor ? "yes" : "no (listed only)"} | ${r.cieGrammar ?? "missing"} | ${r.cieGrammar === null ? "none installed" : r.installedOptionalPackage ?? "builtin"} |`);
+    }
+    lines.push("");
+  }
   lines.push("## Caveats");
   lines.push("");
   lines.push("- n=1 per measurement: latencies are descriptive, not statistical; re-run for variance.");
@@ -1657,7 +1743,7 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("- CodeGraph was not indexed on large caches in place; temp-copy/skip reasons are recorded per case.");
   lines.push("- Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.");
   lines.push("- Per-language gold rows (gold-multilang-*) measure exact definition/caller/importer/test files on bounded Serena scopes; JSON/YAML rows are structural top-level keys (relationships are fallback-only in CIE).");
-  lines.push("- Languages CodeGraph supports beyond CIE's 15 grammars (~42 extractors mapped in T23) are not probed by this harness; absence of a row is not parity evidence.");
+  lines.push("- Languages CodeGraph supports beyond CIE's grammars are not probed by this harness; absence of a row is not parity evidence (see the CodeGraph language gap matrix above for the exact missing set).");
   lines.push("");
   lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
   lines.push("");
@@ -1756,6 +1842,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
     tools,
     reposPresent,
     serenaPresent,
+    codegraphLanguageGap: codegraphLanguageMatrix(),
     cases,
     summary: {
       totalCases: cases.length,

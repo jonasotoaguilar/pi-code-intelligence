@@ -64,7 +64,8 @@ describe("grammar mapping", () => {
     assert.equal(multilangGrammarForPath("a.yml"), "yaml");
     assert.equal(multilangGrammarForPath("a.ts"), null);
     assert.equal(multilangGrammarForPath("a.js"), null);
-    assert.equal(multilangGrammarForPath("a.php"), null);
+    assert.equal(multilangGrammarForPath("a.php"), "php");
+    assert.equal(multilangGrammarForPath("src/FooTest.PHP"), "php");
     assert.equal(multilangGrammarForPath("Makefile"), null);
     assert.ok(MULTILANG_MAX_SOURCE_BYTES >= 1024 * 1024);
   });
@@ -697,6 +698,100 @@ describe("json and yaml structural facts", () => {
   });
 });
 
+describe("php", () => {
+  test("namespace/use/group/aliases, require/include, types/methods/consts/properties, calls/new/static", async () => {
+    const source = [
+      `<?php`,
+      `namespace App\\Lib;`,
+      `use App\\Lib\\Helper as H;`,
+      `use App\\Lib\\{A, B as C};`,
+      `use function App\\Lib\\helperFn;`,
+      `use const App\\Lib\\LIMIT;`,
+      `require_once 'inc.php';`,
+      `require __DIR__ . '/x.php';`,
+      `include_once $p;`,
+      `const TOP = 1;`,
+      `interface Greeter { public function greet(string $n): string; }`,
+      `trait T { public function t() {} }`,
+      `enum Suit: string { case Hearts = 'h'; }`,
+      `class Dog extends Animal implements Greeter {`,
+      `  use T;`,
+      `  private string $breed;`,
+      `  public const KIND = 'x';`,
+      `  public function __construct() { parent::__construct(); }`,
+      `  public function fetch() { $this->greet(); Dog::make(); new Cat(); helperFn(); $a->b(); self::make(); }`,
+      `}`,
+      `function freeFn() { return new Dog(); }`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.php", source);
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    assert.equal(facts.grammar, "php");
+    assert.equal(facts.language, "php");
+    assert.equal(facts.provenance, "verified-syntax");
+
+    const pkg = facts.statements.find((s) => s.kind === "package");
+    assert.equal(pkg?.specifier, "App\\Lib");
+    assert.equal(pkg?.range.startLine, 2);
+    const uses = facts.statements.filter((s) => s.kind === "use");
+    assert.deepEqual(
+      uses.flatMap((s) => s.bindings.map((b) => [s.specifier, b.sourceName, b.localName])),
+      [
+        ["App\\Lib\\Helper", "Helper", "H"],
+        ["App\\Lib\\A", "A", "A"],
+        ["App\\Lib\\B", "B", "C"],
+        ["App\\Lib\\helperFn", "helperFn", "helperFn"],
+        ["App\\Lib\\LIMIT", "LIMIT", "LIMIT"],
+      ],
+    );
+    const requires = facts.statements.filter((s) => s.kind === "require" || s.kind === "include");
+    assert.deepEqual(requires.map((s) => [s.kind, s.specifier, s.partial]), [
+      ["require", "inc.php", false],
+      ["require", "./x.php", false],
+      ["include", null, true],
+    ]);
+
+    assert.equal(decl(facts, "Greeter")?.kind, "interface");
+    assert.equal(decl(facts, "T")?.kind, "trait");
+    assert.equal(decl(facts, "Suit")?.kind, "enum");
+    assert.equal(decl(facts, "Dog")?.kind, "class");
+    assert.equal(decl(facts, "TOP")?.kind, "const");
+    assert.equal(decl(facts, "KIND")?.kind, "const");
+    assert.equal(decl(facts, "KIND")?.enclosingName, "Dog");
+    assert.equal(decl(facts, "greet")?.kind, "method");
+    assert.equal(decl(facts, "greet")?.visibility, "public");
+    assert.equal(decl(facts, "__construct")?.kind, "constructor");
+    assert.equal(decl(facts, "fetch")?.enclosingName, "Dog");
+    assert.equal(decl(facts, "breed")?.kind, "property");
+    assert.equal(decl(facts, "breed")?.visibility, "private");
+    assert.equal(decl(facts, "freeFn")?.kind, "function");
+    assert.equal(decl(facts, "Hearts")?.kind, "const");
+
+    const plain = callByCallee(facts, "helperFn");
+    assert.ok(plain);
+    assert.equal(plain.calleeBaseName, "helperFn");
+    assert.equal(plain.calleePropertyName, null);
+    assert.equal(plain.enclosingName, "fetch");
+    const member = callByCallee(facts, "$this->greet");
+    assert.equal(member?.calleeBaseName, "this");
+    assert.equal(member?.calleePropertyName, "greet");
+    const scoped = callByCallee(facts, "Dog::make");
+    assert.equal(scoped?.calleeBaseName, "Dog");
+    assert.equal(scoped?.calleePropertyName, "make");
+    const created = facts.calls.find((c) => c.kind === "new" && c.calleeText === "Cat");
+    assert.ok(created);
+    assert.equal(created.calleeBaseName, "Cat");
+    assert.equal(callByCallee(facts, "parent::__construct")?.calleePropertyName, "__construct");
+    assert.equal(callByCallee(facts, "self::make")?.calleeBaseName, "self");
+  });
+
+  test("broken php is honest parser-failure, never fabricated ok", async () => {
+    const facts = await factsFor("broken.php", `<?php\nclass {\n`);
+    assert.equal(facts.parseStatus, "parser-failure");
+    assert.ok(facts.errors.length > 0);
+  });
+});
+
 describe("parser-failure partial facts (Serena diagnostics constructs)", () => {
   // The offline comparison (benchmarks/reports/cie-offline-compare.md) flagged one
   // bash and one yaml parser-failure on the Serena fixtures. Those files
@@ -776,7 +871,8 @@ describe("honest failures and limits", () => {
     assert.equal(facts.parseStatus, "unsupported-extension");
     assert.equal(facts.grammar, null);
     const php = await factsFor("mod.php", `<?php echo 1;\n`);
-    assert.equal(php.parseStatus, "unsupported-extension");
+    assert.equal(php.parseStatus, "ok");
+    assert.equal(php.grammar, "php");
   });
 
   test("grammar unavailable via ensureLanguage false and via null loader", async () => {

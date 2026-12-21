@@ -1,8 +1,8 @@
 /**
  * CIE multi-language syntax facts extractor (T7 first multi-language slice, S2-S3/S5):
- * declarations, complete import-like statements, and call sites for the 12 non-JS/TS
+ * declarations, complete import-like statements, and call sites for the 13 non-JS/TS
  * grammars of the shared registry (python, rust, go, java, c, cpp, csharp, ruby, lua,
- * bash, json, yaml). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
+ * bash, json, yaml, php). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
  * from `lib/pi/` (lib-core isolation) and talks to `@ast-grep/napi` directly.
  *
  * Fact honesty, per language:
@@ -28,6 +28,14 @@
  *   A top-level JSON array / YAML sequence yields no keys (documented, not an error).
  * - Bash emits one `command` call fact per simple command (excluding `source`/`.`,
  *   which are `source` statements); `export` is both a statement and a variable decl.
+ * - PHP (T22): `namespace` is a `package` statement (braced namespaces also declare
+ *   a `namespace`); `use` imports emit one statement per binding (group uses expand
+ *   per clause, full FQN specifier, alias as local name); `require`/`include` (+`_once`)
+ *   are `require`/`include` statements whose specifier is a literal string or a
+ *   `__DIR__ . '/path'`/`dirname(__FILE__) . '/path'` concatenation — anything dynamic
+ *   (variables, interpolation, `$_SERVER` document roots) is `partial` with a null
+ *   specifier. Trait `use` inside a class body is a binding-less `use` statement.
+ *   Visibility defaults to `public` (the PHP default) where no modifier is written.
  * - Any grammar `ERROR` node makes the file `parser-failure` (never a fabricated `ok`)
  *   with the ERROR line range in `errors` and a limit reason naming the suppression:
  *   orphan fragments inside an ERROR node are grammar recovery inventions (e.g. bash
@@ -71,7 +79,7 @@ import {
   type SyntaxRange,
 } from "./syntax.ts";
 
-/** The 12 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS). */
+/** The 13 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS). */
 export type MultilangGrammarId =
   | "python"
   | "rust"
@@ -84,7 +92,8 @@ export type MultilangGrammarId =
   | "lua"
   | "bash"
   | "json"
-  | "yaml";
+  | "yaml"
+  | "php";
 
 /** Optional `@ast-grep/lang-*` package per grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). */
 const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>> = Object.freeze({
@@ -100,6 +109,7 @@ const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>>
   bash: "@ast-grep/lang-bash",
   json: "@ast-grep/lang-json",
   yaml: "@ast-grep/lang-yaml",
+  php: "@ast-grep/lang-php",
 });
 
 /** Every grammar this slice can extract under, in registry order. */
@@ -142,6 +152,7 @@ const MULTILANG_GRAMMAR_BY_EXTENSION: Readonly<Record<string, MultilangGrammarId
   ".json": "json",
   ".yaml": "yaml",
   ".yml": "yaml",
+  ".php": "php",
 });
 
 /** The grammar for one path, or `null` when outside this slice (JS/TS stays in `syntax.ts`). */
@@ -995,6 +1006,7 @@ export function extractMultilangSyntaxFactsFromSource(
       case "ruby": visitRuby(node, ctx); return;
       case "lua": visitLua(node, ctx); return;
       case "bash": visitBash(node, ctx); return;
+      case "php": visitPhp(node, ctx); return;
       default:
         descend(node, ctx);
         return;
@@ -1749,6 +1761,201 @@ export function extractMultilangSyntaxFactsFromSource(
     }
     if (kind === "object_creation_expression") {
       emitCallFor(node, ctx, { kind: "new", calleeSkipKinds: new Set(["new"]) });
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- PHP ------------------------------------------------------------------------
+  function visitPhp(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    const phpVisibility = (n: MultilangAstNodeLike): string | null =>
+      childOfKind(n, new Set(["visibility_modifier"]))?.text().trim() ?? null;
+    const phpDirectName = (n: MultilangAstNodeLike): string | null =>
+      kids(n).find((c) => c.kind() === "name")?.text() ?? null;
+    const phpStringLiteral = (n: MultilangAstNodeLike): string | null => {
+      if (n.kind() !== "string") return null;
+      // Interpolated strings (`"a $x"`) are dynamic, never a static path.
+      if (kids(n).some((c) => c.kind() === "variable_name" || c.kind() === "interpolation")) return null;
+      let out = "";
+      for (const leaf of collectLeaves(n)) if (leaf.kind() === "string_content") out += leaf.text();
+      return out;
+    };
+    const phpConcatParts = (n: MultilangAstNodeLike, out: MultilangAstNodeLike[] = []): MultilangAstNodeLike[] => {
+      if (n.kind() !== "binary_expression") { out.push(n); return out; }
+      for (const c of kids(n)) {
+        if (c.kind() === ".") continue;
+        phpConcatParts(c, out);
+      }
+      return out;
+    };
+    const phpStaticIncludePath = (expr: MultilangAstNodeLike): string | null => {
+      let target = expr;
+      while (target.kind() === "parenthesized_expression") {
+        const inner = kids(target).find((c) => c.isNamed?.() !== false && c.kind() !== "(" && c.kind() !== ")");
+        if (inner === undefined) return null;
+        target = inner;
+      }
+      const literal = phpStringLiteral(target);
+      if (literal !== null) return literal;
+      if (target.kind() !== "binary_expression") return null;
+      const parts = phpConcatParts(target);
+      const head = parts[0];
+      const tail = parts.slice(1);
+      if (head === undefined || tail.length === 0) return null;
+      const isDir = head.kind() === "name" && head.text() === "__DIR__";
+      const isDirnameFile = head.kind() === "function_call_expression" &&
+        kids(head).some((c) => c.kind() === "name" && c.text() === "dirname") &&
+        kids(head).some((c) => c.kind() === "name" && c.text() === "__FILE__");
+      if (!isDir && !isDirnameFile) return null;
+      let rest = "";
+      for (const part of tail) {
+        const text = phpStringLiteral(part);
+        if (text === null) return null;
+        rest += text;
+      }
+      return rest.startsWith("/") ? `.${rest}` : `./${rest}`;
+    };
+    const phpUseBinding = (clause: MultilangAstNodeLike, prefix: string | null): { specifier: string; binding: SyntaxBinding } | null => {
+      const nameNode = kids(clause).find((c) => c.kind() === "qualified_name" || c.kind() === "name");
+      if (nameNode === undefined) return null;
+      const written = nameNode.text().replace(/^\\/, "");
+      const specifier = prefix !== null && prefix !== "" ? `${prefix}\\${written}` : written;
+      const afterAs = kids(clause).slice(kids(clause).findIndex((c) => c.kind() === "as") + 1);
+      const alias = kids(clause).some((c) => c.kind() === "as") ? afterAs.find((c) => c.kind() === "name")?.text() ?? null : null;
+      const sourceName = specifier.split("\\").pop() ?? specifier;
+      return { specifier, binding: mkBinding(clause, { kind: "named", sourceName, localName: alias ?? sourceName }) };
+    };
+    const emitPhpCall = (n: MultilangAstNodeLike, callKind: "call" | "new"): void => {
+      const children = kids(n);
+      const args = children.find((c) => c.kind() === "arguments" || c.kind() === "argument_list");
+      const calleeChildren = children.filter((c) => c !== args && c.kind() !== "new");
+      const first = calleeChildren[0];
+      if (first === undefined) return;
+      const calleeEnd = args !== undefined ? args.range().start.index : n.range().end.index;
+      const calleeText = sliceBetween(first.range().start.index, calleeEnd).trim();
+      if (calleeText === "") return;
+      let base: string | null = null;
+      let prop: string | null = null;
+      const scopedAt = calleeText.lastIndexOf("::");
+      const arrowAt = Math.max(calleeText.lastIndexOf("->"), calleeText.lastIndexOf("?->"));
+      if (scopedAt !== -1) {
+        base = calleeText.slice(0, scopedAt).trim();
+        prop = calleeText.slice(scopedAt + 2).trim();
+      } else if (arrowAt !== -1) {
+        const receiver = calleeText.slice(0, arrowAt).trim();
+        base = receiver.startsWith("$") ? receiver.slice(1).split("->").pop()?.split("?->").pop() ?? null : null;
+        prop = [...calleeChildren].reverse().find((c) => c.kind() === "name")?.text() ?? calleeText.slice(arrowAt).replace(/^[?]?->/, "").trim();
+      } else if (!calleeText.startsWith("$")) {
+        base = calleeText.replace(/^\\/, "");
+      }
+      emitCall({ kind: callKind, calleeText, calleeBaseName: base, calleePropertyName: prop, text: slice(n).text, enclosingName: ctx.enclosingName, range: nodeRange(n) });
+    };
+
+    if (kind === "namespace_definition") {
+      const ns = childOfKind(node, new Set(["namespace_name"]))?.text().replace(/^\\/, "") ?? null;
+      const body = childOfKind(node, new Set(["declaration_list", "compound_statement"]));
+      emitStatement(baseStatement(node, { kind: "package", specifier: ns, declaredNames: ns !== null ? [ns] : [], targetKind: "namespace" }));
+      if (body !== undefined) {
+        emitDeclFor(node, ns, "namespace", ctx);
+        descend(node, { ...ctx, enclosingName: ns ?? ctx.enclosingName, enclosingKind: "namespace" });
+      }
+      return;
+    }
+    if (kind === "namespace_use_declaration") {
+      const group = childOfKind(node, new Set(["namespace_use_group"]));
+      const prefixNode = childOfKind(node, new Set(["namespace_name"]));
+      const prefix = group !== undefined ? (prefixNode?.text().replace(/^\\/, "") ?? null) : null;
+      const clauses = group !== undefined ? childrenOfKind(group, "namespace_use_clause") : childrenOfKind(node, "namespace_use_clause");
+      for (const clause of clauses) {
+        const parsed = phpUseBinding(clause, prefix);
+        if (parsed === null) continue;
+        emitStatement(baseStatement(node, { kind: "use", specifier: parsed.specifier, bindings: [parsed.binding], targetKind: "namespace" }));
+      }
+      return;
+    }
+    if (kind === "use_declaration") {
+      const traitName = kids(node).find((c) => c.kind() === "qualified_name" || c.kind() === "name");
+      emitStatement(baseStatement(node, { kind: "use", specifier: traitName?.text().replace(/^\\/, "") ?? null, targetKind: "namespace" }));
+      return;
+    }
+    if (kind === "require_expression" || kind === "require_once_expression" || kind === "include_expression" || kind === "include_once_expression") {
+      const expr = kids(node).find((c) => !["require", "require_once", "include", "include_once"].includes(c.kind()));
+      const specifier = expr !== undefined ? phpStaticIncludePath(expr) : null;
+      emitStatement(baseStatement(node, {
+        kind: kind.startsWith("include") ? "include" : "require",
+        specifier, partial: specifier === null, targetKind: "file",
+      }));
+      descend(node, ctx);
+      return;
+    }
+    const phpTypeKinds: Readonly<Record<string, MultilangDeclarationKind>> = {
+      class_declaration: "class", interface_declaration: "interface", trait_declaration: "trait", enum_declaration: "enum",
+    };
+    if (kind in phpTypeKinds) {
+      const name = phpDirectName(node);
+      emitDeclFor(node, name, phpTypeKinds[kind] as MultilangDeclarationKind, ctx, { exported: true, visibility: "public" });
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null });
+      return;
+    }
+    if (kind === "method_declaration") {
+      const name = phpDirectName(node);
+      const vis = phpVisibility(node) ?? "public";
+      const declKind: MultilangDeclarationKind = /^__construct$/i.test(name ?? "") ? "constructor" : "method";
+      emitDeclFor(node, name, declKind, ctx, { exported: vis !== "private", visibility: vis });
+      // Promoted constructor properties: `__construct(private string $x)`.
+      const params = childOfKind(node, new Set(["formal_parameters"]));
+      if (params !== undefined) {
+        for (const param of childrenOfKind(params, "simple_parameter")) {
+          const pVis = phpVisibility(param);
+          const varNode = childOfKind(param, new Set(["variable_name"]));
+          if (pVis !== null && varNode !== undefined) {
+            emitDeclFor(varNode, varNode.text().replace(/^\$/, ""), "property", { ...ctx, enclosingName: ctx.enclosingName }, { exported: pVis !== "private", visibility: pVis });
+          }
+        }
+      }
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "function_definition") {
+      const name = phpDirectName(node);
+      emitDeclFor(node, name, "function", ctx, { exported: true });
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "property_declaration") {
+      const vis = phpVisibility(node) ?? "public";
+      for (const element of childrenOfKind(node, "property_element")) {
+        const varNode = childOfKind(element, new Set(["variable_name"]));
+        if (varNode !== undefined) emitDeclFor(element, varNode.text().replace(/^\$/, ""), "property", ctx, { exported: vis !== "private", visibility: vis });
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "const_declaration") {
+      const vis = phpVisibility(node);
+      for (const element of childrenOfKind(node, "const_element")) {
+        const name = phpDirectName(element);
+        if (name !== null) emitDeclFor(element, name, "const", ctx, { exported: vis !== "private", visibility: vis });
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "enum_case") {
+      const name = phpDirectName(node);
+      if (name !== null) emitDeclFor(node, name, "const", ctx, { exported: true });
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "function_call_expression" || kind === "member_call_expression" || kind === "scoped_call_expression") {
+      emitPhpCall(node, "call");
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "object_creation_expression") {
+      const callee = kids(node).find((c) => c.kind() !== "new");
+      if (callee !== undefined && callee.kind() !== "anonymous_class_declaration") emitPhpCall(node, "new");
       descend(node, ctx);
       return;
     }

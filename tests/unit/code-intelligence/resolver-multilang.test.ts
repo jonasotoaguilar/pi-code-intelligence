@@ -611,6 +611,92 @@ describe("lua", () => {
   });
 });
 
+describe("php", () => {
+  const WS = {
+    "lib/helpers.php": lines(`<?php`, `function helperFn() { return 1; }`, `const TOP = 10;`),
+    "app/Helper.php": lines(`<?php`, `namespace App\\Lib;`, `require_once '../lib/helpers.php';`, `class Helper { public static function run() { return helperFn(); } }`),
+    "app/Greeter.php": lines(`<?php`, `namespace App\\Lib;`, `interface Greeter { public function greet(); }`),
+    "app/Dog.php": lines(
+      `<?php`,
+      `namespace App;`,
+      `use App\\Lib\\Helper as H;`,
+      `use App\\Lib\\{Greeter};`,
+      `require_once '../lib/helpers.php';`,
+      `class Dog implements Greeter {`,
+      `  public function greet() { return helperFn(); }`,
+      `  public function fetch() { $this->greet(); Dog::make(); }`,
+      `  public static function make() { H::run(); }`,
+      `}`,
+    ),
+    "app/main.php": lines(
+      `<?php`,
+      `namespace App;`,
+      `require_once '../lib/helpers.php';`,
+      `$a = helperFn();`,
+      `$b = new Dog();`,
+      `Dog::make();`,
+      `\\App\\Lib\\Helper::run();`,
+    ),
+    "tests/DogTest.php": lines(
+      `<?php`,
+      `namespace Tests;`,
+      `use App\\Dog;`,
+      `class DogTest extends Dog { public function testFetch() { $d = new Dog(); $d->fetch(); } }`,
+    ),
+    "app/dyn.php": lines(`<?php`, `include_once $p;`),
+  };
+
+  test("namespace/use aliases/group, require include mapping, exports, bindings, callers, importers, tests", async () => {
+    const graph = await build(WS);
+    assert.ok(graph.files.includes("app/Dog.php"));
+    assert.deepEqual(graph.listExports("lib/helpers.php").map((e) => e.exportedName).sort(), ["TOP", "helperFn"]);
+    assert.ok(graph.listExports("app/Helper.php").some((e) => e.exportedName === "Helper"));
+
+    const helper = graph.resolveBinding("app/Dog.php", "H");
+    assert.equal(helper.status, "resolved");
+    assert.equal(helper.origin?.file, "app/Helper.php");
+    assert.equal(helper.origin?.name, "Helper");
+    const greeter = graph.resolveBinding("app/Dog.php", "Greeter");
+    assert.equal(greeter.status, "resolved");
+    assert.equal(greeter.origin?.file, "app/Greeter.php");
+
+    assert.equal(graph.resolveModule("app/Dog.php", "../lib/helpers.php").targetFile, "lib/helpers.php");
+    assert.equal(graph.resolveModule("app/Dog.php", "App\\Lib\\Helper").targetFile, "app/Helper.php");
+    assert.equal(graph.resolveModule("app/main.php", "\\App\\Lib\\Helper").targetFile, "app/Helper.php");
+
+    const callerFiles = (file: string, name: string) => [...new Set(graph.callersOfBinding(file, name).map((c) => c.file))].sort();
+    assert.deepEqual(callerFiles("lib/helpers.php", "helperFn"), ["app/Dog.php", "app/Helper.php", "app/main.php"]);
+    assert.deepEqual(callerFiles("app/Helper.php", "run"), ["app/Dog.php", "app/main.php"]);
+    assert.deepEqual(callerFiles("app/Dog.php", "Dog"), ["app/main.php", "tests/DogTest.php"]);
+    assert.deepEqual(callerFiles("app/Dog.php", "make"), ["app/Dog.php", "app/main.php"]);
+    assert.ok(callerFiles("app/Dog.php", "fetch").includes("tests/DogTest.php"));
+    assert.ok(callerFiles("app/Dog.php", "greet").includes("app/Dog.php"));
+
+    assert.ok(graph.importersOfBinding("app/Helper.php", "Helper").direct.some((e) => e.importerFile === "app/Dog.php"));
+    assert.ok(graph.importersOfBinding("app/Dog.php", "Dog").direct.some((e) => e.importerFile === "tests/DogTest.php"));
+    assert.ok(graph.importersOfBinding("lib/helpers.php", "helperFn").direct.some((e) => e.importerFile === "app/Dog.php"));
+    assert.ok(graph.unresolved.some((u) => u.file === "app/dyn.php" && u.reason.includes("dynamic")));
+    assert.ok(graph.limits.some((l) => l.includes("php:")));
+
+    assert.equal(isMultilangTestPath("tests/DogTest.php"), true);
+    assert.equal(isMultilangTestPath("src/DogTest.php"), true);
+    assert.equal(isMultilangTestPath("src/Dog.php"), false);
+  });
+
+  test("queryTests surfaces PHPUnit-style test importers through the multilang graph", async () => {
+    const loaded = await backend();
+    const inputs = Object.entries(WS).map(([path, content]) => ({ path, content }));
+    const facts: MultilangSyntaxFileFacts[] = [];
+    for (const input of inputs) {
+      if (loaded.ensureLanguage) await loaded.ensureLanguage("php");
+      facts.push(extractMultilangSyntaxFactsFromSource(input.content, { path: input.path, backend: loaded }));
+    }
+    const ws = createQueryWorkspace({ snapshot: inputs, multilangFacts: facts });
+    const tests = queryTests(ws, { targetFile: "app/Dog.php", exportedName: "Dog", typeOnly: "include", limit: 100 });
+    assert.deepEqual([...tests.direct.items, ...tests.viaReexport.items].map((e) => e.file), ["tests/DogTest.php"]);
+  });
+});
+
 describe("bash", () => {
   test("source resolution, function definitions/callers, honest dynamic-source limit", async () => {
     const graph = await build({

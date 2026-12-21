@@ -61,6 +61,7 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   ruby: "ruby: dynamic require/load arguments, method_missing, and define_method are not resolved",
   lua: "lua: dynamic require/loadstring arguments and metatable dispatch are not resolved",
   bash: "bash: only literal source/. script paths are resolved; dynamic sourcing and PATH command lookup are not resolved",
+  php: "php: dynamic include/require (variables/interpolation), $_SERVER document roots, include_path, inherited/trait method dispatch, magic methods (__call/__get), and variable function/class names are not resolved; autoloading (composer PSR-4) is approximated by namespace declarations in the snapshot",
   json: "json/yaml: no code relationships; only top-level keys are exposed as structural declarations",
   yaml: "json/yaml: no code relationships; only top-level keys are exposed as structural declarations",
 });
@@ -149,6 +150,7 @@ export function isMultilangTestPath(path: string): boolean {
   if (/_test\.lua$/.test(basename) || /_spec\.lua$/.test(basename) || /^test_.*\.lua$/.test(basename)) return true;
   if (/^test_.*\.(sh|bash)$/.test(basename) || /_test\.(sh|bash)$/.test(basename)) return true;
   if (/^(test_|.*_test)\.(c|cc|cpp|cxx|h|hpp|hxx)$/.test(basename)) return true;
+  if (/Test(s)?\.php$/.test(basename) || /^test_.*\.php$/i.test(basename)) return true;
   return false;
 }
 
@@ -391,6 +393,8 @@ function normalizeStatements(facts: MultilangSyntaxFileFacts): NormStmt[] {
         if (m) specifier = (m[1] as string).replace(/;$/, "");
       }
       for (const b of bindings) b.category = "side-effect";
+    } else if (lang === "php") {
+      for (const b of bindings) b.category = stmt.kind === "use" && b.localName !== null ? "named" : "side-effect";
     } else if (lang === "lua") {
       for (const b of bindings) b.category = b.localName !== null ? "module" : "side-effect";
     } else if (lang === "rust" && stmt.kind === "import") {
@@ -619,6 +623,46 @@ export function createMultilangResolverGraph(
       csFilesByNamespace.set(ns, bucket);
     }
   }
+
+  // PHP namespaces (unbraced file-level `namespace Foo\Bar;` is the package).
+  const phpFilesByNamespace = new Map<string, string[]>();
+  for (const g of graphs.values()) {
+    if (g.lang !== "php" || g.packageName === null) continue;
+    const bucket = phpFilesByNamespace.get(g.packageName) ?? [];
+    bucket.push(g.path);
+    phpFilesByNamespace.set(g.packageName, bucket);
+  }
+  // PHP FQN index: fully-qualified top-level type/function/const -> decls.
+  // Keyed case-sensitively and by lowercase (PHP names are case-insensitive;
+  // exact matches win, lowercase is the fallback — CodeGraph parity).
+  const phpFqnIndex = new Map<string, DeclRec[]>();
+  const phpFqnLowerIndex = new Map<string, DeclRec[]>();
+  const phpTopLevel = (g: FileGraphML, d: MultilangDeclaration): string | null => {
+    if (d.name === null) return null;
+    if (!(TYPE_KINDS.has(d.kind) || d.kind === "function" || d.kind === "const")) return null;
+    if (d.enclosingName !== null && TYPE_KINDS.has(d.kind) && !g.namespaces.has(d.enclosingName)) return null;
+    const ns = d.enclosingName !== null && g.namespaces.has(d.enclosingName) ? d.enclosingName : g.packageName;
+    return ns !== null && ns !== "" ? `${ns}\\${d.name}` : d.name;
+  };
+  for (const g of graphs.values()) {
+    if (g.lang !== "php") continue;
+    for (const rec of g.decls) {
+      const fqn = phpTopLevel(g, rec.decl);
+      if (fqn === null) continue;
+      const exact = phpFqnIndex.get(fqn) ?? [];
+      exact.push(rec);
+      phpFqnIndex.set(fqn, exact);
+      const lowerKey = fqn.toLowerCase();
+      const lower = phpFqnLowerIndex.get(lowerKey) ?? [];
+      if (!lower.includes(rec)) lower.push(rec);
+      phpFqnLowerIndex.set(lowerKey, lower);
+    }
+  }
+  const phpDeclsForFqn = (fqn: string): DeclRec[] => {
+    const exact = phpFqnIndex.get(fqn) ?? [];
+    if (exact.length > 0) return exact;
+    return phpFqnLowerIndex.get(fqn.toLowerCase()) ?? [];
+  };
 
   // package.json index (for packages()/lookupPackageExport parity).
   interface PkgRecordML { dir: string; packageJsonPath: string; name: string | null; manifest: Record<string, unknown> | null }
@@ -1105,6 +1149,78 @@ export function createMultilangResolverGraph(
     return unresolvedRes(specifier, fromFile, "missing-file", [`no script in the snapshot matches source "${specifier}"`], "relative");
   }
 
+  function resolvePhpNamespace(fromFile: string | null, specifierRaw: string): ModuleResolution {
+    const absolute = specifierRaw.startsWith("\\");
+    const specifier = specifierRaw.replace(/^\\+/, "");
+    if (specifier === "") return invalidRes(specifierRaw, fromFile, "empty-specifier", "empty php namespace specifier");
+    const segs = specifier.split("\\");
+    if (segs.some((s) => !isIdentSegment(s))) {
+      return invalidRes(specifierRaw, fromFile, "unsupported-specifier", `php namespace specifier "${specifierRaw}" is not a namespaced identifier path`);
+    }
+    const currentNs = fromFile !== null ? graphs.get(fromFile)?.packageName ?? null : null;
+    const candidates: string[] = [];
+    if (!absolute && segs.length === 1) {
+      // Single segment: import alias first (handled by binding traces), then
+      // current-namespace relative, then a unique simple-name declaration.
+      if (fromFile !== null) {
+        const entry = (graphs.get(fromFile)?.importBindingsByLocal.get(specifier) ??
+          [...(graphs.get(fromFile)?.importBindingsByLocal.entries() ?? [])].find(([k]) => k.toLowerCase() === specifier.toLowerCase())?.[1])?.[0];
+        if (entry !== undefined) candidates.push(entry.stmt.specifier ?? specifier);
+      }
+      if (currentNs !== null && currentNs !== "") candidates.push(`${currentNs}\\${specifier}`);
+      candidates.push(specifier);
+    } else if (!absolute && segs.length > 1 && currentNs !== null && currentNs !== "") {
+      candidates.push(`${currentNs}\\${specifier}`, specifier);
+    } else {
+      candidates.push(specifier);
+    }
+    const files = new Set<string>();
+    for (const fqn of [...new Set(candidates)]) {
+      for (const rec of phpDeclsForFqn(fqn)) files.add(rec.file);
+    }
+    const sorted = [...files].sort();
+    if (sorted.length === 1) return resolvedRes(specifierRaw, fromFile, sorted[0] as string, "package", sorted);
+    if (sorted.length > 1) return ambiguousRes(specifierRaw, fromFile, sorted, "package");
+    // Namespace (not a type) directly: files declaring that namespace.
+    const nsFiles = [...(phpFilesByNamespace.get(specifier) ?? [])].sort();
+    if (nsFiles.length > 0) return resolvedRes(specifierRaw, fromFile, nsFiles[0] as string, "package", nsFiles);
+    return externalRes(specifierRaw, fromFile, "external-namespace", `php namespace "${specifier}" is outside the supplied snapshot (vendor/stdlib) or undeclared`);
+  }
+
+  function resolvePhpInclude(fromFile: string | null, specifier: string): ModuleResolution {
+    if (/[$`{\\]/.test(specifier) && !specifier.startsWith("./") && !specifier.startsWith("../")) {
+      // Backslash path separators are tolerated below via normalization; `$`/backtick/`{` mean a dynamic expression leaked through.
+      if (/[$`]/.test(specifier)) {
+        return unresolvedRes(specifier, fromFile, "dynamic-specifier", ["php include/require with a dynamic (variable/interpolated) path is not resolved"], "relative");
+      }
+    }
+    if (specifier.startsWith("/")) return invalidRes(specifier, fromFile, "absolute-specifier", "php absolute include paths are outside the workspace snapshot");
+    const posixSpec = specifier.replace(/\\/g, "/");
+    const anchored = posixSpec.startsWith("./") || posixSpec.startsWith("../");
+    const bases: string[] = [];
+    if (fromFile !== null) {
+      const joined = joinPosix(dirnamePosix(fromFile), posixSpec);
+      if (joined === null) return invalidRes(specifier, fromFile, "outside-workspace", "php include path escapes the workspace root");
+      bases.push(joined);
+    } else {
+      bases.push(posixSpec.replace(/^\.\//, ""));
+    }
+    for (const base of bases) {
+      // Anchored (`./`,`../`, incl. `__DIR__`-derived) paths load exactly as written.
+      const probes = anchored || base.endsWith(".php") ? [base] : [base, `${base}.php`];
+      const hit = firstExisting(probes);
+      if (hit.status === "resolved") return resolvedRes(specifier, fromFile, hit.targetFile as string, "relative", hit.candidates);
+    }
+    return unresolvedRes(specifier, fromFile, "missing-file", [`no php file in the snapshot matches include "${specifier}" relative to the includer (include_path is not modeled)`], "relative");
+  }
+
+  function resolvePhp(fromFile: string | null, specifier: string, opts: ResolveOpts): ModuleResolution {
+    const stmtKind = opts.stmt?.kind;
+    if (stmtKind === "require" || stmtKind === "include") return resolvePhpInclude(fromFile, specifier);
+    if (specifier.includes("/") || extensionOf(specifier) === ".php") return resolvePhpInclude(fromFile, specifier);
+    return resolvePhpNamespace(fromFile, specifier);
+  }
+
   function resolveGeneric(fromFile: string | null, specifier: string): ModuleResolution {
     if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === ".") {
       if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative specifiers need an importing file");
@@ -1135,7 +1251,10 @@ export function createMultilangResolverGraph(
       return invalidRes(specifier, fromFileRaw, "invalid-importer", `importing file "${fromFileRaw}" is not a valid workspace-relative path`);
     }
     const invalid = commonInvalid(specifier);
-    if (invalid) return invalidRes(specifier, fromFile, invalid.reason, invalid.limit);
+    // PHP namespace specifiers legitimately contain `\`; let the php handler
+    // (or the namespace-shaped inference below) judge them instead.
+    const namespaceShaped = /^\\?[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)+$/.test(specifier);
+    if (invalid && !namespaceShaped) return invalidRes(specifier, fromFile, invalid.reason, invalid.limit);
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(specifier) || specifier.startsWith("//")) {
       return externalRes(specifier, fromFile, "external-specifier", "URL specifiers are outside the supplied snapshot and are not fetched");
     }
@@ -1150,10 +1269,13 @@ export function createMultilangResolverGraph(
       case "ruby": return resolveRuby(fromFile, specifier, opts);
       case "lua": return resolveLua(fromFile, specifier);
       case "bash": return resolveBash(fromFile, specifier);
+      case "php": return resolvePhp(fromFile, specifier, opts);
       default: break;
     }
     // No importer language: infer from the specifier shape.
     if (specifier.includes("::")) return resolveRust(fromFile, specifier);
+    if (specifier.includes("\\")) return resolvePhpNamespace(fromFile, specifier);
+    if (extensionOf(specifier) === ".php") return resolvePhpInclude(fromFile, specifier);
     for (const mod of goModules) {
       if (specifier === mod.modulePath || specifier.startsWith(`${mod.modulePath}/`)) return resolveGo(fromFile, specifier);
     }
@@ -1294,6 +1416,17 @@ export function createMultilangResolverGraph(
         if (d.kind === "class" || d.kind === "module" || d.kind === "const" || d.kind === "method" || d.kind === "function") {
           push({ exportedName: d.name, sourceName: d.name, localName: d.name, decl: rec, isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
         }
+      }
+    } else if (lang === "php") {
+      for (const rec of g.decls) {
+        const d = rec.decl;
+        if (d.name === null || d.kind === "namespace" || d.kind === "module") continue;
+        const topLevel = d.enclosingName === null || g.namespaces.has(d.enclosingName);
+        const include = topLevel
+          ? (TYPE_KINDS.has(d.kind) || d.kind === "function" || d.kind === "const")
+          : ((d.kind === "method" || d.kind === "constructor") && d.exported);
+        if (!include) continue;
+        push({ exportedName: d.name, sourceName: d.name, localName: d.name, decl: rec, isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
       }
     } else {
       // Java / C# and any other language with an explicit exported flag.
@@ -1565,6 +1698,22 @@ export function createMultilangResolverGraph(
       }
       return null;
     }
+    if (lang === "php") {
+      const peerFilter = (d: MultilangDeclaration): boolean =>
+        (TYPE_KINDS.has(d.kind) || d.kind === "function" || d.kind === "const") && exportFilter(d);
+      const peerDecls = declCandidatesInFiles(packagePeerFiles(file), name, peerFilter);
+      const peerTrace = uniqueDeclTrace(peerDecls, name, (rec) => [stepFrom(file, "declaration", { sourceName: name, localName: name, targetFile: rec.file })]);
+      if (peerTrace !== null && peerTrace.status === "resolved") return peerTrace;
+      if (peerTrace !== null && peerTrace.status === "ambiguous") return peerTrace;
+      const seenTargets = new Set<string>();
+      for (const target of [...transitiveVia(file, "require"), ...transitiveVia(file, "include")]) {
+        if (seenTargets.has(target.file)) continue;
+        seenTargets.add(target.file);
+        const inner = traceExportInternal(target.file, name, stack, depth + 1);
+        if (inner.status === "resolved") return { ...inner, chain: [stmtStep(file, "import", target.viaStmt as NormStmt, { targetFile: target.file, sourceName: name, localName: name }), ...inner.chain] };
+      }
+      return null;
+    }
     if (lang === "rust") {
       for (const stmt of g.stmts) {
         if (stmt.kind !== "use") continue;
@@ -1592,6 +1741,7 @@ export function createMultilangResolverGraph(
       case "ruby": return d.kind === "class" || d.kind === "module" || d.kind === "const" || d.kind === "method" || d.kind === "function";
       case "lua": return d.kind === "function" && (!/^local\s+function\b/.test(d.text.trim()) || d.name.includes("."));
       case "bash": return d.kind === "function";
+      case "php": return d.enclosingName === null ? true : (d.kind === "method" || d.kind === "constructor") && d.exported;
       default: return d.exported;
     }
   }
@@ -1896,6 +2046,12 @@ export function createMultilangResolverGraph(
       for (const ns of g.namespaces) for (const peer of csFilesByNamespace.get(ns) ?? []) out.add(peer);
       return [...out].sort();
     }
+    if (g.lang === "php") {
+      const out = new Set<string>([file]);
+      if (g.packageName !== null) for (const peer of phpFilesByNamespace.get(g.packageName) ?? []) out.add(peer);
+      for (const ns of g.namespaces) for (const peer of phpFilesByNamespace.get(ns) ?? []) out.add(peer);
+      return [...out].sort();
+    }
     return [file];
   }
   function samePackageGroup(a: string, b: string): boolean {
@@ -1906,6 +2062,9 @@ export function createMultilangResolverGraph(
     if (ga.lang === "go" && gb.lang === "go") return dirnamePosix(a) === dirnamePosix(b) && goPackageGroupOf(ga).includes(b);
     if (ga.lang === "java" && gb.lang === "java") return ga.packageName !== null && ga.packageName === gb.packageName;
     if (ga.lang === "csharp" && gb.lang === "csharp") return [...ga.namespaces].some((ns) => gb.namespaces.has(ns));
+    if (ga.lang === "php" && gb.lang === "php") {
+      return (ga.packageName !== null && ga.packageName === gb.packageName) || [...ga.namespaces].some((ns) => gb.namespaces.has(ns));
+    }
     return false;
   }
 
@@ -2117,6 +2276,121 @@ export function createMultilangResolverGraph(
     return { files, siteByFile };
   }
 
+  // PHP caller matching (T22): scoped calls (`Alias::m()`, `self::m()`,
+  // `\Fqn\Klass::m()`, same-namespace `Klass::m()`) and qualified
+  // function/new names (`Field\FirstName()`, `new Field\FirstName()`),
+  // following PHP name resolution: leading `\` is absolute, a first segment
+  // matching a `use` alias (case-insensitive) is replaced by the import, any
+  // other name is relative to the current namespace.
+  interface PhpClassHit { rec: DeclRec; confidence: ResolverConfidence }
+  function phpImportSpecifierFor(file: string, localName: string): string | null {
+    const g = graphs.get(file);
+    if (g === undefined) return null;
+    const entries = g.importBindingsByLocal.get(localName) ??
+      [...g.importBindingsByLocal.entries()].find(([k]) => k.toLowerCase() === localName.toLowerCase())?.[1];
+    const entry = entries?.[0];
+    return entry !== undefined && entry.stmt.specifier !== null ? entry.stmt.specifier : null;
+  }
+  function phpTypeDeclsForFqn(fqn: string): DeclRec[] {
+    return phpDeclsForFqn(fqn).filter((r) => TYPE_KINDS.has(r.decl.kind));
+  }
+  function phpResolveClassDecl(file: string, classPartRaw: string, enclosingMethod: string | null): PhpClassHit | null {
+    const classPart = classPartRaw.trim();
+    if (classPart === "self") {
+      const methodRec = enclosingMethod !== null ? (graphs.get(file)?.declsByName.get(enclosingMethod) ?? [])[0] : undefined;
+      const ownerName = methodRec?.decl.enclosingName ?? null;
+      const rec = ownerName !== null ? (graphs.get(file)?.declsByName.get(ownerName) ?? []).find((r) => TYPE_KINDS.has(r.decl.kind)) : undefined;
+      return rec !== undefined ? { rec, confidence: "verified-syntax" } : null;
+    }
+    if (classPart === "parent" || classPart === "static" || classPart === "") return null;
+    const currentNs = graphs.get(file)?.packageName ?? null;
+    const absolute = classPart.startsWith("\\");
+    const written = classPart.replace(/^\\+/, "");
+    const segs = written.split("\\");
+    const tryFqns: { fqn: string; confidence: ResolverConfidence }[] = [];
+    if (absolute) {
+      tryFqns.push({ fqn: written, confidence: "resolved-config" });
+    } else if (segs.length === 1) {
+      const imported = phpImportSpecifierFor(file, written);
+      if (imported !== null) tryFqns.push({ fqn: imported, confidence: "resolved-config" });
+      if (currentNs !== null && currentNs !== "") tryFqns.push({ fqn: `${currentNs}\\${written}`, confidence: "resolved-config" });
+      tryFqns.push({ fqn: written, confidence: "textual-candidate" });
+    } else {
+      const importedHead = phpImportSpecifierFor(file, segs[0] as string);
+      if (importedHead !== null) tryFqns.push({ fqn: `${importedHead}\\${segs.slice(1).join("\\")}`, confidence: "resolved-config" });
+      if (currentNs !== null && currentNs !== "") tryFqns.push({ fqn: `${currentNs}\\${written}`, confidence: "resolved-config" });
+      tryFqns.push({ fqn: written, confidence: "resolved-config" });
+    }
+    for (const { fqn, confidence } of tryFqns) {
+      const recs = phpTypeDeclsForFqn(fqn);
+      const distinct = new Set(recs.map((r) => `${r.file}#${r.decl.range.startUtf16}`));
+      if (recs.length === 1 && distinct.size === 1) return { rec: recs[0] as DeclRec, confidence };
+      if (recs.length > 1) return null; // ambiguous owner: never guess
+    }
+    if (segs.length === 1) {
+      const unique: DeclRec[] = [];
+      for (const p of sortedKept) {
+        const pg = graphs.get(p);
+        if (pg?.lang !== "php") continue;
+        for (const r of pg.declsByName.get(written) ?? []) if (TYPE_KINDS.has(r.decl.kind)) unique.push(r);
+        if (unique.length > 1) return null;
+      }
+      if (unique.length === 1) return { rec: unique[0] as DeclRec, confidence: "textual-candidate" };
+    }
+    return null;
+  }
+  function phpCallerMatch(
+    path: string,
+    call: MultilangSyntaxFileFacts["calls"][number],
+    target: TargetInfo,
+  ): { confidence: ResolverConfidence; via: "direct"; specifier: string; chain: ProvenanceStep[]; localName: string } | null {
+    const sameDecl = (rec: DeclRec): boolean =>
+      target.declRec !== undefined && rec.file === target.declRec.file && rec.decl.range.startUtf16 === target.declRec.decl.range.startUtf16;
+    const text = call.calleeText.trim();
+    const scopedAt = text.lastIndexOf("::");
+    if (scopedAt !== -1) {
+      const classPart = text.slice(0, scopedAt).trim();
+      const member = text.slice(scopedAt + 2).trim();
+      if (classPart.startsWith("$") || member === "" || target.declRec === undefined) return null;
+      const hit = phpResolveClassDecl(path, classPart, call.enclosingName);
+      if (hit === null) return null;
+      const ownerOk = target.declRec.decl.enclosingName !== null &&
+        target.declRec.decl.enclosingName.toLowerCase() === (hit.rec.decl.name ?? "").toLowerCase() &&
+        target.declRec.file === hit.rec.file;
+      const memberOk = (target.declRec.decl.name ?? "").toLowerCase() === member.toLowerCase();
+      if (!ownerOk || !memberOk) return null;
+      return {
+        confidence: hit.confidence, via: "direct", specifier: classPart,
+        chain: [stepFrom(path, "import", { specifier: classPart, targetFile: hit.rec.file, sourceName: member, localName: classPart.split("\\")[0] ?? classPart })],
+        localName: classPart.split("\\")[0] ?? classPart,
+      };
+    }
+    if (!text.includes("\\") || text.includes("->") || text.includes("?->")) return null;
+    const written = text.replace(/^\\+/, "");
+    const segs = written.split("\\");
+    const currentNs = graphs.get(path)?.packageName ?? null;
+    const tryFqns: string[] = [];
+    if (text.startsWith("\\")) tryFqns.push(written);
+    else {
+      const importedHead = phpImportSpecifierFor(path, segs[0] as string);
+      if (importedHead !== null && segs.length > 1) tryFqns.push(`${importedHead}\\${segs.slice(1).join("\\")}`);
+      if (currentNs !== null && currentNs !== "") tryFqns.push(`${currentNs}\\${written}`);
+      tryFqns.push(written);
+    }
+    for (const fqn of tryFqns) {
+      for (const rec of phpDeclsForFqn(fqn)) {
+        if (sameDecl(rec)) {
+          return {
+            confidence: "resolved-config", via: "direct", specifier: text,
+            chain: [stepFrom(path, "import", { specifier: text, targetFile: rec.file, sourceName: rec.decl.name, localName: segs[0] ?? text })],
+            localName: segs[0] ?? text,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   function callersOfBindingImpl(targetFileRaw: string, exportedName: string, _options: ImporterQueryOptions): CallerEntry[] {
     void _options;
     const targetFile = normalizeWorkspacePath(targetFileRaw) ?? targetFileRaw;
@@ -2136,6 +2410,9 @@ export function createMultilangResolverGraph(
         const base = call.calleeBaseName;
         let matched: { confidence: ResolverConfidence; via: "direct" | "re-export"; specifier: string; chain: ProvenanceStep[]; localName: string } | null = null;
 
+        if (matched === null && g.lang === "php") {
+          matched = phpCallerMatch(path, call, target);
+        }
         const plainName = prop === null ? base : null;
         if (plainName !== null) {
           const trace = resolveLocalTop(path, plainName);
