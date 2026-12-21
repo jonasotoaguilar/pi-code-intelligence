@@ -21,6 +21,11 @@ import {
   type SyntaxFileFacts,
 } from "../../../lib/code-intelligence/syntax.ts";
 import { loadDefaultAstGrepBackend } from "../../../lib/pi/tools/rewrite-ast.ts";
+import {
+  extractMultilangSyntaxFactsFromSource,
+  loadDefaultMultilangBackend,
+  multilangGrammarForPath,
+} from "../../../lib/code-intelligence/syntax-multilang.ts";
 
 /**
  * T5 evidence query layer (S1-S5): pure queries over supplied snapshots / resolver
@@ -714,6 +719,48 @@ describe("purity: determinism, no input mutation, graph-only workspace, frozen f
     assert.equal(second.callers.total, first.callers.total);
     assert.equal(second.impact.callers.total, first.impact.callers.total);
     assert.ok(elapsed < 3000, `two composed relational rounds took ${elapsed}ms (expected <3000ms)`);
+  });
+
+  test("multilang workspace: python callers/importers/tests/exporters/impact/statements over the multilang graph", async () => {
+    const loaded = await loadDefaultMultilangBackend();
+    assert.ok(loaded, "optional @ast-grep/napi backend expected");
+    const files: Record<string, string> = {
+      "pkg/__init__.py": "from .core import greet\n",
+      "pkg/core.py": "def greet():\n    return 1\n\ndef _hidden():\n    return 2\n",
+      "main.py": "from pkg.core import greet as hello\n\ndef main():\n    return hello()\n",
+      "via.py": "from pkg import greet\n\ndef via():\n    return greet()\n",
+      "pkg/test_core.py": "from pkg.core import greet\n\ndef test_greet():\n    assert greet() == 1\n",
+      "decoy.py": "def greet():\n    return 0\n",
+    };
+    const multilangFacts = [];
+    for (const [path, content] of Object.entries(files)) {
+      const grammar = multilangGrammarForPath(path);
+      assert.ok(grammar);
+      if (loaded.ensureLanguage) await loaded.ensureLanguage(grammar);
+      multilangFacts.push(extractMultilangSyntaxFactsFromSource(content, { path, backend: loaded }));
+    }
+    const ws = await buildQueryWorkspace(new Map(Object.entries(files)), {
+      backend: (await sharedBackend()) as never,
+      multilangFacts,
+    });
+    const callers = queryCallers(ws, { targetFile: "pkg/core.py", exportedName: "greet" });
+    assert.deepEqual([...new Set(callers.items.map((i) => i.file))].sort(), ["main.py", "pkg/test_core.py", "via.py"]);
+    assert.ok(!callers.items.some((i) => i.file === "decoy.py"), "decoy defining its own greet must not be a caller");
+    const importers = queryImporters(ws, { targetFile: "pkg/core.py", exportedName: "greet" });
+    assert.ok(importers.direct.items.some((i) => i.file === "main.py"));
+    assert.ok(importers.viaReexport.items.some((i) => i.file === "via.py"));
+    const tests = queryTests(ws, { targetFile: "pkg/core.py", exportedName: "greet" });
+    assert.ok([...tests.direct.items, ...tests.viaReexport.items].some((i) => i.file === "pkg/test_core.py" && i.calls.length > 0));
+    const exporters = queryExporters(ws, { targetFile: "pkg/core.py", exportedName: "greet" });
+    assert.ok(exporters.items.some((i) => i.file === "pkg/__init__.py"), JSON.stringify(exporters.items.map((i) => i.file)));
+    const impact = queryImpact(ws, { targetFile: "pkg/core.py", exportedName: "greet" });
+    assert.ok(impact.callers.items.some((i) => i.file === "main.py"));
+    assert.ok(impact.tests.direct.items.some((i) => i.file === "pkg/test_core.py"));
+    const stmts = queryStatements(ws, { path: "pkg/core.py", name: "greet", includeDeclarations: true });
+    assert.ok(stmts.items.some((i) => i.file === "pkg/core.py" && i.range.startLine >= 1), JSON.stringify(stmts.items));
+    // JS/TS path unchanged on the same workspace shape.
+    const jsWs = await build({ "a.ts": "export function f(): number { return 1; }\n", "b.ts": 'import { f } from "./a";\nexport const y = f();\n' });
+    assert.equal(queryCallers(jsWs, { targetFile: "a.ts", exportedName: "f" }).items[0]?.file, "b.ts");
   });
 
   test("isTestPath classifies .test./.spec./__tests__ only", () => {

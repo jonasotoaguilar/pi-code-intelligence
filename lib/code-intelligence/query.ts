@@ -46,12 +46,19 @@ import {
   syntaxGrammarForPath,
   type SyntaxAstBackend,
   type SyntaxBackendLoader,
+  type SyntaxCallFact,
   type SyntaxDeclaration,
   type SyntaxFileFacts,
   type SyntaxRange,
   type SyntaxStatementFact,
   type SyntaxTargetKind,
 } from "./syntax.ts";
+import { createMultilangResolverGraph, isMultilangTestPath } from "./resolver-multilang.ts";
+import {
+  multilangGrammarForPath,
+  type MultilangDeclaration,
+  type MultilangSyntaxFileFacts,
+} from "./syntax-multilang.ts";
 
 /** Maximum page size a caller may request; larger limits are capped (and noted). */
 export const QUERY_MAX_LIMIT = 1000;
@@ -220,16 +227,151 @@ export function isTestPath(path: string): boolean {
 // ---------------------------------------------------------------------------
 
 export interface CieQueryWorkspace {
-  /** The resolver graph relational queries delegate to. */
+  /** The resolver graph relational queries delegate to (JS/TS graph). */
   readonly graph: ResolverGraph;
   /** Syntax facts by normalized path; empty for graph-only workspaces (statements then report `unknown`). */
   readonly factsByPath: ReadonlyMap<string, SyntaxFileFacts>;
+  /** Multi-language resolver graph over the same snapshot, when multilang facts/graph were supplied. */
+  readonly multilangGraph?: ResolverGraph;
+  /** Raw multi-language syntax facts by normalized path. */
+  readonly multilangFactsByPath?: ReadonlyMap<string, MultilangSyntaxFileFacts>;
+  /** Multilang facts adapted to the JS fact shape for statement/caller scans (internal). */
+  readonly multilangAdaptedFactsByPath?: ReadonlyMap<string, SyntaxFileFacts>;
   readonly source: "snapshot" | "graph" | "snapshot+facts";
   readonly limits: readonly string[];
 }
 
+/** Languages whose multilang graph carries code relationships (JSON/YAML are structural-only). */
+export const MULTILANG_RELATIONSHIP_GRAMMARS: ReadonlySet<string> = new Set([
+  "python", "rust", "go", "java", "c", "cpp", "csharp", "ruby", "lua", "bash",
+]);
+
+function normalizeMultilangFacts(
+  facts: ReadonlyMap<string, MultilangSyntaxFileFacts> | readonly MultilangSyntaxFileFacts[] | undefined,
+): ReadonlyMap<string, MultilangSyntaxFileFacts> {
+  if (facts === undefined) return new Map();
+  const list: readonly MultilangSyntaxFileFacts[] =
+    facts instanceof Map
+      ? [...(facts as ReadonlyMap<string, MultilangSyntaxFileFacts>).values()]
+      : (facts as readonly MultilangSyntaxFileFacts[]);
+  const out = new Map<string, MultilangSyntaxFileFacts>();
+  for (const entry of list) {
+    const key = normalizeWorkspacePath(entry.path) ?? entry.path;
+    if (!out.has(key)) out.set(key, entry);
+  }
+  return out;
+}
+
+function adaptMultilangDeclaration(decl: MultilangDeclaration): SyntaxDeclaration {
+  const kind: SyntaxDeclaration["kind"] = (() => {
+    switch (decl.kind) {
+      case "function": return "function";
+      case "method": case "constructor": return "method";
+      case "class": case "struct": case "record": case "module": case "namespace": return "class";
+      case "interface": case "trait": return "interface";
+      case "enum": case "union": return "enum";
+      case "type-alias": return "type-alias";
+      case "field": case "property": return "field";
+      default: return "variable";
+    }
+  })();
+  return { name: decl.name, kind, exported: decl.exported, isDefault: false, ambient: false, signature: decl.signature, text: decl.text, range: decl.range };
+}
+
+/** Adapt one multilang fact set to the JS `SyntaxFileFacts` shape (statement/caller scans only). */
+export function adaptMultilangFacts(facts: MultilangSyntaxFileFacts): SyntaxFileFacts {
+  const statements: SyntaxStatementFact[] = facts.statements.map((stmt) => {
+    const kind: SyntaxStatementFact["kind"] = stmt.kind === "export" ? "export" : "import";
+    return {
+      kind,
+      text: stmt.text,
+      range: stmt.range,
+      specifier: stmt.specifier,
+      bindings: stmt.bindings,
+      declaredNames: stmt.declaredNames,
+      isTypeOnly: stmt.bindings.some((b) => b.isTypeOnly),
+      isDefault: false,
+      isNamespace: stmt.isNamespace,
+      isReExport: false,
+      isSideEffect: stmt.isSideEffect,
+      targetKind: kind === "import" ? "import" : "unknown",
+    };
+  });
+  const calls: SyntaxCallFact[] = facts.calls.map((call) => ({
+    kind: call.kind === "new" ? "new" : "call",
+    calleeText: call.calleeText,
+    calleeBaseName: call.calleeBaseName,
+    calleePropertyName: call.calleePropertyName,
+    text: call.text,
+    enclosingName: call.enclosingName,
+    range: call.range,
+  }));
+  return {
+    path: facts.path,
+    grammar: facts.grammar,
+    parseStatus: facts.parseStatus,
+    provenance: facts.provenance,
+    confidence: facts.confidence,
+    errors: facts.errors,
+    truncated: facts.truncated,
+    limitReasons: facts.limitReasons,
+    source: facts.source,
+    statements,
+    imports: statements.filter((s) => s.kind === "import"),
+    exports: statements.filter((s) => s.kind === "export"),
+    declarations: facts.declarations.map(adaptMultilangDeclaration),
+    calls,
+  };
+}
+
+/**
+ * Returns a copy of `ws` carrying a multilang graph built over `snapshot`
+ * from precomputed multilang facts (parsed once by the caller). The JS/TS
+ * graph and facts are untouched.
+ */
+export function attachMultilangFacts(
+  ws: CieQueryWorkspace,
+  snapshot: ResolverSnapshot,
+  multilangFacts: ReadonlyMap<string, MultilangSyntaxFileFacts> | readonly MultilangSyntaxFileFacts[],
+  options: ResolverOptions = {},
+): CieQueryWorkspace {
+  const factsByPath = normalizeMultilangFacts(multilangFacts);
+  const adapted = new Map<string, SyntaxFileFacts>();
+  for (const [path, facts] of factsByPath) adapted.set(path, adaptMultilangFacts(facts));
+  return {
+    ...ws,
+    multilangGraph: createMultilangResolverGraph(snapshot, [...factsByPath.values()], options),
+    multilangFactsByPath: factsByPath,
+    multilangAdaptedFactsByPath: adapted,
+  };
+}
+
+/** True when `file` should be answered by the multilang graph/facts of this workspace. */
+export function isMultilangWorkspaceFile(ws: CieQueryWorkspace, file: string): boolean {
+  if (ws.multilangGraph === undefined) return false;
+  if (ws.multilangFactsByPath?.has(file) === true) return true;
+  return syntaxGrammarForPath(file) === null && multilangGrammarForPath(file) !== null;
+}
+
+function graphForFile(ws: CieQueryWorkspace, file: string): ResolverGraph {
+  return isMultilangWorkspaceFile(ws, file) ? (ws.multilangGraph as ResolverGraph) : ws.graph;
+}
+
+function factsOfFile(ws: CieQueryWorkspace, file: string): SyntaxFileFacts | undefined {
+  if (isMultilangWorkspaceFile(ws, file)) {
+    return ws.multilangAdaptedFactsByPath?.get(file) ?? ws.factsByPath.get(file);
+  }
+  return ws.factsByPath.get(file);
+}
+
+function isAnyTestPath(ws: CieQueryWorkspace, file: string): boolean {
+  return isMultilangWorkspaceFile(ws, file) ? isMultilangTestPath(file) : isTestPath(file);
+}
+
 export interface BuildQueryWorkspaceOptions {
   readonly syntaxFacts?: ReadonlyMap<string, SyntaxFileFacts> | readonly SyntaxFileFacts[];
+  /** Precomputed multilang facts (parsed once by caller); builds the multilang graph over the snapshot. */
+  readonly multilangFacts?: ReadonlyMap<string, MultilangSyntaxFileFacts> | readonly MultilangSyntaxFileFacts[];
   readonly backend?: SyntaxAstBackend;
   readonly loadBackend?: SyntaxBackendLoader;
   readonly conditions?: ResolverOptions["conditions"];
@@ -302,12 +444,13 @@ export async function buildQueryWorkspace(
   const resolverOptions = resolverOptionsOf(options);
   if (options.syntaxFacts !== undefined) {
     const factsByPath = normalizeFacts(options.syntaxFacts);
-    return {
+    const ws: CieQueryWorkspace = {
       graph: createResolverGraph(snapshot, options.syntaxFacts, resolverOptions),
       factsByPath,
       source: "snapshot+facts",
       limits: [],
     };
+    return options.multilangFacts !== undefined ? attachMultilangFacts(ws, snapshot, options.multilangFacts, resolverOptions) : ws;
   }
   const backend = options.backend ?? (await (options.loadBackend ?? loadDefaultSyntaxBackend)().catch(() => null));
   const grammarAvailable = new Map<string, boolean>();
@@ -338,12 +481,13 @@ export async function buildQueryWorkspace(
     }
     facts.push(extractSyntaxFactsFromSource(input.content, { path, backend, grammar }));
   }
-  return {
+  const ws: CieQueryWorkspace = {
     graph: createResolverGraph(snapshot, facts, resolverOptions),
     factsByPath: normalizeFacts(facts),
     source: "snapshot",
     limits: [],
   };
+  return options.multilangFacts !== undefined ? attachMultilangFacts(ws, snapshot, options.multilangFacts, resolverOptions) : ws;
 }
 
 /**
@@ -358,14 +502,42 @@ export function createQueryWorkspace(input: {
   readonly graph?: ResolverGraph;
   readonly syntaxFacts?: ReadonlyMap<string, SyntaxFileFacts> | readonly SyntaxFileFacts[];
   readonly resolverOptions?: ResolverOptions;
+  /** Precomputed multilang facts; builds the multilang graph over `snapshot` (parsed once by caller). */
+  readonly multilangFacts?: ReadonlyMap<string, MultilangSyntaxFileFacts> | readonly MultilangSyntaxFileFacts[];
+  /** Pre-built multilang graph (wins over `multilangFacts` graph construction). */
+  readonly multilangGraph?: ResolverGraph;
 }): CieQueryWorkspace {
   const factsByPath = normalizeFacts(input.syntaxFacts);
   const limits: string[] = [];
+  const withMultilang = (ws: CieQueryWorkspace): CieQueryWorkspace => {
+    if (input.multilangGraph !== undefined) {
+      const mfacts = normalizeMultilangFacts(input.multilangFacts);
+      const adapted = new Map<string, SyntaxFileFacts>();
+      for (const [path, facts] of mfacts) adapted.set(path, adaptMultilangFacts(facts));
+      return { ...ws, multilangGraph: input.multilangGraph, multilangFactsByPath: mfacts, multilangAdaptedFactsByPath: adapted };
+    }
+    if (input.multilangFacts !== undefined && input.snapshot !== undefined) {
+      return attachMultilangFacts(ws, input.snapshot, input.multilangFacts, input.resolverOptions ?? {});
+    }
+    if (input.multilangFacts !== undefined) {
+      const mfacts = normalizeMultilangFacts(input.multilangFacts);
+      const adapted = new Map<string, SyntaxFileFacts>();
+      for (const [path, facts] of mfacts) adapted.set(path, adaptMultilangFacts(facts));
+      const paths = [...new Set([...ws.graph.files, ...mfacts.keys()])].sort();
+      return {
+        ...ws,
+        multilangGraph: createMultilangResolverGraph(paths.map((path) => ({ path, content: "" })), [...mfacts.values()], input.resolverOptions ?? {}),
+        multilangFactsByPath: mfacts,
+        multilangAdaptedFactsByPath: adapted,
+      };
+    }
+    return ws;
+  };
   if (input.graph !== undefined) {
-    if (input.syntaxFacts === undefined) {
+    if (input.syntaxFacts === undefined && input.multilangFacts === undefined) {
       limits.push("graph-only workspace: syntax facts not supplied; statement evidence is unavailable in this slice (relational queries still answered by the resolver graph)");
     }
-    return { graph: input.graph, factsByPath, source: "graph", limits };
+    return withMultilang({ graph: input.graph, factsByPath, source: "graph", limits });
   }
   if (input.snapshot === undefined) {
     throw new Error("createQueryWorkspace requires a snapshot or a resolver graph");
@@ -373,12 +545,12 @@ export function createQueryWorkspace(input: {
   if (input.syntaxFacts === undefined) {
     limits.push("snapshot workspace without syntax facts: statements/calls are unavailable; resolver records grammar-unavailable per file");
   }
-  return {
+  return withMultilang({
     graph: createResolverGraph(input.snapshot, input.syntaxFacts, input.resolverOptions ?? {}),
     factsByPath,
     source: input.syntaxFacts !== undefined ? "snapshot+facts" : "snapshot",
     limits,
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -393,10 +565,12 @@ interface CoverageInput {
   readonly forceUnknown?: boolean;
   readonly extraPartial?: boolean;
   readonly notes?: readonly string[];
+  /** Graph whose unresolved/limits scope this result (defaults to the JS/TS graph). */
+  readonly graph?: ResolverGraph;
 }
 
-function scopedUnresolved(ws: CieQueryWorkspace, scope: ScopeFilter): QueryUnresolvedEvidence[] {
-  return ws.graph.unresolved
+function scopedUnresolved(ws: CieQueryWorkspace, scope: ScopeFilter, graph: ResolverGraph = ws.graph): QueryUnresolvedEvidence[] {
+  return graph.unresolved
     .filter((entry) => scope.matches(entry.file))
     .map((entry) => ({
       file: entry.file,
@@ -414,16 +588,17 @@ function scopedUnresolved(ws: CieQueryWorkspace, scope: ScopeFilter): QueryUnres
 function buildMeta(input: CoverageInput, extraLimits: readonly string[] = []): EvidenceQueryMeta {
   const { ws, scopedFiles, scope, needsFacts } = input;
   const notes: string[] = [...(input.notes ?? [])];
-  const unresolvedAll = scopedUnresolved(ws, scope);
+  const graph = input.graph ?? ws.graph;
+  const unresolvedAll = scopedUnresolved(ws, scope, graph);
   const unresolved = unresolvedAll.slice(0, QUERY_MAX_UNRESOLVED);
   if (unresolvedAll.length > unresolved.length) {
     notes.push(`unresolved evidence truncated to ${QUERY_MAX_UNRESOLVED} of ${unresolvedAll.length} entries`);
   }
-  const factsMissing = scopedFiles.some((file) => !ws.factsByPath.has(file));
+  const factsMissing = scopedFiles.some((file) => factsOfFile(ws, file) === undefined);
   let parseIssues = false;
   let dynamicImport = false;
   for (const file of scopedFiles) {
-    const facts = ws.factsByPath.get(file);
+    const facts = factsOfFile(ws, file);
     if (facts === undefined) continue;
     // Non-JS/TS files (e.g. package.json, grammar null) are handled by the
     // resolver's config tier; only scoped files a grammar exists for can
@@ -433,7 +608,7 @@ function buildMeta(input: CoverageInput, extraLimits: readonly string[] = []): E
       dynamicImport = true;
     }
   }
-  const snapshotInvalid = ws.graph.invalidPaths.length > 0;
+  const snapshotInvalid = graph.invalidPaths.length > 0;
   let coverage: CieCoverage;
   if (input.forceUnknown === true || scopedFiles.length === 0) {
     coverage = "unknown";
@@ -453,9 +628,9 @@ function buildMeta(input: CoverageInput, extraLimits: readonly string[] = []): E
   }
   if (dynamicImport) notes.push(DYNAMIC_IMPORT_PRESENT_LIMIT);
   if (snapshotInvalid) {
-    notes.push(`snapshot contains ${ws.graph.invalidPaths.length} invalid path(s); their evidence is unavailable`);
+    notes.push(`snapshot contains ${graph.invalidPaths.length} invalid path(s); their evidence is unavailable`);
   }
-  const limits = [...new Set([...ws.limits, ...ws.graph.limits, ...notes, ...extraLimits])];
+  const limits = [...new Set([...ws.limits, ...ws.graph.limits, ...graph.limits, ...notes, ...extraLimits])];
   return {
     coverage,
     unresolved,
@@ -466,7 +641,10 @@ function buildMeta(input: CoverageInput, extraLimits: readonly string[] = []): E
 }
 
 function scopedFilesOf(ws: CieQueryWorkspace, scope: ScopeFilter): string[] {
-  return ws.graph.files.filter((file) => scope.matches(file));
+  const files = ws.multilangGraph !== undefined
+    ? [...new Set([...ws.graph.files, ...ws.multilangGraph.files])].sort()
+    : ws.graph.files;
+  return files.filter((file) => scope.matches(file));
 }
 
 function targetCheck(
@@ -475,7 +653,7 @@ function targetCheck(
 ): { readonly invalid: readonly QueryInvalidEntry[]; readonly normalized: string | null; readonly inSnapshot: boolean } {
   const normalized = normalizeWorkspacePath(targetFile);
   if (normalized === null) return { invalid: [{ path: targetFile, reason: "invalid-path" }], normalized: null, inSnapshot: false };
-  return { invalid: [], normalized, inSnapshot: ws.graph.files.includes(normalized) };
+  return { invalid: [], normalized, inSnapshot: ws.graph.files.includes(normalized) || ws.multilangGraph?.files.includes(normalized) === true };
 }
 
 /** Trace status for a queried binding; `undefined` when no binding was named. */
@@ -485,7 +663,7 @@ function bindingTraceState(
   exportedName: string | undefined,
 ): { readonly extraPartial: boolean; readonly note?: string } {
   if (exportedName === undefined) return { extraPartial: false };
-  const trace = ws.graph.traceExport(normalizedTarget, exportedName);
+  const trace = graphForFile(ws, normalizedTarget).traceExport(normalizedTarget, exportedName);
   if (trace.status === "resolved") return { extraPartial: false };
   return {
     extraPartial: true,
@@ -612,7 +790,7 @@ export function queryStatements(
       invalid.push({ path: query.path, reason: "invalid-path" });
       forceUnknown = true;
       scopedFiles = [];
-    } else if (!ws.graph.files.includes(normalized)) {
+    } else if (!ws.graph.files.includes(normalized) && ws.multilangGraph?.files.includes(normalized) !== true) {
       notes.push(`path "${normalized}" is not in the snapshot`);
       forceUnknown = true;
       scopedFiles = [];
@@ -625,7 +803,7 @@ export function queryStatements(
     forceUnknown = true;
   }
   if (query.testsOnly === true) {
-    scopedFiles = scopedFiles.filter((file) => isTestPath(file));
+    scopedFiles = scopedFiles.filter((file) => isAnyTestPath(ws, file));
     if (scopedFiles.length === 0) forceUnknown = true;
   }
 
@@ -636,7 +814,7 @@ export function queryStatements(
     (query.kind === undefined || (Array.isArray(query.kind) ? query.kind : [query.kind]).includes("declaration"));
 
   for (const file of scopedFiles) {
-    const facts = ws.factsByPath.get(file);
+    const facts = factsOfFile(ws, file);
     if (facts === undefined) continue;
     // Duplicate declaration-statement names within this file (labelled, never guessed).
     const declNameCounts = new Map<string, number>();
@@ -665,7 +843,7 @@ export function queryStatements(
       let resolutionStatus: string | undefined;
       let resolutionTargetFile: string | undefined;
       if (stmt.specifier !== null) {
-        const resolution = ws.graph.resolveModule(file, stmt.specifier);
+        const resolution = graphForFile(ws, file).resolveModule(file, stmt.specifier);
         resolutionStatus = resolution.status;
         resolutionTargetFile = resolution.targetFile;
       }
@@ -821,7 +999,7 @@ export interface ImporterSections {
   readonly viaReexport: EvidencePage<ImporterEvidence>;
 }
 
-function importerEvidenceOf(entry: ImporterEntry): ImporterEvidence {
+function importerEvidenceOf(entry: ImporterEntry, ws?: CieQueryWorkspace): ImporterEvidence {
   return {
     file: entry.importerFile,
     localName: entry.localName,
@@ -829,7 +1007,7 @@ function importerEvidenceOf(entry: ImporterEntry): ImporterEvidence {
     specifier: entry.specifier,
     via: entry.via,
     isTypeOnly: entry.isTypeOnly,
-    isTest: isTestPath(entry.importerFile),
+    isTest: ws !== undefined ? isAnyTestPath(ws, entry.importerFile) : isTestPath(entry.importerFile),
     ...(entry.statementText !== undefined ? { statementText: entry.statementText } : {}),
     ...(entry.statementRange !== undefined ? { statementRange: entry.statementRange } : {}),
     ...(entry.resolution.targetFile !== undefined ? { resolutionTargetFile: entry.resolution.targetFile } : {}),
@@ -856,6 +1034,7 @@ interface RelationalMetaParts {
   readonly forceUnknown: boolean;
   readonly notes: string[];
   readonly extraPartial: boolean;
+  readonly graph: ResolverGraph;
 }
 
 function relationalParts(
@@ -885,7 +1064,8 @@ function relationalParts(
     notes.push("empty scope: no files match the requested scope");
     forceUnknown = true;
   }
-  return { scope, scopedFiles, normalizedTarget: check.normalized, forceUnknown, notes, extraPartial };
+  const graph = check.normalized !== null ? graphForFile(ws, check.normalized) : ws.graph;
+  return { scope, scopedFiles, normalizedTarget: check.normalized, forceUnknown, notes, extraPartial, graph };
 }
 
 function callerFilesFor(
@@ -898,7 +1078,7 @@ function callerFilesFor(
   const files = new Set<string>();
   const wanted = exportedName !== undefined ? [exportedName] : [...new Set(entrySourceNames.filter((n): n is string => n !== null && n !== "*"))];
   for (const name of wanted) {
-    for (const caller of ws.graph.callersOfBinding(normalizedTarget, name, { includeTypeOnly })) {
+    for (const caller of graphForFile(ws, normalizedTarget).callersOfBinding(normalizedTarget, name, { includeTypeOnly })) {
       files.add(caller.file);
     }
   }
@@ -916,10 +1096,10 @@ function collectImporterSections(
   let viaReexport: ImporterEvidence[] = [];
   if (parts.normalizedTarget !== null) {
     const raw = input.exportedName !== undefined
-      ? ws.graph.importersOfBinding(parts.normalizedTarget, input.exportedName, { includeTypeOnly })
-      : ws.graph.importersOfFile(parts.normalizedTarget, { includeTypeOnly });
-    direct = raw.direct.map(importerEvidenceOf);
-    viaReexport = raw.viaReexport.map(importerEvidenceOf);
+      ? parts.graph.importersOfBinding(parts.normalizedTarget, input.exportedName, { includeTypeOnly })
+      : parts.graph.importersOfFile(parts.normalizedTarget, { includeTypeOnly });
+    direct = raw.direct.map((e) => importerEvidenceOf(e, ws));
+    viaReexport = raw.viaReexport.map((e) => importerEvidenceOf(e, ws));
   }
   if (typeOnly === "only") {
     direct = direct.filter((e) => e.isTypeOnly);
@@ -954,7 +1134,7 @@ export function queryImporters(
   const { direct, viaReexport, parts } = collectImporterSections(ws, input);
   const check = targetCheck(ws, input.targetFile);
   const meta = buildMeta(
-    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes] },
+    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes], graph: parts.graph },
   );
   return {
     direct: pageOf(direct, limit, offset),
@@ -982,7 +1162,7 @@ export function queryTests(
         const wanted = input.exportedName !== undefined ? [input.exportedName] : entry.sourceName !== null && entry.sourceName !== "*" ? [entry.sourceName] : [];
         for (const name of wanted) {
           calls = calls.concat(
-            ws.graph
+            parts.graph
               .callersOfBinding(parts.normalizedTarget, name, { includeTypeOnly })
               .filter((c) => c.file === entry.file)
               .map((c) => ({
@@ -1000,7 +1180,7 @@ export function queryTests(
     });
   const check = targetCheck(ws, input.targetFile);
   const meta = buildMeta(
-    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes] },
+    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes], graph: parts.graph },
   );
   return {
     direct: pageOf(attachCalls(direct), limit, offset),
@@ -1063,13 +1243,13 @@ export function queryCallers(
   const items: CallerEvidence[] = [];
   const resolvedKeys = new Set<string>();
   if (parts.normalizedTarget !== null) {
-    for (const caller of ws.graph.callersOfBinding(parts.normalizedTarget, input.exportedName, { includeTypeOnly })) {
+    for (const caller of parts.graph.callersOfBinding(parts.normalizedTarget, input.exportedName, { includeTypeOnly })) {
       const isTypeOnly = caller.chain.some((s) => s.isTypeOnly);
       if (typeOnly === "only" && !isTypeOnly) continue;
       if (!parts.scope.matches(caller.file)) continue;
-      if (input.testsOnly === true && !isTestPath(caller.file)) continue;
+      if (input.testsOnly === true && !isAnyTestPath(ws, caller.file)) continue;
       resolvedKeys.add(`${caller.file}:${caller.range.startUtf16}:${caller.range.endUtf16}`);
-      const facts = ws.factsByPath.get(caller.file);
+      const facts = factsOfFile(ws, caller.file);
       const enclosingDecl =
         caller.enclosingName !== null
           ? facts?.declarations.find((d) => d.name === caller.enclosingName)
@@ -1085,7 +1265,7 @@ export function queryCallers(
         via: caller.via,
         specifier: caller.specifier,
         isTypeOnly,
-        isTest: isTestPath(caller.file),
+        isTest: isAnyTestPath(ws, caller.file),
         confidence: caller.confidence,
         provenance: caller.confidence === "verified-syntax" ? "verified-syntax" : "resolved-config",
         chain: typedChain(caller.chain),
@@ -1105,9 +1285,9 @@ export function queryCallers(
   const unverified: UnverifiedCallEvidence[] = [];
   if (parts.normalizedTarget !== null) {
     for (const file of parts.scopedFiles) {
-      const facts = ws.factsByPath.get(file);
+      const facts = factsOfFile(ws, file);
       if (facts === undefined) continue;
-      if (input.testsOnly === true && !isTestPath(file)) continue;
+      if (input.testsOnly === true && !isAnyTestPath(ws, file)) continue;
       const declNames = new Set(facts.declarations.map((d) => d.name).filter((n): n is string => n !== null));
       const importedLocals = new Set<string>();
       const unresolvedImportLocals = new Set<string>();
@@ -1117,13 +1297,13 @@ export function queryCallers(
           if (binding.localName === null) continue;
           importedLocals.add(binding.localName);
           if (stmt.specifier === null) continue;
-          const resolution = ws.graph.resolveModule(file, stmt.specifier);
+          const resolution = graphForFile(ws, file).resolveModule(file, stmt.specifier);
           if (binding.kind === "namespace") {
             // Member candidates stay honest only when the namespace target does
             // not provably bind this name to a different origin.
             if (resolution.status !== "resolved" || resolution.targetFile === undefined) {
               namespaceCandidateLocals.add(binding.localName);
-            } else if (ws.graph.traceExport(resolution.targetFile, input.exportedName).status !== "resolved") {
+            } else if (graphForFile(ws, resolution.targetFile).traceExport(resolution.targetFile, input.exportedName).status !== "resolved") {
               namespaceCandidateLocals.add(binding.localName);
             }
             continue;
@@ -1144,7 +1324,7 @@ export function queryCallers(
             if (wanted === input.exportedName || binding.localName === input.exportedName) {
               unresolvedImportLocals.add(binding.localName);
             }
-          } else if (ws.graph.traceExport(resolution.targetFile, wanted).status !== "resolved") {
+          } else if (graphForFile(ws, resolution.targetFile).traceExport(resolution.targetFile, wanted).status !== "resolved") {
             unresolvedImportLocals.add(binding.localName);
           }
         }
@@ -1191,6 +1371,7 @@ export function queryCallers(
       forceUnknown: parts.forceUnknown,
       extraPartial: parts.extraPartial || unverified.length > 0,
       notes: [...parts.notes, ...notes],
+      graph: parts.graph,
     },
   );
   const page = pageOf(items, limit, offset);
@@ -1239,10 +1420,10 @@ export function queryExporters(
   const parts = relationalParts(ws, input, input.targetFile, input.exportedName);
   let items: ExporterEvidence[] = [];
   if (parts.normalizedTarget !== null) {
-    items = ws.graph
+    items = parts.graph
       .findExporters(parts.normalizedTarget, input.exportedName)
       .filter((e) => parts.scope.matches(e.file))
-      .filter((e) => input.testsOnly !== true || isTestPath(e.file))
+      .filter((e) => input.testsOnly !== true || isAnyTestPath(ws, e.file))
       .filter((e) => typeOnly === "include" || (typeOnly === "only" ? e.isTypeOnly : !e.isTypeOnly))
       .map((e) => ({
         file: e.file,
@@ -1276,7 +1457,7 @@ export function queryExporters(
   );
   const check = targetCheck(ws, input.targetFile);
   const meta = buildMeta(
-    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes] },
+    { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes], graph: parts.graph },
   );
   return {
     ...pageOf(items, limit, offset),
@@ -1316,8 +1497,9 @@ export function queryExportChain(
     const meta = buildMeta({ ws, scopedFiles: [], scope, needsFacts: false, forceUnknown: true, notes: ["empty exported name"] });
     return { ...meta, file: normalized, exportedName, status: "unresolved", confidence: "unresolved", reason: "invalid-name", chain: [], invalid: [{ path: exportedName, reason: "invalid-name" }, ...meta.invalid] };
   }
-  const trace = ws.graph.traceExport(normalized, exportedName);
-  const chainFiles = [...new Set([normalized, ...trace.chain.map((s) => s.file).filter((f) => ws.graph.files.includes(f))])];
+  const graph = graphForFile(ws, normalized);
+  const trace = graph.traceExport(normalized, exportedName);
+  const chainFiles = [...new Set([normalized, ...trace.chain.map((s) => s.file).filter((f) => graph.files.includes(f) || ws.graph.files.includes(f))])];
   const scopedFiles = options.include === undefined && options.exclude === undefined && options.scope === undefined
     ? chainFiles
     : chainFiles.filter((f) => scope.matches(f));
@@ -1331,6 +1513,7 @@ export function queryExportChain(
     forceUnknown,
     extraPartial: trace.status !== "resolved",
     notes,
+    graph,
   });
   return {
     ...meta,

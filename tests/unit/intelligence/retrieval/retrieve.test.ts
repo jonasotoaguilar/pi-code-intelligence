@@ -4,6 +4,7 @@ import { after, before, describe, test } from "node:test";
 import type { Evidence, EvidenceOutcome, RelationQuery } from "../../../../contracts/evidence.ts";
 import { retrieveExploration } from "../../../../lib/intelligence/retrieval/retrieve.ts";
 import { formatExploreResult } from "../../../../lib/intelligence/retrieval/render.ts";
+import { createCodeIntelligenceProvider } from "../../../../lib/providers/code-intelligence.ts";
 import {
   contextFor,
   createFixture,
@@ -363,6 +364,30 @@ describe("explore retrieval", () => {
     );
     assert.equal(result.coverage.completeness, "partial");
     assert.match(formatExploreResult(result), /cie\+codegraph-fallback \(structural\)/);
+  });
+
+  test("real CIE multilang (python) callers are accepted by retrieval as cie evidence, never labelled fallback", async () => {
+    await fixture.write("src/pygreet.py", "def pygreet():\n    return 1\n");
+    await fixture.write("src/pycaller.py", "from pygreet import pygreet\n\ndef use_pygreet():\n    return pygreet()\n");
+    const structural = createCodeIntelligenceProvider();
+    try {
+      const result = await retrieveExploration(
+        { query: "who calls pygreet?", ctx: contextFor(fixture.root) },
+        { structural, textual: fakeTextual(), now: () => 0 },
+      );
+      assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
+      const caller = result.groups.find((group) => group.group === "caller");
+      assert.ok(caller, JSON.stringify(result.groups.map((g) => g.group)));
+      const item = caller.items.find((i) => i.relativePath === "src/pycaller.py");
+      assert.ok(item, JSON.stringify(caller.items.map((i) => i.relativePath)));
+      assert.equal(item.provenance.provider, "cie");
+      const report = result.coverage.providers.find((p) => p.role === "structural");
+      assert.equal(report?.name, "cie");
+      assert.equal(report?.status, "answered");
+      assert.doesNotMatch(formatExploreResult(result), /codegraph/);
+    } finally {
+      await structural.close();
+    }
   });
 
   test("context expands non-primary excerpts within file and snippet bounds; omitted/0 keep locations only", async () => {

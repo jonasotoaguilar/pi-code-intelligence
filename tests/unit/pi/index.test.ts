@@ -842,6 +842,40 @@ describe("extension wiring", () => {
     }
   });
 
+  test("search with providers.structural=cie answers multilang (python) callers natively without creating a .codegraph index", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-multilang-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "payload.py"), "def build_payload(item):\n    return str(item)\n", "utf8");
+      await writeFile(join(cwd, "src", "caller.py"), "from payload import build_payload\n\ndef use_payload():\n    return build_payload({})\n", "utf8");
+      await writeFile(join(cwd, "src", "decoy.py"), "def build_payload(item):\n    return None\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const callers = await tool.execute("call-py-1", { query: "who calls build_payload?" }, undefined, undefined, ctx);
+      assert.notEqual(callers["isError"], true, resultText(callers).slice(0, 400));
+      const text = resultText(callers);
+      assert.match(text, /Caller: src\/caller\.py/, text);
+      assert.doesNotMatch(text, /Caller: src\/decoy\.py/, text);
+      assert.match(text, /cie \(structural\) answered/, text);
+      assert.doesNotMatch(text, /cie\+codegraph-fallback/, text);
+      assert.doesNotMatch(text, /codegraph \(structural\)/, text);
+      assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE multilang answer must not initialize a CodeGraph index");
+      assert.equal(await exists(storePath), true, "the CIE answer went through the env-isolated index store");
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
   test("cie composition injects a lazy session-scoped index manager reused across providers, shared across workspaces, and closed with the provider", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-manager-"));
     roots.push(root);

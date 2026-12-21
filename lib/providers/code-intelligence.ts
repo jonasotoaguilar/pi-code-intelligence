@@ -29,14 +29,19 @@
  * `syntax-multilang.ts` grammars (python/rust/go/java/c/cpp/csharp/ruby/lua/
  * bash/json/yaml) are parsed once per cached snapshot/open (eagerly at entry
  * build, bounded, deadline-checked between files; never re-parsed per query,
- * no parse roots retained — only plain facts). `search` matches their
- * declarations, import-like statement bindings, and JSON/YAML top-level keys
- * with the same byte-verified refs as JS/TS. Semantic resolution stays
- * JS/TS-only: `relationships`/`impact` for a symbol declared only in a
- * multi-language file return terminal `unsupported`
- * (`multilang-relationships-unsupported`) so an injected fallback can answer;
- * without a fallback that unsupported outcome is the honest answer. Parser
- * failures and grammar-unavailable files become named gaps, never throws.
+ * no parse roots retained — only plain facts), and the committed
+ * `resolver-multilang.ts` graph is built once over those facts and attached
+ * to the query workspace. `search` matches their declarations, import-like
+ * statement bindings, and JSON/YAML top-level keys with the same
+ * byte-verified refs as JS/TS. `relationships`/`impact` for multi-language
+ * declarations run that graph (callers/importers/tests/exporters/callees)
+ * with the same verified-ref mapping as JS/TS; dynamic or ambiguous
+ * constructs surface as partial/unresolved, never silently complete. Only
+ * grammars with no code relationships (JSON/YAML structural keys) return
+ * terminal `unsupported` (`multilang-relationships-unsupported`) so an
+ * injected fallback can answer; without a fallback that unsupported outcome
+ * is the honest answer. Parser failures and grammar-unavailable files
+ * become named gaps, never throws.
  *
  * Fallback: an injected `fallback` structural provider is consulted exactly
  * once, only for terminal CIE outcomes (`unsupported`, `denied`,
@@ -80,6 +85,8 @@ import {
 } from "../code-intelligence/snapshot.ts";
 import {
   DYNAMIC_IMPORT_PRESENT_LIMIT,
+  MULTILANG_RELATIONSHIP_GRAMMARS,
+  attachMultilangFacts,
   buildQueryWorkspace,
   queryCallers,
   queryImpact,
@@ -100,6 +107,7 @@ import {
   type MultilangSyntaxFileFacts,
 } from "../code-intelligence/syntax-multilang.ts";
 import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/indexer.ts";
+import { MULTILANG_RESOLVER_LIMITS } from "../code-intelligence/resolver-multilang.ts";
 
 /** Report label of the native CIE provider, in evidence provenance and coverage. */
 export const CODE_INTELLIGENCE_PROVIDER_NAME = "cie";
@@ -183,8 +191,11 @@ const TEXTUAL_NAME_RECOVERY_PREFIX = "some exported class/function names are rec
  * hide evidence for the queried binding. They never force `partial`/`degraded`
  * on their own (see the header classification note).
  */
+const MULTILANG_LIMIT_VALUES: ReadonlySet<string> = new Set(Object.values(MULTILANG_RESOLVER_LIMITS));
+
 function isInformationalLimit(limit: string): boolean {
   return (
+    MULTILANG_LIMIT_VALUES.has(limit) ||
     limit === RESOLVER_DYNAMIC_IMPORT_LIMIT ||
     limit === RESOLVER_TSCONFIG_LIMIT ||
     limit === DYNAMIC_IMPORT_PRESENT_LIMIT ||
@@ -580,7 +591,12 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       else if (facts.parseStatus !== "ok") gaps.push(`multilang-${facts.parseStatus}:${target.path}`);
       else if (facts.truncated) gaps.push(`multilang-truncated:${target.path}`);
     }
-    return { ...entry, multilangFacts: factsByPath, multilangGaps: dedupe(gaps) };
+    return {
+      ...entry,
+      ws: attachMultilangFacts(entry.ws, entry.snapshot.files, factsByPath),
+      multilangFacts: factsByPath,
+      multilangGaps: dedupe(gaps),
+    };
   }
 
   async function ensure(ctx: RequestContext, forceRefresh = false): Promise<EnsureResult> {
@@ -773,12 +789,47 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
     if (origin.length > 0) return origin;
     if (exporters.length > 0) return exporters;
+    // Multi-language graph (T20): origin/exporter candidates over the same
+    // contract, only reached when no JS/TS candidate exists (JS wins ties).
+    const mlGraph = entry.ws.multilangGraph;
+    if (mlGraph !== undefined) {
+      const mlOrigin: TargetCandidate[] = [];
+      const mlExporters: TargetCandidate[] = [];
+      for (const file of mlGraph.files) {
+        if (!entry.multilangFacts.has(file)) continue;
+        for (const exp of mlGraph.listExports(file)) {
+          if (exp.origin !== undefined && exp.origin.file === file && (exp.origin.name === symbol || exp.exportedName === symbol)) {
+            push(mlOrigin, file, exp.exportedName);
+          } else if (exp.exportedName === symbol || exp.origin?.name === symbol) {
+            push(mlExporters, file, exp.exportedName);
+          }
+        }
+      }
+      if (mlOrigin.length > 0) return mlOrigin;
+      if (mlExporters.length > 0) return mlExporters;
+    }
     const declarations: TargetCandidate[] = [];
     for (const file of entry.ws.graph.files) {
       const facts = entry.ws.factsByPath.get(file);
       if (facts?.declarations.some((d) => d.name === symbol) === true) declarations.push({ file, exportedName: symbol });
     }
+    if (declarations.length > 0) return declarations;
+    for (const [file, facts] of entry.multilangFacts) {
+      if (facts.declarations.some((d) => d.name === symbol)) declarations.push({ file, exportedName: symbol });
+    }
     return declarations;
+  }
+
+  /**
+   * Terminal-unsupported detail when the symbol's only declaration lives in a
+   * grammar with no code relationships (JSON/YAML keys) or an unknown grammar.
+   * Supported multilang grammars are answered by the multilang graph instead.
+   */
+  function multilangUnsupportedDetail(entry: CachedWorkspace, symbol: string): string | undefined {
+    const multi = multilangDeclarationOf(entry, symbol);
+    if (multi === undefined) return undefined;
+    if (MULTILANG_RELATIONSHIP_GRAMMARS.has(multi.grammar) && entry.ws.multilangGraph !== undefined) return undefined;
+    return `multilang-relationships-unsupported: "${symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE has no code-relationship resolution for this grammar in this slice`;
   }
 
   async function runSearch(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome> {
@@ -821,6 +872,9 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       if (existing === undefined || (candidate.declaration && !existing.declaration)) byRange.set(key, candidate);
     };
     for (const item of res.items) {
+      // Multilang files are merged from raw facts below (exact kinds/signatures);
+      // skip their adapted query-layer duplicates here.
+      if (entry.multilangFacts.has(item.file)) continue;
       const isDeclaration = item.declarationName !== undefined || item.signature !== undefined;
       const name =
         item.declarationName ??
@@ -989,19 +1043,28 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             (u) => `${u.file}: ${u.status}: ${u.reason}`,
           ),
         );
+        // Multilang dynamic constructs (dynamic require/source/import specifiers
+        // in a same-grammar file) can hide callers/importers even when they do
+        // not name the binding; surface them instead of claiming completeness.
+        const mlGraph = entry.ws.multilangGraph;
+        const targetGrammar = multilangGrammarForPath(candidate.file);
+        if (mlGraph !== undefined && targetGrammar !== null) {
+          for (const u of result.unresolved) {
+            if (!u.reason.includes("dynamic")) continue;
+            if (multilangGrammarForPath(u.file) !== targetGrammar) continue;
+            unresolved.push(`${u.file}: ${u.status}: ${u.reason}`);
+          }
+        }
       }
     };
 
     const candidates = targetCandidates(entry, query.symbol);
+    const unsupportedDetail = multilangUnsupportedDetail(entry, query.symbol);
+    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS.has(multilangGrammarForPath(c.file) ?? ""));
+    if (unsupportedDetail !== undefined && !hasCapableCandidate) {
+      return { status: "unsupported", capability: "relationships", detail: unsupportedDetail };
+    }
     if (candidates.length === 0) {
-      const multi = multilangDeclarationOf(entry, query.symbol);
-      if (multi !== undefined) {
-        return {
-          status: "unsupported",
-          capability: "relationships",
-          detail: `multilang-relationships-unsupported: "${query.symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE relationship resolution is JS/TS-only in this slice`,
-        };
-      }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
       return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
@@ -1089,31 +1152,37 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     // callees: syntactic call sites inside the declaration, origins best-effort.
     gaps.push("callees: syntactic call sites inside the declaration only; origins are best-effort binding resolution, not transitive");
-    const declarations: { readonly file: string; readonly decl: CieRange }[] = [];
+    const declarations: { readonly file: string; readonly decl: CieRange; readonly multilang: boolean }[] = [];
     for (const file of entry.ws.graph.files) {
       const facts = entry.ws.factsByPath.get(file);
       if (facts === undefined) continue;
       for (const decl of facts.declarations) {
-        if (decl.name === query.symbol) declarations.push({ file, decl: decl.range });
+        if (decl.name === query.symbol) declarations.push({ file, decl: decl.range, multilang: false });
+      }
+    }
+    for (const [file, facts] of entry.multilangFacts) {
+      for (const decl of facts.declarations) {
+        if (decl.name === query.symbol) declarations.push({ file, decl: decl.range, multilang: true });
       }
     }
     if (declarations.length === 0) {
       unresolved.push(`symbol "${query.symbol}": no declaration found for callee inspection`);
       return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
     }
-    for (const { file, decl } of declarations) {
+    for (const { file, decl, multilang } of declarations) {
       if (items.length >= limit) break;
-      const facts = entry.ws.factsByPath.get(file);
-      if (facts === undefined) continue;
-      const inside = facts.calls
+      const calls = multilang ? entry.multilangFacts.get(file)?.calls : entry.ws.factsByPath.get(file)?.calls;
+      if (calls === undefined) continue;
+      const inside = calls
         .filter((c) => c.range.startUtf16 >= decl.startUtf16 && c.range.endUtf16 <= decl.endUtf16)
         .sort((a, b) => a.range.startUtf16 - b.range.startUtf16);
       for (const call of inside) {
         if (items.length >= limit) break;
         let to = call.calleeText;
         if (call.calleePropertyName === null && call.calleeBaseName !== null) {
-          const resolved = entry.ws.graph.resolveBinding(file, call.calleeBaseName);
-          if (resolved.origin?.name != null) to = resolved.origin.name;
+          const graph = multilang ? entry.ws.multilangGraph : entry.ws.graph;
+          const resolved = graph?.resolveBinding(file, call.calleeBaseName);
+          if (resolved?.origin?.name != null) to = resolved.origin.name;
           else to = call.calleeBaseName;
         }
         const verified = await verify(ctx, entry, file, call.range, call.calleeBaseName ?? undefined);
@@ -1169,15 +1238,12 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const seenKeys = new Set<string>();
 
     const candidates = targetCandidates(entry, query.symbol);
+    const unsupportedDetail = multilangUnsupportedDetail(entry, query.symbol);
+    const hasCapableCandidate = candidates.some((c) => syntaxGrammarForPath(c.file) !== null || MULTILANG_RELATIONSHIP_GRAMMARS.has(multilangGrammarForPath(c.file) ?? ""));
+    if (unsupportedDetail !== undefined && !hasCapableCandidate) {
+      return { status: "unsupported", capability: "impact", detail: unsupportedDetail };
+    }
     if (candidates.length === 0) {
-      const multi = multilangDeclarationOf(entry, query.symbol);
-      if (multi !== undefined) {
-        return {
-          status: "unsupported",
-          capability: "impact",
-          detail: `multilang-relationships-unsupported: "${query.symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE impact resolution is JS/TS-only in this slice`,
-        };
-      }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
       return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
@@ -1235,6 +1301,14 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           (u) => `${u.file}: ${u.status}: ${u.reason}`,
         ),
       );
+      const targetGrammar = multilangGrammarForPath(candidate.file);
+      if (entry.ws.multilangGraph !== undefined && targetGrammar !== null) {
+        for (const u of impact.unresolved) {
+          if (!u.reason.includes("dynamic")) continue;
+          if (multilangGrammarForPath(u.file) !== targetGrammar) continue;
+          unresolved.push(`${u.file}: ${u.status}: ${u.reason}`);
+        }
+      }
 
       for (const caller of impact.callers.items) {
         await addRelation(

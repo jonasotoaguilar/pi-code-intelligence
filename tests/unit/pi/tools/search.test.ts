@@ -1706,6 +1706,8 @@ describe("search with the real CIE provider (providers.structural=cie compositio
     await write("src/nest.ts", "export class ExecutionContextHost {\n  getHandler(): string { return \"h\"; }\n}\nexport function createHost(): ExecutionContextHost { return new ExecutionContextHost(); }\n");
     await write("tests/stringify.test.ts", 'import { stringify } from "../src/barrel.ts";\nexport function testStringify(): string { return stringify({}); }\n');
     await write("src/payload.py", "def build_payload(item: object) -> str:\n    return str(item)\n");
+    await write("src/caller.py", "from payload import build_payload\n\ndef use_payload():\n    return build_payload({})\n");
+    await write("data.json", '{ "jsonOnlyKey": "x", "count": 3 }\n');
     await write("src/dynamic.ts", 'export async function loadIt(): Promise<unknown> { return import("./decoy.ts"); }\n');
     const { createCodeIntelligenceProvider } = await import("../../../../lib/providers/code-intelligence.ts");
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
@@ -1829,7 +1831,7 @@ describe("search with the real CIE provider (providers.structural=cie compositio
     }
   });
 
-  test("plain text/path queries are not intercepted by CIE; multilang relationships stay labelled unsupported", async () => {
+  test("plain text/path queries are not intercepted by CIE; multilang (python) relationships answer natively as cie", async () => {
     const { tool, root, cleanup } = await cieTool();
     try {
       const text = await run(tool, root, "text", { query: '"needle-text-here"' });
@@ -1845,25 +1847,31 @@ describe("search with the real CIE provider (providers.structural=cie compositio
       assert.match(pyDef, /src\/payload\.py/, pyDef);
       const pyCallers = await run(tool, root, "pyrel", { query: "who calls build_payload?" });
       assert.match(pyCallers, /build_payload/, pyCallers);
-      assert.match(pyCallers, /structural-relations:unsupported/, pyCallers);
-      assert.match(pyCallers, /Coverage: partial/, pyCallers);
+      assert.match(pyCallers, /Caller: src\/caller\.py/, pyCallers);
+      assert.match(pyCallers, /providers: cie \(structural\) answered/, pyCallers);
+      assert.doesNotMatch(pyCallers, /structural-relations:unsupported/, pyCallers);
+      assert.doesNotMatch(pyCallers, /codegraph/, pyCallers);
     } finally {
       await cleanup();
     }
   });
 
-  test("a delegated multilang relationship is labelled cie+codegraph-fallback with its fallback cause, never cie alone", async () => {
+  test("python relationships never delegate; a JSON property key renders as an honest CIE reference with no false fallback label", async () => {
     const { tool, root, cleanup } = await cieTool(true);
     try {
-      const pyCallers = await run(tool, root, "pyfallback", { query: "who calls build_payload?" });
-      assert.match(pyCallers, /payload_caller/, pyCallers);
-      assert.match(pyCallers, /cie\+codegraph-fallback \(structural\)/, pyCallers);
-      assert.match(
-        pyCallers,
-        /fallback:cie-unsupported:relationships:multilang-relationships-unsupported/,
-        pyCallers,
-      );
-      assert.match(pyCallers, /Coverage: partial/, pyCallers);
+      const pyCallers = await run(tool, root, "pynative", { query: "who calls build_payload?" });
+      assert.match(pyCallers, /Caller: src\/caller\.py/, pyCallers);
+      assert.doesNotMatch(pyCallers, /cie\+codegraph-fallback/, pyCallers);
+      assert.doesNotMatch(pyCallers, /payload_caller/, pyCallers);
+      // JSON keys have no code relationships in CIE; retrieval does not expand
+      // callers for property definitions, so the honest tool answer is the CIE
+      // reference itself (provider-level delegation is covered in the CIE
+      // provider tests) — never a fabricated caller or fallback claim.
+      const jsonCallers = await run(tool, root, "pyfallback", { query: "who calls jsonOnlyKey?" });
+      assert.match(jsonCallers, /data\.json/, jsonCallers);
+      assert.match(jsonCallers, /providers: cie \(structural\) answered/, jsonCallers);
+      assert.doesNotMatch(jsonCallers, /payload_caller/, jsonCallers);
+      assert.doesNotMatch(jsonCallers, /Caller:/, jsonCallers);
     } finally {
       await cleanup();
     }

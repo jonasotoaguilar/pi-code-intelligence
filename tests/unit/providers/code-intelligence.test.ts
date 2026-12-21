@@ -693,25 +693,106 @@ describe("createCodeIntelligenceProvider: multi-language search", () => {
     }
   });
 
-  test("relationships/impact for a multilang declaration are terminal unsupported and trigger the injected fallback once", async () => {
-    const tree = multiFixture();
-    const noFallback = createCodeIntelligenceProvider();
+  const REL: Readonly<Record<string, string>> = {
+    "pkg/__init__.py": "from .core import greet_py\n",
+    "pkg/core.py": "def greet_py():\n    return 1\n\ndef py_helper():\n    return greet_py()\n",
+    "main.py": "from pkg.core import greet_py as hello\n\ndef main():\n    return hello()\n",
+    "via.py": "from pkg import greet_py\n\ndef via():\n    return greet_py()\n",
+    "pkg/test_core.py": "from pkg.core import greet_py\n\ndef test_greet():\n    assert greet_py() == 1\n",
+    "decoy.py": "def greet_py():\n    return 0\n",
+    "src/lib.rs": "pub mod foo;\n",
+    "src/foo.rs": "pub fn greet_rust() -> i32 { helper_rust() }\nfn helper_rust() -> i32 { 1 }\n",
+    "src/main.rs": "use crate::foo::greet_rust as run;\nfn main() { run(); }\n",
+    "go.mod": "module example.com/proj\n\ngo 1.22\n",
+    "bar/bar.go": "package bar\n\nfunc GreetGo() int { return helper_go() }\nfunc helper_go() int { return 1 }\n",
+    "bar/bar_test.go": "package bar\n\nfunc TestGreetGo() { GreetGo() }\n",
+    "main.go": "package main\n\nimport \"example.com/proj/bar\"\n\nfunc main() { bar.GreetGo() }\n",
+    "src/com/example/Bar.java": "package com.example;\n\npublic class Bar {\n  public void b() {}\n}\n",
+    "src/com/example/Foo.java": "package com.example;\n\npublic class Foo {\n  void make() { Object o = new Bar(); }\n}\n",
+    "src/other/Use.java": "package other;\n\nimport com.example.Bar;\n\npublic class Use { void make() { new Bar(); } }\n",
+    "include/local.h": "int helper_c(int v);\n",
+    "src/main.c": "#include \"local.h\"\nint add_c(int a) { return helper_c(a); }\n",
+    "src/decoy.c": "int add_c(int a) { return helper_c(a); }\n",
+    "include/app.hpp": "namespace app {\nint free_fn();\n}\n",
+    "src/main.cpp": "#include \"app.hpp\"\nint main() { return app::free_fn(); }\n",
+    "src/decoy.cpp": "int main() { return app::free_fn(); }\n",
+    "App/Foo.cs": "namespace App {\n  public class Foo {\n    public void M() {}\n  }\n}\n",
+    "Other/Program.cs": "using App;\nnamespace Other {\n  public class Program { void X() { new Foo(); } }\n}\n",
+    "lib/helper.rb": "def helper_rb\n  1\nend\n",
+    "app/main.rb": "require_relative \"../lib/helper\"\n\ndef run_app\n  helper_rb()\nend\n",
+    "lib/mymod.lua": "local function hidden_local() return 1 end\nfunction exported_fn() return hidden_local() end\nM = {}\nM.run = function() exported_fn() end\n",
+    "main.lua": "local M = require(\"lib.mymod\")\nlocal function go() M.run() end\n",
+    "lib/lib.sh": "helper_bash() {\n  echo hi\n}\n\nother_fn() {\n  helper_bash\n}\n",
+    "scripts/main.sh": "source ../lib/lib.sh\n\nhelper_bash \"x\"\n",
+    "scripts/dyn.sh": "source \"$LIB_FILE\"\nhelper_bash \"y\"\n",
+    "data.json": "{ \"jsonKey\": \"hello\", \"count\": 3 }\n",
+    "config.yaml": "yamlKey: hello\n",
+    "package.json": JSON.stringify({ name: "multi" }),
+  };
+
+  function relFixture(): TempTree {
+    const tree = makeTempTree();
+    for (const [path, content] of Object.entries(REL)) tree.write(path, content);
+    return tree;
+  }
+
+  function relFiles(outcome: EvidenceOutcome): readonly string[] {
+    const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+    return items.flatMap((i) => ((i["refs"] as readonly Record<string, unknown>[] | undefined) ?? []).map((r) => String(r["relativePath"])));
+  }
+
+  test("multilang relationships/impact run the resolver graph per language (callers, decoys excluded, callees, tests)", async () => {
+    const tree = relFixture();
+    const provider = createCodeIntelligenceProvider();
     try {
-      const rel = await noFallback.relationships(contextFor(tree.root), { direction: "callers", symbol: "greet_py" });
-      assert.equal(rel.status, "unsupported");
-      assert.ok(rel.status === "unsupported" && rel.capability === "relationships" && rel.detail.includes("multilang-relationships-unsupported"));
-      const callee = await noFallback.relationships(contextFor(tree.root), { direction: "callees", symbol: "greet_rust" });
-      assert.equal(callee.status, "unsupported");
-      const impact = await noFallback.impact(contextFor(tree.root), { symbol: "GreetGo", depth: 1 });
-      assert.equal(impact.status, "unsupported");
-      assert.ok(impact.status === "unsupported" && impact.capability === "impact" && impact.detail.includes("multilang-relationships-unsupported"));
-      // JS/TS behavior is unchanged: an unknown symbol stays partial, never unsupported.
-      const unknown = await noFallback.relationships(contextFor(tree.root), { direction: "callers", symbol: "noSuchSymbolAnywhere" });
+      const ctx = contextFor(tree.root);
+      const cases: readonly (readonly [string, string[]])[] = [
+        ["greet_py", ["main.py", "via.py", "pkg/test_core.py"]],
+        ["greet_rust", ["src/main.rs"]],
+        ["GreetGo", ["bar/bar_test.go", "main.go"]],
+        ["Bar", ["src/com/example/Foo.java", "src/other/Use.java"]],
+        ["helper_c", ["src/main.c"]],
+        ["free_fn", ["src/main.cpp"]],
+        ["Foo", ["Other/Program.cs"]],
+        ["helper_rb", ["app/main.rb"]],
+        ["run", ["main.lua"]],
+        ["helper_bash", ["scripts/main.sh"]],
+      ];
+      for (const [symbol, expected] of cases) {
+        const outcome = await provider.relationships(ctx, { direction: "callers", symbol, limit: 50 });
+        assert.ok(outcome.status === "ok" || outcome.status === "partial" || outcome.status === "no-matches", `${symbol}: ${JSON.stringify(outcome).slice(0, 400)}`);
+        const files = relFiles(outcome);
+        for (const file of expected) assert.ok(files.includes(file), `${symbol}: expected caller/reference in ${file}, got ${files.join(",")} (${outcome.status})`);
+        assert.ok(!files.some((f) => f.includes("decoy")), `${symbol}: decoy must be excluded, got ${files.join(",")}`);
+      }
+      // Callees are syntactic and always partial, now including multilang.
+      const rustCallees = await provider.relationships(ctx, { direction: "callees", symbol: "greet_rust", limit: 50 });
+      assert.equal(rustCallees.status, "partial");
+      const calleeItems = (valued(rustCallees).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(calleeItems.some((i) => i["from"] === "greet_rust" && i["to"] === "helper_rust"), JSON.stringify(calleeItems));
+      // Python impact covers callers + tests; Go impact covers the _test.go caller.
+      const pyImpact = await provider.impact(ctx, { symbol: "greet_py", depth: 1, limit: 50 });
+      assert.equal(pyImpact.status, "partial");
+      const pyFiles = relFiles(pyImpact);
+      assert.ok(pyFiles.includes("main.py") && pyFiles.includes("pkg/test_core.py"), pyFiles.join(","));
+      const goImpact = await provider.impact(ctx, { symbol: "GreetGo", depth: 1, limit: 50 });
+      assert.ok(relFiles(goImpact).includes("bar/bar_test.go"), relFiles(goImpact).join(","));
+      // Bash dynamic sourcing stays honest: verified literal-source caller shown, outcome partial.
+      const bashRel = await provider.relationships(ctx, { direction: "callers", symbol: "helper_bash", limit: 50 });
+      assert.equal(bashRel.status, "partial", JSON.stringify(bashRel).slice(0, 600));
+      const bashText = JSON.stringify(bashRel);
+      assert.ok(bashText.includes("dynamic") || bashText.includes("textual-candidate"), bashText.slice(0, 600));
+      // Unknown symbol stays partial, never unsupported.
+      const unknown = await provider.relationships(ctx, { direction: "callers", symbol: "noSuchSymbolAnywhere" });
       assert.equal(unknown.status, "partial");
     } finally {
-      await noFallback.close();
+      tree.cleanup();
+      await provider.close();
     }
+  });
 
+  test("JSON/YAML relationships/impact stay terminal unsupported and delegate to the injected fallback once; supported multilang never delegates", async () => {
+    const tree = relFixture();
     const calls: string[] = [];
     const fallbackProvider: StructuralProvider = {
       capabilities: () => ({ search: true, inspect: true, relationships: true, impact: true, sync: true, consistentSnapshot: false, cancellation: true, languages: [] }),
@@ -730,10 +811,22 @@ describe("createCodeIntelligenceProvider: multi-language search", () => {
     };
     const provider = createCodeIntelligenceProvider({ fallback: fallbackProvider });
     try {
-      const delegated = await provider.relationships(contextFor(tree.root), { direction: "callers", symbol: "greet_py" });
+      const ctx = contextFor(tree.root);
+      // Supported language: CIE answers itself, fallback untouched.
+      const py = await provider.relationships(ctx, { direction: "callers", symbol: "greet_py", limit: 50 });
+      assert.ok(py.status === "ok" || py.status === "partial", JSON.stringify(py).slice(0, 400));
+      assert.deepEqual(calls, []);
+      // JSON/YAML: no code relationships in CIE -> terminal unsupported -> fallback once.
+      const jsonRel = await provider.relationships(ctx, { direction: "callers", symbol: "jsonKey", limit: 50 });
       assert.deepEqual(calls, ["relationships"]);
-      assert.equal(delegated.status, "partial");
-      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:cie-unsupported:relationships:multilang-relationships-unsupported")));
+      assert.equal(jsonRel.status, "partial");
+      assert.ok(jsonRel.status === "partial" && jsonRel.limits.some((l) => l.startsWith("fallback:cie-unsupported:relationships:multilang-relationships-unsupported")));
+      const yamlRel = await createCodeIntelligenceProvider().relationships(ctx, { direction: "callers", symbol: "yamlKey" });
+      assert.equal(yamlRel.status, "unsupported");
+      assert.ok(yamlRel.status === "unsupported" && yamlRel.capability === "relationships" && yamlRel.detail.includes("multilang-relationships-unsupported"));
+      const jsonImpact = await createCodeIntelligenceProvider().impact(ctx, { symbol: "jsonKey", depth: 1 });
+      assert.equal(jsonImpact.status, "unsupported");
+      assert.ok(jsonImpact.status === "unsupported" && jsonImpact.capability === "impact" && jsonImpact.detail.includes("multilang-relationships-unsupported"));
     } finally {
       tree.cleanup();
       await provider.close();
