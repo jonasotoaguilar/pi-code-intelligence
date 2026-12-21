@@ -12,7 +12,9 @@ import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-m
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
+import type { CieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
 import { fixture } from "../output/support.ts";
+import { contextFor } from "../workspace/support.ts";
 import { createFakeHost, emit } from "./support.ts";
 
 const roots: string[] = [];
@@ -796,22 +798,180 @@ describe("extension wiring", () => {
 
   test("search with providers.structural=cie answers from the CIE provider without creating a .codegraph index", async () => {
     const { agentDir, cwd, host, ctx } = await harness(true);
-    await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
-    await mkdir(join(cwd, "src"), { recursive: true });
-    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
-    await writeFile(
-      join(cwd, "src", "display.ts"),
-      "export function refreshSession(): string { return \"refreshed\"; }\n",
-      "utf8",
-    );
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    const tool = tools(host).find((candidate) => candidate.name === "search");
-    assert.ok(tool, "the search tool was registered");
-    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-    assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
-    assert.match(resultText(outcome), /refreshSession/);
-    assert.match(resultText(outcome), /src\/display\.ts/);
-    assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE answer must not initialize a CodeGraph index");
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-store-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(
+        join(cwd, "src", "display.ts"),
+        "export function refreshSession(): string { return \"refreshed\"; }\n",
+        "utf8",
+      );
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      assert.match(resultText(outcome), /refreshSession/);
+      assert.match(resultText(outcome), /src\/display\.ts/);
+      assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE answer must not initialize a CodeGraph index");
+      assert.equal(await exists(storePath), true, "the CIE answer went through the env-isolated index store");
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("cie composition injects a lazy session-scoped index manager reused across providers, shared across workspaces, and closed with the provider", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-manager-"));
+    roots.push(root);
+    const storePath = join(root, "cie-store", "cie-index.db");
+    const ws = join(root, "project");
+    const ws2 = join(root, "other-project");
+    for (const dir of [ws, ws2]) {
+      await mkdir(join(dir, "src"), { recursive: true });
+      await writeFile(join(dir, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+    }
+    await writeFile(join(ws, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
+    await writeFile(join(ws2, "src", "other.ts"), "export function otherWorkspaceSymbol(): string { return \"other\"; }\n", "utf8");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    type SeamState = Parameters<typeof structuralProviders>[0] & { cieIndexManager?: CieIndexManager };
+    const state = {
+      config: resolveConfig({ projectTrusted: true, global: { providers: { structural: "cie" } } }).config,
+      cwd: ws,
+    } as unknown as SeamState;
+    const first = structuralProviders(state);
+    const second = structuralProviders(state);
+    try {
+      assert.ok(first && second, "cie composition yields providers");
+      assert.notEqual(first, second, "each composition is its own provider instance");
+      const manager = state.cieIndexManager;
+      assert.ok(manager, "the session owns a CIE index manager after cie composition");
+      assert.equal(state.cieIndexManager, manager);
+      assert.equal(manager.storePath, storePath, "the manager uses the isolated env store path");
+      assert.equal(manager.status().storeOpened, false, "composition is lazy: no store opened yet");
+      assert.equal(manager.status().closed, false);
+      assert.equal(await exists(storePath), false, "composition created no store file");
+
+      const found = await first.search(contextFor(ws), { term: "refreshSession" });
+      assert.ok(found.status === "ok" || found.status === "partial", `search answered through the manager: ${found.status}`);
+      assert.match(JSON.stringify(found), /refreshSession/);
+      assert.equal(await exists(storePath), true, "the first search opened the isolated store");
+      assert.equal(manager.status().storeOpened, true);
+
+      // A second workspace shares the one store (distinct manifest keys) through the same manager.
+      const other = await second.search(contextFor(ws2), { term: "otherWorkspaceSymbol" });
+      assert.ok(other.status === "ok" || other.status === "partial", `second workspace answered: ${other.status}`);
+      assert.match(JSON.stringify(other), /otherWorkspaceSymbol/);
+      assert.equal(manager.status().workspaces.length, 2, "both workspaces registered on the session manager");
+
+      // The second provider instance synchronizes through the same manager/store after an edit.
+      await writeFile(join(ws, "src", "display.ts"), "export function refreshSessionV2(): string { return \"v2\"; }\n", "utf8");
+      const synced = await second.synchronize(contextFor(ws));
+      assert.equal(synced.status, "ok", "synchronize reuses the manager refresh");
+      const afterEdit = await second.search(contextFor(ws), { term: "refreshSessionV2" });
+      assert.match(JSON.stringify(afterEdit), /refreshSessionV2/);
+
+      // Explicit provider close closes only that session manager (the seam has no other owner),
+      // and the next composition lazily recreates a fresh manager over the persisted store.
+      await first.close();
+      assert.equal(manager.status().closed, true, "provider close closed its own index manager");
+      const third = structuralProviders(state);
+      assert.ok(third);
+      try {
+        assert.notEqual(state.cieIndexManager, manager, "a closed manager is replaced, never reused");
+        assert.equal(state.cieIndexManager?.status().closed, false);
+        const reused = await third.search(contextFor(ws), { term: "refreshSessionV2" });
+        assert.ok(reused.status === "ok" || reused.status === "partial", `recreated manager answers from the persisted store: ${reused.status}`);
+        assert.match(JSON.stringify(reused), /refreshSessionV2/);
+      } finally {
+        await third.close();
+      }
+      assert.equal(state.cieIndexManager?.status().closed, true, "the recreated manager closed with its provider");
+    } finally {
+      await second?.close().catch(() => undefined);
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("codegraph and none compositions create no CIE manager or store", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-none-"));
+    roots.push(root);
+    const storePath = join(root, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    type SeamState = Parameters<typeof structuralProviders>[0] & { cieIndexManager?: CieIndexManager };
+    const stateFor = (structural: "codegraph" | "none"): SeamState =>
+      ({
+        config: resolveConfig({ projectTrusted: true, global: { providers: { structural } } }).config,
+        cwd: root,
+      }) as unknown as SeamState;
+    try {
+      const codegraphState = stateFor("codegraph");
+      const codegraph = structuralProviders(codegraphState);
+      assert.ok(codegraph);
+      assert.deepEqual([...codegraph.capabilities().languages], [], "codegraph composition unchanged");
+      assert.equal(codegraphState.cieIndexManager, undefined, "no CIE manager for the codegraph branch");
+      await codegraph.close();
+      const noneState = stateFor("none");
+      assert.equal(structuralProviders(noneState), undefined, "none composes no structural provider");
+      assert.equal(noneState.cieIndexManager, undefined, "no CIE manager for the none branch");
+      assert.equal(await exists(storePath), false, "no CIE store was created");
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("a cie session opens no store at load or session start, closes its manager on shutdown/reload, and persists the store for the next session", async () => {
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-session-store-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    try {
+      assert.equal(await exists(storePath), false, "extension load opened no CIE store");
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function ciePersistedSymbol(): string { return \"persisted\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      assert.equal(await exists(storePath), false, "session start alone opened no CIE store (lazy)");
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const first = await tool.execute("call-1", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(first["isError"], true, resultText(first).slice(0, 400));
+      assert.match(resultText(first), /ciePersistedSymbol/);
+      assert.equal(await exists(storePath), true, "the search opened the isolated store");
+      assert.equal(await exists(join(cwd, ".codegraph")), false);
+
+      // Shutdown releases the session manager; the store file persists for the next session.
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+      assert.equal(await exists(storePath), true, "the store persists after shutdown");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const second = await tool.execute("call-2", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(second["isError"], true, resultText(second).slice(0, 400));
+      assert.match(resultText(second), /ciePersistedSymbol/, "a fresh session manager answers from the persisted store");
+
+      // Reload (start without a preceding shutdown) also releases the previous manager first.
+      await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+      const third = await tool.execute("call-3", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(third["isError"], true, resultText(third).slice(0, 400));
+      assert.match(resultText(third), /ciePersistedSymbol/);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
   });
 
   test("an unknown host authorization denies the search backend call", async () => {

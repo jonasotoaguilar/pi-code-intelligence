@@ -6,6 +6,7 @@ import type { StructuralProvider, TextSearchProvider } from "../../contracts/por
 import type { RequestContext, WorkspaceIdentity } from "../../contracts/workspace.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
 import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
+import { createCieIndexManager, type CieIndexManager } from "../code-intelligence/indexer.ts";
 import {
   CodegraphKeeperRegistry,
   evaluateCodegraphKeeperGate,
@@ -159,6 +160,15 @@ interface SessionState {
    */
   keeper?: CodegraphKeeperRegistry;
   keeperSessionWorkspace?: WorkspaceIdentity;
+  /**
+   * This session's CIE index manager (`providers.structural: "cie"` only), created lazily on
+   * the first CIE composition of the session and shared by every per-call provider the session
+   * composes. Construction opens nothing (no store, timers or watchers — the manager's own
+   * defaults resolve the isolated store path from `PI_CIE_INDEX_STORE`, else the cache
+   * convention); the first search/synchronize opens the store. `releaseSession` closes it;
+   * see `cieIndexManagerFor` for the provider-close/recreate rule.
+   */
+  cieIndexManager?: CieIndexManager;
 }
 
 /** The session the handlers and the registered tool read; one box per registration. */
@@ -391,9 +401,11 @@ function codegraphStructuralProvider(
 /**
  * The structural provider this session composes, by `providers.structural`:
  * - `codegraph` (the shipped default): the official CodeGraph provider, configured above.
- * - `cie` (opt-in only, CIE T6): the first-party CIE provider serves JS/TS from a lazily loaded,
- *   in-memory workspace snapshot (its own cache, rebuilt by `synchronize`; no index write and no
- *   process spawn), with the official CodeGraph provider injected as fallback under exactly the
+ * - `cie` (opt-in only, CIE T6): the first-party CIE provider serves JS/TS through this
+ *   session's CIE index manager (`cieIndexManagerFor`: lazy, shared across the per-call
+ *   providers a session composes, content-addressed store at the indexer's env/cache default;
+ *   `synchronize` is a manifest refresh reusing stored facts, no process spawn), with the
+ *   official CodeGraph provider injected as fallback under exactly the
  *   same lazy/cache/lease/timeout options as the `codegraph` branch. The CIE provider consults
  *   that fallback once, only on its terminal outcomes (`unsupported`/`denied`/`backend-failure`
  *   on a query; `unavailable`/`missing`/`failed` on open) — its `ok`/`no-matches`/`partial`
@@ -416,9 +428,31 @@ export function structuralProviders(
   if (structural === "cie") {
     return createCodeIntelligenceProvider({
       fallback: codegraphStructuralProvider(state, allowLazyIndex, syncBeforeQuery, keeperOptions),
+      indexManager: cieIndexManagerFor(state),
+      // The composition seam's providers are normally discarded per call without `close()`,
+      // so the session release below is the authoritative cleanup. An explicit provider
+      // `close()` (the seam's only cleanup) closes the shared manager, and the next
+      // composition lazily recreates one over the persisted store (`cieIndexManagerFor`).
+      closeIndexManager: true,
     });
   }
   return codegraphStructuralProvider(state, allowLazyIndex, syncBeforeQuery, keeperOptions);
+}
+
+/**
+ * This session's CIE index manager, created once per session state (mirroring `keeperFor`):
+ * construction is lazy — the indexer's defaults resolve the store path (`PI_CIE_INDEX_STORE`,
+ * else `$XDG_CACHE_HOME`/`~/.cache` + `pi-code-intelligence/cie-index.db`) but nothing opens,
+ * no timer or watcher starts until the first search/synchronize. A manager an explicit
+ * provider `close()` already closed is replaced here, never reused, so a closed manager can
+ * never poison a later call in the same session; the replacement reopens the same persisted
+ * store. `releaseSession` owns the definitive close at shutdown/reload.
+ */
+function cieIndexManagerFor(state: SessionState): CieIndexManager {
+  if (state.cieIndexManager === undefined || state.cieIndexManager.status().closed) {
+    state.cieIndexManager = createCieIndexManager();
+  }
+  return state.cieIndexManager;
 }
 
 /** This session's keeper registry, created once per session state; spawning happens on touch. */
@@ -678,6 +712,7 @@ async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
  */
 async function releaseSession(box: SessionBox): Promise<void> {
   const keeper = box.state.keeper;
+  const cieIndexManager = box.state.cieIndexManager;
   try {
     // Everything the recorder still holds is written before the store closes.
     box.state.telemetry?.flush();
@@ -693,6 +728,16 @@ async function releaseSession(box: SessionBox): Promise<void> {
   } catch {
     // A proxy that cannot be closed is left to the daemon's dead-peer sweep.
   }
+  try {
+    // This session's CIE manager only: its own timers/watchers/store connection close here
+    // (in-flight refreshes settle as cancelled inside the manager). The store file itself
+    // persists, so the next session's manager reuses the committed facts. Another session
+    // sharing the same store path keeps its own manager untouched.
+    await cieIndexManager?.close();
+  } catch {
+    // A CIE store that cannot be closed is left to the OS; its facts are already committed.
+  }
+  box.state.cieIndexManager = undefined;
   try {
     box.state.store?.close();
   } catch {
