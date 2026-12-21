@@ -1,14 +1,14 @@
-# ADR-0013: Native Gentle Graph evidence provider alongside CodeGraph fallback
+# ADR-0013: Native Code Intelligence Engine (CIE) evidence provider alongside CodeGraph fallback
 
 - Status: **proposed** (requires owner approval; does not change language/implementation rules by itself)
 - Date: 2026-12-20
 - Related: ADR-0001 (TypeScript/all-TS constraint), ADR-0005 (CodeGraph transport),
-  `docs/GENTLE_GRAPH_ARCHITECTURE.md`, `docs/BASH_EXPLORATION_PATTERNS.md`,
+  `docs/CODE_INTELLIGENCE_ENGINE_ARCHITECTURE.md`, `docs/BASH_EXPLORATION_PATTERNS.md`,
   `docs/SEARCH_BENCH_OPTIMAL_USAGE.md`.
 
 ## Summary
 
-Build a first-party, incrementally indexed evidence layer ("Gentle Graph") behind the existing
+Build a first-party, incrementally indexed evidence layer ("Code Intelligence Engine (CIE)") behind the existing
 `StructuralProvider` seam, while keeping official CodeGraph as optional fallback. MVP is
 TypeScript using existing optional AST grammars and SQLite (`node:sqlite` + WAL/FTS5) with
 content-addressed parsed facts and per-worktree manifests; JS/TS semantic resolution
@@ -45,7 +45,7 @@ Measured benchmark/review evidence:
 | B. **First-party syntax + semantic evidence provider, SQLite content-addressed facts/manifests, TS-first, background indexer, CodeGraph fallback, optional Rust later** | **Proposed.** Directly targets measured missing facts, shares worktree/branch parsed facts by blob hash, keeps fallback and packaging honest, avoids premature multi-language semantic rewrite. |
 | C. DoltLite/Dolt/Offshoot as primary store | **Rejected for MVP:** adds engine/native/daemon/beta complexity; Git already versions source; our needs are blob-fact reuse + worktree manifests, implementable on SQLite. Revisit with spike only for specific audit/branch-sync/vector needs. |
 | D. Pure embeddings/vector/GraphRAG retrieval | **Rejected as primary:** not exact/freshness/verified-origin; add later as optional ranking/complement. |
-| E. Replace CodeGraph immediately and delete integration | **Rejected:** CodeGraph remains broad-language fallback while Gentle Graph proves coverage. |
+| E. Replace CodeGraph immediately and delete integration | **Rejected:** CodeGraph remains broad-language fallback while Code Intelligence Engine (CIE) proves coverage. |
 
 ## Measured evidence
 
@@ -60,7 +60,7 @@ Measured benchmark/review evidence:
 
 ## Proposed decision
 
-1. Keep `StructuralProvider` contract; introduce Gentle Graph provider behind a feature/benchmark
+1. Keep `StructuralProvider` contract; introduce Code Intelligence Engine (CIE) provider behind a feature/benchmark
    arm with explicit provenance/coverage; CodeGraph and ripgrep/textual remain fallback.
 2. Implement TS-first syntax tier (existing `@ast-grep/napi` grammars) for declarations, complete
    import/export statements/specifiers/bindings, calls/refs/tests; JS/TS resolver for package
@@ -90,7 +90,7 @@ Measured benchmark/review evidence:
 
 ## Not verified / open
 
-No Gentle Graph code or runtime measurements yet. Spikes must prove statement extraction and
+No Code Intelligence Engine (CIE) code or runtime measurements yet. Spikes must prove statement extraction and
 TS origin resolution on gold facts, worktree sharing/freshness/multi-session behavior, and
 latency/RSS/packaging budgets before promotion or changing defaults. Storage alternatives and
 vector/native options remain evaluated candidates, not adopted dependencies. Web research for

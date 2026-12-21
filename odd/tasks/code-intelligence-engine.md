@@ -1,6 +1,6 @@
-# Gentle Graph — native code-intelligence provider
+# Code Intelligence Engine (CIE) — native code-intelligence provider
 
-Branch: `feat/search-adoption-arms` (baseline main `e680148`). CodeGraph stays as optional fallback; native alternative is first-party. Architecture decision is proposed in `docs/adrs/0013-gentle-graph-native-evidence-provider.md`; no production provider code written yet.
+Branch: `feat/search-adoption-arms` (baseline main `e680148`). CodeGraph stays as optional fallback; native alternative is first-party. Architecture decision is proposed in `docs/adrs/0013-code-intelligence-engine-native-provider.md`; no production provider code written yet.
 
 ## Specs
 
@@ -12,7 +12,7 @@ Branch: `feat/search-adoption-arms` (baseline main `e680148`). CodeGraph stays a
 
 ## Tasks
 
-- T1 — S1–S5. Done (research/documentation only; no source changes). Archived `docs/BASH_EXPLORATION_PATTERNS.md`, `docs/GENTLE_GRAPH_ARCHITECTURE.md`, proposed `docs/adrs/0013-gentle-graph-native-evidence-provider.md`; local audit of Pi/CodeGraph/AST/workspace/storage and external research on code intelligence, storage/worktree options and incremental engines. Raw 48-cell benchmark directory was already missing; catalog uses tracked reports and labels estimates.
+- T1 — S1–S5. Done (research/documentation only; no source changes). Archived `docs/BASH_EXPLORATION_PATTERNS.md`, `docs/CODE_INTELLIGENCE_ENGINE_ARCHITECTURE.md`, proposed `docs/adrs/0013-code-intelligence-engine-native-provider.md`; local audit of Pi/CodeGraph/AST/workspace/storage and external research on code intelligence, storage/worktree options and incremental engines. Raw 48-cell benchmark directory was already missing; catalog uses tracked reports and labels estimates.
 - T2 — S2/S3/S5. Pending. Validate proposed architecture with owner/ADR decision and focused spikes: (a) CodeGraph capability audit on gold; (b) TS/JS syntax/statement extractor over existing `@ast-grep/napi` grammar registry; (c) TS compiler/package-exports/re-export-origin resolver labelled verified-vs-textual; (d) SQLite content-addressed facts + worktree manifests + freshness/multi-session tests.
 - T3 — S1–S5. Pending. Implement provider behind benchmark option/fallback (CodeGraph/ripgrep), run bounded tests/bench with durable raw archive and explicit cap; promote only with verified facts + measured turns/tokens/cost, preserving defaults/fallback labels. Any Rust/language change requires separate ADR + owner approval.
 

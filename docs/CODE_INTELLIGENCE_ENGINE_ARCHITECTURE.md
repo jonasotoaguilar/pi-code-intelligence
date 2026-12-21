@@ -1,4 +1,4 @@
-# Gentle Graph — native code-intelligence architecture (research + proposed design)
+# Code Intelligence Engine (CIE) — native code-intelligence architecture (research + proposed design)
 
 Status: **proposal for discussion**, not an accepted ADR yet. Scope: first-party evidence provider
 to run alongside/inside Pi, with CodeGraph kept as fallback. Companion documents:
@@ -15,7 +15,7 @@ Date: 2026-12-20. Branch reviewed: `feat/search-adoption-arms` (HEAD `1275667`).
   (`docs/SEARCH_BENCH_OPTIMAL_USAGE.md`). CodeGraph is a useful structural provider, but its
   contract here is direct-callers-only, has lock/degradation cases, and cannot resolve the
   re-export/binding questions that dominate `vitest-stringify-*`.
-- **Recommendation:** build a **hybrid, first-party evidence layer (“Gentle Graph”)** inside the
+- **Recommendation:** build a **hybrid, first-party evidence layer (“Code Intelligence Engine (CIE)”)** inside the
   existing `StructuralProvider` seam, not a giant multi-language semantic engine in one step:
   1. **Fast syntax/statement tier** over our existing multi-language AST grammar stack
      (`@ast-grep/napi` + optional grammars): declarations, complete `import`/`export` statements,
@@ -31,7 +31,7 @@ Date: 2026-12-20. Branch reviewed: `feat/search-adoption-arms` (HEAD `1275667`).
      multi-session native registration; own children only; fail-closed boundaries; bounded memory.
   5. **One query tool surface** (`search`, query-primary) with task-shaped evidence operations and
      truthful coverage/pagination; `read` remains; Bash remains for build/test/scripts/git.
-  6. **CodeGraph stays as optional fallback** until Gentle Graph matches/exceeds its coverage on
+  6. **CodeGraph stays as optional fallback** until Code Intelligence Engine (CIE) matches/exceeds its coverage on
      verified benchmarks and multiple languages; comparison via benchmark arms.
 
 - **Not chosen (for the MVP):** Dolt/DoltLite/Offshoot as the primary store (see §5), pure vector
@@ -107,7 +107,7 @@ Summarized from `docs/BASH_EXPLORATION_PATTERNS.md`:
 
 ## 4. External landscape — what to reuse/borrow, not copy
 
-| Approach | Representative systems/studies | Strength | Limitation for our target | Decision for Gentle Graph |
+| Approach | Representative systems/studies | Strength | Limitation for our target | Decision for Code Intelligence Engine (CIE) |
 |---|---|---|---|---|
 | Syntax/fast tier | tree-sitter, ast-grep/SGQL, Infigraph (tree-sitter + ANTLR), Travsr, ClickHouse Loom (fast tier every commit + SCIP changed files) | Multi-language fast parsing, statement/AST extraction, works without compiler | No name/binding resolution by itself; grammar gaps/cold loads | **Adopt as tier 1** via existing `@ast-grep/napi` grammar stack; statement/defs/imports/exports first |
 | Precise compiler/index tier | SCIP/LSIF (Sourcegraph), LSP (tsserver, rust-analyzer), language services, package-export resolvers | True definitions/references/import bindings; handles aliases/re-exports/type-only | Per-language tooling/build, staleness/versioning, install weight, unsupported/broken builds; LSIF/SCIP index formats are transmission, not store | **Adopt per language incrementally**; first JS/TS resolver; keep labels/fallback when unavailable |
@@ -134,7 +134,7 @@ or pure embeddings. Sources are listed in §11.
 
 ### Candidate comparison (retrieved 2026-12-20)
 
-| Store | Model | Pros | Cons / fit for Gentle Graph |
+| Store | Model | Pros | Cons / fit for Code Intelligence Engine (CIE) |
 |---|---|---|---|
 | **SQLite (`node:sqlite`)** | Relational embedded, WAL, FTS5, JSON, SQL; optional extensions/vec | Already in repo with WAL/busy_timeout; zero native dep; synchronous fast reads; ACID; FTS5; easy content-addressed tables; multi-process readers + single writer | Not Git/version-aware itself; `node:sqlite` extension loading/FTS availability must be verified per Node; concurrency single-writer (fine for indexer); WAL on network FS caveats | **Recommended MVP store**; worktree/branch semantics implemented in manifest tables + blob hashes, not DB branching |
 | **DoltLite** | SQLite fork in C; prolly-tree content-addressed chunk store; Git-like `dolt_branch`/checkout/diff/merge/tags/cherry-pick; embedded; Node/Rust/WASM bindings; built-in `vec1` ANN | Branchable/versioned DB with row-level merge/conflicts, vector built-in; compact copy-on-write branches | Pre-1.0/beta (format v12 frozen for beta); own file format, **no WAL/journal/shared-memory sidecars**; one writer at a time (`SQLITE_BUSY`), different SQLite storage semantics; FTS5/extension compatibility not verified; native binding distribution; added engine to debug; branch merging is not how our source worktrees work | **Watch, don't adopt now.** Good spike candidate only if we need versioned facts/audit/vector DB inside one engine or multi-branch diff of cached facts; requires explicit validation (FTS5, Node API, performance/RSS, license, crash/upgrade story) |
@@ -169,7 +169,7 @@ Store no sole source-of-truth copies of source; always verify ranges/bytes again
 - Keep storage behind a small internal store interface (SQLite in MVP) so a future Rust core could
   use SQLite via rusqlite, LMDB/redb, or DoltLite without rewriting retrieval/query layers.
 
-## 6. Proposed Gentle Graph architecture
+## 6. Proposed Code Intelligence Engine (CIE) architecture
 
 ```
 Pi sessions / tools (search, read, edit, bash hooks)
@@ -371,7 +371,7 @@ These are gates for choosing Rust/native later, not current claims.
    per-worktree manifests; two worktrees/sessions sharing a repo; external edits and branch
    switch; watcher/backstop; range verification. Measure index time, warm query p50/p95, RSS,
    stale/refetch count, lock/ownership behavior.
-5. **Spike 4 — provider integration + benchmark:** implement Gentle Graph as provider behind
+5. **Spike 4 — provider integration + benchmark:** implement Code Intelligence Engine (CIE) as provider behind
    benchmark arm(s) (e.g. A, S, SB, GG) using same 8 arch tasks; archive raw JSONL durably; run
    enough reps/non-ceiling `repos/workflow/hard` with explicit cap. Metrics: verified, turns,
    tokens, cost, search/Bash calls, nested Codemode, duplicate reads/greps, output bytes relevant
