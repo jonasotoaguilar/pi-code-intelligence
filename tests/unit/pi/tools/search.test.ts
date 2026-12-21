@@ -444,69 +444,84 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the concise rewrite: description 2298 + snippet 80 + guidelines 858 + parameters 855 = 4091 <= 4300 (description/guidelines/total caps lowered 3200->2300, 1200->900, 5200->4300; guidance keeps task-first evidence planning, same-anchor combined asks, distinct-anchor parallel calls and concrete Bash bridges, with no why-it-is-better prose; snippet/parameter caps unchanged at 160/1200).
-    assert.equal(bytes(tool.description), 2298);
+    // Exact arithmetic after the mini-training rewrite: description 1932 + snippet 80 + guidelines 864 + parameters 982 = 3858 <= 4300 (caps 2300/160/900/1200/4300; per-variable Bash equivalents move to schema descriptions, description/guidelines teach task-first combinations and structural extras, with no why-it-is-better prose).
+    assert.equal(bytes(tool.description), 1932);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 858);
-    assert.equal(bytes(parameterBytes), 855);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 4091);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 864);
+    assert.equal(bytes(parameterBytes), 982);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3858);
   });
 
-  test("description and guidelines teach the Bash-to-search map, structural intents and stop rule", () => {
+  test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const description = tool.description;
     const guidelines = (tool.promptGuidelines ?? []).join("\n");
-    // Task-first framing: name the needed evidence before choosing the call.
+    const promptText = `${description}\n${guidelines}`;
+    const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
+    const field = (name: string): string => properties[name]?.description ?? "";
+    // Per-variable Bash equivalence lives in each schema field description (decision point).
+    assert.match(field("query"), /literal.*path.*identifier|path\/glob.*identifier/i, "query: literal/path/identifier");
+    assert.match(field("query"), /whole question/i, "query: whole question");
+    assert.match(field("query"), /grep|find/, "query: Bash base named");
+    assert.match(field("scope"), /cd .*path/, "scope: cd path base");
+    assert.match(field("workdir"), /cd /, "workdir: cd other workspace/worktree");
+    assert.match(field("regex"), /grep -E/, "regex = grep -E");
+    assert.match(field("ignoreCase"), /grep -i/, "ignoreCase = grep -i");
+    assert.match(field("context"), /grep -C\/-A\/-B/, "context = grep -C/-A/-B");
+    assert.match(field("limit"), /head|-m/, "limit = head/-m cap");
+    assert.match(field("offset"), /skip|paging/i, "offset = page/skip");
+    assert.match(field("output_mode"), /grep -n/, "output_mode content = grep -n");
+    assert.match(field("output_mode"), /grep -rl/, "output_mode files = grep -rl");
+    assert.match(field("output_mode"), /grep -c/, "output_mode count = grep -c");
+    assert.match(field("include"), /grep --include/, "include = grep --include");
+    assert.match(field("exclude"), /grep --exclude/, "exclude = grep --exclude");
+    // Description/guidelines must NOT repeat the per-variable bridge list.
+    for (const flag of [/grep -E/, /grep -rl/, /grep -C/, /regex:true/, /ignoreCase:true/, /output_mode/, /files_with_matches/]) {
+      assert.doesNotMatch(promptText, flag, `description/guidelines omit per-variable flag: ${String(flag)}`);
+    }
+    assert.doesNotMatch(promptText, /search_many/, "no removed tool name");
+    assert.doesNotMatch(promptText, /Why better/i, "no literal why-better prose");
+    assert.doesNotMatch(promptText, /workspace-relative refs\/hashes|scope\/symlink safety|shell noise|structured statements\/origins/, "no behind-the-scenes internals prose");
+    // Mini-training: task-first workflow and focused combinations.
     assert.match(description, /start from the task/i, "teaching starts from the task");
     assert.match(description, /explain\/flow/, "explain/flow evidence is named");
     assert.match(description, /bugfix\/debug/, "bugfix/debug evidence is named");
     assert.match(description, /refactor\/impact/, "refactor/impact evidence is named");
     assert.match(description, /implement/, "implement-feature evidence is named");
     assert.match(description, /review/, "review evidence is named");
-    assert.match(description, /re-export origin/, "re-export origin evidence is named");
-    assert.doesNotMatch(description, /Why better/, "no literal why-better sales paragraph");
-    assert.doesNotMatch(description, /workspace-relative refs\/hashes|scope\/symlink safety|shell noise|structured statements\/origins/, "no behind-the-scenes internals prose");
-    assert.match(description, /Codemode/, "distinct anchors may batch through Codemode");
-    assert.match(description, /0\.\.5/, "context range 0..5 is taught");
-    assert.match(description, /textual-candidate/, "textual-candidate fallback is labelled");
-    // Bash stays for execution; search owns source discovery.
-    assert.match(description, /Bash stays for builds, tests, git/, "bash is reserved for builds/tests/git/scripts/running");
-    assert.match(description, /running/, "running programs stay on bash");
-    // Concrete grep bridges.
-    assert.match(description, /grep -rn --include/, "grep -rn --include bridge is taught");
-    assert.match(description, /exclude:\[/, "--exclude maps to exclude filters");
-    assert.match(description, /context:2/, "-C maps to context");
-    assert.match(description, /grep -rl[^.]*files_with_matches/, "grep -rl maps to files_with_matches");
-    assert.match(description, /grep -c[^.]*"count"/, "grep -c maps to count");
-    assert.match(description, /grep -n[^.]*"content"/, "grep -n maps to content");
-    assert.match(description, /grep -C\/-A\/-B/, "grep -C/-A/-B maps to context");
-    assert.match(description, /grep -E[^.]*regex:true/, "grep -E maps to regex:true");
-    assert.match(description, /ignoreCase:true/, "case-insensitive grep maps to ignoreCase:true");
-    assert.match(description, /regex:false/, "plain grep -rn maps to a literal regex:false search");
-    // Pipelines and per-package loops collapse into one scoped query.
-    assert.match(description, /grep -v/, "filter pipelines are named");
-    assert.match(description, /per-package loops/, "per-package loops are named");
-    assert.match(description, /never[^.]*loop/, "loops are replaced, not repeated");
-    assert.match(description, /git ls-files/, "git ls-files maps to a path query");
-    assert.match(description, /sed -n/, "sed ranges map to read");
-    assert.match(description, /outline:true/, "sed/cat ranges use read outline:true");
-    assert.match(description, /reads/, "multi-range reads are taught");
-    assert.match(description, /parallel/, "independent anchors may run in parallel");
-    // Structural intents.
-    assert.match(description, /via re-export/, "importers distinguish direct vs via re-export");
+    assert.match(guidelines, /task.*evidence.*search call/i, "guidelines: task -> evidence -> exact search call(s)");
+    assert.match(promptText, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor combined query taught");
+    assert.match(promptText, /N Bash/, "N Bash turns named as the thing replaced");
+    assert.match(promptText, /grep chains/, "grep chains named");
+    assert.match(promptText, /find\+cat\/sed/, "find+cat/sed named");
+    assert.match(promptText, /per-package loops/, "per-package loops named");
+    assert.match(promptText, /ONE scoped\/combined search/, "N Bash -> ONE search taught");
+    assert.match(promptText, /parallel independent search calls/, "distinct anchors run in parallel in one turn");
+    assert.match(promptText, /Codemode/, "distinct anchors may batch through Codemode");
+    assert.match(promptText, /outline:true/, "read outline combo taught");
+    assert.match(promptText, /missing bodies/, "read only missing bodies");
+    // Structural extras beyond Bash.
+    assert.match(promptText, /re-export origin/, "re-export origin taught");
+    assert.match(promptText, /via re-export/, "importers distinguish direct vs via re-export");
+    assert.match(promptText, /verified/, "verified evidence labelled");
+    assert.match(promptText, /textual-candidate/, "textual-candidate fallback labelled");
+    assert.match(promptText, /static/, "tests are static candidates");
+    assert.match(promptText, /impact/, "impact taught");
+    assert.match(promptText, /flow/, "flow taught");
+    assert.match(promptText, /related/, "related taught");
+    assert.match(promptText, /total\/nextOffset|total.*nextOffset/, "total/nextOffset taught");
     assert.match(description, /what breaks if I change/, "impact phrasing is taught");
     assert.match(description, /reach/, "flow phrasing is taught");
     assert.match(description, /related context/, "related context phrasing is taught");
-    assert.match(description, /verified/, "verified evidence is labelled");
-    assert.match(description, /textual/, "textual fallback is labelled as not verified");
-    // Stop / coverage discipline.
-    assert.match(description, /complete-within-scope/, "the stop condition is named");
-    assert.match(description, /nextOffset/, "pagination uses total/nextOffset");
-    assert.match(description, /never re-grep|never[^.]*re-grep/, "partial results are not re-grepped");
-    assert.match(guidelines, /outline:true/, "guidelines teach read outline for ranges search missed");
-    assert.match(guidelines, /complete-within-scope/, "guidelines carry the stop rule");
-    assert.match(guidelines, /nextOffset/, "guidelines teach offset by total/nextOffset");
+    assert.match(description, /direct edges only/, "direct-edges-only callers stated");
+    // Bash stays for execution; search owns source discovery.
+    assert.match(description, /Bash stays for builds, tests, git/, "bash is reserved for builds/tests/git/scripts/running");
     assert.match(guidelines, /builds, tests, git/, "guidelines reserve bash for execution");
+    // Stop / coverage discipline.
+    assert.match(promptText, /complete-within-scope/, "the stop condition is named");
+    assert.match(promptText, /nextOffset/, "pagination uses total/nextOffset");
+    assert.match(promptText, /never re-grep/, "partial results are not re-grepped");
+    assert.match(promptText, /not proof of absence/, "empty/partial is not proof of absence");
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
@@ -1431,17 +1446,20 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(past), /offset=9999 is past the end \([1-9]\d* files\); no entries at this offset/, textOf(past));
   });
 
-  test("description carries Bash-to-search bridge examples for the new options", () => {
+  test("schema descriptions carry Bash equivalents for the new options; description/guidelines omit the per-variable list", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
-    assert.match(tool.description, /regex/);
-    assert.match(tool.description, /ignoreCase/);
-    assert.match(tool.description, /context/);
-    assert.match(tool.description, /output_mode/);
-    assert.match(tool.description, /files_with_matches/);
-    assert.match(tool.description, /grep -rl/);
-    assert.match(tool.description, /grep -c/);
-    assert.match(tool.description, /include/);
-    assert.match((tool.promptGuidelines ?? []).join("\n"), /path-honoured options keep the path route/, "guideline preserves the path-route exception");
+    const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
+    const field = (name: string): string => properties[name]?.description ?? "";
+    assert.match(field("regex"), /grep -E/);
+    assert.match(field("ignoreCase"), /grep -i/);
+    assert.match(field("context"), /grep -C\/.*-A\/.*-B/);
+    assert.match(field("output_mode"), /grep -n/);
+    assert.match(field("output_mode"), /grep -rl/);
+    assert.match(field("output_mode"), /grep -c/);
+    assert.match(field("include"), /grep --include/);
+    assert.match(field("exclude"), /grep --exclude/);
+    assert.doesNotMatch(tool.description, /output_mode|files_with_matches|grep -E|grep -rl/);
+    assert.doesNotMatch((tool.promptGuidelines ?? []).join("\n"), /output_mode|files_with_matches|grep -E|grep -rl/);
   });
 
   test("verifier: scoped structural fallback paginates bracket-leading filenames and keeps the scope prefix", async () => {
