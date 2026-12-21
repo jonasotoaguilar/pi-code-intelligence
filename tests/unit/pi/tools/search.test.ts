@@ -254,12 +254,12 @@ describe("search tool surface", () => {
     const parameterBytes = Object.values(properties)
       .map((property) => property.description ?? "")
       .join("\n");
-    assert.ok(bytes(description) <= 1900, `description is ${String(bytes(description))} bytes`);
-    assert.ok(bytes(guidelines.join("\n")) <= 512, "guidelines within budget");
+    assert.ok(bytes(description) <= 2400, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 1000, "guidelines within budget");
     assert.ok(bytes(parameterBytes) <= 1200, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
-    assert.ok(total <= 3600, `total model-facing text is ${String(total)} bytes`);
+    assert.ok(total <= 4200, `total model-facing text is ${String(total)} bytes`);
   });
 });
 
@@ -437,18 +437,64 @@ describe("search tool routing", () => {
     );
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /combined tests\+callers/);
-    assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests, callers, impact, flow or related for one anchor/);
+    assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests\/callers\/impact\/flow\/related per anchor/);
     const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the dual-purpose context wording: description 1799 + snippet 108 + guidelines 504 + parameters 1173 = 3584 <= 3600 (caps unchanged).
-    assert.equal(bytes(tool.description), 1799);
-    assert.equal(bytes(snippet), 108);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 504);
-    assert.equal(bytes(parameterBytes), 1173);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3584);
+    // Exact arithmetic after teaching the Bash-to-search map: description 2299 + snippet 85 + guidelines 925 + parameters 868 = 4177 <= 4200 (description/guidelines/total caps raised 1900->2400, 512->1000, 3600->4200 for the bridge map and stop rule; snippet/parameter caps unchanged at 160/1200).
+    assert.equal(bytes(tool.description), 2299);
+    assert.equal(bytes(snippet), 85);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 925);
+    assert.equal(bytes(parameterBytes), 868);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 4177);
+  });
+
+  test("description and guidelines teach the Bash-to-search map, structural intents and stop rule", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const description = tool.description;
+    const guidelines = (tool.promptGuidelines ?? []).join("\n");
+    // Bash stays for execution; search owns source discovery.
+    assert.match(description, /Bash stays for builds, tests, git/, "bash is reserved for builds/tests/git/scripts/running");
+    assert.match(description, /running/, "running programs stay on bash");
+    // Concrete grep bridges.
+    assert.match(description, /grep -rn --include/, "grep -rn --include bridge is taught");
+    assert.match(description, /exclude:\[/, "--exclude maps to exclude filters");
+    assert.match(description, /context:2/, "-C maps to context");
+    assert.match(description, /grep -rl[^.]*files_with_matches/, "grep -rl maps to files_with_matches");
+    assert.match(description, /grep -c[^.]*"count"/, "grep -c maps to count");
+    assert.match(description, /grep -n[^.]*"content"/, "grep -n maps to content");
+    assert.match(description, /grep -C\/-A\/-B/, "grep -C/-A/-B maps to context");
+    assert.match(description, /grep -E[^.]*regex:true/, "grep -E maps to regex:true");
+    assert.match(description, /ignoreCase:true/, "case-insensitive grep maps to ignoreCase:true");
+    assert.match(description, /regex:false/, "plain grep -rn maps to a literal regex:false search");
+    // Pipelines and per-package loops collapse into one scoped query.
+    assert.match(description, /grep -v/, "filter pipelines are named");
+    assert.match(description, /per-package loops/, "per-package loops are named");
+    assert.match(description, /never[^.]*loop/, "loops are replaced, not repeated");
+    assert.match(description, /git ls-files/, "git ls-files maps to a path query");
+    assert.match(description, /sed -n/, "sed ranges map to read");
+    assert.match(description, /outline:true/, "sed/cat ranges use read outline:true");
+    assert.match(description, /reads/, "multi-range reads are taught");
+    assert.match(description, /parallel/, "independent anchors may run in parallel");
+    // Structural intents.
+    assert.match(description, /via re-export/, "importers distinguish direct vs via re-export");
+    assert.match(description, /what breaks if I change/, "impact phrasing is taught");
+    assert.match(description, /reach/, "flow phrasing is taught");
+    assert.match(description, /related context/, "related context phrasing is taught");
+    assert.match(description, /verified/, "verified evidence is labelled");
+    assert.match(description, /textual/, "textual fallback is labelled as not verified");
+    // Stop / coverage discipline.
+    assert.match(description, /complete-within-scope/, "the stop condition is named");
+    assert.match(description, /nextOffset/, "pagination uses total/nextOffset");
+    assert.match(description, /never re-grep|never[^.]*re-grep/, "partial results are not re-grepped");
+    assert.match(guidelines, /outline:true/, "guidelines teach read outline for ranges search missed");
+    assert.match(guidelines, /complete-within-scope/, "guidelines carry the stop rule");
+    assert.match(guidelines, /nextOffset/, "guidelines teach offset by total/nextOffset");
+    assert.match(guidelines, /builds, tests, git/, "guidelines reserve bash for execution");
+    assert.equal(description.includes("search_many"), false, "no codemode-only tool is advertised");
+    assert.equal(guidelines.includes("search_many"), false, "guidelines never name the batch tool");
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {

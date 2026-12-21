@@ -1,0 +1,593 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import {
+  createMultilangResolverGraph,
+  isMultilangTestPath,
+} from "../../../lib/code-intelligence/resolver-multilang.ts";
+import { createResolverGraph as createJsResolverGraph } from "../../../lib/code-intelligence/resolver.ts";
+import {
+  extractMultilangSyntaxFactsFromSource,
+  loadDefaultMultilangBackend,
+  multilangGrammarForPath,
+  type MultilangSyntaxFileFacts,
+} from "../../../lib/code-intelligence/syntax-multilang.ts";
+import type { ResolverFileInput } from "../../../lib/code-intelligence/resolver.ts";
+
+/**
+ * T19 multilang resolver graph (S2/S8/S10): ResolverGraph-compatible resolution
+ * over `syntax-multilang` facts for Python/Rust/Go/Java/C/C++/C#/Ruby/Lua/Bash
+ * plus JSON/YAML structural keys. Synthetic in-memory workspaces only: facts are
+ * extracted with the real multilang extractor, then resolved from the snapshot.
+ */
+
+let backendPromise: ReturnType<typeof loadDefaultMultilangBackend> | undefined;
+async function backend() {
+  backendPromise ??= loadDefaultMultilangBackend();
+  const loaded = await backendPromise;
+  assert.ok(loaded, "optional @ast-grep/napi backend expected in this environment");
+  return loaded;
+}
+
+async function build(map: Record<string, string>) {
+  const loaded = await backend();
+  const inputs: ResolverFileInput[] = Object.entries(map).map(([path, content]) => ({ path, content }));
+  const facts: MultilangSyntaxFileFacts[] = [];
+  for (const input of inputs) {
+    const grammar = multilangGrammarForPath(input.path);
+    if (grammar === null) continue;
+    if (loaded.ensureLanguage) await loaded.ensureLanguage(grammar);
+    facts.push(extractMultilangSyntaxFactsFromSource(input.content, { path: input.path, backend: loaded }));
+  }
+  return createMultilangResolverGraph(inputs, facts);
+}
+
+const lines = (...rows: string[]) => [...rows, ""].join("\n");
+
+describe("python", () => {
+  const WS = {
+    "pkg/__init__.py": lines(`from .core import greet`),
+    "pkg/core.py": lines(
+      `def greet():`,
+      `    return _hidden()`,
+      ``,
+      `def _hidden():`,
+      `    return 1`,
+      ``,
+      `class Greeter:`,
+      `    def run(self):`,
+      `        return greet()`,
+    ),
+    "pkg/sub/deep.py": lines(
+      `from ..core import greet as g`,
+      `def deep():`,
+      `    return g()`,
+    ),
+    "main.py": lines(
+      `from pkg.core import greet as hello`,
+      `from pkg import greet`,
+      `def main():`,
+      `    return hello() + greet()`,
+    ),
+    "decoy.py": lines(
+      `def greet():`,
+      `    return greet()`,
+    ),
+  };
+
+  test("definitions, exports, aliases, relative imports, re-export (barrel __init__), importers, callers", async () => {
+    const graph = await build(WS);
+    assert.ok(graph.files.includes("pkg/core.py"));
+
+    // Public top-level names are exported; _hidden is not.
+    assert.deepEqual(
+      graph.listExports("pkg/core.py").map((e) => e.exportedName).sort(),
+      ["Greeter", "greet"],
+    );
+    const greet = graph.traceExport("pkg/core.py", "greet");
+    assert.equal(greet.status, "resolved");
+    assert.equal(greet.origin?.file, "pkg/core.py");
+    assert.equal(greet.origin?.name, "greet");
+    assert.equal(graph.traceExport("pkg/core.py", "_hidden").status, "unresolved");
+
+    // Barrel re-export through __init__.py traces to the origin declaration.
+    const viaInit = graph.traceExport("pkg/__init__.py", "greet");
+    assert.equal(viaInit.status, "resolved");
+    assert.equal(viaInit.origin?.file, "pkg/core.py");
+    assert.equal(viaInit.origin?.name, "greet");
+
+    // Aliased + relative bindings resolve to the origin.
+    const alias = graph.resolveBinding("main.py", "hello");
+    assert.equal(alias.status, "resolved");
+    assert.equal(alias.origin?.file, "pkg/core.py");
+    assert.equal(alias.origin?.name, "greet");
+    const relative = graph.resolveBinding("pkg/sub/deep.py", "g");
+    assert.equal(relative.status, "resolved");
+    assert.equal(relative.origin?.file, "pkg/core.py");
+
+    // Module resolution: relative and absolute dotted paths.
+    assert.equal(graph.resolveModule("pkg/sub/deep.py", "..core").targetFile, "pkg/core.py");
+    assert.equal(graph.resolveModule("main.py", "pkg.core").targetFile, "pkg/core.py");
+    assert.equal(graph.resolveModule("pkg/__init__.py", ".core").targetFile, "pkg/core.py");
+
+    // Importers: direct (from pkg.core) vs via re-export (from pkg).
+    const bindingImporters = graph.importersOfBinding("pkg/core.py", "greet");
+    assert.deepEqual(bindingImporters.direct.map((e) => e.importerFile), ["main.py", "pkg/__init__.py", "pkg/sub/deep.py"]);
+    assert.ok(bindingImporters.viaReexport.some((e) => e.importerFile === "main.py"));
+    const fileImporters = graph.importersOfFile("pkg/core.py");
+    assert.ok(fileImporters.direct.some((e) => e.importerFile === "pkg/__init__.py"));
+
+    // Callers: aliased/imported + same-module calls; the decoy that only
+    // defines its own greet must not be reported.
+    const callers = graph.callersOfBinding("pkg/core.py", "greet");
+    const callerFiles = [...new Set(callers.map((c) => c.file))].sort();
+    assert.deepEqual(callerFiles, ["main.py", "pkg/core.py", "pkg/sub/deep.py"]);
+    assert.ok(callers.every((c) => c.confidence !== "unresolved"));
+
+    // findExporters follows the __init__ re-export back to the origin.
+    assert.ok(graph.findExporters("pkg/core.py", "greet").some((e) => e.file === "pkg/__init__.py"));
+  });
+
+  test("cycles and ambiguous suffix matches stay typed and unresolved, never throw", async () => {
+    const cyclic = await build({
+      "aa/__init__.py": lines(`from ..bb import foo`),
+      "bb/__init__.py": lines(`from ..aa import foo`),
+    });
+    const traced = cyclic.traceExport("aa/__init__.py", "foo");
+    assert.equal(traced.status, "unresolved");
+    assert.equal(traced.reason, "export-cycle");
+
+    const ambiguous = await build({
+      "x/pkg/mod.py": lines(`def f():`, `    return 1`),
+      "y/pkg/mod.py": lines(`def f():`, `    return 2`),
+      "main.py": lines(`import pkg.mod as m`),
+    });
+    const resolution = ambiguous.resolveModule("main.py", "pkg.mod");
+    assert.equal(resolution.status, "ambiguous");
+    assert.deepEqual(resolution.candidates, ["x/pkg/mod.py", "y/pkg/mod.py"]);
+    assert.ok(ambiguous.unresolved.some((u) => u.file === "main.py" && u.status === "ambiguous"));
+  });
+});
+
+describe("rust", () => {
+  const WS = {
+    "src/lib.rs": lines(`pub mod foo;`, `pub use crate::foo::Bar as Baz;`),
+    "src/foo.rs": lines(
+      `pub mod inner;`,
+      `pub fn bar() -> i32 { helper() }`,
+      `fn helper() -> i32 { 1 }`,
+      `fn hidden() {}`,
+      `pub struct Bar;`,
+    ),
+    "src/foo/inner.rs": lines(`pub fn deep() -> i32 { 2 }`),
+    "src/main.rs": lines(
+      `use crate::foo::bar as run;`,
+      `fn main() { run(); }`,
+    ),
+  };
+
+  test("mod tree, grouped/aliased use, pub use re-export, bindings, importers, callers", async () => {
+    const graph = await build(WS);
+    assert.ok(graph.listExports("src/foo.rs").some((e) => e.exportedName === "bar"));
+    assert.ok(graph.listExports("src/foo.rs").some((e) => e.exportedName === "Bar"));
+    assert.ok(!graph.listExports("src/foo.rs").some((e) => e.exportedName === "hidden"));
+    assert.equal(graph.traceExport("src/foo.rs", "hidden").status, "unresolved");
+
+    const run = graph.resolveBinding("src/main.rs", "run");
+    assert.equal(run.status, "resolved");
+    assert.equal(run.origin?.file, "src/foo.rs");
+    assert.equal(run.origin?.name, "bar");
+
+    // pub use re-export with alias traces to the origin struct.
+    const baz = graph.traceExport("src/lib.rs", "Baz");
+    assert.equal(baz.status, "resolved");
+    assert.equal(baz.origin?.file, "src/foo.rs");
+    assert.equal(baz.origin?.name, "Bar");
+
+    // Module resolution: crate path and foo/mod-style submodule.
+    assert.equal(graph.resolveModule("src/main.rs", "crate::foo::inner").targetFile, "src/foo/inner.rs");
+    assert.equal(graph.resolveModule("src/lib.rs", "crate::foo::Bar").targetFile, "src/foo.rs");
+    assert.equal(graph.resolveModule("src/main.rs", "std::collections::HashMap").status, "external");
+
+    const callers = graph.callersOfBinding("src/foo.rs", "bar");
+    assert.deepEqual(callers.map((c) => c.file), ["src/main.rs"]);
+    assert.deepEqual(graph.importersOfBinding("src/foo.rs", "bar").direct.map((e) => e.importerFile), ["src/main.rs"]);
+  });
+
+  test("glob use is partial/textual; pub use cycles are typed unresolved", async () => {
+    const graph = await build({
+      ...WS,
+      "src/globber.rs": lines(`use crate::foo::*;`, `fn f() { bar(); }`),
+    });
+    const globbed = graph.resolveBinding("src/globber.rs", "bar");
+    assert.equal(globbed.status, "resolved");
+    assert.equal(globbed.confidence, "textual-candidate");
+    assert.ok(graph.limits.some((l) => l.includes("glob")));
+
+    const cyclic = await build({
+      "src/lib.rs": lines(`pub use crate::a::x;`, `pub mod a;`, `pub mod b;`),
+      "src/a.rs": lines(`pub use crate::b::x;`),
+      "src/b.rs": lines(`pub use crate::a::x;`),
+    });
+    const traced = cyclic.traceExport("src/lib.rs", "x");
+    assert.equal(traced.status, "unresolved");
+    assert.equal(traced.reason, "export-cycle");
+  });
+});
+
+describe("go", () => {
+  const WS = {
+    "go.mod": lines(`module example.com/proj`, ``, `go 1.22`),
+    "bar/bar.go": lines(
+      `package bar`,
+      ``,
+      `func Exported() int { return helper() }`,
+      `func helper() int { return 1 }`,
+      `type T struct{}`,
+    ),
+    "bar/bar_test.go": lines(
+      `package bar`,
+      ``,
+      `func TestExported() { Exported() }`,
+    ),
+    "main.go": lines(
+      `package main`,
+      ``,
+      `import b "example.com/proj/bar"`,
+      ``,
+      `func main() { b.Exported() }`,
+    ),
+    "cmd/main.go": lines(
+      `package main`,
+      ``,
+      `import "example.com/proj/bar"`,
+      ``,
+      `func main() { bar.Exported() }`,
+    ),
+  };
+
+  test("go.mod mapping, named/aliased imports, exported names, package exports across files", async () => {
+    const graph = await build(WS);
+    assert.equal(graph.resolveModule("main.go", "example.com/proj/bar").status, "resolved");
+    assert.equal(graph.resolveModule("main.go", "example.com/proj/bar").targetFile, "bar/bar.go");
+
+    const alias = graph.resolveBinding("main.go", "b");
+    assert.equal(alias.status, "resolved");
+    assert.equal(alias.origin?.file, "bar/bar.go");
+
+    assert.deepEqual(
+      graph.listExports("bar/bar.go").map((e) => e.exportedName).sort(),
+      ["Exported", "T"],
+    );
+    // Package exports are visible from any file of the package.
+    assert.equal(graph.traceExport("bar/bar_test.go", "Exported").origin?.file, "bar/bar.go");
+
+    // Unnamed import: the package clause name is the local binding.
+    const unnamed = graph.resolveBinding("cmd/main.go", "bar");
+    assert.equal(unnamed.status, "resolved");
+    assert.equal(unnamed.origin?.file, "bar/bar.go");
+    assert.equal(unnamed.origin?.kind, "namespace");
+
+    const callers = graph.callersOfBinding("bar/bar.go", "Exported");
+    assert.deepEqual(callers.map((c) => c.file), ["bar/bar_test.go", "cmd/main.go", "main.go"]);
+    assert.deepEqual(graph.importersOfFile("bar/bar.go").direct.map((e) => e.importerFile), ["cmd/main.go", "main.go"]);
+    assert.ok(graph.limits.some((l) => l.includes("go:")));
+  });
+
+  test("ambiguous single-segment package suffix is refused, never guessed", async () => {
+    const graph = await build({
+      "x/util/util.go": lines(`package util`, `func F() {}`),
+      "y/util/util.go": lines(`package util`, `func F() {}`),
+      "main.go": lines(`package main`, `import "util"`, `func main() { util.F() }`),
+    });
+    const resolution = graph.resolveModule("main.go", "util");
+    assert.equal(resolution.status, "ambiguous");
+    assert.deepEqual(resolution.candidates, ["x/util/util.go", "y/util/util.go"]);
+  });
+});
+
+describe("java", () => {
+  const WS = {
+    "src/com/example/Bar.java": lines(
+      `package com.example;`,
+      `public class Bar {`,
+      `  public void b() {}`,
+      `  private void hidden() {}`,
+      `}`,
+    ),
+    "src/com/example/Foo.java": lines(
+      `package com.example;`,
+      `public class Foo {`,
+      `  void make() { Object o = new Bar(); Bar.b(); }`,
+      `}`,
+    ),
+    "src/other/Use.java": lines(
+      `package other;`,
+      `import com.example.Bar;`,
+      `public class Use { void make() { new Bar(); } }`,
+    ),
+    "src/other/Wild.java": lines(
+      `package other;`,
+      `import com.example.*;`,
+      `public class Wild { void make() { new Bar(); } }`,
+    ),
+  };
+
+  test("package paths, class/static/wildcard imports, same-package visibility, callers", async () => {
+    const graph = await build(WS);
+    assert.deepEqual(
+      graph.listExports("src/com/example/Bar.java").map((e) => e.exportedName).sort(),
+      ["Bar", "b"],
+    );
+    assert.equal(graph.resolveModule("src/other/Use.java", "com.example.Bar").targetFile, "src/com/example/Bar.java");
+
+    const imported = graph.resolveBinding("src/other/Use.java", "Bar");
+    assert.equal(imported.status, "resolved");
+    assert.equal(imported.origin?.file, "src/com/example/Bar.java");
+    const samePackage = graph.resolveBinding("src/com/example/Foo.java", "Bar");
+    assert.equal(samePackage.status, "resolved");
+    assert.equal(samePackage.origin?.file, "src/com/example/Bar.java");
+
+    const callers = graph.callersOfBinding("src/com/example/Bar.java", "Bar");
+    assert.deepEqual(
+      [...new Set(callers.map((c) => c.file))].sort(),
+      ["src/com/example/Foo.java", "src/other/Use.java", "src/other/Wild.java"],
+    );
+    const wildcardCaller = callers.find((c) => c.file === "src/other/Wild.java");
+    assert.equal(wildcardCaller?.confidence, "textual-candidate");
+  });
+});
+
+describe("c and cpp", () => {
+  test("c: quoted include resolution, declarations, callers only through the include", async () => {
+    const graph = await build({
+      "include/local.h": lines(`int helper(int v);`, `int other(int v);`),
+      "src/main.c": lines(`#include "local.h"`, `int add(int a) { return helper(a); }`),
+      "src/decoy.c": lines(`int add(int a) { return helper(a); }`),
+    });
+    assert.equal(graph.resolveModule("src/main.c", "local.h").targetFile, "include/local.h");
+    assert.equal(graph.resolveModule("src/main.c", "stdio.h").status, "external");
+    assert.ok(graph.listExports("include/local.h").some((e) => e.exportedName === "helper"));
+
+    const binding = graph.resolveBinding("src/main.c", "helper");
+    assert.equal(binding.status, "resolved");
+    assert.equal(binding.origin?.file, "include/local.h");
+
+    const callers = graph.callersOfBinding("include/local.h", "helper");
+    assert.deepEqual(callers.map((c) => c.file), ["src/main.c"]);
+  });
+
+  test("cpp: namespaces, qualified calls, public-only exports", async () => {
+    const graph = await build({
+      "include/app.hpp": lines(
+        `namespace app {`,
+        `int free_fn();`,
+        `int helper(int v);`,
+        `class Box { public: int get(); private: int hidden(); };`,
+        `}`,
+      ),
+      "src/main.cpp": lines(
+        `#include "app.hpp"`,
+        `int main() { return app::free_fn() + helper(1); }`,
+      ),
+      "src/decoy.cpp": lines(`int main() { return app::free_fn(); }`),
+    });
+    const names = graph.listExports("include/app.hpp").map((e) => e.exportedName);
+    assert.ok(names.includes("free_fn"));
+    assert.ok(names.includes("helper"));
+    assert.ok(names.includes("get"));
+    assert.ok(!names.includes("hidden"));
+
+    assert.deepEqual(graph.callersOfBinding("include/app.hpp", "free_fn").map((c) => c.file), ["src/main.cpp"]);
+    assert.deepEqual(graph.callersOfBinding("include/app.hpp", "helper").map((c) => c.file), ["src/main.cpp"]);
+  });
+});
+
+describe("csharp", () => {
+  const WS = {
+    "App/Foo.cs": lines(
+      `namespace App {`,
+      `  public class Foo {`,
+      `    public void M() {}`,
+      `  }`,
+      `}`,
+    ),
+    "Other/Program.cs": lines(
+      `using App;`,
+      `namespace Other {`,
+      `  public class Program { void X() { new Foo(); } }`,
+      `}`,
+    ),
+    "Other/Aliased.cs": lines(
+      `using F = App.Foo;`,
+      `namespace Other {`,
+      `  public class Aliased { void Y() { new F(); } }`,
+      `}`,
+    ),
+  };
+
+  test("using/namespace mapping, alias bindings, new callers, exports", async () => {
+    const graph = await build(WS);
+    assert.ok(graph.listExports("App/Foo.cs").some((e) => e.exportedName === "Foo"));
+    assert.ok(graph.listExports("App/Foo.cs").some((e) => e.exportedName === "M"));
+
+    const viaUsing = graph.resolveBinding("Other/Program.cs", "Foo");
+    assert.equal(viaUsing.status, "resolved");
+    assert.equal(viaUsing.origin?.file, "App/Foo.cs");
+    const alias = graph.resolveBinding("Other/Aliased.cs", "F");
+    assert.equal(alias.status, "resolved");
+    assert.equal(alias.origin?.file, "App/Foo.cs");
+    assert.equal(alias.origin?.name, "Foo");
+
+    const callers = graph.callersOfBinding("App/Foo.cs", "Foo");
+    assert.deepEqual(callers.map((c) => c.file), ["Other/Aliased.cs", "Other/Program.cs"]);
+  });
+});
+
+describe("ruby", () => {
+  test("require_relative, classes/methods, callers, dynamic require partial", async () => {
+    const graph = await build({
+      "lib/helper.rb": lines(
+        `def helper_top`,
+        `  1`,
+        `end`,
+        ``,
+        `class Greeter`,
+        `  def greet`,
+        `    helper_top()`,
+        `  end`,
+        `end`,
+      ),
+      "app/main.rb": lines(
+        `require_relative "../lib/helper"`,
+        ``,
+        `def run_app`,
+        `  helper_top()`,
+        `end`,
+      ),
+      "app/dynamic.rb": lines(`require some_var`),
+    });
+    assert.equal(graph.resolveModule("app/main.rb", "../lib/helper").targetFile, "lib/helper.rb");
+    const names = graph.listExports("lib/helper.rb").map((e) => e.exportedName);
+    assert.ok(names.includes("Greeter"));
+    assert.ok(names.includes("helper_top"));
+
+    const klass = graph.resolveBinding("app/main.rb", "Greeter");
+    assert.equal(klass.status, "resolved");
+    assert.equal(klass.origin?.file, "lib/helper.rb");
+
+    const callers = graph.callersOfBinding("lib/helper.rb", "helper_top");
+    assert.deepEqual([...new Set(callers.map((c) => c.file))].sort(), ["app/main.rb", "lib/helper.rb"]);
+    assert.ok(graph.unresolved.some((u) => u.file === "app/dynamic.rb" && u.reason === "dynamic-specifier"));
+    assert.ok(graph.limits.some((l) => l.includes("ruby:")));
+    assert.equal(isMultilangTestPath("spec/helper_spec.rb"), true);
+  });
+});
+
+describe("lua", () => {
+  test("require dotted path, local module binding, dotted exports, callers", async () => {
+    const graph = await build({
+      "lib/mymod.lua": lines(
+        `local function hidden_local() return 1 end`,
+        `function exported_fn() return hidden_local() end`,
+        `M = {}`,
+        `M.run = function() exported_fn() end`,
+      ),
+      "main.lua": lines(
+        `local M = require("lib.mymod")`,
+        `local function go() M.run() end`,
+      ),
+    });
+    assert.equal(graph.resolveModule("main.lua", "lib.mymod").targetFile, "lib/mymod.lua");
+    const bound = graph.resolveBinding("main.lua", "M");
+    assert.equal(bound.status, "resolved");
+    assert.equal(bound.origin?.file, "lib/mymod.lua");
+
+    const names = graph.listExports("lib/mymod.lua").map((e) => e.exportedName);
+    assert.ok(names.includes("run"));
+    assert.ok(names.includes("exported_fn"));
+    assert.ok(!names.includes("hidden_local"));
+
+    assert.deepEqual(graph.callersOfBinding("lib/mymod.lua", "run").map((c) => c.file), ["main.lua"]);
+    assert.deepEqual(graph.importersOfFile("lib/mymod.lua").direct.map((e) => e.importerFile), ["main.lua"]);
+  });
+});
+
+describe("bash", () => {
+  test("source resolution, function definitions/callers, honest dynamic-source limit", async () => {
+    const graph = await build({
+      "lib/lib.sh": lines(`helper() {`, `  echo hi`, `}`, ``, `other_fn() {`, `  helper`, `}`),
+      "scripts/main.sh": lines(`source ../lib/lib.sh`, ``, `helper "x"`),
+    });
+    assert.equal(graph.resolveModule("scripts/main.sh", "../lib/lib.sh").targetFile, "lib/lib.sh");
+    assert.deepEqual(graph.listExports("lib/lib.sh").map((e) => e.exportedName), ["helper", "other_fn"]);
+
+    const binding = graph.resolveBinding("scripts/main.sh", "helper");
+    assert.equal(binding.status, "resolved");
+    assert.equal(binding.origin?.file, "lib/lib.sh");
+    assert.deepEqual(
+      [...new Set(graph.callersOfBinding("lib/lib.sh", "helper").map((c) => c.file))].sort(),
+      ["lib/lib.sh", "scripts/main.sh"],
+    );
+    assert.deepEqual(graph.importersOfFile("lib/lib.sh").direct.map((e) => e.importerFile), ["scripts/main.sh"]);
+    assert.ok(graph.limits.some((l) => l.includes("bash:")));
+  });
+});
+
+describe("json and yaml", () => {
+  test("no code relationships; top-level keys are the only declarations", async () => {
+    const graph = await build({
+      "data.json": lines(`{"name": "x", "version": 3}`),
+      "config.yaml": lines(`name: x`, `enabled: true`),
+    });
+    assert.deepEqual(graph.files, ["config.yaml", "data.json"]);
+    assert.deepEqual(graph.listExports("data.json").map((e) => e.exportedName), ["name", "version"]);
+    const traced = graph.traceExport("data.json", "name");
+    assert.equal(traced.status, "resolved");
+    assert.equal(traced.origin?.kind, "json");
+    assert.deepEqual(graph.listExports("config.yaml").map((e) => e.exportedName), ["name", "enabled"]);
+    assert.deepEqual(graph.importersOfFile("data.json"), { direct: [], viaReexport: [] });
+    assert.deepEqual(graph.callersOfBinding("data.json", "name"), []);
+    assert.ok(graph.limits.some((l) => l.includes("json/yaml:")));
+  });
+});
+
+describe("shared graph contracts", () => {
+  test("deterministic, no input mutation, invalid paths recorded, caps honoured", async () => {
+    const snapshot = {
+      "b.py": lines(`from a import f`, `def g():`, `    return f()`),
+      "a.py": lines(`def f():`, `    return 1`),
+      "../evil.py": lines(`def f():`, `    return 0`),
+    };
+    const loaded = await backend();
+    const inputs = Object.entries(snapshot).map(([path, content]) => ({ path, content }));
+    const facts = inputs
+      .filter((i) => multilangGrammarForPath(i.path) !== null)
+      .map((i) => {
+        if (loaded.ensureLanguage) return loaded.ensureLanguage("python").then(() => extractMultilangSyntaxFactsFromSource(i.content, { path: i.path, backend: loaded }));
+        return extractMultilangSyntaxFactsFromSource(i.content, { path: i.path, backend: loaded });
+      });
+    const resolvedFacts = await Promise.all(facts);
+    const before = JSON.stringify({ inputs, facts: resolvedFacts });
+    const first = createMultilangResolverGraph(inputs, resolvedFacts);
+    const second = createMultilangResolverGraph(inputs, resolvedFacts);
+    assert.equal(JSON.stringify({ inputs, facts: resolvedFacts }), before);
+    assert.deepEqual(first.files, second.files);
+    assert.deepEqual(first.unresolved, second.unresolved);
+    assert.deepEqual(first.listExports("a.py"), second.listExports("a.py"));
+    assert.deepEqual(first.files, ["a.py", "b.py"]);
+    assert.ok(first.invalidPaths.some((p) => p.path === "../evil.py"));
+
+    const capped = createMultilangResolverGraph(inputs, resolvedFacts, { maxFiles: 1 });
+    assert.deepEqual(capped.files, ["a.py"]);
+    assert.ok(capped.limits.some((l) => l.includes("maxFiles")));
+  });
+
+  test("test path heuristics cover the common multilang layouts", () => {
+    assert.equal(isMultilangTestPath("pkg/test_thing.py"), true);
+    assert.equal(isMultilangTestPath("pkg/thing_test.go"), true);
+    assert.equal(isMultilangTestPath("src/ThingTest.java"), true);
+    assert.equal(isMultilangTestPath("tests/ThingTests.cs"), true);
+    assert.equal(isMultilangTestPath("spec/thing_spec.rb"), true);
+    assert.equal(isMultilangTestPath("lua/thing_test.lua"), true);
+    assert.equal(isMultilangTestPath("tests/run.sh"), true);
+    assert.equal(isMultilangTestPath("src/thing.py"), false);
+    assert.equal(isMultilangTestPath("src/latest.py"), false);
+  });
+
+  test("JS/TS resolver parity is unaffected by this module", async () => {
+    const loaded = await backend();
+    const tsFacts = [extractMultilangSyntaxFactsFromSource(lines(`export const x = 1;`), { path: "ax.ts", backend: loaded })];
+    void tsFacts;
+    const jsGraph = createJsResolverGraph(
+      [
+        { path: "src/a.ts", content: `export function f(): number { return 1; }\n` },
+        { path: "src/b.ts", content: `import { f } from "./a";\nexport const y = f();\n` },
+      ],
+      [],
+    );
+    assert.equal(jsGraph.files.length, 2);
+    assert.equal(jsGraph.resolveModule("src/b.ts", "./a").status, "resolved");
+    assert.equal(jsGraph.resolveBinding("src/b.ts", "f").status, "unresolved"); // no JS facts supplied to either graph
+  });
+});

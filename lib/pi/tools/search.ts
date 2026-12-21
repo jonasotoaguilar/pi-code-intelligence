@@ -101,25 +101,19 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Ask search first with the whole question, or the exact term, file or path, instead of bash grep, rg, sed or cat. " +
-  "The query shape routes automatically: " +
-  'search({query:"application/json"}) is a literal text search inside file contents; ' +
-  'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
-  'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
-  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges; ' +
-  'search({query:"which tests cover refreshSession?"}) requests test candidates. ' +
-  "Quotes mean literal contents. " +
-  "One query can ask for several evidence types about the same anchor — tests, callers, impact, flow, related — " +
-  "in one bounded grouped answer with per-type coverage; do not split same-anchor asks. " +
-  "Split when anchors differ, the result guides the next query, or the shared budget would truncate it. " +
-  "Callers are direct edges only (re-export closure is a named gap); tests are static candidates, not proof of coverage. " +
-  "Then use `read` for missing ranges only. " +
-  "Query any named gap before claiming a complete answer. " +
-  "Empty means no match within scope/coverage, not proof of absence. " +
-  "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
-  "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
-  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Text controls select text (context also expands structural excerpts); limit/offset paginate any route. " +
-  "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
+  "Prefer search first for discovery: ask the whole question, or exact term/file/path/glob/bare identifier. " +
+  "Bash stays for builds, tests, git, scripts and running programs. Query shape routes automatically: " +
+  'search({query:"application/json"}) literal; ' +
+  'search({query:"src/**/*.ts"}) lists files; ' +
+  'search({query:"refreshSession"}) its definition; ' +
+  'search({query:"who calls refreshSession?"}) verified callers; ' +
+  'search({query:"which tests cover refreshSession?"}) test candidates (static, not proof of coverage). ' +
+  "Quotes mean literal. Structurally: who calls/imports X? (direct vs via re-export; callers direct edges only, closure a named gap), what breaks if I change X?, how does X reach Y?, related context?. " +
+  "One query can ask several evidence types about the same anchor (tests/callers/impact/flow/related): one bounded grouped answer, per-type coverage; do not split same-anchor asks. Split when anchors differ/next query guided/budget truncates; independent anchors: parallel calls. " +
+  "context: bounded excerpts around matches/references (text; structural non-primary). Text controls select text (path-honoured options keep path route); limit/offset paginate any route (total/nextOffset). " +
+  "Stop: complete-within-scope, no limits/unresolved = stop. Partial: obey named limit once (narrow/offset), never re-grep/repeat loops; query gaps first. Empty/partial: no match in scope/coverage, not proof of absence; verified\u003e textual fallback (labelled). " +
+  "Bash bridges: grep -rn --include/--exclude X -> search({query:\"X\",regex:false,include:[...],exclude:[...],context:2}); grep -rl -> output_mode:\"files_with_matches\"; grep -c -> output_mode:\"count\"; grep -n -> output_mode:\"content\"; grep -C/-A/-B -> context; grep -E -> regex:true, -i -> ignoreCase:true. Pipelines (grep|grep -v|cut|sort|head), per-package loops -> one scoped query (include/exclude/limit/offset/output_mode), never a per-package loop; multi-anchor: one regex/combined query or parallel calls. find/ls/git ls-files -> path/glob or files_with_matches; sed -n/cat -> read outline:true/reads. " +
+  "scope: in-workspace limit (search({query:\"refreshSession\",scope:\"src\"})); workdir: other workspace/worktree (search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})). read outline:true/reads (authoritative) only for undisplayed lines. Fallback says so.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -127,14 +121,14 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Literal text (quote: literal), path/glob, identifier or relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
+        'Literal (quoted), path/glob, identifier/relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession", "who calls refreshSession?".',
     }),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'Workspace-relative file or directory limiting the search, e.g. "src"; omit for the whole workspace. Escaping scopes are refused.',
+          'Workspace file/dir limit, e.g. "src"; omit = all. Escapes refused.',
       }),
     ),
     workdir: Type.Optional(
@@ -142,25 +136,26 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'Optional working directory, e.g. another linked worktree; a relative path resolves against the call cwd. Defaults to the call cwd.',
+          'Other workspace/worktree (relative to cwd; default cwd).',
       }),
     ),
     regex: Type.Optional(
       Type.Boolean({
         description:
-          "Selects text search: regular-expression query instead of literal text (default literal).",
+          "Text: regex (grep -E; default literal).",
       }),
     ),
     ignoreCase: Type.Optional(
       Type.Boolean({
-        description: "Selects text search: case-insensitive matching (default case-sensitive).",
+        description: "Text: case-insensitive (grep -i; default sensitive).",
       }),
     ),
     context: Type.Optional(
       Type.Integer({
         minimum: 0,
         maximum: 5,
-        description: "Context lines around matches/references, 0-5 (default 0).",
+        description:
+          "Text lines (grep -C/-A/-B) / excerpts at matches/references incl. structural non-primary; 0-5, default 0.",
       }),
     ),
     limit: Type.Optional(
@@ -168,7 +163,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 1,
         maximum: 500,
         description:
-          "Any route: bound matches/files/items; text default 100, path 1000; 1-500.",
+          "Any route: cap items (text 100/path 1000, 1-500); obey stated limit once.",
       }),
     ),
     offset: Type.Optional(
@@ -176,13 +171,13 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 10000,
         description:
-          "Any route: skip matches/files/items before returning (default 0); pair with limit. Past the end returns an explicit offset notice.",
+          "Any route: skip items (default 0); pair limit, page total/nextOffset; past end notices.",
       }),
     ),
     output_mode: Type.Optional(
       Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], {
         description:
-          'Output shape like grep: "content" (default, matching lines), "files_with_matches" (grep -rl paths), or "count" (grep -c per-file counts; path: file count).',
+          '"content" (grep -n, default), "files_with_matches" (grep -rl), "count" (grep -c; path: files).',
       }),
     ),
     include: Type.Optional(
@@ -190,7 +185,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "Up to 8 workspace-relative path/glob filters; only matching candidates are searched.",
+          "Max 8 searched workspace path/globs (grep --include), within scope.",
       }),
     ),
     exclude: Type.Optional(
@@ -198,7 +193,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "Up to 8 workspace-relative path/glob filters; matching candidates are excluded.",
+          "Max 8 excluded workspace path/globs (grep --exclude/-v), within scope.",
       }),
     ),
   },
@@ -404,12 +399,12 @@ export interface SearchToolDetails {
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
 export const SEARCH_PROMPT_SNIPPET =
-  "Search with search: literal text, paths, definitions, callers, impact and combined tests+callers in one call";
+  "Search with search: text, paths, definitions, callers, impact, combined tests+callers";
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text (context also expands structural excerpts; path-honoured options keep the path route); limit/offset paginate any route.",
-  "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
+  "Ask search first: whole question, bare literal/path/glob/identifier; combine tests/callers/impact/flow/related per anchor. Bridges: grep -rn --include/--exclude -> include/exclude+context:2; grep -rl/-c/-n -> files_with_matches/count/content; grep -E/-i -> regex/ignoreCase; find/ls/git ls-files -> path/glob; sed -n/cat -> read outline:true/reads. Pipelines/per-package loops -> one scoped query, never a loop. Bash stays for builds, tests, git, scripts, running programs.",
+  "After search, read only bodies/ranges it did not show (outline:true/reads); shown-in-full lines count as read. Text controls select text (context also expands structural excerpts; path-honoured options keep the path route); limit/offset paginate by total/nextOffset. complete-within-scope, no limits/unresolved = stop; partial: obey named limit once (narrow/offset), never re-grep/repeat loops; query gaps first. Empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
