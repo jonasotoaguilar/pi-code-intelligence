@@ -64,6 +64,13 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   php: "php: dynamic include/require (variables/interpolation), $_SERVER document roots, include_path, inherited/trait method dispatch, magic methods (__call/__get), and variable function/class names are not resolved; autoloading (composer PSR-4) is approximated by namespace declarations in the snapshot",
   json: "json/yaml: no code relationships; only top-level keys are exposed as structural declarations",
   yaml: "json/yaml: no code relationships; only top-level keys are exposed as structural declarations",
+  vue: "vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC",
+  svelte: "vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC",
+  astro: "vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC",
+  xml: "xml: file-level facts only (element id/name/namespace declarations and include refid/href edges); no code relationships beyond includes",
+  properties: "properties: file-level key facts only; no code relationships",
+  liquid: "liquid/twig: file-level include/import/extends edges and assign/set/block/macro declarations only; template expressions are not evaluated",
+  twig: "liquid/twig: file-level include/import/extends edges and assign/set/block/macro declarations only; template expressions are not evaluated",
 });
 
 const MAX_PATH_LENGTH = 4096;
@@ -393,6 +400,8 @@ function normalizeStatements(facts: MultilangSyntaxFileFacts): NormStmt[] {
         if (m) specifier = (m[1] as string).replace(/;$/, "");
       }
       for (const b of bindings) b.category = "side-effect";
+    } else if (lang === "vue" || lang === "svelte" || lang === "astro") {
+      for (const b of bindings) b.category = b.localName !== null ? "named" : "side-effect";
     } else if (lang === "php") {
       for (const b of bindings) b.category = stmt.kind === "use" && b.localName !== null ? "named" : "side-effect";
     } else if (lang === "lua") {
@@ -1221,6 +1230,63 @@ export function createMultilangResolverGraph(
     return resolvePhpNamespace(fromFile, specifier);
   }
 
+  const SFC_EXTS = [".vue", ".svelte", ".astro", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".json"] as const;
+  function probeSfcBase(base: string): ModuleHit {
+    const candidates: string[] = [base];
+    const ext = extensionOf(base);
+    if (ext === "") {
+      for (const e of SFC_EXTS) candidates.push(`${base}${e}`);
+      for (const e of SFC_EXTS) candidates.push(`${base}/index${e}`);
+    } else if (ext === ".js") {
+      candidates.push(base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"));
+    } else if (ext === ".mjs") {
+      candidates.push(base.replace(/\.mjs$/, ".mts"));
+    }
+    return firstExisting([...new Set(candidates)]);
+  }
+  function resolveSfc(fromFile: string | null, specifier: string): ModuleResolution {
+    let base: string | null = null;
+    let via: ModuleResolution["via"] = "relative";
+    if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+      if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative SFC imports need an importing file");
+      base = joinPosix(dirnamePosix(fromFile), specifier);
+    } else if (specifier.startsWith("@/")) {
+      base = joinPosix("src", specifier.slice(2)); via = "package";
+    } else if (specifier.startsWith("~/")) {
+      base = joinPosix("src", specifier.slice(2)); via = "package";
+    } else if (specifier.startsWith("$lib/")) {
+      base = joinPosix("src/lib", specifier.slice(5)); via = "package";
+    } else if (specifier.startsWith("/")) {
+      base = specifier.slice(1); via = "package";
+    }
+    if (base === null) {
+      return externalRes(specifier, fromFile, "external-module", `bare SFC specifier "${specifier}" is outside the supplied snapshot (no node_modules lookup)`);
+    }
+    if (base === "") return invalidRes(specifier, fromFile, "empty-specifier", "empty SFC specifier");
+    const hit = probeSfcBase(base);
+    return fromModuleHit(specifier, fromFile, hit, via, "module-not-found", `no SFC/TS/JS file in the snapshot matches "${specifier}"`);
+  }
+  function resolveCustomFile(fromFile: string | null, specifier: string): ModuleResolution {
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative template/XML includes need an importing file");
+      const joined = joinPosix(dirnamePosix(fromFile), specifier);
+      if (joined === null) return invalidRes(specifier, fromFile, "outside-workspace", "include path escapes the workspace root");
+      const hit = probeWithExts(joined, [".liquid", ".twig", ".html", ".xml", ".properties"]);
+      return fromModuleHit(specifier, fromFile, hit, "relative", "missing-file", `no file in the snapshot matches include "${specifier}"`);
+    }
+    const hit = probeWithExts(specifier.replace(/^\//, ""), [".liquid", ".twig", ".html", ".xml", ".properties"]);
+    if (hit.status === "resolved") return resolvedRes(specifier, fromFile, hit.targetFile as string, "package", hit.candidates);
+    if (hit.status === "ambiguous") return ambiguousRes(specifier, fromFile, hit.candidates, "package");
+    if (specifier.includes("/") || extensionOf(specifier) !== "") {
+      return unresolvedRes(specifier, fromFile, "missing-file", [`no file in the snapshot matches include "${specifier}"`], "package");
+    }
+    // Bare names (mybatis refid fragments, liquid partials): same-file or
+    // suffix match only; never guessed across the workspace.
+    const sameDir = fromFile !== null ? suffixFiles(`${dirnamePosix(fromFile)}/${specifier}`) : [];
+    if (sameDir.length > 0) return resolvedRes(specifier, fromFile, sameDir[0] as string, "package", sameDir);
+    return unresolvedRes(specifier, fromFile, "fragment-unresolved", [`bare include/fragment "${specifier}" has no same-directory file in the snapshot`], "package");
+  }
+
   function resolveGeneric(fromFile: string | null, specifier: string): ModuleResolution {
     if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === ".") {
       if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative specifiers need an importing file");
@@ -1270,6 +1336,8 @@ export function createMultilangResolverGraph(
       case "lua": return resolveLua(fromFile, specifier);
       case "bash": return resolveBash(fromFile, specifier);
       case "php": return resolvePhp(fromFile, specifier, opts);
+      case "vue": case "svelte": case "astro": return resolveSfc(fromFile, specifier);
+      case "xml": case "properties": case "liquid": case "twig": return resolveCustomFile(fromFile, specifier);
       default: break;
     }
     // No importer language: infer from the specifier shape.
@@ -1281,6 +1349,8 @@ export function createMultilangResolverGraph(
     }
     const ext = extensionOf(specifier);
     if ([".h", ".hpp", ".hh", ".hxx"].includes(ext)) return resolveCc(fromFile, specifier, opts);
+    if (["vue", "svelte", "astro"].includes(ext.slice(1))) return resolveSfc(fromFile, specifier);
+    if (["xml", "liquid", "twig", "properties"].includes(ext.slice(1))) return resolveCustomFile(fromFile, specifier);
     if (ext === ".rb") return resolveRuby(fromFile, specifier, opts);
     if (ext === ".lua") return resolveLua(fromFile, specifier);
     if (ext === ".sh" || ext === ".bash") return resolveBash(fromFile, specifier);
@@ -1427,6 +1497,17 @@ export function createMultilangResolverGraph(
           : ((d.kind === "method" || d.kind === "constructor") && d.exported);
         if (!include) continue;
         push({ exportedName: d.name, sourceName: d.name, localName: d.name, decl: rec, isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
+      }
+    } else if (lang === "vue" || lang === "svelte" || lang === "astro") {
+      for (const rec of g.decls) {
+        const d = rec.decl;
+        if (d.name === null || !d.exported) continue;
+        if (d.kind === "namespace" || d.kind === "module") continue;
+        push({ exportedName: d.name, sourceName: d.name, localName: d.name, decl: rec, stmt: g.stmts.find((s) => s.range.startUtf16 === d.range.startUtf16), isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
+        // The file-level component declaration is the default export.
+        if (d.signature.startsWith("<") && d.signature.endsWith("component>")) {
+          push({ exportedName: "default", sourceName: "default", localName: d.name, decl: rec, isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
+        }
       }
     } else {
       // Java / C# and any other language with an explicit exported flag.

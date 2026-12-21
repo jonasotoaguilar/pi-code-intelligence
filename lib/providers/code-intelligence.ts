@@ -101,6 +101,8 @@ import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } f
 import {
   extractMultilangSyntaxFactsFromSource,
   loadDefaultMultilangBackend,
+  MULTILANG_CUSTOM_FILE_GRAMMARS,
+  MULTILANG_SFC_GRAMMARS,
   multilangGrammarForPath,
   type MultilangAstBackend,
   type MultilangBackendLoader,
@@ -114,13 +116,15 @@ export const CODE_INTELLIGENCE_PROVIDER_NAME = "cie";
 
 /**
  * Relationship-capable multilang grammars for this provider: the query-tier set
- * plus `php` (T22 — the multilang resolver graph carries PHP relationships;
- * the shared query-tier set in `query.ts` is extended here until that module
- * is in scope for the same change).
+ * plus `php` (T22 — the multilang resolver graph carries PHP relationships)
+ * and the SFC grammars `vue`/`svelte`/`astro` (T22 — script/frontmatter blocks
+ * delegate to TS/JS; the shared query-tier set in `query.ts` is extended here
+ * until that module is in scope for the same change).
  */
 const MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP: ReadonlySet<string> = new Set([
   ...MULTILANG_RELATIONSHIP_GRAMMARS,
   "php",
+  ...MULTILANG_SFC_GRAMMARS,
 ]);
 
 export interface CodeIntelligenceProviderOptions {
@@ -576,21 +580,37 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       if (blocked !== null) return blocked;
       const grammar = multilangGrammarForPath(target.path) as string;
       let facts: MultilangSyntaxFileFacts;
-      if (backend === null) {
+      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar);
+      if (backend === null && !isCustom) {
         facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
       } else {
         let available = grammarAvailable.get(grammar);
         if (available === undefined) {
-          available = backend.ensureLanguage !== undefined
-            ? await backend.ensureLanguage(grammar).catch(() => false)
-            : true;
+          if (isCustom) {
+            available = true; // custom file-level extractors need no AST grammar
+          } else if (backend === null) {
+            available = false;
+          } else {
+            // SFC grammars have no package of their own: probe the delegated TS grammar.
+            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar;
+            available = backend.ensureLanguage !== undefined
+              ? await backend.ensureLanguage(probeGrammar).catch(() => false)
+              : true;
+          }
           grammarAvailable.set(grammar, available);
         }
         if (!available) {
           facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend`);
         } else {
           try {
-            facts = extractMultilangSyntaxFactsFromSource(target.content, { path: target.path, backend, grammar });
+            facts = extractMultilangSyntaxFactsFromSource(target.content, {
+              path: target.path,
+              backend: backend ?? {
+                parse: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
+                pattern: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
+              },
+              grammar,
+            });
           } catch (error) {
             facts = emptyMultilangFacts(target.path, grammar, "parser-failure", `parser-failure: ${error instanceof Error ? error.message : String(error)}`);
           }

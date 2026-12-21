@@ -926,3 +926,42 @@ describe("createCodeIntelligenceProvider: informational limits stay out of hones
     }
   });
 });
+
+describe("createCodeIntelligenceProvider: SFC + custom file-level languages (T22)", () => {
+  test("open/search report vue/xml languages and find script declarations", async () => {
+    const tree = makeTempTree();
+    tree.write("package.json", JSON.stringify({ name: "sfc-demo", type: "module" }));
+    tree.write("src/Comp.vue", [
+      `<script setup lang="ts">`,
+      `function formatVueLabel() { return 'x' }`,
+      `export const vueMarker = 1`,
+      `</script>`,
+      `<template><p>{{ formatVueLabel() }}</p></template>`,
+      ``,
+    ].join("\n"));
+    tree.write("conf/mapper.xml", `<mapper namespace="com.example.UserMapper"><select id="findUserProp"/></mapper>\n`);
+    tree.write("conf/app.properties", `propKeyAlpha=1\n`);
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "ready");
+      assert.ok(opened.status === "ready");
+      for (const lang of ["vue", "xml", "properties"]) {
+        assert.ok(opened.index.languages.includes(lang), `status languages include ${lang}: ${opened.index.languages.join(",")}`);
+      }
+      const caps = provider.capabilities();
+      assert.ok(caps.languages.includes("vue") && caps.languages.includes("xml"));
+      const found = await provider.search(contextFor(tree.root), { term: "formatVueLabel" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(items.some((i) => i["name"] === "formatVueLabel"), JSON.stringify(items));
+      const xmlFound = await provider.search(contextFor(tree.root), { term: "findUserProp" });
+      assert.equal(xmlFound.status, "ok", JSON.stringify(xmlFound));
+      const xmlItems = (valued(xmlFound).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(xmlItems.some((i) => i["name"] === "findUserProp"), JSON.stringify(xmlItems));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+});

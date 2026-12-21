@@ -163,7 +163,7 @@ describe("args parsing", () => {
 describe("multilang gold cases (T21)", () => {
   test("covers every required language exactly once with hand-derived gold", () => {
     const languages = MULTILANG_GOLD_CASES.map((g) => g.language).sort();
-    assert.deepEqual(languages, ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "php", "python", "ruby", "rust", "yaml"]);
+    assert.deepEqual(languages, ["astro", "bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "php", "python", "ruby", "rust", "svelte", "vue", "yaml"]);
     const ids = MULTILANG_GOLD_CASES.map((g) => g.id);
     assert.equal(new Set(ids).size, ids.length);
     for (const gold of MULTILANG_GOLD_CASES) {
@@ -238,10 +238,10 @@ describe("codegraph language gap matrix (T22)", () => {
     assert.equal(rows.length, 41);
     assert.equal(rows.filter((r) => r.codegraphExtractor).length, 31);
     const covered = rows.filter((r) => r.cieGrammar !== null).map((r) => r.language).sort();
-    assert.deepEqual(covered, ["c", "cpp", "csharp", "go", "java", "javascript", "jsx", "lua", "php", "python", "ruby", "rust", "tsx", "typescript", "yaml"]);
+    assert.deepEqual(covered, ["astro", "c", "cpp", "csharp", "go", "java", "javascript", "jsx", "liquid", "lua", "php", "properties", "python", "ruby", "rust", "svelte", "tsx", "twig", "typescript", "vue", "xml", "yaml"]);
     const missing = rows.filter((r) => r.cieGrammar === null).map((r) => r.language);
-    assert.equal(missing.length, 26);
-    assert.deepEqual(missing, ["arkts", "razor", "swift", "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "luau", "objc", "r", "solidity", "nix", "twig", "xml", "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform"]);
+    assert.equal(missing.length, 19);
+    assert.deepEqual(missing, ["arkts", "razor", "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform"]);
     const php = rows.find((r) => r.language === "php");
     assert.deepEqual(php, { language: "php", codegraphExtractor: true, cieGrammar: "php", installedOptionalPackage: "@ast-grep/lang-php" });
     assert.equal(languageForPath("src/a.php"), "php");
@@ -300,5 +300,32 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("CodeGraph language gap matrix"));
     assert.ok(md.includes("| php | yes | php | @ast-grep/lang-php |"));
     assert.ok(md.includes("| swift | yes | missing | none installed |"));
+  });
+});
+
+describe("SFC gold cases + matrix rows (T22)", () => {
+  test("vue/svelte/astro gold cases target default components; sfc/custom rows install no package", () => {
+    for (const lang of ["vue", "svelte", "astro"]) {
+      const gold = multilangGoldCaseForLanguage(lang);
+      assert.ok(gold, lang);
+      assert.equal(gold?.exportedName, "default");
+      assert.deepEqual(gold?.goldCallers, gold?.goldImporters);
+      assert.equal((gold?.goldCallers.length ?? 0) > 0, true);
+      assert.ok(gold?.limitNote && gold.limitNote.length > 0, lang);
+    }
+    assert.equal(multilangGoldCaseForLanguage("vue")?.targetFile, "src/components/CalculatorButton.vue");
+    assert.equal(multilangGoldCaseForLanguage("svelte")?.targetFile, "src/lib/components/Header.svelte");
+    assert.equal(multilangGoldCaseForLanguage("astro")?.targetFile, "src/components/Card.astro");
+    const rows = codegraphLanguageMatrix();
+    for (const lang of ["vue", "svelte", "astro", "xml", "properties", "liquid", "twig"]) {
+      const row = rows.find((r) => r.language === lang);
+      assert.ok(row, lang);
+      assert.equal(row?.cieGrammar, lang);
+      assert.equal(row?.installedOptionalPackage, null, lang);
+    }
+    assert.equal(languageForPath("src/Comp.vue"), "vue");
+    assert.equal(languageForPath("src/Card.astro"), "astro");
+    assert.equal(languageForPath("conf/mapper.xml"), "xml");
+    assert.equal(languageForPath("app.properties"), "properties");
   });
 });

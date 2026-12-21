@@ -1030,3 +1030,177 @@ describe("optional real fixture", () => {
     }
   });
 });
+
+describe("SFC + custom file-level grammars (T22)", () => {
+  test("registry maps SFC and custom extensions", () => {
+    assert.equal(multilangGrammarForPath("src/Comp.vue"), "vue");
+    assert.equal(multilangGrammarForPath("src/Comp.VUE"), "vue");
+    assert.equal(multilangGrammarForPath("src/page.svelte"), "svelte");
+    assert.equal(multilangGrammarForPath("src/Card.astro"), "astro");
+    assert.equal(multilangGrammarForPath("conf/mapper.xml"), "xml");
+    assert.equal(multilangGrammarForPath("app.properties"), "properties");
+    assert.equal(multilangGrammarForPath("theme.liquid"), "liquid");
+    assert.equal(multilangGrammarForPath("page.twig"), "twig");
+  });
+
+  test("vue: script setup TS facts map to original lines; template/style not parsed as code", async () => {
+    const source = [
+      `<script setup lang="ts">`,
+      `import { formatLabel } from './lib'`,
+      `import Helper from './Helper.vue'`,
+      `const title = formatLabel('x')`,
+      `function handleClick(): void { emitThing(title) }`,
+      `</script>`,
+      `<template>`,
+      `  <button @click="handleClick">{{ title }}</button>`,
+      `  <Helper />`,
+      `</template>`,
+      `<style>.x { content: "styleCall()"; }</style>`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Comp.vue", source);
+    assert.equal(facts.grammar, "vue");
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    const imp = facts.statements.find((s) => s.specifier === "./lib");
+    assert.ok(imp, JSON.stringify(facts.statements));
+    assert.equal(imp?.range.startLine, 2);
+    assert.equal(imp?.bindings[0]?.localName, "formatLabel");
+    assert.equal(decl(facts, "title")?.range.startLine, 4);
+    assert.equal(decl(facts, "handleClick")?.range.startLine, 5);
+    assert.equal(callByCallee(facts, "formatLabel")?.range.startLine, 4);
+    assert.equal(callByCallee(facts, "emitThing")?.range.startLine, 5);
+    // Template component usage is a cheap honest call fact; template expressions and CSS are not code.
+    assert.equal(callByCallee(facts, "Helper")?.range.startLine, 9);
+    assert.equal(callByCallee(facts, "handleClick"), undefined);
+    assert.equal(callByCallee(facts, "styleCall"), undefined);
+    const comp = decl(facts, "Comp");
+    assert.equal(comp?.range.startLine, 1);
+    assert.equal(comp?.exported, true);
+  });
+
+  test("vue malformed script block is parser-failure partial, good block facts retained", async () => {
+    const source = [
+      `<script lang="ts">import { a } from './a'</script>`,
+      `<script setup lang="ts">const broken = ;</script>`,
+      `<template><p>x</p></template>`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Broken.vue", source);
+    assert.equal(facts.parseStatus, "parser-failure");
+    assert.ok(facts.statements.some((s) => s.specifier === "./a"));
+    assert.ok(facts.errors.length > 0);
+  });
+
+  test("svelte: module exports and instance calls with original lines", async () => {
+    const source = [
+      `<script lang="ts" module>`,
+      `import { Spring } from 'svelte/motion'`,
+      `export const count = new Spring(0)`,
+      `</script>`,
+      `<script lang="ts">`,
+      `import { Game } from '$lib/game.js'`,
+      `let game = new Game()`,
+      `function modulo(n: number) { return n }`,
+      `const off = modulo(2)`,
+      `</script>`,
+      `<div>{count.current}</div>`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Counter.svelte", source);
+    assert.equal(facts.grammar, "svelte");
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    const count = decl(facts, "count");
+    assert.equal(count?.range.startLine, 3);
+    assert.equal(count?.exported, true);
+    assert.equal(callByCallee(facts, "Game")?.range.startLine, 7);
+    assert.equal(callByCallee(facts, "modulo")?.range.startLine, 9);
+    assert.equal(callByCallee(facts, "Spring")?.range.startLine, 3);
+  });
+
+  test("astro: frontmatter + script blocks mapped; template expressions not parsed", async () => {
+    const source = [
+      `---`,
+      `import { formatNumber } from '../utils/format'`,
+      `const total = formatNumber(42)`,
+      `function shout(s: string) { return s.toUpperCase() }`,
+      `---`,
+      `<p>{shout(total)}</p>`,
+      `<script>initWidget()</script>`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Card.astro", source);
+    assert.equal(facts.grammar, "astro");
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    assert.equal(decl(facts, "total")?.range.startLine, 3);
+    assert.equal(decl(facts, "shout")?.range.startLine, 4);
+    assert.equal(callByCallee(facts, "formatNumber")?.range.startLine, 3);
+    assert.equal(callByCallee(facts, "initWidget")?.range.startLine, 7);
+    assert.equal(callByCallee(facts, "shout"), undefined);
+    assert.ok(facts.statements.some((s) => s.specifier === "../utils/format" && s.range.startLine === 2));
+  });
+
+  test("xml: id/namespace declarations and mybatis include statements, backend-independent", () => {
+    const source = [
+      `<?xml version="1.0"?>`,
+      `<mapper namespace="com.example.UserMapper">`,
+      `  <resultMap id="userResult"></resultMap>`,
+      `  <select id="findUser">`,
+      `    <include refid="userResult"/>`,
+      `  </select>`,
+      `</mapper>`,
+      ``,
+    ].join("\n");
+    const throwing: MultilangAstBackend = {
+      parse: () => { throw new Error("must not be called for custom grammars"); },
+      pattern: () => { throw new Error("must not be called"); },
+    };
+    const facts = extractMultilangSyntaxFactsFromSource(source, { path: "mapper.xml", backend: throwing });
+    assert.equal(facts.grammar, "xml");
+    assert.equal(facts.parseStatus, "ok");
+    assert.equal(decl(facts, "findUser")?.range.startLine, 4);
+    assert.ok(decl(facts, "userResult"));
+    assert.ok(decl(facts, "com.example.UserMapper"));
+    const inc = facts.statements.find((s) => s.kind === "include");
+    assert.equal(inc?.specifier, "userResult");
+    assert.equal(inc?.range.startLine, 5);
+    const bad = extractMultilangSyntaxFactsFromSource(`<mapper namespace="x"><select id="a"`, { path: "bad.xml", backend: throwing });
+    assert.equal(bad.parseStatus, "parser-failure");
+  });
+
+  test("properties: keys are declarations + top-level keys; comments/continuations handled", () => {
+    const source = ["# comment", "app.name=Demo", "app.port: 8080", "app.long=first \\", "  second", "app.name=Override", ""].join("\n");
+    const facts = extractMultilangSyntaxFactsFromSource(source, {
+      path: "app.properties",
+      backend: { parse: () => { throw new Error("no"); }, pattern: () => { throw new Error("no"); } },
+    });
+    assert.equal(facts.grammar, "properties");
+    assert.equal(facts.parseStatus, "ok");
+    assert.deepEqual(facts.topLevelKeys.map((k) => k.name), ["app.name", "app.port", "app.long", "app.name"]);
+    assert.equal(facts.topLevelKeys[0]?.range.startLine, 2);
+    assert.ok(decl(facts, "app.port"));
+  });
+
+  test("liquid/twig: include/extends statements and assign/block/macro declarations", () => {
+    const throwing: MultilangAstBackend = {
+      parse: () => { throw new Error("must not be called"); },
+      pattern: () => { throw new Error("must not be called"); },
+    };
+    const liquid = extractMultilangSyntaxFactsFromSource(
+      ["{% assign greeting = 'hi' %}", "{% include 'header.liquid' %}", "{{ greeting }}", ""].join("\n"),
+      { path: "page.liquid", backend: throwing },
+    );
+    assert.equal(liquid.grammar, "liquid");
+    assert.equal(liquid.statements[0]?.kind, "include");
+    assert.equal(liquid.statements[0]?.specifier, "header.liquid");
+    assert.equal(decl(liquid, "greeting")?.range.startLine, 1);
+
+    const twig = extractMultilangSyntaxFactsFromSource(
+      [`{% extends "base.twig" %}`, `{% block content %}{% endblock %}`, `{% macro field(name) %}{% endmacro %}`, ""].join("\n"),
+      { path: "page.twig", backend: throwing },
+    );
+    assert.equal(twig.grammar, "twig");
+    assert.equal(twig.statements[0]?.specifier, "base.twig");
+    assert.ok(decl(twig, "content"));
+    assert.equal(decl(twig, "field")?.kind, "function");
+  });
+});

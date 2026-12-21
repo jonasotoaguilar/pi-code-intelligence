@@ -1,7 +1,8 @@
 /**
  * CIE safe workspace snapshot loader (T6, S1/S7): loads a bounded, deterministic
  * in-memory snapshot of the JS/TS sources, the multi-language grammar sources
- * (`syntax-multilang.ts`: python/rust/go/java/c/cpp/csharp/ruby/lua/bash/json/yaml/php),
+ * (`syntax-multilang.ts`: python/rust/go/java/c/cpp/csharp/ruby/lua/bash/json/yaml/php
+ * plus vue/svelte/astro SFC and xml/properties/liquid/twig file-level grammars),
  * and resolver config files under a real workspace root, for the CIE query layer
  * (`query.ts`) / resolver.
  *

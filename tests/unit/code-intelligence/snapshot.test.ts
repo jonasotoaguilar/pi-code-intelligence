@@ -374,3 +374,33 @@ describe("loadWorkspaceSnapshot: feeds the real CIE query layer", () => {
     }
   });
 });
+
+describe("loadWorkspaceSnapshot: SFC + custom file-level grammars (T22)", () => {
+  test("includes vue/svelte/astro/xml/properties/liquid/twig with observed languages", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("src/Comp.vue", `<script setup lang="ts">const a = 1</script>\n<template><p>x</p></template>\n`);
+      tree.write("src/Page.svelte", `<script lang="ts">let b = 2</script>\n<p>y</p>\n`);
+      tree.write("src/Card.astro", `---\nconst c = 3\n---\n<p>z</p>\n`);
+      tree.write("conf/mapper.xml", `<mapper namespace="x"><select id="findUser"/></mapper>\n`);
+      tree.write("conf/app.properties", `app.name=Demo\n`);
+      tree.write("templates/page.liquid", `{% assign x = 1 %}\n`);
+      tree.write("templates/base.twig", `{% block content %}{% endblock %}\n`);
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), [
+        "conf/app.properties",
+        "conf/mapper.xml",
+        "src/Card.astro",
+        "src/Comp.vue",
+        "src/Page.svelte",
+        "templates/base.twig",
+        "templates/page.liquid",
+      ]);
+      assert.deepEqual([...outcome.snapshot.languages].sort(), ["astro", "liquid", "properties", "svelte", "twig", "vue", "xml"]);
+    } finally {
+      tree.cleanup();
+    }
+  });
+});

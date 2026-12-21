@@ -212,6 +212,7 @@ export const KNOWN_REPOS: Readonly<Record<string, string>> = Object.freeze({
 
 const KNOWN_LANGUAGES: readonly string[] = [
   "python", "rust", "go", "java", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "php", "typescript",
+  "vue", "svelte", "astro", "xml", "properties", "liquid", "twig",
 ];
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -833,6 +834,29 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     excludeFiles: ["diagnostics_sample.php", "drupal_module.module"],
     limitNote: "CIE resolves the require_once edge and the plain helperFunction() calls in index.php; PHP dynamic includes, inherited/trait method dispatch, and autoload-only (composer PSR-4 without a require) visibility are partial (see MULTILANG_RESOLVER_LIMITS.php)",
   },
+  {
+    id: "gold-multilang-vue", language: "vue", serenaLanguage: "vue", subpath: "",
+    targetFile: "src/components/CalculatorButton.vue", exportedName: "default",
+    definitions: [{ file: "src/components/CalculatorButton.vue", line: 1, name: "CalculatorButton" }],
+    goldCallers: ["src/components/CalculatorInput.vue"], goldImporters: ["src/components/CalculatorInput.vue"], goldTests: [],
+    excludeFiles: ["src/DiagnosticsSample.vue"],
+    limitNote: "CIE resolves the default component import and the PascalCase <CalculatorButton> template usages in CalculatorInput.vue; template expressions (@click handlers, {{ }}) are not parsed as code, and calls from SFC scripts to TS/JS targets trace only within the multilang (SFC) graph",
+  },
+  {
+    id: "gold-multilang-svelte", language: "svelte", serenaLanguage: "svelte", subpath: "",
+    targetFile: "src/lib/components/Header.svelte", exportedName: "default",
+    definitions: [{ file: "src/lib/components/Header.svelte", line: 1, name: "Header" }],
+    goldCallers: ["src/routes/+layout.svelte"], goldImporters: ["src/routes/+layout.svelte"], goldTests: [],
+    excludeFiles: ["src/lib/diagnostics_sample.svelte"],
+    limitNote: "CIE resolves the $lib-aliased default import and the <Header /> template usage in +layout.svelte; Svelte template expressions are not parsed as code (runes like $derived are script facts only) and TS importers of Svelte module exports are outside the multilang graph",
+  },
+  {
+    id: "gold-multilang-astro", language: "astro", serenaLanguage: "astro", subpath: "",
+    targetFile: "src/components/Card.astro", exportedName: "default",
+    definitions: [{ file: "src/components/Card.astro", line: 1, name: "Card" }],
+    goldCallers: ["src/pages/index.astro"], goldImporters: ["src/pages/index.astro"], goldTests: [],
+    limitNote: "CIE resolves the relative default import and the <Card /> template usage in index.astro; Astro template expressions ({formatTitle(title)}) are not parsed as code, so frontmatter functions used only in markup have no caller facts",
+  },
 ]);
 
 export function multilangGoldCaseForLanguage(language: string): MultilangGoldCase | undefined {
@@ -847,9 +871,10 @@ export function multilangGoldCaseForLanguage(language: string): MultilangGoldCas
 // `src/extraction/languages/index.ts` EXTRACTORS = 31 keys). CIE coverage is
 // the builtin JS/TS grammars in `lib/code-intelligence/syntax.ts`
 // (typescript/tsx/javascript incl. .jsx) plus the 13 optional
-// `@ast-grep/lang-*` grammars in `syntax-multilang.ts`. No new grammars are
-// installed by this audit; `optionalPackage` names the package that WOULD be
-// needed (or the installed one) so the parent can plan follow-up slices.
+// `@ast-grep/lang-*` grammars in `syntax-multilang.ts`, SFC delegation
+// (vue/svelte/astro via TS/JS blocks) and custom file-level extractors
+// (xml/properties/liquid/twig). `optionalPackage` names only installed
+// `@ast-grep/lang-*` packages; SFC/custom rows install nothing.
 // ---------------------------------------------------------------------------
 
 export interface CodegraphLanguageRow {
@@ -881,18 +906,26 @@ const CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE: Readonly<Record<string, string>> = Obje
   typescript: "typescript", javascript: "javascript", tsx: "tsx", jsx: "javascript",
   python: "python", go: "go", rust: "rust", java: "java", c: "c", cpp: "cpp", csharp: "csharp",
   php: "php", ruby: "ruby", lua: "lua", yaml: "yaml",
+  // T22: SFC grammars delegate script/frontmatter blocks to the builtin TS/JS
+  // extractor (no package); file-level grammars use custom textual extractors.
+  vue: "vue", svelte: "svelte", astro: "astro",
+  xml: "xml", properties: "properties", liquid: "liquid", twig: "twig",
 });
+
+/** CIE grammars backed by an installed `@ast-grep/lang-*` package. */
+const CIE_DYNAMIC_PACKAGE_GRAMMARS: ReadonlySet<string> = new Set([
+  "python", "rust", "go", "java", "c", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "php",
+]);
 
 /** Exact per-language matrix: every CodeGraph-supported language (41 excl. `unknown`) vs CIE coverage + installed optional deps. */
 export function codegraphLanguageMatrix(): readonly CodegraphLanguageRow[] {
   return CODEGRAPH_LANGUAGES.map((language) => {
     const cieGrammar = CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE[language] ?? null;
-    const builtin = cieGrammar !== null && (cieGrammar === "typescript" || cieGrammar === "tsx" || cieGrammar === "javascript");
     return {
       language,
       codegraphExtractor: CODEGRAPH_EXTRACTOR_LANGUAGES.has(language),
       cieGrammar,
-      installedOptionalPackage: cieGrammar !== null && !builtin ? `@ast-grep/lang-${cieGrammar}` : null,
+      installedOptionalPackage: cieGrammar !== null && CIE_DYNAMIC_PACKAGE_GRAMMARS.has(cieGrammar) ? `@ast-grep/lang-${cieGrammar}` : null,
     };
   });
 }
@@ -1725,12 +1758,12 @@ export function renderMarkdown(report: CompareReport): string {
     const rows = report.codegraphLanguageGap ?? codegraphLanguageMatrix();
     const covered = rows.filter((r) => r.cieGrammar !== null);
     const missing = rows.filter((r) => r.cieGrammar === null);
-    lines.push(`Upstream CodeGraph declares 42 languages incl. the \`unknown\` sentinel (41 real, below); ${String(CODEGRAPH_EXTRACTOR_LANGUAGES.size)} ship a dedicated extractor. CIE covers ${String(covered.length)} of them (builtin JS/TS + 13 optional \`@ast-grep/lang-*\` grammars incl. php since T22); ${String(missing.length)} are still missing from CIE and no grammar is installed for them in this slice: ${missing.map((r) => r.language).join(", ")}. CIE-only grammars with no CodeGraph counterpart: ${CIE_ONLY_GRAMMARS.join(", ")} (upstream list has no bash/json language).`);
+    lines.push(`Upstream CodeGraph declares 42 languages incl. the \`unknown\` sentinel (41 real, below); ${String(CODEGRAPH_EXTRACTOR_LANGUAGES.size)} ship a dedicated extractor. CIE covers ${String(covered.length)} of them (builtin JS/TS grammars, 13 optional \`@ast-grep/lang-*\` grammars incl. php, SFC delegation to TS/JS for vue/svelte/astro, and custom file-level extractors for xml/properties/liquid/twig — all since T22, no new packages); ${String(missing.length)} are still missing from CIE and no grammar is installed for them in this slice: ${missing.map((r) => r.language).join(", ")}. CIE-only grammars with no CodeGraph counterpart: ${CIE_ONLY_GRAMMARS.join(", ")} (upstream list has no bash/json language).`);
     lines.push("");
     lines.push("| CodeGraph language | CodeGraph extractor | CIE grammar | Installed optional package |");
     lines.push("|---|---|---|---|");
     for (const r of rows) {
-      lines.push(`| ${r.language} | ${r.codegraphExtractor ? "yes" : "no (listed only)"} | ${r.cieGrammar ?? "missing"} | ${r.cieGrammar === null ? "none installed" : r.installedOptionalPackage ?? "builtin"} |`);
+      lines.push(`| ${r.language} | ${r.codegraphExtractor ? "yes" : "no (listed only)"} | ${r.cieGrammar ?? "missing"} | ${r.cieGrammar === null ? "none installed" : r.installedOptionalPackage ?? "builtin / TS-JS delegation / custom (no package)"} |`);
     }
     lines.push("");
   }

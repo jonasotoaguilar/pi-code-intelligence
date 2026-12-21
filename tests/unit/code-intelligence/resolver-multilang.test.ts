@@ -796,3 +796,76 @@ describe("shared graph contracts", () => {
     assert.equal(jsGraph.resolveBinding("src/b.ts", "f").status, "unresolved"); // no JS facts supplied to either graph
   });
 });
+
+describe("sfc + custom file-level resolver (T22)", () => {
+  const VUE_WS = {
+    "src/components/CalculatorButton.vue": lines(
+      `<script setup lang="ts">`,
+      `const label = 'x'`,
+      `function handleClick() { return label }`,
+      `</script>`,
+      `<template><button @click="handleClick">{{ label }}</button></template>`,
+    ),
+    "src/components/CalculatorInput.vue": lines(
+      `<script setup lang="ts">`,
+      `import CalculatorButton from './CalculatorButton.vue'`,
+      `import { formatLabel } from '../utils/format'`,
+      `const shown = formatLabel('a')`,
+      `</script>`,
+      `<template><CalculatorButton :label="shown" /></template>`,
+    ),
+    "src/utils/format.ts": lines(`export function formatLabel(s: string) { return s }`),
+  };
+
+  test("vue: component default export importers and template-usage callers; TS-target imports stay unresolved in this graph", async () => {
+    const graph = await build(VUE_WS);
+    assert.equal(graph.resolveModule("src/components/CalculatorInput.vue", "./CalculatorButton.vue").status, "resolved");
+    assert.equal(graph.resolveModule("src/components/CalculatorInput.vue", "./CalculatorButton.vue").targetFile, "src/components/CalculatorButton.vue");
+    const importers = graph.importersOfBinding("src/components/CalculatorButton.vue", "default");
+    assert.deepEqual(importers.direct.map((i) => i.importerFile), ["src/components/CalculatorInput.vue"]);
+    const callers = graph.callersOfBinding("src/components/CalculatorButton.vue", "default");
+    assert.deepEqual(callers.map((c) => c.file), ["src/components/CalculatorInput.vue"]);
+    // Cross-graph honesty: a TS file has no multilang facts here, so this
+    // graph must not claim to trace the formatLabel binding origin.
+    const trace = graph.traceExport("src/utils/format.ts", "formatLabel");
+    assert.notEqual(trace.status, "resolved");
+  });
+
+  test("svelte $lib alias and astro relative component imports resolve", async () => {
+    const graph = await build({
+      "src/lib/components/Header.svelte": lines(`<script lang="ts">export const title = 'x'</script>`, `<header>{title}</header>`),
+      "src/routes/+layout.svelte": lines(
+        `<script lang="ts">`,
+        `import Header from '$lib/components/Header.svelte'`,
+        `</script>`,
+        `<Header />`,
+      ),
+      "src/components/Card.astro": lines(`---`, `const t = 'x'`, `---`, `<p>{t}</p>`),
+      "src/pages/index.astro": lines(`---`, `import Card from '../components/Card.astro'`, `---`, `<Card />`),
+    });
+    assert.equal(graph.resolveModule("src/routes/+layout.svelte", "$lib/components/Header.svelte").targetFile, "src/lib/components/Header.svelte");
+    assert.deepEqual(graph.importersOfBinding("src/lib/components/Header.svelte", "default").direct.map((i) => i.importerFile), ["src/routes/+layout.svelte"]);
+    assert.deepEqual(graph.callersOfBinding("src/lib/components/Header.svelte", "default").map((c) => c.file), ["src/routes/+layout.svelte"]);
+    assert.deepEqual(graph.importersOfBinding("src/components/Card.astro", "default").direct.map((i) => i.importerFile), ["src/pages/index.astro"]);
+  });
+
+  test("xml include edge and liquid include resolve as file edges; properties keys trace as exports", async () => {
+    const graph = await build({
+      "mapper.xml": lines(
+        `<mapper namespace="com.example.UserMapper">`,
+        `  <select id="findUser"><include refid="frag.xml"/></select>`,
+        `</mapper>`,
+      ),
+      "frag.xml": lines(`<sql id="userCols">id, name</sql>`),
+      "page.liquid": lines(`{% include 'header.liquid' %}`),
+      "header.liquid": lines(`<h1>hi</h1>`),
+      "app.properties": lines(`app.name=Demo`, `app.port=8080`),
+    });
+    assert.equal(graph.resolveModule("mapper.xml", "frag.xml").targetFile, "frag.xml");
+    assert.equal(graph.resolveModule("page.liquid", "header.liquid").targetFile, "header.liquid");
+    const trace = graph.traceExport("app.properties", "app.name");
+    assert.equal(trace.status, "resolved");
+    assert.equal(trace.origin?.file, "app.properties");
+    assert.equal(graph.limits.some((l) => l.includes("vue/svelte/astro")), false);
+  });
+});

@@ -2,7 +2,10 @@
  * CIE multi-language syntax facts extractor (T7 first multi-language slice, S2-S3/S5):
  * declarations, complete import-like statements, and call sites for the 13 non-JS/TS
  * grammars of the shared registry (python, rust, go, java, c, cpp, csharp, ruby, lua,
- * bash, json, yaml, php). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
+ * bash, json, yaml, php), plus T22 SFC grammars (vue/svelte/astro: script/frontmatter
+ * blocks delegated to the TS/JS extractor in `./syntax.ts` with ranges remapped to the
+ * original file; template/style are never parsed as code) and custom file-level
+ * grammars (xml/properties/liquid/twig: bounded textual scans, no AST backend). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
  * from `lib/pi/` (lib-core isolation) and talks to `@ast-grep/napi` directly.
  *
  * Fact honesty, per language:
@@ -69,17 +72,19 @@
 import { readFile, stat } from "node:fs/promises";
 
 import {
+  extractSyntaxFactsFromSource,
   SYNTAX_MAX_FACTS_PER_KIND,
   SYNTAX_MAX_SOURCE_BYTES,
   type SyntaxAstBackend,
   type SyntaxAstNodeLike,
   type SyntaxBinding,
+  type SyntaxFileFacts,
   type SyntaxParseError,
   type SyntaxParseStatus,
   type SyntaxRange,
 } from "./syntax.ts";
 
-/** The 13 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS). */
+/** The 13 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS), plus SFC and custom file-level grammars (T22). */
 export type MultilangGrammarId =
   | "python"
   | "rust"
@@ -93,10 +98,23 @@ export type MultilangGrammarId =
   | "bash"
   | "json"
   | "yaml"
-  | "php";
+  | "php"
+  | "vue"
+  | "svelte"
+  | "astro"
+  | "xml"
+  | "properties"
+  | "liquid"
+  | "twig";
 
-/** Optional `@ast-grep/lang-*` package per grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). */
-const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>> = Object.freeze({
+/** Single-file-component grammars: script/frontmatter blocks delegate to the builtin JS/TS extractor in `./syntax.ts` (no extra grammar package). */
+export const MULTILANG_SFC_GRAMMARS: ReadonlySet<string> = new Set(["vue", "svelte", "astro"]);
+
+/** Custom file-level grammars extracted with bounded textual scans (no AST grammar, like upstream CodeGraph file-level languages): xml/properties/liquid/twig. */
+export const MULTILANG_CUSTOM_FILE_GRAMMARS: ReadonlySet<string> = new Set(["xml", "properties", "liquid", "twig"]);
+
+/** Optional `@ast-grep/lang-*` package per DYNAMIC grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). SFC/custom grammars have no package. */
+const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<string, string>> = Object.freeze({
   python: "@ast-grep/lang-python",
   rust: "@ast-grep/lang-rust",
   go: "@ast-grep/lang-go",
@@ -112,7 +130,7 @@ const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>>
   php: "@ast-grep/lang-php",
 });
 
-/** Every grammar this slice can extract under, in registry order. */
+/** Every DYNAMIC (@ast-grep/lang-*) grammar this slice extracts under, in registry order. SFC/custom grammars need no registration. */
 export const MULTILANG_GRAMMARS: readonly MultilangGrammarId[] = Object.freeze(
   Object.keys(MULTILANG_PACKAGE_BY_GRAMMAR) as MultilangGrammarId[],
 );
@@ -153,6 +171,13 @@ const MULTILANG_GRAMMAR_BY_EXTENSION: Readonly<Record<string, MultilangGrammarId
   ".yaml": "yaml",
   ".yml": "yaml",
   ".php": "php",
+  ".vue": "vue",
+  ".svelte": "svelte",
+  ".astro": "astro",
+  ".xml": "xml",
+  ".properties": "properties",
+  ".liquid": "liquid",
+  ".twig": "twig",
 });
 
 /** The grammar for one path, or `null` when outside this slice (JS/TS stays in `syntax.ts`). */
@@ -335,7 +360,9 @@ export function loadDefaultMultilangBackend(): Promise<MultilangAstBackend | nul
           const registrations: Record<string, unknown> = {};
           for (const grammar of MULTILANG_GRAMMARS) {
             try {
-              const langMod = (await import(MULTILANG_PACKAGE_BY_GRAMMAR[grammar])) as {
+              const pkg = MULTILANG_PACKAGE_BY_GRAMMAR[grammar];
+              if (pkg === undefined) continue;
+              const langMod = (await import(pkg)) as {
                 readonly default?: unknown;
               };
               const registration = langMod.default ?? langMod;
@@ -488,6 +515,333 @@ interface WalkContext {
   readonly pendingRequireNode?: MultilangAstNodeLike;
 }
 
+// ---- SFC + custom file-level extraction (T22) ---------------------------------
+// SFC (vue/svelte/astro): <script>/frontmatter blocks delegate to the builtin
+// TS/JS extractor (`./syntax.ts`) and every range is remapped onto the original
+// file. Template/style regions are NOT parsed as code; the only template facts
+// are PascalCase component-usage call sites (`<Header />`), a syntactic usage
+// shape, labelled in limitReasons. Custom file-level languages (xml/properties/
+// liquid/twig) use bounded textual scans and never touch the AST backend.
+
+function rangeInSource(
+  source: string,
+  lineStarts: readonly number[],
+  bytePrefix: Uint32Array,
+  startRaw: number,
+  endRaw: number,
+): SyntaxRange {
+  const startUtf16 = Math.max(0, Math.min(source.length, Math.floor(startRaw)));
+  const endUtf16 = Math.max(startUtf16, Math.min(source.length, Math.floor(endRaw)));
+  const startLineIndex = lineAt(lineStarts, startUtf16);
+  const endLineIndex = lineAt(lineStarts, endUtf16);
+  return {
+    startLine: startLineIndex + 1,
+    endLine: endLineIndex + 1,
+    startColumnUtf16: startUtf16 - (lineStarts[startLineIndex] as number),
+    endColumnUtf16: endUtf16 - (lineStarts[endLineIndex] as number),
+    startUtf16,
+    endUtf16,
+    startByte: bytePrefix[startUtf16] as number,
+    endByte: bytePrefix[endUtf16] as number,
+  };
+}
+
+interface SfcBlock {
+  readonly contentStart: number;
+  readonly content: string;
+  readonly tagStart: number;
+  readonly tagEnd: number;
+  readonly grammar: string;
+  readonly label: string;
+}
+
+function sfcBlockGrammar(attrs: string | undefined): string {
+  const a = attrs ?? "";
+  if (/lang\s*=\s*["'](ts|typescript)["']/i.test(a)) return "TypeScript";
+  if (/lang\s*=\s*["']tsx["']/i.test(a)) return "Tsx";
+  return "JavaScript";
+}
+
+function sfcStem(path: string): string {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return stem.replace(/^\++/, "");
+}
+
+function extractSfcFacts(
+  source: string,
+  path: string,
+  grammar: string,
+  backend: MultilangAstBackend,
+  baseSource: MultilangSyntaxFileFacts["source"],
+): MultilangSyntaxFileFacts {
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const rangeIn = (s: number, e: number): SyntaxRange => rangeInSource(source, lineStarts, bytePrefix, s, e);
+  const blocks: SfcBlock[] = [];
+  const maskSpans: { readonly start: number; readonly end: number }[] = [];
+  let hasScriptTag = false;
+  const scriptRe = /<script(\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/script\s*>)/g;
+  for (let m = scriptRe.exec(source); m !== null; m = scriptRe.exec(source)) {
+    hasScriptTag = true;
+    maskSpans.push({ start: m.index, end: m.index + m[0].length });
+    if (m[2] === undefined) continue; // self-closing <script ... /> has no body
+    const contentStart = m.index + m[0].indexOf(">") + 1;
+    blocks.push({ contentStart, content: m[2], tagStart: m.index, tagEnd: contentStart, grammar: sfcBlockGrammar(m[1]), label: "script" });
+  }
+  const styleRe = /<style(\s[^>]*?)?(?:\/>|>[\s\S]*?<\/style\s*>)/g;
+  for (let m = styleRe.exec(source); m !== null; m = styleRe.exec(source)) {
+    maskSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  if (grammar === "astro") {
+    const firstLineEnd = source.indexOf("\n");
+    const firstLine = firstLineEnd === -1 ? source : source.slice(0, firstLineEnd);
+    if (/^---[ \t\r]*$/.test(firstLine) && firstLineEnd !== -1) {
+      const fenceRe = /^---[ \t\r]*$/gm;
+      fenceRe.lastIndex = firstLineEnd + 1;
+      const close = fenceRe.exec(source);
+      if (close !== null) {
+        const contentStart = firstLineEnd + 1;
+        blocks.push({ contentStart, content: source.slice(contentStart, close.index), tagStart: 0, tagEnd: contentStart, grammar: "TypeScript", label: "frontmatter" });
+        maskSpans.push({ start: 0, end: close.index + close[0].length });
+      }
+    }
+  }
+  blocks.sort((a, b) => a.contentStart - b.contentStart);
+
+  const statements: MultilangStatementFact[] = [];
+  const declarations: MultilangDeclaration[] = [];
+  const calls: MultilangCallFact[] = [];
+  const errors: SyntaxParseError[] = [];
+  const limitReasons: string[] = [
+    `${grammar}: template/style regions are not parsed as code; only <script>/frontmatter blocks (delegated to the TS/JS extractor) and PascalCase template component usages contribute facts`,
+  ];
+  let truncated = false;
+  const noteTrunc = (reason: string): void => { truncated = true; if (!limitReasons.includes(reason)) limitReasons.push(reason); };
+  let failed = false;
+
+  for (const block of blocks) {
+    let bf: SyntaxFileFacts;
+    try {
+      bf = extractSyntaxFactsFromSource(block.content, { path, backend, grammar: block.grammar });
+    } catch (error) {
+      failed = true;
+      errors.push({ message: `sfc ${block.label} block at line ${rangeIn(block.tagStart, block.tagStart).startLine}: parser-failure: ${error instanceof Error ? error.message : String(error)}`, range: rangeIn(block.tagStart, block.tagEnd) });
+      continue;
+    }
+    const remap = (r: SyntaxRange): SyntaxRange => rangeIn(block.contentStart + r.startUtf16, block.contentStart + r.endUtf16);
+    if (bf.parseStatus !== "ok" || bf.errors.length > 0) {
+      failed = true;
+      if (bf.errors.length === 0) errors.push({ message: `sfc ${block.label} block at line ${rangeIn(block.tagStart, block.tagStart).startLine}: ${bf.parseStatus}`, range: rangeIn(block.tagStart, block.tagEnd) });
+      for (const e of bf.errors) {
+        errors.push({ message: `sfc ${block.label} block at line ${rangeIn(block.tagStart, block.tagStart).startLine}: ${e.message}`, ...(e.range !== undefined ? { range: remap(e.range) } : {}), ...(e.text !== undefined ? { text: e.text } : {}) });
+      }
+    }
+    for (const stmt of bf.statements) {
+      if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("statement facts truncated at cap"); break; }
+      statements.push({
+        kind: stmt.kind,
+        text: stmt.text,
+        range: remap(stmt.range),
+        specifier: stmt.specifier,
+        bindings: stmt.bindings.map((b) => ({ ...b, range: remap(b.range) })),
+        declaredNames: stmt.declaredNames,
+        isNamespace: stmt.isNamespace,
+        isSideEffect: stmt.isSideEffect,
+        partial: false,
+        targetKind: stmt.specifier !== null ? "module" : "unknown",
+      });
+    }
+    for (const d of bf.declarations) {
+      if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); break; }
+      declarations.push({ name: d.name, kind: d.kind, exported: d.exported, visibility: null, enclosingName: null, signature: d.signature, text: d.text, range: remap(d.range) });
+    }
+    for (const c of bf.calls) {
+      if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+      calls.push({ kind: c.kind === "new" ? "new" : "call", calleeText: c.calleeText, calleeBaseName: c.calleeBaseName, calleePropertyName: c.calleePropertyName, text: c.text, enclosingName: c.enclosingName, range: remap(c.range) });
+    }
+  }
+
+  if (blocks.length === 0 && hasScriptTag && grammar !== "astro") {
+    failed = true;
+    errors.push({ message: "sfc: <script> element(s) present but no complete script block could be read (unterminated or self-closing-only); template facts only" });
+  }
+  if (grammar === "astro" && /^---[ \t\r]*$/.test((source.split("\n")[0] ?? "")) && !blocks.some((b) => b.label === "frontmatter")) {
+    failed = true;
+    errors.push({ message: "sfc astro: frontmatter fence opened but never closed; frontmatter not parsed" });
+  }
+
+  // Component (file-level) declaration, exported as the component itself.
+  const firstBlock = blocks[0];
+  const compStart = firstBlock !== undefined ? firstBlock.tagStart : 0;
+  const compEnd = firstBlock !== undefined ? firstBlock.tagEnd : Math.min(source.length, source.indexOf("\n") === -1 ? source.length : source.indexOf("\n"));
+  declarations.push({
+    name: sfcStem(path),
+    kind: "class",
+    exported: true,
+    visibility: null,
+    enclosingName: null,
+    signature: `<${grammar} component>`,
+    text: source.slice(compStart, Math.min(source.length, compStart + 200)),
+    range: rangeIn(compStart, compEnd),
+  });
+
+  // PascalCase template component usages (outside script/style/frontmatter spans).
+  const inMask = (index: number): boolean => maskSpans.some((s) => index >= s.start && index < s.end);
+  const tagRe = /<([A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*)/g;
+  for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
+    if (inMask(m.index)) continue;
+    if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+    const tag = m[1] as string;
+    calls.push({ kind: "call", calleeText: tag, calleeBaseName: tag.split(".")[0] ?? tag, calleePropertyName: null, text: m[0], enclosingName: null, range: rangeIn(m.index, m.index + m[0].length) });
+  }
+
+  const byStart = <T extends { readonly range: SyntaxRange }>(a: T, b: T): number => a.range.startUtf16 - b.range.startUtf16 || a.range.endUtf16 - b.range.endUtf16;
+  statements.sort(byStart); declarations.sort(byStart); calls.sort(byStart);
+  return {
+    path, grammar, language: grammar,
+    parseStatus: failed ? "parser-failure" : "ok",
+    provenance: "verified-syntax",
+    confidence: blocks.length > 0 || !failed ? "verified-syntax" : "none",
+    errors, truncated, limitReasons, source: baseSource,
+    statements, declarations, calls, topLevelKeys: [],
+  };
+}
+
+function extractCustomFileFacts(
+  source: string,
+  path: string,
+  grammar: string,
+  baseSource: MultilangSyntaxFileFacts["source"],
+): MultilangSyntaxFileFacts {
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const rangeIn = (s: number, e: number): SyntaxRange => rangeInSource(source, lineStarts, bytePrefix, s, e);
+  const statements: MultilangStatementFact[] = [];
+  const declarations: MultilangDeclaration[] = [];
+  const topLevelKeys: MultilangTopLevelKey[] = [];
+  const errors: SyntaxParseError[] = [];
+  const limitReasons: string[] = [`${grammar}: custom file-level extractor (bounded textual scan); no AST grammar is claimed and template/markup expressions are not evaluated`];
+  let truncated = false;
+  const noteTrunc = (reason: string): void => { truncated = true; if (!limitReasons.includes(reason)) limitReasons.push(reason); };
+  const pushDecl = (d: MultilangDeclaration): void => {
+    if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); return; }
+    declarations.push(d);
+  };
+  const pushStmt = (s: MultilangStatementFact): void => {
+    if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("statement facts truncated at cap"); return; }
+    statements.push(s);
+  };
+  const mkDecl = (name: string, kind: MultilangDeclarationKind, start: number, end: number, signature: string, exported: boolean): MultilangDeclaration => ({
+    name, kind, exported, visibility: null, enclosingName: null, signature: signature.slice(0, 240), text: source.slice(start, Math.min(end, start + MAX_TEXT_CHARS)), range: rangeIn(start, end),
+  });
+  const mkStmt = (kind: MultilangStatementKind, start: number, end: number, specifier: string | null): MultilangStatementFact => ({
+    kind, text: source.slice(start, Math.min(end, start + MAX_TEXT_CHARS)), range: rangeIn(start, end), specifier, bindings: [], declaredNames: [], isNamespace: false, isSideEffect: false, partial: specifier === null, targetKind: specifier !== null ? "file" : "unknown",
+  });
+
+  if (grammar === "xml") {
+    const tagRe = /<([A-Za-z_][\w:.-]*)((?:\s+[^<>]*?)?)(\/?)>/g;
+    for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
+      const el = m[1] as string;
+      const start = m.index;
+      const end = start + m[0].length;
+      const attrs = new Map<string, string>();
+      const attrRe = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      for (let a = attrRe.exec(m[2] ?? ""); a !== null; a = attrRe.exec(m[2] ?? "")) attrs.set(a[1] as string, a[2] ?? a[3] ?? "");
+      if (el === "include" || el.endsWith(":include")) {
+        pushStmt(mkStmt("include", start, end, attrs.get("refid") ?? attrs.get("href") ?? null));
+      }
+      const ns = attrs.get("namespace");
+      if (ns !== undefined) pushDecl(mkDecl(ns, "namespace", start, end, `<${el} namespace="${ns}">`, false));
+      for (const [attr, value] of attrs) {
+        if (attr === "xmlns") pushDecl(mkDecl("xmlns", "namespace", start, end, `<${el} xmlns="${value}">`, false));
+        else if (attr.startsWith("xmlns:")) pushDecl(mkDecl(attr.slice(6), "namespace", start, end, `<${el} ${attr}="${value}">`, false));
+      }
+      const id = attrs.get("id");
+      if (id !== undefined && id !== "") pushDecl(mkDecl(id, "variable", start, end, `<${el} id="${id}">`, true));
+      const nameAttr = attrs.get("name");
+      if (nameAttr !== undefined && nameAttr !== "" && (el === "property" || el === "entry" || el === "key")) pushDecl(mkDecl(nameAttr, "property", start, end, `<${el} name="${nameAttr}">`, true));
+    }
+    const lastOpen = source.lastIndexOf("<");
+    if (lastOpen > source.lastIndexOf(">")) {
+      errors.push({ message: `xml: unterminated tag at line ${rangeIn(lastOpen, lastOpen).startLine}; complete tags before it are retained`, range: rangeIn(lastOpen, source.length) });
+    }
+  } else if (grammar === "properties") {
+    const physical = source.split("\n");
+    let offset = 0;
+    for (let i = 0; i < physical.length; i++) {
+      const rawLine = physical[i] as string;
+      const lineStart = offset;
+      offset += rawLine.length + 1;
+      let logical = rawLine;
+      while (/\\$/.test(logical) && i + 1 < physical.length) {
+        logical = logical.slice(0, -1);
+        i += 1;
+        const next = physical[i] as string;
+        offset += next.length + 1;
+        logical += next.replace(/^\s+/, "");
+      }
+      const trimmed = logical.trim();
+      if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
+      let sep = -1;
+      for (let j = 0; j < logical.length; j++) {
+        const ch = logical[j] as string;
+        if (ch === "\\") { j++; continue; }
+        if (ch === "=" || ch === ":" || ch === " " || ch === "\t") { sep = j; break; }
+      }
+      const rawKey = sep === -1 ? logical : logical.slice(0, sep);
+      const rawValue = sep === -1 ? "" : logical.slice(sep).replace(/^[\s:=]+/, "");
+      const key = rawKey.trim().replace(/\\(.)/g, "$1");
+      if (key === "") continue;
+      const end = lineStart + rawLine.length;
+      pushDecl(mkDecl(key, "variable", lineStart, end, `${key}=${rawValue.trim().slice(0, 80)}`, true));
+      if (topLevelKeys.length < MULTILANG_MAX_FACTS_PER_KIND) topLevelKeys.push({ name: key, text: logical.trim(), valueKind: "string", range: rangeIn(lineStart, end) });
+      else noteTrunc("top-level key facts truncated at cap");
+    }
+  } else if (grammar === "liquid" || grammar === "twig") {
+    const tagRe = /\{%-?\s*([A-Za-z]+)\s*([^%]*?)-?%\}/g;
+    let tagCount = 0;
+    for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
+      tagCount++;
+      const tag = (m[1] as string).toLowerCase();
+      const args = (m[2] ?? "").trim();
+      const start = m.index;
+      const end = start + m[0].length;
+      const quoted = /"([^"]+)"|'([^']+)'/.exec(args);
+      const ident = /^([A-Za-z_][A-Za-z0-9_-]*)/.exec(args.replace(/^\(/, ""))?.[1];
+      const isInclude = grammar === "liquid" ? (tag === "include" || tag === "render") : (tag === "extends" || tag === "include" || tag === "use" || tag === "embed");
+      if (isInclude) pushStmt(mkStmt("include", start, end, quoted?.[1] ?? quoted?.[2] ?? null));
+      else if (tag === "import") pushStmt(mkStmt("import", start, end, quoted?.[1] ?? quoted?.[2] ?? null));
+      else if (tag === "assign" || tag === "capture" || tag === "set") {
+        if (ident !== undefined) pushDecl(mkDecl(ident, "variable", start, end, m[0].slice(0, 240), false));
+      } else if (tag === "block") {
+        if (ident !== undefined) pushDecl(mkDecl(ident, "module", start, end, m[0].slice(0, 240), false));
+      } else if (tag === "macro") {
+        const name = /^([A-Za-z_][A-Za-z0-9_-]*)\s*\(/.exec(args)?.[1] ?? ident;
+        if (name !== undefined) pushDecl(mkDecl(name, "function", start, end, m[0].slice(0, 240), false));
+      }
+    }
+    const occurrences = source.split("{%").length - 1;
+    if (occurrences > tagCount) {
+      errors.push({ message: `${grammar}: ${String(occurrences - tagCount)} unclosed {% tag(s); complete tags are retained` });
+      limitReasons.push(`${grammar}: unclosed tag(s) present; facts from complete tags retained, file status is parser-failure`);
+    }
+  }
+
+  const byStart = <T extends { readonly range: SyntaxRange }>(a: T, b: T): number => a.range.startUtf16 - b.range.startUtf16 || a.range.endUtf16 - b.range.endUtf16;
+  statements.sort(byStart); declarations.sort(byStart); topLevelKeys.sort(byStart);
+  const failed = errors.length > 0;
+  return {
+    path, grammar, language: grammar,
+    parseStatus: failed ? "parser-failure" : "ok",
+    provenance: "verified-syntax",
+    confidence: failed && declarations.length === 0 && statements.length === 0 ? "none" : "verified-syntax",
+    errors, truncated, limitReasons, source: baseSource,
+    statements, declarations, calls: [], topLevelKeys,
+  };
+}
+
 /**
  * Extracts multi-language syntax facts from one already-read source with a supplied
  * backend (sync; the caller gates `ensureLanguage` — see the FromFile variant). Never
@@ -539,6 +893,13 @@ export function extractMultilangSyntaxFactsFromSource(
       true,
       [`source byte length ${byteLength} > cap ${maxSourceBytes}`],
     );
+  }
+
+  if (MULTILANG_SFC_GRAMMARS.has(grammar)) {
+    return extractSfcFacts(source, input.path, grammar, input.backend, baseSource);
+  }
+  if (MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar)) {
+    return extractCustomFileFacts(source, input.path, grammar, baseSource);
   }
 
   let root: MultilangAstNodeLike;
@@ -2377,32 +2738,36 @@ export async function extractMultilangSyntaxFactsFromFile(
     );
   }
 
-  const loadBackend = options.loadBackend ?? loadDefaultMultilangBackend;
-  let backend: MultilangAstBackend | null;
-  try {
-    backend = await loadBackend();
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return emptyFacts("grammar-unavailable", [
-      { message: `grammar-unavailable: backend loader failed: ${detail}` },
-    ]);
-  }
-  if (backend === null) {
-    return emptyFacts("grammar-unavailable", [
-      { message: "grammar-unavailable: optional @ast-grep/napi backend could not be loaded" },
-    ]);
-  }
-  if (backend.ensureLanguage !== undefined) {
-    let available = false;
+  const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar);
+  let backend: MultilangAstBackend | null = null;
+  if (!isCustom) {
+    const loadBackend = options.loadBackend ?? loadDefaultMultilangBackend;
     try {
-      available = await backend.ensureLanguage(grammar);
-    } catch {
-      available = false;
-    }
-    if (!available) {
+      backend = await loadBackend();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       return emptyFacts("grammar-unavailable", [
-        { message: `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend` },
+        { message: `grammar-unavailable: backend loader failed: ${detail}` },
       ]);
+    }
+    if (backend === null) {
+      return emptyFacts("grammar-unavailable", [
+        { message: "grammar-unavailable: optional @ast-grep/napi backend could not be loaded" },
+      ]);
+    }
+    if (backend.ensureLanguage !== undefined) {
+      let available = false;
+      try {
+        // SFC grammars have no package of their own: probe the delegated TS grammar.
+        available = await backend.ensureLanguage(MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar);
+      } catch {
+        available = false;
+      }
+      if (!available) {
+        return emptyFacts("grammar-unavailable", [
+          { message: `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend` },
+        ]);
+      }
     }
   }
 
@@ -2413,5 +2778,13 @@ export async function extractMultilangSyntaxFactsFromFile(
     const detail = error instanceof Error ? error.message : String(error);
     return emptyFacts("read-failure", [{ message: `read-failure: could not read "${path}": ${detail}` }]);
   }
-  return extractMultilangSyntaxFactsFromSource(source, { path, backend, grammar, maxSourceBytes });
+  return extractMultilangSyntaxFactsFromSource(source, {
+    path,
+    backend: backend ?? {
+      parse: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
+      pattern: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
+    },
+    grammar,
+    maxSourceBytes,
+  });
 }
