@@ -104,8 +104,11 @@ Code Graph / Evidence (CIE)                 Knowledge Base + Project/Change Cont
 
 **Naming/positioning:** package/branch remains `pi-code-intelligence`; **CIE = Code Intelligence
 Engine / native Code Graph-evidence provider**; the broader architecture is the **Context Engine**
-above it. `search` remains the single model-facing evidence tool; planner/verification/knowledge
-are internal providers/operations, not new tool names unless benchmark proves otherwise.
+above it. `search` remains the single model-facing evidence tool: same-anchor multi-intent asks
+stay in one `search` query and distinct anchors use parallel independent `search` calls
+in one turn (Codemode batching too), with no separate batch companion tool;
+planner/verification/knowledge are internal providers/operations, not new tool names
+unless benchmark proves otherwise.
 
 ### Pillar design details
 

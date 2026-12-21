@@ -370,59 +370,24 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0);
   });
 
-  test("search_many registers once beside search with codemode exposure when the host reports exposure", async () => {
+  test("the removed Codemode batch companion is never registered, and search still registers and answers", async () => {
     const { host, ctx } = await harness(true);
     (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
       { name: "search", exposure: "direct" },
     ];
+    const removedName = ["search", "many"].join("_");
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    const many = tools(host).filter((candidate) => candidate.name === "search_many");
-    assert.equal(many.length, 1);
-    assert.equal((many[0] as unknown as { exposure?: string }).exposure, "codemode");
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 1, "registered once");
-  });
-
-  test("search_many is not registered when search is absent from the host active tools", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
-      { name: "search", exposure: "direct" },
-    ];
-    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "never advertised when direct search is not active");
-  });
-
-  test("search_many withdraws to hidden when search leaves the active set on reload and returns when it comes back", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
-      { name: "search", exposure: "direct" },
-    ];
-    let active = ["read", "search", "codemode"];
-    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => active;
-    const exposures = () =>
-      tools(host)
-        .filter((candidate) => candidate.name === "search_many")
-        .map((candidate) => (candidate as unknown as { exposure?: string }).exposure);
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    assert.deepEqual(exposures(), ["codemode"]);
-    active = ["read", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(exposures().at(-1), "hidden", "withdrawn by re-registering hidden (tools cannot unregister)");
-    active = ["read", "search", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(exposures().at(-1), "codemode", "re-registering the codemode definition re-enables it");
-  });
-
-  test("search_many fails closed when the host inventory carries no exposure field", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [{ name: "search" }];
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === removedName).length, 0, "the batch companion no longer exists");
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "direct search still registers");
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "no direct declaration on an exposure-blind host");
+    const search = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(search);
+    const outcome = await search.execute("call-removed-batch", { query: '"BETA_MARKER"' }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], undefined, JSON.stringify(outcome));
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === removedName).length, 0, "still absent after a reload");
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "search registered once");
   });
 
   test("rewrite is registered by default, once, with no configuration and no project trust", async () => {

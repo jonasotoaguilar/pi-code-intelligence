@@ -319,8 +319,9 @@ Pi sessions / tools (search, read, edit, bash hooks)
   framework until measured (prior workflow experiments hurt cost/correctness).
 - **Optional tools/background:** an internal background worker is preferable to a separate
   user-visible tool. If exposed, status/diagnostics belong in existing doctor/coverage instead of
-  new discovery tools. Batching (`search_many`) stays Codemode-only until a direct need is measured;
-  first-class parallel independent calls in one turn + honest coverage should reduce loops.
+  new discovery tools. Batching is parallel independent `search` calls in one turn (Codemode batching too) plus
+  same-anchor multi-intent in one query; the former Codemode-only batch companion was removed
+  as redundant, and honest coverage should reduce loops.
 - **No shell for discovery:** indexing/query paths use AST/resolvers/SQLite/ripgrep API, not Bash;
   arbitrary command execution (tests/builds/scripts/git) remains Bash.
 

@@ -101,19 +101,23 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Prefer search first for discovery: ask the whole question, or exact term/file/path/glob/bare identifier. " +
-  "Bash stays for builds, tests, git, scripts and running programs. Query shape routes automatically: " +
+  "Start from the task: name the evidence it needs, then pick the best search call/sequence (explain/flow: definition+chain; bugfix/debug: failing path, callers, tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text, paths, counts). " +
+  "Bash stays for builds, tests, git, scripts, running. Query shape routes automatically; ask the whole question: " +
   'search({query:"application/json"}) literal; ' +
   'search({query:"src/**/*.ts"}) lists files; ' +
   'search({query:"refreshSession"}) its definition; ' +
   'search({query:"who calls refreshSession?"}) verified callers; ' +
   'search({query:"which tests cover refreshSession?"}) test candidates (static, not proof of coverage). ' +
-  "Quotes mean literal. Structurally: who calls/imports X? (direct vs via re-export; callers direct edges only, closure a named gap), what breaks if I change X?, how does X reach Y?, related context?. " +
-  "One query can ask several evidence types about the same anchor (tests/callers/impact/flow/related): one bounded grouped answer, per-type coverage; do not split same-anchor asks. Split when anchors differ/next query guided/budget truncates; independent anchors: parallel calls. " +
-  "context: bounded excerpts around matches/references (text; structural non-primary). Text controls select text (path-honoured options keep path route); limit/offset paginate any route (total/nextOffset). " +
-  "Stop: complete-within-scope, no limits/unresolved = stop. Partial: obey named limit once (narrow/offset), never re-grep/repeat loops; query gaps first. Empty/partial: no match in scope/coverage, not proof of absence; verified\u003e textual fallback (labelled). " +
-  "Bash bridges: grep -rn --include/--exclude X -> search({query:\"X\",regex:false,include:[...],exclude:[...],context:2}); grep -rl -> output_mode:\"files_with_matches\"; grep -c -> output_mode:\"count\"; grep -n -> output_mode:\"content\"; grep -C/-A/-B -> context; grep -E -> regex:true, -i -> ignoreCase:true. Pipelines (grep|grep -v|cut|sort|head), per-package loops -> one scoped query (include/exclude/limit/offset/output_mode), never a per-package loop; multi-anchor: one regex/combined query or parallel calls. find/ls/git ls-files -> path/glob or files_with_matches; sed -n/cat -> read outline:true/reads. " +
-  "scope: in-workspace limit (search({query:\"refreshSession\",scope:\"src\"})); workdir: other workspace/worktree (search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})). read outline:true/reads (authoritative) only for undisplayed lines. Fallback says so.";
+  "Quotes mean literal. Structurally: who calls/imports X? (direct vs via re-export; callers direct edges only), what breaks if I change X?, how does X reach Y?, related context?. " +
+  "Same anchor, several evidence types: ask them together in ONE search query \u2014 " +
+  'search({query:"who calls X, which tests cover X, what breaks if I change X, and related context?"})' +
+  " \u2014 callers+importers+tests+impact+related/flow, one bounded grouped answer (per-type coverage); never split into per-attribute Bash loops. " +
+  "Distinct anchors: parallel independent search calls in one turn (Codemode batching too) — not one huge ambiguous query or per-package loops; split when anchors differ, results guide the next query, or budget truncates. " +
+  "Bash-to-search bridges: grep -rn --include/--exclude X -> search({query:\"X\",regex:false,include:[...],exclude:[...],context:2}); grep -rl -> output_mode:\"files_with_matches\"; grep -c -> output_mode:\"count\"; grep -n -> output_mode:\"content\"; grep -C/-A/-B -> context; grep -E -> regex:true, -i -> ignoreCase:true; head/paging -> limit/offset. Pipelines (grep -v|cut|sort|head) and per-package loops -> one scoped search with filters, never a per-package loop. find/ls/git ls-files -> path/glob/files_with_matches; sed -n/cat -> read outline:true/reads only for missing bodies. " +
+  "Why better: verified workspace-relative refs/hashes, scope/symlink safety, structured statements/origins, compact coverage-honest output, no shell noise. " +
+  "context 0..5: bounded excerpt lines at text matches/structural references. output_mode/include/exclude/limit/offset shape sets/pagination on any route (total/nextOffset); text controls select text, path-honoured options keep the path route; output_mode conflicts (context>0 needs content) are named errors. " +
+  "Stop: complete-within-scope with no limits/unresolved = stop. Partial: obey the named limit once (narrow scope/include/exclude, offset by total/nextOffset), query gaps first, never re-grep/repeat loops. Empty/partial is not proof of absence; direct vs via-re-export callers carry labels/limits, tests are static candidates, verified > labelled textual-candidate. " +
+  "scope: in-workspace limit (search({query:\"refreshSession\",scope:\"src\"})); workdir: other workspace/worktree (search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})). read outline:true/reads only for undisplayed lines; fallback says so.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -121,7 +125,7 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Literal (quoted), path/glob, identifier/relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession", "who calls refreshSession?".',
+        'Evidence for the task: literal (quoted), path/glob, identifier, or whole question, e.g. "who calls X, which tests cover X, what breaks if I change X?".',
     }),
     scope: Type.Optional(
       Type.String({
@@ -142,12 +146,12 @@ export const SearchInputSchema = Type.Object(
     regex: Type.Optional(
       Type.Boolean({
         description:
-          "Text: regex (grep -E; default literal).",
+          "Text evidence: regex (grep -E; default literal).",
       }),
     ),
     ignoreCase: Type.Optional(
       Type.Boolean({
-        description: "Text: case-insensitive (grep -i; default sensitive).",
+        description: "Text evidence: case-insensitive (grep -i; default sensitive).",
       }),
     ),
     context: Type.Optional(
@@ -155,7 +159,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 5,
         description:
-          "Text lines (grep -C/-A/-B) / excerpts at matches/references incl. structural non-primary; 0-5, default 0.",
+          "0-5 bounded excerpt lines at text matches/structural references (grep -C/-A/-B; default 0).",
       }),
     ),
     limit: Type.Optional(
@@ -231,7 +235,7 @@ function granularityPatternError(field: "include" | "exclude", pattern: unknown)
 
 /**
  * Validates the granularity fields of a raw input (schema-validated calls pass trivially; direct
- * `execute` callers and `search_many`'s manual validation share this one rule set). Returns one
+ * `execute` callers share this one rule set). Returns one
  * named error, or `undefined` when every present field is valid.
  */
 export function validateSearchGranularity(input: Readonly<Record<string, unknown>>): string | undefined {
@@ -399,12 +403,12 @@ export interface SearchToolDetails {
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
 export const SEARCH_PROMPT_SNIPPET =
-  "Search with search: text, paths, definitions, callers, impact, combined tests+callers";
+  "Search with search: task evidence \u2014 definitions, callers, tests, impact, paths";
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first: whole question, bare literal/path/glob/identifier; combine tests/callers/impact/flow/related per anchor. Bridges: grep -rn --include/--exclude -> include/exclude+context:2; grep -rl/-c/-n -> files_with_matches/count/content; grep -E/-i -> regex/ignoreCase; find/ls/git ls-files -> path/glob; sed -n/cat -> read outline:true/reads. Pipelines/per-package loops -> one scoped query, never a loop. Bash stays for builds, tests, git, scripts, running programs.",
-  "After search, read only bodies/ranges it did not show (outline:true/reads); shown-in-full lines count as read. Text controls select text (context also expands structural excerpts; path-honoured options keep the path route); limit/offset paginate by total/nextOffset. complete-within-scope, no limits/unresolved = stop; partial: obey named limit once (narrow/offset), never re-grep/repeat loops; query gaps first. Empty/partial is not proof of absence.",
+  "Think task-first, then search: explain/bugfix/refactor/implement/review/tests/docs need named evidence (definition, callers/importers, re-export origin, tests, impact, related, statements, paths/counts); same-anchor evidence together in ONE query, distinct anchors as parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
+  "Bridge Bash to search: grep -rn/-E/-i/-C/-A/-B/-rl/-c/-n -> query+regex/ignoreCase/context/output_mode; --include/--exclude -> include/exclude; head/paging -> limit/offset (total/nextOffset); find/ls/git ls-files -> path/glob; sed/cat/pipelines/per-package loops -> one scoped search, or read outline:true/reads only for missing bodies, never loops; path-honoured options keep the path route. Stop on complete-within-scope, no limits/unresolved; partial: obey named limit once (narrow/offset), query gaps first, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges search did not show (shown-in-full counts as read).",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -464,7 +468,7 @@ function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
   };
 }
 
-/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. Shared with `search_many`, which takes the same one snapshot for its whole batch. */
+/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. */
 export function resolveSearchPlan(deps: SearchToolDeps): ExplorePlan {
   const decide = deps.authorization;
   if (decide !== undefined) {
@@ -511,7 +515,7 @@ function isPathLikeOrGlob(value: string): boolean {
   return GLOB_CHARS.test(value) && !/\s/.test(value);
 }
 
-/** The route a query's shape selects. Shared with `search_many` so both tools route identically. */
+/** The route a query's shape selects. */
 export function resolveAutoMode(query: string): ConcreteSearchMode {
   const intent = resolveIntent(query);
   // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
@@ -554,7 +558,7 @@ export function resolveAutoMode(query: string): ConcreteSearchMode {
   return "question";
 }
 
-/** True when the value carries a glob metacharacter. Shared with `search_many`. */
+/** True when the value carries a glob metacharacter. */
 export function hasGlobChars(value: string): boolean {
   return GLOB_CHARS.test(value);
 }
@@ -563,8 +567,7 @@ export function hasGlobChars(value: string): boolean {
  * The literal term a text query searches for: matching surrounding single, double or backtick
  * quotes are stripped from a trimmed copy used only for detection; never trim an unquoted input,
  * whose surrounding spaces are part of the term. An empty inner (e.g. `""`) keeps the original
- * value, so it searches the raw two-character literal instead of matching every line. Shared
- * with `search_many` so both tools search the same literal the direct tool would.
+ * value, so it searches the raw two-character literal instead of matching every line.
  */
 export function literalSearchTerm(value: string): string {
   const trimmed = value.trim();
@@ -584,7 +587,6 @@ export function literalSearchTerm(value: string): string {
  * Validates a path/glob query against the authorized read roots before anything is listed: no
  * `..` segment, no absolute escape, and a glob's literal directory prefix must itself resolve
  * inside the workspace, so a symlinked segment cannot smuggle the search outside the scope.
- * Shared with `search_many`, which lists through its own bounded walk instead of host text.
  */
 export async function validateSearchPathQuery(
   authorizedScope: AuthorizedScope,
@@ -615,7 +617,7 @@ export async function validateSearchPathQuery(
   return { pattern: query };
 }
 
-/** The query text each structural mode sends through the explore intent resolver. Shared with `search_many`. */
+/** The query text each structural mode sends through the explore intent resolver.. */
 export function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
     case "question":
@@ -716,7 +718,7 @@ function fallbackAnchorFor(value: string): string | undefined {
   return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
 }
 
-/** True when the structural provider was not composed or could not answer this call. Shared with `search_many`. */
+/** True when the structural provider was not composed or could not answer this call.. */
 export function structuralUnavailable(result: ExploreResult): boolean {
   const report = result.coverage.providers.find((provider) => provider.role === "structural");
   if (report === undefined) {
@@ -1176,8 +1178,8 @@ export function createSearchTool(
     };
 
     /**
-     * The granularity text route: the composed textual provider (the same one `search_many`
-     * uses) answers with typed evidence — host grep display text is never parsed. Regex,
+     * The granularity text route: the composed textual provider answers with typed
+     * evidence — host grep display text is never parsed. Regex,
      * case and the match bound go to the provider natively; include/exclude filter its
      * verified hits by workspace-relative path; context lines are read back through the
      * scope guard. A missing/unavailable provider is a named error, never empty proof;

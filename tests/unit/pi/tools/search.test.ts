@@ -230,14 +230,15 @@ describe("search tool surface", () => {
     assert.match(description, /quotes/i, "exact word text is quoted");
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
     assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
-    assert.equal(description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
+    assert.match(description, /start from the task/i, "the description teaches task-first evidence planning");
+    assert.match(description, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor evidence is asked together in one query");
+    assert.match(description, /parallel independent search calls/, "distinct anchors use parallel independent search calls");
 
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /\bsearch\b/);
     assert.equal(snippet.includes("\n"), false, "one line");
     assert.ok(Buffer.byteLength(snippet, "utf8") <= 160, "snippet within budget");
     const guidelines = tool.promptGuidelines ?? [];
-    assert.equal((snippet + guidelines.join("\n")).includes("search_many"), false, "no direct prompt surface names the Codemode-only tool");
     assert.ok(guidelines.length >= 1 && guidelines.length <= 3, "at most three guidelines");
     for (const guideline of guidelines) {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
@@ -254,12 +255,12 @@ describe("search tool surface", () => {
     const parameterBytes = Object.values(properties)
       .map((property) => property.description ?? "")
       .join("\n");
-    assert.ok(bytes(description) <= 2400, `description is ${String(bytes(description))} bytes`);
-    assert.ok(bytes(guidelines.join("\n")) <= 1000, "guidelines within budget");
+    assert.ok(bytes(description) <= 3200, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 1200, "guidelines within budget");
     assert.ok(bytes(parameterBytes) <= 1200, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
-    assert.ok(total <= 4200, `total model-facing text is ${String(total)} bytes`);
+    assert.ok(total <= 5200, `total model-facing text is ${String(total)} bytes`);
   });
 });
 
@@ -424,37 +425,50 @@ describe("search tool routing", () => {
 
   test("the description advertises combined asks within the exact prompt budget", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
-    assert.match(tool.description, /several evidence types about the same anchor/);
+    assert.match(tool.description, /same anchor/i);
+    assert.match(tool.description, /ONE search query/);
     assert.match(tool.description, /per-type coverage/);
-    assert.match(tool.description, /Split when anchors differ/);
+    assert.match(tool.description, /anchors differ/);
     assert.match(tool.description, /direct edges only/);
     assert.equal(tool.description.includes("One call answers one question"), false);
-    assert.equal(tool.description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
     assert.equal(
       tool.description.includes('search({query:"which tests and calls cover refreshSession?"})'),
       false,
       "the contract's combined example is illustrative, not quoted from the description",
     );
     const snippet = tool.promptSnippet ?? "";
-    assert.match(snippet, /combined tests\+callers/);
-    assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests\/callers\/impact\/flow\/related per anchor/);
+    assert.match(snippet, /task evidence/);
+    assert.match((tool.promptGuidelines ?? []).join("\n"), /same-anchor/);
     const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after teaching the Bash-to-search map: description 2299 + snippet 85 + guidelines 925 + parameters 868 = 4177 <= 4200 (description/guidelines/total caps raised 1900->2400, 512->1000, 3600->4200 for the bridge map and stop rule; snippet/parameter caps unchanged at 160/1200).
-    assert.equal(bytes(tool.description), 2299);
-    assert.equal(bytes(snippet), 85);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 925);
-    assert.equal(bytes(parameterBytes), 868);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 4177);
+    // Exact arithmetic after the task-first rewrite: description 3101 + snippet 80 + guidelines 1047 + parameters 874 = 5102 <= 5200 (description/guidelines/total caps raised 2400->3200, 1000->1200, 4200->5200 solely to teach task-first evidence planning, same-anchor combined asks, distinct-anchor parallel calls and why search beats Bash loops; snippet/parameter caps unchanged at 160/1200).
+    assert.equal(bytes(tool.description), 3101);
+    assert.equal(bytes(snippet), 80);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 1047);
+    assert.equal(bytes(parameterBytes), 874);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 5102);
   });
 
   test("description and guidelines teach the Bash-to-search map, structural intents and stop rule", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const description = tool.description;
     const guidelines = (tool.promptGuidelines ?? []).join("\n");
+    // Task-first framing: name the needed evidence before choosing the call.
+    assert.match(description, /start from the task/i, "teaching starts from the task");
+    assert.match(description, /explain\/flow/, "explain/flow evidence is named");
+    assert.match(description, /bugfix\/debug/, "bugfix/debug evidence is named");
+    assert.match(description, /refactor\/impact/, "refactor/impact evidence is named");
+    assert.match(description, /implement/, "implement-feature evidence is named");
+    assert.match(description, /review/, "review evidence is named");
+    assert.match(description, /re-export origin/, "re-export origin evidence is named");
+    assert.match(description, /Why better/, "the description says why search beats the Bash loop");
+    assert.match(description, /symlink/, "scope/symlink safety is a stated reason");
+    assert.match(description, /Codemode/, "distinct anchors may batch through Codemode");
+    assert.match(description, /0\.\.5/, "context range 0..5 is taught");
+    assert.match(description, /textual-candidate/, "textual-candidate fallback is labelled");
     // Bash stays for execution; search owns source discovery.
     assert.match(description, /Bash stays for builds, tests, git/, "bash is reserved for builds/tests/git/scripts/running");
     assert.match(description, /running/, "running programs stay on bash");
@@ -493,8 +507,6 @@ describe("search tool routing", () => {
     assert.match(guidelines, /complete-within-scope/, "guidelines carry the stop rule");
     assert.match(guidelines, /nextOffset/, "guidelines teach offset by total/nextOffset");
     assert.match(guidelines, /builds, tests, git/, "guidelines reserve bash for execution");
-    assert.equal(description.includes("search_many"), false, "no codemode-only tool is advertised");
-    assert.equal(guidelines.includes("search_many"), false, "guidelines never name the batch tool");
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {

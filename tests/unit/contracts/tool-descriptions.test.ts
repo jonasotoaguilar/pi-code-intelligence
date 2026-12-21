@@ -107,7 +107,7 @@ describe("the loadout description text", () => {
 
   test("T2 examples live in tool-owned surfaces, never in the loadout seam", () => {
     const lines = Object.values(LOADOUT_DESCRIPTION_LINES).join("\n");
-    for (const marker of ["search_many", "tail-outline", "outline:true", "planRef", "{oldText", "which tests cover"]) {
+    for (const marker of ["tail-outline", "outline:true", "planRef", "{oldText", "which tests cover"]) {
       assert.equal(lines.includes(marker), false, `the loadout seam names no T2 example: ${marker}`);
     }
     const added = Object.values(LOADOUT_DESCRIPTION_LINES).reduce(
@@ -134,12 +134,12 @@ describe("the search multi-intent contract text", () => {
     for (const text of [
       'search({query:"which tests and calls cover refreshSession?"})',
       "[search: mode=tests intents=tests+callers]",
-      "Search with search: text, paths, definitions, callers, impact, combined tests+callers",
-      "description 2299 (cap 2400)",
-      "snippet 85 (cap 160)",
-      "guidelines joined by a newline 925 (cap 1000)",
-      "parameter descriptions joined by a newline 868 (cap 1200)",
-      "total 4177 (cap 4200",
+      "Search with search: task evidence",
+      "description 3101 (cap 3200)",
+      "snippet 80 (cap 160)",
+      "guidelines joined by a newline 1047 (cap 1200)",
+      "parameter descriptions joined by a newline 874 (cap 1200)",
+      "total 5102 (cap 5200",
       "direct edges only",
       "requested <intents> evidence unresolved",
       "the multi-intent example below illustrates the form; it is not part of the description text",

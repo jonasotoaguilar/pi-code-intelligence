@@ -31,7 +31,7 @@ Why:
    “which tests cover X?”, “what breaks if I change X?”, or uses `output_mode`/scope/include/
    exclude/context/limit/offset. Split tools would fragment these related facts and multiply
    prompts, not solve origin/statement completeness.
-4. **Keep optional surfaces optional.** `search_many` stays Codemode-only/gated; `explore`/
+4. **Keep optional surfaces optional.** batching is parallel independent `search` calls in one turn (Codemode too) and same-anchor multi-intent in one query — the former Codemode-only batch companion was removed as redundant; `explore`/
    `recall` remain optional; CIE background indexing/status is internal (surfaced via existing
    coverage/status/doctor), not a new tool. No rename/`command` enum promotion without a measured
    benchmark win.
@@ -40,7 +40,7 @@ Why:
 
 Only if a repeated, distinct job cannot be expressed by `search` auto-routing/options and a
 benchmark arm demonstrates selection/accuracy/token benefit without cost regression. Candidate
-experiments only (not shipped): direct `search_many`/batch, a structured evidence operation for
+experiments only (not shipped): a structured evidence operation for
 subagents/Codemode tools, or a separate symbol-graph tool if query ambiguity cannot be resolved
 by intents. Keep them benchmark-only first; do not pre-emptively add names.
 
