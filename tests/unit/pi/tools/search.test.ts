@@ -442,12 +442,12 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after T3 precedence wording: description 1818 + snippet 108 + guidelines 483 + parameters 1186 = 3595 <= 3600 (caps unchanged).
-    assert.equal(bytes(tool.description), 1818);
+    // Exact arithmetic after the dual-purpose context wording: description 1799 + snippet 108 + guidelines 504 + parameters 1173 = 3584 <= 3600 (caps unchanged).
+    assert.equal(bytes(tool.description), 1799);
     assert.equal(bytes(snippet), 108);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 483);
-    assert.equal(bytes(parameterBytes), 1186);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3595);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 504);
+    assert.equal(bytes(parameterBytes), 1173);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3584);
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
@@ -1182,7 +1182,10 @@ describe("search granularity options (T1 S1-S4)", () => {
 
   test("T3: explicit text controls on a structural-looking query select the text route (observed RED calls)", async () => {
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
-    const structural = fakeStructural({ search: () => { assert.fail("text precedence must not reach structural"); } });
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
     const tool = createSearchTool(deps({ structural, textual: createRipgrepProvider() as never })) as unknown as Registered;
     const regex = await tool.execute("t3-1", { query: "refreshSession", regex: true, scope: "src" }, undefined, undefined, toolContext(fixture.root));
     assert.equal(regex["isError"], undefined, textOf(regex));
@@ -1192,9 +1195,10 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.doesNotMatch(textOf(regex), /^session\.ts:/m, "scoped paths are not stripped to package-relative");
     const ctx = await tool.execute("t3-2", { query: "refreshSession", context: 1, scope: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
     assert.equal(ctx["isError"], undefined, textOf(ctx));
-    assert.equal((ctx["details"] as Details).mode, "text");
-    assert.match(textOf(ctx), /src\/session\.ts:\d+:.*refreshSession/);
-    assert.match(textOf(ctx), /src\/session\.ts-\d+- /, "context lines are shown in content mode");
+    assert.equal((ctx["details"] as Details).mode, "symbol", "context alone keeps the auto structural route for a bare symbol");
+    assert.match(textOf(ctx), /Primary implementation: src\/session\.ts:10-12/, "structural evidence, not a text hit list");
+    assert.match(textOf(ctx), /  10 \| export function refreshSession/, "the primary snippet keeps its bounded gutter");
+    assert.doesNotMatch(textOf(ctx), /^src\/session\.ts:\d+:.*refreshSession/m, "not the text-route line format");
     const files = await tool.execute("t3-3", { query: "refreshSession", output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
     assert.equal(files["isError"], undefined, textOf(files));
     assert.equal((files["details"] as Details).mode, "text");
@@ -1202,7 +1206,12 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.doesNotMatch(textOf(files), /^session\.ts$/m);
     const question = await tool.execute("t3-4", { query: "who calls refreshSession?", context: 1 }, undefined, undefined, toolContext(fixture.root));
     assert.equal(question["isError"], undefined, textOf(question));
-    assert.equal((question["details"] as Details).mode, "text", "a question with a text control searches the text");
+    assert.equal((question["details"] as Details).mode, "callers", "context alone keeps the structural callers route");
+    assert.match(textOf(question), /Caller: src\/middleware\.ts:3-5/, "verified caller evidence");
+    assert.match(textOf(question), /  4 \|   return refreshSession\(state\);/, "the caller excerpt shows the call line with its gutter");
+    const callerItem = (question["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(callerItem?.snippetStartLine, 2, "excerpt starts one context line before the caller range");
+    assert.match(callerItem?.snippet ?? "", /return refreshSession\(state\)/);
     const pathLike = await tool.execute("t3-5", { query: "src/**/*.ts", ignoreCase: true }, undefined, undefined, toolContext(fixture.root));
     assert.equal(pathLike["isError"], undefined, textOf(pathLike));
     assert.equal((pathLike["details"] as Details).mode, "text", "a text-only option on a path-like query routes text, not a refusal");
@@ -1210,7 +1219,58 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.equal(included["isError"], undefined, textOf(included));
     assert.equal((included["details"] as Details).mode, "text");
     assert.match(textOf(included), /src\/session\.ts:/);
-    assert.equal(structural.searches.length, 0);
+    const pathCtx = await tool.execute("t3-7b", { query: "src/**/*.ts", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(pathCtx["isError"], undefined, textOf(pathCtx));
+    assert.equal((pathCtx["details"] as Details).mode, "text", "a path-like query with context still routes text as before");
+    assert.ok(structural.searches.length > 0, "context on structural queries reaches the structural provider; the text controls above did not need it");
+  });
+
+  test("context alone expands structural excerpts; omitted and context:0 stay byte-identical", async () => {
+    const testHash = await fixture.hash("tests/session.test.ts");
+    const testRelation: Evidence = {
+      id: "codegraph:callers:tests/session.test.ts:testRefresh",
+      kind: "relation",
+      provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+      confidence: "inferred",
+      freshness: "current",
+      refs: [refTo(workspaceId(), testHash, "tests/session.test.ts", 3, 5, "testRefresh")],
+      relation: "calls",
+      from: "testRefresh",
+      to: "refreshSession",
+    };
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller(), testRelation] : []),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const omitted = await tool.execute("ctx-0", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root));
+    const zero = await tool.execute("ctx-0z", { query: "who calls refreshSession?", context: 0 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(zero), textOf(omitted), "context:0 is byte-identical to omitting context");
+    const omittedCaller = (omitted["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(omittedCaller?.snippet, undefined, "omitted context keeps location-only caller items");
+    const widened = await tool.execute("ctx-2", { query: "who calls refreshSession?", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((widened["details"] as Details).mode, "callers");
+    const caller = (widened["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(caller, textOf(widened));
+    assert.equal(caller.snippetStartLine, 1, "3-2 clamped at the file start");
+    const excerptLines = (caller.snippet ?? "").replace(/\n$/, "").split("\n");
+    assert.equal(excerptLines.length, 5, "range 3-5 expanded by 2 and clamped at EOF (file has 5 lines)");
+    assert.match(textOf(widened), /  1 \| import \{ refreshSession, type SessionState \} from "\.\/session\.ts";/);
+    assert.match(textOf(widened), /  5 \| \}/);
+    const primary = (widened["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "primary");
+    assert.equal(primary?.snippetStartLine, undefined, "primary snippets keep their shipped start line");
+    assert.match(primary?.snippet ?? "", /^export function refreshSession/);
+    const tests = await tool.execute("ctx-tests", { query: "which tests cover refreshSession?", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((tests["details"] as Details).mode, "tests");
+    const testItem = (tests["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "test");
+    assert.ok(testItem, textOf(tests));
+    assert.equal(testItem.snippetStartLine, 1);
+    assert.match(textOf(tests), /  4 \|   refreshSession\(\{ id: "a", expiresAt: 0 \}\);/, "the test-candidate excerpt shows the calling line");
+    const scoped = await tool.execute("ctx-scope", { query: "refreshSession", context: 2, scope: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((scoped["details"] as Details).mode, "symbol");
+    assert.doesNotMatch(textOf(scoped), /Caller:|Test candidate:/, "no out-of-scope items are shown");
+    assert.doesNotMatch(textOf(scoped), /return refreshSession\(state\)/, "excerpts never escape the authorized scope (the out-of-scope paths may be named unresolved)");
+    assert.match(textOf(scoped), /outside-scope/, "the scope exclusion is stated, not hidden");
   });
 
   test("T3: limit/offset alone keep the structural route and paginate it deterministically", async () => {

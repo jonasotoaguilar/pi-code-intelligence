@@ -111,6 +111,12 @@ export interface ExploreRequest {
    * unresolved instead of the answer claiming completeness.
    */
   readonly requestedEvidence?: readonly EvidenceIntent[];
+  /**
+   * Surrounding source lines to include with non-primary items (the `search` tool's
+   * dual-purpose `context`, 0–5). Absent or 0 is the shipped shaping: only primary items
+   * carry snippets. Values are clamped to 0–5 here so direct callers cannot widen the bound.
+   */
+  readonly context?: number;
   readonly ctx: RequestContext;
 }
 
@@ -1112,6 +1118,9 @@ export async function retrieveExploration(
     let estimated = 0;
     let shown = 0;
     let snippets = 0;
+    // Dual-purpose `context` (search): surrounding lines for non-primary items only. Absent/0
+    // keeps the shipped shaping byte-for-byte; primary snippets below are untouched either way.
+    const contextLines = Math.max(0, Math.min(5, Math.floor(request.context ?? 0) || 0));
     const groups: ExploreGroup[] = [];
     for (const [groupIndex, group] of selection.groups.entries()) {
       const items: ExploreItem[] = [];
@@ -1129,6 +1138,7 @@ export async function retrieveExploration(
           break;
         }
         let snippet: string | undefined;
+        let snippetStartLine: number | undefined;
         let snippetTruncated: boolean | undefined;
         if (group.group === "primary" && snippets < budgets.snippetMaxItems) {
           const endLine = Math.min(candidate.endLine, candidate.startLine + budgets.snippetMaxLines - 1);
@@ -1147,6 +1157,53 @@ export async function retrieveExploration(
               state.limits.push(read.limit);
             } else if (endLine < candidate.endLine) {
               snippetTruncated = true;
+            }
+          } else if (read.status === "stale") {
+            state.stale.push(read.stale);
+            state.limits.push(`stale:${read.stale.relativePath}:${read.stale.reason}`);
+            continue;
+          } else if (read.status === "missing" || read.status === "denied") {
+            continue;
+          }
+        } else if (contextLines > 0 && group.group !== "primary" && group.knowledge === undefined) {
+          // A bounded excerpt around this item's range: expanded by `contextLines` on both
+          // sides, clamped at the file start here and at EOF on the retry below (the range
+          // reader refuses an end past EOF), and capped at the per-item snippet line budget
+          // so a multi-line item never dumps its whole range. The read goes through the same
+          // scope-guarded, hash-checked reader as primary snippets; the token budget below
+          // prices the excerpt like any snippet, so a cut excerpt is also a named limit.
+          const excerptStart = Math.max(1, candidate.startLine - contextLines);
+          const desiredEnd = candidate.endLine + contextLines;
+          const cappedEnd = Math.min(desiredEnd, excerptStart + Math.max(1, budgets.snippetMaxLines) - 1);
+          let excerptEnd = cappedEnd;
+          const readExcerpt = (endLine: number) =>
+            readSourceRange(ctx, {
+              relativePath: candidate.relativePath,
+              startLine: excerptStart,
+              endLine,
+              expectedContentHash: candidate.contentHash,
+              ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+            });
+          let read = await readExcerpt(excerptEnd);
+          if (
+            read.status === "stale" &&
+            read.stale.reason === "range-out-of-bounds" &&
+            read.current.lineCount >= excerptStart
+          ) {
+            excerptEnd = Math.min(cappedEnd, read.current.lineCount);
+            read = await readExcerpt(excerptEnd);
+          }
+          if (read.status === "verified" || read.status === "partial") {
+            snippet = read.text;
+            snippetStartLine = excerptStart === candidate.startLine ? undefined : excerptStart;
+            if (cappedEnd < desiredEnd) {
+              snippetTruncated = true;
+              state.truncated = true;
+              state.limits.push(`context-snippet-truncated:${candidate.relativePath}:${String(excerptStart)}`);
+            }
+            if (read.status === "partial") {
+              snippetTruncated = true;
+              state.limits.push(read.limit);
             }
           } else if (read.status === "stale") {
             state.stale.push(read.stale);
@@ -1181,6 +1238,7 @@ export async function retrieveExploration(
           ...(candidate.signature === undefined ? {} : { signature: candidate.signature }),
           ...(candidate.relatedSymbol === undefined ? {} : { relatedSymbol: candidate.relatedSymbol }),
           ...(snippet === undefined ? {} : { snippet }),
+          ...(snippetStartLine === undefined ? {} : { snippetStartLine }),
           ...(snippetTruncated === undefined ? {} : { snippetTruncated }),
           provenance: { provider: candidate.provider, operation: candidate.operation },
           confidence: candidate.confidence,

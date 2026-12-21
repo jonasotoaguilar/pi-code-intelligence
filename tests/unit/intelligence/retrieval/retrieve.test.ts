@@ -221,6 +221,53 @@ describe("explore retrieval", () => {
     assert.deepEqual(result.intent, { shape: "question", mode: "hybrid" });
   });
 
+  test("context expands non-primary excerpts within file and snippet bounds; omitted/0 keep locations only", async () => {
+    const makeDeps = () => ({
+      structural: fakeStructural({
+        search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+        relationships: callersOf({
+          refreshSession: [
+            relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession"),
+            relation("tests/session.test.ts", 3, 5, "testRefresh", "refreshSession"),
+          ],
+        }),
+      }),
+      textual: fakeTextual(() => evidenceResult([])),
+      now: () => 0,
+    });
+    const query = "who calls refreshSession?";
+    const omitted = await retrieveExploration({ query, ctx: contextFor(fixture.root) }, makeDeps());
+    const zero = await retrieveExploration({ query, context: 0, ctx: contextFor(fixture.root) }, makeDeps());
+    assert.deepEqual(zero.groups, omitted.groups, "context:0 shapes exactly like an omitted context");
+    const omittedCaller = omitted.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(omittedCaller?.snippet, undefined);
+
+    const widened = await retrieveExploration({ query, context: 2, ctx: contextFor(fixture.root) }, makeDeps());
+    const caller = widened.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(caller, JSON.stringify(widened.groups));
+    assert.equal(caller.startLine, 3);
+    assert.equal(caller.snippetStartLine, 1, "start 3 expanded by 2, clamped at line 1");
+    assert.equal(caller.snippet, MIDDLEWARE_SOURCE, "end 5+2 clamped at EOF (5 lines), not dropped as out of bounds");
+    const primary = widened.groups.flatMap((g) => g.items).find((i) => i.group === "primary");
+    assert.equal(primary?.snippetStartLine, undefined, "primary snippet bounds are unchanged by context");
+    assert.match(primary?.snippet ?? "", /^export function refreshSession/);
+    const testItem = widened.groups.flatMap((g) => g.items).find((i) => i.group === "test");
+    assert.ok(testItem, JSON.stringify(widened.groups));
+    assert.equal(testItem.snippetStartLine, 1);
+    assert.match(testItem.snippet ?? "", /refreshSession\(\{ id: "a", expiresAt: 0 \}\)/);
+
+    const capped = await retrieveExploration(
+      { query, context: 2, ctx: contextFor(fixture.root) },
+      { ...makeDeps(), budgets: { snippetMaxLines: 4 } },
+    );
+    const cappedCaller = capped.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(cappedCaller, JSON.stringify(capped.groups));
+    assert.equal((cappedCaller.snippet ?? "").replace(/\n$/, "").split("\n").length, 4, "the excerpt respects the per-item line budget");
+    assert.equal(cappedCaller.snippetTruncated, true);
+    assert.equal(capped.coverage.completeness, "partial", "a capped excerpt is never claimed complete");
+    assert.ok(capped.coverage.limits.some((l) => l.startsWith("context-snippet-truncated:")), capped.coverage.limits.join("; "));
+  });
+
   test("expansion asks for callers of the ranked primary definitions at depth one", async () => {
     const structural = fakeStructural({
       search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),

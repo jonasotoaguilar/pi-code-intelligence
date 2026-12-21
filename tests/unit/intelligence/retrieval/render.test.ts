@@ -218,6 +218,33 @@ describe("formatExploreResult", () => {
     assert.doesNotMatch(text, /\| /);
   });
 
+  test("a snippetStartLine before the item range shifts the gutter to the excerpt start", () => {
+    const base = result();
+    const caller = base.groups[1]?.items[0];
+    assert.ok(caller);
+    const text = formatExploreResult({
+      ...base,
+      groups: [
+        {
+          group: "caller",
+          label: "Caller",
+          items: [
+            {
+              ...caller,
+              snippetStartLine: 1,
+              snippet: 'import { refreshSession } from "./session.ts";\nblank-above\nexport function requireSession(state: SessionState): SessionState {\n  return refreshSession(state);\n}\n',
+            },
+          ],
+        },
+      ],
+    });
+    const lines = text.split("\n");
+    assert.ok(lines.includes('  1 | import { refreshSession } from "./session.ts";'), text);
+    assert.ok(lines.includes("  4 |   return refreshSession(state);"), text);
+    assert.ok(lines.includes("  5 | }"), text);
+    assert.doesNotMatch(text, /  3 \| import/, "the gutter never restarts at the item start for an expanded excerpt");
+  });
+
   test("an unproven transitive-caller limit is rendered beside partial coverage", () => {
     const limit = "direct-callers-only:refreshSession; check re-exported bindings for transitive callers";
     const text = formatExploreResult(

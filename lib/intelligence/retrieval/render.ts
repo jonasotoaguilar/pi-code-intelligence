@@ -68,9 +68,12 @@ function snippetLines(item: ExploreItem): string[] {
     return [];
   }
   const body = item.snippet.endsWith("\n") ? item.snippet.slice(0, -1) : item.snippet;
+  // A context-expanded excerpt starts before the item range; its gutter follows the excerpt,
+  // while a plain snippet (no snippetStartLine) starts at the item's own first line.
+  const firstLine = item.snippetStartLine ?? item.startLine;
   return body
     .split("\n")
-    .map((text, index) => `${GUTTER(item.startLine + index)}${text}`);
+    .map((text, index) => `${GUTTER(firstLine + index)}${text}`);
 }
 
 function providerLine(provider: ExploreProviderReport): string {

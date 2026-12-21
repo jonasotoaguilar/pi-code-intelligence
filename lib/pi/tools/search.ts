@@ -118,7 +118,7 @@ export const SEARCH_TOOL_DESCRIPTION =
   "Empty means no match within scope/coverage, not proof of absence. " +
   "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
   "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
-  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Path queries accept output_mode/limit/offset/include/exclude. Text controls select text; limit/offset paginate any route. " +
+  "Bash maps here: grep -rn is search({query:\"needle\",regex:true,ignoreCase:true,include:[\"src/**\"],context:2}); grep -rl is output_mode:\"files_with_matches\", grep -c is output_mode:\"count\", grep -n is output_mode:\"content\"; offset+limit paginate. Text controls select text (context also expands structural excerpts); limit/offset paginate any route. " +
   "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
 
 export const SearchInputSchema = Type.Object(
@@ -160,7 +160,7 @@ export const SearchInputSchema = Type.Object(
       Type.Integer({
         minimum: 0,
         maximum: 5,
-        description: "Selects text search: context lines around each match, 0-5 (default 0).",
+        description: "Context lines around matches/references, 0-5 (default 0).",
       }),
     ),
     limit: Type.Optional(
@@ -274,16 +274,23 @@ export function validateSearchGranularity(input: Readonly<Record<string, unknown
 }
 
 /**
- * Option precedence (T3): the route `resolveEffectiveSearchMode` returns is the only route an
- * option set can reach, so no supplied option is ever refused merely for the hidden route a
- * query auto-resolved to. `limit`/`offset` are generic pagination and never reroute; explicit
- * text controls select the text route except on a path query they can already honour
- * (`output_mode`/`include`/`exclude`); `regex`/`ignoreCase`/`context` on any query select text.
+ * Option precedence (T3, with the dual-purpose `context` refinement): the route
+ * `resolveEffectiveSearchMode` returns is the only route an option set can reach, so no supplied
+ * option is ever refused merely for the hidden route a query auto-resolved to. `limit`/`offset`
+ * are generic pagination and never reroute. `regex`/`ignoreCase` select the text route;
+ * `output_mode`/`include`/`exclude` select text on a structural-looking query and keep the path
+ * route on a path query they can already honour. `context` alone never reroutes a structural
+ * auto-mode (symbol/callers/impact/flow/related/tests/question): it expands the structural
+ * excerpts instead. On a text or path-like query, `context` keeps its shipped text selection.
  */
 export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): ConcreteSearchMode {
   const present = presentGranularityFields(input);
-  if (present.some((f) => f === "regex" || f === "ignoreCase" || f === "context")) return "text";
-  if (autoMode !== "text" && autoMode !== "path" && present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) return "text";
+  const structural = autoMode !== "text" && autoMode !== "path";
+  if (present.some((f) => f === "regex" || f === "ignoreCase")) return "text";
+  if (present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) {
+    return structural ? "text" : autoMode;
+  }
+  if (present.includes("context") && !structural) return "text";
   return autoMode;
 }
 
@@ -401,7 +408,7 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text (path-honoured options keep the path route on path-like queries); limit/offset paginate any route.",
+  "Ask search first with the question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code. Text controls select text (context also expands structural excerpts; path-honoured options keep the path route); limit/offset paginate any route.",
   "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
 ];
 
@@ -1478,6 +1485,9 @@ export function createSearchTool(
           // Requested evidence is detected from the raw query, so the precedence-winning
           // route's transformed query cannot lose the other explicit asks.
           ...(intents.length > 1 ? { requestedEvidence: intents } : {}),
+          // Dual-purpose context: on a structural route it expands non-primary excerpts;
+          // omitted/0 passes nothing, so the shipped shaping is unchanged.
+          ...(params.context === undefined || params.context === 0 ? {} : { context: params.context }),
           ctx: requestContext,
         },
         retrieveDeps,
