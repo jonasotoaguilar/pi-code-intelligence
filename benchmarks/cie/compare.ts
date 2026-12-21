@@ -41,8 +41,11 @@ import {
   buildQueryWorkspace,
   isTestPath,
   queryCallers,
+  queryExportChain,
+  queryImpact,
   queryImporters,
   queryStatements,
+  queryTests,
   type CieQueryWorkspace,
 } from "../../lib/code-intelligence/query.ts";
 import {
@@ -52,6 +55,7 @@ import {
 } from "../../lib/code-intelligence/syntax.ts";
 import {
   extractMultilangSyntaxFactsFromFile,
+  extractMultilangSyntaxFactsFromSource,
   multilangGrammarForPath,
   loadDefaultMultilangBackend,
   type MultilangSyntaxFileFacts,
@@ -337,7 +341,7 @@ export interface ApproachResult {
 
 export interface CaseResult {
   readonly id: string;
-  readonly kind: "gold-js" | "real-js" | "multilang" | "fallback";
+  readonly kind: "gold-js" | "real-js" | "multilang" | "gold-multilang" | "fallback";
   readonly language: string;
   readonly project: string;
   readonly rootKind: string;
@@ -355,6 +359,7 @@ export interface CaseResult {
     readonly tokensProxy: number;
     readonly answerFiles: readonly string[];
     readonly detail: string;
+    readonly metrics?: SetMetrics;
   };
   readonly notes: readonly string[];
 }
@@ -609,6 +614,221 @@ const FALLBACK_FILES: Readonly<Record<string, string>> = Object.freeze({
 const FALLBACK_GOLD_CALLERS: readonly string[] = ["src/barrel-user.ts", "src/host.ts", "src/user.ts"];
 const FALLBACK_GOLD_TESTS: readonly string[] = ["src/show.test.ts"];
 
+// ---------------------------------------------------------------------------
+// Per-language gold cases (T21, S2/S8/S10): hand-derived from the Serena
+// test_repo fixtures. Definitions are exact file:line:name facts read from
+// the fixture sources; callers/importers/tests are the files that visibly
+// import or call the target in those sources. Scopes are bounded and
+// documented per case (whitelists/exclusions below are part of the gold:
+// the gitignored duplicate Python tree, intentionally broken diagnostics
+// samples, and the C++ subtrees outside the top-level pair are excluded so
+// CIE, Bash and CodeGraph are compared on the identical file set via a
+// scoped temp copy).
+// ---------------------------------------------------------------------------
+
+export interface GoldDefinition {
+  readonly file: string;
+  readonly line: number;
+  readonly name: string;
+}
+
+export interface MultilangGoldCase {
+  readonly id: string;
+  readonly language: string;
+  readonly serenaLanguage: string;
+  readonly subpath: string;
+  readonly targetFile: string;
+  readonly exportedName: string;
+  readonly definitions: readonly GoldDefinition[];
+  readonly goldCallers: readonly string[];
+  readonly goldImporters: readonly string[];
+  readonly goldTests: readonly string[];
+  readonly structural?: boolean;
+  readonly includeFiles?: readonly string[];
+  readonly excludePrefixes?: readonly string[];
+  readonly excludeFiles?: readonly string[];
+  readonly limitNote?: string;
+}
+
+export function goldDefinitionKey(def: GoldDefinition): string {
+  return `${def.file}:${String(def.line)}:${def.name}`;
+}
+
+/** True when `rel` (workspace-relative to the gold root) is inside the gold scope. */
+export function multilangGoldScopeIncludes(gold: MultilangGoldCase, rel: string): boolean {
+  if (gold.includeFiles !== undefined) return gold.includeFiles.includes(rel);
+  if (gold.excludeFiles?.includes(rel) === true) return false;
+  if (gold.excludePrefixes?.some((p) => rel.startsWith(p)) === true) return false;
+  return true;
+}
+
+export interface GoldDefinitionHits {
+  readonly hits: number;
+  readonly total: number;
+  readonly missed: readonly string[];
+  readonly actual: readonly string[];
+  readonly lines: readonly string[];
+}
+
+/** Exact file:line:name hits of gold definitions against CIE multilang facts (declarations + structural keys). */
+export function goldDefinitionHits(
+  factsByPath: ReadonlyMap<string, { readonly declarations: readonly { readonly name: string | null; readonly range: { readonly startLine: number } }[]; readonly topLevelKeys: readonly { readonly name: string; readonly range: { readonly startLine: number } }[] }>,
+  definitions: readonly GoldDefinition[],
+): GoldDefinitionHits {
+  const actualSet = new Set<string>();
+  for (const [path, facts] of factsByPath) {
+    for (const d of facts.declarations) {
+      if (d.name !== null) actualSet.add(`${path}:${String(d.range.startLine)}:${d.name}`);
+    }
+    for (const k of facts.topLevelKeys) actualSet.add(`${path}:${String(k.range.startLine)}:${k.name}`);
+  }
+  const missed: string[] = [];
+  const lines: string[] = [];
+  for (const def of definitions) {
+    const key = goldDefinitionKey(def);
+    const hit = actualSet.has(key);
+    if (!hit) missed.push(key);
+    lines.push(`${hit ? "hit" : "miss"} ${key}`);
+  }
+  return { hits: definitions.length - missed.length, total: definitions.length, missed, actual: [...actualSet].sort(), lines };
+}
+
+/** Caller files from a CodeGraph `callers -j` payload (calls relationships only; imports-only file entries excluded). */
+export function extractCodegraphCallerFiles(stdout: string, root: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(stdout) as unknown;
+    const files = new Set<string>();
+    const visit = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+        return;
+      }
+      if (value !== null && typeof value === "object") {
+        const rec = value as Record<string, unknown>;
+        const rels = rec["relationships"];
+        const fp = rec["filePath"];
+        if (typeof fp === "string" && Array.isArray(rels) && (rels as unknown[]).includes("calls")) {
+          files.add(fp.startsWith(root) ? toPosix(relative(root, fp)) : fp.replace(/^\.\//, ""));
+        }
+        for (const v of Object.values(rec)) visit(v);
+      }
+    };
+    visit(parsed);
+    if (files.size > 0) return dedupeSorted([...files]);
+  } catch {
+    // Non-JSON payload: fall through to the generic file extractor.
+  }
+  return extractCodegraphFiles(stdout, root);
+}
+
+export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze([
+  {
+    id: "gold-multilang-python", language: "python", serenaLanguage: "python", subpath: "",
+    targetFile: "test_repo/models.py", exportedName: "create_user_object",
+    definitions: [{ file: "test_repo/models.py", line: 88, name: "create_user_object" }],
+    goldCallers: ["examples/user_management.py"], goldImporters: ["examples/user_management.py"], goldTests: [],
+    excludePrefixes: ["ignore_this_dir_with_postfix/"],
+  },
+  {
+    id: "gold-multilang-rust", language: "rust", serenaLanguage: "rust", subpath: "",
+    targetFile: "src/lib.rs", exportedName: "add",
+    definitions: [{ file: "src/lib.rs", line: 4, name: "add" }],
+    goldCallers: ["src/main.rs"], goldImporters: ["src/main.rs"], goldTests: [],
+    excludeFiles: ["Cargo.lock"],
+    limitNote: "CIE callers miss calls nested inside macro invocations (println!(... add() ...)): syntax-multilang does not extract calls from macro arguments; importers/definitions are measured separately",
+  },
+  {
+    id: "gold-multilang-go", language: "go", serenaLanguage: "go", subpath: "",
+    targetFile: "main.go", exportedName: "Helper",
+    definitions: [{ file: "main.go", line: 12, name: "Helper" }],
+    goldCallers: ["main.go"], goldImporters: [], goldTests: [],
+  },
+  {
+    id: "gold-multilang-java", language: "java", serenaLanguage: "java", subpath: "",
+    targetFile: "src/main/java/test_repo/Utils.java", exportedName: "printHello",
+    definitions: [{ file: "src/main/java/test_repo/Utils.java", line: 4, name: "printHello" }],
+    goldCallers: ["src/main/java/test_repo/Main.java"], goldImporters: [], goldTests: [],
+  },
+  {
+    id: "gold-multilang-c", language: "c", serenaLanguage: "cpp", subpath: "C",
+    targetFile: "b.h", exportedName: "add",
+    definitions: [{ file: "b.h", line: 3, name: "add" }],
+    goldCallers: ["a.c"], goldImporters: ["a.c"], goldTests: [],
+  },
+  {
+    id: "gold-multilang-cpp", language: "cpp", serenaLanguage: "cpp", subpath: "",
+    targetFile: "b.hpp", exportedName: "add",
+    definitions: [
+      { file: "b.hpp", line: 3, name: "add" },
+      { file: "b.cpp", line: 3, name: "add" },
+    ],
+    goldCallers: ["a.cpp"], goldImporters: ["a.cpp", "b.cpp"], goldTests: [],
+    includeFiles: ["a.cpp", "b.cpp", "b.hpp"],
+  },
+  {
+    id: "gold-multilang-csharp", language: "csharp", serenaLanguage: "csharp", subpath: "",
+    targetFile: "Services/ConsoleGreeter.cs", exportedName: "FormatGreeting",
+    definitions: [{ file: "Services/ConsoleGreeter.cs", line: 5, name: "FormatGreeting" }],
+    goldCallers: ["Program.cs"], goldImporters: ["Program.cs"], goldTests: [],
+  },
+  {
+    id: "gold-multilang-ruby", language: "ruby", serenaLanguage: "ruby", subpath: "",
+    targetFile: "lib.rb", exportedName: "add",
+    definitions: [{ file: "lib.rb", line: 2, name: "add" }],
+    goldCallers: ["main.rb"], goldImporters: ["main.rb", "services.rb"], goldTests: [],
+  },
+  {
+    id: "gold-multilang-lua", language: "lua", serenaLanguage: "lua", subpath: "",
+    targetFile: "src/calculator.lua", exportedName: "add",
+    definitions: [{ file: "src/calculator.lua", line: 6, name: "calculator.add" }],
+    goldCallers: ["main.lua", "tests/test_calculator.lua"], goldImporters: [], goldTests: ["tests/test_calculator.lua"],
+    limitNote: "CIE queryTests does not surface Lua require-based test importers for member exports (calculator.add); the test file is still a gold caller",
+  },
+  {
+    id: "gold-multilang-bash", language: "bash", serenaLanguage: "bash", subpath: "",
+    targetFile: "main.sh", exportedName: "greet_user",
+    definitions: [{ file: "main.sh", line: 11, name: "greet_user" }],
+    goldCallers: ["main.sh"], goldImporters: [], goldTests: [],
+    excludeFiles: ["diagnostics_sample.sh"],
+  },
+  {
+    id: "gold-multilang-json", language: "json", serenaLanguage: "json", subpath: "", structural: true,
+    targetFile: "config.json", exportedName: "app",
+    definitions: [
+      { file: "config.json", line: 2, name: "app" },
+      { file: "config.json", line: 8, name: "database" },
+      { file: "config.json", line: 14, name: "logging" },
+      { file: "config.json", line: 19, name: "features" },
+      { file: "data.json", line: 2, name: "users" },
+      { file: "data.json", line: 16, name: "projects" },
+    ],
+    goldCallers: [], goldImporters: [], goldTests: [],
+    excludeFiles: ["diagnostics_sample.json"],
+  },
+  {
+    id: "gold-multilang-yaml", language: "yaml", serenaLanguage: "yaml", subpath: "", structural: true,
+    targetFile: "config.yaml", exportedName: "app",
+    definitions: [
+      { file: "config.yaml", line: 2, name: "app" },
+      { file: "config.yaml", line: 8, name: "database" },
+      { file: "config.yaml", line: 15, name: "logging" },
+      { file: "config.yaml", line: 22, name: "features" },
+      { file: "data.yaml", line: 2, name: "users" },
+      { file: "data.yaml", line: 25, name: "projects" },
+      { file: "services.yml", line: 2, name: "version" },
+      { file: "services.yml", line: 4, name: "services" },
+      { file: "services.yml", line: 44, name: "networks" },
+      { file: "services.yml", line: 50, name: "volumes" },
+    ],
+    goldCallers: [], goldImporters: [], goldTests: [],
+    excludeFiles: ["diagnostics_sample.yaml"],
+  },
+]);
+
+export function multilangGoldCaseForLanguage(language: string): MultilangGoldCase | undefined {
+  return MULTILANG_GOLD_CASES.find((g) => g.language === language);
+}
+
 interface TempFixture {
   readonly root: string;
 }
@@ -644,6 +864,7 @@ interface CodegraphOutcome {
   readonly tokensProxy: number;
   readonly answerFiles: readonly string[];
   readonly detail: string;
+  readonly metrics?: SetMetrics;
 }
 
 const CODEGRAPH_SKIP: CodegraphOutcome = {
@@ -672,6 +893,7 @@ async function codegraphOnTempCopy(
   opts: CompareOptions,
   tools: CompareReport["tools"],
   fileFilter: ((rel: string) => boolean) | null,
+  goldCallers?: readonly string[],
 ): Promise<CodegraphOutcome> {
   if (opts.codegraph === "off") return { ...CODEGRAPH_SKIP, detail: "codegraph disabled by --no-codegraph" };
   if (!tools.codegraph.available) return { ...CODEGRAPH_SKIP, detail: "codegraph CLI not on PATH (install is out of scope for this offline harness)" };
@@ -704,6 +926,7 @@ async function codegraphOnTempCopy(
     let totalMs = 0;
     let totalBytes = 0;
     const allFiles = new Set<string>();
+    const callerFiles = new Set<string>();
     const details: string[] = [];
     for (const argv of commands) {
       const run = await runBounded("codegraph", [...argv, "-p", tempRoot], { timeoutMs: opts.bashTimeoutMs, maxBufferBytes: opts.maxBufferBytes });
@@ -712,6 +935,9 @@ async function codegraphOnTempCopy(
       details.push(`${argv[0]}:${run.status}`);
       if (run.stdout.length > 0) {
         for (const f of extractCodegraphFiles(run.stdout, tempRoot)) allFiles.add(f);
+        if (argv[0] === "callers") {
+          for (const f of extractCodegraphCallerFiles(run.stdout, tempRoot)) callerFiles.add(f);
+        }
       }
     }
     return {
@@ -719,6 +945,7 @@ async function codegraphOnTempCopy(
       outputBytes: totalBytes, tokensProxy: tokenProxy(totalBytes),
       answerFiles: dedupeSorted([...allFiles]),
       detail: `temp-copy index (init ${String(init.ms)} ms); ${details.join(", ")}`,
+      ...(goldCallers !== undefined ? { metrics: setMetrics(goldCallers, dedupeSorted([...callerFiles])) } : {}),
     };
   } finally {
     cleanupTemp(tempRoot);
@@ -1156,6 +1383,158 @@ async function runMultilangCase(language: string, root: string, opts: CompareOpt
 }
 
 // ---------------------------------------------------------------------------
+// Per-language gold cases (T21): CIE via the multilang resolver graph
+// (queryCallers/queryImporters/queryTests/queryImpact), Bash via one bounded
+// rg search, CodeGraph via temp-copy init+query/callers/impact — all three
+// on the identical scoped file set (Bash/CodeGraph on a scoped temp copy).
+// ---------------------------------------------------------------------------
+
+let multilangBackendCache: Awaited<ReturnType<typeof loadDefaultMultilangBackend>> | undefined;
+
+async function buildMultilangGoldWorkspace(root: string, gold: MultilangGoldCase, opts: CompareOptions) {
+  const t0 = Date.now();
+  const walk = walkFilesBounded(root, {
+    maxFiles: opts.langMaxFiles,
+    maxFileBytes: 512 * 1024,
+    accept: (rel) => multilangGoldScopeIncludes(gold, rel),
+  });
+  const snapshot: { path: string; content: string }[] = [];
+  let sourceBytes = 0;
+  for (const abs of walk.files) {
+    try {
+      const content = readFileSync(abs, "utf8");
+      snapshot.push({ path: toPosix(relative(root, abs)), content });
+      sourceBytes += byteLen(content);
+    } catch {
+      continue;
+    }
+  }
+  multilangBackendCache ??= await loadDefaultMultilangBackend();
+  const backend = multilangBackendCache;
+  const facts: MultilangSyntaxFileFacts[] = [];
+  for (const entry of snapshot) {
+    const grammar = multilangGrammarForPath(entry.path);
+    if (grammar === null) continue;
+    if (backend !== null && backend.ensureLanguage !== undefined) await backend.ensureLanguage(grammar).catch(() => undefined);
+    try {
+      facts.push(backend === null
+        ? await extractMultilangSyntaxFactsFromFile(join(root, entry.path), { loadBackend: async () => null })
+        : extractMultilangSyntaxFactsFromSource(entry.content, { path: entry.path, backend }));
+    } catch {
+      continue;
+    }
+  }
+  const ws = await buildQueryWorkspace(snapshot, { multilangFacts: facts });
+  const statusCounts: Record<string, number> = {};
+  for (const f of facts) statusCounts[f.parseStatus] = (statusCounts[f.parseStatus] ?? 0) + 1;
+  const statusDetail = Object.entries(statusCounts).map(([k, v]) => `${k}=${String(v)}`).join(" ");
+  return {
+    ws,
+    relFiles: snapshot.map((s) => s.path),
+    filesScanned: snapshot.length,
+    sourceBytes,
+    truncatedScope: walk.truncated,
+    buildMs: Date.now() - t0,
+    detail: `multilang workspace ${snapshot.length} files/${String(sourceBytes)} B in ${String(Date.now() - t0)} ms (${statusDetail}); truncated=${String(walk.truncated)}`,
+  };
+}
+
+function writeScopedTempCopy(root: string, relFiles: readonly string[]): string {
+  const tempRoot = mkdtempSync(join(tmpdir(), "cie-compare-gold-"));
+  for (const rel of relFiles) {
+    const abs = join(tempRoot, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, readFileSync(join(root, rel)));
+  }
+  return tempRoot;
+}
+
+async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
+  const langRoot = serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage) as string;
+  const root = gold.subpath === "" ? langRoot : join(langRoot, gold.subpath);
+  const notes: string[] = [];
+  const built = await buildMultilangGoldWorkspace(root, gold, opts);
+  notes.push(`CIE ${built.detail}`);
+  if (gold.includeFiles !== undefined) notes.push(`gold scope whitelist: ${gold.includeFiles.join(", ")}`);
+  if (gold.excludePrefixes !== undefined) notes.push(`gold scope excludes gitignored duplicate tree(s): ${gold.excludePrefixes.join(", ")}`);
+  if (gold.excludeFiles !== undefined) notes.push(`gold scope excludes intentionally broken/lock fixture(s): ${gold.excludeFiles.join(", ")}`);
+  const factsByPath = built.ws.multilangFactsByPath ?? new Map();
+  const defHits = goldDefinitionHits(factsByPath, gold.definitions);
+  const tempRoot = writeScopedTempCopy(root, built.relFiles);
+  notes.push(`Bash/CodeGraph measured on scoped temp copy of the same ${String(built.relFiles.length)} files (removed after run)`);
+  try {
+    let cie: ApproachResult;
+    const t0 = Date.now();
+    if (gold.structural === true) {
+      const chain = queryExportChain(built.ws, gold.targetFile, gold.exportedName, { limit: 1000 });
+      const metrics = setMetrics(gold.definitions.map(goldDefinitionKey), defHits.actual);
+      const rendered = renderLines(defHits.lines);
+      cie = {
+        status: metrics.recall === 1 && metrics.precision === 1 ? "complete-within-scope" : "partial",
+        ms: Date.now() - t0, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+        answerFiles: dedupeSorted(defHits.actual.map((k) => k.split(":").slice(0, -2).join(":"))),
+        answerLines: defHits.lines, metrics,
+        detail: `structural keys definitions hits=${String(defHits.hits)}/${String(defHits.total)} exact file:line:name (actual=${String(defHits.actual.length)}); exportChain(${gold.exportedName})=${chain.status} coverage=${chain.coverage}`,
+      };
+      if (metrics.missed.length > 0) notes.push(`CIE missed gold definitions: ${metrics.missed.join(", ")}`);
+      if (metrics.extra.length > 0) notes.push(`CIE extra structural keys vs gold: ${metrics.extra.join(", ")}`);
+    } else {
+      const callers = queryCallers(built.ws, { targetFile: gold.targetFile, exportedName: gold.exportedName, limit: 1000 });
+      const importers = queryImporters(built.ws, { targetFile: gold.targetFile, exportedName: gold.exportedName, typeOnly: "include", limit: 1000 });
+      const tests = queryTests(built.ws, { targetFile: gold.targetFile, exportedName: gold.exportedName, typeOnly: "include", limit: 1000 });
+      const impact = queryImpact(built.ws, { targetFile: gold.targetFile, exportedName: gold.exportedName, typeOnly: "include", limit: 1000 });
+      const chain = queryExportChain(built.ws, gold.targetFile, gold.exportedName, { limit: 1000 });
+      const callerFiles = dedupeSorted(callers.items.map((c) => c.file));
+      const importerFiles = dedupeSorted([...importers.direct.items, ...importers.viaReexport.items].map((e) => e.file));
+      const testFiles = dedupeSorted([...tests.direct.items, ...tests.viaReexport.items].map((e) => e.file));
+      const metrics = setMetrics(gold.goldCallers, callerFiles);
+      const importerMetrics = setMetrics(gold.goldImporters, importerFiles);
+      const testMetrics = setMetrics(gold.goldTests, testFiles);
+      const lines = [
+        ...defHits.lines,
+        ...callers.items.map((c) => `${c.file}:${String(c.range.startLine)} call ${c.calleeText} via=${c.via}`),
+        ...importerFiles.map((f) => `importer ${f}`),
+        ...testFiles.filter((f) => !importerFiles.includes(f)).map((f) => `test-importer ${f}`),
+      ];
+      const rendered = renderLines(lines);
+      cie = {
+        status: callers.coverage, ms: Date.now() - t0, outputBytes: rendered.outputBytes, tokensProxy: rendered.tokensProxy, calls: 1,
+        answerFiles: callerFiles, answerLines: lines, metrics,
+        detail: `queryCallers/importers/tests/impact on multilang resolver: definitions ${String(defHits.hits)}/${String(defHits.total)}; callers=${String(callerFiles.length)} coverage=${callers.coverage} unresolved=${String(callers.unresolvedTotal)} unverified=${String(callers.unverified.length)}; importers direct=${String(importers.direct.total)} viaReexport=${String(importers.viaReexport.total)} (gold recall=${importerMetrics.recall.toFixed(2)}); tests=${String(testFiles.length)} (gold recall=${testMetrics.recall.toFixed(2)}); impact importers=${String(impact.importers.direct.total + impact.importers.viaReexport.total)}; exportChain origin=${chain.origin !== undefined ? `${chain.origin.file}#${chain.origin.name ?? ""}` : chain.status}`,
+      };
+      if (defHits.missed.length > 0) notes.push(`CIE missed gold definitions: ${defHits.missed.join(", ")}`);
+      if (metrics.missed.length > 0) notes.push(`CIE missed gold callers: ${metrics.missed.join(", ")}`);
+      if (metrics.extra.length > 0) notes.push(`CIE extra caller files vs gold: ${metrics.extra.join(", ")}`);
+      if (importerMetrics.missed.length > 0) notes.push(`CIE missed gold importers: ${importerMetrics.missed.join(", ")}`);
+      if (importerMetrics.extra.length > 0) notes.push(`CIE extra importer files vs gold: ${importerMetrics.extra.join(", ")}`);
+      if (testMetrics.missed.length > 0) notes.push(`CIE missed gold test importers: ${testMetrics.missed.join(", ")}`);
+      if (gold.limitNote !== undefined && (metrics.missed.length > 0 || testMetrics.missed.length > 0 || importerMetrics.missed.length > 0)) {
+        notes.push(`known limit: ${gold.limitNote}`);
+      }
+      if (callers.coverage === "partial") notes.push(`CIE callers coverage=partial (limits: ${callers.limits.join("; ") || "none"})`);
+    }
+    const bashGoldFiles = gold.structural === true ? dedupeSorted(gold.definitions.map((d) => d.file)) : gold.goldCallers;
+    const bash = await bashSearch(tempRoot, gold.exportedName, { ...opts, tools, scopePath: ".", goldFiles: bashGoldFiles });
+    const cgOpts: CompareOptions = { ...opts, timeoutMs: Math.min(opts.timeoutMs, 30_000), bashTimeoutMs: Math.min(opts.bashTimeoutMs, 15_000) };
+    const cg = await codegraphOnTempCopy(tempRoot, gold.exportedName, cgOpts, tools, null, gold.structural === true ? undefined : gold.goldCallers);
+    if (gold.structural === true) notes.push("structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)");
+    if (gold.structural === true) notes.push(`Bash baseline is one bounded rg search for ${JSON.stringify(gold.exportedName)} (a single key), not a per-key sweep of all gold structural files`);
+    if (cg.metrics !== undefined && cg.metrics.missed.length > 0) notes.push(`CodeGraph missed gold callers: ${cg.metrics.missed.join(", ")} (caller files from its callers command; see bytes/status)`);
+    if (cg.metrics !== undefined && cg.metrics.extra.length > 0) notes.push(`CodeGraph extra caller files vs gold: ${cg.metrics.extra.join(", ")}`);
+    return {
+      id: gold.id, kind: "gold-multilang", language: gold.language, project: `serena/${gold.serenaLanguage}`,
+      rootKind: `upstream serena fixture${gold.subpath === "" ? "" : `/${gold.subpath}`} (read-only CIE; scoped temp copy for Bash/CodeGraph)`,
+      filesScanned: built.filesScanned, sourceBytes: built.sourceBytes, truncatedScope: built.truncatedScope,
+      cie, bash: bash.result,
+      codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail, ...(cg.metrics !== undefined ? { metrics: cg.metrics } : {}) },
+      notes,
+    };
+  } finally {
+    cleanupTemp(tempRoot);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Fallback case (temp fixture; always runs)
 // ---------------------------------------------------------------------------
 
@@ -1251,6 +1630,9 @@ export function renderMarkdown(report: CompareReport): string {
     if (c.bash.metrics !== undefined) {
       lines.push(`- Bash vs gold: recall=${c.bash.metrics.recall.toFixed(2)} precision=${c.bash.metrics.precision.toFixed(2)} hits=${String(c.bash.metrics.hits)}/${String(c.bash.metrics.expectedCount)}`);
     }
+    if (c.codegraph.metrics !== undefined) {
+      lines.push(`- CodeGraph vs gold: recall=${c.codegraph.metrics.recall.toFixed(2)} precision=${c.codegraph.metrics.precision.toFixed(2)} hits=${String(c.codegraph.metrics.hits)}/${String(c.codegraph.metrics.expectedCount)} (caller files from the callers command)`);
+    }
     for (const note of c.notes) lines.push(`- Note: ${note}`);
   }
   lines.push("");
@@ -1274,6 +1656,8 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("- CIE bytes are rendered minimal-evidence lines; Bash/CodeGraph bytes are raw stdout. The contrast measures delivered evidence volume per question (the S2 question), not rendering-equivalent output.");
   lines.push("- CodeGraph was not indexed on large caches in place; temp-copy/skip reasons are recorded per case.");
   lines.push("- Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.");
+  lines.push("- Per-language gold rows (gold-multilang-*) measure exact definition/caller/importer/test files on bounded Serena scopes; JSON/YAML rows are structural top-level keys (relationships are fallback-only in CIE).");
+  lines.push("- Languages CodeGraph supports beyond CIE's 15 grammars (~42 extractors mapped in T23) are not probed by this harness; absence of a row is not parity evidence.");
   lines.push("");
   lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
   lines.push("");
@@ -1342,6 +1726,10 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
       if (root === null) continue;
       cases.push(await runMultilangCase(language, root, opts, tools));
     }
+    for (const gold of MULTILANG_GOLD_CASES) {
+      if (serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage) === null) continue;
+      cases.push(await runMultilangGoldCase(gold, opts, tools));
+    }
   }
 
   cases.push(await runFallbackCase(opts, tools));
@@ -1371,7 +1759,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
     cases,
     summary: {
       totalCases: cases.length,
-      goldCases: cases.filter((c) => c.kind === "gold-js" || c.kind === "fallback").length,
+      goldCases: cases.filter((c) => c.kind === "gold-js" || c.kind === "fallback" || c.kind === "gold-multilang").length,
       cieWinsBytes: cieWins,
       bashWinsBytes: bashWins,
       defects: deriveDefects(cases),

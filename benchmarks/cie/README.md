@@ -8,9 +8,9 @@ questions/files (T7, S2–S3/S5/S7):
 2. **Bash equivalent** — bounded `rg` (else `grep`, else a node-fs fallback)
    child processes, one search per question, argv arrays only (never a shell).
 3. **CodeGraph** — the local `codegraph` CLI, only on disposable temp copies
-   (the embedded synthetic fixture and, by default, a temp copy of the small
-   express cache), with bounded timeouts. Large caches are never indexed in
-   place; they record a skip reason instead.
+   (the embedded synthetic fixture, the small express cache, and the
+   per-language gold fixtures), with bounded timeouts. Large caches are
+   never indexed in place; they record a skip reason instead.
 
 No network, no installs/downloads, no paid/model runs, no private material.
 Missing external inputs (cached repos, Serena fixtures, `rg`, `codegraph`)
@@ -58,6 +58,19 @@ Outputs:
   yaml/typescript Serena fixtures): committed multilang/syntax extractor status
   counts (ok/grammar-unavailable/parser-failure…), declaration/statement/call/
   top-level-key counts, plus a deterministic declaration-target lookup vs Bash.
+- **Per-language gold** (T21; `gold-multilang-*` cases in `compare.ts`):
+  hand-derived exact gold (definition file:line:name, caller/importer/test
+  files) for Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash plus
+  structural JSON/YAML top-level keys, on bounded Serena `test_repo` scopes
+  (documented whitelists/exclusions are part of the gold). CIE answers via
+  `queryCallers`/`queryImporters`/`queryTests`/`queryImpact` on the
+  multilang resolver graph; Bash is one bounded `rg` search and CodeGraph is
+  `codegraphOnTempCopy` (bounded init/query timeouts) — Bash/CodeGraph run
+  on a scoped temp copy of the identical file set. Recall/precision are
+  reported per approach (CodeGraph caller files come from its `callers`
+  command, calls relationships only); unavailable/skipped CodeGraph outcomes
+  are recorded honestly. Languages CodeGraph supports beyond CIE's 15
+  grammars are not probed here.
 - **Embedded fallback fixture**: a tiny JS/TS project (direct/barrel/test
   callers of `stringify`, decoys excluded) plus one sample file per language;
   always runs, and is the default CodeGraph temp-copy target.

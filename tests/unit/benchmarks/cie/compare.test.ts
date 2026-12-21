@@ -12,9 +12,14 @@ import {
   buildGrepArgs,
   buildRgArgs,
   byteLen,
+  extractCodegraphCallerFiles,
   extractMatchFiles,
+  goldDefinitionHits,
   isSafeExecArgv,
   languageForPath,
+  MULTILANG_GOLD_CASES,
+  multilangGoldCaseForLanguage,
+  multilangGoldScopeIncludes,
   parseCompareArgs,
   renderMarkdown,
   runBounded,
@@ -152,6 +157,76 @@ describe("args parsing", () => {
   });
 });
 
+describe("multilang gold cases (T21)", () => {
+  test("covers every required language exactly once with hand-derived gold", () => {
+    const languages = MULTILANG_GOLD_CASES.map((g) => g.language).sort();
+    assert.deepEqual(languages, ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "python", "ruby", "rust", "yaml"]);
+    const ids = MULTILANG_GOLD_CASES.map((g) => g.id);
+    assert.equal(new Set(ids).size, ids.length);
+    for (const gold of MULTILANG_GOLD_CASES) {
+      assert.ok(gold.definitions.length > 0, gold.id);
+      assert.ok(gold.targetFile.length > 0 && gold.exportedName.length > 0, gold.id);
+      if (gold.structural === true) {
+        assert.deepEqual(gold.goldCallers, [], gold.id);
+      } else {
+        assert.ok(gold.goldCallers.length > 0, gold.id);
+      }
+      for (const def of gold.definitions) {
+        assert.ok(def.line >= 1 && def.name.length > 0, gold.id);
+      }
+    }
+    assert.equal(multilangGoldCaseForLanguage("rust")?.id, "gold-multilang-rust");
+    assert.equal(multilangGoldCaseForLanguage("kotlin"), undefined);
+  });
+
+  test("gold scopes are bounded: whitelist, excluded prefixes/files respected", () => {
+    const python = multilangGoldCaseForLanguage("python") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.equal(multilangGoldScopeIncludes(python, "test_repo/models.py"), true);
+    assert.equal(multilangGoldScopeIncludes(python, "ignore_this_dir_with_postfix/ignored_module.py"), false);
+    const cpp = multilangGoldCaseForLanguage("cpp") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.equal(multilangGoldScopeIncludes(cpp, "a.cpp"), true);
+    assert.equal(multilangGoldScopeIncludes(cpp, "CXX20/b.cpp"), false);
+    const yaml = multilangGoldCaseForLanguage("yaml") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.equal(multilangGoldScopeIncludes(yaml, "config.yaml"), true);
+    assert.equal(multilangGoldScopeIncludes(yaml, "diagnostics_sample.yaml"), false);
+  });
+
+  test("goldDefinitionHits matches exact file:line:name across declarations and keys", () => {
+    const facts = new Map([
+      ["a.py", { declarations: [{ name: "f", range: { startLine: 3 } }, { name: null, range: { startLine: 9 } }], topLevelKeys: [] }],
+      ["config.json", { declarations: [], topLevelKeys: [{ name: "app", range: { startLine: 2 } }] }],
+    ]);
+    const hits = goldDefinitionHits(facts, [
+      { file: "a.py", line: 3, name: "f" },
+      { file: "config.json", line: 2, name: "app" },
+      { file: "a.py", line: 4, name: "f" },
+    ]);
+    assert.equal(hits.hits, 2);
+    assert.equal(hits.total, 3);
+    assert.deepEqual(hits.missed, ["a.py:4:f"]);
+    assert.deepEqual(hits.actual, ["a.py:3:f", "config.json:2:app"]);
+    assert.deepEqual(hits.lines, ["hit a.py:3:f", "hit config.json:2:app", "miss a.py:4:f"]);
+  });
+
+  test("extractCodegraphCallerFiles keeps calls relationships and relativizes temp paths", () => {
+    const root = "/tmp/cie-compare-codegraph-X";
+    const payload = JSON.stringify({
+      definitions: [
+        {
+          callers: [
+            { filePath: `${root}/src/main.rs`, relationships: ["calls"] },
+            { filePath: `${root}/src/main.rs`, relationships: ["imports"] },
+            { filePath: "src/lib.rs", relationships: ["calls", "imports"] },
+          ],
+        },
+      ],
+    });
+    assert.deepEqual(extractCodegraphCallerFiles(payload, root), ["src/lib.rs", "src/main.rs"]);
+    // Non-JSON fallback uses the generic match-file extractor.
+    assert.deepEqual(extractCodegraphCallerFiles("src/a.ts:3:x\n", root), ["src/a.ts"]);
+  });
+});
+
 describe("markdown rendering", () => {
   test("renders tools, per-case rows, defects, and caveats", () => {
     const report: CompareReport = {
@@ -177,7 +252,7 @@ describe("markdown rendering", () => {
           truncatedScope: false,
           cie: { status: "partial", ms: 5, outputBytes: 40, tokensProxy: 10, calls: 1, answerFiles: ["src/user.ts"], answerLines: ["src/user.ts:1 call"], metrics: setMetrics(["src/user.ts"], ["src/user.ts"]), detail: "synthetic" },
           bash: { status: "ok", ms: 7, outputBytes: 400, tokensProxy: 100, calls: 1, answerFiles: ["src/user.ts"], answerLines: [], detail: "rg search" },
-          codegraph: { status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0, answerFiles: [], detail: "codegraph CLI not on PATH" },
+          codegraph: { status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0, answerFiles: [], detail: "codegraph CLI not on PATH", metrics: setMetrics(["src/user.ts"], []) },
           notes: ["note one"],
         },
       ],
@@ -190,5 +265,7 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("CIE delivered fewer output bytes than Bash in 1 case(s)"));
     assert.ok(md.includes("bytes/4"));
     assert.ok(md.includes("n=1"));
+    assert.ok(md.includes("CodeGraph vs gold: recall=0.00"));
+    assert.ok(md.includes("beyond CIE's 15 grammars"));
   });
 });

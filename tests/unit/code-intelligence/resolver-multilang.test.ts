@@ -194,6 +194,21 @@ describe("rust", () => {
     assert.deepEqual(graph.importersOfBinding("src/foo.rs", "bar").direct.map((e) => e.importerFile), ["src/main.rs"]);
   });
 
+  test("grouped use through the Cargo package name resolves bindings, importers, callers", async () => {
+    const graph = await build({
+      "Cargo.toml": lines(`[package]`, `name = "mylib"`, `version = "0.1.0"`, `edition = "2021"`),
+      "src/lib.rs": lines(`pub fn add() -> i32 { 3 }`, `pub struct Greeter;`),
+      "src/main.rs": lines(`use mylib::{add, Greeter};`, `fn main() { let _ = add(); let _g = Greeter; }`),
+    });
+    assert.equal(graph.resolveModule("src/main.rs", "mylib").targetFile, "src/lib.rs");
+    const binding = graph.resolveBinding("src/main.rs", "add");
+    assert.equal(binding.status, "resolved");
+    assert.equal(binding.origin?.file, "src/lib.rs");
+    assert.equal(binding.origin?.name, "add");
+    assert.deepEqual(graph.callersOfBinding("src/lib.rs", "add").map((c) => c.file), ["src/main.rs"]);
+    assert.deepEqual(graph.importersOfBinding("src/lib.rs", "add").direct.map((e) => e.importerFile), ["src/main.rs"]);
+  });
+
   test("glob use is partial/textual; pub use cycles are typed unresolved", async () => {
     const graph = await build({
       ...WS,
@@ -335,6 +350,30 @@ describe("java", () => {
     );
     const wildcardCaller = callers.find((c) => c.file === "src/other/Wild.java");
     assert.equal(wildcardCaller?.confidence, "textual-candidate");
+  });
+
+  test("single-segment package visibility resolves same-package types and member callers", async () => {
+    const graph = await build({
+      "src/demo/Utils.java": lines(
+        `package demo;`,
+        `public class Utils {`,
+        `  public static void printHello() {}`,
+        `}`,
+      ),
+      "src/demo/Main.java": lines(
+        `package demo;`,
+        `public class Main {`,
+        `  public static void main(String[] args) { Utils.printHello(); }`,
+        `}`,
+      ),
+    });
+    const binding = graph.resolveBinding("src/demo/Main.java", "Utils");
+    assert.equal(binding.status, "resolved");
+    assert.equal(binding.origin?.file, "src/demo/Utils.java");
+    assert.deepEqual(
+      graph.callersOfBinding("src/demo/Utils.java", "printHello").map((c) => c.file),
+      ["src/demo/Main.java"],
+    );
   });
 });
 

@@ -306,7 +306,7 @@ function parseRustUseText(text: string): { isPub: boolean; specifier: string; bi
   const braceAt = body.indexOf("::{");
   if (braceAt !== -1 && body.endsWith("}")) {
     const prefix = body.slice(0, braceAt);
-    const inner = body.slice(braceAt + 2, -1);
+    const inner = body.slice(braceAt + 3, -1);
     for (const rawItem of inner.split(",")) {
       const item = rawItem.trim();
       if (item === "") continue;
@@ -512,12 +512,18 @@ export function createMultilangResolverGraph(
       }
     }
     const packageStmt = stmts.find((s) => s.kind === "package");
+    // Single-segment package declarations arrive with a null specifier (no
+    // scoped-identifier node in the syntax facts); recover the name from the
+    // retained statement text (`package demo;`) instead of losing the package.
+    const packageName =
+      packageStmt?.specifier ??
+      (packageStmt !== undefined ? (/^package\s+([A-Za-z_][\w.]*)\s*;?$/.exec(packageStmt.text.trim())?.[1] ?? null) : null);
     const namespaces = new Set<string>();
     for (const rec of decls) if (rec.decl.kind === "namespace" && rec.decl.name !== null) namespaces.add(rec.decl.name);
     graphs.set(path, {
       path, content, facts, lang, decls, declsByName, stmts,
       exportsByName: new Map(), importBindingsByLocal,
-      packageName: packageStmt?.specifier ?? null,
+      packageName,
       namespaces,
     });
   }
@@ -729,7 +735,18 @@ export function createMultilangResolverGraph(
     }
     let lastMissing: RustPathHit = { status: "missing", candidates: [], reason: "module-not-found" };
     for (const poss of possibilities) {
-      if (poss.rest.length === 0) continue;
+      if (poss.rest.length === 0) {
+        // Bare crate name (`use mylib;` / specifier "mylib"): the crate root
+        // module file itself (lib.rs/main.rs/mod.rs) is the target.
+        if (poss.kind === "named" || poss.kind === "crate") {
+          const rootHit = probeRustModule(poss.baseDir, []);
+          if (rootHit.status === "resolved" && rootHit.targetFile !== undefined) {
+            return { status: "resolved", targetFile: rootHit.targetFile, itemName: head, isModule: true, candidates: rootHit.candidates, guessedCrate: poss.guessed };
+          }
+          if (rootHit.status === "ambiguous") return { status: "ambiguous", candidates: rootHit.candidates, reason: "ambiguous-target" };
+        }
+        continue;
+      }
       const moduleHit = probeRustModule(poss.baseDir, poss.rest);
       if (moduleHit.status === "ambiguous") return { status: "ambiguous", candidates: moduleHit.candidates, reason: "ambiguous-target" };
       if (moduleHit.status === "resolved") {
