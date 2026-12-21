@@ -17,8 +17,9 @@
  * an empty result states its scope/coverage and never claims completeness or proof of absence.
  */
 
+import { statSync } from "node:fs";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   createFindToolDefinition,
@@ -1045,14 +1046,42 @@ export function createSearchTool(
         if (p === "" || p === ".") return scopePath;
         return `${scopePath}/${p}`;
       };
+      interface FallbackGroup { readonly lines: string[]; readonly sortPath: string; readonly sortLine: number }
       const footers: string[] = [];
       let capped = false;
       let sawSeparator = false;
-      const groups: string[][] = [];
+      const groups: FallbackGroup[] = [];
       if (unit === "matches") {
-        const matchLine = /^(.+?):(\d+):(.*)$/;
-        const contextLine = /^(.+?)-(\d+)-(.*)$/;
-        let current: string[] | undefined;
+        // Host rows are `${path}:${line}: ${text}` (match) / `${path}-${line}- ${text}`
+        // (context): the real delimiter is `:<digits>: ` / `-<digits>- ` (space or end
+        // after the closing separator), never a bare `:<digits>:` inside the path, so a
+        // timestamped filename such as `2026-12-20T10:30:00Z.txt` keeps its embedded
+        // colons. The format stays ambiguous when the path itself — or the matched
+        // text — contains a `:<digits>: ` run, so every candidate delimiter is verified
+        // against the scope root and the earliest candidate naming a real file wins;
+        // with no verified candidate the earliest anchored delimiter is the
+        // deterministic fallback (match before context, as before). The sort key is
+        // captured here at parse time, never re-parsed from the rendered line.
+        interface RowCandidate { readonly path: string; readonly line: number; readonly text: string; readonly isMatch: boolean; readonly index: number }
+        const hostBase = scopeIsFile && scopeRoot !== undefined ? dirname(scopeRoot) : (scopeRoot ?? workspace.root);
+        const hostFileExists = (p: string): boolean => {
+          if (p.length === 0 || p.split("/").includes("..")) return false;
+          try { return statSync(join(hostBase, p)).isFile(); } catch { return false; }
+        };
+        const parseHostRow = (line: string): RowCandidate | undefined => {
+          const candidates: RowCandidate[] = [];
+          for (const [pattern, isMatch] of [[/:(\d+):(?: |$)/g, true], [/-\(\d+\)-(?: |$)/g, false]] as const) {
+            for (const m of line.matchAll(pattern)) {
+              candidates.push({ path: line.slice(0, m.index), line: Number(m[1]), text: line.slice(m.index + m[0].length), isMatch, index: m.index });
+            }
+          }
+          if (candidates.length === 0) return undefined;
+          candidates.sort((a, b) => a.index - b.index);
+          return candidates.find((c) => hostFileExists(c.path))
+            ?? candidates.find((c) => c.isMatch)
+            ?? candidates[0];
+        };
+        let current: FallbackGroup | undefined;
         let leadContext: string[] = [];
         for (const line of body.split("\n")) {
           if (line === "") continue;
@@ -1065,33 +1094,34 @@ export function createSearchTool(
           // Rows parse before any notice classification: a structurally valid
           // match/context row is an entry even when its text or filename looks
           // like a host notice (e.g. `[entry].ts:1: refreshSession [limit reached]`).
-          const match = matchLine.exec(line);
-          const context = match === null ? contextLine.exec(line) : null;
-          const parsed = match ?? context;
-          if (parsed === null) {
+          const parsed = parseHostRow(line);
+          if (parsed === undefined) {
             if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
             // Unrecognised host line: keep it with the group it trails rather than counting it.
-            if (current !== undefined) current.push(line); else leadContext.push(line);
+            if (current !== undefined) current.lines.push(line); else leadContext.push(line);
             continue;
           }
-          const rendered = `${scopedPathOf(parsed[1]!)}${match === null ? "-" : ":"}${parsed[2]!}${match === null ? "-" : ":"}${parsed[3]!}`;
-          if (match !== null) {
+          const scoped = scopedPathOf(parsed.path);
+          const sep = parsed.isMatch ? ":" : "-";
+          const rendered = `${scoped}${sep}${String(parsed.line)}${sep} ${parsed.text}`;
+          if (parsed.isMatch) {
             if (current !== undefined) groups.push(current);
-            current = [...leadContext, rendered];
+            current = { lines: [...leadContext, rendered], sortPath: scoped, sortLine: parsed.line };
             leadContext = [];
           } else if (current !== undefined) {
-            current.push(rendered);
+            current.lines.push(rendered);
           } else {
             leadContext.push(rendered);
           }
         }
         if (current !== undefined) groups.push(current);
-        else if (leadContext.length > 0 && groups.length === 0) groups.push(leadContext);
+        else if (leadContext.length > 0 && groups.length === 0) groups.push({ lines: leadContext, sortPath: leadContext[0] ?? "", sortLine: 0 });
       } else {
         for (const line of body.split("\n")) {
           if (line === "") continue;
           if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
-          groups.push([scopedPathOf(line)]);
+          const scoped = scopedPathOf(line);
+          groups.push({ lines: [scoped], sortPath: scoped, sortLine: 0 });
         }
       }
       // Host multi-file order varies between invocations (parallel traversal), so pages
@@ -1100,19 +1130,9 @@ export function createSearchTool(
       // keeping each match's context lines attached to its group. The sort is stable, so
       // equal keys keep host order. A capped body sorts only what was delivered; the
       // capped handling below still refuses an exact past-end total for it.
-      const groupKey = (group: readonly string[]): { readonly path: string; readonly line: number } => {
-        if (unit === "files") return { path: group[0] ?? "", line: 0 };
-        for (const line of group) {
-          const parsed = /^(.+?):(\d+):/.exec(line) ?? /^(.+?)-(\d+)-/.exec(line);
-          if (parsed !== null) return { path: parsed[1]!, line: Number(parsed[2]) };
-        }
-        return { path: group[0] ?? "", line: 0 };
-      };
       groups.sort((a, b) => {
-        const ka = groupKey(a);
-        const kb = groupKey(b);
-        if (ka.path !== kb.path) return ka.path < kb.path ? -1 : 1;
-        return ka.line - kb.line;
+        if (a.sortPath !== b.sortPath) return a.sortPath < b.sortPath ? -1 : 1;
+        return a.sortLine - b.sortLine;
       });
       const total = groups.length;
       if (offset > 0 && offset >= total) {
@@ -1132,7 +1152,7 @@ export function createSearchTool(
       const windowedLines: string[] = [];
       windowed.forEach((group, i) => {
         if (i > 0 && sawSeparator) windowedLines.push("--");
-        windowedLines.push(...group);
+        windowedLines.push(...group.lines);
       });
       const extraFooters: string[] = [];
       if (params.limit !== undefined && omitted > 0) {
@@ -1288,7 +1308,7 @@ export function createSearchTool(
             rendered.sort((a, b) => a.localeCompare(b));
             // Re-sort rendered lines by (path, numeric line) for stable grouped output.
             const parsed = rendered.map((line) => {
-              const m = /^(.+?)[:\-]((?:\d+))[:\-]/.exec(line);
+              const m = /^(.+?)[:\-](\d+)[:\-](?: |$)/.exec(line);
               return { line, path: m?.[1] ?? line, n: m === null ? 0 : Number(m[2]) };
             });
             parsed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.n - b.n));

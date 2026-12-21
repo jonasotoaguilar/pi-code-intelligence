@@ -1486,6 +1486,30 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.doesNotMatch(textOf(past), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
   });
 
+  test("sorts fallback pages by the full path of timestamped filenames", async () => {
+    const scope = "exports";
+    const names = ["2026-12-20T10-notes.txt", "2026-12-20T10:30:00Z.txt"];
+    for (const name of names) {
+      await fixture.write(`${scope}/${name}`, "refreshSession export\n");
+    }
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "synthetic missing index" },
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    for (const [offset, name] of names.entries()) {
+      const result = await tool.execute(
+        `timestamp-page-${offset}`,
+        { query: "refreshSession", scope, limit: 1, offset },
+        undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(result["isError"], undefined, textOf(result));
+      assert.deepEqual(
+        textOf(result).split("\n").filter((line) => line.startsWith(`${scope}/`)),
+        [`${scope}/${name}:1: refreshSession export`],
+      );
+    }
+  });
+
   test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
