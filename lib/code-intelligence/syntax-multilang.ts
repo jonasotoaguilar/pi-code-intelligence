@@ -22,6 +22,16 @@
  *   A top-level JSON array / YAML sequence yields no keys (documented, not an error).
  * - Bash emits one `command` call fact per simple command (excluding `source`/`.`,
  *   which are `source` statements); `export` is both a statement and a variable decl.
+ * - Any grammar `ERROR` node makes the file `parser-failure` (never a fabricated `ok`)
+ *   with the ERROR line range in `errors` and a limit reason naming the suppression:
+ *   orphan fragments inside an ERROR node are grammar recovery inventions (e.g. bash
+ *   keywords `then`/`fi` parsed as commands) and are suppressed, complete facts
+ *   outside ERROR nodes are retained, and complete body-bearing constructs inside an
+ *   ERROR node (e.g. a balanced bash function definition the grammar wrapped into the
+ *   ERROR) are recovered. YAML additionally recovers structurally complete
+ *   top-level pairs that are direct children of a document-level ERROR (the whole
+ *   document flattened by an unclosed flow collection); pairs touching an ERROR
+ *   node are never emitted.
  *
  * Dynamic grammar loading and the process-wide registration constraint: `@ast-grep/napi`
  * honours only the FIRST `registerDynamicLanguage` call in a process (probed: a later
@@ -414,6 +424,25 @@ const BODY_KINDS: ReadonlySet<string> = new Set([
   "argument_list",
 ]);
 
+/**
+ * Container kinds that mark a node inside an ERROR subtree as a complete construct
+ * (BODY_KINDS minus `argument_list`, so bare calls never qualify): the node has a
+ * balanced body of its own, so it cannot be a recovery fragment.
+ */
+const RECOVERY_CONTAINER_KINDS: ReadonlySet<string> = new Set([
+  "block",
+  "compound_statement",
+  "declaration_list",
+  "field_declaration_list",
+  "class_body",
+  "interface_body",
+  "enum_body",
+  "enum_variant_list",
+  "enumerator_list",
+  "body_statement",
+  "constructor_body",
+]);
+
 interface WalkContext {
   readonly enclosingName: string | null;
   /** `class` | `impl` | `trait` | `module` | `namespace` | `function` | null — drives method-vs-function. */
@@ -569,6 +598,8 @@ export function extractMultilangSyntaxFactsFromSource(
     for (const child of children) collectLeaves(child, out);
     return out;
   };
+  const subtreeHasError = (node: MultilangAstNodeLike): boolean =>
+    node.kind() === "ERROR" || kids(node).some((child) => subtreeHasError(child));
   const isIdentifierLeaf = (node: MultilangAstNodeLike): boolean =>
     IDENTIFIER_KINDS.has(node.kind()) || /identifier$/.test(node.kind());
   /** Leftmost identifier-ish leaf text (the `obj` of `obj.method`, the `app` of `app::fn`). */
@@ -899,16 +930,40 @@ export function extractMultilangSyntaxFactsFromSource(
   function visit(node: MultilangAstNodeLike, ctx: WalkContext): void {
     const kind = node.kind();
     if (kind === "ERROR") {
+      const range = nodeRange(node);
       if (!ctx.insideError && errors.length < MAX_ERRORS) {
         const start = node.range().start.index;
         if (!errorStarts.has(start)) {
           errorStarts.add(start);
           const { text } = slice(node, 200);
-          errors.push({ message: `parse ERROR node: ${JSON.stringify(text.slice(0, 80))}`, text, range: nodeRange(node) });
+          errors.push({
+            message: `parse ERROR node at line ${range.startLine}: ${JSON.stringify(text.slice(0, 80))}; facts inside the ERROR node are suppressed, facts outside ERROR nodes are retained`,
+            text,
+            range,
+          });
         }
       }
-      descend(node, { ...ctx, insideError: true });
+      const suppressionReason =
+        "parser-failure: facts inside ERROR node(s) suppressed (complete body-bearing constructs recovered); facts outside ERROR nodes retained (see errors for line ranges)";
+      if (!limitReasons.includes(suppressionReason)) limitReasons.push(suppressionReason);
+      // Descend suppressed: tree-sitter recovery invents orphan fragments there
+      // (bash `then`/`fi` become commands), which must not become facts. Complete
+      // body-bearing constructs are recovered by the insideError gate in visit().
+      // The retained root tree still lets the YAML pass below recover complete
+      // document-level pairs. Sibling ERROR nodes are visited and reported too.
+      for (const child of kids(node)) visit(child, { ...ctx, insideError: true });
       return;
+    }
+    if (ctx.insideError) {
+      const recoverable =
+        node.isNamed?.() !== false &&
+        !subtreeHasError(node) &&
+        kids(node).some((child) => RECOVERY_CONTAINER_KINDS.has(child.kind()));
+      if (!recoverable) {
+        for (const child of kids(node)) visit(child, ctx);
+        return;
+      }
+      ctx = { ...ctx, insideError: false };
     }
 
     switch (grammar) {
@@ -1779,12 +1834,28 @@ export function extractMultilangSyntaxFactsFromSource(
       default: return "scalar";
     }
   };
+  const seenTopLevelKeys = new Set<string>();
   const addTopLevelKey = (name: string, pairNode: MultilangAstNodeLike, valueKind: string): void => {
     if (topLevelKeys.length >= MULTILANG_MAX_FACTS_PER_KIND) {
       noteTruncation("top-level key facts truncated at cap");
       return;
     }
-    topLevelKeys.push({ name, text: slice(pairNode).text, valueKind, range: nodeRange(pairNode) });
+    const range = nodeRange(pairNode);
+    const seenKey = `${name}@${range.startUtf16}:${range.endUtf16}`;
+    if (seenTopLevelKeys.has(seenKey)) return;
+    seenTopLevelKeys.add(seenKey);
+    topLevelKeys.push({ name, text: slice(pairNode).text, valueKind, range });
+  };
+  /** Emits one YAML pair as a top-level key; pairs touching an ERROR node are never emitted. */
+  const addYamlPair = (pair: MultilangAstNodeLike): void => {
+    if (subtreeHasError(pair)) return;
+    const keyNode = kids(pair)[0];
+    const valueNode = kids(pair).find((child, idx) => idx > 0 && child.kind() !== ":");
+    if (keyNode === undefined) return;
+    const keyInner = kids(keyNode).find((c) => c.isNamed?.() ?? false);
+    const rawName = (keyInner ?? keyNode).text();
+    const name = rawName.startsWith('"') || rawName.startsWith("'") ? stringInnerText(keyInner ?? keyNode) : rawName;
+    addTopLevelKey(name, pair, valueNode !== undefined ? yamlValueKind(valueNode) : "scalar");
   };
   if (grammar === "json") {
     const doc = kids(root)[0];
@@ -1810,13 +1881,30 @@ export function extractMultilangSyntaxFactsFromSource(
       if (mapping.kind() !== "block_mapping" && mapping.kind() !== "flow_mapping") continue;
       for (const pair of kids(mapping)) {
         if (pair.kind() !== "block_mapping_pair" && pair.kind() !== "flow_mapping_pair") continue;
-        const keyNode = kids(pair)[0];
-        const valueNode = kids(pair).find((c, idx) => idx > 0 && c.kind() !== ":");
-        if (keyNode === undefined) continue;
-        const keyInner = kids(keyNode).find((c) => c.isNamed?.() ?? false);
-        const rawName = (keyInner ?? keyNode).text();
-        const name = rawName.startsWith('"') || rawName.startsWith("'") ? stringInnerText(keyInner ?? keyNode) : rawName;
-        addTopLevelKey(name, pair, valueNode !== undefined ? yamlValueKind(valueNode) : "scalar");
+        addYamlPair(pair);
+      }
+    }
+    // Document-level ERROR (root ERROR, or ERROR directly under a document): an
+    // unclosed flow collection flattens the whole document, so no mapping node
+    // exists for the loop above. Structurally complete pairs that remain direct
+    // children of that ERROR (key + `:` + value, ERROR-free subtree) are honest
+    // partial facts and are recovered; flattened fragments are not pairs and are
+    // never fabricated into keys. The file stays parser-failure either way.
+    if (errors.length > 0) {
+      const documentLevelErrors: MultilangAstNodeLike[] = [];
+      if (root.kind() === "ERROR") documentLevelErrors.push(root);
+      for (const docNode of kids(root)) {
+        if (docNode.kind() !== "document") continue;
+        for (const child of kids(docNode)) {
+          if (child.kind() === "ERROR") documentLevelErrors.push(child);
+        }
+      }
+      for (const errorNode of documentLevelErrors) {
+        for (const child of kids(errorNode)) {
+          if (child.kind() !== "block_mapping_pair" && child.kind() !== "flow_mapping_pair") continue;
+          if (!hasChildKind(child, ":")) continue;
+          addYamlPair(child);
+        }
       }
     }
   }

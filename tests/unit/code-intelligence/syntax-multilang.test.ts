@@ -661,6 +661,55 @@ describe("json and yaml structural facts", () => {
   });
 });
 
+describe("parser-failure partial facts (Serena diagnostics constructs)", () => {
+  // The offline comparison (benchmarks/reports/cie-offline-compare.md) flagged one
+  // bash and one yaml parser-failure on the Serena fixtures. Those files
+  // (diagnostics_sample.sh / diagnostics_sample.yaml) are intentionally malformed
+  // LSP-diagnostics samples, so the honest outcome is parser-failure — never a
+  // fabricated ok — with a precise ERROR location/limit reason, no facts invented
+  // from inside the ERROR node, and complete facts outside it retained.
+  test("bash: `if then` (missing condition) is parser-failure with no invented commands", async () => {
+    const source = [`#!/usr/bin/env bash`, `if then`, `  echo "$missingGreeting"`, `fi`, ``].join("\n");
+    const facts = await factsFor("diagnostics_sample.sh", source);
+    assert.equal(facts.parseStatus, "parser-failure");
+    assert.ok(facts.errors.length > 0);
+    assert.equal(facts.errors[0]?.range?.startLine, 2);
+    assert.ok(facts.errors[0]?.message.includes("line 2"), facts.errors[0]?.message);
+    assert.ok(facts.errors[0]?.message.includes("suppressed"), facts.errors[0]?.message);
+    assert.ok(facts.limitReasons.some((r) => r.includes("ERROR")), facts.limitReasons.join(";"));
+    // Recovery words inside the ERROR node (`then`, `fi`) are not commands.
+    assert.deepEqual(facts.calls, []);
+    assert.deepEqual(facts.declarations, []);
+  });
+
+  test("bash: complete facts before a malformed construct are retained, ERROR interior suppressed", async () => {
+    const source = [`greet() {`, `  echo hi`, `}`, `if then`, `  echo "$missingGreeting"`, `fi`, ``].join("\n");
+    const facts = await factsFor("partial.sh", source);
+    assert.equal(facts.parseStatus, "parser-failure");
+    assert.equal(decl(facts, "greet")?.kind, "function");
+    assert.deepEqual(
+      facts.calls.map((c) => c.calleeText),
+      ["echo"],
+    );
+    assert.equal(facts.calls[0]?.range.startLine, 2);
+  });
+
+  test("yaml: unclosed flow sequence is parser-failure; the complete pair before it is retained", async () => {
+    const source = [`name: diagnostics`, `value:`, `  - good`, `  -`, `    broken: [`, ``].join("\n");
+    const facts = await factsFor("diagnostics_sample.yaml", source);
+    assert.equal(facts.parseStatus, "parser-failure");
+    assert.ok(facts.errors.length > 0);
+    assert.equal(facts.errors[0]?.range?.startLine, 1);
+    assert.ok(facts.limitReasons.some((r) => r.includes("ERROR")), facts.limitReasons.join(";"));
+    // Only the structurally complete `name` pair survives; `value`/`broken` are not fabricated.
+    assert.deepEqual(
+      facts.topLevelKeys.map((k) => [k.name, k.valueKind]),
+      [["name", "string"]],
+    );
+    assert.equal(facts.topLevelKeys[0]?.range.startLine, 1);
+  });
+});
+
 describe("ranges: unicode and CRLF", () => {
   test("emoji/CJK comment before a rust use keeps utf16/byte/line exact", async () => {
     const source = `// 😀😀 漢字\nuse std::io::Read;\nfn f() { helper(); }\n`;
@@ -815,6 +864,27 @@ describe("backend sharing, determinism, no root retention", () => {
 });
 
 describe("optional real fixture", () => {
+  test("serena bash/yaml diagnostics samples stay honest parser-failures when present", async () => {
+    const bashReal = "/home/sv-home/dev/upstream/serena/test/resources/repos/bash/test_repo/diagnostics_sample.sh";
+    if (existsSync(bashReal)) {
+      const facts = await extractMultilangSyntaxFactsFromFile(bashReal);
+      assert.equal(facts.parseStatus, "parser-failure");
+      assert.deepEqual(
+        facts.calls.filter((c) => c.calleeText === "then" || c.calleeText === "fi"),
+        [],
+      );
+    }
+    const yamlReal = "/home/sv-home/dev/upstream/serena/test/resources/repos/yaml/test_repo/diagnostics_sample.yaml";
+    if (existsSync(yamlReal)) {
+      const facts = await extractMultilangSyntaxFactsFromFile(yamlReal);
+      assert.equal(facts.parseStatus, "parser-failure");
+      assert.deepEqual(
+        facts.topLevelKeys.map((k) => k.name),
+        ["name"],
+      );
+    }
+  });
+
   test("serena python test_repo utils.py parses read-only when present", async () => {
     const real = "/home/sv-home/dev/upstream/serena/test/resources/repos/python/test_repo/test_repo/utils.py";
     if (!existsSync(real)) return;
