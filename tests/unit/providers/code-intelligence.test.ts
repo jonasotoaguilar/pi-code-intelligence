@@ -15,6 +15,7 @@ import type { StructuralProvider } from "../../../contracts/ports.ts";
 import { createCodeIntelligenceProvider } from "../../../lib/providers/code-intelligence.ts";
 import { createCieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
 import type { SyntaxAstBackend } from "../../../lib/code-intelligence/syntax.ts";
+import { loadDefaultMultilangBackend } from "../../../lib/code-intelligence/syntax-multilang.ts";
 import { loadDefaultAstGrepBackend } from "../../../lib/pi/tools/rewrite-ast.ts";
 import { contextFor, makeTempTree, sha256Hex, type TempTree } from "../workspace/support.ts";
 
@@ -530,5 +531,241 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
     assert.ok(!source.includes("child_process"));
     assert.ok(!source.includes("spawnSync"));
     assert.ok(!/codegraph/i.test(source));
+  });
+});
+
+describe("createCodeIntelligenceProvider: multi-language search", () => {
+  const MULTI: Readonly<Record<string, string>> = {
+    "app.py": `from helpers import helper_py\ndef greet_py(name):\n    return name\n`,
+    "main.rs": `use std::collections::HashMap;\npub fn greet_rust() -> i32 { 42 }\n`,
+    "main.go": `package main\n\nimport "fmt"\n\nfunc GreetGo() string { return fmt.Sprint("hi") }\n`,
+    "Main.java": `package demo;\n\npublic class GreeterJava {\n  public String greetJava() { return "hi"; }\n}\n`,
+    "main.c": `#include <stdio.h>\n\nint greet_c(void) { return 1; }\n`,
+    "main.cpp": `namespace demo_ns {\nint greet_cpp() { return 2; }\n}\n`,
+    "Program.cs": `namespace DemoNs {\n  public class GreeterCs {\n    public string GreetCs() { return "hi"; }\n  }\n}\n`,
+    "greeter.rb": `require_relative "helper_rb"\n\nclass GreeterRb\n  def greet_rb\n    "hi"\n  end\nend\n`,
+    "greeter.lua": `local function greet_lua() return "hi" end\n`,
+    "greet.sh": `greet_bash() {\n  echo hi\n}\n`,
+    "data.json": `{ "jsonKey": "hello", "count": 3 }\n`,
+    "config.yaml": `yamlKey: hello\ncount: 3\n`,
+    "package.json": JSON.stringify({ name: "multi" }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+  };
+
+  function multiFixture(): TempTree {
+    const tree = makeTempTree();
+    for (const [path, content] of Object.entries(MULTI)) tree.write(path, content);
+    return tree;
+  }
+
+  const MULTI_LANGUAGES = ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "python", "ruby", "rust", "yaml"];
+
+  test("open/status report observed multilang languages honestly; files counted once", async () => {
+    const tree = multiFixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "ready");
+      assert.ok(opened.status === "ready");
+      assert.deepEqual([...opened.index.languages].sort(), MULTI_LANGUAGES);
+      assert.equal(opened.index.counts?.files, 14);
+      assert.equal((opened.index.counts?.nodes ?? 0) > 0, true);
+      const caps = provider.capabilities();
+      assert.ok(caps.languages.includes("python"), "capabilities gain observed languages after a load");
+      assert.ok(caps.languages.includes("javascript") && caps.languages.includes("typescript"));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("search finds exact verified declarations across all multilang grammars plus JSON/YAML keys", async () => {
+    const tree = multiFixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const expected: readonly (readonly [string, string, string])[] = [
+        ["greet_py", "app.py", "function"],
+        ["greet_rust", "main.rs", "function"],
+        ["GreetGo", "main.go", "function"],
+        ["greetJava", "Main.java", "method"],
+        ["greet_c", "main.c", "function"],
+        ["greet_cpp", "main.cpp", "function"],
+        ["GreetCs", "Program.cs", "method"],
+        ["greet_rb", "greeter.rb", "method"],
+        ["greet_lua", "greeter.lua", "function"],
+        ["greet_bash", "greet.sh", "function"],
+        ["jsonKey", "data.json", "property"],
+        ["yamlKey", "config.yaml", "property"],
+      ];
+      for (const [term, file, symbolKind] of expected) {
+        const outcome = await provider.search(contextFor(tree.root), { term });
+        assert.equal(outcome.status, "ok", `${term}: ${JSON.stringify(outcome)}`);
+        const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+        const item = items.find((i) => i["name"] === term && i["symbolKind"] === symbolKind);
+        assert.ok(item, `${term}: expected symbol item ${symbolKind} in ${file}, got ${JSON.stringify(items)}`);
+        const refs = item["refs"] as readonly Record<string, unknown>[];
+        assert.equal(refs[0]?.["relativePath"], file);
+        assert.equal(refs[0]?.["contentHash"], sha256Hex(MULTI[file] as string));
+        assert.equal(item["confidence"], "verified");
+        assert.equal(item["freshness"], "current");
+        assert.ok(Number(refs[0]?.["startLine"]) >= 1);
+      }
+      // Import-like statement facts match on binding names, never by guessed resolution.
+      const stmt = await provider.search(contextFor(tree.root), { term: "helper_py" });
+      assert.equal(stmt.status, "ok");
+      const stmtItems = (valued(stmt).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(stmtItems.some((i) => i["symbolKind"] === "import" && String(i["signature"] ?? "").includes("helper_py")));
+      const rustStmt = await provider.search(contextFor(tree.root), { term: "HashMap" });
+      assert.equal(rustStmt.status, "ok");
+      const rustItems = (valued(rustStmt).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(rustItems.some((i) => i["symbolKind"] === "use"));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("multilang facts are parsed once per snapshot/open and cached across searches", async () => {
+    const tree = multiFixture();
+    let parses = 0;
+    const provider = createCodeIntelligenceProvider({
+      loadMultilangBackend: async () => {
+        const inner = await loadDefaultMultilangBackend();
+        assert.ok(inner, "optional @ast-grep/napi backend expected in this environment");
+        return {
+          parse(grammar: string, source: string) {
+            parses += 1;
+            return inner.parse(grammar, source);
+          },
+          pattern: (grammar: string, source: string) => inner.pattern(grammar, source),
+          ...(inner.ensureLanguage !== undefined
+            ? { ensureLanguage: (grammar: string) => inner.ensureLanguage!(grammar) }
+            : {}),
+        };
+      },
+    });
+    try {
+      const first = await provider.search(contextFor(tree.root), { term: "greet_py" });
+      assert.equal(first.status, "ok");
+      const afterFirst = parses;
+      assert.ok(afterFirst >= 12, `expected one parse per multilang file, got ${afterFirst}`);
+      const second = await provider.search(contextFor(tree.root), { term: "GreetGo" });
+      assert.equal(second.status, "ok");
+      assert.equal(parses, afterFirst, "second search must not reparse");
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("inspect verifies a multilang ref fresh, then stale after an edit", async () => {
+    const tree = multiFixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const ctx = contextFor(tree.root);
+      const found = await provider.search(ctx, { term: "greet_py" });
+      const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+      const item = items.find((i) => i["name"] === "greet_py") as { refs: readonly Record<string, unknown>[] };
+      const ref = {
+        workspaceId: "ws-unit",
+        relativePath: String(item.refs[0]?.["relativePath"]),
+        contentHash: String(item.refs[0]?.["contentHash"]),
+        startLine: Number(item.refs[0]?.["startLine"]),
+        endLine: Number(item.refs[0]?.["endLine"]),
+        symbol: "greet_py",
+      };
+      const fresh = await provider.inspect(ctx, ref);
+      assert.equal(fresh.status, "ok");
+      const freshItems = (valued(fresh).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(String(freshItems[0]?.["text"]).includes("greet_py"));
+      tree.write("app.py", "def renamed_py(name):\n    return name\n");
+      const stale = await provider.inspect(ctx, ref);
+      assert.equal(stale.status, "stale");
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("relationships/impact for a multilang declaration are terminal unsupported and trigger the injected fallback once", async () => {
+    const tree = multiFixture();
+    const noFallback = createCodeIntelligenceProvider();
+    try {
+      const rel = await noFallback.relationships(contextFor(tree.root), { direction: "callers", symbol: "greet_py" });
+      assert.equal(rel.status, "unsupported");
+      assert.ok(rel.status === "unsupported" && rel.capability === "relationships" && rel.detail.includes("multilang-relationships-unsupported"));
+      const callee = await noFallback.relationships(contextFor(tree.root), { direction: "callees", symbol: "greet_rust" });
+      assert.equal(callee.status, "unsupported");
+      const impact = await noFallback.impact(contextFor(tree.root), { symbol: "GreetGo", depth: 1 });
+      assert.equal(impact.status, "unsupported");
+      assert.ok(impact.status === "unsupported" && impact.capability === "impact" && impact.detail.includes("multilang-relationships-unsupported"));
+      // JS/TS behavior is unchanged: an unknown symbol stays partial, never unsupported.
+      const unknown = await noFallback.relationships(contextFor(tree.root), { direction: "callers", symbol: "noSuchSymbolAnywhere" });
+      assert.equal(unknown.status, "partial");
+    } finally {
+      await noFallback.close();
+    }
+
+    const calls: string[] = [];
+    const fallbackProvider: StructuralProvider = {
+      capabilities: () => ({ search: true, inspect: true, relationships: true, impact: true, sync: true, consistentSnapshot: false, cancellation: true, languages: [] }),
+      async open(ctx) { calls.push("open"); return { status: "ready", index: { initialized: true, state: "ready", pendingChanges: { added: 0, modified: 0, removed: 0 }, rebuildInProgress: false, reindexRecommended: false, parseErrors: 0, languages: [], root: ctx.workspace.root } }; },
+      async search() { calls.push("search"); return { status: "no-matches", value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] } }; },
+      async inspect() { calls.push("inspect"); return { status: "unsupported", capability: "inspect", detail: "fake" }; },
+      async relationships(_ctx, query) {
+        calls.push("relationships");
+        return { status: "ok", value: { items: [{ id: "fake:rel", kind: "relation", provenance: { provider: "fake", operation: "relationships", revision: "fake-1" }, confidence: "inferred", freshness: "current", refs: [], relation: "calls", from: "caller", to: query.symbol }], completeness: "complete-within-scope", unresolved: [], limits: [] } };
+      },
+      async impact() { calls.push("impact"); return { status: "unsupported", capability: "impact", detail: "fake" }; },
+      async status(ctx) { calls.push("status"); return { status: "ok", value: { initialized: true, state: "ready", pendingChanges: { added: 0, modified: 0, removed: 0 }, rebuildInProgress: false, reindexRecommended: false, parseErrors: 0, languages: [], root: ctx.workspace.root } }; },
+      async synchronize() { calls.push("synchronize"); return { status: "ok", value: { pendingBefore: { added: 0, modified: 0, removed: 0 }, pendingAfter: { added: 0, modified: 0, removed: 0 } } }; },
+      async snapshot() { calls.push("snapshot"); return { status: "unsupported", capability: "consistentSnapshot", detail: "fake" }; },
+      async close() { calls.push("close"); },
+    };
+    const provider = createCodeIntelligenceProvider({ fallback: fallbackProvider });
+    try {
+      const delegated = await provider.relationships(contextFor(tree.root), { direction: "callers", symbol: "greet_py" });
+      assert.deepEqual(calls, ["relationships"]);
+      assert.equal(delegated.status, "partial");
+      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:code-intelligence-unsupported:relationships:multilang-relationships-unsupported")));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("a multilang parser failure degrades honestly (degraded open, partial search with the file named)", async () => {
+    const tree = multiFixture();
+    tree.write("broken.py", "x = (\n");
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "degraded");
+      const found = await provider.search(contextFor(tree.root), { term: "greet_py" });
+      assert.equal(found.status, "partial");
+      const value = valued(found).value as { items: readonly Record<string, unknown>[]; limits: readonly string[] };
+      assert.ok(value.items.some((i) => i["name"] === "greet_py"));
+      assert.ok(value.limits.some((l) => l.includes("multilang-parser-failure:broken.py")));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("grammar-unavailable multilang backend never crashes: partial search with named limits", async () => {
+    const tree = multiFixture();
+    const provider = createCodeIntelligenceProvider({ loadMultilangBackend: async () => null });
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "degraded");
+      const found = await provider.search(contextFor(tree.root), { term: "greet_py" });
+      assert.equal(found.status, "partial");
+      const value = valued(found).value as { items: readonly unknown[]; limits: readonly string[] };
+      assert.equal(value.items.length, 0);
+      assert.ok(value.limits.some((l) => l.includes("multilang-grammar-unavailable")));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
   });
 });

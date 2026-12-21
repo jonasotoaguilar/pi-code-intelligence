@@ -13,6 +13,19 @@
  * `ready` to `degraded` and `ok` to `partial`, `impact`/`callees` never claim
  * completeness, and ordinary failures are typed outcomes, never throws.
  *
+ * Multi-language syntax tier: files the snapshot loads under the 12
+ * `syntax-multilang.ts` grammars (python/rust/go/java/c/cpp/csharp/ruby/lua/
+ * bash/json/yaml) are parsed once per cached snapshot/open (eagerly at entry
+ * build, bounded, deadline-checked between files; never re-parsed per query,
+ * no parse roots retained — only plain facts). `search` matches their
+ * declarations, import-like statement bindings, and JSON/YAML top-level keys
+ * with the same byte-verified refs as JS/TS. Semantic resolution stays
+ * JS/TS-only: `relationships`/`impact` for a symbol declared only in a
+ * multi-language file return terminal `unsupported`
+ * (`multilang-relationships-unsupported`) so an injected fallback can answer;
+ * without a fallback that unsupported outcome is the honest answer. Parser
+ * failures and grammar-unavailable files become named gaps, never throws.
+ *
  * Fallback: an injected `fallback` structural provider is consulted exactly
  * once, only for terminal CIE outcomes (`unsupported`, `denied`,
  * `backend-failure` — which includes missing-index/missing-backend reasons),
@@ -58,7 +71,16 @@ import {
   queryStatements,
   type CieQueryWorkspace,
 } from "../code-intelligence/query.ts";
+import { syntaxGrammarForPath } from "../code-intelligence/syntax.ts";
 import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } from "../code-intelligence/syntax.ts";
+import {
+  extractMultilangSyntaxFactsFromSource,
+  loadDefaultMultilangBackend,
+  multilangGrammarForPath,
+  type MultilangAstBackend,
+  type MultilangBackendLoader,
+  type MultilangSyntaxFileFacts,
+} from "../code-intelligence/syntax-multilang.ts";
 import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/indexer.ts";
 
 export const CODE_INTELLIGENCE_PROVIDER_NAME = "code-intelligence";
@@ -83,6 +105,8 @@ export interface CodeIntelligenceProviderOptions {
   /** ast-grep backend seam forwarded to `buildQueryWorkspace`. */
   readonly backend?: SyntaxAstBackend;
   readonly loadBackend?: SyntaxBackendLoader;
+  /** Multi-language backend loader seam; defaults to the batched `@ast-grep/napi` loader in `syntax-multilang.ts`. */
+  readonly loadMultilangBackend?: MultilangBackendLoader;
   readonly maxFiles?: number;
   readonly maxBytes?: number;
   readonly maxFileBytes?: number;
@@ -93,6 +117,8 @@ export interface CodeIntelligenceProviderOptions {
 }
 
 const SUPPORTED_LANGUAGES: readonly string[] = ["javascript", "typescript"];
+const RESOLVER_CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json"]);
+const EMPTY_MULTILANG_FACTS: ReadonlyMap<string, MultilangSyntaxFileFacts> = new Map();
 const NO_PENDING = { added: 0, modified: 0, removed: 0 } as const;
 
 interface CachedWorkspace {
@@ -100,6 +126,22 @@ interface CachedWorkspace {
   readonly ws: CieQueryWorkspace;
   /** path → snapshot content hash, for current-bytes verification. */
   readonly hashByPath: ReadonlyMap<string, string>;
+  /** Plain multi-language syntax facts by path (no parse roots retained); empty until attached at entry build. */
+  readonly multilangFacts: ReadonlyMap<string, MultilangSyntaxFileFacts>;
+  /** Named gaps for multi-language files that could not be parsed cleanly. */
+  readonly multilangGaps: readonly string[];
+}
+
+interface SearchCandidate {
+  readonly file: string;
+  readonly range: CieRange;
+  readonly name: string;
+  readonly symbolKind: string;
+  readonly signature?: string;
+  readonly declaration: boolean;
+  readonly statementKind?: string;
+  readonly targetKind?: string;
+  readonly operation: string;
 }
 
 type EnsureResult =
@@ -141,6 +183,12 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   const indexManager = options.indexManager;
   const cache = new Map<string, CachedWorkspace>();
   const managerHandles = new Map<string, CieWorkspaceHandle>();
+  // Observed-language reporting for `capabilities()` (mirrors the observed
+  // pattern of the other structural provider): seeded with the fully
+  // relationally-supported JS/TS languages, then unioned with every language
+  // a loaded snapshot actually contained. `open`/`status` always report the
+  // exact per-snapshot observed languages, never this union.
+  const observedLanguages = new Set<string>(SUPPORTED_LANGUAGES);
 
   function cacheKey(ctx: RequestContext): string {
     const roots = [...ctx.authorizedScope.readRoots].sort().join("\0");
@@ -157,19 +205,34 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     return { provider: CODE_INTELLIGENCE_PROVIDER_NAME, operation, revision };
   }
 
+  function languageOfPath(path: string): string | null {
+    const jsGrammar = syntaxGrammarForPath(path);
+    if (jsGrammar !== null) return jsGrammar === "JavaScript" ? "javascript" : "typescript";
+    return multilangGrammarForPath(path);
+  }
+
   function languagesOf(snapshot: WorkspaceSnapshot): readonly string[] {
+    if (snapshot.languages !== undefined) return [...snapshot.languages].sort();
     const found = new Set<string>();
     for (const entry of snapshot.entries) {
-      if (/\.(ts|tsx|mts|cts)$/.test(entry.path)) found.add("typescript");
-      else if (/\.(js|jsx|mjs|cjs)$/.test(entry.path)) found.add("javascript");
+      if (RESOLVER_CONFIG_BASENAMES.has(entry.path.slice(entry.path.lastIndexOf("/") + 1))) continue;
+      const language = languageOfPath(entry.path);
+      if (language !== null) found.add(language);
     }
     return [...found].sort();
+  }
+
+  function noteObservedLanguages(snapshot: WorkspaceSnapshot): void {
+    for (const language of languagesOf(snapshot)) observedLanguages.add(language);
   }
 
   function parseErrorsOf(entry: CachedWorkspace): number {
     let count = 0;
     for (const facts of entry.ws.factsByPath.values()) {
       if (facts.grammar !== null && facts.parseStatus !== "ok") count += 1;
+    }
+    for (const facts of entry.multilangFacts.values()) {
+      if (facts.parseStatus !== "ok") count += 1;
     }
     return count;
   }
@@ -180,6 +243,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       entry.snapshot.limits.length > 0 ||
       entry.snapshot.unresolved.length > 0 ||
       entry.ws.limits.length > 0 ||
+      entry.multilangGaps.length > 0 ||
       parseErrorsOf(entry) > 0
     );
   }
@@ -189,6 +253,10 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     let edges = 0;
     for (const facts of entry.ws.factsByPath.values()) {
       nodes += facts.declarations.length + facts.statements.length;
+      edges += facts.calls.length;
+    }
+    for (const facts of entry.multilangFacts.values()) {
+      nodes += facts.declarations.length + facts.statements.length + facts.topLevelKeys.length;
       edges += facts.calls.length;
     }
     const degraded = snapshotDegraded(entry);
@@ -245,7 +313,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       const blocked = precheck(ctx);
       if (blocked !== null) return blocked;
       const hashByPath = new Map(snapshot.entries.map((e) => [e.path, e.contentHash]));
-      return { snapshot, ws, hashByPath };
+      return { snapshot, ws, hashByPath, multilangFacts: EMPTY_MULTILANG_FACTS, multilangGaps: [] };
     } catch (error) {
       return {
         kind: "backend-failure",
@@ -289,6 +357,8 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           snapshot: refreshed.snapshot,
           ws: refreshed.queryWorkspace,
           hashByPath: new Map(refreshed.snapshot.entries.map((e) => [e.path, e.contentHash])),
+          multilangFacts: EMPTY_MULTILANG_FACTS,
+          multilangGaps: [],
         };
       case "denied":
         return { kind: "denied", reason: refreshed.reason, detail: refreshed.detail };
@@ -353,6 +423,85 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     return buildEntry(ctx, mapped.snapshot);
   }
 
+  function emptyMultilangFacts(path: string, grammar: string | null, parseStatus: MultilangSyntaxFileFacts["parseStatus"], message: string): MultilangSyntaxFileFacts {
+    return {
+      path,
+      grammar,
+      language: grammar,
+      parseStatus,
+      provenance: "verified-syntax",
+      confidence: "none",
+      errors: [{ message }],
+      truncated: false,
+      limitReasons: [message],
+      source: { byteLength: 0, utf16Length: 0, lineCount: 0 },
+      statements: [],
+      declarations: [],
+      calls: [],
+      topLevelKeys: [],
+    };
+  }
+
+  /**
+   * Parses every multi-language snapshot file once into plain facts and
+   * attaches them (plus named gaps) to the freshly built entry. Resolver
+   * config basenames are skipped: they are resolver inputs, not declaration
+   * search targets, and tsconfig may be JSONC the strict json grammar would
+   * flag. Deadline/signal are checked between files; grammar-unavailable
+   * and parser failures become facts/gaps, never throws.
+   */
+  async function attachMultilang(ctx: RequestContext, entry: CachedWorkspace): Promise<EnsureResult | CachedWorkspace> {
+    const targets = entry.snapshot.entries.filter((candidate) =>
+      multilangGrammarForPath(candidate.path) !== null &&
+      syntaxGrammarForPath(candidate.path) === null &&
+      !RESOLVER_CONFIG_BASENAMES.has(candidate.path.slice(candidate.path.lastIndexOf("/") + 1)),
+    );
+    if (targets.length === 0) return entry;
+    const pre = precheck(ctx);
+    if (pre !== null) return pre;
+    let backend: MultilangAstBackend | null;
+    try {
+      backend = await (options.loadMultilangBackend ?? loadDefaultMultilangBackend)();
+    } catch {
+      backend = null;
+    }
+    const factsByPath = new Map<string, MultilangSyntaxFileFacts>();
+    const gaps: string[] = [];
+    const grammarAvailable = new Map<string, boolean>();
+    for (const target of targets) {
+      const blocked = precheck(ctx);
+      if (blocked !== null) return blocked;
+      const grammar = multilangGrammarForPath(target.path) as string;
+      let facts: MultilangSyntaxFileFacts;
+      if (backend === null) {
+        facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
+      } else {
+        let available = grammarAvailable.get(grammar);
+        if (available === undefined) {
+          available = backend.ensureLanguage !== undefined
+            ? await backend.ensureLanguage(grammar).catch(() => false)
+            : true;
+          grammarAvailable.set(grammar, available);
+        }
+        if (!available) {
+          facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend`);
+        } else {
+          try {
+            facts = extractMultilangSyntaxFactsFromSource(target.content, { path: target.path, backend, grammar });
+          } catch (error) {
+            facts = emptyMultilangFacts(target.path, grammar, "parser-failure", `parser-failure: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+      factsByPath.set(target.path, facts);
+      if (facts.parseStatus === "grammar-unavailable") gaps.push(`multilang-grammar-unavailable:${grammar}:${target.path}`);
+      else if (facts.parseStatus === "parser-failure") gaps.push(`multilang-parser-failure:${target.path}`);
+      else if (facts.parseStatus !== "ok") gaps.push(`multilang-${facts.parseStatus}:${target.path}`);
+      else if (facts.truncated) gaps.push(`multilang-truncated:${target.path}`);
+    }
+    return { ...entry, multilangFacts: factsByPath, multilangGaps: dedupe(gaps) };
+  }
+
   async function ensure(ctx: RequestContext, forceRefresh = false): Promise<EnsureResult> {
     const pre = precheck(ctx);
     if (pre !== null) return pre;
@@ -363,8 +512,11 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
     const loaded = await loadEntry(ctx);
     if ("kind" in loaded) return loaded as EnsureResult;
-    cache.set(key, loaded);
-    return { kind: "ready", entry: loaded };
+    const enriched = await attachMultilang(ctx, loaded);
+    if ("kind" in enriched) return enriched;
+    noteObservedLanguages(enriched.snapshot);
+    cache.set(key, enriched);
+    return { kind: "ready", entry: enriched };
   }
 
   function ensureToEvidenceOutcome(ensure: EnsureResult): EvidenceOutcome | null {
@@ -449,9 +601,20 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
   function snapshotGaps(entry: CachedWorkspace): { readonly gaps: readonly string[]; readonly unresolved: readonly string[] } {
     return {
-      gaps: dedupe([...entry.snapshot.limits, ...entry.ws.limits]),
+      gaps: dedupe([...entry.snapshot.limits, ...entry.ws.limits, ...entry.multilangGaps]),
       unresolved: [...entry.snapshot.unresolved],
     };
+  }
+
+  /** First multi-language declaration (or JSON/YAML top-level key) with this exact name, when one exists. */
+  function multilangDeclarationOf(entry: CachedWorkspace, symbol: string): { readonly file: string; readonly grammar: string; readonly kind: string } | undefined {
+    for (const [file, facts] of entry.multilangFacts) {
+      const grammar = facts.grammar ?? facts.language ?? "unknown";
+      const decl = facts.declarations.find((d) => d.name === symbol);
+      if (decl !== undefined) return { file, grammar, kind: decl.kind };
+      if (facts.topLevelKeys.some((k) => k.name === symbol)) return { file, grammar, kind: "property" };
+    }
+    return undefined;
   }
 
   async function maybeFallback<T>(
@@ -550,26 +713,103 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       ...res.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`),
     ];
 
-    // Dedupe by range, preferring the declaration-fact item (kind+signature) over the
-    // export-declaration statement fact that covers the same range.
-    const byRange = new Map<string, (typeof res.items)[number]>();
-    for (const item of res.items) {
-      const key = `${item.file}:${item.range.startLine}:${item.range.endLine}`;
+    // Merge JS/TS statement/declaration items with multi-language facts into
+    // one candidate set, deduped by range (declaration facts win over the
+    // statement fact covering the same range), then byte-verify each ref.
+    const byRange = new Map<string, SearchCandidate>();
+    const addCandidate = (candidate: SearchCandidate): void => {
+      const key = `${candidate.file}:${candidate.range.startLine}:${candidate.range.endLine}`;
       const existing = byRange.get(key);
-      const isDeclFact = item.declarationName !== undefined || item.signature !== undefined;
-      if (existing === undefined || (isDeclFact && existing.declarationName === undefined && existing.signature === undefined)) {
-        byRange.set(key, item);
+      if (existing === undefined || (candidate.declaration && !existing.declaration)) byRange.set(key, candidate);
+    };
+    for (const item of res.items) {
+      const isDeclaration = item.declarationName !== undefined || item.signature !== undefined;
+      const name =
+        item.declarationName ??
+        (item.declaredNames.includes(query.term)
+          ? query.term
+          : item.bindings.find((b) => b.sourceName === query.term || b.localName === query.term || b.exportedName === query.term)
+              ?.exportedName ??
+            query.term);
+      addCandidate({
+        file: item.file,
+        range: item.range,
+        name: name ?? query.term,
+        symbolKind: item.declarationKind ?? (isDeclaration ? "declaration" : item.kind),
+        ...(isDeclaration
+          ? { signature: item.signature ?? firstLine(item.text) }
+          : item.kind === "export" || item.kind === "re-export"
+            ? { signature: firstLine(item.text) }
+            : {}),
+        declaration: isDeclaration,
+        statementKind: item.kind,
+        targetKind: item.targetKind,
+        operation: isDeclaration ? "search:declaration" : `search:statement:${item.kind}`,
+      });
+    }
+    for (const [file, facts] of entry.multilangFacts) {
+      const grammar = facts.grammar ?? "unknown";
+      for (const decl of facts.declarations) {
+        if (decl.name !== query.term) continue;
+        addCandidate({
+          file,
+          range: decl.range,
+          name: decl.name,
+          symbolKind: decl.kind,
+          signature: decl.signature,
+          declaration: true,
+          operation: `search:multilang-declaration:${grammar}`,
+        });
+      }
+      for (const stmt of facts.statements) {
+        const binding = stmt.bindings.find(
+          (b) => b.sourceName === query.term || b.localName === query.term || b.exportedName === query.term,
+        );
+        const declared = stmt.declaredNames.includes(query.term);
+        if (binding === undefined && !declared) continue;
+        addCandidate({
+          file,
+          range: stmt.range,
+          name: declared ? query.term : (binding?.exportedName ?? binding?.localName ?? binding?.sourceName ?? query.term),
+          symbolKind: stmt.kind,
+          signature: firstLine(stmt.text),
+          declaration: false,
+          statementKind: stmt.kind,
+          targetKind: stmt.targetKind,
+          operation: `search:multilang-statement:${stmt.kind}`,
+        });
+      }
+      for (const keyFact of facts.topLevelKeys) {
+        if (keyFact.name !== query.term) continue;
+        addCandidate({
+          file,
+          range: keyFact.range,
+          name: keyFact.name,
+          symbolKind: "property",
+          signature: firstLine(keyFact.text),
+          declaration: true,
+          operation: `search:multilang-property:${grammar}`,
+        });
       }
     }
+    const candidates = [...byRange.values()].sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        a.range.startUtf16 - b.range.startUtf16 ||
+        a.symbolKind.localeCompare(b.symbolKind) ||
+        a.name.localeCompare(b.name),
+    );
     const items: Evidence[] = [];
     const stale: StaleLocation[] = [];
-    for (const item of byRange.values()) {
+    for (const candidate of candidates) {
       if (query.kind !== undefined) {
         const matches =
-          item.declarationKind === query.kind || item.targetKind === query.kind || item.kind === query.kind;
+          candidate.symbolKind === query.kind ||
+          candidate.targetKind === query.kind ||
+          candidate.statementKind === query.kind;
         if (!matches) continue;
       }
-      const verified = await verify(ctx, entry, item.file, item.range, query.term);
+      const verified = await verify(ctx, entry, candidate.file, candidate.range, query.term);
       if (verified.stale !== undefined) {
         stale.push(verified.stale);
         gaps.push(verified.gap as string);
@@ -581,36 +821,28 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         continue;
       }
       if (verified.gap !== undefined) gaps.push(verified.gap);
-      const isDeclaration = item.declarationName !== undefined || item.signature !== undefined;
-      const name =
-        item.declarationName ??
-        (item.declaredNames.includes(query.term)
-          ? query.term
-          : item.bindings.find((b) => b.sourceName === query.term || b.localName === query.term || b.exportedName === query.term)
-              ?.exportedName ??
-            query.term);
-      const evidence: Evidence = isDeclaration
+      const evidence: Evidence = candidate.declaration
         ? {
-            id: `code-intelligence:symbol:${verified.ref.relativePath}:${verified.ref.startLine}:${name}`,
+            id: `code-intelligence:symbol:${verified.ref.relativePath}:${verified.ref.startLine}:${candidate.name}`,
             kind: "symbol",
-            provenance: provenance("search:declaration", entry.snapshot.revision),
+            provenance: provenance(candidate.operation, entry.snapshot.revision),
             confidence: "verified",
             freshness: "current",
             refs: [verified.ref],
-            name: name ?? query.term,
-            symbolKind: item.declarationKind ?? "declaration",
-            signature: item.signature ?? firstLine(item.text),
+            name: candidate.name,
+            symbolKind: candidate.symbolKind,
+            signature: candidate.signature ?? "",
           }
         : {
-            id: `code-intelligence:statement:${item.kind}:${verified.ref.relativePath}:${verified.ref.startLine}:${name}`,
+            id: `code-intelligence:statement:${candidate.statementKind}:${verified.ref.relativePath}:${verified.ref.startLine}:${candidate.name}`,
             kind: "symbol",
-            provenance: provenance(`search:statement:${item.kind}`, entry.snapshot.revision),
+            provenance: provenance(candidate.operation, entry.snapshot.revision),
             confidence: "verified",
             freshness: "current",
             refs: [verified.ref],
-            name,
-            symbolKind: item.kind,
-            ...(item.kind === "export" || item.kind === "re-export" ? { signature: firstLine(item.text) } : {}),
+            name: candidate.name,
+            symbolKind: candidate.symbolKind,
+            ...(candidate.signature !== undefined ? { signature: candidate.signature } : {}),
           };
       items.push(evidence);
       if (items.length >= limit) break;
@@ -640,6 +872,14 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     const candidates = targetCandidates(entry, query.symbol);
     if (candidates.length === 0) {
+      const multi = multilangDeclarationOf(entry, query.symbol);
+      if (multi !== undefined) {
+        return {
+          status: "unsupported",
+          capability: "relationships",
+          detail: `multilang-relationships-unsupported: "${query.symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE relationship resolution is JS/TS-only in this slice`,
+        };
+      }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
       return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
@@ -803,6 +1043,14 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     const candidates = targetCandidates(entry, query.symbol);
     if (candidates.length === 0) {
+      const multi = multilangDeclarationOf(entry, query.symbol);
+      if (multi !== undefined) {
+        return {
+          status: "unsupported",
+          capability: "impact",
+          detail: `multilang-relationships-unsupported: "${query.symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE impact resolution is JS/TS-only in this slice`,
+        };
+      }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
       return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
@@ -984,7 +1232,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         sync: true,
         consistentSnapshot: false,
         cancellation: true,
-        languages: [...SUPPORTED_LANGUAGES],
+        languages: [...observedLanguages].sort(),
       };
     },
 
@@ -1005,6 +1253,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             const limits = dedupe([
               ...ensured.entry.snapshot.limits,
               ...ensured.entry.ws.limits,
+              ...ensured.entry.multilangGaps,
               ...(parseErrorsOf(ensured.entry) > 0 ? [`parse-errors:${String(parseErrorsOf(ensured.entry))}`] : []),
             ]);
             const detail = `code-intelligence snapshot is incomplete: ${limits.slice(0, 5).join("; ")}${limits.length > 5 ? ` (+${String(limits.length - 5)} more)` : ""}`;
@@ -1164,6 +1413,8 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     async close(): Promise<void> {
       cache.clear();
       managerHandles.clear();
+      observedLanguages.clear();
+      for (const language of SUPPORTED_LANGUAGES) observedLanguages.add(language);
       if (options.closeIndexManager === true) {
         await indexManager?.close().catch(() => undefined);
       }

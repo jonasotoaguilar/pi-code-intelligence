@@ -247,6 +247,108 @@ describe("loadWorkspaceSnapshot: root/scope authorization and cancellation", () 
   });
 });
 
+describe("loadWorkspaceSnapshot: multi-language grammar files", () => {
+  test("includes every multilang grammar file plus resolver configs once, with observed languages and stats", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("app.py", "def greet_py():\n    return 1\n");
+      tree.write("main.rs", "pub fn greet_rust() -> i32 { 1 }\n");
+      tree.write("main.go", "package main\nfunc GreetGo() int { return 1 }\n");
+      tree.write("Main.java", "public class Main {}\n");
+      tree.write("main.c", "int greet_c(void) { return 1; }\n");
+      tree.write("main.cpp", "int greet_cpp() { return 1; }\n");
+      tree.write("Program.cs", "public class Program {}\n");
+      tree.write("greeter.rb", "def greet_rb\n  1\nend\n");
+      tree.write("greeter.lua", "local function greet_lua() return 1 end\n");
+      tree.write("greet.sh", "greet_bash() { echo hi; }\n");
+      tree.write("data.json", JSON.stringify({ key: 1 }));
+      tree.write("config.yaml", "key: 1\n");
+      tree.write("src/display.ts", "export const d = 1;\n");
+      tree.write("package.json", JSON.stringify({ name: "demo" }));
+      tree.write("tsconfig.json", JSON.stringify({ compilerOptions: {} }));
+      tree.write("README.md", "# demo\n");
+
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      const snap = outcome.snapshot;
+      assert.deepEqual(snap.entries.map((e) => e.path), [
+        "Main.java",
+        "Program.cs",
+        "app.py",
+        "config.yaml",
+        "data.json",
+        "greet.sh",
+        "greeter.lua",
+        "greeter.rb",
+        "main.c",
+        "main.cpp",
+        "main.go",
+        "main.rs",
+        "package.json",
+        "src/display.ts",
+        "tsconfig.json",
+      ]);
+      // package.json/tsconfig.json load exactly once even though .json is now a grammar extension.
+      assert.equal(snap.entries.filter((e) => e.path === "package.json").length, 1);
+      assert.equal(snap.entries.filter((e) => e.path === "tsconfig.json").length, 1);
+      assert.equal(snap.stats.files, 15);
+      assert.deepEqual(
+        [...snap.languages].sort(),
+        ["bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "python", "ruby", "rust", "typescript", "yaml"],
+      );
+      assert.ok(snap.skipped.some((s) => s.path === "README.md" && s.reason === "unsupported-extension"));
+      assert.ok(snap.limits.some((l) => l.includes("snapshot-unsupported-files:1")));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("resolver configs still bypass an include filter; non-config JSON/YAML sources do not", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("package.json", "{}");
+      tree.write("tsconfig.json", "{}");
+      tree.write("data.json", "{}");
+      tree.write("other.yaml", "key: 1\n");
+      tree.write("src/app.py", "def f():\n    return 1\n");
+      tree.write("lib/skip.py", "def g():\n    return 1\n");
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root, include: ["src/**"] });
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), ["package.json", "src/app.py", "tsconfig.json"]);
+      const reasons = Object.fromEntries(outcome.snapshot.skipped.map((s) => [s.path, s.reason]));
+      assert.equal(reasons["data.json"], "not-included");
+      assert.equal(reasons["other.yaml"], "not-included");
+      assert.equal(reasons["lib/skip.py"], "not-included");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("binary, oversize, and symlinked multilang files are still refused fail-closed", async () => {
+    const tree = makeTempTree();
+    const outside = makeTempTree();
+    try {
+      tree.write("ok.py", "def ok():\n    return 1\n");
+      writeFileSync(join(tree.root, "bad.rs"), Buffer.from([0x66, 0x00, 0x6e]));
+      tree.write("big.go", "package main\n// " + "x".repeat(64) + "\n");
+      outside.write("secret.lua", "local function secret() return 1 end\n");
+      symlinkSync(join(outside.root, "secret.lua"), join(tree.root, "linked.lua"));
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root, maxFileBytes: 32 });
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), ["ok.py"]);
+      const reasons = Object.fromEntries(outcome.snapshot.skipped.map((s) => [s.path, s.reason]));
+      assert.equal(reasons["bad.rs"], "binary");
+      // big.go exceeds the 32-byte per-file cap by size; ok.py is 24 bytes and loads.
+      assert.equal(reasons["big.go"], "oversize");
+      assert.equal(reasons["linked.lua"], "symlink");
+    } finally {
+      tree.cleanup();
+      outside.cleanup();
+    }
+  });
+});
+
 describe("loadWorkspaceSnapshot: feeds the real CIE query layer", () => {
   test("buildQueryWorkspace over the snapshot yields statement facts", async () => {
     const backend = await sharedBackend();

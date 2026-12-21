@@ -1,7 +1,9 @@
 /**
  * CIE safe workspace snapshot loader (T6, S1/S7): loads a bounded, deterministic
- * in-memory snapshot of the JS/TS sources (plus resolver config files) under a
- * real workspace root, for the CIE query layer (`query.ts`) / resolver.
+ * in-memory snapshot of the JS/TS sources, the multi-language grammar sources
+ * (`syntax-multilang.ts`: python/rust/go/java/c/cpp/csharp/ruby/lua/bash/json/yaml),
+ * and resolver config files under a real workspace root, for the CIE query layer
+ * (`query.ts`) / resolver.
  *
  * Safety contract (fail closed, no shell, no source mutation):
  * - The root must exist, be a directory, and — when an authorized scope is
@@ -15,10 +17,15 @@
  *   are configurable (`excludeDirs` replaces the defaults when supplied,
  *   `includeHidden` opts hidden directories in).
  * - Included files are the CIE-supported syntax extensions
- *   (JS/TS/TSX/JSX families, see `syntaxGrammarForPath`) plus resolver config
- *   files (`package.json`, `tsconfig.json`, `jsconfig.json`) at any depth
- *   outside skipped directories. Config files are included even when an
- *   `include` filter restricts sources, because the resolver needs them.
+ *   (JS/TS/TSX/JSX families, see `syntaxGrammarForPath`, plus every extension
+ *   `multilangGrammarForPath` maps) plus resolver config files (`package.json`,
+ *   `tsconfig.json`, `jsconfig.json`) at any depth outside skipped directories.
+ *   Config files are included even when an `include` filter restricts sources,
+ *   because the resolver needs them. `package.json`/`tsconfig.json`/`jsconfig.json`
+ *   are also `.json` grammar files, but each path loads exactly once as a single
+ *   entry: config-ness only changes the `include`-filter bypass, never a second
+ *   copy, second count, or second byte charge against the caps. Non-config
+ *   JSON/YAML files load as ordinary language files subject to `include`.
  * - Binary (NUL / undecodable UTF-8), oversize, unreadable and unsupported
  *   files are recorded in `skipped`/`limits`/`unresolved`, never thrown.
  * - Bounds: per-file cap defaults to `SYNTAX_MAX_SOURCE_BYTES` (1 MiB),
@@ -35,6 +42,7 @@ import type { AuthorizedScope, WorkspaceIdentity } from "../../contracts/workspa
 import { sha256Hex } from "../storage/hash.ts";
 import { resolveReadablePath } from "../workspace/scope.ts";
 import { SYNTAX_MAX_SOURCE_BYTES, syntaxGrammarForPath } from "./syntax.ts";
+import { multilangGrammarForPath } from "./syntax-multilang.ts";
 
 /** Default cap on included files per snapshot. */
 export const SNAPSHOT_DEFAULT_MAX_FILES = 5_000;
@@ -107,6 +115,8 @@ export interface WorkspaceSnapshot {
   readonly revision: string;
   readonly loadedAt: string;
   readonly truncated: boolean;
+  /** Observed languages/grammars of the included entries, sorted (e.g. `typescript`, `python`, `json`). */
+  readonly languages: readonly string[];
   readonly limits: readonly string[];
   readonly unresolved: readonly string[];
   readonly skipped: readonly SnapshotSkip[];
@@ -327,9 +337,9 @@ export async function loadWorkspaceSnapshot(options: LoadWorkspaceSnapshotOption
 
       const basename = dirent.name;
       const isConfig = CONFIG_BASENAMES.has(basename);
-      const supported = syntaxGrammarForPath(rel) !== null;
+      const supported = syntaxGrammarForPath(rel) !== null || multilangGrammarForPath(rel) !== null;
       if (!supported && !isConfig) {
-        recordSkip(rel, "unsupported-extension", "only JS/TS-family sources and resolver configs load in this slice");
+        recordSkip(rel, "unsupported-extension", "only JS/TS-family and multi-language grammar sources plus resolver configs load");
         continue;
       }
       if (matchesAny(excludePatterns, rel)) {
@@ -397,7 +407,7 @@ export async function loadWorkspaceSnapshot(options: LoadWorkspaceSnapshotOption
   }
   const unsupportedCount = skipped.filter((s) => s.reason === "unsupported-extension").length;
   if (unsupportedCount > 0) {
-    limits.push(`snapshot-unsupported-files:${String(unsupportedCount)} (only JS/TS-family sources and resolver configs load in this slice)`);
+    limits.push(`snapshot-unsupported-files:${String(unsupportedCount)} (only JS/TS-family and multi-language grammar sources plus resolver configs load)`);
   }
   const excludedDirCount = skipped.filter((s) => s.reason === "excluded-dir").length;
   if (excludedDirCount > 0) {
@@ -405,6 +415,15 @@ export async function loadWorkspaceSnapshot(options: LoadWorkspaceSnapshotOption
   }
 
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Observed source languages; resolver config basenames load as resolver
+  // inputs, not language sources, so they never contribute a language here.
+  const languages = [...new Set(entries.flatMap((e) => {
+    if (CONFIG_BASENAMES.has(e.path.slice(e.path.lastIndexOf("/") + 1))) return [];
+    const jsGrammar = syntaxGrammarForPath(e.path);
+    if (jsGrammar !== null) return [jsGrammar === "JavaScript" ? "javascript" : "typescript"];
+    const multiGrammar = multilangGrammarForPath(e.path);
+    return multiGrammar !== null ? [multiGrammar] : [];
+  }))].sort();
   const files = new Map<string, string>(entries.map((e) => [e.path, e.content]));
   const revisionInput = entries.map((e) => `${e.path}\0${e.contentHash}\n`).join("");
   const revision = sha256Hex(new TextEncoder().encode(revisionInput));
@@ -422,6 +441,7 @@ export async function loadWorkspaceSnapshot(options: LoadWorkspaceSnapshotOption
       revision,
       loadedAt: new Date().toISOString(),
       truncated,
+      languages,
       limits: [...new Set(limits)],
       unresolved: [...new Set(unresolved)],
       skipped,
