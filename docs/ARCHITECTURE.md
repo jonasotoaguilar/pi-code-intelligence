@@ -27,7 +27,7 @@ This document defines the proposed architecture of the Pi Code Intelligence exte
 | how a result travels from a tool call to the model | [§6](#6-result-data-flow-and-trust-boundaries) |
 | how an architectural decision is changed | [§7](#7-architectural-decisions-and-evolution) |
 
-Status: proposed normative architecture. All first-party executable implementation, tests, and benchmark runners are TypeScript (`.ts`). JSON configuration, SQL embedded in TypeScript migrations, Markdown assets and documentation are data, not additional implementation languages. No Rust component is in the initial scope. A future language change requires an ADR and user approval.
+Status: proposed normative architecture. All first-party executable implementation, tests, and benchmark runners are TypeScript (`.ts`) by default. Optional measured Rust hot cores are allowed under ADR-0014 (prebuilt optional platform artifacts with TS/text fallback, benchmark-gated). JSON configuration, SQL embedded in TypeScript migrations, Markdown assets and documentation are data, not additional implementation languages. A future language change still requires an ADR and user approval.
 
 ## 1. Packaging references and decisions
 

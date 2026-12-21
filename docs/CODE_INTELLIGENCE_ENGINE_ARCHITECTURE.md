@@ -324,7 +324,9 @@ Pi sessions / tools (search, read, edit, bash hooks)
 - **No shell for discovery:** indexing/query paths use AST/resolvers/SQLite/ripgrep API, not Bash;
   arbitrary command execution (tests/builds/scripts/git) remains Bash.
 
-## 8. Runtime/language: TypeScript first, native/Rust as measured option
+## 8. Runtime/language: TypeScript first, optional measured Rust hot cores (ADR-0014)
+
+Owner decision 2026-12-20: TS remains the default/integration language; optional prebuilt Rust hot cores are allowed where measured latency/throughput/RSS/fault-isolation benefits justify them (including future Context Engine fronts such as indexing, static diagnostics/SARIF, git/co-change scanning and local embeddings/tokenization). Every Rust slice is benchmarked against the TS reference, keeps TS/text fallback, and ships as optional platform artifacts; see `docs/adrs/0014-hybrid-typescript-rust-core.md`. The table below records the original CIE runtime options under that policy.
 
 | Option | Pros | Cons | Recommendation |
 |---|---|---|---|
