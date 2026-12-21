@@ -1,0 +1,1086 @@
+/**
+ * CIE `StructuralProvider` adapter (T6, S1-S5/S7): serves the existing
+ * structural-provider contract from the first-party CIE layers
+ * (`lib/code-intelligence/snapshot.ts` + `query.ts`/`resolver.ts`/
+ * `syntax.ts`) instead of an external index binary. No shell, no spawned
+ * processes, no TypeScript-compiler runtime dependency, and no work at
+ * import time: a workspace snapshot loads lazily on first use per
+ * workspace+scope key, is cached in memory, and is rebuilt by `synchronize`.
+ *
+ * Honesty rules mirrored from the existing structural provider: every returned ref is
+ * verified against current bytes (`readSourceRange` with the snapshot's
+ * content hash), snapshot incompleteness (limits/truncation/skips) downgrades
+ * `ready` to `degraded` and `ok` to `partial`, `impact`/`callees` never claim
+ * completeness, and ordinary failures are typed outcomes, never throws.
+ *
+ * Fallback: an injected `fallback` structural provider is consulted exactly
+ * once, only for terminal CIE outcomes (`unsupported`, `denied`,
+ * `backend-failure` — which includes missing-index/missing-backend reasons),
+ * with the same ctx/query. Valued fallback results are prefixed with a
+ * `fallback:code-intelligence-…` limit and downgraded to `partial`;
+ * `ok`/`no-matches`/`partial`/`stale`/`timeout`/`cancelled` results from CIE
+ * itself never delegate. `snapshot()` stays typed-unsupported (the CIE
+ * in-memory snapshot is not a consistent exported snapshot) and `close()`
+ * only clears this provider's own caches.
+ */
+
+import type {
+  Evidence,
+  EvidenceOutcome,
+  EvidenceResult,
+  FailureReason,
+  ImpactQuery,
+  IndexStatus,
+  Outcome,
+  ProviderCapabilities,
+  ProviderOpenResult,
+  RelationQuery,
+  SourceRef,
+  StaleLocation,
+  SymbolQuery,
+  SyncResult,
+  UnsupportedOutcome,
+} from "../../contracts/evidence.ts";
+import type { StructuralProvider } from "../../contracts/ports.ts";
+import type { RequestContext } from "../../contracts/workspace.ts";
+import { readSourceRange, verifySourceRange } from "../workspace/source.ts";
+import {
+  loadWorkspaceSnapshot,
+  type SnapshotLoader,
+  type SnapshotLoadOutcome,
+  type WorkspaceSnapshot,
+} from "../code-intelligence/snapshot.ts";
+import {
+  buildQueryWorkspace,
+  queryCallers,
+  queryImpact,
+  queryImporters,
+  queryStatements,
+  type CieQueryWorkspace,
+} from "../code-intelligence/query.ts";
+import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } from "../code-intelligence/syntax.ts";
+
+export const CODE_INTELLIGENCE_PROVIDER_NAME = "code-intelligence";
+
+export interface CodeIntelligenceProviderOptions {
+  /** Delegated to once on terminal CIE outcomes only; never consulted otherwise. */
+  readonly fallback?: StructuralProvider;
+  /** Snapshot loader seam (tests/injectable caches); defaults to the real safe loader. */
+  readonly snapshotLoader?: SnapshotLoader;
+  /** ast-grep backend seam forwarded to `buildQueryWorkspace`. */
+  readonly backend?: SyntaxAstBackend;
+  readonly loadBackend?: SyntaxBackendLoader;
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxFileBytes?: number;
+  readonly excludeDirs?: readonly string[];
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly includeHidden?: boolean;
+}
+
+const SUPPORTED_LANGUAGES: readonly string[] = ["javascript", "typescript"];
+const NO_PENDING = { added: 0, modified: 0, removed: 0 } as const;
+
+interface CachedWorkspace {
+  readonly snapshot: WorkspaceSnapshot;
+  readonly ws: CieQueryWorkspace;
+  /** path → snapshot content hash, for current-bytes verification. */
+  readonly hashByPath: ReadonlyMap<string, string>;
+}
+
+type EnsureResult =
+  | { readonly kind: "ready"; readonly entry: CachedWorkspace }
+  | { readonly kind: "denied"; readonly reason: Extract<Outcome<unknown>, { status: "denied" }>["reason"]; readonly detail: string }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "timeout"; readonly deadlineMs: number }
+  | { readonly kind: "missing"; readonly detail: string }
+  | { readonly kind: "backend-failure"; readonly reason: FailureReason; readonly detail: string };
+
+function dedupe(values: readonly string[]): readonly string[] {
+  return [...new Set(values)];
+}
+
+function firstLine(text: string): string {
+  return (text.split("\n")[0] ?? "").trim().slice(0, 240);
+}
+
+function isTerminalForFallback(outcome: Outcome<unknown>): boolean {
+  return outcome.status === "unsupported" || outcome.status === "denied" || outcome.status === "backend-failure";
+}
+
+function terminalSummary(outcome: Outcome<unknown>): string {
+  switch (outcome.status) {
+    case "unsupported":
+      return `unsupported:${outcome.capability}:${outcome.detail}`.slice(0, 200);
+    case "denied":
+      return `denied:${outcome.reason}:${outcome.detail}`.slice(0, 200);
+    case "backend-failure":
+      return `backend-failure:${outcome.reason}:${outcome.detail}`.slice(0, 200);
+    default:
+      return outcome.status;
+  }
+}
+
+export function createCodeIntelligenceProvider(options: CodeIntelligenceProviderOptions = {}): StructuralProvider {
+  const fallback = options.fallback;
+  const loadSnapshot: SnapshotLoader = options.snapshotLoader ?? loadWorkspaceSnapshot;
+  const cache = new Map<string, CachedWorkspace>();
+
+  function cacheKey(ctx: RequestContext): string {
+    const roots = [...ctx.authorizedScope.readRoots].sort().join("\0");
+    return [ctx.workspace.id, ctx.workspace.root, roots, ctx.authorizedScope.policyVersion].join("\0");
+  }
+
+  function precheck(ctx: RequestContext): EnsureResult | null {
+    if (ctx.signal.aborted) return { kind: "cancelled" };
+    if (ctx.deadlineMs <= 1) return { kind: "timeout", deadlineMs: ctx.deadlineMs };
+    return null;
+  }
+
+  function provenance(operation: string, revision: string): Evidence["provenance"] {
+    return { provider: CODE_INTELLIGENCE_PROVIDER_NAME, operation, revision };
+  }
+
+  function languagesOf(snapshot: WorkspaceSnapshot): readonly string[] {
+    const found = new Set<string>();
+    for (const entry of snapshot.entries) {
+      if (/\.(ts|tsx|mts|cts)$/.test(entry.path)) found.add("typescript");
+      else if (/\.(js|jsx|mjs|cjs)$/.test(entry.path)) found.add("javascript");
+    }
+    return [...found].sort();
+  }
+
+  function parseErrorsOf(entry: CachedWorkspace): number {
+    let count = 0;
+    for (const facts of entry.ws.factsByPath.values()) {
+      if (facts.grammar !== null && facts.parseStatus !== "ok") count += 1;
+    }
+    return count;
+  }
+
+  function snapshotDegraded(entry: CachedWorkspace): boolean {
+    return (
+      entry.snapshot.truncated ||
+      entry.snapshot.limits.length > 0 ||
+      entry.snapshot.unresolved.length > 0 ||
+      entry.ws.limits.length > 0 ||
+      parseErrorsOf(entry) > 0
+    );
+  }
+
+  function buildIndexStatus(ctx: RequestContext, entry: CachedWorkspace): IndexStatus {
+    let nodes = 0;
+    let edges = 0;
+    for (const facts of entry.ws.factsByPath.values()) {
+      nodes += facts.declarations.length + facts.statements.length;
+      edges += facts.calls.length;
+    }
+    const degraded = snapshotDegraded(entry);
+    return {
+      initialized: true,
+      state: degraded ? "degraded" : "ready",
+      pendingChanges: { ...NO_PENDING },
+      rebuildInProgress: false,
+      reindexRecommended: false,
+      parseErrors: parseErrorsOf(entry),
+      languages: languagesOf(entry.snapshot),
+      ...(degraded ? {} : { lastIndexed: entry.snapshot.loadedAt }),
+      counts: { files: entry.snapshot.stats.files, nodes, edges },
+      root: ctx.workspace.root,
+    };
+  }
+
+  function missingIndexStatus(ctx: RequestContext): IndexStatus {
+    return {
+      initialized: false,
+      state: "missing",
+      pendingChanges: { ...NO_PENDING },
+      rebuildInProgress: false,
+      reindexRecommended: false,
+      parseErrors: 0,
+      languages: [],
+      counts: { files: 0, nodes: 0, edges: 0 },
+      root: ctx.workspace.root,
+    };
+  }
+
+  function mapLoadOutcome(outcome: SnapshotLoadOutcome): EnsureResult | { readonly snapshot: WorkspaceSnapshot } {
+    switch (outcome.status) {
+      case "loaded":
+        return { snapshot: outcome.snapshot };
+      case "denied":
+        return { kind: "denied", reason: outcome.reason, detail: outcome.detail };
+      case "cancelled":
+        return { kind: "cancelled" };
+      case "timeout":
+        return { kind: "timeout", deadlineMs: outcome.deadlineMs };
+      case "invalid-root":
+        if (/does not exist/i.test(outcome.detail)) return { kind: "missing", detail: outcome.detail };
+        return { kind: "backend-failure", reason: "internal", detail: outcome.detail };
+    }
+  }
+
+  async function buildEntry(ctx: RequestContext, snapshot: WorkspaceSnapshot): Promise<EnsureResult | CachedWorkspace> {
+    try {
+      const ws = await buildQueryWorkspace(snapshot.files, {
+        ...(options.backend !== undefined ? { backend: options.backend } : {}),
+        ...(options.loadBackend !== undefined ? { loadBackend: options.loadBackend } : {}),
+      });
+      const blocked = precheck(ctx);
+      if (blocked !== null) return blocked;
+      const hashByPath = new Map(snapshot.entries.map((e) => [e.path, e.contentHash]));
+      return { snapshot, ws, hashByPath };
+    } catch (error) {
+      return {
+        kind: "backend-failure",
+        reason: "internal",
+        detail: `code-intelligence workspace build failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  async function loadEntry(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
+    const pre = precheck(ctx);
+    if (pre !== null) return pre;
+    let outcome: SnapshotLoadOutcome;
+    try {
+      outcome = await loadSnapshot({
+        root: ctx.workspace.root,
+        authorizedScope: ctx.authorizedScope,
+        workspace: ctx.workspace,
+        ...(options.include !== undefined ? { include: options.include } : {}),
+        ...(options.exclude !== undefined ? { exclude: options.exclude } : {}),
+        ...(options.excludeDirs !== undefined ? { excludeDirs: options.excludeDirs } : {}),
+        ...(options.includeHidden !== undefined ? { includeHidden: options.includeHidden } : {}),
+        ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+        ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+        ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+        signal: ctx.signal,
+        deadlineMs: ctx.deadlineMs,
+      });
+    } catch (error) {
+      return {
+        kind: "backend-failure",
+        reason: "internal",
+        detail: `code-intelligence snapshot load failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const mapped = mapLoadOutcome(outcome);
+    if ("kind" in mapped) return mapped;
+    return buildEntry(ctx, mapped.snapshot);
+  }
+
+  async function ensure(ctx: RequestContext, forceRefresh = false): Promise<EnsureResult> {
+    const pre = precheck(ctx);
+    if (pre !== null) return pre;
+    const key = cacheKey(ctx);
+    if (!forceRefresh) {
+      const hit = cache.get(key);
+      if (hit !== undefined) return { kind: "ready", entry: hit };
+    }
+    const loaded = await loadEntry(ctx);
+    if ("kind" in loaded) return loaded as EnsureResult;
+    cache.set(key, loaded);
+    return { kind: "ready", entry: loaded };
+  }
+
+  function ensureToEvidenceOutcome(ensure: EnsureResult): EvidenceOutcome | null {
+    switch (ensure.kind) {
+      case "ready":
+        return null;
+      case "cancelled":
+        return { status: "cancelled" };
+      case "timeout":
+        return { status: "timeout", deadlineMs: ensure.deadlineMs };
+      case "denied":
+        return { status: "denied", reason: ensure.reason, detail: ensure.detail };
+      case "missing":
+        return { status: "backend-failure", reason: "missing-index", detail: ensure.detail };
+      case "backend-failure":
+        return { status: "backend-failure", reason: ensure.reason, detail: ensure.detail };
+    }
+  }
+
+  /** Verifies one snapshot range against current bytes; the returned ref is the current one. */
+  async function verify(
+    ctx: RequestContext,
+    entry: CachedWorkspace,
+    file: string,
+    range: CieRange,
+    symbol?: string,
+  ): Promise<{ readonly ref?: SourceRef; readonly gap?: string; readonly unresolved?: string; readonly stale?: StaleLocation }> {
+    const expected = entry.hashByPath.get(file);
+    const read = await readSourceRange(ctx, {
+      relativePath: file,
+      startLine: range.startLine,
+      endLine: range.endLine,
+      ...(expected !== undefined ? { expectedContentHash: expected } : {}),
+      ...(symbol !== undefined ? { symbol } : {}),
+    });
+    switch (read.status) {
+      case "verified":
+        return { ref: read.ref };
+      case "partial":
+        return { ref: read.ref, gap: read.limit };
+      case "stale":
+        return { stale: read.stale, gap: `stale:${read.stale.relativePath}:${read.stale.reason}` };
+      case "missing":
+        return { gap: `missing:${file}`, unresolved: `${file}: missing` };
+      case "denied":
+        return { gap: `denied:${file}`, unresolved: `${file}: ${read.reason}` };
+    }
+  }
+
+  interface OutcomeParts {
+    readonly items: readonly Evidence[];
+    readonly gaps: readonly string[];
+    readonly unresolved: readonly string[];
+    readonly stale: readonly StaleLocation[];
+    readonly forcePartial?: boolean;
+    readonly completeness?: EvidenceResult<Evidence>["completeness"];
+    /** Limits carried in the value without forcing a partial outcome (e.g. unconditional slice notes under complete coverage). */
+    readonly informationalLimits?: readonly string[];
+  }
+
+  function toEvidenceOutcome(parts: OutcomeParts): EvidenceOutcome {
+    const limits = dedupe([...parts.gaps, ...(parts.informationalLimits ?? [])]);
+    const unresolved = dedupe(parts.unresolved);
+    const completeness =
+      parts.completeness ??
+      (parts.gaps.length === 0 && unresolved.length === 0 && parts.stale.length === 0 && parts.forcePartial !== true
+        ? "complete-within-scope"
+        : "partial");
+    const value: EvidenceResult<Evidence> = {
+      items: parts.items,
+      completeness,
+      unresolved,
+      limits,
+    };
+    if (parts.stale.length > 0) return { status: "stale", value, stale: parts.stale };
+    if (parts.forcePartial === true || parts.gaps.length > 0 || unresolved.length > 0) {
+      return { status: "partial", value, limits };
+    }
+    if (parts.items.length === 0) return { status: "no-matches", value };
+    return { status: "ok", value };
+  }
+
+  function snapshotGaps(entry: CachedWorkspace): { readonly gaps: readonly string[]; readonly unresolved: readonly string[] } {
+    return {
+      gaps: dedupe([...entry.snapshot.limits, ...entry.ws.limits]),
+      unresolved: [...entry.snapshot.unresolved],
+    };
+  }
+
+  async function maybeFallback<T>(
+    outcome: Outcome<T>,
+    call: () => Promise<Outcome<T>>,
+  ): Promise<Outcome<T>> {
+    if (fallback === undefined || !isTerminalForFallback(outcome)) return outcome;
+    let delegated: Outcome<T>;
+    try {
+      delegated = await call();
+    } catch (error) {
+      return {
+        status: "backend-failure",
+        reason: "internal",
+        detail: `fallback provider failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!("value" in delegated)) return delegated;
+    const prefix = `fallback:code-intelligence-${terminalSummary(outcome)}`;
+    const delegatedLimits = delegated.status === "partial" ? delegated.limits : [];
+    const limits = dedupe([prefix, ...delegatedLimits]);
+    const value = delegated.value as unknown as Record<string, unknown>;
+    const nextValue =
+      typeof value === "object" && value !== null && "limits" in value
+        ? { ...value, limits, completeness: "partial" }
+        : delegated.value;
+    if (delegated.status === "stale") {
+      return { status: "stale", value: nextValue, stale: delegated.stale } as Outcome<T>;
+    }
+    return { status: "partial", value: nextValue, limits } as Outcome<T>;
+  }
+
+  async function fallbackEvidence(
+    outcome: EvidenceOutcome,
+    call: () => Promise<EvidenceOutcome>,
+  ): Promise<EvidenceOutcome> {
+    return (await maybeFallback(outcome, call)) as EvidenceOutcome;
+  }
+
+  interface TargetCandidate {
+    readonly file: string;
+    readonly exportedName: string;
+  }
+
+  /** Origin-first target resolution: true declaration origin, then any exporter, then any declaration fact. */
+  function targetCandidates(entry: CachedWorkspace, symbol: string): readonly TargetCandidate[] {
+    const origin: TargetCandidate[] = [];
+    const exporters: TargetCandidate[] = [];
+    const seen = new Set<string>();
+    const push = (list: TargetCandidate[], file: string, exportedName: string): void => {
+      const key = `${file}\0${exportedName}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push({ file, exportedName });
+    };
+    for (const file of entry.ws.graph.files) {
+      for (const exp of entry.ws.graph.listExports(file)) {
+        if (exp.origin !== undefined && exp.origin.file === file && (exp.origin.name === symbol || exp.exportedName === symbol)) {
+          push(origin, file, exp.exportedName);
+        } else if (exp.exportedName === symbol || exp.origin?.name === symbol) {
+          push(exporters, file, exp.exportedName);
+        }
+      }
+    }
+    if (origin.length > 0) return origin;
+    if (exporters.length > 0) return exporters;
+    const declarations: TargetCandidate[] = [];
+    for (const file of entry.ws.graph.files) {
+      const facts = entry.ws.factsByPath.get(file);
+      if (facts?.declarations.some((d) => d.name === symbol) === true) declarations.push({ file, exportedName: symbol });
+    }
+    return declarations;
+  }
+
+  async function runSearch(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome> {
+    const pre = precheck(ctx);
+    if (pre !== null && pre.kind !== "ready") return ensureToEvidenceOutcome(pre) as unknown as EvidenceOutcome;
+    if (query.term.trim().length === 0) {
+      const value: EvidenceResult<Evidence> = { items: [], completeness: "partial", unresolved: ["empty symbol term"], limits: ["empty symbol term"] };
+      return { status: "partial", value, limits: value.limits };
+    }
+    const ensured = await ensure(ctx);
+    const blocked = ensureToEvidenceOutcome(ensured);
+    if (blocked !== null) return blocked;
+    if (ensured.kind !== "ready") return { status: "backend-failure", reason: "internal", detail: "code-intelligence workspace unavailable" };
+    const entry = ensured.entry;
+    const limit = Math.min(query.limit ?? 100, 200);
+
+    const res = queryStatements(entry.ws, { name: query.term, includeDeclarations: true, limit: 1000 });
+    const snap = snapshotGaps(entry);
+    const metaComplete = res.coverage === "complete-within-scope";
+    const gaps: string[] = [...snap.gaps, ...(metaComplete ? [] : res.limits)];
+    const informationalLimits: string[] = metaComplete ? [...res.limits] : [];
+    const unresolved: string[] = [
+      ...snap.unresolved,
+      ...res.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`),
+    ];
+
+    // Dedupe by range, preferring the declaration-fact item (kind+signature) over the
+    // export-declaration statement fact that covers the same range.
+    const byRange = new Map<string, (typeof res.items)[number]>();
+    for (const item of res.items) {
+      const key = `${item.file}:${item.range.startLine}:${item.range.endLine}`;
+      const existing = byRange.get(key);
+      const isDeclFact = item.declarationName !== undefined || item.signature !== undefined;
+      if (existing === undefined || (isDeclFact && existing.declarationName === undefined && existing.signature === undefined)) {
+        byRange.set(key, item);
+      }
+    }
+    const items: Evidence[] = [];
+    const stale: StaleLocation[] = [];
+    for (const item of byRange.values()) {
+      if (query.kind !== undefined) {
+        const matches =
+          item.declarationKind === query.kind || item.targetKind === query.kind || item.kind === query.kind;
+        if (!matches) continue;
+      }
+      const verified = await verify(ctx, entry, item.file, item.range, query.term);
+      if (verified.stale !== undefined) {
+        stale.push(verified.stale);
+        gaps.push(verified.gap as string);
+        continue;
+      }
+      if (verified.ref === undefined) {
+        if (verified.gap !== undefined) gaps.push(verified.gap);
+        if (verified.unresolved !== undefined) unresolved.push(verified.unresolved);
+        continue;
+      }
+      if (verified.gap !== undefined) gaps.push(verified.gap);
+      const isDeclaration = item.declarationName !== undefined || item.signature !== undefined;
+      const name =
+        item.declarationName ??
+        (item.declaredNames.includes(query.term)
+          ? query.term
+          : item.bindings.find((b) => b.sourceName === query.term || b.localName === query.term || b.exportedName === query.term)
+              ?.exportedName ??
+            query.term);
+      const evidence: Evidence = isDeclaration
+        ? {
+            id: `code-intelligence:symbol:${verified.ref.relativePath}:${verified.ref.startLine}:${name}`,
+            kind: "symbol",
+            provenance: provenance("search:declaration", entry.snapshot.revision),
+            confidence: "verified",
+            freshness: "current",
+            refs: [verified.ref],
+            name: name ?? query.term,
+            symbolKind: item.declarationKind ?? "declaration",
+            signature: item.signature ?? firstLine(item.text),
+          }
+        : {
+            id: `code-intelligence:statement:${item.kind}:${verified.ref.relativePath}:${verified.ref.startLine}:${name}`,
+            kind: "symbol",
+            provenance: provenance(`search:statement:${item.kind}`, entry.snapshot.revision),
+            confidence: "verified",
+            freshness: "current",
+            refs: [verified.ref],
+            name,
+            symbolKind: item.kind,
+            ...(item.kind === "export" || item.kind === "re-export" ? { signature: firstLine(item.text) } : {}),
+          };
+      items.push(evidence);
+      if (items.length >= limit) break;
+    }
+
+    const completeness =
+      res.coverage === "unknown" && items.length === 0 && gaps.length === 0 && unresolved.length === 0
+        ? "unknown"
+        : undefined;
+    return toEvidenceOutcome({ items, gaps, unresolved, stale, completeness, informationalLimits });
+  }
+
+  async function runRelationships(ctx: RequestContext, query: RelationQuery): Promise<EvidenceOutcome> {
+    const ensured = await ensure(ctx);
+    const blocked = ensureToEvidenceOutcome(ensured);
+    if (blocked !== null) return blocked;
+    if (ensured.kind !== "ready") return { status: "backend-failure", reason: "internal", detail: "code-intelligence workspace unavailable" };
+    const entry = ensured.entry;
+    const limit = Math.min(query.limit ?? 100, 200);
+    const snap = snapshotGaps(entry);
+    const gaps: string[] = [...snap.gaps];
+    const unresolved: string[] = [...snap.unresolved];
+    const stale: StaleLocation[] = [];
+    const items: Evidence[] = [];
+    const represented = new Set<string>();
+    const informationalLimits: string[] = [];
+
+    const candidates = targetCandidates(entry, query.symbol);
+    if (candidates.length === 0) {
+      unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
+      gaps.push(`unresolved-symbol:${query.symbol}`);
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+    }
+    const ambiguous = candidates.length > 1;
+
+    if (query.direction === "callers") {
+      for (const candidate of candidates) {
+        if (items.length >= limit) break;
+        const callers = queryCallers(entry.ws, { targetFile: candidate.file, exportedName: candidate.exportedName, limit: 1000 });
+        if (callers.coverage === "complete-within-scope") informationalLimits.push(...callers.limits);
+        else gaps.push(...callers.limits);
+        unresolved.push(...callers.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`));
+        if (callers.unverified.length > 0) {
+          unresolved.push(
+            ...callers.unverified.map((u) => `${u.file}: textual-candidate call ${u.calleeText} has no verified binding origin`),
+          );
+        }
+        for (const caller of callers.items) {
+          if (items.length >= limit) break;
+          const verified = await verify(ctx, entry, caller.file, caller.range, caller.localName);
+          if (verified.stale !== undefined) {
+            stale.push(verified.stale);
+            gaps.push(verified.gap as string);
+            continue;
+          }
+          if (verified.ref === undefined) {
+            if (verified.gap !== undefined) gaps.push(verified.gap);
+            if (verified.unresolved !== undefined) unresolved.push(verified.unresolved);
+            continue;
+          }
+          if (verified.gap !== undefined) gaps.push(verified.gap);
+          represented.add(`${caller.file}\0${caller.localName}`);
+          items.push({
+            id: `code-intelligence:callers:${caller.via}:${verified.ref.relativePath}:${verified.ref.startLine}:${caller.localName}`,
+            kind: "relation",
+            provenance: provenance(`relationships:callers:${caller.via}`, entry.snapshot.revision),
+            confidence: ambiguous ? "ambiguous" : "inferred",
+            freshness: "current",
+            refs: [verified.ref],
+            relation: "calls",
+            from: caller.enclosingName ?? caller.localName,
+            to: query.symbol,
+          });
+        }
+        // Import-only files (imported, never called) are references, not callers.
+        const importers = queryImporters(entry.ws, {
+          targetFile: candidate.file,
+          exportedName: candidate.exportedName,
+          limit: 1000,
+        });
+        for (const importer of [...importers.direct.items, ...importers.viaReexport.items]) {
+          if (items.length >= limit) break;
+          if (importer.localName !== null && represented.has(`${importer.file}\0${importer.localName}`)) continue;
+          if (importer.statementRange === undefined) {
+            gaps.push(`unlocated-importer:${importer.file}`);
+            continue;
+          }
+          const verified = await verify(ctx, entry, importer.file, importer.statementRange, importer.localName ?? query.symbol);
+          if (verified.stale !== undefined) {
+            stale.push(verified.stale);
+            gaps.push(verified.gap as string);
+            continue;
+          }
+          if (verified.ref === undefined) {
+            if (verified.gap !== undefined) gaps.push(verified.gap);
+            if (verified.unresolved !== undefined) unresolved.push(verified.unresolved);
+            continue;
+          }
+          if (verified.gap !== undefined) gaps.push(verified.gap);
+          items.push({
+            id: `code-intelligence:references:${importer.via}:${verified.ref.relativePath}:${verified.ref.startLine}:${importer.localName ?? query.symbol}`,
+            kind: "relation",
+            provenance: provenance(`relationships:references:${importer.via}`, entry.snapshot.revision),
+            confidence: ambiguous ? "ambiguous" : "inferred",
+            freshness: "current",
+            refs: [verified.ref],
+            relation: "references",
+            from: importer.localName ?? importer.file,
+            to: query.symbol,
+          });
+        }
+      }
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, informationalLimits });
+    }
+
+    // callees: syntactic call sites inside the declaration, origins best-effort.
+    gaps.push("callees: syntactic call sites inside the declaration only; origins are best-effort binding resolution, not transitive");
+    const declarations: { readonly file: string; readonly decl: CieRange }[] = [];
+    for (const file of entry.ws.graph.files) {
+      const facts = entry.ws.factsByPath.get(file);
+      if (facts === undefined) continue;
+      for (const decl of facts.declarations) {
+        if (decl.name === query.symbol) declarations.push({ file, decl: decl.range });
+      }
+    }
+    if (declarations.length === 0) {
+      unresolved.push(`symbol "${query.symbol}": no declaration found for callee inspection`);
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+    }
+    for (const { file, decl } of declarations) {
+      if (items.length >= limit) break;
+      const facts = entry.ws.factsByPath.get(file);
+      if (facts === undefined) continue;
+      const inside = facts.calls
+        .filter((c) => c.range.startUtf16 >= decl.startUtf16 && c.range.endUtf16 <= decl.endUtf16)
+        .sort((a, b) => a.range.startUtf16 - b.range.startUtf16);
+      for (const call of inside) {
+        if (items.length >= limit) break;
+        let to = call.calleeText;
+        if (call.calleePropertyName === null && call.calleeBaseName !== null) {
+          const resolved = entry.ws.graph.resolveBinding(file, call.calleeBaseName);
+          if (resolved.origin?.name != null) to = resolved.origin.name;
+          else to = call.calleeBaseName;
+        }
+        const verified = await verify(ctx, entry, file, call.range, call.calleeBaseName ?? undefined);
+        if (verified.stale !== undefined) {
+          stale.push(verified.stale);
+          gaps.push(verified.gap as string);
+          continue;
+        }
+        if (verified.ref === undefined) {
+          if (verified.gap !== undefined) gaps.push(verified.gap);
+          if (verified.unresolved !== undefined) unresolved.push(verified.unresolved);
+          continue;
+        }
+        if (verified.gap !== undefined) gaps.push(verified.gap);
+        items.push({
+          id: `code-intelligence:callees:${verified.ref.relativePath}:${verified.ref.startLine}:${to}`,
+          kind: "relation",
+          provenance: provenance("relationships:callees:syntactic", entry.snapshot.revision),
+          confidence: "inferred",
+          freshness: "current",
+          refs: [verified.ref],
+          relation: "calls",
+          from: query.symbol,
+          to,
+        });
+      }
+    }
+    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+  }
+
+  async function runImpact(ctx: RequestContext, query: ImpactQuery): Promise<EvidenceOutcome> {
+    const ensured = await ensure(ctx);
+    const blocked = ensureToEvidenceOutcome(ensured);
+    if (blocked !== null) return blocked;
+    if (ensured.kind !== "ready") return { status: "backend-failure", reason: "internal", detail: "code-intelligence workspace unavailable" };
+    const entry = ensured.entry;
+    const limit = Math.min(query.limit ?? 100, 200);
+    const snap = snapshotGaps(entry);
+    const gaps: string[] = [
+      ...snap.gaps,
+      `impact-depth:${String(query.depth)}: CIE impact covers direct importers/callers/exporters/tests only`,
+      ...(query.depth > 1 ? [`impact-transitive-depth-not-traversed:${String(query.depth)}`] : []),
+    ];
+    const unresolved: string[] = [...snap.unresolved];
+    const stale: StaleLocation[] = [];
+    const items: Evidence[] = [];
+    const seenKeys = new Set<string>();
+
+    const candidates = targetCandidates(entry, query.symbol);
+    if (candidates.length === 0) {
+      unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
+      gaps.push(`unresolved-symbol:${query.symbol}`);
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+    }
+
+    const addRelation = async (
+      operation: string,
+      file: string,
+      range: CieRange,
+      relation: "calls" | "references",
+      from: string,
+      to: string,
+      symbol?: string,
+    ): Promise<void> => {
+      if (items.length >= limit) return;
+      const key = `${relation}\0${file}\0${range.startLine}\0${range.endLine}\0${from}\0${to}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      const verified = await verify(ctx, entry, file, range, symbol);
+      if (verified.stale !== undefined) {
+        stale.push(verified.stale);
+        gaps.push(verified.gap as string);
+        return;
+      }
+      if (verified.ref === undefined) {
+        if (verified.gap !== undefined) gaps.push(verified.gap);
+        if (verified.unresolved !== undefined) unresolved.push(verified.unresolved);
+        return;
+      }
+      if (verified.gap !== undefined) gaps.push(verified.gap);
+      items.push({
+        id: `code-intelligence:impact:${operation}:${verified.ref.relativePath}:${verified.ref.startLine}:${from}`,
+        kind: "relation",
+        provenance: provenance(`impact:${operation}`, entry.snapshot.revision),
+        confidence: "inferred",
+        freshness: "current",
+        refs: [verified.ref],
+        relation,
+        from,
+        to,
+      });
+    };
+
+    for (const candidate of candidates) {
+      if (items.length >= limit) break;
+      const impact = queryImpact(entry.ws, { targetFile: candidate.file, exportedName: candidate.exportedName, limit: 1000 });
+      gaps.push(...impact.limits);
+      unresolved.push(...impact.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`));
+
+      for (const caller of impact.callers.items) {
+        await addRelation(
+          `callers:${caller.via}`,
+          caller.file,
+          caller.range,
+          "calls",
+          caller.enclosingName ?? caller.localName,
+          query.symbol,
+          caller.localName,
+        );
+      }
+      for (const section of [impact.importers.direct.items, impact.importers.viaReexport.items]) {
+        for (const importer of section) {
+          if (importer.statementRange === undefined) continue;
+          await addRelation(
+            `references:${importer.via}`,
+            importer.file,
+            importer.statementRange,
+            "references",
+            importer.localName ?? importer.file,
+            query.symbol,
+            importer.localName ?? undefined,
+          );
+        }
+      }
+      for (const section of [impact.tests.direct.items, impact.tests.viaReexport.items]) {
+        for (const test of section) {
+          for (const call of test.calls) {
+            await addRelation(
+              `tests:${test.via}`,
+              test.file,
+              call.range,
+              "calls",
+              call.enclosingName ?? call.localName,
+              query.symbol,
+              call.localName,
+            );
+          }
+        }
+      }
+      for (const exporter of impact.exporters.items) {
+        if (items.length >= limit) break;
+        if (exporter.statementRange === undefined) continue;
+        const key = `exporter\0${exporter.file}\0${exporter.statementRange.startLine}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        const verified = await verify(ctx, entry, exporter.file, exporter.statementRange, exporter.exportedName);
+        if (verified.stale !== undefined) {
+          stale.push(verified.stale);
+          gaps.push(verified.gap as string);
+          continue;
+        }
+        if (verified.ref === undefined) continue;
+        if (verified.gap !== undefined) gaps.push(verified.gap);
+        items.push({
+          id: `code-intelligence:impact:exporter:${verified.ref.relativePath}:${verified.ref.startLine}:${exporter.exportedName}`,
+          kind: "symbol",
+          provenance: provenance("impact:exporter", entry.snapshot.revision),
+          confidence: "inferred",
+          freshness: "current",
+          refs: [verified.ref],
+          name: exporter.exportedName,
+          symbolKind: "export",
+          ...(exporter.statementText !== undefined ? { signature: firstLine(exporter.statementText) } : {}),
+        });
+      }
+    }
+    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+  }
+
+  async function runInspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome> {
+    const pre = precheck(ctx);
+    if (pre !== null && pre.kind !== "ready") return ensureToEvidenceOutcome(pre) as unknown as EvidenceOutcome;
+    const read = await verifySourceRange(ctx, ref);
+    if (read.status === "denied") return { status: "denied", reason: read.reason, detail: read.detail };
+    if (read.status === "missing") {
+      const stale: StaleLocation = {
+        relativePath: ref.relativePath,
+        startLine: ref.startLine,
+        endLine: ref.endLine,
+        reason: "path-missing",
+        detail: read.detail,
+      };
+      return {
+        status: "stale",
+        value: { items: [], completeness: "partial", unresolved: [ref.relativePath], limits: [`stale:${ref.relativePath}:path-missing`] },
+        stale: [stale],
+      };
+    }
+    if (read.status === "stale") {
+      return {
+        status: "stale",
+        value: { items: [], completeness: "partial", unresolved: [], limits: [`stale:${read.stale.relativePath}:${read.stale.reason}`] },
+        stale: [read.stale],
+      };
+    }
+    const item: Evidence = {
+      id: `code-intelligence:${read.ref.relativePath}:${read.ref.startLine}:source`,
+      kind: "source",
+      provenance: { provider: CODE_INTELLIGENCE_PROVIDER_NAME, operation: "inspect", revision: read.ref.contentHash },
+      confidence: "verified",
+      freshness: "current",
+      refs: [read.ref],
+      text: read.text,
+    };
+    const gaps = read.status === "partial" ? [read.limit] : [];
+    return toEvidenceOutcome({ items: [item], gaps, unresolved: [], stale: [] });
+  }
+
+  async function guardedEvidence(run: () => Promise<EvidenceOutcome>): Promise<EvidenceOutcome> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") return { status: "cancelled" };
+      return {
+        status: "backend-failure",
+        reason: "internal",
+        detail: `code-intelligence provider failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  return {
+    capabilities(): ProviderCapabilities {
+      return {
+        search: true,
+        inspect: true,
+        relationships: true,
+        impact: true,
+        sync: true,
+        consistentSnapshot: false,
+        cancellation: true,
+        languages: [...SUPPORTED_LANGUAGES],
+      };
+    },
+
+    async open(ctx: RequestContext): Promise<ProviderOpenResult> {
+      const ensured = await ensure(ctx).catch((error: unknown): EnsureResult => ({
+        kind: "backend-failure",
+        reason: "internal",
+        detail: error instanceof Error ? error.message : String(error),
+      }));
+      let result: ProviderOpenResult;
+      switch (ensured.kind) {
+        case "ready": {
+          const degraded = snapshotDegraded(ensured.entry);
+          const index = buildIndexStatus(ctx, ensured.entry);
+          if (!degraded) {
+            result = { status: "ready", index };
+          } else {
+            const limits = dedupe([
+              ...ensured.entry.snapshot.limits,
+              ...ensured.entry.ws.limits,
+              ...(parseErrorsOf(ensured.entry) > 0 ? [`parse-errors:${String(parseErrorsOf(ensured.entry))}`] : []),
+            ]);
+            const detail = `code-intelligence snapshot is incomplete: ${limits.slice(0, 5).join("; ")}${limits.length > 5 ? ` (+${String(limits.length - 5)} more)` : ""}`;
+            result = { status: "degraded", index, detail };
+          }
+          break;
+        }
+        case "missing":
+          result = { status: "missing", detail: ensured.detail };
+          break;
+        case "denied":
+          result = { status: "failed", detail: `denied (${ensured.reason}): ${ensured.detail}` };
+          break;
+        case "cancelled":
+          result = { status: "failed", detail: "cancelled" };
+          break;
+        case "timeout":
+          result = { status: "failed", detail: `timeout after ${String(ensured.deadlineMs)} ms` };
+          break;
+        case "backend-failure":
+          result =
+            ensured.reason === "missing-backend"
+              ? { status: "unavailable", detail: ensured.detail }
+              : { status: "failed", detail: ensured.detail };
+          break;
+      }
+      if (fallback !== undefined && (result.status === "unavailable" || result.status === "missing" || result.status === "failed")) {
+        try {
+          return await fallback.open(ctx);
+        } catch {
+          return result;
+        }
+      }
+      return result;
+    },
+
+    async search(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome> {
+      const outcome = await guardedEvidence(() => runSearch(ctx, query));
+      if (fallback === undefined) return outcome;
+      return fallbackEvidence(outcome, () => fallback.search(ctx, query));
+    },
+
+    async inspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome> {
+      const outcome = await guardedEvidence(() => runInspect(ctx, ref));
+      if (fallback === undefined) return outcome;
+      return fallbackEvidence(outcome, () => fallback.inspect(ctx, ref));
+    },
+
+    async relationships(ctx: RequestContext, query: RelationQuery): Promise<EvidenceOutcome> {
+      const outcome = await guardedEvidence(() => runRelationships(ctx, query));
+      if (fallback === undefined) return outcome;
+      return fallbackEvidence(outcome, () => fallback.relationships(ctx, query));
+    },
+
+    async impact(ctx: RequestContext, query: ImpactQuery): Promise<EvidenceOutcome> {
+      const outcome = await guardedEvidence(() => runImpact(ctx, query));
+      if (fallback === undefined) return outcome;
+      return fallbackEvidence(outcome, () => fallback.impact(ctx, query));
+    },
+
+    async status(ctx: RequestContext): Promise<Outcome<IndexStatus>> {
+      const run = async (): Promise<Outcome<IndexStatus>> => {
+        const ensured = await ensure(ctx);
+        switch (ensured.kind) {
+          case "ready":
+            return { status: "ok", value: buildIndexStatus(ctx, ensured.entry) };
+          case "missing":
+            return { status: "ok", value: missingIndexStatus(ctx) };
+          case "cancelled":
+            return { status: "cancelled" };
+          case "timeout":
+            return { status: "timeout", deadlineMs: ensured.deadlineMs };
+          case "denied":
+            return { status: "denied", reason: ensured.reason, detail: ensured.detail };
+          case "backend-failure":
+            return { status: "backend-failure", reason: ensured.reason, detail: ensured.detail };
+        }
+      };
+      let outcome: Outcome<IndexStatus>;
+      try {
+        outcome = await run();
+      } catch (error) {
+        outcome = {
+          status: "backend-failure",
+          reason: "internal",
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (fallback === undefined) return outcome;
+      return maybeFallback(outcome, () => fallback.status(ctx));
+    },
+
+    async synchronize(ctx: RequestContext): Promise<Outcome<SyncResult>> {
+      const run = async (): Promise<Outcome<SyncResult>> => {
+        const pre = precheck(ctx);
+        if (pre !== null && pre.kind !== "ready") {
+          return pre.kind === "cancelled"
+            ? { status: "cancelled" }
+            : { status: "timeout", deadlineMs: (pre as Extract<EnsureResult, { kind: "timeout" }>).deadlineMs };
+        }
+        const key = cacheKey(ctx);
+        const before = cache.get(key);
+        const ensured = await ensure(ctx, true);
+        switch (ensured.kind) {
+          case "ready": {
+            let pendingBefore: SyncResult["pendingBefore"] = { ...NO_PENDING };
+            if (before !== undefined) {
+              const afterHashes = new Map(ensured.entry.snapshot.entries.map((e) => [e.path, e.contentHash]));
+              const beforeHashes = new Map(before.snapshot.entries.map((e) => [e.path, e.contentHash]));
+              let added = 0;
+              let modified = 0;
+              let removed = 0;
+              for (const [path, hash] of afterHashes) {
+                const prev = beforeHashes.get(path);
+                if (prev === undefined) added += 1;
+                else if (prev !== hash) modified += 1;
+              }
+              for (const path of beforeHashes.keys()) if (!afterHashes.has(path)) removed += 1;
+              pendingBefore = { added, modified, removed };
+            }
+            return { status: "ok", value: { pendingBefore, pendingAfter: { ...NO_PENDING } } };
+          }
+          case "missing":
+            return { status: "backend-failure", reason: "missing-index", detail: ensured.detail };
+          case "cancelled":
+            return { status: "cancelled" };
+          case "timeout":
+            return { status: "timeout", deadlineMs: ensured.deadlineMs };
+          case "denied":
+            return { status: "denied", reason: ensured.reason, detail: ensured.detail };
+          case "backend-failure":
+            return { status: "backend-failure", reason: ensured.reason, detail: ensured.detail };
+        }
+      };
+      let outcome: Outcome<SyncResult>;
+      try {
+        outcome = await run();
+      } catch (error) {
+        outcome = {
+          status: "backend-failure",
+          reason: "internal",
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (fallback === undefined) return outcome;
+      return maybeFallback(outcome, () => fallback.synchronize(ctx));
+    },
+
+    async snapshot(_ctx: RequestContext): Promise<UnsupportedOutcome> {
+      return {
+        status: "unsupported",
+        capability: "consistentSnapshot",
+        detail: "the code-intelligence provider loads an in-memory workspace snapshot per call; it exports no consistent cross-worktree snapshot",
+      };
+    },
+
+    async close(): Promise<void> {
+      cache.clear();
+    },
+  };
+}

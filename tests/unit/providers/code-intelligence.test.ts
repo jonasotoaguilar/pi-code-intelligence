@@ -1,0 +1,452 @@
+/**
+ * CIE StructuralProvider adapter (T6): real temp JS/TS workspaces through the
+ * safe snapshot loader + CIE query layer; exact refs/hashes, honest
+ * partial/degraded/degraded states, cancellation, synchronize, close, and
+ * fallback delegation only on terminal CIE outcomes.
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import type { EvidenceOutcome, ProviderOpenResult } from "../../../contracts/evidence.ts";
+import type { StructuralProvider } from "../../../contracts/ports.ts";
+import { createCodeIntelligenceProvider } from "../../../lib/providers/code-intelligence.ts";
+import { contextFor, makeTempTree, sha256Hex, type TempTree } from "../workspace/support.ts";
+
+const DISPLAY = `export function stringify(value: unknown): string {\n  return JSON.stringify(value);\n}\nexport interface DisplayOptions { pretty?: boolean }\n`;
+const BARREL = `export { stringify } from "./display";\n`;
+const USER = `import { stringify as s } from "./display";\nexport function show(v: unknown) {\n  const a = s(v);\n  const b = JSON.stringify(v);\n  return a + b;\n}\n`;
+const BARREL_USER = `import { stringify } from "./barrel";\nexport const viaBarrel = stringify({});\n`;
+const IMPORT_ONLY = `import { stringify } from "./display";\nexport const alias = stringify;\n`;
+const HOST = `import { stringify } from "./display";\nexport function render(v: unknown) {\n  return stringify(v);\n}\n`;
+const SHOW_TEST = `import { stringify as ts } from "./display";\nexport function check(v: unknown) {\n  return ts(v);\n}\n`;
+
+function fixture(): TempTree {
+  const tree = makeTempTree();
+  tree.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+  tree.write("src/display.ts", DISPLAY);
+  tree.write("src/barrel.ts", BARREL);
+  tree.write("src/user.ts", USER);
+  tree.write("src/barrel-user.ts", BARREL_USER);
+  tree.write("src/import-only.ts", IMPORT_ONLY);
+  tree.write("src/host.ts", HOST);
+  tree.write("src/show.test.ts", SHOW_TEST);
+  return tree;
+}
+
+function valued(outcome: EvidenceOutcome): Extract<EvidenceOutcome, { value: unknown }> {
+  assert.ok("value" in outcome, `expected valued outcome, got ${outcome.status}`);
+  return outcome as Extract<EvidenceOutcome, { value: unknown }>;
+}
+
+describe("createCodeIntelligenceProvider: capabilities/open/status", () => {
+  test("capabilities are honest and snapshot is typed-unsupported", async () => {
+    const provider = createCodeIntelligenceProvider();
+    const caps = provider.capabilities();
+    assert.deepEqual(
+      { ...caps, languages: [...caps.languages].sort() },
+      {
+        search: true,
+        inspect: true,
+        relationships: true,
+        impact: true,
+        sync: true,
+        consistentSnapshot: false,
+        cancellation: true,
+        languages: ["javascript", "typescript"],
+      },
+    );
+    const tree = fixture();
+    try {
+      const snap = await provider.snapshot(contextFor(tree.root));
+      assert.deepEqual(snap.status, "unsupported");
+      assert.ok(snap.status === "unsupported" && snap.capability === "consistentSnapshot");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("open ready on a clean fixture; status reports observed files/languages", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const opened: ProviderOpenResult = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "ready");
+      assert.ok(opened.status === "ready");
+      assert.equal(opened.index.initialized, true);
+      assert.equal(opened.index.state, "ready");
+      assert.equal(opened.index.counts?.files, 8);
+      assert.deepEqual([...opened.index.languages], ["typescript"]);
+
+      const status = await provider.status(contextFor(tree.root));
+      assert.equal(status.status, "ok");
+      assert.ok(status.status === "ok" && status.value.state === "ready");
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("open degrades (never ready-complete) when the snapshot skipped/truncated content", async () => {
+    const tree = fixture();
+    try {
+      writeFileSync(join(tree.root, "src/binary.ts"), Buffer.from([0x61, 0x00, 0x62]));
+      const provider = createCodeIntelligenceProvider();
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "degraded");
+      assert.ok(opened.status === "degraded" && opened.detail.includes("snapshot-skipped-binary:src/binary.ts"));
+
+      const search = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(search.status, "partial");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("open/search deny outside the authorized scope; missing root is missing-index", async () => {
+    const tree = fixture();
+    const other = makeTempTree();
+    try {
+      const provider = createCodeIntelligenceProvider();
+      const deniedCtx = contextFor(tree.root, { readRoots: [other.root] });
+      const opened = await provider.open(deniedCtx);
+      assert.equal(opened.status, "failed");
+      assert.ok(opened.status === "failed" && opened.detail.includes("denied"));
+
+      const search = await provider.search(deniedCtx, { term: "stringify" });
+      assert.equal(search.status, "denied");
+      assert.ok(search.status === "denied" && search.reason === "outside-scope");
+
+      const missingCtx = contextFor(join(other.root, "does-not-exist"));
+      const missingOpen = await createCodeIntelligenceProvider().open(missingCtx);
+      assert.equal(missingOpen.status, "missing");
+      const missingSearch = await createCodeIntelligenceProvider().search(missingCtx, { term: "stringify" });
+      assert.equal(missingSearch.status, "backend-failure");
+      assert.ok(missingSearch.status === "backend-failure" && missingSearch.reason === "missing-index");
+    } finally {
+      tree.cleanup();
+      other.cleanup();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: search", () => {
+  test("declaration search returns exact verified symbol evidence (hash, lines, signature)", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const outcome = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(outcome.status, "ok");
+      const value = valued(outcome).value as { items: readonly Record<string, unknown>[] };
+      const decl = value.items.find((i) => i["kind"] === "symbol" && i["name"] === "stringify" && i["symbolKind"] === "function");
+      assert.ok(decl, "expected a function symbol item for stringify");
+      assert.equal(decl["signature"], "function stringify(value: unknown): string");
+      const refs = decl["refs"] as readonly Record<string, unknown>[];
+      assert.equal(refs[0]?.["relativePath"], "src/display.ts");
+      assert.equal(refs[0]?.["startLine"], 1);
+      assert.equal(refs[0]?.["endLine"], 3);
+      assert.equal(refs[0]?.["contentHash"], sha256Hex(DISPLAY));
+      assert.equal(decl["confidence"], "verified");
+      assert.equal(decl["freshness"], "current");
+      const prov = decl["provenance"] as Record<string, unknown>;
+      assert.equal(prov["provider"], "code-intelligence");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("kind filter, limit, and honest no-matches", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const iface = await provider.search(contextFor(tree.root), { term: "DisplayOptions", kind: "interface" });
+      assert.equal(iface.status, "ok");
+      const ifaceItems = (valued(iface).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(ifaceItems.some((i) => i["name"] === "DisplayOptions" && i["symbolKind"] === "interface"));
+
+      const none = await provider.search(contextFor(tree.root), { term: "noSuchSymbolAnywhere" });
+      assert.equal(none.status, "no-matches");
+      const noneValue = valued(none).value as { items: readonly unknown[]; completeness: string };
+      assert.equal(noneValue.items.length, 0);
+      assert.equal(noneValue.completeness, "complete-within-scope");
+
+      const limited = await provider.search(contextFor(tree.root), { term: "stringify", limit: 1 });
+      const limitedItems = (valued(limited).value as { items: readonly unknown[] }).items;
+      assert.equal(limitedItems.length, 1);
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: relationships and impact", () => {
+  test("callers: direct calls, via-re-export calls, and import-only references with exact refs", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const outcome = await provider.relationships(contextFor(tree.root), {
+        direction: "callers",
+        symbol: "stringify",
+        limit: 50,
+      });
+      assert.equal(outcome.status, "ok");
+      const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+      const relations = items.filter((i) => i["kind"] === "relation");
+      const calls = relations.filter((i) => i["relation"] === "calls");
+      const refs = relations.filter((i) => i["relation"] === "references");
+
+      const direct = calls.find((i) => String(i["id"]).includes(":direct:src/user.ts:"));
+      assert.ok(direct, "expected direct caller in src/user.ts");
+      assert.equal(direct["to"], "stringify");
+      const directRefs = direct["refs"] as readonly Record<string, unknown>[];
+      assert.equal(directRefs[0]?.["startLine"], 3);
+      assert.equal(directRefs[0]?.["contentHash"], sha256Hex(USER));
+
+      const via = calls.find((i) => String(i["id"]).includes(":re-export:src/barrel-user.ts:"));
+      assert.ok(via, "expected via-re-export caller in src/barrel-user.ts");
+
+      const testCaller = calls.find((i) => String(i["id"]).includes("src/show.test.ts"));
+      assert.ok(testCaller, "expected test caller");
+
+      assert.ok(!calls.some((i) => String(i["id"]).includes("JSON.stringify")), "decoy must never be a caller");
+      assert.ok(
+        refs.some((i) => String(i["id"]).includes("src/import-only.ts")),
+        "import-only file must appear as a references edge, not a call",
+      );
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("callees are syntactic and always partial; unknown symbol is partial/unresolved", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const callees = await provider.relationships(contextFor(tree.root), {
+        direction: "callees",
+        symbol: "render",
+        limit: 50,
+      });
+      assert.equal(callees.status, "partial");
+      const calleeItems = (valued(callees).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(calleeItems.some((i) => i["kind"] === "relation" && i["from"] === "render" && i["to"] === "stringify"));
+
+      const unknown = await provider.relationships(contextFor(tree.root), {
+        direction: "callers",
+        symbol: "noSuchSymbolAnywhere",
+      });
+      assert.equal(unknown.status, "partial");
+      const unknownValue = valued(unknown).value as { items: readonly unknown[]; unresolved: readonly string[] };
+      assert.equal(unknownValue.items.length, 0);
+      assert.ok(unknownValue.unresolved.some((u) => u.includes("noSuchSymbolAnywhere")));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("impact is always partial with depth limits honored", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const outcome = await provider.impact(contextFor(tree.root), { symbol: "stringify", depth: 3, limit: 50 });
+      assert.equal(outcome.status, "partial");
+      assert.ok(outcome.status === "partial" && outcome.limits.some((l) => l.includes("impact-transitive-depth-not-traversed:3")));
+      const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(items.length > 0);
+      assert.ok(items.some((i) => String(i["id"]).includes("src/user.ts")));
+      assert.ok(items.some((i) => String(i["id"]).includes("src/barrel-user.ts")));
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: inspect, sync, close, cancellation", () => {
+  test("inspect: fresh ok, edited file stale, missing path stale, denied scope denied", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const ctx = contextFor(tree.root);
+      const search = await provider.search(ctx, { term: "stringify" });
+      const items = (valued(search).value as { items: readonly Record<string, unknown>[] }).items;
+      const decl = items.find((i) => i["symbolKind"] === "function") as { refs: readonly Record<string, unknown>[] };
+      const ref = {
+        workspaceId: "ws-unit",
+        relativePath: String(decl.refs[0]?.["relativePath"]),
+        contentHash: String(decl.refs[0]?.["contentHash"]),
+        startLine: Number(decl.refs[0]?.["startLine"]),
+        endLine: Number(decl.refs[0]?.["endLine"]),
+        symbol: "stringify",
+      };
+
+      const fresh = await provider.inspect(ctx, ref);
+      assert.equal(fresh.status, "ok");
+      const freshItems = (valued(fresh).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.equal(freshItems[0]?.["kind"], "source");
+      assert.ok(String(freshItems[0]?.["text"]).includes("export function stringify"));
+
+      tree.write("src/display.ts", DISPLAY.replace("stringify", "renamedStringify"));
+      const stale = await provider.inspect(ctx, ref);
+      assert.equal(stale.status, "stale");
+
+      const missing = await provider.inspect(ctx, { ...ref, relativePath: "src/gone.ts" });
+      assert.equal(missing.status, "stale");
+
+      const denied = await provider.inspect(contextFor(tree.root, { readRoots: [] }), ref);
+      assert.equal(denied.status, "denied");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("synchronize reloads the snapshot so edits become searchable; close clears caches", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const ctx = contextFor(tree.root);
+      const before = await provider.search(ctx, { term: "brandNewExport" });
+      assert.equal(before.status, "no-matches");
+
+      tree.write("src/extra.ts", "export function brandNewExport(): number { return 42; }\n");
+      const sync = await provider.synchronize(ctx);
+      assert.equal(sync.status, "ok");
+      assert.ok(sync.status === "ok" && sync.value.pendingBefore.added === 1);
+
+      const after = await provider.search(ctx, { term: "brandNewExport" });
+      assert.equal(after.status, "ok");
+
+      await provider.close();
+      const reopened = await provider.open(ctx);
+      assert.equal(reopened.status, "ready");
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("aborted signal cancels and a spent deadline times out instead of answering", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const cancelled = await provider.search(contextFor(tree.root, { signal: controller.signal }), { term: "stringify" });
+      assert.deepEqual(cancelled, { status: "cancelled" });
+
+      const timedOut = await provider.search(contextFor(tree.root, { deadlineMs: 1 }), { term: "stringify" });
+      assert.deepEqual(timedOut, { status: "timeout", deadlineMs: 1 });
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: fallback delegation", () => {
+  function fakeFallback(tree: TempTree): { provider: StructuralProvider; calls: string[] } {
+    const calls: string[] = [];
+    const provider: StructuralProvider = {
+      capabilities: () => ({
+        search: true, inspect: true, relationships: true, impact: true,
+        sync: true, consistentSnapshot: false, cancellation: true, languages: [],
+      }),
+      async open(ctx) {
+        calls.push("open");
+        return { status: "ready", index: {
+          initialized: true, state: "ready", pendingChanges: { added: 0, modified: 0, removed: 0 },
+          rebuildInProgress: false, reindexRecommended: false, parseErrors: 0, languages: [], root: ctx.workspace.root,
+        } };
+      },
+      async search(ctx, query) {
+        calls.push("search");
+        const text = readFileSync(join(tree.root, "src/display.ts"), "utf8");
+        const outcome: EvidenceOutcome = {
+          status: "ok",
+          value: {
+            items: [{
+              id: "fake:display:stringify",
+              kind: "symbol",
+              provenance: { provider: "fake", operation: "search", revision: "fake-1" },
+              confidence: "verified",
+              freshness: "current",
+              refs: [{
+                workspaceId: ctx.workspace.id, relativePath: "src/display.ts",
+                contentHash: sha256Hex(text), startLine: 1, endLine: 3, symbol: query.term,
+              }],
+              name: query.term,
+              symbolKind: "function",
+            }],
+            completeness: "complete-within-scope",
+            unresolved: [],
+            limits: [],
+          },
+        };
+        return outcome;
+      },
+      async inspect() { calls.push("inspect"); return { status: "unsupported", capability: "inspect", detail: "fake" }; },
+      async relationships() { calls.push("relationships"); return { status: "unsupported", capability: "relationships", detail: "fake" }; },
+      async impact() { calls.push("impact"); return { status: "unsupported", capability: "impact", detail: "fake" }; },
+      async status(ctx) {
+        calls.push("status");
+        return { status: "ok", value: {
+          initialized: true, state: "ready", pendingChanges: { added: 0, modified: 0, removed: 0 },
+          rebuildInProgress: false, reindexRecommended: false, parseErrors: 0, languages: [], root: ctx.workspace.root,
+        } };
+      },
+      async synchronize() {
+        calls.push("synchronize");
+        return { status: "ok", value: { pendingBefore: { added: 0, modified: 0, removed: 0 }, pendingAfter: { added: 0, modified: 0, removed: 0 } } };
+      },
+      async snapshot() { calls.push("snapshot"); return { status: "unsupported", capability: "consistentSnapshot", detail: "fake" }; },
+      async close() { calls.push("close"); },
+    };
+    return { provider, calls };
+  }
+
+  test("fallback is invoked once on denied CIE results, with a prefixed limit; never on ok/no-matches", async () => {
+    const tree = fixture();
+    const other = makeTempTree();
+    const fake = fakeFallback(tree);
+    const provider = createCodeIntelligenceProvider({ fallback: fake.provider });
+    try {
+      const ok = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(ok.status, "ok");
+      assert.deepEqual(fake.calls, []);
+
+      const none = await provider.search(contextFor(tree.root), { term: "noSuchSymbolAnywhere" });
+      assert.equal(none.status, "no-matches");
+      assert.deepEqual(fake.calls, []);
+
+      const deniedCtx = contextFor(tree.root, { readRoots: [other.root] });
+      const delegated = await provider.search(deniedCtx, { term: "stringify" });
+      assert.deepEqual(fake.calls, ["search"]);
+      assert.equal(delegated.status, "partial");
+      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:code-intelligence-denied:")));
+      const items = (valued(delegated).value as { items: readonly unknown[] }).items;
+      assert.equal(items.length, 1);
+    } finally {
+      tree.cleanup();
+      other.cleanup();
+    }
+  });
+
+  test("open delegates to fallback when CIE reports missing", async () => {
+    const tree = fixture();
+    const fake = fakeFallback(tree);
+    try {
+      const provider = createCodeIntelligenceProvider({ fallback: fake.provider });
+      const opened = await provider.open(contextFor(join(tree.root, "does-not-exist")));
+      assert.equal(opened.status, "ready");
+      assert.deepEqual(fake.calls, ["open"]);
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("provider source contains no process spawning or external binary wiring", () => {
+    const source = readFileSync(new URL("../../../lib/providers/code-intelligence.ts", import.meta.url), "utf8");
+    assert.ok(!source.includes("child_process"));
+    assert.ok(!source.includes("spawnSync"));
+    assert.ok(!/codegraph/i.test(source));
+  });
+});
