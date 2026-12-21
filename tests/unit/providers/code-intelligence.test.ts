@@ -13,6 +13,9 @@ import { describe, test } from "node:test";
 import type { EvidenceOutcome, ProviderOpenResult } from "../../../contracts/evidence.ts";
 import type { StructuralProvider } from "../../../contracts/ports.ts";
 import { createCodeIntelligenceProvider } from "../../../lib/providers/code-intelligence.ts";
+import { createCieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
+import type { SyntaxAstBackend } from "../../../lib/code-intelligence/syntax.ts";
+import { loadDefaultAstGrepBackend } from "../../../lib/pi/tools/rewrite-ast.ts";
 import { contextFor, makeTempTree, sha256Hex, type TempTree } from "../workspace/support.ts";
 
 const DISPLAY = `export function stringify(value: unknown): string {\n  return JSON.stringify(value);\n}\nexport interface DisplayOptions { pretty?: boolean }\n`;
@@ -338,6 +341,85 @@ describe("createCodeIntelligenceProvider: inspect, sync, close, cancellation", (
       assert.deepEqual(timedOut, { status: "timeout", deadlineMs: 1 });
     } finally {
       tree.cleanup();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: index manager integration", () => {
+  let shared: Promise<SyntaxAstBackend | null> | undefined;
+  async function countingBackend(): Promise<{ backend: SyntaxAstBackend; parses: () => number }> {
+    shared ??= loadDefaultAstGrepBackend() as unknown as Promise<SyntaxAstBackend | null>;
+    const inner = await shared;
+    assert.ok(inner, "optional @ast-grep/napi backend expected in this environment");
+    let parses = 0;
+    const backend: SyntaxAstBackend = {
+      parse(grammar, source) {
+        parses += 1;
+        return inner.parse(grammar, source);
+      },
+      pattern: (grammar, source) => inner.pattern(grammar, source),
+      ...(inner.ensureLanguage !== undefined ? { ensureLanguage: (g: string) => inner.ensureLanguage!(g) } : {}),
+    };
+    return { backend, parses: () => parses };
+  }
+
+  test("injected index manager: search works, synchronize re-parses only the changed blob, second manager reuses the store", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const storePath = join(storeTree.root, "cie.db");
+    const first = await countingBackend();
+    const manager = createCieIndexManager({ storePath, backend: first.backend, debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      const found = await provider.search(ctx, { term: "stringify" });
+      assert.equal(found.status, "ok");
+      const parsesAfterFirst = first.parses();
+      assert.ok(parsesAfterFirst >= 7, "first load parses each distinct source blob");
+
+      tree.write("src/display.ts", `${DISPLAY}export function stringifyV2(value: unknown): string { return String(value); }\n`);
+      const sync = await provider.synchronize(ctx);
+      assert.equal(sync.status, "ok");
+      assert.equal(first.parses() - parsesAfterFirst, 1, "only the edited blob is re-parsed");
+      const renamed = await provider.search(ctx, { term: "stringifyV2" });
+      assert.equal(renamed.status, "ok");
+
+      // A second provider + manager over the same store reuses committed facts.
+      const second = await countingBackend();
+      const manager2 = createCieIndexManager({ storePath, backend: second.backend });
+      const provider2 = createCodeIntelligenceProvider({ indexManager: manager2 });
+      try {
+        const again = await provider2.search(ctx, { term: "stringifyV2" });
+        assert.equal(again.status, "ok");
+        assert.equal(second.parses(), 0, "second session parses nothing: facts come from the shared store");
+      } finally {
+        await provider2.close();
+        assert.equal(manager2.status().closed, false, "provider close does not close the injected manager by default");
+        await manager2.close();
+      }
+    } finally {
+      await provider.close();
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("closeIndexManager opt-in closes the injected manager with the provider", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db") });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager, closeIndexManager: true });
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "ready");
+      await provider.close();
+      assert.equal(manager.status().closed, true);
+    } finally {
+      await provider.close();
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
     }
   });
 });

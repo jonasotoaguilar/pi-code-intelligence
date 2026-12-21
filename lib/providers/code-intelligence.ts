@@ -59,6 +59,7 @@ import {
   type CieQueryWorkspace,
 } from "../code-intelligence/query.ts";
 import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } from "../code-intelligence/syntax.ts";
+import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/indexer.ts";
 
 export const CODE_INTELLIGENCE_PROVIDER_NAME = "code-intelligence";
 
@@ -67,6 +68,18 @@ export interface CodeIntelligenceProviderOptions {
   readonly fallback?: StructuralProvider;
   /** Snapshot loader seam (tests/injectable caches); defaults to the real safe loader. */
   readonly snapshotLoader?: SnapshotLoader;
+  /**
+   * Optional background index manager (`lib/code-intelligence/indexer.ts`):
+   * when supplied, workspace loading goes through its content-addressed
+   * manifest/fact store — unchanged blobs are reused across worktrees and
+   * sessions instead of being re-parsed, and `synchronize` becomes a
+   * manifest refresh. Wins over `snapshotLoader`. The provider still owns
+   * its in-memory entry cache exactly as before (hits until `synchronize`),
+   * and per-ref byte verification is unchanged.
+   */
+  readonly indexManager?: CieIndexManager;
+  /** Also close the injected index manager on provider `close()` (default false: the manager outlives the provider). */
+  readonly closeIndexManager?: boolean;
   /** ast-grep backend seam forwarded to `buildQueryWorkspace`. */
   readonly backend?: SyntaxAstBackend;
   readonly loadBackend?: SyntaxBackendLoader;
@@ -125,7 +138,9 @@ function terminalSummary(outcome: Outcome<unknown>): string {
 export function createCodeIntelligenceProvider(options: CodeIntelligenceProviderOptions = {}): StructuralProvider {
   const fallback = options.fallback;
   const loadSnapshot: SnapshotLoader = options.snapshotLoader ?? loadWorkspaceSnapshot;
+  const indexManager = options.indexManager;
   const cache = new Map<string, CachedWorkspace>();
+  const managerHandles = new Map<string, CieWorkspaceHandle>();
 
   function cacheKey(ctx: RequestContext): string {
     const roots = [...ctx.authorizedScope.readRoots].sort().join("\0");
@@ -240,9 +255,76 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
   }
 
+  async function loadEntryViaManager(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
+    const manager = indexManager as CieIndexManager;
+    const key = cacheKey(ctx);
+    let handle = managerHandles.get(key);
+    if (handle === undefined) {
+      const opened = await manager.openWorkspace({
+        root: ctx.workspace.root,
+        authorizedScope: ctx.authorizedScope,
+        workspace: ctx.workspace,
+        ...(options.include !== undefined ? { include: options.include } : {}),
+        ...(options.exclude !== undefined ? { exclude: options.exclude } : {}),
+        ...(options.excludeDirs !== undefined ? { excludeDirs: options.excludeDirs } : {}),
+        ...(options.includeHidden !== undefined ? { includeHidden: options.includeHidden } : {}),
+        ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+        ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+        ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+      });
+      if (opened.status !== "ready") {
+        return {
+          kind: "backend-failure",
+          reason: "internal",
+          detail: `code-intelligence index manager unavailable: ${opened.reason}`,
+        };
+      }
+      handle = opened.workspace;
+      managerHandles.set(key, handle);
+    }
+    const refreshed = await manager.refreshWorkspace(handle, { signal: ctx.signal, deadlineMs: ctx.deadlineMs });
+    switch (refreshed.status) {
+      case "refreshed":
+        return {
+          snapshot: refreshed.snapshot,
+          ws: refreshed.queryWorkspace,
+          hashByPath: new Map(refreshed.snapshot.entries.map((e) => [e.path, e.contentHash])),
+        };
+      case "denied":
+        return { kind: "denied", reason: refreshed.reason, detail: refreshed.detail };
+      case "cancelled":
+        return { kind: "cancelled" };
+      case "timeout":
+        return { kind: "timeout", deadlineMs: refreshed.deadlineMs };
+      case "invalid-root":
+        return /does not exist/i.test(refreshed.detail)
+          ? { kind: "missing", detail: refreshed.detail }
+          : { kind: "backend-failure", reason: "internal", detail: refreshed.detail };
+      case "not-found":
+        return { kind: "backend-failure", reason: "internal", detail: refreshed.detail };
+      case "unavailable":
+        return {
+          kind: "backend-failure",
+          reason: "missing-backend",
+          detail: refreshed.detail !== undefined ? `${refreshed.reason}: ${refreshed.detail}` : refreshed.reason,
+        };
+    }
+  }
+
   async function loadEntry(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
     const pre = precheck(ctx);
     if (pre !== null) return pre;
+    if (indexManager !== undefined) {
+      try {
+        return await loadEntryViaManager(ctx);
+      } catch (error) {
+        return {
+          kind: "backend-failure",
+          reason: "internal",
+          detail: `code-intelligence index manager failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
     let outcome: SnapshotLoadOutcome;
     try {
       outcome = await loadSnapshot({
@@ -1081,6 +1163,10 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     async close(): Promise<void> {
       cache.clear();
+      managerHandles.clear();
+      if (options.closeIndexManager === true) {
+        await indexManager?.close().catch(() => undefined);
+      }
     },
   };
 }
