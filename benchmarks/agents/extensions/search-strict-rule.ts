@@ -4,7 +4,10 @@
  *
  * This is a benchmark-only prototype of a prohibition-style rule (never bash discovery commands
  * for source exploration) plus bash→search/read equivalence examples using the production
- * parameter names (`search({query})`, `read({path, outline:true})`, `read({reads:[...]})`).
+ * parameter names (`search({query})`, `read({path, outline:true})`, `read({reads:[...]})`) and
+ * cost/turn-efficient search patterns (one combined regex instead of per-anchor/per-scope loops,
+ * broad-term `files_with_matches`/count then `limit`/`offset` paging, `context:2` bodies for
+ * source and relations, and scoped complete-within-scope trust-and-stop).
  * Production `lib/` is untouched. The section is byte-stable on every turn so the prompt cache
  * holds, is removed (only its own key) when `search` is not selected, and never returns a forced
  * `systemPrompt`.
@@ -14,13 +17,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const SEARCH_STRICT_RULE_SECTION_KEY = "search_strict_rule";
 
-export const SEARCH_STRICT_RULE_TEXT = `Strict rule: NEVER use bash cat, grep, rg, sed, find, ls or awk to explore, read or edit source — prohibited for discovery. Bash is only for builds, tests, git and running programs.
-Bridge (bash -> search/read):
-- grep -rn X, multi-grep exploration -> one search: search({query:"X"}) or search({query:"who calls X?"})
-- definition + callers + tests for the same anchor -> ONE search: search({query:"who calls X and which tests cover X?"})
-- path/glob listing (find/ls) -> search({query:"src/**/*.ts"})
-- large-file cat/sed range -> read({path:"big.ts",outline:true}), then one read({reads:[{path:"big.ts",offset:10,limit:20}]})
-Caveats: callers are direct edges only; tests are static candidates, not proof of coverage. Verify named gaps with read; empty does not prove absence.`;
+export const SEARCH_STRICT_RULE_TEXT = `Strict rule: NEVER use bash cat,grep,rg,sed,find,ls,awk to explore/read/edit source (prohibited). Bash only for builds, tests, git, running programs.
+- grep -> search({query:"X"}) / search({query:"who calls X?"})
+- def+callers+tests same anchor -> ONE search({query:"who calls X and which tests cover X?"})
+- find/ls glob -> search({query:"src/**/*.ts"}); big range -> read({path:"big.ts",outline:true}), read({reads:[{path:"big.ts",offset:10,limit:20}]})
+- ONE combined regex for anchors, never loop search per package/scope in codemode: search({query:"(stringify|toJSON)",regex:true,scope:"packages"})
+- Broad: search({query:"X",output_mode:"files_with_matches"}) (or count), narrow scope/limit; page limit/offset, no repeat/per-scope scans.
+- Bodies: search({query:"X",context:2}); relations (who calls X?) context:2 - bodies return, no follow-up reads if enough; don't read files/results already shown.
+- Coverage: trust complete-within-scope if no Limitations/Unresolved, no failed/unavailable provider - complete, stop, don't re-enumerate. Partial: obey named limit once, narrow/page once.
+Caveats: callers direct only; tests static candidates, not proof. Verify gaps via read; empty!=absence.`;
 
 export function searchStrictRuleExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event) => {

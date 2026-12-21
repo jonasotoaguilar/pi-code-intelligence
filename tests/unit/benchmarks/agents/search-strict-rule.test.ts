@@ -8,9 +8,11 @@ import {
 } from "../../../../benchmarks/agents/extensions/search-strict-rule.ts";
 
 /**
- * Arm SB: S base plus one strict prohibition-style section with bash→search/read bridge examples.
- * Section only while `search` is selected, byte-stable every turn, ≤1200 UTF-8 bytes, exact
- * production parameter names, and no unverified "trust" instruction.
+ * Arm SB: S base plus one strict prohibition-style section with bash→search/read bridge examples
+ * and cost/turn-efficient search patterns (one combined regex, broad-term paging, context bodies,
+ * scoped complete-within-scope trust-and-stop). Section only while `search` is selected,
+ * byte-stable every turn, exactly 1199 UTF-8 bytes (budget 1200), exact production parameter
+ * names, and trust only in the scoped coverage rule.
  */
 
 interface EventLike {
@@ -99,6 +101,7 @@ test("SB section: strict prohibition, bridge examples, exact production params, 
   const text = SEARCH_STRICT_RULE_TEXT;
   const bytes = Buffer.byteLength(text, "utf8");
   assert.ok(bytes <= 1200, `section fits the 1200-byte budget (got ${bytes})`);
+  assert.equal(bytes, 1199, "section is exactly the pinned 1199 UTF-8 bytes");
   assert.match(text, /NEVER/i, "prohibition-style strict rule");
   assert.match(text, /prohibit/i);
   for (const cmd of ["cat", "grep", "rg", "sed", "find", "ls", "awk"]) {
@@ -118,9 +121,48 @@ test("SB section: strict prohibition, bridge examples, exact production params, 
     text.includes('read({reads:[{path:"big.ts",offset:10,limit:20}]})'),
     "batched reads with offsets form",
   );
-  // Caveats, and no false trust instruction.
+  // Cost/turn efficiency: combined regex, broad-term paging, context bodies (no per-anchor/per-scope loops).
+  assert.ok(
+    text.includes('search({query:"(stringify|toJSON)",regex:true,scope:"packages"})'),
+    "multi-anchor in ONE combined regex query",
+  );
+  assert.match(
+    text,
+    /ONE combined regex for anchors, never loop search per package\/scope in codemode/,
+    "never loop search per package/scope inside codemode",
+  );
+  assert.ok(
+    text.includes('search({query:"X",output_mode:"files_with_matches"})'),
+    "broad term starts with files_with_matches",
+  );
+  assert.match(
+    text,
+    /\(or count\), narrow scope\/limit; page limit\/offset, no repeat\/per-scope scans/,
+    "broad term: count alternative, then narrow and page with limit/offset",
+  );
+  assert.ok(text.includes('search({query:"X",context:2})'), "source context via context:2");
+  assert.match(text, /relations \(who calls X\?\) context:2/, "structural relations also use context:2");
+  assert.match(
+    text,
+    /no follow-up reads if enough; don't read files\/results already shown/,
+    "bodies returned in-context; do not re-read already-shown results",
+  );
+  assert.equal(/search_many/.test(text), false, "no search_many companion is claimed");
+  assert.equal(/\bcommand:/.test(text), false, "no command knob guidance");
+  // Caveats, and trust scoped to the coverage rule only.
   assert.match(text, /direct/, "direct-callers caveat");
   assert.match(text, /static/, "static-tests caveat");
-  assert.equal(/trust/i.test(text), false, "no trust-without-verifying instruction");
-  assert.equal(/mode:/.test(text), false, "production search has no mode parameter; none is claimed");
+  assert.equal(text.match(/trust/gi)?.length, 1, "trust appears only in the scoped coverage rule");
+  assert.match(
+    text,
+    /trust complete-within-scope if no Limitations\/Unresolved, no failed\/unavailable provider/,
+    "scoped trust: complete-within-scope with no Limitations/Unresolved and no failed/unavailable provider",
+  );
+  assert.match(text, /complete, stop, don't re-enumerate/, "scoped trust stops re-enumeration");
+  assert.match(text, /Partial: obey named limit once, narrow\/page once/, "partial: obey named limit once, narrow/page once");
+  assert.equal(
+    /(?<![\w])mode:/.test(text),
+    false,
+    "no standalone mode parameter claimed (output_mode: is a real text parameter)",
+  );
 });

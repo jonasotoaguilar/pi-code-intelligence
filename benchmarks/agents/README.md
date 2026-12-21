@@ -220,21 +220,30 @@ the real tool name `search` (see below). They are selectable with `--arms` on `a
 
 | Arm | Mechanism | Extensions | Tools vs `S` |
 |---|---|---|---|
-| `SB` | Strict prohibition prompt section + bash→search/read bridge examples | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
+| `SB` | Strict prohibition prompt section + bash→search/read bridge examples + cost/turn-efficient search patterns | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
 | `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
 | `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`callers`/`impact`/`related`/`flow`, single or deduped array) extending the production `search` schema | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | same as `S` (real tool name `search`); `backendTools: ["search"]`; layer `{features:{search:false}}` |
 
-**Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 780 UTF-8 bytes, budget 1200)
+**Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 1199 UTF-8 bytes, budget 1200)
 through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
 prohibits bash `cat`/`grep`/`rg`/`sed`/`find`/`ls`/`awk` for exploring, reading or editing source
 (builds, tests and git remain bash) and maps bash chains to one production-shaped call each:
 `search({query:"X"})` / `search({query:"who calls X?"})` for grep exploration,
 one combined same-anchor `search({query:"who calls X and which tests cover X?"})` instead of separate
 definition+callers+tests commands, `search({query:"src/**/*.ts"})` for path/glob listings, and
-`read({path:"big.ts",outline:true})` then one `read({reads:[{path:"big.ts",offset:10,limit:20}]})`
-for large-file ranges. Caveats are stated in the section (direct callers only; tests are static
-candidates) and it carries no trust-without-verifying instruction.
+`read({path:"big.ts",outline:true})` then `read({reads:[{path:"big.ts",offset:10,limit:20}]})`
+for large-file ranges. It also carries cost/turn-efficiency guidance within the same byte budget:
+one combined regex (`search({query:"(stringify|toJSON)",regex:true,scope:"packages"})`) instead of
+one search per anchor, never looping `search` per package/scope inside codemode; broad terms start
+with `search({query:"X",output_mode:"files_with_matches"})` (or count), then narrow scope/`limit` and
+page with `limit`/`offset` without repeat per-scope scans; source and relation queries add
+`context:2` (`search({query:"X",context:2})`) so bodies return in-context instead of follow-up reads
+when enough, and already-shown files/results are not re-read; and a scoped coverage rule trusts
+complete-within-scope only with no Limitations/Unresolved and no failed/unavailable provider (treat
+the scope complete and stop instead of re-enumerating), while a partial result obeys the named limit
+once and narrows/pages once. Caveats are stated in the section (direct callers only; tests are static
+candidates, not proof of coverage), and `trust` appears only in that scoped coverage rule.
 
 **Mechanical guard (`SG`)** registers a Pi 1.10 `tool_call` hook (plus `session_start` reset). It
 blocks only the first top-level discovery-class bash command per session (`cat`/`grep`/`rg`/`sed`/
