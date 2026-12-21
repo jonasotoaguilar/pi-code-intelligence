@@ -1,0 +1,1948 @@
+/**
+ * CIE multi-language syntax facts extractor (T7 first multi-language slice, S2-S3/S5):
+ * declarations, complete import-like statements, and call sites for the 12 non-JS/TS
+ * grammars of the shared registry (python, rust, go, java, c, cpp, csharp, ruby, lua,
+ * bash, json, yaml). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
+ * from `lib/pi/` (lib-core isolation) and talks to `@ast-grep/napi` directly.
+ *
+ * Fact honesty, per language:
+ * - Statements are COMPLETE source statements (multiline blocks included), never line
+ *   fragments. `kind` is language-appropriate (`import`/`include`/`require`/`use`/
+ *   `package`/`source`/`export`). No semantic resolution is claimed: Go package names
+ *   are not guessed from import paths (unnamed imports carry `partial: true` and a null
+ *   local binding), Ruby/Lua `require` with a non-literal argument is `partial` with a
+ *   null specifier, and Rust glob `use` reports `isNamespace` + `partial`.
+ * - A parenthesized Go `import (...)` block is a grouping, not one import: this module
+ *   emits ONE statement per `import_spec` inside it (the spec is the complete import).
+ * - Calls are syntactic callee text only. Ruby bare identifiers (`helper` with no
+ *   receiver/arguments) are references, not `call` nodes, and are not call facts.
+ *   Rust `macro_invocation` token trees are opaque text: calls inside them are missed.
+ * - JSON/YAML have no imports/declarations/calls. They parse `ok` and expose only
+ *   `topLevelKeys` (top-level object keys with the value kind) as structural facts.
+ *   A top-level JSON array / YAML sequence yields no keys (documented, not an error).
+ * - Bash emits one `command` call fact per simple command (excluding `source`/`.`,
+ *   which are `source` statements); `export` is both a statement and a variable decl.
+ *
+ * Dynamic grammar loading and the process-wide registration constraint: `@ast-grep/napi`
+ * honours only the FIRST `registerDynamicLanguage` call in a process (probed: a later
+ * call naming new languages silently leaves them unregistered). The shared loader in
+ * `lib/pi/tools/rewrite-ast.ts` therefore registers every dynamic grammar in one batched
+ * call; this module's default loader does exactly the same (all 12, one call, cached),
+ * so whichever loader runs first leaves every grammar usable and the other's ignored
+ * re-registration is harmless. `ensureLanguage` then PROBES a parse instead of trusting
+ * its own registration result, so a process where some other code already consumed the
+ * single registration slot with a subset still reports honest `grammar-unavailable` for
+ * the missing grammars. Registration is cached process-wide with the backend object;
+ * no parse root is ever retained — only the backend and the probe-result cache.
+ *
+ * Ranges: identical contract to `./syntax.ts` — backend `Pos.index` values are UTF-16
+ * code-unit offsets, recomputed here into 1-based lines and explicit UTF-8 byte offsets
+ * (end-exclusive). Bounded by the 1 MiB source cap, per-kind fact caps, and text caps;
+ * one file is parsed at a time (cost guard). Grammar-unavailable / parser failures /
+ * oversize / unreadable inputs return labelled statuses and partial facts, never throw.
+ */
+
+import { readFile, stat } from "node:fs/promises";
+
+import {
+  SYNTAX_MAX_FACTS_PER_KIND,
+  SYNTAX_MAX_SOURCE_BYTES,
+  type SyntaxAstBackend,
+  type SyntaxAstNodeLike,
+  type SyntaxBinding,
+  type SyntaxParseError,
+  type SyntaxParseStatus,
+  type SyntaxRange,
+} from "./syntax.ts";
+
+/** The 12 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS). */
+export type MultilangGrammarId =
+  | "python"
+  | "rust"
+  | "go"
+  | "java"
+  | "c"
+  | "cpp"
+  | "csharp"
+  | "ruby"
+  | "lua"
+  | "bash"
+  | "json"
+  | "yaml";
+
+/** Optional `@ast-grep/lang-*` package per grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). */
+const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>> = Object.freeze({
+  python: "@ast-grep/lang-python",
+  rust: "@ast-grep/lang-rust",
+  go: "@ast-grep/lang-go",
+  java: "@ast-grep/lang-java",
+  c: "@ast-grep/lang-c",
+  cpp: "@ast-grep/lang-cpp",
+  csharp: "@ast-grep/lang-csharp",
+  ruby: "@ast-grep/lang-ruby",
+  lua: "@ast-grep/lang-lua",
+  bash: "@ast-grep/lang-bash",
+  json: "@ast-grep/lang-json",
+  yaml: "@ast-grep/lang-yaml",
+});
+
+/** Every grammar this slice can extract under, in registry order. */
+export const MULTILANG_GRAMMARS: readonly MultilangGrammarId[] = Object.freeze(
+  Object.keys(MULTILANG_PACKAGE_BY_GRAMMAR) as MultilangGrammarId[],
+);
+
+/** Extension (lowercase, with dot) to grammar for this slice only. */
+const MULTILANG_GRAMMAR_BY_EXTENSION: Readonly<Record<string, MultilangGrammarId>> = Object.freeze({
+  ".py": "python",
+  ".pyi": "python",
+  ".rs": "rust",
+  ".go": "go",
+  ".java": "java",
+  ".c": "c",
+  ".h": "c",
+  ".cc": "cpp",
+  ".cpp": "cpp",
+  ".cxx": "cpp",
+  ".hpp": "cpp",
+  ".hh": "cpp",
+  ".hxx": "cpp",
+  ".cs": "csharp",
+  ".rb": "ruby",
+  ".lua": "lua",
+  ".sh": "bash",
+  ".bash": "bash",
+  ".json": "json",
+  ".yaml": "yaml",
+  ".yml": "yaml",
+});
+
+/** The grammar for one path, or `null` when outside this slice (JS/TS stays in `syntax.ts`). */
+export function multilangGrammarForPath(path: string): MultilangGrammarId | null {
+  const basename = path.slice(path.lastIndexOf("/") + 1);
+  const dot = basename.lastIndexOf(".");
+  if (dot <= 0) return null;
+  return MULTILANG_GRAMMAR_BY_EXTENSION[basename.slice(dot).toLowerCase()] ?? null;
+}
+
+/** Default per-file source cap in UTF-8 bytes; larger sources are refused before parsing. */
+export const MULTILANG_MAX_SOURCE_BYTES = SYNTAX_MAX_SOURCE_BYTES;
+
+/** Per-kind fact cap; exceeding it truncates that kind and records a limit reason. */
+export const MULTILANG_MAX_FACTS_PER_KIND = SYNTAX_MAX_FACTS_PER_KIND;
+
+const MAX_ERRORS = 20;
+const MAX_TEXT_CHARS = 8192;
+const MAX_SIGNATURE_CHARS = 240;
+
+/** Backend seam re-export: identical shape to `SyntaxAstBackend` in `./syntax.ts`. */
+export type MultilangAstBackend = SyntaxAstBackend;
+/** Loads a backend lazily, or resolves `null` when unavailable (missing optional package). */
+export type MultilangBackendLoader = () => Promise<MultilangAstBackend | null>;
+
+/** Node slice with the optional tree-sitter field accessor some adapters use. */
+export interface MultilangAstNodeLike extends SyntaxAstNodeLike {
+  field?(name: string): MultilangAstNodeLike | null | undefined;
+}
+
+export type MultilangStatementKind =
+  | "import"
+  | "export"
+  | "include"
+  | "require"
+  | "use"
+  | "package"
+  | "source";
+
+/** One COMPLETE import-like statement (multiline blocks are single facts; see header for Go). */
+export interface MultilangStatementFact {
+  readonly kind: MultilangStatementKind;
+  /** Exact source slice of the whole statement. */
+  readonly text: string;
+  readonly range: SyntaxRange;
+  /** Unquoted module/file specifier, or null when not syntactically present (see `partial`). */
+  readonly specifier: string | null;
+  readonly bindings: readonly SyntaxBinding[];
+  /** Names this statement declares (package clause, bash export), when applicable. */
+  readonly declaredNames: readonly string[];
+  readonly isNamespace: boolean;
+  readonly isSideEffect: boolean;
+  /** True when part of the statement's meaning is not syntactically recoverable (dot/blank Go imports, globs, dynamic requires, static C# using). */
+  readonly partial: boolean;
+  /** Syntactic target shape: a module/package/file/namespace, or `unknown` when not determinable. */
+  readonly targetKind: "module" | "package" | "file" | "namespace" | "unknown";
+}
+
+export type MultilangDeclarationKind =
+  | "function"
+  | "method"
+  | "constructor"
+  | "class"
+  | "struct"
+  | "interface"
+  | "enum"
+  | "trait"
+  | "type-alias"
+  | "module"
+  | "namespace"
+  | "const"
+  | "variable"
+  | "field"
+  | "property"
+  | "record"
+  | "union";
+
+/** One declared symbol. `name` is null only when no identifier is syntactically present. */
+export interface MultilangDeclaration {
+  readonly name: string | null;
+  readonly kind: MultilangDeclarationKind;
+  /** True only where the language spells it syntactically: Rust `pub`, Java/C# `public`, C++ `public:` section, Go exported-name convention, bash `export`. */
+  readonly exported: boolean;
+  /** Syntactic visibility token (`pub`, `public`, `private`, …) when present; null otherwise. */
+  readonly visibility: string | null;
+  /** Nearest enclosing named type/function/module, when syntactically known. */
+  readonly enclosingName: string | null;
+  /** Bounded signature text (never the whole body for functions). */
+  readonly signature: string;
+  readonly text: string;
+  readonly range: SyntaxRange;
+}
+
+/** One syntactic call/command site. Callee facts are text only — no resolution claims. */
+export interface MultilangCallFact {
+  readonly kind: "call" | "new" | "command" | "macro";
+  /** Exact callee source text (`obj.method`, `app::free_fn`, `fmt.Println`, `helper`, …). */
+  readonly calleeText: string;
+  /** Leftmost identifier of the callee (`obj`, `app`, `fmt`). */
+  readonly calleeBaseName: string | null;
+  /** Trailing member name of a member callee (`method`, `free_fn`, `Println`); null for plain identifiers. */
+  readonly calleePropertyName: string | null;
+  readonly text: string;
+  readonly enclosingName: string | null;
+  readonly range: SyntaxRange;
+}
+
+/** One top-level JSON/YAML key with its value kind (the only structural facts for data languages). */
+export interface MultilangTopLevelKey {
+  readonly name: string;
+  readonly text: string;
+  /** Normalised value kind: `object`/`array`/`string`/`number`/`boolean`/`null`/`scalar` (YAML plain scalars are not typed). */
+  readonly valueKind: string;
+  readonly range: SyntaxRange;
+}
+
+/** All facts extracted from one source, with honest coverage metadata. */
+export interface MultilangSyntaxFileFacts {
+  readonly path: string;
+  /** Grammar id (`python`, `rust`, …), or the caller-supplied override string; null for unsupported extensions. */
+  readonly grammar: string | null;
+  /** Same value as `grammar`; named for callers that think in languages. */
+  readonly language: string | null;
+  readonly parseStatus: SyntaxParseStatus;
+  readonly provenance: "verified-syntax";
+  readonly confidence: "verified-syntax" | "none";
+  readonly errors: readonly SyntaxParseError[];
+  readonly truncated: boolean;
+  readonly limitReasons: readonly string[];
+  readonly source: {
+    readonly byteLength: number;
+    readonly utf16Length: number;
+    readonly lineCount: number;
+  };
+  /** Every import-like statement in document order. */
+  readonly statements: readonly MultilangStatementFact[];
+  readonly declarations: readonly MultilangDeclaration[];
+  readonly calls: readonly MultilangCallFact[];
+  /** JSON/YAML only; empty for code grammars and for top-level arrays/sequences. */
+  readonly topLevelKeys: readonly MultilangTopLevelKey[];
+}
+
+export interface ExtractMultilangSyntaxFromSourceInput {
+  readonly path: string;
+  readonly backend: MultilangAstBackend;
+  /** Defaults to `multilangGrammarForPath(path)`; pass explicitly to probe a supplied/fake grammar. */
+  readonly grammar?: string;
+  readonly maxSourceBytes?: number;
+}
+
+export interface ExtractMultilangSyntaxFromFileOptions {
+  /** Backend loader; defaults to `loadDefaultMultilangBackend`. Pass the shared rewrite-ast loader in production wiring. */
+  readonly loadBackend?: MultilangBackendLoader;
+  readonly grammar?: string;
+  readonly maxSourceBytes?: number;
+}
+
+/**
+ * Lazily loads `@ast-grep/napi` and registers ALL 12 dynamic grammars in a single batched
+ * `registerDynamicLanguage` call on first use (see the module header for why one batched
+ * call is the only safe shape in a process that may also use the rewrite-ast loader).
+ * A missing/broken package simply stays unregistered and probes unavailable by name.
+ */
+let defaultBackendPromise: Promise<MultilangAstBackend | null> | undefined;
+
+export function loadDefaultMultilangBackend(): Promise<MultilangAstBackend | null> {
+  defaultBackendPromise ??= (async (): Promise<MultilangAstBackend | null> => {
+    try {
+      const mod = (await import("@ast-grep/napi")) as unknown as {
+        readonly parse?: unknown;
+        readonly pattern?: unknown;
+        readonly registerDynamicLanguage?: unknown;
+      };
+      if (typeof mod.parse !== "function" || typeof mod.pattern !== "function") return null;
+      const parseFn = mod.parse as (lang: string, src: string) => { root(): MultilangAstNodeLike };
+      let registrationPromise: Promise<void> | undefined;
+      const registerAll = (): Promise<void> => {
+        registrationPromise ??= (async (): Promise<void> => {
+          if (typeof mod.registerDynamicLanguage !== "function") return;
+          const registrations: Record<string, unknown> = {};
+          for (const grammar of MULTILANG_GRAMMARS) {
+            try {
+              const langMod = (await import(MULTILANG_PACKAGE_BY_GRAMMAR[grammar])) as {
+                readonly default?: unknown;
+              };
+              const registration = langMod.default ?? langMod;
+              if (registration === null || typeof registration !== "object") continue;
+              // Accessing `libraryPath` is deliberate: the getter resolves (and may throw
+              // for) the parser prebuild, so a broken package fails now, by name.
+              const libraryPath = (registration as { readonly libraryPath?: unknown }).libraryPath;
+              if (typeof libraryPath !== "string" || libraryPath === "") continue;
+              registrations[grammar] = registration;
+            } catch {
+              // This grammar stays unavailable; the rest still register.
+            }
+          }
+          if (Object.keys(registrations).length === 0) return;
+          try {
+            (mod.registerDynamicLanguage as (langs: Record<string, unknown>) => void)(registrations);
+          } catch {
+            // Another loader already consumed the single process-wide registration slot;
+            // the probe in ensureLanguage reports what is actually usable.
+          }
+        })();
+        return registrationPromise;
+      };
+      const probeCache = new Map<string, Promise<boolean>>();
+      const probe = (grammar: string): Promise<boolean> => {
+        let cached = probeCache.get(grammar);
+        if (cached === undefined) {
+          cached = (async (): Promise<boolean> => {
+            await registerAll();
+            try {
+              parseFn(grammar, "");
+              return true;
+            } catch {
+              return false;
+            }
+          })();
+          probeCache.set(grammar, cached);
+        }
+        return cached;
+      };
+      return {
+        parse: (grammar, source) => parseFn(grammar, source),
+        pattern: (grammar, source) =>
+          (mod.pattern as (lang: string, src: string) => unknown)(grammar, source),
+        ensureLanguage: async (grammar) => probe(grammar),
+      };
+    } catch {
+      return null;
+    }
+  })();
+  return defaultBackendPromise;
+}
+
+/** UTF-8 byte offset for every UTF-16 index (mid-surrogate entries point at the pair's end). */
+function bytePrefixByUtf16(source: string): Uint32Array {
+  const prefix = new Uint32Array(source.length + 1);
+  let bytes = 0;
+  let index = 0;
+  while (index < source.length) {
+    const codePoint = source.codePointAt(index) as number;
+    const byteLength = codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+    const units = codePoint > 0xffff ? 2 : 1;
+    bytes += byteLength;
+    prefix[index + 1] = bytes;
+    if (units === 2) prefix[index + 2] = bytes;
+    index += units;
+  }
+  prefix[source.length] = bytes;
+  return prefix;
+}
+
+/** Line-start UTF-16 offsets (index just past each `\n`); line 1 starts at 0. */
+function lineStartsOf(source: string): number[] {
+  const starts = [0];
+  for (let at = source.indexOf("\n"); at !== -1; at = source.indexOf("\n", at + 1)) {
+    starts.push(at + 1);
+  }
+  return starts;
+}
+
+function lineAt(lineStarts: readonly number[], index: number): number {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    if ((lineStarts[mid] as number) <= index) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
+const IDENTIFIER_KINDS: ReadonlySet<string> = new Set([
+  "identifier",
+  "type_identifier",
+  "field_identifier",
+  "package_identifier",
+  "namespace_identifier",
+  "blank_identifier",
+  "constant",
+  "variable_name",
+]);
+
+const BODY_KINDS: ReadonlySet<string> = new Set([
+  "block",
+  "compound_statement",
+  "declaration_list",
+  "field_declaration_list",
+  "class_body",
+  "interface_body",
+  "enum_body",
+  "enum_variant_list",
+  "enumerator_list",
+  "body_statement",
+  "constructor_body",
+  "argument_list",
+]);
+
+interface WalkContext {
+  readonly enclosingName: string | null;
+  /** `class` | `impl` | `trait` | `module` | `namespace` | `function` | null — drives method-vs-function. */
+  readonly enclosingKind: string | null;
+  /** C++ access-section token (`public`/`private`/`protected`) for the current class section. */
+  readonly visibility: string | null;
+  /** Bash `export` declaration_command in scope for its variable assignments. */
+  readonly exported: boolean;
+  readonly insideError: boolean;
+  /** C#: inside a field_declaration (its variable_declaration child must not re-emit as a local variable). */
+  readonly insideFieldDeclaration?: boolean;
+  /** Lua: a `local M = require(...)` declaration whose whole node/text backs the require statement. */
+  readonly pendingRequireLocal?: string;
+  readonly pendingRequireNode?: MultilangAstNodeLike;
+}
+
+/**
+ * Extracts multi-language syntax facts from one already-read source with a supplied
+ * backend (sync; the caller gates `ensureLanguage` — see the FromFile variant). Never
+ * throws for grammar/parser/limit conditions: they become labelled statuses.
+ */
+export function extractMultilangSyntaxFactsFromSource(
+  source: string,
+  input: ExtractMultilangSyntaxFromSourceInput,
+): MultilangSyntaxFileFacts {
+  const grammar = input.grammar ?? multilangGrammarForPath(input.path);
+  const maxSourceBytes = input.maxSourceBytes ?? MULTILANG_MAX_SOURCE_BYTES;
+  const byteLength = Buffer.byteLength(source, "utf8");
+  const baseSource = {
+    byteLength,
+    utf16Length: source.length,
+    lineCount: source.split("\n").length,
+  };
+  const empty = (
+    parseStatus: SyntaxParseStatus,
+    errors: readonly SyntaxParseError[],
+    truncated = false,
+    limitReasons: readonly string[] = [],
+  ): MultilangSyntaxFileFacts => ({
+    path: input.path,
+    grammar,
+    language: grammar,
+    parseStatus,
+    provenance: "verified-syntax",
+    confidence: "none",
+    errors,
+    truncated,
+    limitReasons,
+    source: baseSource,
+    statements: [],
+    declarations: [],
+    calls: [],
+    topLevelKeys: [],
+  });
+
+  if (grammar === null) {
+    return empty("unsupported-extension", [
+      { message: `unsupported-extension: no syntax grammar for path "${input.path}"; handled by caller` },
+    ]);
+  }
+  if (byteLength > maxSourceBytes) {
+    return empty(
+      "too-large",
+      [{ message: `source-too-large: ${byteLength} bytes exceeds the ${maxSourceBytes}-byte cap; not parsed` }],
+      true,
+      [`source byte length ${byteLength} > cap ${maxSourceBytes}`],
+    );
+  }
+
+  let root: MultilangAstNodeLike;
+  try {
+    root = input.backend.parse(grammar, source).root() as MultilangAstNodeLike;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return empty("parser-failure", [{ message: `parser-failure: ${detail}` }]);
+  }
+
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const limitReasons: string[] = [];
+  let truncated = false;
+  const noteTruncation = (reason: string): void => {
+    truncated = true;
+    if (!limitReasons.includes(reason)) limitReasons.push(reason);
+  };
+
+  const clampIndex = (index: number): number =>
+    Math.max(0, Math.min(source.length, Math.floor(index)));
+  const makeRange = (startRaw: number, endRaw: number): SyntaxRange => {
+    const startUtf16 = clampIndex(startRaw);
+    const endUtf16 = Math.max(startUtf16, clampIndex(endRaw));
+    const startLineIndex = lineAt(lineStarts, startUtf16);
+    const endLineIndex = lineAt(lineStarts, endUtf16);
+    return {
+      startLine: startLineIndex + 1,
+      endLine: endLineIndex + 1,
+      startColumnUtf16: startUtf16 - (lineStarts[startLineIndex] as number),
+      endColumnUtf16: endUtf16 - (lineStarts[endLineIndex] as number),
+      startUtf16,
+      endUtf16,
+      startByte: bytePrefix[startUtf16] as number,
+      endByte: bytePrefix[endUtf16] as number,
+    };
+  };
+  const nodeRange = (node: MultilangAstNodeLike): SyntaxRange => {
+    const range = node.range();
+    return makeRange(range.start.index, range.end.index);
+  };
+  const slice = (node: MultilangAstNodeLike, cap = MAX_TEXT_CHARS): { text: string; truncated: boolean } => {
+    const range = node.range();
+    const start = clampIndex(range.start.index);
+    const end = Math.max(start, clampIndex(range.end.index));
+    if (end - start <= cap) return { text: source.slice(start, end), truncated: false };
+    noteTruncation("fact text truncated at cap");
+    return { text: source.slice(start, start + cap), truncated: true };
+  };
+  const sliceBetween = (startRaw: number, endRaw: number): string =>
+    source.slice(clampIndex(startRaw), clampIndex(endRaw));
+
+  const errors: SyntaxParseError[] = [];
+  const errorStarts = new Set<number>();
+  const statements: MultilangStatementFact[] = [];
+  const declarations: MultilangDeclaration[] = [];
+  const calls: MultilangCallFact[] = [];
+  const topLevelKeys: MultilangTopLevelKey[] = [];
+
+  // ---- generic node helpers -------------------------------------------------
+  const kids = (node: MultilangAstNodeLike): readonly MultilangAstNodeLike[] =>
+    node.children() as readonly MultilangAstNodeLike[];
+  const childOfKind = (node: MultilangAstNodeLike, kinds: ReadonlySet<string>): MultilangAstNodeLike | undefined =>
+    kids(node).find((child) => kinds.has(child.kind()));
+  const childrenOfKind = (node: MultilangAstNodeLike, kind: string): MultilangAstNodeLike[] =>
+    kids(node).filter((child) => child.kind() === kind);
+  const hasChildKind = (node: MultilangAstNodeLike, kind: string): boolean =>
+    kids(node).some((child) => child.kind() === kind);
+  const fieldNode = (node: MultilangAstNodeLike, name: string): MultilangAstNodeLike | undefined => {
+    try {
+      const found = node.field?.(name);
+      return found ?? undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const directChildText = (node: MultilangAstNodeLike, kinds: ReadonlySet<string>): string | null =>
+    childOfKind(node, kinds)?.text() ?? null;
+
+  const collectLeaves = (node: MultilangAstNodeLike, out: MultilangAstNodeLike[] = []): MultilangAstNodeLike[] => {
+    const children = kids(node);
+    if (children.length === 0 || node.isLeaf()) {
+      out.push(node);
+      return out;
+    }
+    for (const child of children) collectLeaves(child, out);
+    return out;
+  };
+  const isIdentifierLeaf = (node: MultilangAstNodeLike): boolean =>
+    IDENTIFIER_KINDS.has(node.kind()) || /identifier$/.test(node.kind());
+  /** Leftmost identifier-ish leaf text (the `obj` of `obj.method`, the `app` of `app::fn`). */
+  const firstIdentifierText = (node: MultilangAstNodeLike): string | null => {
+    for (const leaf of collectLeaves(node)) {
+      if (isIdentifierLeaf(leaf)) return leaf.text();
+    }
+    return null;
+  };
+  /** Rightmost identifier-ish leaf text (the `method` of `obj.method`, the `fn` of `app::fn`). */
+  const lastIdentifierText = (node: MultilangAstNodeLike): string | null => {
+    const leaves = collectLeaves(node);
+    for (let i = leaves.length - 1; i >= 0; i--) {
+      const leaf = leaves[i] as MultilangAstNodeLike;
+      if (isIdentifierLeaf(leaf)) return leaf.text();
+    }
+    return null;
+  };
+  /** Name of a declaration: an explicit tree-sitter `name` field when present, else a direct identifier child. */
+  const declaredNameOf = (node: MultilangAstNodeLike): string | null => {
+    const named = fieldNode(node, "name");
+    if (named !== undefined) return firstIdentifierText(named) ?? named.text();
+    return directChildText(node, IDENTIFIER_KINDS);
+  };
+
+  /** Unquoted string content: `string_content`-style descendant, else delimiter stripping (`"x"`, `'x'`, `<x>`, backs). */
+  const stringInnerText = (node: MultilangAstNodeLike): string => {
+    const contentKinds = new Set(["string_content", "interpreted_string_literal_content", "string_fragment"]);
+    for (const leaf of collectLeaves(node)) {
+      if (contentKinds.has(leaf.kind())) return leaf.text();
+    }
+    const raw = node.text();
+    if (raw.length >= 2) {
+      const first = raw[0] as string;
+      const last = raw[raw.length - 1] as string;
+      if ((first === '"' && last === '"') || (first === "'" && last === "'") || (first === "`" && last === "`") || (first === "<" && last === ">")) {
+        return raw.slice(1, -1);
+      }
+    }
+    return raw;
+  };
+
+  const signatureOf = (node: MultilangAstNodeLike, wholeText: string): string => {
+    let end: number | undefined;
+    const params = childOfKind(node, new Set(["parameters", "parameter_list", "formal_parameters"]));
+    if (params !== undefined) {
+      end = params.range().end.index;
+      const idx = kids(node).indexOf(params);
+      const next = kids(node)[idx + 1];
+      if (next !== undefined && !BODY_KINDS.has(next.kind())) end = next.range().end.index;
+    } else {
+      const body = childOfKind(node, BODY_KINDS);
+      if (body !== undefined) end = body.range().start.index;
+    }
+    let signature: string;
+    if (end !== undefined) {
+      signature = source.slice(clampIndex(node.range().start.index), clampIndex(end)).trimEnd();
+    } else {
+      signature = wholeText.split("\n")[0]?.trimEnd() ?? wholeText;
+    }
+    const flat = signature.replace(/\s+/g, " ").trim();
+    return flat.length > MAX_SIGNATURE_CHARS ? `${flat.slice(0, MAX_SIGNATURE_CHARS)}...` : flat;
+  };
+
+  const emitStatement = (stmt: MultilangStatementFact): void => {
+    if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) {
+      noteTruncation("statement facts truncated at cap");
+      return;
+    }
+    statements.push(stmt);
+  };
+  const emitDeclaration = (decl: MultilangDeclaration): void => {
+    if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) {
+      noteTruncation("declaration facts truncated at cap");
+      return;
+    }
+    declarations.push(decl);
+  };
+  const emitCall = (call: MultilangCallFact): void => {
+    if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) {
+      noteTruncation("call facts truncated at cap");
+      return;
+    }
+    calls.push(call);
+  };
+
+  const mkBinding = (node: MultilangAstNodeLike, partial: {
+    kind: SyntaxBinding["kind"];
+    sourceName: string | null;
+    localName: string | null;
+    exportedName?: string | null;
+  }): SyntaxBinding => ({
+    kind: partial.kind,
+    sourceName: partial.sourceName,
+    localName: partial.localName,
+    exportedName: partial.exportedName ?? null,
+    isTypeOnly: false,
+    text: slice(node).text,
+    range: nodeRange(node),
+  });
+
+  const baseStatement = (node: MultilangAstNodeLike, over: Partial<MultilangStatementFact> & { kind: MultilangStatementKind }): MultilangStatementFact => ({
+    kind: over.kind,
+    text: over.text ?? slice(node, source.length).text,
+    range: over.range ?? nodeRange(node),
+    specifier: over.specifier ?? null,
+    bindings: over.bindings ?? [],
+    declaredNames: over.declaredNames ?? [],
+    isNamespace: over.isNamespace ?? false,
+    isSideEffect: over.isSideEffect ?? false,
+    partial: over.partial ?? false,
+    targetKind: over.targetKind ?? "module",
+  });
+
+  /** Emit one declaration fact for `node` (text/signature derived from the node itself). */
+  const emitDeclFor = (
+    node: MultilangAstNodeLike,
+    name: string | null,
+    kind: MultilangDeclarationKind,
+    ctx: WalkContext,
+    over: { exported?: boolean; visibility?: string | null } = {},
+  ): void => {
+    const { text } = slice(node);
+    emitDeclaration({
+      name,
+      kind,
+      exported: over.exported ?? false,
+      visibility: over.visibility ?? null,
+      enclosingName: ctx.enclosingName,
+      signature: signatureOf(node, text),
+      text,
+      range: nodeRange(node),
+    });
+  };
+
+  // ---- visibility helpers ---------------------------------------------------
+  const rustVisibility = (node: MultilangAstNodeLike): { exported: boolean; visibility: string | null } => {
+    const vis = childOfKind(node, new Set(["visibility_modifier"]));
+    if (vis === undefined) return { exported: false, visibility: null };
+    const text = vis.text().trim();
+    return { exported: text.startsWith("pub"), visibility: text };
+  };
+  const javaStyleVisibility = (node: MultilangAstNodeLike): { exported: boolean; visibility: string | null } => {
+    const texts: string[] = [];
+    for (const child of kids(node)) {
+      if (child.kind() === "modifiers" || child.kind() === "modifier") texts.push(child.text());
+    }
+    const tokens = texts.join(" ").split(/\s+/).filter(Boolean);
+    const visibility = tokens.find((t) => t === "public" || t === "private" || t === "protected") ?? null;
+    return { exported: visibility === "public", visibility };
+  };
+  const goExported = (name: string | null): boolean =>
+    name !== null && /^[A-Z]/.test(name);
+
+  // ---- call helper ----------------------------------------------------------
+  const ARG_KINDS: ReadonlySet<string> = new Set(["argument_list", "arguments", "token_tree"]);
+  const MEMBER_CALLEE_KINDS: ReadonlySet<string> = new Set([
+    "attribute",
+    "selector_expression",
+    "field_expression",
+    "scoped_identifier",
+    "qualified_identifier",
+    "member_access_expression",
+    "dot_index_expression",
+    "colon_index_expression",
+  ]);
+  /**
+   * Emits a call fact for a call-shaped node. `calleeExtraSkip` drops leading children
+   * (Java/C# `new`) from the callee text. Returns the callee text for callers that need
+   * to special-case it (require detection), or null when suppressed by `suppress`.
+   */
+  const emitCallFor = (
+    node: MultilangAstNodeLike,
+    ctx: WalkContext,
+    opts: { kind?: MultilangCallFact["kind"]; calleeSkipKinds?: ReadonlySet<string>; suppress?: boolean } = {},
+  ): string | null => {
+    const children = kids(node);
+    const argIndex = children.findIndex((c) => ARG_KINDS.has(c.kind()));
+    const skip = opts.calleeSkipKinds ?? new Set<string>();
+    let calleeStartIdx = 0;
+    while (calleeStartIdx < children.length && skip.has((children[calleeStartIdx] as MultilangAstNodeLike).kind())) {
+      calleeStartIdx++;
+    }
+    const calleeEnd = argIndex === -1 ? node.range().end.index : (children[argIndex] as MultilangAstNodeLike).range().start.index;
+    const firstCallee = children[calleeStartIdx];
+    const calleeText =
+      firstCallee !== undefined
+        ? sliceBetween(firstCallee.range().start.index, calleeEnd).trimEnd()
+        : "";
+    if (opts.suppress === true) return calleeText;
+    // Leaves of the callee part only (children before the argument list, minus skipped).
+    const calleeLeaves: MultilangAstNodeLike[] = [];
+    const calleeChildren = children.slice(calleeStartIdx, argIndex === -1 ? children.length : argIndex);
+    for (const child of calleeChildren) collectLeaves(child, calleeLeaves);
+    const base = calleeLeaves.find((leaf) => isIdentifierLeaf(leaf) || leaf.kind() === "self")?.text() ?? null;
+    const calleeKind = calleeChildren.find((c) => !skip.has(c.kind()))?.kind() ?? "";
+    let property: string | null = null;
+    if (MEMBER_CALLEE_KINDS.has(calleeKind) || calleeChildren.length > 1) {
+      for (let i = calleeLeaves.length - 1; i >= 0; i--) {
+        const leaf = calleeLeaves[i] as MultilangAstNodeLike;
+        if (isIdentifierLeaf(leaf)) {
+          property = leaf.text();
+          break;
+        }
+      }
+      if (property === base) property = null;
+    }
+    emitCall({
+      kind: opts.kind ?? "call",
+      calleeText,
+      calleeBaseName: base,
+      calleePropertyName: property,
+      text: slice(node).text,
+      enclosingName: ctx.enclosingName,
+      range: nodeRange(node),
+    });
+    return calleeText;
+  };
+
+  // ---- per-language statement helpers ---------------------------------------
+  const pythonImportBindings = (nameNode: MultilangAstNodeLike): SyntaxBinding => {
+    if (nameNode.kind() === "aliased_import") {
+      const source = kids(nameNode).find((c) => c.kind() === "dotted_name" || c.kind() === "identifier");
+      const alias = kids(nameNode).filter((c) => c.kind() === "identifier").at(-1);
+      const sourceName = source?.text() ?? null;
+      return mkBinding(nameNode, {
+        kind: "named",
+        sourceName,
+        localName: alias?.text() ?? (sourceName !== null ? sourceName.split(".")[0] ?? sourceName : null),
+      });
+    }
+    const sourceName = nameNode.text();
+    return mkBinding(nameNode, {
+      kind: "named",
+      sourceName,
+      localName: sourceName.split(".")[0] ?? sourceName,
+    });
+  };
+
+  const rustUseBindingsFromList = (list: MultilangAstNodeLike): SyntaxBinding[] => {
+    const out: SyntaxBinding[] = [];
+    for (const child of kids(list)) {
+      if (child.kind() === "identifier") {
+        out.push(mkBinding(child, { kind: "named", sourceName: child.text(), localName: child.text() }));
+      } else if (child.kind() === "use_as_clause") {
+        const parts = kids(child);
+        const sourceNode = parts[0];
+        const localNode = parts.filter((c) => c.kind() === "identifier").at(-1);
+        out.push(mkBinding(child, {
+          kind: "named",
+          sourceName: sourceNode?.text() ?? null,
+          localName: localNode?.text() ?? sourceNode?.text() ?? null,
+        }));
+      } else if (child.kind() === "scoped_identifier" || child.kind() === "use_wildcard") {
+        out.push(mkBinding(child, {
+          kind: child.kind() === "use_wildcard" ? "namespace" : "named",
+          sourceName: lastIdentifierText(child),
+          localName: child.kind() === "use_wildcard" ? null : lastIdentifierText(child),
+        }));
+      }
+    }
+    return out;
+  };
+
+  /** First string-literal argument of a call's argument list, unquoted; null when dynamic/absent. */
+  const firstStringArgument = (node: MultilangAstNodeLike): { specifier: string | null; node: MultilangAstNodeLike | null } => {
+    const list = childOfKind(node, new Set(["argument_list", "arguments"]));
+    if (list === undefined) return { specifier: null, node: null };
+    const str = kids(list).find((c) => c.kind() === "string" || c.kind() === "string_literal");
+    if (str === undefined) return { specifier: null, node: null };
+    return { specifier: stringInnerText(str), node: str };
+  };
+
+  /** C/C++ declarator helpers: `int f()` / `ptr* f()` / `ns::f()` -> name + is-function. */
+  const findFunctionDeclarator = (node: MultilangAstNodeLike): MultilangAstNodeLike | undefined => {
+    if (node.kind() === "function_declarator") return node;
+    for (const child of kids(node)) {
+      const found = findFunctionDeclarator(child);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const cDeclaratorName = (declarator: MultilangAstNodeLike): string | null => {
+    if (declarator.kind() === "function_declarator") {
+      const inner = kids(declarator)[0];
+      if (inner === undefined) return null;
+      // Out-of-line definitions `ns::fn`: the rightmost identifier is the function name.
+      return lastIdentifierText(inner) ?? firstIdentifierText(inner);
+    }
+    if (declarator.kind() === "init_declarator") {
+      const inner = kids(declarator).find((c) => c.kind() !== "=");
+      return inner !== undefined ? (firstIdentifierText(inner) ?? inner.text()) : null;
+    }
+    return firstIdentifierText(declarator) ?? directChildText(declarator, IDENTIFIER_KINDS);
+  };
+
+  // ---- main walk --------------------------------------------------------------
+  interface PendingLocal { readonly name: string; readonly node: MultilangAstNodeLike }
+  const pendingLuaLocal = (node: MultilangAstNodeLike): PendingLocal | null => {
+    const assign = childOfKind(node, new Set(["assignment_statement"]));
+    if (assign === undefined) return null;
+    const varList = childOfKind(assign, new Set(["variable_list"]));
+    const firstVar = varList !== undefined ? kids(varList).find((c) => c.kind() === "identifier") : undefined;
+    return firstVar !== undefined ? { name: firstVar.text(), node } : null;
+  };
+
+  const isMethodCtx = (ctx: WalkContext): boolean =>
+    ctx.enclosingKind === "class" || ctx.enclosingKind === "impl" || ctx.enclosingKind === "trait" || ctx.enclosingKind === "module";
+
+  const descend = (node: MultilangAstNodeLike, ctx: WalkContext): void => {
+    let current = ctx;
+    for (const child of kids(node)) {
+      if (child.kind() === "access_specifier") {
+        current = { ...current, visibility: child.text().trim() };
+      }
+      visit(child, current);
+    }
+  };
+
+  const functionCtx = (ctx: WalkContext, name: string | null): WalkContext => ({
+    enclosingName: name ?? ctx.enclosingName,
+    enclosingKind: "function",
+    visibility: null,
+    exported: false,
+    insideError: ctx.insideError,
+  });
+
+  function visit(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "ERROR") {
+      if (!ctx.insideError && errors.length < MAX_ERRORS) {
+        const start = node.range().start.index;
+        if (!errorStarts.has(start)) {
+          errorStarts.add(start);
+          const { text } = slice(node, 200);
+          errors.push({ message: `parse ERROR node: ${JSON.stringify(text.slice(0, 80))}`, text, range: nodeRange(node) });
+        }
+      }
+      descend(node, { ...ctx, insideError: true });
+      return;
+    }
+
+    switch (grammar) {
+      case "python": visitPython(node, ctx); return;
+      case "rust": visitRust(node, ctx); return;
+      case "go": visitGo(node, ctx); return;
+      case "java": visitJava(node, ctx); return;
+      case "c":
+      case "cpp": visitC(node, ctx); return;
+      case "csharp": visitCSharp(node, ctx); return;
+      case "ruby": visitRuby(node, ctx); return;
+      case "lua": visitLua(node, ctx); return;
+      case "bash": visitBash(node, ctx); return;
+      default:
+        descend(node, ctx);
+        return;
+    }
+  }
+
+  // ---- Python ---------------------------------------------------------------
+  function visitPython(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "import_statement") {
+      const nameNodes = kids(node).filter((c) => c.kind() === "dotted_name" || c.kind() === "aliased_import");
+      const bindings = nameNodes.map(pythonImportBindings);
+      emitStatement(baseStatement(node, {
+        kind: "import",
+        specifier: bindings[0]?.sourceName ?? null,
+        bindings,
+        partial: nameNodes.length > 1,
+      }));
+      return;
+    }
+    if (kind === "import_from_statement") {
+      const moduleNode = fieldNode(node, "module_name") ?? childOfKind(node, new Set(["dotted_name", "relative_import"]));
+      const bindings: SyntaxBinding[] = [];
+      let partial = false;
+      // Names follow the `import` keyword; the module node itself precedes it (identity
+      // comparisons against field() results are unreliable — wrappers differ per call).
+      const importKeywordIndex = kids(node).findIndex((c) => c.kind() === "import");
+      for (const [index, child] of kids(node).entries()) {
+        if (index <= importKeywordIndex) continue;
+        if (child.kind() === "dotted_name") bindings.push(pythonImportBindings(child));
+        else if (child.kind() === "aliased_import") bindings.push(pythonImportBindings(child));
+        else if (child.kind() === "wildcard_import") {
+          partial = true;
+          bindings.push(mkBinding(child, { kind: "namespace", sourceName: "*", localName: null }));
+        }
+      }
+      emitStatement(baseStatement(node, {
+        kind: "import",
+        specifier: moduleNode?.text() ?? null,
+        bindings,
+        partial,
+        isNamespace: bindings.some((b) => b.kind === "namespace"),
+      }));
+      return;
+    }
+    if (kind === "future_import_statement") {
+      const nameNodes = kids(node).filter((c) => c.kind() === "dotted_name" || c.kind() === "aliased_import");
+      emitStatement(baseStatement(node, {
+        kind: "import",
+        specifier: "__future__",
+        bindings: nameNodes.map(pythonImportBindings),
+      }));
+      return;
+    }
+    if (kind === "function_definition") {
+      const name = declaredNameOf(node);
+      emitDeclFor(node, name, isMethodCtx(ctx) ? "method" : "function", ctx);
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "class_definition") {
+      const name = declaredNameOf(node);
+      emitDeclFor(node, name, "class", ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null });
+      return;
+    }
+    if (kind === "type_alias_statement") {
+      const left = fieldNode(node, "left");
+      emitDeclFor(node, left !== undefined ? firstIdentifierText(left) : null, "type-alias", ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "assignment") {
+      const left = fieldNode(node, "left") ?? kids(node)[0];
+      if (left !== undefined && left.kind() === "identifier") {
+        emitDeclFor(node, left.text(), "variable", ctx);
+      } else if (left !== undefined && (left.kind() === "pattern_list" || left.kind() === "tuple_pattern" || left.kind() === "list_pattern")) {
+        for (const leaf of collectLeaves(left)) {
+          if (leaf.kind() === "identifier") emitDeclFor(node, leaf.text(), "variable", ctx);
+        }
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "call") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Rust -------------------------------------------------------------------
+  function visitRust(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "use_declaration") {
+      const body = kids(node).find((c) => c.kind() !== "use" && c.kind() !== ";");
+      if (body !== undefined) {
+        if (body.kind() === "scoped_use_list") {
+          const prefix = kids(body)[0];
+          const list = childOfKind(body, new Set(["use_list"]));
+          emitStatement(baseStatement(node, {
+            kind: "use",
+            specifier: prefix?.text() ?? null,
+            bindings: list !== undefined ? rustUseBindingsFromList(list) : [],
+            text: slice(node).text,
+          }));
+        } else if (body.kind() === "use_wildcard") {
+          emitStatement(baseStatement(node, {
+            kind: "use",
+            specifier: body.text(),
+            bindings: [mkBinding(body, { kind: "namespace", sourceName: "*", localName: null })],
+            isNamespace: true,
+            partial: true,
+          }));
+        } else {
+          const last = lastIdentifierText(body);
+          emitStatement(baseStatement(node, {
+            kind: "use",
+            specifier: body.text(),
+            bindings: [mkBinding(body, { kind: "named", sourceName: last, localName: last })],
+          }));
+        }
+      }
+      return;
+    }
+    if (kind === "mod_item") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "module", ctx, rustVisibility(node));
+      if (!hasChildKind(node, "declaration_list") && name !== null) {
+        emitStatement(baseStatement(node, {
+          kind: "import",
+          specifier: name,
+          bindings: [mkBinding(node, { kind: "named", sourceName: name, localName: name })],
+        }));
+      }
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "module" });
+      return;
+    }
+    if (kind === "impl_item") {
+      const selfType = directChildText(node, new Set(["type_identifier"]));
+      descend(node, { ...ctx, enclosingName: selfType ?? ctx.enclosingName, enclosingKind: "impl" });
+      return;
+    }
+    const rustDeclKinds: Readonly<Record<string, MultilangDeclarationKind>> = {
+      struct_item: "struct",
+      enum_item: "enum",
+      trait_item: "trait",
+      union_item: "union",
+      type_item: "type-alias",
+      const_item: "const",
+      static_item: "variable",
+    };
+    if (kind in rustDeclKinds) {
+      const name = directChildText(node, new Set(["type_identifier", "identifier"]));
+      const declKind = rustDeclKinds[kind] as MultilangDeclarationKind;
+      emitDeclFor(node, name, declKind, ctx, rustVisibility(node));
+      const isTypeContainer = declKind === "struct" || declKind === "enum" || declKind === "trait" || declKind === "union";
+      descend(node, isTypeContainer
+        ? { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null }
+        : ctx);
+      return;
+    }
+    if (kind === "function_item") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, isMethodCtx(ctx) ? "method" : "function", ctx, rustVisibility(node));
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "let_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      if (name !== null) emitDeclFor(node, name, "variable", ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "call_expression") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "macro_invocation") {
+      emitCallFor(node, ctx, { kind: "macro" });
+      return; // token_tree contents are opaque; do not descend for nested calls
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Go ---------------------------------------------------------------------
+  function visitGo(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "package_clause") {
+      const name = directChildText(node, new Set(["package_identifier"]));
+      emitStatement(baseStatement(node, {
+        kind: "package",
+        specifier: name,
+        declaredNames: name !== null ? [name] : [],
+        targetKind: "package",
+      }));
+      return;
+    }
+    if (kind === "import_declaration") {
+      const specs: MultilangAstNodeLike[] = [];
+      for (const child of kids(node)) {
+        if (child.kind() === "import_spec") specs.push(child);
+        else if (child.kind() === "import_spec_list") specs.push(...childrenOfKind(child, "import_spec"));
+      }
+      for (const spec of specs) {
+        const strNode = kids(spec).find((c) => c.kind() === "interpreted_string_literal" || c.kind() === "raw_string_literal");
+        const specifier = strNode !== undefined ? stringInnerText(strNode) : null;
+        const nameChild = kids(spec).find((c) => c.kind() === "package_identifier" || c.kind() === "dot" || c.kind() === "blank_identifier");
+        let binding: SyntaxBinding;
+        let partial = false;
+        if (nameChild?.kind() === "package_identifier") {
+          binding = mkBinding(spec, { kind: "named", sourceName: specifier, localName: nameChild.text() });
+        } else if (nameChild?.kind() === "blank_identifier") {
+          binding = mkBinding(spec, { kind: "named", sourceName: specifier, localName: "_" });
+        } else if (nameChild?.kind() === "dot") {
+          partial = true;
+          binding = mkBinding(spec, { kind: "namespace", sourceName: specifier, localName: null });
+        } else {
+          // Package name is not syntactically present (path last segment is not the package name in general).
+          partial = true;
+          binding = mkBinding(spec, { kind: "named", sourceName: specifier, localName: null });
+        }
+        emitStatement(baseStatement(spec, { kind: "import", specifier, bindings: [binding], partial, isNamespace: binding.kind === "namespace" }));
+      }
+      return;
+    }
+    if (kind === "function_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "function", ctx, { exported: goExported(name) });
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "method_declaration") {
+      const name = directChildText(node, new Set(["field_identifier"]));
+      emitDeclFor(node, name, "method", ctx, { exported: goExported(name) });
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "method_elem") {
+      const name = directChildText(node, new Set(["field_identifier"]));
+      emitDeclFor(node, name, "method", ctx, { exported: goExported(name) });
+      return;
+    }
+    if (kind === "type_spec") {
+      const name = directChildText(node, new Set(["type_identifier"]));
+      const typeNode = kids(node).find((c) => c.kind() === "struct_type" || c.kind() === "interface_type");
+      const declKind: MultilangDeclarationKind = typeNode?.kind() === "struct_type" ? "struct" : typeNode?.kind() === "interface_type" ? "interface" : "type-alias";
+      emitDeclFor(node, name, declKind, ctx, { exported: goExported(name) });
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class" });
+      return;
+    }
+    if (kind === "const_spec" || kind === "var_spec") {
+      for (const child of kids(node)) {
+        if (child.kind() === "identifier") {
+          emitDeclFor(node, child.text(), kind === "const_spec" ? "const" : "variable", ctx, { exported: goExported(child.text()) });
+        }
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "short_var_declaration") {
+      const list = kids(node)[0];
+      if (list !== undefined) {
+        for (const child of kids(list)) {
+          if (child.kind() === "identifier" && child.text() !== "_") emitDeclFor(node, child.text(), "variable", ctx);
+        }
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "call_expression") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Java ---------------------------------------------------------------------
+  function visitJava(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "package_declaration") {
+      const scoped = childOfKind(node, new Set(["scoped_identifier"]));
+      emitStatement(baseStatement(node, { kind: "package", specifier: scoped?.text() ?? null, targetKind: "package" }));
+      return;
+    }
+    if (kind === "import_declaration") {
+      const scoped = childOfKind(node, new Set(["scoped_identifier"]));
+      const base = scoped?.text() ?? null;
+      const wildcard = hasChildKind(node, "asterisk");
+      const isStatic = hasChildKind(node, "static");
+      const last = scoped !== undefined ? lastIdentifierText(scoped) : null;
+      emitStatement(baseStatement(node, {
+        kind: "import",
+        specifier: wildcard && base !== null ? `${base}.*` : base,
+        bindings: [mkBinding(node, wildcard
+          ? { kind: "namespace", sourceName: "*", localName: null }
+          : { kind: "named", sourceName: last, localName: last })],
+        isNamespace: wildcard,
+        partial: isStatic && last === null,
+      }));
+      return;
+    }
+    const javaTypeKinds: Readonly<Record<string, MultilangDeclarationKind>> = {
+      class_declaration: "class",
+      interface_declaration: "interface",
+      enum_declaration: "enum",
+      record_declaration: "record",
+    };
+    if (kind in javaTypeKinds) {
+      const name = directChildText(node, new Set(["identifier"]));
+      const vis = javaStyleVisibility(node);
+      emitDeclFor(node, name, javaTypeKinds[kind] as MultilangDeclarationKind, ctx, vis);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null });
+      return;
+    }
+    if (kind === "constructor_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "constructor", ctx, javaStyleVisibility(node));
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "method_declaration") {
+      const named = fieldNode(node, "name");
+      const name = named?.text() ?? directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "method", ctx, javaStyleVisibility(node));
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "field_declaration") {
+      const vis = javaStyleVisibility(node);
+      for (const declarator of childrenOfKind(node, "variable_declarator")) {
+        const name = directChildText(declarator, new Set(["identifier"]));
+        emitDeclFor(declarator, name, "field", ctx, vis);
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "method_invocation") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "object_creation_expression") {
+      emitCallFor(node, ctx, { kind: "new", calleeSkipKinds: new Set(["new"]) });
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- C / C++ ------------------------------------------------------------------
+  function visitC(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    const isCpp = grammar === "cpp";
+    if (kind === "preproc_include") {
+      const strNode = kids(node).find((c) => c.kind() === "system_lib_string" || c.kind() === "string_literal");
+      emitStatement(baseStatement(node, {
+        kind: "include",
+        specifier: strNode !== undefined ? stringInnerText(strNode) : null,
+        partial: strNode === undefined,
+        targetKind: "file",
+      }));
+      return;
+    }
+    if (kind === "preproc_def" || kind === "preproc_function_def") {
+      const name = directChildText(node, new Set(["identifier"]));
+      if (name !== null) emitDeclFor(node, name, "const", ctx);
+      return;
+    }
+    if (isCpp && kind === "using_declaration") {
+      const nameNode = kids(node).find((c) => c.kind() === "qualified_identifier" || c.kind() === "identifier");
+      const isNamespaceUsing = hasChildKind(node, "namespace");
+      const specifier = nameNode?.text() ?? null;
+      const last = nameNode !== undefined ? lastIdentifierText(nameNode) : null;
+      emitStatement(baseStatement(node, {
+        kind: "use",
+        specifier,
+        bindings: [mkBinding(node, isNamespaceUsing
+          ? { kind: "namespace", sourceName: specifier, localName: null }
+          : { kind: "named", sourceName: last, localName: last })],
+        isNamespace: isNamespaceUsing,
+      }));
+      return;
+    }
+    if (isCpp && kind === "namespace_definition") {
+      const nameNode = childOfKind(node, new Set(["namespace_identifier", "nested_namespace_specifier"]));
+      const name = nameNode?.text() ?? null;
+      emitDeclFor(node, name, "namespace", ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "namespace" });
+      return;
+    }
+    if (kind === "class_specifier" && isCpp) {
+      const name = directChildText(node, new Set(["type_identifier"]));
+      emitDeclFor(node, name, "class", ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null });
+      return;
+    }
+    const specifierKinds: Readonly<Record<string, MultilangDeclarationKind>> = {
+      struct_specifier: "struct",
+      union_specifier: "union",
+      enum_specifier: "enum",
+    };
+    if (kind in specifierKinds) {
+      const name = directChildText(node, new Set(["type_identifier"]));
+      if (name !== null) emitDeclFor(node, name, specifierKinds[kind] as MultilangDeclarationKind, ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: ctx.visibility });
+      return;
+    }
+    if (kind === "type_definition") {
+      const direct = kids(node).filter((c) => c.kind() === "type_identifier");
+      const name = direct.at(-1)?.text() ?? null;
+      if (name !== null) emitDeclFor(node, name, "type-alias", ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (isCpp && kind === "alias_declaration") {
+      const name = directChildText(node, new Set(["type_identifier", "identifier"]));
+      emitDeclFor(node, name, "type-alias", ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "access_specifier") {
+      descend(node, { ...ctx, visibility: node.text().trim() });
+      return;
+    }
+    if (kind === "function_definition") {
+      const declarator = findFunctionDeclarator(node);
+      const name = declarator !== undefined ? cDeclaratorName(declarator) : null;
+      const inClass = ctx.enclosingKind === "class";
+      emitDeclFor(node, name, inClass ? "method" : "function", ctx, {
+        exported: inClass && ctx.visibility === "public",
+        visibility: inClass ? ctx.visibility : null,
+      });
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "declaration") {
+      const inClass = ctx.enclosingKind === "class";
+      for (const child of kids(node)) {
+        const childKind = child.kind();
+        if (childKind === "function_declarator" || childKind === "pointer_declarator" || childKind === "reference_declarator" || childKind === "parenthesized_declarator") {
+          const fnDecl = findFunctionDeclarator(child) ?? (childKind === "function_declarator" ? child : undefined);
+          if (fnDecl !== undefined) {
+            emitDeclFor(child, cDeclaratorName(fnDecl), inClass ? "method" : "function", ctx, {
+              exported: inClass && ctx.visibility === "public",
+              visibility: inClass ? ctx.visibility : null,
+            });
+          } else {
+            const name = cDeclaratorName(child);
+            if (name !== null) emitDeclFor(child, name, inClass ? "field" : "variable", ctx, { visibility: inClass ? ctx.visibility : null, exported: inClass && ctx.visibility === "public" });
+          }
+        } else if (childKind === "init_declarator" || childKind === "identifier" || childKind === "field_identifier" || childKind === "array_declarator") {
+          const name = cDeclaratorName(child);
+          if (name !== null) {
+            emitDeclFor(child, name, inClass ? "field" : "variable", ctx, {
+              visibility: inClass ? ctx.visibility : null,
+              exported: inClass && ctx.visibility === "public",
+            });
+          }
+        }
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "field_declaration") {
+      const inClass = ctx.enclosingKind === "class";
+      const names: string[] = [];
+      for (const child of kids(node)) {
+        if (child.kind() === "field_identifier") names.push(child.text());
+        else if (child.kind() === "init_declarator" || child.kind() === "pointer_declarator" || child.kind() === "array_declarator" || child.kind() === "function_declarator") {
+          const n = cDeclaratorName(child);
+          if (n !== null) names.push(n);
+        }
+      }
+      for (const name of names) {
+        emitDeclFor(node, name, "field", ctx, {
+          visibility: inClass ? ctx.visibility : null,
+          exported: inClass && ctx.visibility === "public",
+        });
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "call_expression") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- C# -----------------------------------------------------------------------
+  function visitCSharp(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "using_directive") {
+      const children = kids(node);
+      const eqIndex = children.findIndex((c) => c.kind() === "=");
+      const isStatic = hasChildKind(node, "static");
+      if (eqIndex !== -1) {
+        const alias = children.find((c) => c.kind() === "identifier")?.text() ?? null;
+        const target = children[eqIndex + 1];
+        const specifier = target?.text() ?? null;
+        emitStatement(baseStatement(node, {
+          kind: "use",
+          specifier,
+          bindings: [mkBinding(node, { kind: "named", sourceName: specifier, localName: alias })],
+        }));
+      } else {
+        const target = [...children].reverse().find((c) => c.kind() === "qualified_name" || c.kind() === "identifier");
+        const specifier = target?.text() ?? null;
+        const last = target !== undefined ? lastIdentifierText(target) : null;
+        emitStatement(baseStatement(node, {
+          kind: "use",
+          specifier,
+          bindings: [mkBinding(node, isStatic
+            ? { kind: "named", sourceName: specifier, localName: null }
+            : { kind: "named", sourceName: last, localName: last })],
+          partial: isStatic,
+        }));
+      }
+      return;
+    }
+    if (kind === "namespace_declaration" || kind === "file_scoped_namespace_declaration") {
+      const nameNode = kids(node).find((c) => c.kind() === "identifier" || c.kind() === "qualified_name");
+      const name = nameNode?.text() ?? null;
+      emitDeclFor(node, name, "namespace", ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "namespace" });
+      return;
+    }
+    const csTypeKinds: Readonly<Record<string, MultilangDeclarationKind>> = {
+      class_declaration: "class",
+      interface_declaration: "interface",
+      enum_declaration: "enum",
+      struct_declaration: "struct",
+      record_declaration: "record",
+    };
+    if (kind in csTypeKinds) {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, csTypeKinds[kind] as MultilangDeclarationKind, ctx, javaStyleVisibility(node));
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: "class", visibility: null });
+      return;
+    }
+    if (kind === "constructor_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "constructor", ctx, javaStyleVisibility(node));
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "method_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "method", ctx, javaStyleVisibility(node));
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "field_declaration") {
+      const vis = javaStyleVisibility(node);
+      // C# nests declarators under a variable_declaration child: `int x` inside the field.
+      const varDecl = childOfKind(node, new Set(["variable_declaration"]));
+      const declarators = varDecl !== undefined ? childrenOfKind(varDecl, "variable_declarator") : childrenOfKind(node, "variable_declarator");
+      for (const declarator of declarators) {
+        const name = directChildText(declarator, new Set(["identifier"]));
+        emitDeclFor(declarator, name, "field", ctx, vis);
+      }
+      descend(node, { ...ctx, insideFieldDeclaration: true });
+      return;
+    }
+    if (kind === "property_declaration") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, "property", ctx, javaStyleVisibility(node));
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "delegate_declaration") {
+      const name = [...kids(node)].reverse().find((c) => c.kind() === "identifier")?.text() ?? null;
+      emitDeclFor(node, name, "type-alias", ctx, javaStyleVisibility(node));
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "variable_declaration") {
+      if (ctx.insideFieldDeclaration !== true) {
+        for (const declarator of childrenOfKind(node, "variable_declarator")) {
+          const name = directChildText(declarator, new Set(["identifier"]));
+          if (name !== null) emitDeclFor(declarator, name, "variable", ctx);
+        }
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "invocation_expression") {
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "object_creation_expression") {
+      emitCallFor(node, ctx, { kind: "new", calleeSkipKinds: new Set(["new"]) });
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Ruby -----------------------------------------------------------------------
+  function visitRuby(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "call") {
+      const children = kids(node);
+      const first = children[0];
+      const methodNode = children.find((c) => c.kind() === "identifier" && c !== first) ?? first;
+      const receiverless = first === methodNode;
+      const methodName = methodNode?.kind() === "identifier" ? methodNode.text() : null;
+      if (receiverless && (methodName === "require" || methodName === "require_relative" || methodName === "load")) {
+        const { specifier } = firstStringArgument(node);
+        emitStatement(baseStatement(node, {
+          kind: "require",
+          specifier,
+          partial: specifier === null,
+          isSideEffect: true,
+          targetKind: "file",
+        }));
+        descend(node, ctx);
+        return;
+      }
+      if (receiverless && methodName === "include") {
+        const list = childOfKind(node, new Set(["argument_list"]));
+        const arg = list !== undefined ? kids(list).find((c) => c.kind() === "constant") : undefined;
+        emitStatement(baseStatement(node, {
+          kind: "include",
+          specifier: arg?.text() ?? null,
+          bindings: arg !== undefined ? [mkBinding(arg, { kind: "named", sourceName: arg.text(), localName: arg.text() })] : [],
+          partial: arg === undefined,
+          targetKind: "module",
+        }));
+        descend(node, ctx);
+        return;
+      }
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "class" || kind === "module") {
+      const name = directChildText(node, new Set(["constant"]));
+      emitDeclFor(node, name, kind === "class" ? "class" : "module", ctx);
+      descend(node, { ...ctx, enclosingName: name ?? ctx.enclosingName, enclosingKind: kind === "class" ? "class" : "module", visibility: null });
+      return;
+    }
+    if (kind === "method" || kind === "singleton_method") {
+      const name = directChildText(node, new Set(["identifier"]));
+      emitDeclFor(node, name, isMethodCtx(ctx) || kind === "singleton_method" ? "method" : "function", ctx);
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "assignment") {
+      const left = kids(node)[0];
+      if (left?.kind() === "constant") emitDeclFor(node, left.text(), "const", ctx);
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Lua ------------------------------------------------------------------------
+  function visitLua(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "variable_declaration") {
+      const pending = pendingLuaLocal(node);
+      const assign = childOfKind(node, new Set(["assignment_statement"]));
+      const varList = assign !== undefined ? childOfKind(assign, new Set(["variable_list"])) : undefined;
+      if (varList !== undefined) {
+        for (const child of kids(varList)) {
+          if (child.kind() === "identifier") emitDeclFor(node, child.text(), "variable", ctx);
+        }
+      }
+      const exprList = assign !== undefined ? childOfKind(assign, new Set(["expression_list"])) : undefined;
+      const hasFunctionValue = exprList !== undefined && kids(exprList).some((c) => c.kind() === "function_definition");
+      const localCtx: WalkContext = pending !== null
+        ? { ...ctx, pendingRequireLocal: pending.name, pendingRequireNode: pending.node }
+        : ctx;
+      // Function-valued locals become the enclosing name for their body (JS-style attribution).
+      for (const child of kids(node)) {
+        if (child.kind() === "assignment_statement") {
+          const valueCtx: WalkContext = hasFunctionValue && varList !== undefined
+            ? { ...localCtx, enclosingName: kids(varList).find((c) => c.kind() === "identifier")?.text() ?? localCtx.enclosingName, enclosingKind: "function" }
+            : localCtx;
+          visit(child, valueCtx);
+        } else {
+          visit(child, localCtx);
+        }
+      }
+      return;
+    }
+    if (kind === "function_declaration") {
+      const nameNode = kids(node).find((c) =>
+        c.kind() === "identifier" || c.kind() === "dot_index_expression" || c.kind() === "method_index_expression");
+      const name = nameNode?.text() ?? null;
+      emitDeclFor(node, name, "function", ctx);
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "function_definition") {
+      // Anonymous function value; named context comes from the assignment handler.
+      descend(node, { ...ctx, enclosingKind: "function" });
+      return;
+    }
+    if (kind === "assignment_statement" && ctx.enclosingKind !== "function") {
+      const varList = childOfKind(node, new Set(["variable_list"]));
+      const exprList = childOfKind(node, new Set(["expression_list"]));
+      const fnValue = exprList !== undefined && kids(exprList).some((c) => c.kind() === "function_definition");
+      if (fnValue && varList !== undefined) {
+        const name = varList.text().trim();
+        emitDeclFor(node, name, "function", ctx);
+        descend(node, { ...ctx, enclosingName: name, enclosingKind: "function" });
+        return;
+      }
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "function_call") {
+      const calleeText = emitCallFor(node, ctx, { suppress: true });
+      if (calleeText === "require") {
+        const { specifier } = firstStringArgument(node);
+        const pendingNode = ctx.pendingRequireNode;
+        emitStatement(baseStatement(pendingNode ?? node, {
+          kind: "require",
+          specifier,
+          bindings: [mkBinding(node, { kind: "named", sourceName: specifier, localName: ctx.pendingRequireLocal ?? null })],
+          partial: specifier === null,
+          isSideEffect: ctx.pendingRequireLocal === undefined,
+          targetKind: "module",
+          text: pendingNode !== undefined ? slice(pendingNode).text : undefined,
+          range: pendingNode !== undefined ? nodeRange(pendingNode) : undefined,
+        }));
+        descend(node, { ...ctx, pendingRequireLocal: undefined, pendingRequireNode: undefined });
+        return;
+      }
+      emitCallFor(node, ctx);
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+  // ---- Bash -------------------------------------------------------------------------
+  const bashUnquoteArg = (node: MultilangAstNodeLike): string =>
+    node.kind() === "string" ? stringInnerText(node) : node.text();
+
+  function visitBash(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    const kind = node.kind();
+    if (kind === "function_definition") {
+      const word = kids(node).find((c) => c.kind() === "word");
+      const name = word?.text() ?? null;
+      emitDeclFor(node, name, "function", ctx);
+      descend(node, functionCtx(ctx, name));
+      return;
+    }
+    if (kind === "declaration_command") {
+      const children = kids(node);
+      const isExport = children[0]?.kind() === "export";
+      const assignments = childrenOfKind(node, "variable_assignment");
+      if (isExport) {
+        const bindings: SyntaxBinding[] = [];
+        for (const assignment of assignments) {
+          const varName = childOfKind(assignment, new Set(["variable_name"]));
+          if (varName !== undefined) bindings.push(mkBinding(assignment, { kind: "named", sourceName: varName.text(), localName: varName.text() }));
+        }
+        if (bindings.length === 0) {
+          for (const child of children) {
+            if (child.kind() === "word") bindings.push(mkBinding(child, { kind: "named", sourceName: child.text(), localName: child.text() }));
+          }
+        }
+        emitStatement(baseStatement(node, {
+          kind: "export",
+          specifier: null,
+          bindings,
+          declaredNames: bindings.map((b) => b.localName).filter((n): n is string => n !== null),
+          targetKind: "unknown",
+        }));
+      }
+      descend(node, { ...ctx, exported: isExport });
+      return;
+    }
+    if (kind === "variable_assignment") {
+      const varName = childOfKind(node, new Set(["variable_name"]));
+      if (varName !== undefined) emitDeclFor(node, varName.text(), "variable", ctx, { exported: ctx.exported });
+      descend(node, ctx);
+      return;
+    }
+    if (kind === "command") {
+      const nameNode = childOfKind(node, new Set(["command_name"]));
+      const calleeText = nameNode !== undefined ? nameNode.text() : "";
+      if (calleeText === "source" || calleeText === ".") {
+        const arg = kids(node).find((c) => c !== nameNode && (c.kind() === "word" || c.kind() === "string"));
+        emitStatement(baseStatement(node, {
+          kind: "source",
+          specifier: arg !== undefined ? bashUnquoteArg(arg) : null,
+          partial: arg === undefined,
+          isSideEffect: true,
+          targetKind: "file",
+        }));
+        descend(node, ctx);
+        return;
+      }
+      emitCall({
+        kind: "command",
+        calleeText,
+        calleeBaseName: calleeText !== "" ? calleeText : null,
+        calleePropertyName: null,
+        text: slice(node).text,
+        enclosingName: ctx.enclosingName,
+        range: nodeRange(node),
+      });
+      descend(node, ctx);
+      return;
+    }
+    descend(node, ctx);
+  }
+
+
+  visit(root, { enclosingName: null, enclosingKind: null, visibility: null, exported: false, insideError: false });
+
+  // ---- JSON / YAML structural facts --------------------------------------------
+  const jsonValueKind = (node: MultilangAstNodeLike): string => {
+    switch (node.kind()) {
+      case "object": return "object";
+      case "array": return "array";
+      case "string": return "string";
+      case "number": return "number";
+      case "true":
+      case "false": return "boolean";
+      case "null": return "null";
+      default: return "scalar";
+    }
+  };
+  const yamlValueKind = (node: MultilangAstNodeLike): string => {
+    let current = node;
+    for (let depth = 0; depth < 4; depth++) {
+      if (current.kind() === "block_node" || current.kind() === "flow_node") {
+        const inner = kids(current).find((c) => c.isNamed?.() ?? false);
+        if (inner === undefined) break;
+        current = inner;
+        continue;
+      }
+      break;
+    }
+    switch (current.kind()) {
+      case "block_mapping":
+      case "flow_mapping": return "object";
+      case "block_sequence":
+      case "flow_sequence": return "array";
+      case "plain_scalar":
+      case "single_quoted_scalar":
+      case "double_quoted_scalar": return "string";
+      default: return "scalar";
+    }
+  };
+  const addTopLevelKey = (name: string, pairNode: MultilangAstNodeLike, valueKind: string): void => {
+    if (topLevelKeys.length >= MULTILANG_MAX_FACTS_PER_KIND) {
+      noteTruncation("top-level key facts truncated at cap");
+      return;
+    }
+    topLevelKeys.push({ name, text: slice(pairNode).text, valueKind, range: nodeRange(pairNode) });
+  };
+  if (grammar === "json") {
+    const doc = kids(root)[0];
+    const topObject = doc?.kind() === "object" ? doc : undefined;
+    if (topObject !== undefined) {
+      for (const pair of childrenOfKind(topObject, "pair")) {
+        const keyNode = kids(pair)[0];
+        const valueNode = kids(pair).at(-1);
+        if (keyNode !== undefined) {
+          addTopLevelKey(stringInnerText(keyNode), pair, valueNode !== undefined ? jsonValueKind(valueNode) : "scalar");
+        }
+      }
+    }
+  } else if (grammar === "yaml") {
+    for (const docNode of kids(root)) {
+      if (docNode.kind() !== "document") continue;
+      const content = kids(docNode).find((c) => c.isNamed?.() ?? false);
+      if (content === undefined) continue;
+      let mapping = content;
+      if (mapping.kind() === "block_node" || mapping.kind() === "flow_node") {
+        mapping = kids(mapping).find((c) => c.isNamed?.() ?? false) ?? mapping;
+      }
+      if (mapping.kind() !== "block_mapping" && mapping.kind() !== "flow_mapping") continue;
+      for (const pair of kids(mapping)) {
+        if (pair.kind() !== "block_mapping_pair" && pair.kind() !== "flow_mapping_pair") continue;
+        const keyNode = kids(pair)[0];
+        const valueNode = kids(pair).find((c, idx) => idx > 0 && c.kind() !== ":");
+        if (keyNode === undefined) continue;
+        const keyInner = kids(keyNode).find((c) => c.isNamed?.() ?? false);
+        const rawName = (keyInner ?? keyNode).text();
+        const name = rawName.startsWith('"') || rawName.startsWith("'") ? stringInnerText(keyInner ?? keyNode) : rawName;
+        addTopLevelKey(name, pair, valueNode !== undefined ? yamlValueKind(valueNode) : "scalar");
+      }
+    }
+  }
+
+  // Deterministic order: by start offset (stable for ties), regardless of walk shape.
+  const byStart = <T extends { readonly range: SyntaxRange }>(a: T, b: T): number =>
+    a.range.startUtf16 - b.range.startUtf16 || a.range.endUtf16 - b.range.endUtf16;
+  statements.sort(byStart);
+  declarations.sort(byStart);
+  calls.sort(byStart);
+  topLevelKeys.sort(byStart);
+
+  const parserFailed = errors.length > 0;
+  return {
+    path: input.path,
+    grammar,
+    language: grammar,
+    parseStatus: parserFailed ? "parser-failure" : "ok",
+    provenance: "verified-syntax",
+    confidence: "verified-syntax",
+    errors,
+    truncated,
+    limitReasons,
+    source: baseSource,
+    statements,
+    declarations,
+    calls,
+    topLevelKeys,
+  };
+}
+
+/**
+ * Reads one file (bounded by `stat` size before reading), resolves its grammar, gates on
+ * the backend's `ensureLanguage` hook when present (our default loader probes a real parse,
+ * so a grammar preempted by another loader's subset registration reports unavailable by
+ * name), and extracts multi-language syntax facts. All failure modes are labelled
+ * statuses; nothing here throws for missing grammar/backend, over-cap, unreadable, or
+ * unparsable input. One file is parsed per call (cost guard).
+ */
+export async function extractMultilangSyntaxFactsFromFile(
+  path: string,
+  options: ExtractMultilangSyntaxFromFileOptions = {},
+): Promise<MultilangSyntaxFileFacts> {
+  const maxSourceBytes = options.maxSourceBytes ?? MULTILANG_MAX_SOURCE_BYTES;
+  const grammar = options.grammar ?? multilangGrammarForPath(path);
+  const emptyFacts = (
+    parseStatus: SyntaxParseStatus,
+    errors: readonly SyntaxParseError[],
+    source: MultilangSyntaxFileFacts["source"] = { byteLength: 0, utf16Length: 0, lineCount: 0 },
+    truncated = false,
+    limitReasons: readonly string[] = [],
+  ): MultilangSyntaxFileFacts => ({
+    path,
+    grammar,
+    language: grammar,
+    parseStatus,
+    provenance: "verified-syntax",
+    confidence: "none",
+    errors,
+    truncated,
+    limitReasons,
+    source,
+    statements: [],
+    declarations: [],
+    calls: [],
+    topLevelKeys: [],
+  });
+
+  if (grammar === null) {
+    return emptyFacts("unsupported-extension", [
+      { message: `unsupported-extension: no syntax grammar for path "${path}"; handled by caller` },
+    ]);
+  }
+
+  let size: number;
+  try {
+    size = (await stat(path)).size;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return emptyFacts("read-failure", [{ message: `read-failure: could not stat "${path}": ${detail}` }]);
+  }
+  if (size > maxSourceBytes) {
+    return emptyFacts(
+      "too-large",
+      [{ message: `source-too-large: ${size} bytes exceeds the ${maxSourceBytes}-byte cap; not parsed` }],
+      { byteLength: size, utf16Length: 0, lineCount: 0 },
+      true,
+      [`source byte length ${size} > cap ${maxSourceBytes}`],
+    );
+  }
+
+  const loadBackend = options.loadBackend ?? loadDefaultMultilangBackend;
+  let backend: MultilangAstBackend | null;
+  try {
+    backend = await loadBackend();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return emptyFacts("grammar-unavailable", [
+      { message: `grammar-unavailable: backend loader failed: ${detail}` },
+    ]);
+  }
+  if (backend === null) {
+    return emptyFacts("grammar-unavailable", [
+      { message: "grammar-unavailable: optional @ast-grep/napi backend could not be loaded" },
+    ]);
+  }
+  if (backend.ensureLanguage !== undefined) {
+    let available = false;
+    try {
+      available = await backend.ensureLanguage(grammar);
+    } catch {
+      available = false;
+    }
+    if (!available) {
+      return emptyFacts("grammar-unavailable", [
+        { message: `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend` },
+      ]);
+    }
+  }
+
+  let source: string;
+  try {
+    source = await readFile(path, "utf8");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return emptyFacts("read-failure", [{ message: `read-failure: could not read "${path}": ${detail}` }]);
+  }
+  return extractMultilangSyntaxFactsFromSource(source, { path, backend, grammar, maxSourceBytes });
+}

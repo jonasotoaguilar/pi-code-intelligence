@@ -1,0 +1,830 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  MULTILANG_MAX_SOURCE_BYTES,
+  extractMultilangSyntaxFactsFromFile,
+  extractMultilangSyntaxFactsFromSource,
+  loadDefaultMultilangBackend,
+  multilangGrammarForPath,
+  type MultilangAstBackend,
+} from "../../../lib/code-intelligence/syntax-multilang.ts";
+
+/**
+ * CIE multi-language syntax facts slice (T7 first slice, S2-S3/S5): per-language
+ * declarations/imports/calls over the 12 optional dynamic grammars. Self-contained
+ * synthetic samples plus one optional read-only real fixture (skipped when absent).
+ */
+
+const scratch: string[] = [];
+
+function scratchFile(name: string, content: string): string {
+  const root = mkdtempSync(join(tmpdir(), "cie-multilang-"));
+  scratch.push(root);
+  const path = join(root, name);
+  writeFileSync(path, content);
+  return path;
+}
+
+after(() => {
+  for (const root of scratch) rmSync(root, { recursive: true, force: true });
+});
+
+async function factsFor(name: string, content: string) {
+  const path = scratchFile(name, content);
+  return extractMultilangSyntaxFactsFromFile(path);
+}
+
+const decl = (facts: Awaited<ReturnType<typeof factsFor>>, name: string) =>
+  facts.declarations.find((d) => d.name === name);
+const callByCallee = (facts: Awaited<ReturnType<typeof factsFor>>, callee: string) =>
+  facts.calls.find((c) => c.calleeText === callee);
+
+describe("grammar mapping", () => {
+  test("maps the 12 non-JS/TS extensions; JS/TS and unknown stay unsupported here", () => {
+    assert.equal(multilangGrammarForPath("a.py"), "python");
+    assert.equal(multilangGrammarForPath("a.pyi"), "python");
+    assert.equal(multilangGrammarForPath("a.rs"), "rust");
+    assert.equal(multilangGrammarForPath("a.go"), "go");
+    assert.equal(multilangGrammarForPath("a.java"), "java");
+    assert.equal(multilangGrammarForPath("a.c"), "c");
+    assert.equal(multilangGrammarForPath("a.h"), "c");
+    assert.equal(multilangGrammarForPath("a.cpp"), "cpp");
+    assert.equal(multilangGrammarForPath("a.hpp"), "cpp");
+    assert.equal(multilangGrammarForPath("a.cs"), "csharp");
+    assert.equal(multilangGrammarForPath("a.rb"), "ruby");
+    assert.equal(multilangGrammarForPath("a.lua"), "lua");
+    assert.equal(multilangGrammarForPath("a.sh"), "bash");
+    assert.equal(multilangGrammarForPath("a.bash"), "bash");
+    assert.equal(multilangGrammarForPath("a.json"), "json");
+    assert.equal(multilangGrammarForPath("a.yaml"), "yaml");
+    assert.equal(multilangGrammarForPath("a.yml"), "yaml");
+    assert.equal(multilangGrammarForPath("a.ts"), null);
+    assert.equal(multilangGrammarForPath("a.js"), null);
+    assert.equal(multilangGrammarForPath("a.php"), null);
+    assert.equal(multilangGrammarForPath("Makefile"), null);
+    assert.ok(MULTILANG_MAX_SOURCE_BYTES >= 1024 * 1024);
+  });
+});
+
+describe("python", () => {
+  test("import / from-import (alias, relative, multiline) / def / class / method / calls", async () => {
+    const source = [
+      `import os.path as osp`,
+      `import sys`,
+      `from collections import OrderedDict, defaultdict as dd`,
+      `from . import sibling`,
+      `from pkg import (`,
+      `    alpha,`,
+      `    beta as b2,`,
+      `)`,
+      `def greet(name):`,
+      `    return say_hello(name)`,
+      `class Greeter(Base):`,
+      `    def method(self):`,
+      `        return helper(1) + self.other()`,
+      `x = top_call(2)`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.py", source);
+    assert.equal(facts.parseStatus, "ok");
+    assert.equal(facts.grammar, "python");
+    assert.equal(facts.language, "python");
+    assert.equal(facts.provenance, "verified-syntax");
+    assert.equal(facts.confidence, "verified-syntax");
+
+    const imports = facts.statements.filter((s) => s.kind === "import");
+    assert.equal(imports.length, 5);
+    assert.equal(imports[0]?.specifier, "os.path");
+    assert.equal(imports[0]?.bindings[0]?.sourceName, "os.path");
+    assert.equal(imports[0]?.bindings[0]?.localName, "osp");
+    assert.equal(imports[0]?.text, "import os.path as osp");
+    // import sys binds `sys`
+    assert.equal(imports[1]?.bindings[0]?.localName, "sys");
+    assert.equal(imports[2]?.specifier, "collections");
+    assert.deepEqual(
+      imports[2]?.bindings.map((b) => [b.sourceName, b.localName]),
+      [
+        ["OrderedDict", "OrderedDict"],
+        ["defaultdict", "dd"],
+      ],
+    );
+    assert.equal(imports[3]?.specifier, ".");
+    assert.equal(imports[3]?.bindings[0]?.sourceName, "sibling");
+    assert.equal(imports[4]?.specifier, "pkg");
+    assert.equal(imports[4]?.range.startLine, 5);
+    assert.equal(imports[4]?.range.endLine, 8);
+    assert.deepEqual(
+      imports[4]?.bindings.map((b) => b.localName),
+      ["alpha", "b2"],
+    );
+
+    assert.equal(decl(facts, "greet")?.kind, "function");
+    assert.equal(decl(facts, "Greeter")?.kind, "class");
+    assert.equal(decl(facts, "method")?.kind, "method");
+    assert.equal(decl(facts, "x")?.kind, "variable");
+
+    const hello = callByCallee(facts, "say_hello");
+    assert.ok(hello);
+    assert.equal(hello.calleeBaseName, "say_hello");
+    assert.equal(hello.enclosingName, "greet");
+    assert.equal(hello.range.startLine, 10);
+    const other = callByCallee(facts, "self.other");
+    assert.equal(other?.calleeBaseName, "self");
+    assert.equal(other?.calleePropertyName, "other");
+    assert.equal(other?.enclosingName, "method");
+    assert.ok(callByCallee(facts, "top_call"));
+  });
+});
+
+describe("rust", () => {
+  test("use / grouped use / mod / struct / enum / trait / const / impl methods / calls", async () => {
+    const source = [
+      `use std::collections::HashMap;`,
+      `use std::io::{Read, Write as W};`,
+      `use std::prelude::*;`,
+      `mod inner;`,
+      `pub struct Point { x: i32 }`,
+      `pub enum Shape { Circle }`,
+      `pub trait Drawable {}`,
+      `const MAX: usize = 10;`,
+      `impl Point {`,
+      `  pub fn new(x: i32) -> Self { Point { x } }`,
+      `  fn distance(&self) -> i32 { helper(3) }`,
+      `}`,
+      `fn main() { let p = Point::new(1); let d = p.distance(); }`,
+      `type Alias = i32;`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.rs", source);
+    assert.equal(facts.parseStatus, "ok");
+    const uses = facts.statements.filter((s) => s.kind === "use");
+    assert.equal(uses.length, 3);
+    assert.equal(uses[0]?.specifier, "std::collections::HashMap");
+    assert.equal(uses[0]?.bindings[0]?.localName, "HashMap");
+    assert.equal(uses[0]?.text, "use std::collections::HashMap;");
+    assert.equal(uses[1]?.specifier, "std::io");
+    assert.deepEqual(
+      uses[1]?.bindings.map((b) => [b.sourceName, b.localName]),
+      [
+        ["Read", "Read"],
+        ["Write", "W"],
+      ],
+    );
+    assert.equal(uses[2]?.isNamespace, true);
+    assert.equal(uses[2]?.partial, true);
+
+    const modStmt = facts.statements.find((s) => s.specifier === "inner");
+    assert.equal(modStmt?.kind, "import");
+    assert.equal(decl(facts, "inner")?.kind, "module");
+
+    assert.equal(decl(facts, "Point")?.kind, "struct");
+    assert.equal(decl(facts, "Point")?.exported, true);
+    assert.equal(decl(facts, "Shape")?.kind, "enum");
+    assert.equal(decl(facts, "Drawable")?.kind, "trait");
+    assert.equal(decl(facts, "MAX")?.kind, "const");
+    assert.equal(decl(facts, "new")?.kind, "method");
+    assert.equal(decl(facts, "new")?.exported, true);
+    assert.equal(decl(facts, "distance")?.kind, "method");
+    assert.equal(decl(facts, "main")?.kind, "function");
+    assert.equal(decl(facts, "Alias")?.kind, "type-alias");
+
+    const assoc = callByCallee(facts, "Point::new");
+    assert.ok(assoc);
+    assert.equal(assoc.enclosingName, "main");
+    const meth = callByCallee(facts, "p.distance");
+    assert.equal(meth?.calleeBaseName, "p");
+    assert.equal(meth?.calleePropertyName, "distance");
+    assert.ok(callByCallee(facts, "helper"));
+  });
+});
+
+describe("go", () => {
+  test("package / multiline import block / types / func / method / calls; exported by convention", async () => {
+    const source = [
+      `package main`,
+      `import (`,
+      `\t"fmt"`,
+      `\talias "os"`,
+      `\t. "strings"`,
+      `\t_ "net/http"`,
+      `)`,
+      `const Max = 10`,
+      `var counter int`,
+      `type Point struct { X int }`,
+      `type Greeter interface { Greet() }`,
+      `func (p Point) Distance() int { return helper(3) }`,
+      `func main() { fmt.Println("hi"); p := Point{}; p.Distance() }`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.go", source);
+    assert.equal(facts.parseStatus, "ok");
+    const pkg = facts.statements.find((s) => s.kind === "package");
+    assert.equal(pkg?.specifier, "main");
+
+    const imports = facts.statements.filter((s) => s.kind === "import");
+    assert.deepEqual(
+      imports.map((s) => s.specifier),
+      ["fmt", "os", "strings", "net/http"],
+    );
+    assert.equal(imports[0]?.bindings[0]?.localName, null); // package name not guessed from path
+    assert.equal(imports[1]?.bindings[0]?.localName, "alias");
+    assert.equal(imports[1]?.bindings[0]?.sourceName, "os");
+    assert.equal(imports[2]?.bindings[0]?.localName, null); // dot import
+    assert.equal(imports[3]?.bindings[0]?.localName, "_");
+    assert.ok(imports[0] && imports[0].range.startLine === 3 && imports[0].range.endLine === 3);
+
+    assert.equal(decl(facts, "main")?.kind, "function");
+    assert.equal(decl(facts, "Distance")?.kind, "method");
+    assert.equal(decl(facts, "Distance")?.exported, true);
+    assert.equal(decl(facts, "Point")?.kind, "struct");
+    assert.equal(decl(facts, "Point")?.exported, true);
+    assert.equal(decl(facts, "Greeter")?.kind, "interface");
+    assert.equal(decl(facts, "Max")?.kind, "const");
+    assert.equal(decl(facts, "Max")?.exported, true);
+    assert.equal(decl(facts, "counter")?.kind, "variable");
+    assert.equal(decl(facts, "counter")?.exported, false);
+    assert.equal(decl(facts, "Greet")?.kind, "method");
+
+    const println = callByCallee(facts, "fmt.Println");
+    assert.ok(println);
+    assert.equal(println.calleeBaseName, "fmt");
+    assert.equal(println.calleePropertyName, "Println");
+    assert.equal(println.enclosingName, "main");
+    const dist = callByCallee(facts, "p.Distance");
+    assert.equal(dist?.calleePropertyName, "Distance");
+  });
+
+  test("single-line import", async () => {
+    const facts = await factsFor("single.go", `package p\nimport "fmt"\n`);
+    assert.equal(facts.statements.filter((s) => s.kind === "import")[0]?.specifier, "fmt");
+  });
+});
+
+describe("java", () => {
+  test("package / import (static, wildcard) / class / field / constructor / methods / enum / interface / record / calls", async () => {
+    const source = [
+      `package com.example;`,
+      `import java.util.List;`,
+      `import static java.lang.Math.max;`,
+      `import java.io.*;`,
+      `public class Greeter extends Base {`,
+      `  private int counter;`,
+      `  public static final int MAX = 10;`,
+      `  public Greeter() {}`,
+      `  public String greet(String name) { return helper(name); }`,
+      `  void other() { obj.method(1); }`,
+      `}`,
+      `enum Color { RED }`,
+      `interface Drawable { void draw(); }`,
+      `record Point(int x, int y) {}`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Sample.java", source);
+    assert.equal(facts.parseStatus, "ok");
+    assert.equal(facts.statements.find((s) => s.kind === "package")?.specifier, "com.example");
+    const imports = facts.statements.filter((s) => s.kind === "import");
+    assert.deepEqual(
+      imports.map((s) => s.specifier),
+      ["java.util.List", "java.lang.Math.max", "java.io.*"],
+    );
+    assert.equal(imports[0]?.bindings[0]?.localName, "List");
+    assert.equal(imports[1]?.bindings[0]?.sourceName, "max");
+    assert.equal(imports[2]?.isNamespace, true);
+
+    assert.equal(decl(facts, "Greeter")?.kind, "class");
+    assert.equal(decl(facts, "Greeter")?.exported, true);
+    assert.equal(decl(facts, "counter")?.kind, "field");
+    assert.equal(decl(facts, "counter")?.exported, false);
+    assert.equal(decl(facts, "MAX")?.exported, true);
+    assert.equal(decl(facts, "Greeter")?.kind, "class");
+    assert.ok(facts.declarations.some((d) => d.name === "Greeter" && d.kind === "constructor"));
+    assert.equal(decl(facts, "greet")?.kind, "method");
+    assert.equal(decl(facts, "greet")?.exported, true);
+    assert.equal(decl(facts, "Color")?.kind, "enum");
+    assert.equal(decl(facts, "Drawable")?.kind, "interface");
+    assert.equal(decl(facts, "draw")?.kind, "method");
+    assert.equal(facts.declarations.find((d) => d.name === "Point")?.kind, "record");
+
+    const helper = callByCallee(facts, "helper");
+    assert.ok(helper);
+    assert.equal(helper.enclosingName, "greet");
+    const meth = callByCallee(facts, "obj.method");
+    assert.equal(meth?.calleeBaseName, "obj");
+    assert.equal(meth?.calleePropertyName, "method");
+    assert.equal(meth?.enclosingName, "other");
+  });
+});
+
+describe("c", () => {
+  test("include (system+quoted) / struct / typedef / enum / union / #define / function / prototype / variable / calls", async () => {
+    const source = [
+      `#include <stdio.h>`,
+      `#include "local.h"`,
+      `#define MAX 10`,
+      `struct Point { int x; };`,
+      `typedef struct { int y; } Anon;`,
+      `enum Color { RED };`,
+      `union U { int a; };`,
+      `static int helper(int v) { return v + 1; }`,
+      `int add(int a, int b) { return helper(a); }`,
+      `extern int external_fn(int);`,
+      `int global_var = compute(2);`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.c", source);
+    assert.equal(facts.parseStatus, "ok");
+    const includes = facts.statements.filter((s) => s.kind === "include");
+    assert.deepEqual(
+      includes.map((s) => s.specifier),
+      ["stdio.h", "local.h"],
+    );
+    assert.equal(includes[0]?.text.trim(), "#include <stdio.h>");
+
+    assert.equal(decl(facts, "Point")?.kind, "struct");
+    assert.equal(decl(facts, "Anon")?.kind, "type-alias");
+    assert.equal(decl(facts, "Color")?.kind, "enum");
+    assert.equal(decl(facts, "U")?.kind, "union");
+    assert.equal(decl(facts, "MAX")?.kind, "const");
+    assert.equal(decl(facts, "helper")?.kind, "function");
+    assert.equal(decl(facts, "add")?.kind, "function");
+    assert.equal(decl(facts, "external_fn")?.kind, "function");
+    assert.equal(decl(facts, "global_var")?.kind, "variable");
+
+    const call = callByCallee(facts, "helper");
+    assert.ok(call);
+    assert.equal(call.enclosingName, "add");
+    assert.ok(callByCallee(facts, "compute"));
+  });
+});
+
+describe("cpp", () => {
+  test("include / namespace / template class + method / struct / enum class / alias / qualified call", async () => {
+    const source = [
+      `#include <vector>`,
+      `#include "local.hpp"`,
+      `namespace app {`,
+      `template<typename T>`,
+      `class Box {`,
+      ` public:`,
+      `  T get() { return helper(); }`,
+      ` private:`,
+      `  T value;`,
+      `};`,
+      `struct Point { int x; };`,
+      `enum class Color { Red };`,
+      `using Alias = int;`,
+      `int free_fn() { return helper(); }`,
+      `}`,
+      `using namespace std;`,
+      `int main() { auto v = app::free_fn(); return v; }`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.cpp", source);
+    assert.equal(facts.parseStatus, "ok");
+    const includes = facts.statements.filter((s) => s.kind === "include");
+    assert.deepEqual(
+      includes.map((s) => s.specifier),
+      ["vector", "local.hpp"],
+    );
+    assert.equal(facts.statements.find((s) => s.kind === "use")?.specifier, "std");
+
+    assert.equal(decl(facts, "app")?.kind, "namespace");
+    assert.equal(decl(facts, "Box")?.kind, "class");
+    const get = decl(facts, "get");
+    assert.equal(get?.kind, "method");
+    assert.equal(get?.visibility, "public");
+    assert.equal(get?.exported, true);
+    assert.equal(decl(facts, "value")?.kind, "field");
+    assert.equal(decl(facts, "value")?.visibility, "private");
+    assert.equal(decl(facts, "Point")?.kind, "struct");
+    assert.equal(decl(facts, "Color")?.kind, "enum");
+    assert.equal(decl(facts, "Alias")?.kind, "type-alias");
+    assert.equal(decl(facts, "free_fn")?.kind, "function");
+    assert.equal(decl(facts, "main")?.kind, "function");
+
+    const qualified = callByCallee(facts, "app::free_fn");
+    assert.ok(qualified);
+    assert.equal(qualified.calleeBaseName, "app");
+    assert.equal(qualified.calleePropertyName, "free_fn");
+    assert.equal(qualified.enclosingName, "main");
+    assert.ok(callByCallee(facts, "helper"));
+  });
+});
+
+describe("csharp", () => {
+  test("using (plain/alias/static) / namespace / class / const field / ctor / methods / interface / enum / struct / calls", async () => {
+    const source = [
+      `using System;`,
+      `using Aliased = System.Collections.Generic.List<int>;`,
+      `using static System.Math;`,
+      `namespace App {`,
+      ` public class Greeter : Base {`,
+      `   private int counter;`,
+      `   public const int Max = 10;`,
+      `   public Greeter() {}`,
+      `   public string Greet(string name) { return Helper(name); }`,
+      `   static int Helper(string s) { return obj.Method(s); }`,
+      ` }`,
+      ` public interface Drawable { void Draw(); }`,
+      ` public enum Color { Red }`,
+      ` public struct Point { public int X; }`,
+      `}`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Sample.cs", source);
+    assert.equal(facts.parseStatus, "ok");
+    const uses = facts.statements.filter((s) => s.kind === "use");
+    assert.deepEqual(
+      uses.map((s) => s.specifier),
+      ["System", "System.Collections.Generic.List<int>", "System.Math"],
+    );
+    assert.equal(uses[0]?.bindings[0]?.localName, "System");
+    assert.equal(uses[1]?.bindings[0]?.localName, "Aliased");
+    assert.equal(uses[1]?.bindings[0]?.sourceName, "System.Collections.Generic.List<int>");
+    assert.equal(uses[2]?.bindings[0]?.localName, null);
+    assert.equal(uses[2]?.partial, true);
+
+    assert.equal(decl(facts, "App")?.kind, "namespace");
+    assert.equal(decl(facts, "Greeter")?.kind, "class");
+    assert.equal(decl(facts, "Greeter")?.exported, true);
+    assert.equal(decl(facts, "counter")?.kind, "field");
+    assert.equal(decl(facts, "Max")?.kind, "field");
+    assert.equal(decl(facts, "Max")?.exported, true);
+    assert.ok(facts.declarations.some((d) => d.name === "Greeter" && d.kind === "constructor"));
+    assert.equal(decl(facts, "Greet")?.kind, "method");
+    assert.equal(decl(facts, "Drawable")?.kind, "interface");
+    assert.equal(decl(facts, "Draw")?.kind, "method");
+    assert.equal(decl(facts, "Color")?.kind, "enum");
+    assert.equal(decl(facts, "Point")?.kind, "struct");
+
+    const helperCall = callByCallee(facts, "Helper");
+    assert.ok(helperCall);
+    assert.equal(helperCall.enclosingName, "Greet");
+    const meth = callByCallee(facts, "obj.Method");
+    assert.equal(meth?.calleeBaseName, "obj");
+    assert.equal(meth?.calleePropertyName, "Method");
+    assert.equal(meth?.enclosingName, "Helper");
+  });
+});
+
+describe("ruby", () => {
+  test("require/require_relative/load / class / const / methods / singleton / calls", async () => {
+    const source = [
+      `require 'json'`,
+      `require_relative 'helper'`,
+      `load 'setup.rb'`,
+      `class Greeter < Base`,
+      `  CONST_VAL = 10`,
+      `  def initialize(name)`,
+      `    @name = name`,
+      `    greet_helper(name)`,
+      `  end`,
+      `  def greet`,
+      `    self.class.helper(1)`,
+      `  end`,
+      `end`,
+      `module M`,
+      `  def self.build`,
+      `    other_call()`,
+      `  end`,
+      `end`,
+      `top_call(2)`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.rb", source);
+    assert.equal(facts.parseStatus, "ok");
+    const reqs = facts.statements.filter((s) => s.kind === "require");
+    assert.deepEqual(
+      reqs.map((s) => s.specifier),
+      ["json", "helper", "setup.rb"],
+    );
+    assert.equal(reqs[0]?.text, "require 'json'");
+    // require statements are not duplicated as calls
+    assert.equal(callByCallee(facts, "require"), undefined);
+
+    assert.equal(decl(facts, "Greeter")?.kind, "class");
+    assert.equal(decl(facts, "CONST_VAL")?.kind, "const");
+    assert.equal(decl(facts, "initialize")?.kind, "method");
+    assert.equal(decl(facts, "greet")?.kind, "method");
+    assert.equal(decl(facts, "M")?.kind, "module");
+    assert.equal(decl(facts, "build")?.kind, "method");
+
+    const gh = callByCallee(facts, "greet_helper");
+    assert.ok(gh);
+    assert.equal(gh.enclosingName, "initialize");
+    const chained = facts.calls.find((c) => c.calleeText === "self.class.helper");
+    assert.ok(chained);
+    assert.equal(chained.calleeBaseName, "self");
+    assert.equal(chained.calleePropertyName, "helper");
+    assert.ok(callByCallee(facts, "top_call"));
+    assert.ok(callByCallee(facts, "other_call"));
+  });
+
+  test("dynamic require is partial with null specifier, never throws", async () => {
+    const facts = await factsFor("dyn.rb", `require some_var\n`);
+    const req = facts.statements.find((s) => s.kind === "require");
+    assert.equal(req?.specifier, null);
+    assert.equal(req?.partial, true);
+  });
+});
+
+describe("lua", () => {
+  test("require (bare + local) / local function / global function / assigned fn / calls", async () => {
+    const source = [
+      `local M = require("mymod")`,
+      `require 'other'`,
+      `local x = 5`,
+      `local function helper(a) return a end`,
+      `function global_fn(a)`,
+      `  return helper(a) + obj.method(a)`,
+      `end`,
+      `M.run = function() external() end`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.lua", source);
+    assert.equal(facts.parseStatus, "ok");
+    const reqs = facts.statements.filter((s) => s.kind === "require");
+    assert.deepEqual(
+      reqs.map((s) => s.specifier),
+      ["mymod", "other"],
+    );
+    assert.equal(reqs[0]?.bindings[0]?.localName, "M");
+    assert.equal(reqs[0]?.text, `local M = require("mymod")`);
+    assert.equal(callByCallee(facts, "require"), undefined);
+
+    assert.equal(decl(facts, "helper")?.kind, "function");
+    assert.equal(decl(facts, "global_fn")?.kind, "function");
+    assert.equal(decl(facts, "M.run")?.kind, "function");
+    assert.equal(decl(facts, "M")?.kind, "variable");
+    assert.equal(decl(facts, "x")?.kind, "variable");
+
+    const h = callByCallee(facts, "helper");
+    assert.ok(h);
+    assert.equal(h.enclosingName, "global_fn");
+    const meth = callByCallee(facts, "obj.method");
+    assert.equal(meth?.calleePropertyName, "method");
+    assert.ok(callByCallee(facts, "external"));
+  });
+});
+
+describe("bash", () => {
+  test("source/. / export / readonly / functions / commands incl substitution", async () => {
+    const source = [
+      `#!/bin/bash`,
+      `source ./lib.sh`,
+      `. ./other.sh`,
+      `export FOO=bar`,
+      `readonly MAX=10`,
+      `helper() {`,
+      `  echo "hi"`,
+      `  other_cmd "$@"`,
+      `}`,
+      `function second {`,
+      `  helper arg`,
+      `}`,
+      `helper "x"`,
+      `result=$(helper)`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("sample.sh", source);
+    assert.equal(facts.parseStatus, "ok");
+    const sources = facts.statements.filter((s) => s.kind === "source");
+    assert.deepEqual(
+      sources.map((s) => s.specifier),
+      ["./lib.sh", "./other.sh"],
+    );
+    const exp = facts.statements.find((s) => s.kind === "export");
+    assert.equal(exp?.bindings[0]?.localName, "FOO");
+
+    assert.equal(decl(facts, "helper")?.kind, "function");
+    assert.equal(decl(facts, "second")?.kind, "function");
+    assert.equal(decl(facts, "FOO")?.kind, "variable");
+    assert.equal(decl(facts, "FOO")?.exported, true);
+    assert.equal(decl(facts, "MAX")?.kind, "variable");
+    assert.equal(decl(facts, "result")?.kind, "variable");
+
+    const other = callByCallee(facts, "other_cmd");
+    assert.ok(other);
+    assert.equal(other.kind, "command");
+    assert.equal(other.enclosingName, "helper");
+    const inner = facts.calls.filter((c) => c.calleeText === "helper");
+    assert.ok(inner.length >= 2, "helper call at top level and inside $(...)");
+    assert.equal(callByCallee(facts, "source"), undefined);
+  });
+});
+
+describe("json and yaml structural facts", () => {
+  test("json: no imports/declarations/calls; top-level keys with value kinds and ranges", async () => {
+    const facts = await factsFor("data.json", `{"name": "x", "nested": {"a": 1}, "arr": [1,2], "n": 3}\n`);
+    assert.equal(facts.parseStatus, "ok");
+    assert.deepEqual(facts.statements, []);
+    assert.deepEqual(facts.declarations, []);
+    assert.deepEqual(facts.calls, []);
+    assert.deepEqual(
+      facts.topLevelKeys.map((k) => [k.name, k.valueKind]),
+      [
+        ["name", "string"],
+        ["nested", "object"],
+        ["arr", "array"],
+        ["n", "number"],
+      ],
+    );
+    const first = facts.topLevelKeys[0] as NonNullable<(typeof facts.topLevelKeys)[number]>;
+    assert.equal(first.range.startLine, 1);
+    assert.equal(first.range.startColumnUtf16, 1);
+  });
+
+  test("json top-level array parses ok with no top-level keys", async () => {
+    const facts = await factsFor("arr.json", `[1, {"a": 2}]\n`);
+    assert.equal(facts.parseStatus, "ok");
+    assert.deepEqual(facts.topLevelKeys, []);
+  });
+
+  test("yaml: block mapping top-level keys; sequence document has none", async () => {
+    const facts = await factsFor("data.yaml", `name: x\nnested:\n  a: 1\nlist:\n  - one\n  - two\n`);
+    assert.equal(facts.parseStatus, "ok");
+    assert.deepEqual(
+      facts.topLevelKeys.map((k) => k.name),
+      ["name", "nested", "list"],
+    );
+    assert.equal(facts.topLevelKeys[1]?.valueKind, "object");
+    assert.equal(facts.topLevelKeys[2]?.valueKind, "array");
+    assert.deepEqual(facts.statements, []);
+
+    const seq = await factsFor("seq.yaml", `- a\n- b\n`);
+    assert.equal(seq.parseStatus, "ok");
+    assert.deepEqual(seq.topLevelKeys, []);
+  });
+});
+
+describe("ranges: unicode and CRLF", () => {
+  test("emoji/CJK comment before a rust use keeps utf16/byte/line exact", async () => {
+    const source = `// 😀😀 漢字\nuse std::io::Read;\nfn f() { helper(); }\n`;
+    const facts = await factsFor("uni.rs", source);
+    assert.equal(facts.parseStatus, "ok");
+    const stmt = facts.statements[0] as NonNullable<(typeof facts.statements)[number]>;
+    assert.equal(stmt.range.startLine, 2);
+    assert.equal(source.slice(stmt.range.startUtf16, stmt.range.endUtf16), stmt.text);
+    assert.equal(stmt.range.startByte, Buffer.byteLength(source.slice(0, stmt.range.startUtf16), "utf8"));
+    assert.ok(stmt.range.startByte > stmt.range.startUtf16);
+    const call = callByCallee(facts, "helper");
+    assert.equal(call?.range.startLine, 3);
+  });
+
+  test("CRLF go import block: lines correct, specifier exact", async () => {
+    const source = `package p\r\nimport (\r\n\t"fmt"\r\n)\r\n`;
+    const facts = await factsFor("crlf.go", source);
+    assert.equal(facts.parseStatus, "ok");
+    const imp = facts.statements.find((s) => s.kind === "import");
+    assert.equal(imp?.specifier, "fmt");
+    assert.equal(imp?.range.startLine, 3);
+  });
+});
+
+describe("honest failures and limits", () => {
+  test("unsupported extension (incl JS/TS handled by syntax.ts)", async () => {
+    const facts = await factsFor("mod.ts", `import { a } from "./x";\n`);
+    assert.equal(facts.parseStatus, "unsupported-extension");
+    assert.equal(facts.grammar, null);
+    const php = await factsFor("mod.php", `<?php echo 1;\n`);
+    assert.equal(php.parseStatus, "unsupported-extension");
+  });
+
+  test("grammar unavailable via ensureLanguage false and via null loader", async () => {
+    const path = scratchFile("unavailable.py", `import os\n`);
+    const fake: MultilangAstBackend = {
+      parse: () => {
+        throw new Error("should not be called");
+      },
+      pattern: () => null,
+      ensureLanguage: async () => false,
+    };
+    const denied = await extractMultilangSyntaxFactsFromFile(path, { loadBackend: async () => fake });
+    assert.equal(denied.parseStatus, "grammar-unavailable");
+    assert.equal(denied.confidence, "none");
+    assert.deepEqual(denied.statements, []);
+
+    const missing = await extractMultilangSyntaxFactsFromFile(path, { loadBackend: async () => null });
+    assert.equal(missing.parseStatus, "grammar-unavailable");
+    assert.equal(missing.grammar, "python");
+  });
+
+  test("unknown grammar override -> grammar-unavailable with default loader", async () => {
+    const path = scratchFile("fake.py", `import os\n`);
+    const facts = await extractMultilangSyntaxFactsFromFile(path, { grammar: "NoSuchGrammar" });
+    assert.equal(facts.parseStatus, "grammar-unavailable");
+    assert.equal(facts.grammar, "NoSuchGrammar");
+  });
+
+  test("parser failure: backend throw and real ERROR node keep partial facts", async () => {
+    const path = scratchFile("throws.py", `import os\n`);
+    const fake: MultilangAstBackend = {
+      parse: () => {
+        throw new Error("boom from parser");
+      },
+      pattern: () => null,
+    };
+    const thrown = await extractMultilangSyntaxFactsFromFile(path, { loadBackend: async () => fake });
+    assert.equal(thrown.parseStatus, "parser-failure");
+    assert.ok(thrown.errors.some((e) => e.message.includes("boom from parser")));
+
+    const broken = await factsFor("broken.c", `#include <stdio.h>\nint broken( {}\n`);
+    assert.equal(broken.parseStatus, "parser-failure");
+    assert.ok(broken.errors.length > 0);
+    assert.equal(broken.statements.find((s) => s.kind === "include")?.specifier, "stdio.h");
+  });
+
+  test("over-cap source refused before parsing; read-failure labelled", async () => {
+    const path = scratchFile("big.py", `import os\n`);
+    let parses = 0;
+    const base = await loadDefaultMultilangBackend();
+    assert.ok(base, "optional @ast-grep/napi expected in this environment");
+    const wrapped: MultilangAstBackend = {
+      parse: (g, s) => {
+        parses += 1;
+        return base.parse(g, s);
+      },
+      pattern: (g, s) => base.pattern(g, s),
+      ...(base.ensureLanguage ? { ensureLanguage: base.ensureLanguage } : {}),
+    };
+    const tooLarge = await extractMultilangSyntaxFactsFromFile(path, {
+      loadBackend: async () => wrapped,
+      maxSourceBytes: 4,
+    });
+    assert.equal(tooLarge.parseStatus, "too-large");
+    assert.equal(parses, 0);
+
+    const missing = await extractMultilangSyntaxFactsFromFile(join(tmpdir(), "cie-multilang-no-such-file.py"));
+    assert.equal(missing.parseStatus, "read-failure");
+  });
+
+  test("missing file still reports grammar and source metrics are zeroed", async () => {
+    const facts = await extractMultilangSyntaxFactsFromFile("nope/missing.rs");
+    assert.equal(facts.grammar, "rust");
+    assert.equal(facts.source.byteLength, 0);
+  });
+});
+
+describe("backend sharing, determinism, no root retention", () => {
+  test("repeated parses re-parse and return deep-equal fresh facts, sorted by offset", async () => {
+    const source = `import os\ndef f():\n    return g(1)\n`;
+    const backend = await loadDefaultMultilangBackend();
+    assert.ok(backend, "optional @ast-grep/napi expected in this environment");
+    let parses = 0;
+    const wrapped: MultilangAstBackend = {
+      parse: (g, s) => {
+        parses += 1;
+        return backend.parse(g, s);
+      },
+      pattern: (g, s) => backend.pattern(g, s),
+      ...(backend.ensureLanguage ? { ensureLanguage: backend.ensureLanguage } : {}),
+    };
+    const a = extractMultilangSyntaxFactsFromSource(source, { path: "a.py", backend: wrapped });
+    const b = extractMultilangSyntaxFactsFromSource(source, { path: "a.py", backend: wrapped });
+    assert.equal(parses, 2);
+    assert.deepEqual(a, b);
+    assert.notEqual(a, b);
+    assert.notEqual(a.declarations, b.declarations);
+    for (const list of [a.statements, a.declarations, a.calls]) {
+      const starts = list.map((x) => x.range.startUtf16);
+      assert.deepEqual(starts, [...starts].sort((x, y) => x - y));
+    }
+  });
+
+  test("default multilang loader is cached once (no per-call reload)", async () => {
+    const first = await loadDefaultMultilangBackend();
+    const second = await loadDefaultMultilangBackend();
+    assert.ok(first);
+    assert.equal(first, second);
+  });
+
+  test("shared rewrite-ast loader also drives multilang extraction when supplied", async () => {
+    const { loadDefaultAstGrepBackend } = await import("../../../lib/pi/tools/rewrite-ast.ts");
+    const shared = (await loadDefaultAstGrepBackend()) as unknown as MultilangAstBackend | null;
+    assert.ok(shared, "optional @ast-grep/napi expected in this environment");
+    const facts = await extractMultilangSyntaxFactsFromFile(scratchFile("shared.py", `import os\ndef f():\n    return g(1)\n`), {
+      loadBackend: async () => shared,
+    });
+    assert.equal(facts.parseStatus, "ok");
+    assert.ok(callByCallee(facts, "g"));
+  });
+});
+
+describe("optional real fixture", () => {
+  test("serena python test_repo utils.py parses read-only when present", async () => {
+    const real = "/home/sv-home/dev/upstream/serena/test/resources/repos/python/test_repo/test_repo/utils.py";
+    if (!existsSync(real)) return;
+    const facts = await extractMultilangSyntaxFactsFromFile(real);
+    assert.equal(facts.grammar, "python");
+    assert.ok(["ok", "parser-failure"].includes(facts.parseStatus));
+    assert.ok(facts.declarations.length > 0 || facts.parseStatus === "parser-failure");
+    for (const list of [facts.statements, facts.declarations, facts.calls]) {
+      const starts = list.map((x) => x.range.startUtf16);
+      assert.deepEqual(starts, [...starts].sort((x, y) => x - y));
+    }
+  });
+});
