@@ -1,0 +1,274 @@
+/**
+ * CIE safe workspace snapshot loader (T6): real temp workspaces, containment,
+ * symlinks, caps, binary/oversize/unreadable skips, determinism, cancellation,
+ * and a real buildQueryWorkspace over the loaded snapshot.
+ */
+
+import assert from "node:assert/strict";
+import { chmodSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import {
+  loadWorkspaceSnapshot,
+  SNAPSHOT_DEFAULT_EXCLUDE_DIRS,
+} from "../../../lib/code-intelligence/snapshot.ts";
+import { buildQueryWorkspace, queryStatements } from "../../../lib/code-intelligence/query.ts";
+import { scopeFor, workspaceFor, makeTempTree, sha256Hex } from "../workspace/support.ts";
+import { loadDefaultAstGrepBackend } from "../../../lib/pi/tools/rewrite-ast.ts";
+import type { SyntaxAstBackend } from "../../../lib/code-intelligence/syntax.ts";
+
+let backendPromise: Promise<SyntaxAstBackend | null> | undefined;
+function sharedBackend(): Promise<SyntaxAstBackend | null> {
+  backendPromise ??= loadDefaultAstGrepBackend() as unknown as Promise<SyntaxAstBackend | null>;
+  return backendPromise;
+}
+
+describe("loadWorkspaceSnapshot: loading and determinism", () => {
+  test("loads nested JS/TS plus package.json/tsconfig, sorted, with hashes and stats", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("src/z-last.ts", "export const z = 1;\n");
+      tree.write("package.json", JSON.stringify({ name: "demo", exports: { ".": "./src/a.ts" } }));
+      tree.write("src/a.ts", `import { z } from "./z-last";\nexport const a = z;\n`);
+      tree.write("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true } }));
+      tree.write("src/nested/b.tsx", "export const B = () => null;\n");
+      tree.write("README.md", "# readme\n");
+
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      const snap = outcome.snapshot;
+      assert.deepEqual(
+        snap.entries.map((e) => e.path),
+        ["package.json", "src/a.ts", "src/nested/b.tsx", "src/z-last.ts", "tsconfig.json"],
+      );
+      assert.equal(snap.entries.find((e) => e.path === "src/a.ts")?.contentHash, sha256Hex(`import { z } from "./z-last";\nexport const a = z;\n`));
+      assert.equal(snap.files.get("package.json"), JSON.stringify({ name: "demo", exports: { ".": "./src/a.ts" } }));
+      assert.equal(snap.stats.files, 5);
+      assert.ok(snap.stats.bytes > 0);
+      assert.ok(snap.skipped.some((s) => s.path === "README.md" && s.reason === "unsupported-extension"));
+      assert.ok(snap.limits.some((l) => l.includes("snapshot-unsupported-files:1")));
+      assert.equal(snap.truncated, false);
+      assert.match(snap.revision, /^[0-9a-f]{64}$/);
+      // Deterministic: a second load yields the same revision and order.
+      const again = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.ok(again.status === "loaded");
+      assert.equal(again.snapshot.revision, snap.revision);
+      assert.deepEqual(again.snapshot.entries.map((e) => e.path), snap.entries.map((e) => e.path));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("skips default dirs, hidden dirs, and excluded patterns; include scopes sources but configs always load", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("src/keep.ts", "export const keep = 1;\n");
+      tree.write("src/skip-me.ts", "export const skipMe = 1;\n");
+      tree.write("test/keep.test.ts", "export const t = 1;\n");
+      tree.write("node_modules/pkg/index.js", "export const p = 1;\n");
+      tree.write(".git/inside.ts", "export const g = 1;\n");
+      tree.write("dist/out.js", "export const d = 1;\n");
+      tree.write(".hidden/secret.ts", "export const s = 1;\n");
+      tree.write("package.json", "{}\n");
+
+      const outcome = await loadWorkspaceSnapshot({
+        root: tree.root,
+        include: ["src/**"],
+        exclude: ["src/skip-me.ts"],
+      });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), ["package.json", "src/keep.ts"]);
+      const reasons = Object.fromEntries(outcome.snapshot.skipped.map((s) => [s.path, s.reason]));
+      assert.equal(reasons["node_modules"], "excluded-dir");
+      assert.equal(reasons[".git"], "excluded-dir");
+      assert.equal(reasons["dist"], "excluded-dir");
+      assert.equal(reasons[".hidden"], "hidden-dir");
+      assert.equal(reasons["src/skip-me.ts"], "excluded");
+      assert.equal(reasons["test/keep.test.ts"], "not-included");
+      assert.ok(SNAPSHOT_DEFAULT_EXCLUDE_DIRS.includes("node_modules"));
+
+      const hidden = await loadWorkspaceSnapshot({ root: tree.root, includeHidden: true });
+      assert.ok(hidden.status === "loaded");
+      assert.ok(hidden.snapshot.files.has(".hidden/secret.ts"));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("excludeDirs replaces the defaults when supplied", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("dist/out.js", "export const d = 1;\n");
+      tree.write("vendor/v.ts", "export const v = 1;\n");
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root, excludeDirs: ["vendor"] });
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), ["dist/out.js"]);
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("loadWorkspaceSnapshot: unsafe and imperfect content", () => {
+  test("binary, oversize and unreadable files are skipped with limits, never thrown", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("src/good.ts", "export const good = 1;\n");
+      writeFileSync(join(tree.root, "src/binary.ts"), Buffer.from([0x65, 0x00, 0x78]));
+      tree.write("src/big.ts", "export const big = \"" + "x".repeat(64) + "\";\n");
+      tree.write("src/unreadable.ts", "export const u = 1;\n");
+      chmodSync(join(tree.root, "src/unreadable.ts"), 0o000);
+
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root, maxFileBytes: 32 });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      const privileged = typeof process.getuid === "function" && process.getuid() === 0;
+      assert.deepEqual(
+        outcome.snapshot.entries.map((e) => e.path),
+        privileged ? ["src/good.ts", "src/unreadable.ts"] : ["src/good.ts"],
+      );
+      const byPath = Object.fromEntries(outcome.snapshot.skipped.map((s) => [s.path, s.reason]));
+      assert.equal(byPath["src/binary.ts"], "binary");
+      assert.equal(byPath["src/big.ts"], "oversize");
+      if (!privileged) assert.equal(byPath["src/unreadable.ts"], "unreadable");
+      assert.ok(outcome.snapshot.limits.some((l) => l.includes("snapshot-skipped-binary:src/binary.ts")));
+      assert.ok(outcome.snapshot.limits.some((l) => l.includes("snapshot-skipped-oversize:src/big.ts")));
+      assert.ok(outcome.snapshot.unresolved.some((u) => u.includes("src/binary.ts")));
+      chmodSync(join(tree.root, "src/unreadable.ts"), 0o644);
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  test("symlinked dirs and files are refused fail-closed (escape content never loads)", async () => {
+    const tree = makeTempTree();
+    const outside = makeTempTree();
+    try {
+      outside.write("secret.ts", "export const secret = 1;\n");
+      tree.write("src/real.ts", "export const real = 1;\n");
+      symlinkSync(join(outside.root, "secret.ts"), join(tree.root, "src/linked.ts"));
+      symlinkSync(outside.root, join(tree.root, "linked-dir"));
+      symlinkSync(join(tree.root, "src/real.ts"), join(tree.root, "src/inside-link.ts"));
+
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.ok(outcome.status === "loaded");
+      assert.deepEqual(outcome.snapshot.entries.map((e) => e.path), ["src/real.ts"]);
+      const reasons = Object.fromEntries(outcome.snapshot.skipped.map((s) => [s.path, s.reason]));
+      assert.equal(reasons["src/linked.ts"], "symlink");
+      assert.equal(reasons["linked-dir"], "symlink");
+      assert.equal(reasons["src/inside-link.ts"], "symlink");
+      assert.ok(outcome.snapshot.unresolved.some((u) => u.includes("linked-dir")));
+    } finally {
+      tree.cleanup();
+      outside.cleanup();
+    }
+  });
+
+  test("caps truncate deterministically with explicit limits", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("a.ts", "export const a = 1;\n");
+      tree.write("b.ts", "export const b = 2;\n");
+      tree.write("c.ts", "export const c = 3;\n");
+      const byFiles = await loadWorkspaceSnapshot({ root: tree.root, maxFiles: 2 });
+      assert.ok(byFiles.status === "loaded");
+      assert.deepEqual(byFiles.snapshot.entries.map((e) => e.path), ["a.ts", "b.ts"]);
+      assert.equal(byFiles.snapshot.truncated, true);
+      assert.ok(byFiles.snapshot.limits.some((l) => l.includes("snapshot-truncated:max-files:2")));
+
+      const byBytes = await loadWorkspaceSnapshot({ root: tree.root, maxBytes: 10 });
+      assert.ok(byBytes.status === "loaded");
+      assert.equal(byBytes.snapshot.truncated, true);
+      assert.deepEqual(byBytes.snapshot.entries, []);
+      assert.ok(byBytes.snapshot.limits.some((l) => l.includes("snapshot-truncated:max-bytes:10")));
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("loadWorkspaceSnapshot: root/scope authorization and cancellation", () => {
+  test("invalid root and scope denial are typed outcomes", async () => {
+    const tree = makeTempTree();
+    const other = makeTempTree();
+    try {
+      const missing = await loadWorkspaceSnapshot({ root: join(tree.root, "nope") });
+      assert.equal(missing.status, "invalid-root");
+
+      const fileRoot = tree.write("file.ts", "export const f = 1;\n");
+      const notDir = await loadWorkspaceSnapshot({ root: fileRoot });
+      assert.equal(notDir.status, "invalid-root");
+
+      const denied = await loadWorkspaceSnapshot({
+        root: tree.root,
+        workspace: workspaceFor(tree.root),
+        authorizedScope: scopeFor([other.root]),
+      });
+      assert.equal(denied.status, "denied");
+      assert.ok(denied.status === "denied" && denied.reason === "outside-scope");
+
+      const noScope = await loadWorkspaceSnapshot({
+        root: tree.root,
+        workspace: workspaceFor(tree.root),
+        authorizedScope: scopeFor([]),
+      });
+      assert.equal(noScope.status, "denied");
+      assert.ok(noScope.status === "denied" && noScope.reason === "unknown-scope");
+
+      const allowed = await loadWorkspaceSnapshot({
+        root: tree.root,
+        workspace: workspaceFor(tree.root),
+        authorizedScope: scopeFor([tree.root]),
+      });
+      assert.equal(allowed.status, "loaded");
+    } finally {
+      tree.cleanup();
+      other.cleanup();
+    }
+  });
+
+  test("pre-aborted signal cancels and a zero deadline times out, before any load", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("a.ts", "export const a = 1;\n");
+      const controller = new AbortController();
+      controller.abort();
+      const cancelled = await loadWorkspaceSnapshot({ root: tree.root, signal: controller.signal });
+      assert.deepEqual(cancelled, { status: "cancelled" });
+
+      const timedOut = await loadWorkspaceSnapshot({ root: tree.root, deadlineMs: 0 });
+      assert.deepEqual(timedOut, { status: "timeout", deadlineMs: 0 });
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
+describe("loadWorkspaceSnapshot: feeds the real CIE query layer", () => {
+  test("buildQueryWorkspace over the snapshot yields statement facts", async () => {
+    const backend = await sharedBackend();
+    assert.ok(backend, "optional @ast-grep/napi backend expected in this environment");
+    const tree = makeTempTree();
+    try {
+      tree.write("package.json", JSON.stringify({ name: "demo" }));
+      tree.write("src/display.ts", "export function stringify(value: unknown): string { return String(value); }\n");
+      tree.write("src/user.ts", `import { stringify as s } from "./display";\nexport const out = s({});\n`);
+
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.ok(outcome.status === "loaded");
+
+      const ws = await buildQueryWorkspace(outcome.snapshot.files, { backend: backend as SyntaxAstBackend });
+      const statements = queryStatements(ws, { name: "stringify" });
+      assert.equal(statements.coverage, "complete-within-scope");
+      assert.ok(statements.items.some((i) => i.file === "src/display.ts" && i.kind === "declaration"));
+      assert.ok(statements.items.some((i) => i.file === "src/user.ts" && i.kind === "import" && i.specifier === "./display"));
+      const facts = ws.factsByPath.get("src/user.ts");
+      assert.equal(facts?.statements[0]?.text.includes(`from "./display"`), true);
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
