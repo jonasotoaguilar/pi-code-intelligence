@@ -71,6 +71,20 @@ describe("DEFAULT_CONFIG", () => {
     assert.equal(disabled.sources["features.rewrite"], "global");
   });
 
+  it("keeps the structural provider at codegraph by default; cie is opt-in only", () => {
+    assert.equal(DEFAULT_CONFIG.providers.structural, "codegraph");
+    assert.equal(resolve().config.providers.structural, "codegraph");
+    assert.equal(resolve().sources["providers.structural"], "default");
+    for (const layer of ["global", "session"] as const) {
+      const resolved = resolve({ projectTrusted: true, [layer]: { providers: { structural: "cie" } } });
+      assert.equal(resolved.config.providers.structural, "cie", layer);
+      assert.equal(resolved.sources["providers.structural"], layer);
+      assert.deepEqual(resolved.diagnostics, [], layer);
+    }
+    const none = resolve({ projectTrusted: true, global: { providers: { structural: "none" } } });
+    assert.equal(none.config.providers.structural, "none");
+  });
+
   it("ships search on by default, with an explicit layer able to pin it off", () => {
     assert.equal(DEFAULT_CONFIG.features.search, true);
     assert.equal(resolve().sources["features.search"], "default");
@@ -238,6 +252,18 @@ describe("validateConfigLayer", () => {
   it("rejects non-object input", () => {
     for (const raw of [null, undefined, 3, "x", []]) {
       assert.equal(validateConfigLayer(raw).ok, false, String(raw));
+    }
+  });
+
+  it("accepts cie as a structural provider value and rejects other names", () => {
+    assert.equal(validateConfigLayer({ providers: { structural: "cie" } }).ok, true);
+    assert.equal(validateConfigLayer({ providers: { structural: "codegraph" } }).ok, true);
+    assert.equal(validateConfigLayer({ providers: { structural: "none" } }).ok, true);
+    for (const value of ["code-intelligence", "CIE", "auto", 1, null]) {
+      const result = validateConfigLayer({ providers: { structural: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.path === "providers.structural" && d.code === "invalid"), String(value));
     }
   });
 
@@ -463,6 +489,52 @@ describe("resolveConfig project layer safety", () => {
       widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
       ["features.search"],
     );
+  });
+
+  it("lets a project layer only tighten providers.structural to none, never select cie or switch providers", () => {
+    // Trusted or not, a project layer may not opt into cie: selecting a provider is user/global/session privilege.
+    const widen = resolve({ projectTrusted: true, project: { providers: { structural: "cie" } } });
+    assert.equal(widen.config.providers.structural, "codegraph");
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+      ["providers.structural"],
+    );
+
+    // Switching providers at all is not tightening, even away from cie back to codegraph.
+    const swap = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "cie" } },
+      project: { providers: { structural: "codegraph" } },
+    });
+    assert.equal(swap.config.providers.structural, "cie");
+    assert.deepEqual(
+      swap.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+      ["providers.structural"],
+    );
+
+    // Tightening to none is allowed, and repeating the effective value is a no-op, not a widening.
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "cie" } },
+      project: { providers: { structural: "none" } },
+    });
+    assert.equal(tighten.config.providers.structural, "none");
+    assert.equal(tighten.sources["providers.structural"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+
+    const repeat = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "cie" } },
+      project: { providers: { structural: "cie" } },
+    });
+    assert.equal(repeat.config.providers.structural, "cie");
+    assert.deepEqual(repeat.diagnostics, []);
+  });
+
+  it("ignores a cie selection from an untrusted project layer entirely", () => {
+    const result = resolve({ projectTrusted: false, project: { providers: { structural: "cie" } } });
+    assert.equal(result.config.providers.structural, "codegraph");
+    assert.ok(result.diagnostics.some((d) => d.layer === "project" && d.code === "untrusted"));
   });
 
   it("lets a project layer only tighten auto-test policy settings", () => {

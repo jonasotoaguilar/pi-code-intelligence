@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
-import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
+import { registerCodeIntelligence, structuralProviders } from "../../../lib/pi/index.ts";
+import { resolveConfig } from "../../../contracts/config.ts";
 import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
 import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-mcp-client.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
@@ -772,6 +773,45 @@ describe("extension wiring", () => {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
     }
+  });
+
+  test("structuralProviders selects cie/codegraph/none by config, spawning nothing", async () => {
+    const stateFor = (structural: "cie" | "codegraph" | "none") =>
+      ({
+        config: resolveConfig({ projectTrusted: true, global: { providers: { structural } } }).config,
+      }) as unknown as Parameters<typeof structuralProviders>[0];
+    const cie = structuralProviders(stateFor("cie"));
+    assert.ok(cie, "providers.structural=cie composes a provider");
+    // The CIE primary declares exactly its JS/TS languages before any probe or spawn;
+    // the CodeGraph provider declares none until a status probe observes an index.
+    assert.deepEqual([...cie.capabilities().languages].sort(), ["javascript", "typescript"]);
+    assert.equal(cie.capabilities().consistentSnapshot, false);
+    await cie.close();
+    const codegraph = structuralProviders(stateFor("codegraph"));
+    assert.ok(codegraph, "default codegraph composition unchanged");
+    assert.deepEqual([...codegraph.capabilities().languages], []);
+    await codegraph.close();
+    assert.equal(structuralProviders(stateFor("none")), undefined, "none composes no structural provider");
+  });
+
+  test("search with providers.structural=cie answers from the CIE provider without creating a .codegraph index", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+    await writeFile(
+      join(cwd, "src", "display.ts"),
+      "export function refreshSession(): string { return \"refreshed\"; }\n",
+      "utf8",
+    );
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(tool, "the search tool was registered");
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+    assert.match(resultText(outcome), /refreshSession/);
+    assert.match(resultText(outcome), /src\/display\.ts/);
+    assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE answer must not initialize a CodeGraph index");
   });
 
   test("an unknown host authorization denies the search backend call", async () => {

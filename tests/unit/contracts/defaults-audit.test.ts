@@ -63,7 +63,12 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
   "providers.structural": {
     value: "codegraph",
     status: "documented",
-    evidence: "ADR-0005 CLI transport; plan §12 structural provider, offline measurements only",
+    evidence:
+      "ADR-0005 CLI transport; plan §12 structural provider, offline measurements only. CIE T6 adds the " +
+      "opt-in `cie` value (first-party provider with CodeGraph injected as fallback) without changing this " +
+      "default; only a user/global/session layer may select it — a project layer may only tighten it to " +
+      "`none` (or repeat the effective value), and an untrusted project layer is ignored entirely",
+    readers: [{ path: "lib/pi/index.ts", symbol: "providers.structural" }],
   },
   "providers.textual": {
     value: "ripgrep",

@@ -27,7 +27,9 @@ const integration = Type.Object(
 );
 const providers = Type.Object(
   {
-    structural: Type.Union([Type.Literal("codegraph"), Type.Literal("none")]),
+    // `cie` is opt-in only (CIE T6): the first-party provider serves JS/TS with the official
+    // CodeGraph provider injected as fallback. The shipped default stays `codegraph`.
+    structural: Type.Union([Type.Literal("codegraph"), Type.Literal("cie"), Type.Literal("none")]),
     textual: Type.Union([Type.Literal("ripgrep"), Type.Literal("none")]),
   },
   strict,
@@ -234,6 +236,22 @@ const AUTOTEST_SCOPE_TIGHTNESS: Readonly<Record<string, number>> = {
   direct: 3,
 };
 
+/**
+ * Project layers may only tighten `providers.structural` to `none` (or repeat the value already
+ * in effect): selecting `cie`, or switching providers at all, is a user/global/session choice,
+ * never something a repository config can turn on. Repeating the effective value changes nothing.
+ */
+function projectStructuralIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
+  if (path !== "providers.structural") return undefined;
+  if (value === "none" || value === current.providers.structural) return undefined;
+  return {
+    path,
+    code: "protected",
+    message:
+      'Project configuration may only tighten providers.structural to "none"; selecting a structural provider (including "cie") is a user/global/session choice.',
+  };
+}
+
 /** Project layers may tighten auto-test policy (less execution/guidance), never widen it. */
 function projectAutotestIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
   const protectedIssue = (message: string): ConfigIssue => ({ path, code: "protected", message });
@@ -439,6 +457,10 @@ export function resolveConfig(input: ResolveInput): ResolvedConfig {
         report([{ path, code: "protected", message: `Project configuration cannot change ${path}.` }]);
       } else if (name === "project" && PROJECT_TIGHTEN_ONLY_PATHS.includes(path) && value !== false) {
         report([{ path, code: "protected", message: `Project configuration may only turn ${path} off.` }]);
+      } else if (name === "project" && path === "providers.structural") {
+        const issue = projectStructuralIssue(path, value, config);
+        if (issue !== undefined) report([issue]);
+        else accepted.push(entry);
       } else if (name === "project" && path.startsWith("autotest.")) {
         const issue = projectAutotestIssue(path, value, config);
         if (issue !== undefined) report([issue]);

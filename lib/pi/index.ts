@@ -5,6 +5,7 @@ import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contrac
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext, WorkspaceIdentity } from "../../contracts/workspace.ts";
 import { createCodegraphProvider, type CodegraphLeaseOptions } from "../providers/codegraph.ts";
+import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
 import {
   CodegraphKeeperRegistry,
   evaluateCodegraphKeeperGate,
@@ -362,15 +363,12 @@ function leaseOptions(state: SessionState): CodegraphLeaseOptions | undefined {
  * the workspace lease, so a second owner is refused through the reportable outcome instead of
  * writing concurrently.
  */
-function structuralProviders(
+function codegraphStructuralProvider(
   state: SessionState,
   allowLazyIndex = true,
   syncBeforeQuery?: boolean,
   keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
-): StructuralProvider | undefined {
-  if (state.config.providers.structural !== "codegraph") {
-    return undefined;
-  }
+): StructuralProvider {
   const lease = leaseOptions(state);
   const keeper = keeperFor(state, keeperOptions);
   return createCodegraphProvider({
@@ -388,6 +386,39 @@ function structuralProviders(
     queryTimeoutMs: 10_000,
     ...(lease === undefined ? {} : { lease }),
   });
+}
+
+/**
+ * The structural provider this session composes, by `providers.structural`:
+ * - `codegraph` (the shipped default): the official CodeGraph provider, configured above.
+ * - `cie` (opt-in only, CIE T6): the first-party CIE provider serves JS/TS from a lazily loaded,
+ *   in-memory workspace snapshot (its own cache, rebuilt by `synchronize`; no index write and no
+ *   process spawn), with the official CodeGraph provider injected as fallback under exactly the
+ *   same lazy/cache/lease/timeout options as the `codegraph` branch. The CIE provider consults
+ *   that fallback once, only on its terminal outcomes (`unsupported`/`denied`/`backend-failure`
+ *   on a query; `unavailable`/`missing`/`failed` on open) — its `ok`/`no-matches`/`partial`
+ *   answers never delegate, so a CIE-configured session does not initialize or mutate a
+ *   `.codegraph` index beyond what the fallback path itself already did.
+ * - `none`: no structural provider, exactly as before.
+ *
+ * Exported for composition tests; the session state is the only input (keeper spawning stays lazy).
+ */
+export function structuralProviders(
+  state: SessionState,
+  allowLazyIndex = true,
+  syncBeforeQuery?: boolean,
+  keeperOptions: { spawner?: CodegraphProxySpawner; binary?: string } = {},
+): StructuralProvider | undefined {
+  const structural = state.config.providers.structural;
+  if (structural === "none") {
+    return undefined;
+  }
+  if (structural === "cie") {
+    return createCodeIntelligenceProvider({
+      fallback: codegraphStructuralProvider(state, allowLazyIndex, syncBeforeQuery, keeperOptions),
+    });
+  }
+  return codegraphStructuralProvider(state, allowLazyIndex, syncBeforeQuery, keeperOptions);
 }
 
 /** This session's keeper registry, created once per session state; spawning happens on touch. */

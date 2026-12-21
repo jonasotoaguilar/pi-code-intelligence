@@ -12,6 +12,7 @@ import {
   SearchInputSchema,
   createSearchTool,
   registerSearchTool,
+  structuralUnavailable,
   type SearchToolDeps,
 } from "../../../../lib/pi/tools/search.ts";
 import {
@@ -1585,5 +1586,33 @@ describe("search granularity options (T1 S1-S4)", () => {
     const omitted = await tool.execute("v-walk-4", { query: "*.ts", scope: "packages/core" }, undefined, undefined, toolContext(fixture.root));
     assert.match(textOf(omitted), /^\[entry\]\.ts$/m, "omitted options keep the shipped scoped host baseline");
     assert.match(textOf(omitted), /^z\.ts$/m);
+  });
+
+  test("structuralUnavailable is role-based: a cie-named answered report is available, an unsupported one is not", () => {
+    // Retrieval still reports the structural role under the historical `codegraph` name;
+    // CIE answers arrive under that same role report, so availability must key on role+status.
+    const resultWith = (status: string): ExploreResult =>
+      ({
+        outcome: "found",
+        query: "refreshSession",
+        intent: { shape: "definition", mode: "structural" },
+        groups: [],
+        coverage: {
+          completeness: "complete-within-scope",
+          unresolved: [],
+          limits: [],
+          providers: [{ name: "code-intelligence", role: "structural", status }],
+          estimatedTokens: 0,
+          truncated: false,
+          deadlineMs: 1_000,
+        },
+        truncated: false,
+        estimatedTokens: 0,
+      }) as ExploreResult;
+    assert.equal(structuralUnavailable(resultWith("answered")), false);
+    assert.equal(structuralUnavailable(resultWith("no-matches")), false);
+    assert.equal(structuralUnavailable(resultWith("unsupported")), true);
+    assert.equal(structuralUnavailable(resultWith("unavailable")), true);
+    assert.equal(structuralUnavailable(resultWith("failed")), true);
   });
 });
