@@ -828,6 +828,49 @@ describe("extension wiring", () => {
     }
   });
 
+  test("search with providers.structural=cie stays complete-within-scope despite unsupported-file noise in the workspace", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-complete-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "README.md"), "# demo\n", "utf8");
+      await writeFile(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }), "utf8");
+      await writeFile(
+        join(cwd, "src", "display.ts"),
+        "export function refreshSession(): string { return \"refreshed\"; }\n",
+        "utf8",
+      );
+      await writeFile(
+        join(cwd, "src", "user.ts"),
+        'import { refreshSession } from "./display.ts";\nexport function useIt(): string { return refreshSession(); }\n',
+        "utf8",
+      );
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-complete", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      const text = resultText(outcome);
+      assert.match(text, /refreshSession/);
+      assert.match(text, /Coverage: complete-within-scope/, text);
+      assert.doesNotMatch(text, /Limitations:/, text);
+      assert.doesNotMatch(text, /index-degraded/, text);
+      const callers = await tool.execute("call-complete-2", { query: "who calls refreshSession?" }, undefined, undefined, ctx);
+      assert.match(resultText(callers), /Coverage: complete-within-scope/, resultText(callers));
+      assert.equal(await exists(join(cwd, ".codegraph")), false);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
   test("cie composition injects a lazy session-scoped index manager reused across providers, shared across workspaces, and closed with the provider", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-manager-"));
     roots.push(root);

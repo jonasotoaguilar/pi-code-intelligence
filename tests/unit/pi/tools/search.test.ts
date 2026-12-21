@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -1614,5 +1614,147 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.equal(structuralUnavailable(resultWith("unsupported")), true);
     assert.equal(structuralUnavailable(resultWith("unavailable")), true);
     assert.equal(structuralUnavailable(resultWith("failed")), true);
+  });
+});
+
+describe("search with the real CIE provider (providers.structural=cie composition)", () => {
+  async function cieTool(): Promise<{ tool: Registered; root: string; cleanup: () => Promise<void> }> {
+    const root = await mkdtemp(join(tmpdir(), "search-cie-e2e-"));
+    const write = async (rel: string, content: string): Promise<void> => {
+      const target = join(root, rel);
+      await mkdir(join(target, ".."), { recursive: true });
+      await writeFile(target, content, "utf8");
+    };
+    await write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    await write("README.md", "# demo needle-text-here\n");
+    await write("docs/notes.txt", "needle-text-here in notes\n");
+    await write("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true } }));
+    await write("src/stringify.ts", [
+      "export interface StringifyOptions { pretty?: boolean }",
+      "export function stringify(value: unknown, options?: StringifyOptions): string {",
+      "  return JSON.stringify(value);",
+      "}",
+      "export function encodePayload(value: unknown): string {",
+      "  return stringify(value);",
+      "}",
+      "",
+    ].join("\n"));
+    await write("src/barrel.ts", 'export { stringify } from "./stringify.ts";\n');
+    await write("src/consumer.ts", 'import { stringify } from "./barrel.ts";\nexport function useBarrel(): string { return stringify({}); }\n');
+    await write("src/alias.ts", 'import { stringify as stringifyValue } from "./stringify.ts";\nexport function useAlias(): string { return stringifyValue({}); }\n');
+    await write("src/importonly.ts", 'import { stringify } from "./stringify.ts";\nexport const stringifyRef = stringify;\n');
+    await write("src/decoy.ts", "export function decoy(): string { return JSON.stringify({}); }\n");
+    await write("src/hono.ts", "export function createHonoApp() { return { get(path: string) { return path; } }; }\nexport const app = createHonoApp();\n");
+    await write("src/nest.ts", "export class ExecutionContextHost {\n  getHandler(): string { return \"h\"; }\n}\nexport function createHost(): ExecutionContextHost { return new ExecutionContextHost(); }\n");
+    await write("tests/stringify.test.ts", 'import { stringify } from "../src/barrel.ts";\nexport function testStringify(): string { return stringify({}); }\n');
+    await write("src/payload.py", "def build_payload(item: object) -> str:\n    return str(item)\n");
+    await write("src/dynamic.ts", 'export async function loadIt(): Promise<unknown> { return import("./decoy.ts"); }\n');
+    const { createCodeIntelligenceProvider } = await import("../../../../lib/providers/code-intelligence.ts");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const structural = createCodeIntelligenceProvider({});
+    const textual = createRipgrepProvider() as never;
+    const cieDeps: SearchToolDeps = {
+      providers: () => ({ structural, textual }),
+      resolveWorkspace: async (cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: sha256(`workspace:${cwd}`), root: cwd },
+      }),
+      allowedTools: () => ["read", "grep", "search"],
+      defaults: () => ({ role: "worker", modelProfile: "universal" }),
+      now: () => 0,
+    };
+    const tool = createSearchTool(cieDeps) as unknown as Registered;
+    return {
+      tool,
+      root,
+      cleanup: async () => { await structural.close(); await rm(root, { recursive: true, force: true }); },
+    };
+  }
+
+  async function run(tool: Registered, root: string, label: string, params: Record<string, unknown>): Promise<string> {
+    const outcome = await tool.execute(`cie-${label}`, params, undefined, undefined, toolContext(root));
+    assert.equal(outcome["isError"], undefined, textOf(outcome).slice(0, 600));
+    return textOf(outcome);
+  }
+
+  test("definition/callers/importers/tests/impact answer complete-within-scope with no Limitations noise", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const definition = await run(tool, root, "def", { query: "stringify" });
+      assert.match(definition, /src\/stringify\.ts/, definition);
+      assert.match(definition, /Coverage: complete-within-scope/, definition);
+      assert.doesNotMatch(definition, /Limitations:/, definition);
+      assert.ok(Buffer.byteLength(definition, "utf8") <= 2000, `definition bytes ${Buffer.byteLength(definition, "utf8")}`);
+
+      const callers = await run(tool, root, "callers", { query: "who calls stringify?" });
+      assert.match(callers, /Caller: src\/alias\.ts/, callers);
+      assert.match(callers, /Caller: src\/consumer\.ts/, callers);
+      assert.doesNotMatch(callers, /Caller: [^\n]*decoy/, callers);
+      assert.match(callers, /Coverage: complete-within-scope/, callers);
+      assert.doesNotMatch(callers, /Limitations:/, callers);
+
+      const importers = await run(tool, root, "importers", { query: "importers of stringify" });
+      assert.match(importers, /src\/importonly\.ts/, importers);
+      assert.match(importers, /Coverage: complete-within-scope/, importers);
+
+      const tests = await run(tool, root, "tests", { query: "which tests cover stringify?" });
+      assert.match(tests, /Test candidate: tests\/stringify\.test\.ts/, tests);
+      assert.match(tests, /Coverage: complete-within-scope/, tests);
+
+      const impact = await run(tool, root, "impact", { query: "what breaks if I change stringify?" });
+      assert.match(impact, /Caller:/, impact);
+      assert.match(impact, /Test candidate:/, impact);
+      assert.match(impact, /Coverage: complete-within-scope/, impact);
+      assert.doesNotMatch(impact, /Limitations:/, impact);
+
+      const combined = await run(tool, root, "combined", { query: "who calls stringify and which tests cover stringify?" });
+      assert.match(combined, /Test candidate:/, combined);
+      assert.match(combined, /Caller:/, combined);
+      assert.match(combined, /Coverage: complete-within-scope/, combined);
+
+      for (const symbol of ["createHonoApp", "ExecutionContextHost"]) {
+        const found = await run(tool, root, symbol, { query: symbol });
+        assert.match(found, new RegExp(symbol), found);
+        assert.match(found, /Coverage: complete-within-scope/, found);
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("flow stays honestly partial (syntactic callees) while showing the dependency edge", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const flow = await run(tool, root, "flow", { query: "how does encodePayload reach stringify?" });
+      assert.match(flow, /encodePayload/, flow);
+      assert.match(flow, /Dependency:/, flow);
+      assert.match(flow, /Coverage: partial/, flow);
+      assert.match(flow, /callees: syntactic/, flow);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("plain text/path queries are not intercepted by CIE; multilang relationships stay labelled unsupported", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const text = await run(tool, root, "text", { query: '"needle-text-here"' });
+      assert.match(text, /^\[search: mode=text\b/m, text);
+      assert.match(text, /README\.md/, text);
+      assert.doesNotMatch(text, /^Coverage:/m, text);
+
+      const path = await run(tool, root, "path", { query: "src/**/*.ts" });
+      assert.match(path, /^\[search: mode=path\b/m, path);
+      assert.match(path, /src\/stringify\.ts/, path);
+
+      const pyDef = await run(tool, root, "pydef", { query: "build_payload" });
+      assert.match(pyDef, /src\/payload\.py/, pyDef);
+      const pyCallers = await run(tool, root, "pyrel", { query: "who calls build_payload?" });
+      assert.match(pyCallers, /build_payload/, pyCallers);
+      assert.match(pyCallers, /structural-relations:unsupported/, pyCallers);
+      assert.match(pyCallers, /Coverage: partial/, pyCallers);
+    } finally {
+      await cleanup();
+    }
   });
 });

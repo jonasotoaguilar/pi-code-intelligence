@@ -769,3 +769,61 @@ describe("createCodeIntelligenceProvider: multi-language search", () => {
     }
   });
 });
+
+describe("createCodeIntelligenceProvider: informational limits stay out of honest coverage", () => {
+  test("unsupported/excluded snapshot noise, tsconfig slice note and an unrelated dynamic import do not degrade search/callers", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write("README.md", "# demo\n");
+      tree.write("docs/notes.txt", "plain notes\n");
+      tree.write("node_modules/pkg/index.ts", "export const ignoredPkg = 1;\n");
+      tree.write("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true } }));
+      tree.write("src/lazy.ts", 'export async function lazyHost(): Promise<unknown> { return import("./host.ts"); }\n');
+      const ctx = contextFor(tree.root);
+      const opened = await provider.open(ctx);
+      assert.equal(opened.status, "ready", JSON.stringify(opened));
+
+      const found = await provider.search(ctx, { term: "stringify" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      const foundValue = valued(found).value as { completeness: string; limits: readonly string[] };
+      assert.equal(foundValue.completeness, "complete-within-scope");
+      assert.deepEqual(foundValue.limits, [], "informational slice/snapshot notes must not ride on a complete result");
+
+      const callers = await provider.relationships(ctx, { direction: "callers", symbol: "stringify", limit: 50 });
+      assert.equal(callers.status, "ok", JSON.stringify(callers));
+      const callerValue = valued(callers).value as { completeness: string; limits: readonly string[] };
+      assert.equal(callerValue.completeness, "complete-within-scope");
+      assert.deepEqual(callerValue.limits, []);
+
+      const none = await provider.search(ctx, { term: "noSuchSymbolAnywhere" });
+      assert.equal(none.status, "no-matches");
+      assert.equal((valued(none).value as { completeness: string }).completeness, "complete-within-scope");
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("a dynamic import that targets the queried file is a real caller gap (partial, named)", async () => {
+    const tree = fixture();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write("src/lazy.ts", 'export async function lazyDisplay(): Promise<unknown> { return import("./display.ts"); }\n');
+      const ctx = contextFor(tree.root);
+      const callers = await provider.relationships(ctx, { direction: "callers", symbol: "stringify", limit: 50 });
+      assert.equal(callers.status, "partial", JSON.stringify(callers));
+      const value = valued(callers).value as { limits: readonly string[] };
+      assert.ok(
+        value.limits.some((l) => l.includes("dynamic import() call facts present")),
+        `targeted dynamic import must be reported, got ${JSON.stringify(value.limits)}`,
+      );
+      // The declaration itself is unaffected by dynamic imports: definition search stays complete.
+      const found = await provider.search(ctx, { term: "stringify" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+});

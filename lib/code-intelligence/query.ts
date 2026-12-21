@@ -59,6 +59,9 @@ export const QUERY_MAX_LIMIT = 1000;
 export const QUERY_DEFAULT_LIMIT = 100;
 /** Cap on scoped unresolved entries echoed per result (totals stay exact). */
 export const QUERY_MAX_UNRESOLVED = 1000;
+/** Note emitted when dynamic `import()` call facts are present in scope (they are not resolved here). */
+export const DYNAMIC_IMPORT_PRESENT_LIMIT =
+  "dynamic import() call facts present in scope; they are not resolved in this slice";
 
 export type CieCoverage = "complete-within-scope" | "partial" | "unknown";
 export type TypeOnlyMode = "include" | "exclude" | "only";
@@ -448,7 +451,7 @@ function buildMeta(input: CoverageInput, extraLimits: readonly string[] = []): E
   } else {
     coverage = "complete-within-scope";
   }
-  if (dynamicImport) notes.push("dynamic import() call facts present in scope; they are not resolved in this slice");
+  if (dynamicImport) notes.push(DYNAMIC_IMPORT_PRESENT_LIMIT);
   if (snapshotInvalid) {
     notes.push(`snapshot contains ${ws.graph.invalidPaths.length} invalid path(s); their evidence is unavailable`);
   }

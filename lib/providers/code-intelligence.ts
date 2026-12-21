@@ -9,9 +9,21 @@
  *
  * Honesty rules mirrored from the existing structural provider: every returned ref is
  * verified against current bytes (`readSourceRange` with the snapshot's
- * content hash), snapshot incompleteness (limits/truncation/skips) downgrades
- * `ready` to `degraded` and `ok` to `partial`, `impact`/`callees` never claim
- * completeness, and ordinary failures are typed outcomes, never throws.
+ * content hash), real snapshot incompleteness (truncation/skips of supported
+ * files, parse gaps) downgrades `ready` to `degraded` and `ok` to `partial`,
+ * `impact`/`callees` never claim completeness, and ordinary failures are
+ * typed outcomes, never throws. Purely informational notes never force that
+ * downgrade on their own: snapshot counts of unsupported files and
+ * policy-excluded directories (the textual provider's territory, not a CIE
+ * gap), the resolver's unconditional slice limits (dynamic `import()`,
+ * tsconfig `extends`), and the textual class-name recovery note. They ride
+ * along in `limits` only when the outcome is partial/unknown for a real
+ * reason; a `complete-within-scope` result carries no such noise, so
+ * retrieval (which recomputes completeness from `limits`) and the strict
+ * rule's no-Limitations trust condition can both see the honest complete.
+ * A dynamic `import()` only counts as a caller/importer gap when its literal
+ * specifier actually resolves to the queried target file; unresolved entries
+ * only count when they name the queried binding (or live in its file).
  *
  * Multi-language syntax tier: files the snapshot loads under the 12
  * `syntax-multilang.ts` grammars (python/rust/go/java/c/cpp/csharp/ruby/lua/
@@ -64,13 +76,16 @@ import {
   type WorkspaceSnapshot,
 } from "../code-intelligence/snapshot.ts";
 import {
+  DYNAMIC_IMPORT_PRESENT_LIMIT,
   buildQueryWorkspace,
   queryCallers,
   queryImpact,
   queryImporters,
   queryStatements,
   type CieQueryWorkspace,
+  type QueryUnresolvedEvidence,
 } from "../code-intelligence/query.ts";
+import { RESOLVER_DYNAMIC_IMPORT_LIMIT, RESOLVER_TSCONFIG_LIMIT } from "../code-intelligence/resolver.ts";
 import { syntaxGrammarForPath } from "../code-intelligence/syntax.ts";
 import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } from "../code-intelligence/syntax.ts";
 import {
@@ -154,6 +169,54 @@ type EnsureResult =
 
 function dedupe(values: readonly string[]): readonly string[] {
   return [...new Set(values)];
+}
+
+const INFORMATIONAL_SNAPSHOT_LIMIT_PREFIXES = ["snapshot-unsupported-files:", "snapshot-excluded-dirs:"] as const;
+const TEXTUAL_NAME_RECOVERY_PREFIX = "some exported class/function names are recovered textually";
+
+/**
+ * Informational limits: true statements about the slice/config that do not
+ * hide evidence for the queried binding. They never force `partial`/`degraded`
+ * on their own (see the header classification note).
+ */
+function isInformationalLimit(limit: string): boolean {
+  return (
+    limit === RESOLVER_DYNAMIC_IMPORT_LIMIT ||
+    limit === RESOLVER_TSCONFIG_LIMIT ||
+    limit === DYNAMIC_IMPORT_PRESENT_LIMIT ||
+    limit.startsWith(TEXTUAL_NAME_RECOVERY_PREFIX) ||
+    INFORMATIONAL_SNAPSHOT_LIMIT_PREFIXES.some((prefix) => limit.startsWith(prefix))
+  );
+}
+
+function partitionLimits(limits: readonly string[]): { readonly real: string[]; readonly informational: string[] } {
+  const real: string[] = [];
+  const informational: string[] = [];
+  for (const limit of limits) {
+    (isInformationalLimit(limit) ? informational : real).push(limit);
+  }
+  return { real, informational };
+}
+
+/** Unresolved entries that name the queried binding (or sit in its file) — the only ones that can hide evidence for it. */
+function relevantUnresolved(
+  entries: readonly QueryUnresolvedEvidence[],
+  symbol: string,
+  targetFiles: readonly string[],
+): QueryUnresolvedEvidence[] {
+  const targets = new Set(targetFiles);
+  return entries.filter((entry) => {
+    if (entry.sourceName === symbol || entry.localName === symbol || entry.exportedName === symbol) return true;
+    if (targets.has(entry.file)) return true;
+    if (entry.specifier !== null) {
+      const spec = entry.specifier;
+      for (const target of targetFiles) {
+        const stem = target.replace(/\.[^/]+$/, "");
+        if (spec === target || spec.endsWith(stem) || stem.endsWith(spec.replace(/^\.\//, ""))) return true;
+      }
+    }
+    return false;
+  });
 }
 
 function firstLine(text: string): string {
@@ -240,12 +303,26 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   function snapshotDegraded(entry: CachedWorkspace): boolean {
     return (
       entry.snapshot.truncated ||
-      entry.snapshot.limits.length > 0 ||
+      entry.snapshot.limits.some((limit) => !isInformationalLimit(limit)) ||
       entry.snapshot.unresolved.length > 0 ||
       entry.ws.limits.length > 0 ||
       entry.multilangGaps.length > 0 ||
       parseErrorsOf(entry) > 0
     );
+  }
+
+  /** True when a literal dynamic `import(specifier)` in any fact file resolves to `targetFile`. */
+  function dynamicImportTargets(entry: CachedWorkspace, targetFile: string): boolean {
+    for (const [file, facts] of entry.ws.factsByPath) {
+      for (const call of facts.calls) {
+        if (call.calleeBaseName !== "import" || call.calleeText !== "import") continue;
+        const literal = /(["'])([^"']*)\1/.exec(call.text);
+        if (literal === null) continue;
+        const resolution = entry.ws.graph.resolveModule(file, literal[2] as string);
+        if (resolution.targetFile === targetFile) return true;
+      }
+    }
+    return false;
   }
 
   function buildIndexStatus(ctx: RequestContext, entry: CachedWorkspace): IndexStatus {
@@ -578,13 +655,18 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   }
 
   function toEvidenceOutcome(parts: OutcomeParts): EvidenceOutcome {
-    const limits = dedupe([...parts.gaps, ...(parts.informationalLimits ?? [])]);
     const unresolved = dedupe(parts.unresolved);
     const completeness =
       parts.completeness ??
       (parts.gaps.length === 0 && unresolved.length === 0 && parts.stale.length === 0 && parts.forcePartial !== true
         ? "complete-within-scope"
         : "partial");
+    // Informational notes ride along only on partial/unknown outcomes; a
+    // complete result must not carry limits, or retrieval recomputes it partial.
+    const limits = dedupe([
+      ...parts.gaps,
+      ...(completeness === "complete-within-scope" ? [] : (parts.informationalLimits ?? [])),
+    ]);
     const value: EvidenceResult<Evidence> = {
       items: parts.items,
       completeness,
@@ -599,10 +681,16 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     return { status: "ok", value };
   }
 
-  function snapshotGaps(entry: CachedWorkspace): { readonly gaps: readonly string[]; readonly unresolved: readonly string[] } {
+  function snapshotGaps(entry: CachedWorkspace): {
+    readonly gaps: readonly string[];
+    readonly unresolved: readonly string[];
+    readonly informational: readonly string[];
+  } {
+    const partitioned = partitionLimits(entry.snapshot.limits);
     return {
-      gaps: dedupe([...entry.snapshot.limits, ...entry.ws.limits, ...entry.multilangGaps]),
+      gaps: dedupe([...partitioned.real, ...entry.ws.limits, ...entry.multilangGaps]),
       unresolved: [...entry.snapshot.unresolved],
+      informational: partitioned.informational,
     };
   }
 
@@ -706,11 +794,17 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const res = queryStatements(entry.ws, { name: query.term, includeDeclarations: true, limit: 1000 });
     const snap = snapshotGaps(entry);
     const metaComplete = res.coverage === "complete-within-scope";
-    const gaps: string[] = [...snap.gaps, ...(metaComplete ? [] : res.limits)];
-    const informationalLimits: string[] = metaComplete ? [...res.limits] : [];
+    // Dynamic-import presence never hides a declaration/statement, so for
+    // search it is informational along with the unconditional slice notes;
+    // only scoped unresolved entries naming this term are real gaps.
+    const partitioned = partitionLimits(res.limits);
+    const gaps: string[] = [...snap.gaps, ...(metaComplete ? [] : partitioned.real)];
+    const informationalLimits: string[] = [...snap.informational, ...partitioned.informational];
     const unresolved: string[] = [
       ...snap.unresolved,
-      ...res.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`),
+      ...(metaComplete
+        ? []
+        : relevantUnresolved(res.unresolved, query.term, []).map((u) => `${u.file}: ${u.status}: ${u.reason}`)),
     ];
 
     // Merge JS/TS statement/declaration items with multi-language facts into
@@ -868,7 +962,31 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const stale: StaleLocation[] = [];
     const items: Evidence[] = [];
     const represented = new Set<string>();
-    const informationalLimits: string[] = [];
+    const informationalLimits: string[] = [...snap.informational];
+    // Classify one query layer result for this candidate: slice/dynamic notes
+    // are informational unless a literal dynamic import targets this file;
+    // unresolved entries only count when they name this binding.
+    const classify = (
+      result: { readonly coverage: string; readonly limits: readonly string[]; readonly unresolved: readonly QueryUnresolvedEvidence[] },
+      candidate: TargetCandidate,
+    ): void => {
+      const partitioned = partitionLimits(result.limits);
+      informationalLimits.push(...partitioned.informational);
+      if (result.coverage !== "complete-within-scope") gaps.push(...partitioned.real);
+      if (
+        result.limits.includes(DYNAMIC_IMPORT_PRESENT_LIMIT) &&
+        dynamicImportTargets(entry, candidate.file)
+      ) {
+        gaps.push(DYNAMIC_IMPORT_PRESENT_LIMIT);
+      }
+      if (result.coverage !== "complete-within-scope") {
+        unresolved.push(
+          ...relevantUnresolved(result.unresolved, candidate.exportedName, [candidate.file]).map(
+            (u) => `${u.file}: ${u.status}: ${u.reason}`,
+          ),
+        );
+      }
+    };
 
     const candidates = targetCandidates(entry, query.symbol);
     if (candidates.length === 0) {
@@ -882,7 +1000,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
-      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
     }
     const ambiguous = candidates.length > 1;
 
@@ -890,9 +1008,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       for (const candidate of candidates) {
         if (items.length >= limit) break;
         const callers = queryCallers(entry.ws, { targetFile: candidate.file, exportedName: candidate.exportedName, limit: 1000 });
-        if (callers.coverage === "complete-within-scope") informationalLimits.push(...callers.limits);
-        else gaps.push(...callers.limits);
-        unresolved.push(...callers.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`));
+        classify(callers, candidate);
         if (callers.unverified.length > 0) {
           unresolved.push(
             ...callers.unverified.map((u) => `${u.file}: textual-candidate call ${u.calleeText} has no verified binding origin`),
@@ -931,6 +1047,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           exportedName: candidate.exportedName,
           limit: 1000,
         });
+        classify(importers, candidate);
         for (const importer of [...importers.direct.items, ...importers.viaReexport.items]) {
           if (items.length >= limit) break;
           if (importer.localName !== null && represented.has(`${importer.file}\0${importer.localName}`)) continue;
@@ -978,7 +1095,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
     if (declarations.length === 0) {
       unresolved.push(`symbol "${query.symbol}": no declaration found for callee inspection`);
-      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
     }
     for (const { file, decl } of declarations) {
       if (items.length >= limit) break;
@@ -1020,7 +1137,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         });
       }
     }
-    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
   }
 
   async function runImpact(ctx: RequestContext, query: ImpactQuery): Promise<EvidenceOutcome> {
@@ -1033,8 +1150,14 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const snap = snapshotGaps(entry);
     const gaps: string[] = [
       ...snap.gaps,
-      `impact-depth:${String(query.depth)}: CIE impact covers direct importers/callers/exporters/tests only`,
       ...(query.depth > 1 ? [`impact-transitive-depth-not-traversed:${String(query.depth)}`] : []),
+    ];
+    // Impact stays always-partial by contract; the direct-only depth note is
+    // informational at depth 1 (emitted because the outcome is partial) and
+    // the transitive note above is the real gap at depth > 1.
+    const informationalLimits: string[] = [
+      ...snap.informational,
+      `impact-depth:${String(query.depth)}: CIE impact covers direct importers/callers/exporters/tests only`,
     ];
     const unresolved: string[] = [...snap.unresolved];
     const stale: StaleLocation[] = [];
@@ -1053,7 +1176,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       }
       unresolved.push(`symbol "${query.symbol}": no declaration or exporter found in the snapshot`);
       gaps.push(`unresolved-symbol:${query.symbol}`);
-      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+      return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
     }
 
     const addRelation = async (
@@ -1097,8 +1220,17 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     for (const candidate of candidates) {
       if (items.length >= limit) break;
       const impact = queryImpact(entry.ws, { targetFile: candidate.file, exportedName: candidate.exportedName, limit: 1000 });
-      gaps.push(...impact.limits);
-      unresolved.push(...impact.unresolved.map((u) => `${u.file}: ${u.status}: ${u.reason}`));
+      const partitioned = partitionLimits(impact.limits);
+      informationalLimits.push(...partitioned.informational);
+      gaps.push(...partitioned.real);
+      if (impact.limits.includes(DYNAMIC_IMPORT_PRESENT_LIMIT) && dynamicImportTargets(entry, candidate.file)) {
+        gaps.push(DYNAMIC_IMPORT_PRESENT_LIMIT);
+      }
+      unresolved.push(
+        ...relevantUnresolved(impact.unresolved, candidate.exportedName, [candidate.file]).map(
+          (u) => `${u.file}: ${u.status}: ${u.reason}`,
+        ),
+      );
 
       for (const caller of impact.callers.items) {
         await addRelation(
@@ -1167,7 +1299,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         });
       }
     }
-    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true });
+    return toEvidenceOutcome({ items, gaps, unresolved, stale, forcePartial: true, informationalLimits });
   }
 
   async function runInspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome> {
@@ -1251,7 +1383,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             result = { status: "ready", index };
           } else {
             const limits = dedupe([
-              ...ensured.entry.snapshot.limits,
+              ...ensured.entry.snapshot.limits.filter((limit) => !isInformationalLimit(limit)),
               ...ensured.entry.ws.limits,
               ...ensured.entry.multilangGaps,
               ...(parseErrorsOf(ensured.entry) > 0 ? [`parse-errors:${String(parseErrorsOf(ensured.entry))}`] : []),
