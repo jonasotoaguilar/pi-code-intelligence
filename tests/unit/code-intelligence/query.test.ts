@@ -579,6 +579,143 @@ describe("purity: determinism, no input mutation, graph-only workspace, frozen f
     assert.equal(imp.direct.total, 1);
   });
 
+  test("T7 Vitest shape: 7/7 stringify caller files across local-export and package re-export chains", async () => {
+    const ws = await build({
+      "packages/utils/package.json": JSON.stringify({
+        name: "@vitest/utils",
+        exports: { "./display": { __vitest_source__: "./src/display.ts", default: "./dist/display.js" } },
+      }),
+      "packages/utils/src/display.ts": `export function stringify(v: unknown) { return JSON.stringify(v); }\n`,
+      "packages/utils/src/diff/index.ts": [
+        `import { stringify } from "../display";`,
+        `export const d = (v: unknown) => stringify(v);`,
+        ``,
+      ].join("\n"),
+      "packages/vitest/package.json": JSON.stringify({
+        name: "vitest",
+        exports: { "./internal/browser": { __vitest_source__: "./src/public/browser.ts", default: "./dist/browser.js" } },
+      }),
+      "packages/vitest/src/public/browser.ts": `export { stringify } from "@vitest/utils/display";\n`,
+      "packages/vitest/src/when.ts": [
+        `import { stringify } from "@vitest/utils/display";`,
+        `export const w = (v: unknown) => stringify(v);`,
+        ``,
+      ].join("\n"),
+      "packages/expect/src/jest-matcher-utils.ts": [
+        `import { stringify } from "@vitest/utils/display";`,
+        `export { stringify };`,
+        `export const m = (v: unknown) => stringify(v);`,
+        ``,
+      ].join("\n"),
+      "packages/expect/src/jest-a.ts": [
+        `import { stringify } from "./jest-matcher-utils";`,
+        `export const a = (v: unknown) => stringify(v);`,
+        `export const decoy = (v: unknown) => JSON.stringify(v);`,
+        ``,
+      ].join("\n"),
+      "packages/expect/src/jest-b.ts": [
+        `import { stringify as s } from "./jest-matcher-utils";`,
+        `export const b = (v: unknown) => s(v);`,
+        ``,
+      ].join("\n"),
+      "packages/expect/src/jest-c.ts": [
+        `import { stringify } from "./jest-matcher-utils";`,
+        `export const c = (v: unknown) => stringify(v);`,
+        ``,
+      ].join("\n"),
+      "packages/browser/src/context.ts": [
+        `import { stringify } from "vitest/internal/browser";`,
+        `export const ctx = (v: unknown) => stringify(v);`,
+        ``,
+      ].join("\n"),
+      "test/workspaces/fake/package.json": JSON.stringify({ name: "vitest" }),
+    });
+    const res = queryCallers(ws, { targetFile: "packages/utils/src/display.ts", exportedName: "stringify", limit: 1000 });
+    const files = [...new Set(res.items.map((i) => i.file))].sort();
+    assert.deepEqual(files, [
+      "packages/browser/src/context.ts",
+      "packages/expect/src/jest-a.ts",
+      "packages/expect/src/jest-b.ts",
+      "packages/expect/src/jest-c.ts",
+      "packages/expect/src/jest-matcher-utils.ts",
+      "packages/utils/src/diff/index.ts",
+      "packages/vitest/src/when.ts",
+    ]);
+    const imp = queryImporters(ws, { targetFile: "packages/utils/src/display.ts", exportedName: "stringify", limit: 1000 });
+    assert.ok(imp.direct.total >= 3);
+    assert.ok(imp.viaReexport.total >= 4, `expected via-reexport importers, got direct=${imp.direct.total} via=${imp.viaReexport.total}`);
+  });
+
+  test("T7 Hono shape: alias export resolves, proven-other-origin calls are not unverified, declarations not duplicated", async () => {
+    const ws = await build({
+      "src/hono-base.ts": [
+        `export class Hono { ping() { return 1; } }`,
+        `export { Hono as HonoBase };`,
+        ``,
+      ].join("\n"),
+      "src/hono.ts": [
+        `import { HonoBase } from "./hono-base";`,
+        `export class Hono extends HonoBase {}`,
+        ``,
+      ].join("\n"),
+      "src/widget.ts": [
+        `import { Hono } from "./hono";`,
+        `export const app = new Hono();`,
+        ``,
+      ].join("\n"),
+      "src/unbound.ts": `export const loose = new Hono();\n`,
+      "src/gone.ts": [
+        `import { Hono } from "gone-pkg";`,
+        `export const lost = new Hono();`,
+        ``,
+      ].join("\n"),
+    });
+    const base = queryCallers(ws, { targetFile: "src/hono-base.ts", exportedName: "Hono", limit: 1000 });
+    assert.equal(base.total, 0);
+    assert.ok(!base.unverified.some((c) => c.file === "src/widget.ts"), "import proven to resolve to src/hono.ts must not be a textual candidate for hono-base");
+    assert.ok(base.unverified.some((c) => c.file === "src/unbound.ts"), "unbound textual call stays an honest candidate");
+    assert.ok(base.unverified.some((c) => c.file === "src/gone.ts"), "unresolved import stays an honest candidate");
+    const sub = queryCallers(ws, { targetFile: "src/hono.ts", exportedName: "Hono", limit: 1000 });
+    assert.deepEqual([...new Set(sub.items.map((i) => i.file))], ["src/widget.ts"]);
+    const decls = queryStatements(ws, { kind: "declaration", includeDeclarations: true, name: "Hono", limit: 1000 });
+    assert.equal(decls.total, 2, `expected one item per real declaration, got ${decls.items.map((i) => i.file + ":" + String(i.range.startLine)).join(",")}`);
+  });
+
+  test("T7 Nest-style relational queries stay correct and repeat fast (complexity smoke)", async () => {
+    const files: Record<string, string> = {
+      "packages/core/helpers/host.ts": `export class ExecutionContextHost {}\n`,
+      "packages/core/helpers/index.ts": `export { ExecutionContextHost } from "./host";\n`,
+      "packages/core/index.ts": `export * from "./helpers/index";\n`,
+    };
+    for (let i = 0; i < 600; i += 1) {
+      files[`packages/feature-${String(i)}/use.ts`] = [
+        `import { ExecutionContextHost } from "@nestjs/core";`,
+        `export const make${String(i)} = () => new ExecutionContextHost();`,
+        ``,
+      ].join("\n");
+    }
+    files["packages/core/package.json"] = JSON.stringify({
+      name: "@nestjs/core",
+      exports: { ".": { __vitest_source__: "./index.ts", types: "./index.d.ts", default: "./index.js" } },
+    });
+    files["tsconfig.json"] = JSON.stringify({ compilerOptions: { paths: { "@/*": ["packages/*"] } } });
+    const ws = await build(files);
+    const query = () => ({
+      callers: queryCallers(ws, { targetFile: "packages/core/helpers/host.ts", exportedName: "ExecutionContextHost", limit: 1000 }),
+      importers: queryImporters(ws, { targetFile: "packages/core/helpers/host.ts", exportedName: "ExecutionContextHost", typeOnly: "include", limit: 1000 }),
+      impact: queryImpact(ws, { targetFile: "packages/core/helpers/host.ts", exportedName: "ExecutionContextHost", typeOnly: "include", limit: 1000 }),
+    });
+    const t0 = Date.now();
+    const first = query();
+    const second = query();
+    const elapsed = Date.now() - t0;
+    assert.equal(first.callers.total, 600);
+    assert.equal(first.importers.viaReexport.total, 600);
+    assert.equal(second.callers.total, first.callers.total);
+    assert.equal(second.impact.callers.total, first.impact.callers.total);
+    assert.ok(elapsed < 3000, `two composed relational rounds took ${elapsed}ms (expected <3000ms)`);
+  });
+
   test("isTestPath classifies .test./.spec./__tests__ only", () => {
     assert.equal(isTestPath("test/show.test.ts"), true);
     assert.equal(isTestPath("src/foo.spec.tsx"), true);

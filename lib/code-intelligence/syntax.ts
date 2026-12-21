@@ -180,6 +180,12 @@ export interface SyntaxStatementFact {
   readonly isReExport: boolean;
   readonly isSideEffect: boolean;
   readonly targetKind: SyntaxTargetKind;
+  /**
+   * True for synthesized CommonJS facts (`module.exports = …`, `exports.x = …`,
+   * `const x = require(…)`), which have no ESM import/export statement in the
+   * source. Optional so hand-built facts remain valid.
+   */
+  readonly cjs?: boolean;
 }
 
 export type SyntaxDeclarationKind =
@@ -570,9 +576,7 @@ export function extractSyntaxFactsFromSource(
     isReExport: boolean,
   ): SyntaxBinding => {
     const typeOnly = hasChildKind(specifier, "type");
-    const identifiers = specifier
-      .children()
-      .filter((child) => IDENTIFIER_KINDS.has(child.kind()) || child.kind() === "string");
+    const identifiers = specifier.children().filter((child) => IDENTIFIER_KINDS.has(child.kind()) || child.kind() === "string");
     const sourceNode = identifiers[0];
     const aliasNode = identifiers[1];
     const sourceName =
@@ -816,6 +820,183 @@ export function extractSyntaxFactsFromSource(
     };
   };
 
+  // ---- CommonJS + prototype-assignment helpers (T7 offline defects) -------------
+  /** Flatten a (possibly chained) assignment_expression into (lhs, rhs) pairs, outermost first. */
+  const flattenAssignments = (
+    node: SyntaxAstNodeLike,
+  ): readonly { readonly lhs: SyntaxAstNodeLike; readonly rhs: SyntaxAstNodeLike }[] => {
+    if (node.kind() !== "assignment_expression") return [];
+    const children = node.children();
+    const eq = children.findIndex((c) => c.kind() === "=");
+    const lhs = children[0];
+    const rhs = eq === -1 ? undefined : children[eq + 1];
+    if (lhs === undefined || rhs === undefined) return [];
+    return [{ lhs, rhs }, ...flattenAssignments(rhs)];
+  };
+
+  /** Dotted member-chain text (`Reply.prototype.send`) for identifier/member LHS nodes, else null. */
+  const memberChainText = (node: SyntaxAstNodeLike): string | null => {
+    if (IDENTIFIER_KINDS.has(node.kind())) return node.text();
+    if (node.kind() !== "member_expression") return null;
+    const base = memberChainText(node.children()[0] as SyntaxAstNodeLike);
+    if (base === null) return null;
+    const prop = node.children().filter((c) => IDENTIFIER_KINDS.has(c.kind()) || c.kind() === "string" || c.kind() === "number").at(-1);
+    if (prop === undefined) return null;
+    const propText = prop.kind() === "string" ? stringInnerText(prop) : prop.text();
+    return `${base}.${propText}`;
+  };
+
+  /** Specifier of a `require("...")` call node, else null. */
+  const requireSpecifierOf = (node: SyntaxAstNodeLike | undefined): string | null => {
+    if (node === undefined || node.kind() !== "call_expression") return null;
+    const callee = node.children()[0];
+    if (callee === undefined || callee.kind() !== "identifier" || callee.text() !== "require") return null;
+    const args = childOfKind(node, new Set(["arguments"]));
+    const str = args !== undefined ? args.children().find((c) => c.kind() === "string") : undefined;
+    return str !== undefined ? stringInnerText(str) : null;
+  };
+
+  const FUNCTION_VALUED_KINDS: ReadonlySet<string> = new Set(["function_expression", "arrow_function"]);
+
+  const rhsTargetKind = (rhs: SyntaxAstNodeLike): SyntaxTargetKind => {
+    switch (rhs.kind()) {
+      case "call_expression": return "factory";
+      case "function_expression":
+      case "arrow_function": return "function";
+      case "class": return "class";
+      case "new_expression": return "new";
+      case "identifier": return "identifier";
+      default: return "expression";
+    }
+  };
+
+  /** Synthesized export fact for a CJS assignment pair, or null when the pair is not a CJS export. */
+  const cjsExportFactFor = (
+    stmtNode: SyntaxAstNodeLike,
+    lhs: SyntaxAstNodeLike,
+    rhs: SyntaxAstNodeLike,
+  ): SyntaxStatementFact | null => {
+    const chain = memberChainText(lhs)?.replace(/\s+/g, "");
+    if (chain === undefined) return null;
+    const base = {
+      kind: "export" as const,
+      text: slice(stmtNode, source.length).text,
+      range: nodeRange(stmtNode),
+      cjs: true,
+    };
+    const rhsBinding = (kind: SyntaxBinding["kind"], sourceName: string, localName: string | null, exportedName: string): SyntaxBinding => ({
+      kind,
+      sourceName,
+      localName,
+      exportedName,
+      isTypeOnly: false,
+      text: slice(rhs).text,
+      range: nodeRange(rhs),
+    });
+    if (chain === "module.exports") {
+      const spec = requireSpecifierOf(rhs);
+      if (rhs.kind() === "identifier") {
+        return {
+          ...base, specifier: null, bindings: [rhsBinding("default", "default", rhs.text(), "default")],
+          declaredNames: [rhs.text()], isTypeOnly: false, isDefault: true, isNamespace: false,
+          isReExport: false, isSideEffect: false, targetKind: "identifier",
+        };
+      }
+      if (spec !== null) {
+        return {
+          ...base, specifier: spec, bindings: [rhsBinding("default", "default", null, "default")],
+          declaredNames: [], isTypeOnly: false, isDefault: true, isNamespace: false,
+          isReExport: true, isSideEffect: false, targetKind: "import",
+        };
+      }
+      return {
+        ...base, specifier: null, bindings: [rhsBinding("default", "default", null, "default")],
+        declaredNames: [], isTypeOnly: false, isDefault: true, isNamespace: false,
+        isReExport: false, isSideEffect: false, targetKind: rhsTargetKind(rhs),
+      };
+    }
+    const namedPrefix = chain.startsWith("exports.")
+      ? "exports."
+      : chain.startsWith("module.exports.")
+        ? "module.exports."
+        : null;
+    if (namedPrefix !== null) {
+      const name = chain.slice(namedPrefix.length);
+      if (name.length === 0 || name.includes(".")) return null;
+      const spec = requireSpecifierOf(rhs);
+      if (rhs.kind() === "identifier") {
+        return {
+          ...base, specifier: null, bindings: [rhsBinding("named", name, rhs.text(), name)],
+          declaredNames: [], isTypeOnly: false, isDefault: false, isNamespace: false,
+          isReExport: false, isSideEffect: false, targetKind: "identifier",
+        };
+      }
+      if (spec !== null) {
+        return {
+          ...base, specifier: spec, bindings: [rhsBinding("named", "default", null, name)],
+          declaredNames: [], isTypeOnly: false, isDefault: false, isNamespace: false,
+          isReExport: true, isSideEffect: false, targetKind: "import",
+        };
+      }
+      return {
+        ...base, specifier: null, bindings: [rhsBinding("named", name, null, name)],
+        declaredNames: [name], isTypeOnly: false, isDefault: false, isNamespace: false,
+        isReExport: false, isSideEffect: false, targetKind: rhsTargetKind(rhs),
+      };
+    }
+    return null;
+  };
+
+  /** Synthesized import fact for a `const x = require("...")` declarator, or null. */
+  const cjsRequireImportFactFor = (declarator: SyntaxAstNodeLike): SyntaxStatementFact | null => {
+    const init = declaratorInitializer(declarator);
+    const spec = requireSpecifierOf(init);
+    if (spec === null || init === undefined) return null;
+    const pattern = declarator.children()[0];
+    if (pattern === undefined) return null;
+    const bindings: SyntaxBinding[] = [];
+    const pushBinding = (kind: SyntaxBinding["kind"], sourceName: string, localNode: SyntaxAstNodeLike): void => {
+      bindings.push({
+        kind, sourceName, localName: localNode.text(), exportedName: null, isTypeOnly: false,
+        text: slice(localNode).text, range: nodeRange(localNode),
+      });
+    };
+    if (IDENTIFIER_KINDS.has(pattern.kind())) {
+      pushBinding("default", "default", pattern);
+    } else if (pattern.kind() === "object_pattern") {
+      for (const child of pattern.children()) {
+        if (child.kind() === "shorthand_property_identifier_pattern") {
+          pushBinding("named", child.text(), child);
+        } else if (child.kind() === "pair_pattern") {
+          const keyNode = child.children().find((c) => c.kind() === "property_identifier");
+          const valueNode = child.children().find((c) => IDENTIFIER_KINDS.has(c.kind()));
+          if (keyNode !== undefined && valueNode !== undefined) pushBinding("named", keyNode.text(), valueNode);
+        }
+      }
+    } else {
+      return null;
+    }
+    if (bindings.length === 0) return null;
+    return {
+      kind: "import",
+      text: slice(declarator).text,
+      range: nodeRange(declarator),
+      specifier: spec,
+      bindings,
+      declaredNames: [],
+      isTypeOnly: false,
+      isDefault: bindings.some((b) => b.kind === "default"),
+      isNamespace: false,
+      isReExport: false,
+      isSideEffect: false,
+      targetKind: "import",
+      cjs: true,
+    };
+  };
+
+  const isCjsExportLhs = (chain: string): boolean =>
+    chain === "module.exports" || chain.startsWith("exports.") || chain.startsWith("module.exports.");
+
   // Pre-pass: statement facts in document order + locally exported names.
   const collectStatements = (node: SyntaxAstNodeLike): void => {
     const kind = node.kind();
@@ -829,6 +1010,30 @@ export function extractSyntaxFactsFromSource(
         }
       } else {
         noteTruncation("statement facts truncated at cap");
+      }
+    }
+    if (kind === "expression_statement") {
+      const assign = node.children().find((c) => c.kind() === "assignment_expression");
+      if (assign !== undefined) {
+        for (const { lhs, rhs } of flattenAssignments(assign)) {
+          const fact = cjsExportFactFor(node, lhs, rhs);
+          if (fact === null) continue;
+          if (statements.length < SYNTAX_MAX_FACTS_PER_KIND) {
+            statements.push(fact);
+            if (!fact.isReExport && fact.specifier === null) {
+              for (const name of fact.declaredNames) locallyExportedNames.add(name);
+              for (const b of fact.bindings) if (b.localName !== null) locallyExportedNames.add(b.localName);
+            }
+          } else {
+            noteTruncation("statement facts truncated at cap");
+          }
+        }
+      }
+    } else if (kind === "variable_declarator") {
+      const fact = cjsRequireImportFactFor(node);
+      if (fact !== null) {
+        if (statements.length < SYNTAX_MAX_FACTS_PER_KIND) statements.push(fact);
+        else noteTruncation("statement facts truncated at cap");
       }
     }
     for (const child of node.children()) collectStatements(child);
@@ -1070,6 +1275,57 @@ export function extractSyntaxFactsFromSource(
           });
         }
         descend(ctx);
+        return;
+      }
+      case "expression_statement": {
+        const assign = node.children().find((c) => c.kind() === "assignment_expression");
+        let methodName: string | null = null;
+        let methodRhs: SyntaxAstNodeLike | undefined;
+        if (assign !== undefined) {
+          for (const { lhs, rhs } of flattenAssignments(assign)) {
+            if (!FUNCTION_VALUED_KINDS.has(rhs.kind())) continue;
+            const chain = memberChainText(lhs)?.replace(/\s+/g, "");
+            if (chain === undefined || chain.includes("(") || isCjsExportLhs(chain)) continue;
+            // `Reply.prototype.send = function …` / `Reply.build = () => …`: a
+            // function-valued member assignment declares that method.
+            methodName = chain;
+            methodRhs = rhs;
+            const paramsNode =
+              childOfKind(rhs, new Set(["formal_parameters"])) ??
+              (rhs.kind() === "arrow_function" && rhs.children()[0] !== undefined && IDENTIFIER_KINDS.has(rhs.children()[0]?.kind() as string)
+                ? rhs.children()[0]
+                : undefined);
+            const stmtStart = clampIndex(node.range().start.index);
+            const sigEnd = paramsNode !== undefined ? clampIndex(paramsNode.range().end.index) : undefined;
+            const firstLine = slice(node).text.split("\n")[0] ?? "";
+            let signature = sigEnd !== undefined && sigEnd > stmtStart ? source.slice(stmtStart, sigEnd).trimEnd() : firstLine;
+            if (signature.length > MAX_SIGNATURE_CHARS) signature = `${signature.slice(0, MAX_SIGNATURE_CHARS)}...`;
+            emitDeclaration({
+              name: chain,
+              kind: "method",
+              exported: false,
+              isDefault: false,
+              ambient: ctx.ambient,
+              signature,
+              text: slice(node).text,
+              range: nodeRange(node),
+            });
+            break;
+          }
+        }
+        for (const child of node.children()) {
+          if (methodRhs !== undefined && child.kind() === "assignment_expression") {
+            const rhsStart = methodRhs.range().start.index;
+            const rhsEnd = methodRhs.range().end.index;
+            for (const grandchild of child.children()) {
+              const gr = grandchild.range();
+              const isRhs = gr.start.index === rhsStart && gr.end.index === rhsEnd;
+              visit(grandchild, isRhs ? { ...ctx, enclosingName: methodName } : ctx);
+            }
+          } else {
+            visit(child, ctx);
+          }
+        }
         return;
       }
       case "ERROR": {

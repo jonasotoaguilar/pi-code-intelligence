@@ -666,6 +666,16 @@ export function createResolverGraph(
         }
         continue;
       }
+      if (!stmt.isReExport && stmt.specifier === null && !stmt.isDefault && stmt.bindings.length > 0 && stmt.targetKind === "identifier") {
+        // Local export list (`export { x }`, `export { Hono as HonoBase }`):
+        // syntax records the local names as declaredNames, but the binding may
+        // be an imported name (the jest-matcher-utils shape) — trace it as a
+        // local export so the import chain is followed, never as a declaration.
+        for (const binding of stmt.bindings) {
+          addExport({ exportedName: binding.exportedName ?? binding.sourceName, kind: "local", sourceName: binding.sourceName, localName: binding.localName ?? binding.sourceName, specifier: null, stmt, binding, isTypeOnly: binding.isTypeOnly || typeOnly });
+        }
+        continue;
+      }
       if (stmt.bindings.length > 0 && stmt.declaredNames.length === 0 && !stmt.isDefault) {
         // Local export list: export { X as Y };
         for (const binding of stmt.bindings) {
@@ -969,14 +979,28 @@ export function createResolverGraph(
     if (record === undefined) {
       const bucket = pkgsByName.get(parsed.name) ?? [];
       if (bucket.length > 1) {
-        return {
-          ...baseUnresolved("ambiguous-package"),
-          status: "ambiguous",
-          candidates: bucket.map((r) => r.packageJsonPath),
-          limits: [`multiple workspace packages are named "${parsed.name}"; refusing to guess`],
-        };
+        // Multiple packages share the name (e.g. a test-fixture fake `vitest`):
+        // resolve only when exactly one candidate actually provides this
+        // subpath in the snapshot; otherwise stay honestly ambiguous.
+        const viable: PkgRecord[] = [];
+        for (const candidate of bucket) {
+          const entry = resolvePackageEntry(candidate, parsed.subpath);
+          if (entry.status !== "target") continue;
+          if (probeBase(entry.targetBase, 0).status === "resolved") viable.push(candidate);
+        }
+        if (viable.length === 1) {
+          record = viable[0];
+        } else {
+          return {
+            ...baseUnresolved("ambiguous-package"),
+            status: "ambiguous",
+            candidates: bucket.map((r) => r.packageJsonPath),
+            limits: [`multiple workspace packages are named "${parsed.name}"; refusing to guess`],
+          };
+        }
+      } else {
+        record = bucket[0];
       }
-      record = bucket[0];
     }
     if (record === undefined) {
       if (invalidPackageJsonPaths.length > 0) {
@@ -1018,11 +1042,16 @@ export function createResolverGraph(
   }
 
   // ---- tsconfig paths ---------------------------------------------------------------
+  const ancestorConfigsCache = new Map<string, TsconfigRecord[]>();
   function ancestorConfigs(fromFile: string): TsconfigRecord[] {
     const dirOfFile = dirnamePosix(fromFile);
-    return tsconfigs
+    const hit = ancestorConfigsCache.get(dirOfFile);
+    if (hit !== undefined) return hit;
+    const computed = tsconfigs
       .filter((config) => config.dir === "" || dirOfFile === config.dir || dirOfFile.startsWith(`${config.dir}/`))
       .sort((a, b) => b.dir.length - a.dir.length || a.path.localeCompare(b.path));
+    ancestorConfigsCache.set(dirOfFile, computed);
+    return computed;
   }
 
   function matchTsconfigPattern(pattern: string, specifier: string): string | null {
@@ -1101,7 +1130,20 @@ export function createResolverGraph(
   }
 
   // ---- module resolution -------------------------------------------------------------
+  // Module resolution is pure over the snapshot, so it is memoized per
+  // (fromFile, specifier): relational queries otherwise re-resolve every
+  // import in the workspace (the Nest ~8s/query hotspot).
+  const moduleResolutionCache = new Map<string, ModuleResolution>();
   function resolveModuleImpl(fromFile: string | null, specifier: string): ModuleResolution {
+    const key = `${fromFile ?? ""}\u0000${specifier}`;
+    const hit = moduleResolutionCache.get(key);
+    if (hit !== undefined) return hit;
+    const resolved = resolveModuleUncached(fromFile, specifier);
+    moduleResolutionCache.set(key, resolved);
+    return resolved;
+  }
+
+  function resolveModuleUncached(fromFile: string | null, specifier: string): ModuleResolution {
     const invalid = (reason: string, limit: string): ModuleResolution => ({
       specifier, fromFile, status: "invalid", reason, confidence: "unresolved", limits: [limit],
     });
@@ -1162,6 +1204,29 @@ export function createResolverGraph(
     if (origin.exportedName !== undefined && origin.exportedName === exportedName) return true;
     if (origin.name === exportedName) return true;
     return exportedName === "default" && origin.kind === "default";
+  }
+
+  // Top-level (empty-stack) traces are deterministic per (file, name) and are
+  // reused across every site that reaches the same binding; internal
+  // recursive traces stay uncached so cycle semantics are preserved.
+  const traceExportCache = new Map<string, TraceInternal>();
+  function traceExportTop(file: string, exportedName: string): TraceInternal {
+    const key = `${file}\u0000${exportedName}`;
+    const hit = traceExportCache.get(key);
+    if (hit !== undefined) return hit;
+    const traced = traceExportInternal(file, exportedName, new Set(), 0);
+    traceExportCache.set(key, traced);
+    return traced;
+  }
+
+  const resolveLocalCache = new Map<string, TraceInternal>();
+  function resolveLocalTop(file: string, localName: string): TraceInternal {
+    const key = `${file}\u0000${localName}`;
+    const hit = resolveLocalCache.get(key);
+    if (hit !== undefined) return hit;
+    const traced = resolveLocalInternal(file, localName, new Set(), 0);
+    resolveLocalCache.set(key, traced);
+    return traced;
   }
 
   function finalize(trace: TraceInternal, file: string, name: string): BindingResolution {
@@ -1250,6 +1315,23 @@ export function createResolverGraph(
             chain: [stmtStep(normalizedFile, "declaration", record.stmt, { exportedName, localName: record.localName })],
             limits: [`"${record.localName}" is declared ${decls.length} times in ${normalizedFile}; refusing to guess`],
           };
+        }
+        if (decls.length === 0) {
+          // Misclassified local export: the name is bound by an import, not a
+          // declaration here — follow the import instead of inventing a local
+          // declaration origin.
+          const localImports = graph.importBindingsByLocal.get(record.localName) ?? [];
+          if (localImports.length > 0) {
+            const inner = resolveLocalInternal(normalizedFile, record.localName, nextStack, depth + 1);
+            const origin = inner.origin !== undefined && inner.origin.file === normalizedFile
+              ? { ...inner.origin, exportedName: inner.origin.exportedName ?? exportedName }
+              : inner.origin;
+            return {
+              ...inner,
+              ...(origin !== undefined ? { origin } : {}),
+              chain: [stmtStep(normalizedFile, "local-export", record.stmt, { exportedName, localName: record.localName, sourceName: record.sourceName }), ...inner.chain],
+            };
+          }
         }
         const decl = decls[0];
         return {
@@ -1372,7 +1454,12 @@ export function createResolverGraph(
       return { status: "unresolved", reason: "file-not-in-snapshot", chain: [], limits: [`"${normalizedFile}" is not in the supplied snapshot`] };
     }
     const imports = graph.importBindingsByLocal.get(localName) ?? [];
-    const decls = graph.declsByName.get(localName) ?? [];
+    let decls = graph.declsByName.get(localName) ?? [];
+    // A CJS `const x = require(...)` import fact and its variable declaration
+    // describe the same binding; the declaration must not shadow the import.
+    if (imports.length === 1 && (imports[0] as SyntaxBinding & { stmt: SyntaxStatementFact }).stmt.cjs === true) {
+      decls = decls.filter((d) => d.kind !== "variable");
+    }
     if (imports.length > 1 || (imports.length === 1 && decls.length > 0)) {
       return {
         status: "ambiguous", reason: "duplicate-local-binding", chain: [],
@@ -1441,7 +1528,9 @@ export function createResolverGraph(
     readonly resolution: ModuleResolution;
   }
 
+  let importSitesCache: ImportBindingSite[] | undefined;
   function importSites(): ImportBindingSite[] {
+    if (importSitesCache !== undefined) return importSitesCache;
     const sites: ImportBindingSite[] = [];
     for (const path of keptPaths) {
       const graph = fileGraphs.get(path) as FileGraph;
@@ -1456,7 +1545,53 @@ export function createResolverGraph(
         }
       }
     }
+    importSitesCache = sites;
     return sites;
+  }
+
+  // Reverse re-export adjacency (target file -> files whose exports depend on
+  // it), built once: an importer can only reach the queried target through
+  // re-export/local-export-of-import hops, so collectImporters traces only
+  // sites whose resolved file is an ancestor of the target instead of every
+  // import in the workspace (the Nest relational-query hotspot).
+  let reverseReexportEdges: Map<string, Set<string>> | undefined;
+  function reexportAncestorsOf(targetFile: string): ReadonlySet<string> {
+    if (reverseReexportEdges === undefined) {
+      const edges = new Map<string, Set<string>>();
+      const addEdge = (fromFile: string, toFile: string): void => {
+        const bucket = edges.get(toFile) ?? new Set<string>();
+        bucket.add(fromFile);
+        edges.set(toFile, bucket);
+      };
+      for (const path of keptPaths) {
+        const graph = fileGraphs.get(path) as FileGraph;
+        const records: ExportRecord[] = [...graph.starExports];
+        for (const bucket of graph.exportsByName.values()) records.push(...bucket);
+        for (const record of records) {
+          let specifier: string | null = record.specifier;
+          if (specifier === null && record.localName !== null) {
+            const localImports = graph.importBindingsByLocal.get(record.localName) ?? [];
+            if (localImports.length === 1) specifier = (localImports[0] as SyntaxBinding & { stmt: SyntaxStatementFact }).stmt.specifier;
+          }
+          if (specifier === null) continue;
+          const resolution = resolveModuleImpl(path, specifier);
+          if (resolution.status === "resolved" && resolution.targetFile !== undefined) addEdge(path, resolution.targetFile);
+        }
+      }
+      reverseReexportEdges = edges;
+    }
+    const visited = new Set<string>();
+    const stack = [targetFile];
+    while (stack.length > 0) {
+      const current = stack.pop() as string;
+      for (const fromFile of reverseReexportEdges.get(current) ?? []) {
+        if (!visited.has(fromFile)) {
+          visited.add(fromFile);
+          stack.push(fromFile);
+        }
+      }
+    }
+    return visited;
   }
 
   function collectImporters(
@@ -1466,6 +1601,7 @@ export function createResolverGraph(
   ): { direct: ImporterEntry[]; viaReexport: ImporterEntry[] } {
     const normalizedTarget = normalizeWorkspacePath(targetFile) ?? targetFile;
     const includeTypeOnly = options.includeTypeOnly ?? false;
+    const ancestors = reexportAncestorsOf(normalizedTarget);
     const direct: ImporterEntry[] = [];
     const viaReexport: ImporterEntry[] = [];
     for (const site of importSites()) {
@@ -1499,7 +1635,8 @@ export function createResolverGraph(
       }
       // Via a re-exporting intermediate file.
       if (site.binding.kind === "namespace" || site.binding.sourceName === null) continue;
-      const trace = finalize(traceExportInternal(site.resolution.targetFile, site.binding.sourceName, new Set(), 0), site.file, site.binding.localName ?? "");
+      if (!ancestors.has(site.resolution.targetFile)) continue;
+      const trace = finalize(traceExportTop(site.resolution.targetFile, site.binding.sourceName), site.file, site.binding.localName ?? "");
       if (trace.status !== "resolved") continue;
       if (exportedName === null) {
         if (trace.origin?.file === normalizedTarget) viaReexport.push(entry("re-export", [importStep, ...trace.chain]));
@@ -1516,7 +1653,17 @@ export function createResolverGraph(
     return { direct, viaReexport };
   }
 
+  const callersCache = new Map<string, CallerEntry[]>();
   function callersOfBindingImpl(targetFile: string, exportedName: string, options: ImporterQueryOptions): CallerEntry[] {
+    const key = `${targetFile}\u0000${exportedName}\u0000${options.includeTypeOnly === true ? "1" : "0"}`;
+    const hit = callersCache.get(key);
+    if (hit !== undefined) return [...hit];
+    const computed = callersOfBindingUncached(targetFile, exportedName, options);
+    callersCache.set(key, computed);
+    return [...computed];
+  }
+
+  function callersOfBindingUncached(targetFile: string, exportedName: string, options: ImporterQueryOptions): CallerEntry[] {
     const normalizedTarget = normalizeWorkspacePath(targetFile) ?? targetFile;
     const includeTypeOnly = options.includeTypeOnly ?? false;
     const out: CallerEntry[] = [];
@@ -1526,7 +1673,10 @@ export function createResolverGraph(
         if (call.calleeBaseName === null) continue;
         const localName = call.calleeBaseName;
         const imports = graph.importBindingsByLocal.get(localName) ?? [];
-        const decls = graph.declsByName.get(localName) ?? [];
+        let decls = graph.declsByName.get(localName) ?? [];
+        if (imports.length === 1 && (imports[0] as SyntaxBinding & { stmt: SyntaxStatementFact }).stmt.cjs === true) {
+          decls = decls.filter((d) => d.kind !== "variable");
+        }
         if (decls.length > 0 || imports.length !== 1) continue; // shadowed/duplicate/unbound: no proof
         const binding = imports[0] as SyntaxBinding & { stmt: SyntaxStatementFact };
         const isTypeOnly = binding.isTypeOnly || binding.stmt.isTypeOnly;
@@ -1541,7 +1691,7 @@ export function createResolverGraph(
         });
         if (binding.kind === "namespace") {
           if (call.calleePropertyName === null || call.calleeText === localName) continue;
-          const trace = finalize(traceExportInternal(resolution.targetFile, call.calleePropertyName, new Set(), 0), path, call.calleePropertyName);
+          const trace = finalize(traceExportTop(resolution.targetFile, call.calleePropertyName), path, call.calleePropertyName);
           if (trace.status !== "resolved" || !matchesOrigin(trace.origin, normalizedTarget, exportedName)) continue;
           out.push({
             file: path, localName, calleeText: call.calleeText, calleeKind: call.kind,
@@ -1567,15 +1717,25 @@ export function createResolverGraph(
 
   function resolveBindingImpl(file: string, localName: string): BindingResolution {
     const normalizedFile = normalizeWorkspacePath(file) ?? file;
-    return finalize(resolveLocalInternal(normalizedFile, localName, new Set(), 0), normalizedFile, localName);
+    return finalize(resolveLocalTop(normalizedFile, localName), normalizedFile, localName);
   }
 
   function traceExportImpl(file: string, exportedName: string): BindingResolution {
     const normalizedFile = normalizeWorkspacePath(file) ?? file;
-    return finalize(traceExportInternal(normalizedFile, exportedName, new Set(), 0), normalizedFile, exportedName);
+    return finalize(traceExportTop(normalizedFile, exportedName), normalizedFile, exportedName);
   }
 
+  const listExportsCache = new Map<string, ExportEntry[]>();
   function listExportsImpl(file: string, visitedFiles: ReadonlySet<string> = new Set()): ExportEntry[] {
+    const key = `${file}\u0000${[...visitedFiles].sort().join("\u0000")}`;
+    const hit = listExportsCache.get(key);
+    if (hit !== undefined) return hit;
+    const computed = listExportsUncached(file, visitedFiles);
+    listExportsCache.set(key, computed);
+    return computed;
+  }
+
+  function listExportsUncached(file: string, visitedFiles: ReadonlySet<string> = new Set()): ExportEntry[] {
     const normalizedFile = normalizeWorkspacePath(file) ?? file;
     if (visitedFiles.has(normalizedFile)) return [];
     const graph = fileGraphs.get(normalizedFile);

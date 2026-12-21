@@ -643,6 +643,7 @@ export function queryStatements(
         declNameCounts.set(declared, (declNameCounts.get(declared) ?? 0) + 1);
       }
     }
+    const pushedDeclSpans: { readonly names: readonly string[]; readonly range: SyntaxRange }[] = [];
     for (const stmt of facts.statements) {
       const label = statementLabel(stmt);
       if (!kindMatches(label, stmt, query.kind)) continue;
@@ -667,6 +668,19 @@ export function queryStatements(
       }
       const dupCounts = stmt.declaredNames.map((n) => declNameCounts.get(n) ?? 0);
       const duplicateNameCount = dupCounts.length > 0 ? Math.max(...dupCounts) : undefined;
+      // Declaration statement items carry the covered declaration fact (see
+      // the dedupe note in the declaration loop below) so consumers matching
+      // on declarationName/signature keep working with one item per decl.
+      const coveredDecl =
+        label === "declaration"
+          ? facts.declarations.find(
+              (d) =>
+                d.name !== null &&
+                stmt.declaredNames.includes(d.name) &&
+                d.range.startUtf16 >= stmt.range.startUtf16 &&
+                d.range.endUtf16 <= stmt.range.endUtf16,
+            )
+          : undefined;
       items.push({
         file,
         kind: label,
@@ -691,7 +705,11 @@ export function queryStatements(
         ...(duplicateNameCount !== undefined && duplicateNameCount > 1
           ? { ambiguous: true, duplicateNameCount }
           : {}),
+        ...(coveredDecl !== undefined
+          ? { declarationName: coveredDecl.name, declarationKind: coveredDecl.kind, signature: coveredDecl.signature }
+          : {}),
       });
+      if (label === "declaration") pushedDeclSpans.push({ names: stmt.declaredNames, range: stmt.range });
     }
     if (wantDeclarations) {
       const declCounts = new Map<string, number>();
@@ -701,6 +719,16 @@ export function queryStatements(
       for (const decl of facts.declarations) {
         if (query.specifier !== undefined) continue;
         if (nameWanted !== undefined && decl.name !== nameWanted) continue;
+        // An exported declaration already emitted as its export statement is
+        // not emitted twice (the Hono class appeared twice in offline runs).
+        if (
+          decl.name !== null &&
+          pushedDeclSpans.some(
+            (s) => s.names.includes(decl.name as string) && decl.range.startUtf16 >= s.range.startUtf16 && decl.range.endUtf16 <= s.range.endUtf16,
+          )
+        ) {
+          continue;
+        }
         const count = decl.name !== null ? (declCounts.get(decl.name) ?? 0) : 0;
         items.push({
           file,
@@ -1078,21 +1106,43 @@ export function queryCallers(
       if (facts === undefined) continue;
       if (input.testsOnly === true && !isTestPath(file)) continue;
       const declNames = new Set(facts.declarations.map((d) => d.name).filter((n): n is string => n !== null));
-      const namespaceLocals = new Set<string>();
+      const importedLocals = new Set<string>();
       const unresolvedImportLocals = new Set<string>();
+      const namespaceCandidateLocals = new Set<string>();
       for (const stmt of facts.imports) {
         for (const binding of stmt.bindings) {
           if (binding.localName === null) continue;
-          if (binding.kind === "namespace") namespaceLocals.add(binding.localName);
-          if (binding.sourceName === input.exportedName && stmt.specifier !== null) {
-            const resolution = ws.graph.resolveModule(file, stmt.specifier);
-            const traced =
-              resolution.status === "resolved" && resolution.targetFile !== undefined
-                ? ws.graph.traceExport(resolution.targetFile, binding.sourceName ?? input.exportedName)
-                : undefined;
-            if (resolution.status !== "resolved" || traced === undefined || traced.status !== "resolved") {
+          importedLocals.add(binding.localName);
+          if (stmt.specifier === null) continue;
+          const resolution = ws.graph.resolveModule(file, stmt.specifier);
+          if (binding.kind === "namespace") {
+            // Member candidates stay honest only when the namespace target does
+            // not provably bind this name to a different origin.
+            if (resolution.status !== "resolved" || resolution.targetFile === undefined) {
+              namespaceCandidateLocals.add(binding.localName);
+            } else if (ws.graph.traceExport(resolution.targetFile, input.exportedName).status !== "resolved") {
+              namespaceCandidateLocals.add(binding.localName);
+            }
+            continue;
+          }
+          const wanted = binding.kind === "default" ? "default" : binding.sourceName;
+          if (wanted === null) continue;
+          // Only bindings that could plausibly be the queried one (same source
+          // name, or a whole-module default import) can be unverified
+          // candidates; a binding proven to resolve elsewhere is excluded
+          // below via `importedLocals` (the 923-candidate Hono defect).
+          if (wanted !== input.exportedName && binding.kind !== "default") continue;
+          if (resolution.status !== "resolved" || resolution.targetFile === undefined) {
+            // An unresolved whole-module import only counts when its local
+            // name is the queried name; unrelated unresolved defaults
+            // (e.g. every external `require('supertest')`) must not flood
+            // the candidate set. Resolved-but-untraceable defaults below
+            // stay candidates unconditionally.
+            if (wanted === input.exportedName || binding.localName === input.exportedName) {
               unresolvedImportLocals.add(binding.localName);
             }
+          } else if (ws.graph.traceExport(resolution.targetFile, wanted).status !== "resolved") {
+            unresolvedImportLocals.add(binding.localName);
           }
         }
       }
@@ -1103,10 +1153,12 @@ export function queryCallers(
         let qualifies = false;
         if (call.calleePropertyName === null && call.calleeText === call.calleeBaseName) {
           qualifies =
-            (call.calleeBaseName === input.exportedName && !declNames.has(call.calleeBaseName)) ||
-            unresolvedImportLocals.has(call.calleeBaseName);
+            unresolvedImportLocals.has(call.calleeBaseName) ||
+            (!importedLocals.has(call.calleeBaseName) &&
+              call.calleeBaseName === input.exportedName &&
+              !declNames.has(call.calleeBaseName));
         } else if (call.calleePropertyName === input.exportedName) {
-          qualifies = namespaceLocals.has(call.calleeBaseName);
+          qualifies = namespaceCandidateLocals.has(call.calleeBaseName);
         }
         if (!qualifies) continue;
         unverified.push({

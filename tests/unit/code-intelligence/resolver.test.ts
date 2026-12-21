@@ -603,6 +603,119 @@ describe("determinism and parser hygiene", () => {
     assert.equal((g1 as unknown as Record<string, unknown>)["roots"], undefined);
   });
 
+  test("local export of an imported binding follows the import (jest-matcher-utils shape)", async () => {
+    const graph = await build({
+      "packages/utils/package.json": JSON.stringify({
+        name: "@vitest/utils",
+        exports: { "./display": { __vitest_source__: "./src/display.ts", default: "./dist/display.js" } },
+      }),
+      "packages/utils/src/display.ts": `export function stringify(v: unknown) { return JSON.stringify(v); }\n`,
+      "packages/expect/src/jest-matcher-utils.ts": [
+        `import { stringify } from "@vitest/utils/display";`,
+        `export { stringify };`,
+        `export function render(v: unknown) { return stringify(v); }`,
+        ``,
+      ].join("\n"),
+      "packages/expect/src/jest-extend.ts": [
+        `import { stringify } from "./jest-matcher-utils";`,
+        `export function decorate(v: unknown) { return stringify(v); }`,
+        `export const decoy = (v: unknown) => JSON.stringify(v);`,
+        ``,
+      ].join("\n"),
+      "src/base.ts": [
+        `export class Hono { ping() { return 1; } }`,
+        `export { Hono as HonoBase };`,
+        ``,
+      ].join("\n"),
+    });
+    const trace = graph.traceExport("packages/expect/src/jest-matcher-utils.ts", "stringify");
+    assert.equal(trace.status, "resolved");
+    assert.equal(trace.origin?.file, "packages/utils/src/display.ts");
+    assert.equal(trace.origin?.name, "stringify");
+    const callers = graph.callersOfBinding("packages/utils/src/display.ts", "stringify");
+    const files = [...new Set(callers.map((c) => c.file))].sort();
+    assert.deepEqual(files, [
+      "packages/expect/src/jest-extend.ts",
+      "packages/expect/src/jest-matcher-utils.ts",
+    ]);
+    assert.ok(callers.every((c) => c.calleeText === "stringify"), "JSON.stringify decoy must not be a caller");
+    const baseTrace = graph.traceExport("src/base.ts", "HonoBase");
+    assert.equal(baseTrace.status, "resolved");
+    assert.equal(baseTrace.origin?.name, "Hono");
+    assert.equal(baseTrace.origin?.exportedName, "HonoBase");
+    // `export class Hono` also exports the name Hono itself; the alias export
+    // must not shadow it, and each name traces to the same declaration.
+    assert.equal(graph.traceExport("src/base.ts", "Hono").status, "resolved");
+    assert.equal(graph.traceExport("src/base.ts", "Hono").origin?.exportedName, "Hono");
+  });
+
+  test("duplicate package names resolve when exactly one candidate provides the subpath", async () => {
+    const graph = await build({
+      "packages/vitest/package.json": JSON.stringify({
+        name: "vitest",
+        exports: { "./internal/browser": { __vitest_source__: "./src/public/browser.ts", default: "./dist/browser.js" } },
+      }),
+      "packages/vitest/src/public/browser.ts": `export { stringify } from "@vitest/utils/display";\n`,
+      "packages/utils/package.json": JSON.stringify({
+        name: "@vitest/utils",
+        exports: { "./display": { __vitest_source__: "./src/display.ts", default: "./dist/display.js" } },
+      }),
+      "packages/utils/src/display.ts": `export function stringify(v: unknown) { return String(v); }\n`,
+      "test/workspaces/space_3/fake-vitest/package.json": JSON.stringify({ name: "vitest", version: "0.0.0" }),
+      "packages/browser/src/context.ts": [
+        `import { stringify } from "vitest/internal/browser";`,
+        `export function show(v: unknown) { return stringify(v); }`,
+        ``,
+      ].join("\n"),
+    });
+    const resolution = graph.resolveModule("packages/browser/src/context.ts", "vitest/internal/browser");
+    assert.equal(resolution.status, "resolved");
+    assert.equal(resolution.targetFile, "packages/vitest/src/public/browser.ts");
+    const callers = graph.callersOfBinding("packages/utils/src/display.ts", "stringify");
+    assert.deepEqual([...new Set(callers.map((c) => c.file))], ["packages/browser/src/context.ts"]);
+    assert.equal(callers[0]?.via, "re-export");
+  });
+
+  test("CJS express shape: default/named exports, require() callers through index re-export", async () => {
+    const graph = await build({
+      "lib/router.js": [`function Router() {}`, `module.exports = Router;`, ``].join("\n"),
+      "lib/application.js": [`function application() {}`, `module.exports = application;`, ``].join("\n"),
+      "lib/express.js": [
+        `var proto = require('./application');`,
+        `exports = module.exports = createApplication;`,
+        `function createApplication() { return proto; }`,
+        `exports.application = proto;`,
+        `exports.Router = require('./router');`,
+        ``,
+      ].join("\n"),
+      "index.js": `module.exports = require('./lib/express');\n`,
+      "test/app.js": [
+        `var express = require('..');`,
+        `var app = express();`,
+        `const { Router } = require('../lib/express');`,
+        `var router = new Router();`,
+        ``,
+      ].join("\n"),
+    });
+    const defTrace = graph.traceExport("lib/express.js", "default");
+    assert.equal(defTrace.status, "resolved");
+    assert.equal(defTrace.origin?.name, "createApplication");
+    const idxTrace = graph.traceExport("index.js", "default");
+    assert.equal(idxTrace.status, "resolved");
+    assert.equal(idxTrace.origin?.file, "lib/express.js");
+    const named = graph.traceExport("lib/express.js", "Router");
+    assert.equal(named.status, "resolved");
+    assert.equal(named.origin?.file, "lib/router.js");
+    const appTrace = graph.traceExport("lib/express.js", "application");
+    assert.equal(appTrace.status, "resolved");
+    assert.equal(appTrace.origin?.file, "lib/application.js");
+    const appCallers = graph.callersOfBinding("lib/express.js", "createApplication");
+    assert.deepEqual([...new Set(appCallers.map((c) => c.file))], ["test/app.js"]);
+    const routerCallers = graph.callersOfBinding("lib/router.js", "Router");
+    assert.deepEqual([...new Set(routerCallers.map((c) => c.file))], ["test/app.js"]);
+    assert.equal(routerCallers[0]?.calleeKind, "new");
+  });
+
   test("createResolverGraph over supplied facts is synchronous and pure", async () => {
     const backend = await sharedBackend();
     assert.ok(backend);

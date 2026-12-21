@@ -514,6 +514,81 @@ describe("backend sharing and caching", () => {
   });
 });
 
+describe("prototype/static assignment methods + CJS shapes (T7 offline defects)", () => {
+  test("Reply.prototype.send function assignment becomes a method declaration at the assignment line", async () => {
+    const source = [
+      `"use strict";`,
+      `function helper(p) { return p; }`,
+      `function Reply() {}`,
+      `Reply.prototype.send = function (payload) {`,
+      `  return helper(payload);`,
+      `};`,
+      `Reply.prototype.code = (status) => helper(status);`,
+      `Reply.build = function (opts) { return helper(opts); };`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("reply.js", source);
+    assert.equal(facts.parseStatus, "ok");
+    const send = facts.declarations.find((d) => d.name === "Reply.prototype.send");
+    assert.ok(send, "prototype assignment must surface as a declaration");
+    assert.equal(send?.kind, "method");
+    assert.equal(send?.range.startLine, 4);
+    assert.ok(send?.signature.includes("payload"));
+    const code = facts.declarations.find((d) => d.name === "Reply.prototype.code");
+    assert.equal(code?.kind, "method");
+    assert.equal(code?.range.startLine, 7);
+    const build = facts.declarations.find((d) => d.name === "Reply.build");
+    assert.equal(build?.kind, "method");
+    const inner = facts.calls.find((c) => c.calleeText === "helper" && c.range.startLine === 5);
+    assert.equal(inner?.enclosingName, "Reply.prototype.send");
+  });
+
+  test("CJS exports/require assignments become export/import statement facts", async () => {
+    const source = [
+      `'use strict';`,
+      `var proto = require('./application');`,
+      `var Router = require('router');`,
+      `const { serve } = require('./serve');`,
+      `exports = module.exports = createApplication;`,
+      `function createApplication() { return serve; }`,
+      `exports.application = proto;`,
+      `exports.Router = Router;`,
+      `exports.helper = require('./helper');`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("express.js", source);
+    assert.equal(facts.parseStatus, "ok");
+    const def = facts.exports.find((s) => s.isDefault);
+    assert.ok(def, "module.exports = createApplication must be a default export fact");
+    assert.equal(def?.bindings[0]?.localName, "createApplication");
+    assert.equal(def?.bindings[0]?.exportedName, "default");
+    const app = facts.exports.find((s) => s.bindings.some((b) => b.exportedName === "application"));
+    assert.equal(app?.bindings[0]?.localName, "proto");
+    const routerExport = facts.exports.find((s) => s.bindings.some((b) => b.exportedName === "Router"));
+    assert.equal(routerExport?.bindings[0]?.localName, "Router");
+    const helper = facts.exports.find((s) => s.specifier === "./helper");
+    assert.ok(helper?.isReExport, "exports.helper = require(...) re-exports the required module");
+    const protoImport = facts.imports.find((s) => s.specifier === "./application");
+    assert.equal(protoImport?.bindings[0]?.localName, "proto");
+    const serveImport = facts.imports.find((s) => s.specifier === "./serve");
+    assert.deepEqual(
+      serveImport?.bindings.map((b) => [b.sourceName, b.localName]),
+      [["serve", "serve"]],
+    );
+    // The require declarators still surface as variable declarations.
+    assert.ok(facts.declarations.some((d) => d.name === "proto" && d.kind === "variable"));
+    assert.ok(facts.declarations.some((d) => d.name === "serve" && d.kind === "variable"));
+  });
+
+  test("module.exports = require(...) is a default re-export fact", async () => {
+    const facts = await factsFor("index.js", `module.exports = require('./lib/express');\n`);
+    const def = facts.exports.find((s) => s.isDefault);
+    assert.equal(def?.specifier, "./lib/express");
+    assert.ok(def?.isReExport);
+    assert.equal(def?.bindings[0]?.exportedName, "default");
+  });
+});
+
 describe("metadata", () => {
   test("ok parse carries grammar, verified-syntax provenance/confidence, source metrics", async () => {
     const facts = await factsFor("meta.ts", `export const x = 1;\n`);
