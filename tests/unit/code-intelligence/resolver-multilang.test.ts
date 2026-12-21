@@ -13,6 +13,7 @@ import {
   type MultilangSyntaxFileFacts,
 } from "../../../lib/code-intelligence/syntax-multilang.ts";
 import type { ResolverFileInput } from "../../../lib/code-intelligence/resolver.ts";
+import { createQueryWorkspace, queryCallers, queryTests } from "../../../lib/code-intelligence/query.ts";
 
 /**
  * T19 multilang resolver graph (S2/S8/S10): ResolverGraph-compatible resolution
@@ -207,6 +208,40 @@ describe("rust", () => {
     assert.equal(binding.origin?.name, "add");
     assert.deepEqual(graph.callersOfBinding("src/lib.rs", "add").map((c) => c.file), ["src/main.rs"]);
     assert.deepEqual(graph.importersOfBinding("src/lib.rs", "add").direct.map((e) => e.importerFile), ["src/main.rs"]);
+  });
+
+  test("caller inside println! resolves; unknown macro stays opaque and partial", async () => {
+    const wsFiles = {
+      "src/lib.rs": lines(`pub fn add() -> i32 { 3 }`),
+      "src/main.rs": lines(
+        `use crate::add;`,
+        `fn main() { println!("add result: {}", add()); }`,
+      ),
+    };
+    const graph = await build(wsFiles);
+    assert.deepEqual(graph.callersOfBinding("src/lib.rs", "add").map((c) => c.file), ["src/main.rs"]);
+    assert.deepEqual(graph.importersOfBinding("src/lib.rs", "add").direct.map((e) => e.importerFile), ["src/main.rs"]);
+    assert.ok(!graph.unresolved.some((u) => u.reason === "opaque-macro-call"));
+
+    // End-to-end coverage: the known evaluating macro does not force partial.
+    const loaded = await backend();
+    const snapshot = Object.entries(wsFiles).map(([path, content]) => ({ path, content }));
+    const facts = snapshot.map((i) => extractMultilangSyntaxFactsFromSource(i.content, { path: i.path, backend: loaded }));
+    const ws = createQueryWorkspace({ snapshot, multilangFacts: facts });
+    const callers = queryCallers(ws, { targetFile: "src/lib.rs", exportedName: "add", limit: 100 });
+    assert.deepEqual([...new Set(callers.items.map((c) => c.file))], ["src/main.rs"]);
+    assert.equal(callers.coverage, "complete-within-scope");
+
+    // An unknown macro could generate a call: no mined caller, honest partial.
+    const opaque = await build({
+      "src/lib.rs": lines(`pub fn add() -> i32 { 3 }`),
+      "src/main.rs": lines(
+        `use crate::add;`,
+        `fn main() { opaque_macro!(add()); }`,
+      ),
+    });
+    assert.deepEqual(opaque.callersOfBinding("src/lib.rs", "add"), []);
+    assert.ok(opaque.unresolved.some((u) => u.file === "src/main.rs" && u.reason === "opaque-macro-call"));
   });
 
   test("glob use is partial/textual; pub use cycles are typed unresolved", async () => {
@@ -530,6 +565,50 @@ describe("lua", () => {
     assert.deepEqual(graph.callersOfBinding("lib/mymod.lua", "run").map((c) => c.file), ["main.lua"]);
     assert.deepEqual(graph.importersOfFile("lib/mymod.lua").direct.map((e) => e.importerFile), ["main.lua"]);
   });
+
+  test("require-based test importer surfaces for a member export (add)", async () => {
+    const files = {
+      "src/calculator.lua": lines(
+        `local calculator = {}`,
+        `function calculator.add(a, b) return a + b end`,
+        `return calculator`,
+      ),
+      "main.lua": lines(
+        `local calculator = require("src.calculator")`,
+        `local x = calculator.add(1, 2)`,
+      ),
+      "tests/test_calculator.lua": lines(
+        `local calculator = require("src.calculator")`,
+        `local y = calculator.add(2, 3)`,
+      ),
+    };
+    const graph = await build(files);
+    assert.deepEqual(
+      [...new Set(graph.callersOfBinding("src/calculator.lua", "add").map((c) => c.file))].sort(),
+      ["main.lua", "tests/test_calculator.lua"],
+    );
+    // Module (require) bindings import the member's file: both importers,
+    // direct, so test classification can select the test file.
+    assert.deepEqual(
+      graph.importersOfBinding("src/calculator.lua", "add").direct.map((e) => e.importerFile).sort(),
+      ["main.lua", "tests/test_calculator.lua"],
+    );
+    // A name the module does not export must not gain module importers.
+    assert.deepEqual(graph.importersOfBinding("src/calculator.lua", "nonexistent").direct, []);
+
+    const loaded = await backend();
+    const snapshot = Object.entries(files).map(([path, content]) => ({ path, content }));
+    const facts = snapshot.map((i) => extractMultilangSyntaxFactsFromSource(i.content, { path: i.path, backend: loaded }));
+    const ws = createQueryWorkspace({ snapshot, multilangFacts: facts });
+    const tests = queryTests(ws, { targetFile: "src/calculator.lua", exportedName: "add", typeOnly: "include", limit: 100 });
+    assert.deepEqual(
+      [...tests.direct.items, ...tests.viaReexport.items].map((e) => e.file),
+      ["tests/test_calculator.lua"],
+    );
+    assert.equal(isMultilangTestPath("tests/test_calculator.lua"), true);
+    assert.equal(isMultilangTestPath("test_calculator.lua"), true);
+    assert.equal(isMultilangTestPath("src/calculator.lua"), false);
+  });
 });
 
 describe("bash", () => {
@@ -609,6 +688,7 @@ describe("shared graph contracts", () => {
     assert.equal(isMultilangTestPath("tests/ThingTests.cs"), true);
     assert.equal(isMultilangTestPath("spec/thing_spec.rb"), true);
     assert.equal(isMultilangTestPath("lua/thing_test.lua"), true);
+    assert.equal(isMultilangTestPath("lua/test_thing.lua"), true);
     assert.equal(isMultilangTestPath("tests/run.sh"), true);
     assert.equal(isMultilangTestPath("src/thing.py"), false);
     assert.equal(isMultilangTestPath("src/latest.py"), false);

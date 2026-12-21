@@ -39,6 +39,7 @@ import {
   type UnresolvedEntry,
 } from "./resolver.ts";
 import {
+  RUST_EVALUATING_MACROS,
   multilangGrammarForPath,
   type MultilangDeclaration,
   type MultilangStatementFact,
@@ -51,7 +52,7 @@ export type MultilangResolverOptions = ResolverOptions;
 /** Per-language partial-coverage notes surfaced in `graph.limits` when relevant. */
 export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   python: "python: relative imports resolve through package (__init__.py) chains; dynamic imports (__import__/importlib) are not resolved",
-  rust: "rust: macro-generated items, cfg-gated modules, and glob imports are partial; external crates resolve only when present in the snapshot",
+  rust: "rust: macro-generated items, cfg-gated modules, glob imports, and calls inside non-evaluating (opaque) macro invocations are partial; external crates resolve only when present in the snapshot",
   go: "go: dot/blank imports are partial (package contents are visible only heuristically); stdlib packages outside the snapshot are external",
   java: "java: wildcard and static imports are heuristic (textual-candidate); package visibility is approximated by package declarations and directory layout",
   c: "c/cpp: macro includes, conditional compilation, overloads, and header search beyond the snapshot (includer dir, workspace root, include dirs) are partial",
@@ -145,7 +146,7 @@ export function isMultilangTestPath(path: string): boolean {
   if (/(_test|\.test)\.go$/.test(basename)) return true;
   if (/^(Test|Benchmark).*\.(java|cs)$/.test(basename) || /Test(s)?\.(java|cs)$/.test(basename) || /TestCase\.(java|cs)$/.test(basename)) return true;
   if (/_spec\.rb$/.test(basename) || /_test\.rb$/.test(basename) || /^test_.*\.rb$/.test(basename)) return true;
-  if (/_test\.lua$/.test(basename) || /_spec\.lua$/.test(basename)) return true;
+  if (/_test\.lua$/.test(basename) || /_spec\.lua$/.test(basename) || /^test_.*\.lua$/.test(basename)) return true;
   if (/^test_.*\.(sh|bash)$/.test(basename) || /_test\.(sh|bash)$/.test(basename)) return true;
   if (/^(test_|.*_test)\.(c|cc|cpp|cxx|h|hpp|hxx)$/.test(basename)) return true;
   return false;
@@ -2013,6 +2014,16 @@ export function createMultilangResolverGraph(
           }
           continue;
         }
+        // Lua `local M = require("mod")` binds the whole module table
+        // (category "module"): importing it imports every exported member,
+        // so a member export (`calculator.add`, queried as `add`) gains the
+        // require site as a direct importer — this is what lets queryTests
+        // surface `tests/test_calculator.lua`. Guarded by targetExportsName
+        // so a missing member never gains module importers.
+        if (category === "module" && graphs.get(site.file)?.lang === "lua" && site.stmt.kind === "require" && targetExportsName) {
+          direct.push(entryFor("direct", [step], "resolved-config"));
+          continue;
+        }
         if (["package", "wildcard", "side-effect"].includes(category) && targetExportsName) {
           const confidence: ResolverConfidence = category === "wildcard" ? "textual-candidate" : "resolved-config";
           direct.push(entryFor("direct", [step], confidence));
@@ -2310,6 +2321,23 @@ export function createMultilangResolverGraph(
     };
     for (const path of keptPaths) {
       const g = graphs.get(path) as FileGraphML;
+      // Rust: calls inside non-evaluating macro invocations are not mined by
+      // the syntax extractor and could invisibly call anything, so each such
+      // invocation is an opaque unresolved fact — scoped coverage stays
+      // partial instead of claiming complete-within-scope over them.
+      if (g.lang === "rust") {
+        for (const call of g.facts.calls) {
+          if (call.kind !== "macro") continue;
+          const macroName = call.calleeText.replace(/!$/, "").split("::").pop() ?? "";
+          if (RUST_EVALUATING_MACROS.has(macroName)) continue;
+          push({
+            file: path, kind: "binding", specifier: null,
+            sourceName: macroName === "" ? null : macroName, localName: call.calleeBaseName,
+            exportedName: null, status: "unresolved", reason: "opaque-macro-call",
+            confidence: "unresolved", statementText: call.text, statementRange: call.range,
+          });
+        }
+      }
       for (const stmt of g.stmts) {
         if (stmt.kind === "package") continue;
         const isReExportStmt = stmt.isReExport || (g.lang === "python" && basenamePosix(path) === "__init__.py" && stmt.isFromImport);

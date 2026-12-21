@@ -200,6 +200,42 @@ describe("rust", () => {
     assert.equal(meth?.calleePropertyName, "distance");
     assert.ok(callByCallee(facts, "helper"));
   });
+
+  test("calls nested in evaluating macros are extracted; strings and unknown macros are not mined", async () => {
+    const source = [
+      `fn main() {`,
+      `  println!("add result: {}", add());`,
+      `  let s = format!("hi {}", greeter.format_greeting("Rust"));`,
+      `  println!("nested {}", format!("x {}", crate::add()));`,
+      `  let v = vec![add()];`,
+      `  println!("add() in a string is not a call");`,
+      `  unknown_macro!(foo());`,
+      `}`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("macro-calls.rs", source);
+    assert.equal(facts.parseStatus, "ok");
+    const add = callByCallee(facts, "add");
+    assert.ok(add, "add() nested in println! must be a call fact");
+    assert.equal(add.kind, "call");
+    assert.equal(add.calleeBaseName, "add");
+    assert.equal(add.calleePropertyName, null);
+    assert.equal(add.enclosingName, "main");
+    const member = callByCallee(facts, "greeter.format_greeting");
+    assert.ok(member);
+    assert.equal(member.calleeBaseName, "greeter");
+    assert.equal(member.calleePropertyName, "format_greeting");
+    const pathCall = callByCallee(facts, "crate::add");
+    assert.ok(pathCall);
+    assert.equal(pathCall.calleePropertyName, null);
+    // The string-literal `add()` text must not become a call: exactly the
+    // syntactic add() sites above (println!, nested crate::add is distinct, vec!).
+    assert.equal(facts.calls.filter((c) => c.calleeText === "add").length, 2);
+    // Unknown macros stay opaque: their token trees are not mined for calls.
+    assert.equal(callByCallee(facts, "foo"), undefined);
+    assert.ok(callByCallee(facts, "unknown_macro!"));
+    assert.ok(facts.limitReasons.some((r) => r.includes("opaque macro")));
+  });
 });
 
 describe("go", () => {

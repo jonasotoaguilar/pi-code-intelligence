@@ -16,7 +16,13 @@
  *   emits ONE statement per `import_spec` inside it (the spec is the complete import).
  * - Calls are syntactic callee text only. Ruby bare identifiers (`helper` with no
  *   receiver/arguments) are references, not `call` nodes, and are not call facts.
- *   Rust `macro_invocation` token trees are opaque text: calls inside them are missed.
+ *   Rust `macro_invocation` token trees: calls inside the well-known evaluating
+ *   macros (`println!`, `format!`, `vec!`, … — see `RUST_EVALUATING_MACROS`) are
+ *   extracted from the syntactic `identifier(token_tree)` shapes in the token
+ *   stream (never from string literals); every other macro invocation stays
+ *   opaque — its token tree is not mined, a limit reason is recorded, and the
+ *   multilang resolver reports it as an unresolved `opaque-macro-call` so
+ *   caller coverage can never claim complete over macro-generated code.
  * - JSON/YAML have no imports/declarations/calls. They parse `ok` and expose only
  *   `topLevelKeys` (top-level object keys with the value kind) as structural facts.
  *   A top-level JSON array / YAML sequence yields no keys (documented, not an error).
@@ -100,6 +106,18 @@ const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<MultilangGrammarId, string>>
 export const MULTILANG_GRAMMARS: readonly MultilangGrammarId[] = Object.freeze(
   Object.keys(MULTILANG_PACKAGE_BY_GRAMMAR) as MultilangGrammarId[],
 );
+
+/**
+ * Rust std/core macros whose non-format arguments are evaluated expressions, so a
+ * syntactic call shape inside their token tree is a defensible call fact
+ * (`println!("{}", add())`). Any other macro may discard, stringify, or generate
+ * code from its tokens, so calls inside it are NOT mined (see header).
+ */
+export const RUST_EVALUATING_MACROS: ReadonlySet<string> = Object.freeze(new Set([
+  "println", "print", "eprintln", "eprint", "format", "format_args", "write", "writeln",
+  "vec", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+  "panic", "todo", "unreachable", "dbg",
+]));
 
 /** Extension (lowercase, with dot) to grammar for this slice only. */
 const MULTILANG_GRAMMAR_BY_EXTENSION: Readonly<Record<string, MultilangGrammarId>> = Object.freeze({
@@ -1069,6 +1087,162 @@ export function extractMultilangSyntaxFactsFromSource(
     descend(node, ctx);
   }
 
+  // ---- Rust macro token trees ----------------------------------------------
+  // Inside a `token_tree`, tree-sitter-rust keeps a flat token stream: a call is
+  // the syntactic shape `path(token_tree)` (path = identifiers joined by `.`/`::`,
+  // optional turbofish), a member call is `base.method(token_tree)`. We only mine
+  // that shape, skip string literals (their text is never tokenized as code) and
+  // macro-definition/method-variable guards (`fn name()`, `$name(...)`), and only
+  // for macros in RUST_EVALUATING_MACROS — unknown macro arguments may be
+  // discarded/stringified/generated, so mining them would be guessing.
+  const RUST_TOKEN_KEYWORDS: ReadonlySet<string> = new Set([
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while",
+  ]);
+  const RUST_TOKEN_GUARD_PREV: ReadonlySet<string> = new Set([
+    "fn", "struct", "enum", "trait", "type", "mod", "let", "mut", "pub", "const", "static", "union", "impl",
+  ]);
+  const isRustSegment = (node: MultilangAstNodeLike): boolean =>
+    node.kind() === "identifier" || node.kind() === "type_identifier" || node.kind() === "field_identifier" ||
+    node.kind() === "crate" || node.kind() === "self" || node.kind() === "super";
+  const isParenTokenTree = (node: MultilangAstNodeLike): boolean =>
+    node.kind() === "token_tree" && kids(node)[0]?.text() === "(";
+  const OPAQUE_MACRO_LIMIT =
+    "rust: opaque macro invocation(s) are not mined for calls; macro-generated/unknown code may call functions invisibly (caller evidence is partial)";
+
+  function rustMacroName(node: MultilangAstNodeLike): string {
+    const before = kids(node).filter((c) => c.kind() !== "token_tree");
+    const leaves: MultilangAstNodeLike[] = [];
+    for (const child of before) collectLeaves(child, leaves);
+    for (let i = leaves.length - 1; i >= 0; i--) {
+      const leaf = leaves[i] as MultilangAstNodeLike;
+      if (isIdentifierLeaf(leaf)) return leaf.text();
+    }
+    return "";
+  }
+
+  function scanRustTokenList(tokens: readonly MultilangAstNodeLike[], ctx: WalkContext): void {
+    let i = 0;
+    while (i < tokens.length) {
+      const child = tokens[i] as MultilangAstNodeLike;
+      const kind = child.kind();
+      if (kind === "macro_invocation") {
+        handleRustMacro(child, ctx);
+        i++;
+        continue;
+      }
+      if (kind === "call_expression") {
+        emitCallFor(child, ctx);
+        descend(child, ctx);
+        i++;
+        continue;
+      }
+      if (kind === "token_tree") {
+        scanRustTokenTree(child, ctx);
+        i++;
+        continue;
+      }
+      if (isRustSegment(child)) {
+        const prev = tokens[i - 1];
+        if (prev !== undefined && (prev.text() === "." || prev.text() === "::" || prev.text() === "$" || RUST_TOKEN_GUARD_PREV.has(prev.text()))) {
+          i++;
+          continue;
+        }
+        if (RUST_TOKEN_KEYWORDS.has(child.text())) {
+          i++;
+          continue;
+        }
+        const segments: MultilangAstNodeLike[] = [child];
+        let j = i;
+        let malformed = false;
+        for (;;) {
+          const sep = tokens[j + 1];
+          if (sep === undefined || (sep.text() !== "." && sep.text() !== "::")) break;
+          const next = tokens[j + 2];
+          if (sep.text() === "::" && next?.text() === "<") {
+            // Turbofish `path::<T>(...)`: skip the balanced <...> then expect `(`.
+            let depth = 0;
+            let k = j + 2;
+            while (k < tokens.length) {
+              const t = (tokens[k] as MultilangAstNodeLike).text();
+              if (t === "<") depth++;
+              else if (t === ">") {
+                depth--;
+                if (depth === 0) break;
+              }
+              k++;
+            }
+            if (depth !== 0) malformed = true;
+            j = k;
+            break;
+          }
+          if (next !== undefined && isRustSegment(next) && !RUST_TOKEN_KEYWORDS.has(next.text())) {
+            segments.push(next);
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        const arg = malformed ? undefined : tokens[j + 1];
+        if (arg !== undefined && isParenTokenTree(arg)) {
+          const start = child.range().start.index;
+          const argStart = arg.range().start.index;
+          const end = arg.range().end.index;
+          const base = segments.find((s) => isIdentifierLeaf(s) || s.kind() === "self")?.text() ?? (segments[0] as MultilangAstNodeLike).text();
+          let property: string | null = segments.length > 1 ? (segments[segments.length - 1] as MultilangAstNodeLike).text() : null;
+          if (property === base) property = null;
+          let fullText = sliceBetween(start, end);
+          if (fullText.length > MAX_TEXT_CHARS) {
+            noteTruncation("fact text truncated at cap");
+            fullText = fullText.slice(0, MAX_TEXT_CHARS);
+          }
+          emitCall({
+            kind: "call",
+            calleeText: sliceBetween(start, argStart).trimEnd(),
+            calleeBaseName: base,
+            calleePropertyName: property,
+            text: fullText,
+            enclosingName: ctx.enclosingName,
+            range: makeRange(start, end),
+          });
+          scanRustTokenTree(arg, ctx);
+          i = j + 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      // Any other composite token (grouping kinds tree-sitter keeps here): scan its
+      // children as a token list, except literals whose text is never code.
+      if (kids(child).length > 0 && kind !== "string_literal" && kind !== "char_literal" && kind !== "byte_literal" && kind !== "raw_string_literal") {
+        scanRustTokenList(kids(child), ctx);
+      }
+      i++;
+    }
+  }
+
+  function scanRustTokenTree(tokenTree: MultilangAstNodeLike, ctx: WalkContext): void {
+    const all = kids(tokenTree);
+    const first = all[0];
+    const last = all[all.length - 1];
+    const delimiters = new Set(["(", "[", "{", ")", "]", "}"]);
+    const inner = all.length >= 2 && first !== undefined && last !== undefined && delimiters.has(first.text()) && delimiters.has(last.text())
+      ? all.slice(1, -1)
+      : all;
+    scanRustTokenList(inner, ctx);
+  }
+
+  function handleRustMacro(node: MultilangAstNodeLike, ctx: WalkContext): void {
+    emitCallFor(node, ctx, { kind: "macro" });
+    if (!RUST_EVALUATING_MACROS.has(rustMacroName(node))) {
+      if (!limitReasons.includes(OPAQUE_MACRO_LIMIT)) limitReasons.push(OPAQUE_MACRO_LIMIT);
+      return;
+    }
+    const tree = childOfKind(node, new Set(["token_tree"]));
+    if (tree !== undefined) scanRustTokenTree(tree, ctx);
+  }
+
   // ---- Rust -------------------------------------------------------------------
   function visitRust(node: MultilangAstNodeLike, ctx: WalkContext): void {
     const kind = node.kind();
@@ -1158,8 +1332,8 @@ export function extractMultilangSyntaxFactsFromSource(
       return;
     }
     if (kind === "macro_invocation") {
-      emitCallFor(node, ctx, { kind: "macro" });
-      return; // token_tree contents are opaque; do not descend for nested calls
+      handleRustMacro(node, ctx);
+      return;
     }
     descend(node, ctx);
   }
