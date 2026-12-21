@@ -1589,8 +1589,8 @@ describe("search granularity options (T1 S1-S4)", () => {
   });
 
   test("structuralUnavailable is role-based: a cie-named answered report is available, an unsupported one is not", () => {
-    // Retrieval still reports the structural role under the historical `codegraph` name;
-    // CIE answers arrive under that same role report, so availability must key on role+status.
+    // Retrieval reports the structural role under the provider's own name (cie for the
+    // native provider, codegraph by default), so availability keys on role+status, never name.
     const resultWith = (status: string): ExploreResult =>
       ({
         outcome: "found",
@@ -1601,7 +1601,7 @@ describe("search granularity options (T1 S1-S4)", () => {
           completeness: "complete-within-scope",
           unresolved: [],
           limits: [],
-          providers: [{ name: "code-intelligence", role: "structural", status }],
+          providers: [{ name: "cie", role: "structural", status }],
           estimatedTokens: 0,
           truncated: false,
           deadlineMs: 1_000,
@@ -1618,7 +1618,7 @@ describe("search granularity options (T1 S1-S4)", () => {
 });
 
 describe("search with the real CIE provider (providers.structural=cie composition)", () => {
-  async function cieTool(): Promise<{ tool: Registered; root: string; cleanup: () => Promise<void> }> {
+  async function cieTool(withCodegraphFallback = false): Promise<{ tool: Registered; root: string; cleanup: () => Promise<void> }> {
     const root = await mkdtemp(join(tmpdir(), "search-cie-e2e-"));
     const write = async (rel: string, content: string): Promise<void> => {
       const target = join(root, rel);
@@ -1651,7 +1651,39 @@ describe("search with the real CIE provider (providers.structural=cie compositio
     await write("src/dynamic.ts", 'export async function loadIt(): Promise<unknown> { return import("./decoy.ts"); }\n');
     const { createCodeIntelligenceProvider } = await import("../../../../lib/providers/code-intelligence.ts");
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
-    const structural = createCodeIntelligenceProvider({});
+    // Optional delegated fallback standing in for the composed CodeGraph provider: it
+    // answers only relationships, with codegraph provenance on its evidence.
+    const fallback = withCodegraphFallback
+      ? Object.assign(
+          fakeStructural({
+            relationships: (query) =>
+              evidenceResult([
+                {
+                  id: "codegraph:callers:src/payload.py:payload_caller",
+                  kind: "relation",
+                  provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+                  confidence: "inferred",
+                  freshness: "current",
+                  refs: [
+                    refTo(
+                      sha256(`workspace:${root}`),
+                      sha256("def build_payload(item: object) -> str:\n    return str(item)\n"),
+                      "src/payload.py",
+                      1,
+                      2,
+                      "payload_caller",
+                    ),
+                  ],
+                  relation: "calls",
+                  from: "payload_caller",
+                  to: query.symbol,
+                },
+              ]),
+          }),
+          { providerName: "codegraph" },
+        )
+      : undefined;
+    const structural = createCodeIntelligenceProvider(fallback === undefined ? {} : { fallback });
     const textual = createRipgrepProvider() as never;
     const cieDeps: SearchToolDeps = {
       providers: () => ({ structural, textual }),
@@ -1682,11 +1714,15 @@ describe("search with the real CIE provider (providers.structural=cie compositio
     try {
       const definition = await run(tool, root, "def", { query: "stringify" });
       assert.match(definition, /src\/stringify\.ts/, definition);
+      assert.match(definition, /providers: cie \(structural\) answered/, definition);
+      assert.doesNotMatch(definition, /codegraph \(structural\)/, definition);
       assert.match(definition, /Coverage: complete-within-scope/, definition);
       assert.doesNotMatch(definition, /Limitations:/, definition);
       assert.ok(Buffer.byteLength(definition, "utf8") <= 2000, `definition bytes ${Buffer.byteLength(definition, "utf8")}`);
 
       const callers = await run(tool, root, "callers", { query: "who calls stringify?" });
+      assert.match(callers, /providers: cie \(structural\) answered/, callers);
+      assert.doesNotMatch(callers, /codegraph/, callers);
       assert.match(callers, /Caller: src\/alias\.ts/, callers);
       assert.match(callers, /Caller: src\/consumer\.ts/, callers);
       assert.doesNotMatch(callers, /Caller: [^\n]*decoy/, callers);
@@ -1752,6 +1788,23 @@ describe("search with the real CIE provider (providers.structural=cie compositio
       const pyCallers = await run(tool, root, "pyrel", { query: "who calls build_payload?" });
       assert.match(pyCallers, /build_payload/, pyCallers);
       assert.match(pyCallers, /structural-relations:unsupported/, pyCallers);
+      assert.match(pyCallers, /Coverage: partial/, pyCallers);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("a delegated multilang relationship is labelled cie+codegraph-fallback with its fallback cause, never cie alone", async () => {
+    const { tool, root, cleanup } = await cieTool(true);
+    try {
+      const pyCallers = await run(tool, root, "pyfallback", { query: "who calls build_payload?" });
+      assert.match(pyCallers, /payload_caller/, pyCallers);
+      assert.match(pyCallers, /cie\+codegraph-fallback \(structural\)/, pyCallers);
+      assert.match(
+        pyCallers,
+        /fallback:cie-unsupported:relationships:multilang-relationships-unsupported/,
+        pyCallers,
+      );
       assert.match(pyCallers, /Coverage: partial/, pyCallers);
     } finally {
       await cleanup();

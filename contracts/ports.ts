@@ -413,6 +413,20 @@ export interface CommandRunner {
 
 /** Structural graph provider (CodeGraph CLI in the current transport). */
 export interface StructuralProvider {
+  /**
+   * Report label for this provider (for example `codegraph` or `cie`), used for coverage
+   * provider entries. Optional for backwards compatibility: when absent, retrieval falls
+   * back to its historical default label (`codegraph`), so existing providers and test
+   * doubles keep their previous reporting unchanged.
+   */
+  providerName?: string;
+  /**
+   * Report label of a fallback provider this provider delegates to on its terminal
+   * outcomes (for example `codegraph` behind a `cie` primary). Retrieval uses it only to
+   * label delegated evidence honestly (e.g. `cie+codegraph-fallback`); absent means no
+   * fallback label is available and a generic `fallback` suffix is used instead.
+   */
+  fallbackProviderName?: string;
   capabilities(): ProviderCapabilities;
   /** Classifies the index state; never initializes a project on its own. */
   open(ctx: RequestContext): Promise<ProviderOpenResult>;

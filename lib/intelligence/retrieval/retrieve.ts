@@ -56,8 +56,58 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
  * throws: a provider failure is a limitation reported next to whatever evidence exists.
  */
 
+/** Historical default structural report label, kept for providers that declare none. */
 export const STRUCTURAL_PROVIDER_NAME = "codegraph";
 export const TEXTUAL_PROVIDER_NAME = "ripgrep";
+
+/**
+ * The structural report label for one call: an explicit deps override wins, then the
+ * composed provider's declared `providerName`, then the historical `codegraph` default
+ * (so unlabelled providers and test doubles report exactly as before).
+ */
+function structuralBaseLabel(deps: ExploreRetrievalDeps): string {
+  return deps.structuralProviderName ?? deps.structural?.providerName ?? STRUCTURAL_PROVIDER_NAME;
+}
+
+/**
+ * When a valued structural result reports delegation (`fallback:…` limits, as the CIE
+ * provider emits), the structural coverage entry is renamed to name both providers
+ * (e.g. `cie+codegraph-fallback`) so a delegated answer is never presented as the
+ * primary provider's own. Returns the entry's current (possibly upgraded) name.
+ */
+function upgradedStructuralName(
+  state: State,
+  baseLabel: string,
+  provider: StructuralProvider | undefined,
+  limits: readonly string[],
+): string {
+  const entry = state.providers.find((report) => report.role === "structural");
+  const current = entry?.name ?? baseLabel;
+  if (current !== baseLabel || !limits.some((limit) => limit.startsWith("fallback:"))) {
+    return current;
+  }
+  const fallback = provider?.fallbackProviderName;
+  const next = fallback === undefined ? `${baseLabel}-fallback` : `${baseLabel}+${fallback}-fallback`;
+  if (entry !== undefined) {
+    entry.name = next;
+  }
+  return next;
+}
+
+/**
+ * Distinct structural candidates, whatever label their own evidence provenance carries
+ * (a CIE primary and its delegated fallback items can coexist in one call). Textual and
+ * knowledge candidates are the only other pools, identified by their provider names.
+ */
+function structuralCandidatesFrom(state: State): number {
+  let count = 0;
+  for (const candidate of state.candidates.values()) {
+    if (candidate.provider !== TEXTUAL_PROVIDER_NAME && candidate.provider !== KNOWLEDGE_PROVIDER_NAME) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 /**
  * A query that asks for callers across re-exports (or transitive callers) names a set the one
@@ -84,6 +134,12 @@ function asksForTransitiveCallers(query: string): boolean {
 
 export interface ExploreRetrievalDeps {
   readonly structural?: StructuralProvider;
+  /**
+   * Report-label override for the structural provider, winning over its declared
+   * `providerName`. Absent (the shipped wiring): the provider's own label, else the
+   * historical `codegraph` default.
+   */
+  readonly structuralProviderName?: string;
   readonly textual?: TextSearchProvider;
   /** Composed only while knowledge retrieval is enabled; absent means the kinds cannot answer. */
   readonly knowledge?: KnowledgeProvider;
@@ -228,15 +284,21 @@ function candidateFrom(
   rank: number,
   depth: number,
   direction?: Candidate["direction"],
+  fromProvenance = false,
 ): Candidate | undefined {
   const ref = evidence.refs[0];
   if (ref === undefined) {
     return undefined;
   }
+  // Structural evidence carries its real provider/operation in its provenance (the
+  // provider that actually answered — primary or delegated fallback); the call-site
+  // values remain the default for evidence that declares none. For the shipped
+  // CodeGraph provider these are the same strings, so its output is unchanged.
   const base = {
     id: evidence.id,
-    provider,
-    operation,
+    provider: fromProvenance && evidence.provenance.provider.length > 0 ? evidence.provenance.provider : provider,
+    operation:
+      fromProvenance && evidence.provenance.operation.length > 0 ? evidence.provenance.operation : operation,
     relativePath: ref.relativePath,
     startLine: ref.startLine,
     endLine: ref.endLine,
@@ -296,10 +358,11 @@ function collectEvidence(
   operation: string,
   depth: number,
   direction?: Candidate["direction"],
+  fromProvenance = false,
 ): string[] {
   const ids: string[] = [];
   for (const [index, evidence] of items.entries()) {
-    const candidate = candidateFrom(evidence, provider, operation, index, depth, direction);
+    const candidate = candidateFrom(evidence, provider, operation, index, depth, direction, fromProvenance);
     if (candidate === undefined || state.candidates.has(candidate.id)) {
       ids.push(evidence.id);
       continue;
@@ -389,6 +452,8 @@ export async function retrieveExploration(
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
   let routing = routeContent(intent, request.content, budgets.maxTerms);
   const structuralProvider = routing.structural ? deps.structural : undefined;
+  const structuralBaseName = structuralBaseLabel(deps);
+  let structuralName = structuralBaseName;
   const textualProvider = routing.textual ? deps.textual : undefined;
   /** Shown when a composed provider was not asked, so a narrowed call is never a silent skip. */
   const restricted = `content=${routing.selection} restricted this call to ${contentKindLabel(
@@ -433,7 +498,7 @@ export async function retrieveExploration(
     let structuralUsable = false;
     if (structuralProvider === undefined) {
       setProvider(state, {
-        name: STRUCTURAL_PROVIDER_NAME,
+        name: structuralName,
         role: "structural",
         status: "skipped",
         detail:
@@ -444,7 +509,7 @@ export async function retrieveExploration(
       const opened = await safeCall(() => structural.open(phaseContext()));
       if (opened.status === "failed") {
         setProvider(state, {
-          name: STRUCTURAL_PROVIDER_NAME,
+          name: structuralName,
           role: "structural",
           status: "failed",
           detail: opened.error,
@@ -455,12 +520,12 @@ export async function retrieveExploration(
         switch (open.status) {
           case "ready":
             structuralUsable = true;
-            setProvider(state, { name: STRUCTURAL_PROVIDER_NAME, role: "structural", status: "answered" });
+            setProvider(state, { name: structuralName, role: "structural", status: "answered" });
             break;
           case "dirty":
             structuralUsable = true;
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "answered",
               detail: "the index reports pending changes",
@@ -470,7 +535,7 @@ export async function retrieveExploration(
           case "degraded":
             structuralUsable = true;
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "answered",
               detail: open.detail,
@@ -479,7 +544,7 @@ export async function retrieveExploration(
             break;
           case "missing":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "not-initialized",
               detail: open.detail,
@@ -492,7 +557,7 @@ export async function retrieveExploration(
             break;
           case "unavailable":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "unavailable",
               detail: open.detail,
@@ -502,7 +567,7 @@ export async function retrieveExploration(
             break;
           case "failed":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "failed",
               detail: open.detail,
@@ -533,7 +598,7 @@ export async function retrieveExploration(
         if (outcome.status === "failed") {
           state.limits.push(`structural-error:${outcome.error}`);
           setProvider(state, {
-            name: STRUCTURAL_PROVIDER_NAME,
+            name: structuralName,
             role: "structural",
             status: "failed",
             detail: outcome.error,
@@ -549,7 +614,7 @@ export async function retrieveExploration(
         if (value.status === "timeout") {
           state.limits.push(`structural-timeout:${String(value.deadlineMs)}`);
           setProvider(state, {
-            name: STRUCTURAL_PROVIDER_NAME,
+            name: structuralName,
             role: "structural",
             status: "timeout",
             detail: `after ${String(value.deadlineMs)} ms`,
@@ -562,21 +627,21 @@ export async function retrieveExploration(
           state.limits.push(`structural-${value.status}:${message}`);
           if (value.status === "backend-failure" && value.reason === "missing-index") {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "not-initialized",
               detail: value.detail,
             });
           } else if (value.status === "backend-failure" && value.reason === "missing-backend") {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "unavailable",
               detail: value.detail,
             });
           } else {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: value.status === "unsupported" ? "unsupported" : value.status === "denied" ? "denied" : "failed",
               detail: message,
@@ -593,6 +658,7 @@ export async function retrieveExploration(
           for (const entry of value.value.unresolved) {
             state.unresolved.push(entry);
           }
+          structuralName = upgradedStructuralName(state, structuralBaseName, deps.structural, value.value.limits);
           if (value.status === "stale") {
             for (const stale of value.stale) {
               state.stale.push(stale);
@@ -606,15 +672,15 @@ export async function retrieveExploration(
             state.limits.push(`scope-filtered:${scopePrefix ?? ""}`);
           }
           found += items.length;
-          const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "query --json", 0);
+          const ids = collectEvidence(state, items, structuralName, "query --json", 0, undefined, true);
           if (ids.length > 0) {
-            state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${term}`, ids });
+            state.lists.push({ source: `${structuralName}:${term}`, ids });
           }
         }
       }
       if (asked > 0 && !terminal) {
         setProvider(state, {
-          name: STRUCTURAL_PROVIDER_NAME,
+          name: structuralName,
           role: "structural",
           status: found > 0 ? "answered" : "no-matches",
           ...(found > 0 ? {} : { detail: "no symbol matched the query" }),
@@ -761,7 +827,7 @@ export async function retrieveExploration(
     let knowledgeNoMatches = false;
 
     const codeCandidates = (): number =>
-      candidatesFrom(state, STRUCTURAL_PROVIDER_NAME) + candidatesFrom(state, TEXTUAL_PROVIDER_NAME);
+      structuralCandidatesFrom(state) + candidatesFrom(state, TEXTUAL_PROVIDER_NAME);
 
     /**
      * One knowledge round: discovery, bounded extraction, and the evidence it produced. The two
@@ -996,7 +1062,7 @@ export async function retrieveExploration(
     // Both backends have answered, so what they returned decides which evidence is authoritative;
     // the shape hint only breaks a tie. With no evidence at all the hint is published unchanged.
     const evidenceSelection = selectEvidence(intent, {
-      structuralCandidates: candidatesFrom(state, STRUCTURAL_PROVIDER_NAME),
+      structuralCandidates: structuralCandidatesFrom(state),
       textualCandidates: candidatesFrom(state, TEXTUAL_PROVIDER_NAME),
     });
 
@@ -1356,6 +1422,8 @@ async function expand(
   if (structural === undefined || remaining() <= 0) {
     return "ok";
   }
+  const structuralBaseName = structuralBaseLabel(deps);
+  let structuralName = structuralBaseName;
 
   const initialIds = [...state.candidates.keys()];
   if (initialIds.length === 0) {
@@ -1429,6 +1497,7 @@ async function expand(
     for (const limit of value.value.limits) {
       state.limits.push(limit);
     }
+    structuralName = upgradedStructuralName(state, structuralBaseName, structural, value.value.limits);
     if (value.status === "stale") {
       for (const stale of value.stale) {
         state.stale.push(stale);
@@ -1436,10 +1505,10 @@ async function expand(
       }
     }
     const items = value.value.items.filter((item) => item.kind === "relation");
-    const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, operation, depth, direction);
+    const ids = collectEvidence(state, items, structuralName, operation, depth, direction, true);
     if (ids.length > 0) {
       const suffix = depth > 1 ? ":depth2" : "";
-      state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${direction}:${symbol}${suffix}`, ids });
+      state.lists.push({ source: `${structuralName}:${direction}:${symbol}${suffix}`, ids });
     }
     for (const id of ids) {
       const candidate = state.candidates.get(id);

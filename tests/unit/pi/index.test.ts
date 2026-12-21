@@ -788,9 +788,13 @@ describe("extension wiring", () => {
     // the CodeGraph provider declares none until a status probe observes an index.
     assert.deepEqual([...cie.capabilities().languages].sort(), ["javascript", "typescript"]);
     assert.equal(cie.capabilities().consistentSnapshot, false);
+    assert.equal(cie.providerName, "cie", "the cie composition reports itself as cie, not codegraph");
+    assert.equal(cie.fallbackProviderName, "codegraph", "the cie composition wires its fallback label");
     await cie.close();
     const codegraph = structuralProviders(stateFor("codegraph"));
     assert.ok(codegraph, "default codegraph composition unchanged");
+    assert.equal(codegraph.providerName, "codegraph");
+    assert.equal(codegraph.fallbackProviderName, undefined);
     assert.deepEqual([...codegraph.capabilities().languages], []);
     await codegraph.close();
     assert.equal(structuralProviders(stateFor("none")), undefined, "none composes no structural provider");
@@ -819,6 +823,8 @@ describe("extension wiring", () => {
       assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
       assert.match(resultText(outcome), /refreshSession/);
       assert.match(resultText(outcome), /src\/display\.ts/);
+      assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
+      assert.doesNotMatch(resultText(outcome), /codegraph \(structural\)/, resultText(outcome));
       assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE answer must not initialize a CodeGraph index");
       assert.equal(await exists(storePath), true, "the CIE answer went through the env-isolated index store");
       await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);

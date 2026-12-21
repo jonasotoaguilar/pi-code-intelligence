@@ -155,7 +155,8 @@ describe("createCodeIntelligenceProvider: search", () => {
       assert.equal(decl["confidence"], "verified");
       assert.equal(decl["freshness"], "current");
       const prov = decl["provenance"] as Record<string, unknown>;
-      assert.equal(prov["provider"], "code-intelligence");
+      assert.equal(prov["provider"], "cie");
+      assert.equal(provider.providerName, "cie", "the CIE composition reports itself as cie");
     } finally {
       tree.cleanup();
     }
@@ -429,6 +430,7 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
   function fakeFallback(tree: TempTree): { provider: StructuralProvider; calls: string[] } {
     const calls: string[] = [];
     const provider: StructuralProvider = {
+      providerName: "codegraph",
       capabilities: () => ({
         search: true, inspect: true, relationships: true, impact: true,
         sync: true, consistentSnapshot: false, cancellation: true, languages: [],
@@ -504,7 +506,11 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
       const delegated = await provider.search(deniedCtx, { term: "stringify" });
       assert.deepEqual(fake.calls, ["search"]);
       assert.equal(delegated.status, "partial");
-      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:code-intelligence-denied:")));
+      assert.equal(provider.providerName, "cie");
+      assert.equal(provider.fallbackProviderName, "codegraph", "the injected fallback label travels with the CIE provider");
+      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:cie-denied:")));
+      const delegatedItems = (valued(delegated).value as { items: readonly { provenance: { provider: string } }[] }).items;
+      assert.equal(delegatedItems[0]?.provenance.provider, "fake", "delegated evidence keeps the fallback's own provenance");
       const items = (valued(delegated).value as { items: readonly unknown[] }).items;
       assert.equal(items.length, 1);
     } finally {
@@ -727,7 +733,7 @@ describe("createCodeIntelligenceProvider: multi-language search", () => {
       const delegated = await provider.relationships(contextFor(tree.root), { direction: "callers", symbol: "greet_py" });
       assert.deepEqual(calls, ["relationships"]);
       assert.equal(delegated.status, "partial");
-      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:code-intelligence-unsupported:relationships:multilang-relationships-unsupported")));
+      assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:cie-unsupported:relationships:multilang-relationships-unsupported")));
     } finally {
       tree.cleanup();
       await provider.close();

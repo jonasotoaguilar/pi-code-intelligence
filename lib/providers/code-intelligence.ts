@@ -42,7 +42,10 @@
  * once, only for terminal CIE outcomes (`unsupported`, `denied`,
  * `backend-failure` — which includes missing-index/missing-backend reasons),
  * with the same ctx/query. Valued fallback results are prefixed with a
- * `fallback:code-intelligence-…` limit and downgraded to `partial`;
+ * `fallback:cie-…` limit and downgraded to `partial`; delegated evidence keeps
+ * the fallback provider's own provenance, and this provider exposes its
+ * `providerName` plus the fallback's label (`fallbackProviderName`, when the
+ * injected fallback declares one) so retrieval can report delegation honestly.
  * `ok`/`no-matches`/`partial`/`stale`/`timeout`/`cancelled` results from CIE
  * itself never delegate. `snapshot()` stays typed-unsupported (the CIE
  * in-memory snapshot is not a consistent exported snapshot) and `close()`
@@ -98,7 +101,8 @@ import {
 } from "../code-intelligence/syntax-multilang.ts";
 import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/indexer.ts";
 
-export const CODE_INTELLIGENCE_PROVIDER_NAME = "code-intelligence";
+/** Report label of the native CIE provider, in evidence provenance and coverage. */
+export const CODE_INTELLIGENCE_PROVIDER_NAME = "cie";
 
 export interface CodeIntelligenceProviderOptions {
   /** Delegated to once on terminal CIE outcomes only; never consulted otherwise. */
@@ -721,7 +725,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       };
     }
     if (!("value" in delegated)) return delegated;
-    const prefix = `fallback:code-intelligence-${terminalSummary(outcome)}`;
+    const prefix = `fallback:${CODE_INTELLIGENCE_PROVIDER_NAME}-${terminalSummary(outcome)}`;
     const delegatedLimits = delegated.status === "partial" ? delegated.limits : [];
     const limits = dedupe([prefix, ...delegatedLimits]);
     const value = delegated.value as unknown as Record<string, unknown>;
@@ -1355,6 +1359,9 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   }
 
   return {
+    providerName: CODE_INTELLIGENCE_PROVIDER_NAME,
+    ...(fallback?.providerName === undefined ? {} : { fallbackProviderName: fallback.providerName }),
+
     capabilities(): ProviderCapabilities {
       return {
         search: true,
