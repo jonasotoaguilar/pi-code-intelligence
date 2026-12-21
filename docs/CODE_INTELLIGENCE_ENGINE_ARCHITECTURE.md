@@ -1,6 +1,6 @@
 # Code Intelligence Engine (CIE) — native code-intelligence architecture (research + proposed design)
 
-> Positioning (2026-12-20): CIE is the native **Code Graph / evidence pillar** of a broader **Context Engine** (see [`CONTEXT_ENGINE_RESEARCH.md`](CONTEXT_ENGINE_RESEARCH.md)). The Context Engine also covers knowledge/memory, static analysis, project/change context, context selection/routing, and a verification gate; CIE remains the first-party code-evidence provider.
+> Positioning (2026-12-20): CIE is the native **Code Graph / evidence pillar** of a broader **Context Engine** (see [`CONTEXT_ENGINE_RESEARCH.md`](CONTEXT_ENGINE_RESEARCH.md)). The Context Engine also covers knowledge/memory, static analysis, project/change context, context selection/routing, and a verification gate; **Engram is the designated Knowledge Base/memory backend** (external prerequisite/setup: [`ENGRAM_KNOWLEDGE_BASE.md`](ENGRAM_KNOWLEDGE_BASE.md)), while CIE remains the first-party code-evidence provider.
 
 Status: **proposal for discussion**, not an accepted ADR yet. Scope: first-party evidence provider
 to run alongside/inside Pi, with CodeGraph kept as fallback. Companion documents:

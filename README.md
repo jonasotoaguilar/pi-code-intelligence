@@ -23,6 +23,18 @@ Not sure which one to open? [docs/README.md](docs/README.md) maps each question 
 
 Two names recur below. *Documentation and configuration retrieval* (E-12..E-15) is also called *non-code retrieval* or *knowledge retrieval*, and its flag is `features.knowledgeRetrieval`. The *gate slice* is the subset that the early evidence gate G0 in [plan §12](docs/IMPLEMENTATION_PLAN.md#12-early-evidence-gate-g0) must prove before the rest of the core work starts.
 
+## Knowledge base / memory (Engram)
+
+For the Context Engine's durable knowledge/memory front we use **Engram** (local-first Go binary
+with SQLite/FTS5, CLI/MCP, and Pi-native `mem_*` tools via `gentle-engram`). It is an **external
+prerequisite**, not bundled in this package: install the core binary from
+<https://github.com/Gentleman-Programming/engram> (e.g. `brew install gentleman-programming/tap/engram`
+or a release/`go install`) and enable Pi integration with `engram setup pi` (or
+`pi install npm:gentle-engram@0.9.0` + `pi-engram init`), then restart Pi. CIE remains our
+deterministic Code Graph/evidence provider; Engram stores durable decisions, conventions, learnings
+and memory, and is verified against current code before being treated as code fact. Full setup,
+integration boundary, privacy/retention and troubleshooting: [`docs/ENGRAM_KNOWLEDGE_BASE.md`](docs/ENGRAM_KNOWLEDGE_BASE.md).
+
 ## Quick path
 
 1. Read [PRD.md](PRD.md) for what the product must do, then the capability status below for what exists today.
