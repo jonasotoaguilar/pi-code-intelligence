@@ -404,3 +404,29 @@ describe("loadWorkspaceSnapshot: SFC + custom file-level grammars (T22)", () => 
     }
   });
 });
+
+describe("loadWorkspaceSnapshot: T22 remaining-19 languages (T22b)", () => {
+  test("includes ets/cshtml/swift/tf/vb/erl with observed languages", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("src/Ark.ets", `export function arktsMarker() { return 1 }\n`);
+      tree.write("src/View.cshtml", `@code { public string RazorMarker() { return "x"; } }\n`);
+      tree.write("src/Greeter.swift", `func swiftMarker() {}\n`);
+      tree.write("infra/main.tf", `variable "region" {}\n`);
+      tree.write("src/Greeter.vb", `Public Class GreeterVb\nEnd Class\n`);
+      tree.write("src/greeter.erl", `-module(greetermod).\n`);
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      const snap = outcome.snapshot;
+      for (const p of ["src/Ark.ets", "src/View.cshtml", "src/Greeter.swift", "infra/main.tf", "src/Greeter.vb", "src/greeter.erl"]) {
+        assert.ok(snap.files.has(p), p);
+      }
+      for (const lang of ["arkts", "razor", "swift", "terraform", "vbnet", "erlang"]) {
+        assert.ok(snap.languages.includes(lang), `${lang}: ${snap.languages.join(",")}`);
+      }
+    } finally {
+      tree.cleanup();
+    }
+  });
+});

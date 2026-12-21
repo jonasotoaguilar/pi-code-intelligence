@@ -102,6 +102,7 @@ import {
   extractMultilangSyntaxFactsFromSource,
   loadDefaultMultilangBackend,
   MULTILANG_CUSTOM_FILE_GRAMMARS,
+  MULTILANG_LEXICAL_GRAMMARS,
   MULTILANG_SFC_GRAMMARS,
   multilangGrammarForPath,
   type MultilangAstBackend,
@@ -125,6 +126,9 @@ const MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP: ReadonlySet<string> = new Set([
   ...MULTILANG_RELATIONSHIP_GRAMMARS,
   "php",
   ...MULTILANG_SFC_GRAMMARS,
+  "arkts",
+  "razor",
+  ...MULTILANG_LEXICAL_GRAMMARS,
 ]);
 
 export interface CodeIntelligenceProviderOptions {
@@ -184,6 +188,8 @@ interface SearchCandidate {
   readonly statementKind?: string;
   readonly targetKind?: string;
   readonly operation: string;
+  /** Lexical textual-candidate facts: provider evidence is "inferred", never "verified". */
+  readonly inferred?: boolean;
 }
 
 type EnsureResult =
@@ -580,7 +586,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       if (blocked !== null) return blocked;
       const grammar = multilangGrammarForPath(target.path) as string;
       let facts: MultilangSyntaxFileFacts;
-      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar);
+      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || MULTILANG_LEXICAL_GRAMMARS.has(grammar);
       if (backend === null && !isCustom) {
         facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
       } else {
@@ -592,7 +598,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             available = false;
           } else {
             // SFC grammars have no package of their own: probe the delegated TS grammar.
-            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar;
+            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) || grammar === "arkts" ? "TypeScript" : grammar === "razor" ? "csharp" : grammar;
             available = backend.ensureLanguage !== undefined
               ? await backend.ensureLanguage(probeGrammar).catch(() => false)
               : true;
@@ -942,6 +948,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           signature: decl.signature,
           declaration: true,
           operation: `search:multilang-declaration:${grammar}`,
+          ...(MULTILANG_LEXICAL_GRAMMARS.has(grammar) ? { inferred: true } : {}),
         });
       }
       for (const stmt of facts.statements) {
@@ -960,6 +967,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           statementKind: stmt.kind,
           targetKind: stmt.targetKind,
           operation: `search:multilang-statement:${stmt.kind}`,
+          ...(MULTILANG_LEXICAL_GRAMMARS.has(grammar) ? { inferred: true } : {}),
         });
       }
       for (const keyFact of facts.topLevelKeys) {
@@ -1009,7 +1017,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             id: `code-intelligence:symbol:${verified.ref.relativePath}:${verified.ref.startLine}:${candidate.name}`,
             kind: "symbol",
             provenance: provenance(candidate.operation, entry.snapshot.revision),
-            confidence: "verified",
+            confidence: candidate.inferred === true ? "inferred" : "verified",
             freshness: "current",
             refs: [verified.ref],
             name: candidate.name,
@@ -1020,7 +1028,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             id: `code-intelligence:statement:${candidate.statementKind}:${verified.ref.relativePath}:${verified.ref.startLine}:${candidate.name}`,
             kind: "symbol",
             provenance: provenance(candidate.operation, entry.snapshot.revision),
-            confidence: "verified",
+            confidence: candidate.inferred === true ? "inferred" : "verified",
             freshness: "current",
             refs: [verified.ref],
             name: candidate.name,

@@ -105,13 +105,41 @@ export type MultilangGrammarId =
   | "xml"
   | "properties"
   | "liquid"
-  | "twig";
+  | "twig"
+  | "arkts"
+  | "razor"
+  | "swift"
+  | "kotlin"
+  | "dart"
+  | "pascal"
+  | "scala"
+  | "luau"
+  | "objc"
+  | "r"
+  | "solidity"
+  | "nix"
+  | "cfml"
+  | "cfscript"
+  | "cfquery"
+  | "cobol"
+  | "vbnet"
+  | "erlang"
+  | "terraform";
 
 /** Single-file-component grammars: script/frontmatter blocks delegate to the builtin JS/TS extractor in `./syntax.ts` (no extra grammar package). */
 export const MULTILANG_SFC_GRAMMARS: ReadonlySet<string> = new Set(["vue", "svelte", "astro"]);
 
 /** Custom file-level grammars extracted with bounded textual scans (no AST grammar, like upstream CodeGraph file-level languages): xml/properties/liquid/twig. */
 export const MULTILANG_CUSTOM_FILE_GRAMMARS: ReadonlySet<string> = new Set(["xml", "properties", "liquid", "twig"]);
+
+/** Grammars delegating whole files/blocks to an installed grammar: ArkTS -> TypeScript (whole file), Razor -> C#/TS blocks. */
+export const MULTILANG_TS_DELEGATED_GRAMMARS: ReadonlySet<string> = new Set(["arkts"]);
+
+/** WASM-only languages with NO installed grammar package in this environment: bounded lexical (textual-candidate, partial) extraction only — never an AST claim. */
+export const MULTILANG_LEXICAL_GRAMMARS: ReadonlySet<string> = new Set([
+  "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix",
+  "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform",
+]);
 
 /** Optional `@ast-grep/lang-*` package per DYNAMIC grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). SFC/custom grammars have no package. */
 const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<string, string>> = Object.freeze({
@@ -178,6 +206,40 @@ const MULTILANG_GRAMMAR_BY_EXTENSION: Readonly<Record<string, MultilangGrammarId
   ".properties": "properties",
   ".liquid": "liquid",
   ".twig": "twig",
+  ".ets": "arkts",
+  ".cshtml": "razor",
+  ".razor": "razor",
+  ".swift": "swift",
+  ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".dart": "dart",
+  ".pas": "pascal",
+  ".dpr": "pascal",
+  ".dpk": "pascal",
+  ".lpr": "pascal",
+  ".scala": "scala",
+  ".sc": "scala",
+  ".luau": "luau",
+  ".m": "objc",
+  ".mm": "objc",
+  ".r": "r",
+  ".sol": "solidity",
+  ".nix": "nix",
+  ".cfc": "cfml",
+  ".cfm": "cfml",
+  ".cfs": "cfscript",
+  ".cfquery": "cfquery",
+  ".cbl": "cobol",
+  ".cob": "cobol",
+  ".cobol": "cobol",
+  ".cpy": "cobol",
+  ".vb": "vbnet",
+  ".erl": "erlang",
+  ".hrl": "erlang",
+  ".escript": "erlang",
+  ".tf": "terraform",
+  ".tfvars": "terraform",
+  ".tofu": "terraform",
 });
 
 /** The grammar for one path, or `null` when outside this slice (JS/TS stays in `syntax.ts`). */
@@ -304,6 +366,8 @@ export interface MultilangSyntaxFileFacts {
   readonly parseStatus: SyntaxParseStatus;
   readonly provenance: "verified-syntax";
   readonly confidence: "verified-syntax" | "none";
+  /** Honesty tier beyond the legacy literal fields: "textual-candidate" for bounded lexical fallback grammars, "delegated-ast" for ArkTS/Razor block delegation; undefined = native AST grammar. */
+  readonly evidenceTier?: "textual-candidate" | "delegated-ast";
   readonly errors: readonly SyntaxParseError[];
   readonly truncated: boolean;
   readonly limitReasons: readonly string[];
@@ -842,6 +906,678 @@ function extractCustomFileFacts(
   };
 }
 
+// ---- T22 remaining-19: ArkTS/Razor delegation + bounded lexical fallbacks ----
+// ArkTS (.ets) delegates the whole file to the builtin TypeScript extractor
+// (ArkTS is a TS superset; ArkTS-only declarative syntax may parser-fail
+// honestly). Razor (.cshtml/.razor) delegates @code/@functions/@{ } blocks to
+// the C# grammar (wrapped so members parse) and <script> blocks to TS/JS, with
+// every range remapped onto the original file; @using/@model lines and markup
+// `@expr()` / PascalCase component usages are bounded textual facts. The 17
+// WASM-only languages have NO installed grammar here: a bounded regex/lexical
+// extractor produces declarations/import-like statements/calls with
+// evidenceTier "textual-candidate", confidence "none" (the legacy
+// `provenance: "verified-syntax"` field is the shared literal type forced by
+// query.ts consumers outside this slice; evidenceTier + limitReasons + the
+// resolver's textual-candidate confidences carry the truth — never an AST
+// claim), partial limits, comment/string masking, and the shared caps.
+
+function evidenceTierOf(grammar: string | null): "textual-candidate" | "delegated-ast" | undefined {
+  if (grammar !== null && MULTILANG_LEXICAL_GRAMMARS.has(grammar)) return "textual-candidate";
+  if (grammar === "arkts" || grammar === "razor") return "delegated-ast";
+  return undefined;
+}
+
+interface LexMaskResult { readonly code: string; readonly masked: string; readonly unterminated: boolean }
+
+function lexCommentStyles(lang: string): { line: readonly string[]; block: readonly (readonly [string, string])[] } {
+  const slash: (readonly [string, string])[] = [["/*", "*/"]];
+  switch (lang) {
+    case "swift": case "kotlin": case "dart": case "scala": case "objc": case "solidity": case "cfscript": case "terraform":
+      return { line: ["//", ...(lang === "terraform" ? ["#"] : [])], block: slash };
+    case "nix": return { line: ["#"], block: slash };
+    case "r": return { line: ["#"], block: [] };
+    case "luau": return { line: ["--"], block: [["--[[", "]]"]] };
+    case "pascal": return { line: ["//"], block: [["{", "}"], ["(*", "*)"]] };
+    case "vbnet": return { line: ["'"], block: [] };
+    case "erlang": return { line: ["%"], block: [] };
+    case "cobol": return { line: ["*>"], block: [] };
+    case "cfml": return { line: [], block: [["<!---", "-->"], ["<!--", "-->"]] };
+    case "cfquery": return { line: ["--"], block: [["<!--", "-->"]] };
+    default: return { line: [], block: [] };
+  }
+}
+
+function lexStringClosers(lang: string): readonly { open: string; close: string; dbl?: boolean }[] {
+  const std = [
+    { open: '"""', close: '"""' }, { open: "'''", close: "'''" }, { open: "```", close: "```" },
+    { open: '"', close: '"' }, { open: "'", close: "'" }, { open: "`", close: "`" },
+  ];
+  switch (lang) {
+    case "vbnet": return [{ open: '"', close: '"', dbl: true }];
+    case "pascal": return [{ open: "'", close: "'", dbl: true }];
+    case "luau": return [{ open: "[[", close: "]]" }, { open: '"', close: '"' }, { open: "'", close: "'" }];
+    case "nix": return [{ open: "''", close: "''" }, { open: '"', close: '"' }];
+    case "cobol": return [{ open: '"', close: '"' }, { open: "'", close: "'" }];
+    case "erlang": return [{ open: '"', close: '"' }];
+    case "cfml": case "cfquery": return [{ open: '"', close: '"' }, { open: "'", close: "'" }];
+    default: return std;
+  }
+}
+
+function maskLexical(source: string, lang: string): LexMaskResult {
+  const styles = lexCommentStyles(lang);
+  const strings = lexStringClosers(lang);
+  const blank = (ch: string): string => (ch === "\n" ? "\n" : " ");
+  let code = "";
+  let masked = "";
+  let unterminated = false;
+  let i = 0;
+  let lineStart = true;
+  const startsWith = (s: string, at: number): boolean => source.startsWith(s, at);
+  while (i < source.length) {
+    const ch = source[i] as string;
+    // COBOL fixed-format: * or / in column 1 starts a comment line.
+    if (lang === "cobol" && lineStart && (ch === "*" || ch === "/") && !(source[i + 1] === ">")) {
+      while (i < source.length && source[i] !== "\n") { code += " "; masked += " "; i++; }
+      continue;
+    }
+    let handled = false;
+    for (const [open, close] of styles.block) {
+      if (!startsWith(open, i)) continue;
+      const endAt = source.indexOf(close, i + open.length);
+      const stop = endAt === -1 ? source.length : endAt + close.length;
+      if (endAt === -1) unterminated = true;
+      for (let j = i; j < stop; j++) { const c = source[j] as string; code += blank(c); masked += blank(c); if (c === "\n") lineStart = true; else if (c !== " " && c !== "\t" && c !== "\r") lineStart = false; }
+      i = stop; handled = true; break;
+    }
+    if (handled) continue;
+    let lineComment: string | null = null;
+    for (const lc of styles.line) if (startsWith(lc, i)) { lineComment = lc; break; }
+    if (lineComment !== null) {
+      while (i < source.length && source[i] !== "\n") { code += " "; masked += " "; i++; }
+      continue;
+    }
+    let str: { open: string; close: string; dbl?: boolean } | null = null;
+    for (const s of strings) if (startsWith(s.open, i)) { str = s; break; }
+    if (str !== null) {
+      const openLen = str.open.length;
+      let j = i + openLen;
+      let closed = false;
+      while (j < source.length) {
+        const c = source[j] as string;
+        if (str.dbl !== true && c === "\\") { j += 2; continue; }
+        if (str.dbl === true && c === str.close && source[j + 1] === str.close) { j += 2; continue; }
+        if (startsWith(str.close, j)) { j += str.close.length; closed = true; break; }
+        if (c === "\n" && str.open.length === 1) break; // unterminated single-line string: stop at EOL
+        j++;
+      }
+      if (!closed) unterminated = true;
+      const stop = Math.min(j, source.length);
+      for (let k = i; k < stop; k++) {
+        const c = source[k] as string;
+        code += c;
+        masked += blank(c);
+        lineStart = c === "\n";
+      }
+      i = stop; handled = true;
+    }
+    if (handled) continue;
+    code += ch; masked += ch;
+    if (ch === "\n") lineStart = true;
+    else if (ch !== " " && ch !== "\t" && ch !== "\r") lineStart = false;
+    i++;
+  }
+  return { code, masked, unterminated };
+}
+
+interface LexDeclRule {
+  readonly re: RegExp;
+  readonly kind: MultilangDeclarationKind;
+  readonly nameGroup?: number;
+  readonly altGroup?: number;
+  readonly fixedName?: string;
+}
+
+const LEX_DECL_SOURCE_CODE: ReadonlySet<string> = new Set(["cfml", "cfquery", "terraform"]);
+
+function lexDeclRules(lang: string): readonly LexDeclRule[] {
+  const r = (re: RegExp, kind: MultilangDeclarationKind, nameGroup = 1, altGroup?: number): LexDeclRule =>
+    altGroup !== undefined ? { re, kind, nameGroup, altGroup } : { re, kind, nameGroup };
+  switch (lang) {
+    case "swift": return [
+      r(/\b(?:class|struct|enum|actor|protocol|extension)\s+([A-Za-z_]\w*)/g, "class"),
+      r(/\bfunc\s+([A-Za-z_]\w*)/g, "function"),
+      r(/\btypealias\s+(\w+)/g, "type-alias"),
+      r(/\b(?:let|var)\s+([A-Za-z_]\w*)/g, "variable"),
+    ];
+    case "kotlin": return [
+      r(/\b(?:data\s+|sealed\s+|inner\s+|annotation\s+)?(?:class|interface|object|enum\s+class)\s+(\w+)/g, "class"),
+      r(/\bfun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(\w+)\s*\(/g, "function"),
+      r(/\btypealias\s+(\w+)/g, "type-alias"),
+      r(/\b(?:val|var)\s+(\w+)/g, "variable"),
+    ];
+    case "dart": return [
+      r(/\b(?:class|mixin|enum|extension)\s+(\w+)/g, "class"),
+      r(/(?:^|\n)[ \t]*(?:static\s+|factory\s+|external\s+)*(?:[\w<>?]+\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*(?:async\s*)?(?:\{|=>)/g, "function"),
+      r(/\b(?:final|const|var)\s+(?:[\w<>?]+\s+)?(\w+)\s*=/g, "variable"),
+    ];
+    case "pascal": return [
+      r(/^\s*unit\s+([A-Za-z_]\w*)\s*;/gim, "module"),
+      r(/\btype\s+([A-Za-z_]\w*)\s*=\s*(?:class|record|interface|object)\b/gi, "class"),
+      r(/\b(?:function|procedure)\s+([A-Za-z_]\w*)/gi, "function"),
+      r(/^\s*const\s+([A-Za-z_]\w*)/gim, "const"),
+      r(/^\s*var\s+([A-Za-z_]\w*)/gim, "variable"),
+    ];
+    case "scala": return [
+      r(/\btrait\s+(\w+)/g, "trait"),
+      r(/\b(?:class|object|enum)\s+(\w+)/g, "class"),
+      r(/\bdef\s+(\w+)\s*(?:\(|=|:)/g, "function"),
+      r(/\btype\s+(\w+)\s*=/g, "type-alias"),
+      r(/\b(?:val|var)\s+(\w+)/g, "variable"),
+    ];
+    case "luau": return [
+      r(/\bfunction\s+([A-Za-z_][\w.]*)\s*\(/g, "function"),
+      r(/\blocal\s+([A-Za-z_]\w*)\s*=/g, "variable"),
+      r(/\bexport\s+type\s+(\w+)/g, "type-alias"),
+    ];
+    case "objc": return [
+      r(/@protocol\s+(\w+)/g, "interface"),
+      r(/@(?:interface|implementation|class)\s+(\w+)/g, "class"),
+      r(/^\s*[-+]\s*\([^)]*\)\s*([A-Za-z_]\w*)/gm, "method"),
+      r(/\b@property\b[^;\n]*?([A-Za-z_]\w*)\s*;/g, "property"),
+      r(/\btypedef\b[^;\n]*?\b([A-Za-z_]\w*)\s*;/g, "type-alias"),
+    ];
+    case "r": return [
+      r(/\b([A-Za-z_.][\w.]*)\s*(?:<-|=)\s*function\s*\(/g, "function"),
+      r(/\b([A-Za-z_.][\w.]*)\s*<-\s*(?!function\b)/g, "variable"),
+    ];
+    case "solidity": return [
+      r(/\binterface\s+(\w+)/g, "interface"),
+      r(/\b(?:contract|library)\s+(\w+)/g, "class"),
+      r(/\bfunction\s+(\w+)\s*\(/g, "function"),
+      r(/\bmodifier\s+(\w+)/g, "function"),
+      r(/\bstruct\s+(\w+)/g, "struct"),
+      r(/\benum\s+(\w+)/g, "enum"),
+      r(/\bevent\s+(\w+)\s*\(/g, "variable"),
+    ];
+    case "nix": return [
+      r(/(?:^|\n)[ \t]*(?:let\s+)?([A-Za-z_][\w'-]*)\s*=/g, "variable"),
+    ];
+    case "cfml": return [
+      r(/<cfcomponent\b[^>]*?\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, "class", 1, 2),
+      r(/<cffunction\b[^>]*?\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, "function", 1, 2),
+      r(/<cfset\s+([A-Za-z_]\w*)\s*=/gi, "variable"),
+      r(/<cfquery\b[^>]*?\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, "variable", 1, 2),
+    ];
+    case "cfscript": return [
+      r(/\bcomponent\s+(\w+)/g, "class"),
+      r(/\binterface\s+(\w+)/g, "interface"),
+      r(/\bfunction\s+(\w+)\s*\(/g, "function"),
+      r(/\b(?:var|local|const|let)\s+(\w+)\s*=/g, "variable"),
+    ];
+    case "cfquery": return [
+      r(/<cfquery\b[^>]*?\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, "variable", 1, 2),
+    ];
+    case "cobol": return [
+      r(/\bPROGRAM-ID\.\s*([A-Za-z][\w-]*)/gi, "module"),
+      r(/^\s*(?:01|05|77)\s+([A-Za-z][\w-]*)/gim, "variable"),
+      r(/^([A-Z][A-Z0-9-]*)\.\s*$/gim, "function"),
+    ];
+    case "vbnet": return [
+      r(/\bModule\s+(\w+)/gi, "module"),
+      r(/\b(?:Class|Interface|Structure|Enum)\s+(\w+)/gi, "class"),
+      r(/\b(?:Function|Sub)\s+(\w+)/gi, "function"),
+      r(/\bProperty\s+(\w+)/gi, "property"),
+      r(/\bConst\s+(\w+)/gi, "const"),
+      r(/\bDim\s+(\w+)/gi, "variable"),
+    ];
+    case "erlang": return [
+      r(/-module\(\s*([\w@]+)\s*\)/g, "module"),
+      r(/^([a-z][\w@]*)\s*\([^)]*\)\s*(?:when\b[^->]*)?->/gm, "function"),
+      r(/^\s*([A-Z][\w]*)\s*=/gm, "variable"),
+    ];
+    case "terraform": return [
+      r(/^\s*(?:resource|data)\s+"([^"]+)"(?:\s+"([^"]+)")?/gm, "variable", 2, 1),
+      r(/^\s*variable\s+"([^"]+)"/gm, "variable"),
+      r(/^\s*output\s+"([^"]+)"/gm, "property"),
+      r(/^\s*module\s+"([^"]+)"/gm, "module"),
+      r(/^\s*provider\s+"([^"]+)"/gm, "namespace"),
+      { re: /^\s*locals\b/gm, kind: "namespace", fixedName: "locals" },
+    ];
+    default: return [];
+  }
+}
+
+const LEX_CALL_KEYWORDS: ReadonlySet<string> = new Set([
+  "if", "for", "while", "switch", "catch", "return", "function", "func", "fun", "def", "procedure",
+  "select", "when", "new", "typeof", "sizeof", "class", "struct", "interface", "enum", "trait",
+  "object", "var", "let", "const", "val", "import", "export", "package", "module", "unit",
+]);
+
+function extractLexicalFacts(
+  source: string,
+  path: string,
+  grammar: string,
+  baseSource: MultilangSyntaxFileFacts["source"],
+): MultilangSyntaxFileFacts {
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const rangeIn = (s: number, e: number): SyntaxRange => rangeInSource(source, lineStarts, bytePrefix, s, e);
+  const { code, masked, unterminated } = maskLexical(source, grammar);
+  const statements: MultilangStatementFact[] = [];
+  const declarations: MultilangDeclaration[] = [];
+  const calls: MultilangCallFact[] = [];
+  const limitReasons: string[] = [
+    `${grammar}: textual-candidate lexical fallback (partial) — no AST grammar is installed or claimed; declarations/imports/calls are bounded regex facts over comment/string-masked source, so dynamic, overloaded, macro-generated, or string-built code may be missed or misattributed`,
+  ];
+  if (unterminated) limitReasons.push(`${grammar}: unterminated comment/string masked to end-of-file; facts after it are not claimed`);
+  let truncated = false;
+  const noteTrunc = (reason: string): void => { truncated = true; if (!limitReasons.includes(reason)) limitReasons.push(reason); };
+
+  const declNameOffsets = new Set<number>();
+  const seenDecl = new Set<string>();
+  const declSrc = LEX_DECL_SOURCE_CODE.has(grammar) ? code : masked;
+  for (const rule of lexDeclRules(grammar)) {
+    rule.re.lastIndex = 0;
+    for (let m = rule.re.exec(declSrc); m !== null; m = rule.re.exec(declSrc)) {
+      const name = rule.fixedName ?? (m[rule.nameGroup ?? 1] ?? (rule.altGroup !== undefined ? m[rule.altGroup] : undefined));
+      if (name === undefined || name === "") continue;
+      const key = `${m.index}:${name}:${rule.kind}`;
+      if (seenDecl.has(key)) continue;
+      seenDecl.add(key);
+      if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); break; }
+      const nameAt = m[0].indexOf(name);
+      if (nameAt >= 0) declNameOffsets.add(m.index + nameAt);
+      const exported = !(rule.kind === "variable" || rule.kind === "property" || rule.kind === "field");
+      declarations.push({
+        name, kind: rule.kind, exported, visibility: null, enclosingName: null,
+        signature: m[0].trim().slice(0, MAX_SIGNATURE_CHARS),
+        text: source.slice(m.index, Math.min(m.index + m[0].length, m.index + MAX_TEXT_CHARS)),
+        range: rangeIn(m.index, m.index + m[0].length),
+      });
+    }
+  }
+
+  const pushStmt = (kind: MultilangStatementKind, start: number, end: number, specifier: string | null, bindings: MultilangStatementFact["bindings"] = [], declaredNames: readonly string[] = []): void => {
+    if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("statement facts truncated at cap"); return; }
+    statements.push({
+      kind, text: source.slice(start, Math.min(end, start + MAX_TEXT_CHARS)), range: rangeIn(start, end),
+      specifier, bindings, declaredNames, isNamespace: bindings.some((b) => b.kind === "namespace"),
+      isSideEffect: bindings.length === 0, partial: specifier === null,
+      targetKind: kind === "package" ? "package" : specifier !== null ? "module" : "unknown",
+    });
+  };
+  const binding = (sourceName: string, localName: string | null, kind: SyntaxBinding["kind"], start: number, end: number): SyntaxBinding => ({
+    kind, sourceName, localName, exportedName: null, isTypeOnly: false, text: sourceName, range: rangeIn(start, end),
+  });
+  const lastSeg = (spec: string): string => spec.split(/[.\/\\:]+/).filter((s) => s.length > 0).pop() ?? spec;
+
+  const each = (re: RegExp, src: string, fn: (m: RegExpExecArray) => void): void => {
+    re.lastIndex = 0;
+    for (let m = re.exec(src); m !== null; m = re.exec(src)) fn(m);
+  };
+  switch (grammar) {
+    case "swift":
+      each(/^\s*@testable\s+import\s+([A-Za-z_][\w.]*)/gm, code, (m) => pushStmt("import", m.index, m.index + m[0].length, m[1] as string, [binding(lastSeg(m[1] as string), lastSeg(m[1] as string), "named", m.index, m.index + m[0].length)]));
+      each(/^\s*import\s+([A-Za-z_][\w.]*)/gm, code, (m) => pushStmt("import", m.index, m.index + m[0].length, m[1] as string, [binding(lastSeg(m[1] as string), lastSeg(m[1] as string), "named", m.index, m.index + m[0].length)]));
+      break;
+    case "kotlin":
+      each(/^\s*import\s+([A-Za-z_][\w.]*?)\s*$/gm, code, (m) => {
+        let spec = m[1] as string; let b: SyntaxBinding;
+        if (spec.endsWith(".*")) { spec = spec.slice(0, -2); b = binding("*", null, "namespace", m.index, m.index + m[0].length); }
+        else b = binding(lastSeg(spec), lastSeg(spec), "named", m.index, m.index + m[0].length);
+        pushStmt("import", m.index, m.index + m[0].length, spec, [b]);
+      });
+      break;
+    case "dart":
+      each(/\b(import|export|part)\s+(?:"([^"]+)"|'([^']+)')/g, code, (m) => {
+        const spec = (m[2] ?? m[3]) as string;
+        const kind: MultilangStatementKind = m[1] === "export" ? "export" : m[1] === "part" ? "source" : "import";
+        pushStmt(kind, m.index, m.index + m[0].length, spec, kind === "import" ? [binding(lastSeg(spec.replace(/\.[^/]+$/, "")), lastSeg(spec.replace(/\.[^/]+$/, "")), "namespace", m.index, m.index + m[0].length)] : []);
+      });
+      break;
+    case "pascal":
+      each(/\buses\s+([^;]+);/gi, code, (m) => {
+        for (const part of (m[1] as string).split(",")) {
+          const name = part.trim().split(/\s+/)[0] as string;
+          if (name !== "") pushStmt("use", m.index, m.index + m[0].length, name, [binding(name, name, "named", m.index, m.index + m[0].length)]);
+        }
+      });
+      break;
+    case "scala":
+      each(/^\s*package\s+([A-Za-z_][\w.]*)/gm, code, (m) => pushStmt("package", m.index, m.index + m[0].length, m[1] as string, [], [m[1] as string]));
+      each(/^\s*import\s+([A-Za-z_][\w.]*)(?:\s*\.\s*\{([^}]*)\})?/gm, code, (m) => {
+        let spec = m[1] as string;
+        const braces = m[2] as string | undefined;
+        const binds: SyntaxBinding[] = [];
+        if (braces !== undefined) {
+          for (const raw of braces.split(",")) {
+            const item = raw.trim(); if (item === "") continue;
+            const as = /^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/.exec(item);
+            binds.push(as !== null ? binding(as[1] as string, as[2] as string, "named", m.index, m.index + m[0].length) : binding(item, item, "named", m.index, m.index + m[0].length));
+          }
+        } else if (spec.endsWith("._")) { spec = spec.slice(0, -2); binds.push(binding("*", null, "namespace", m.index, m.index + m[0].length)); }
+        else binds.push(binding(lastSeg(spec), lastSeg(spec), "named", m.index, m.index + m[0].length));
+        pushStmt("import", m.index, m.index + m[0].length, spec, binds);
+      });
+      break;
+    case "luau":
+      each(/(?:\blocal\s+([A-Za-z_]\w*)\s*=\s*)?\brequire\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*\)/g, code, (m) => {
+        const spec = (m[2] ?? m[3]) as string;
+        const local = m[1] as string | undefined;
+        pushStmt("require", m.index, m.index + m[0].length, spec, local !== undefined ? [binding(spec, local, "named", m.index, m.index + m[0].length)] : []);
+      });
+      each(/(?:\blocal\s+([A-Za-z_]\w*)\s*=\s*)?\brequire\s+(?:"([^"]+)"|'([^']+)')(?!\s*\()/g, code, (m) => {
+        const spec = (m[2] ?? m[3]) as string;
+        const local = m[1] as string | undefined;
+        pushStmt("require", m.index, m.index + m[0].length, spec, local !== undefined ? [binding(spec, local, "named", m.index, m.index + m[0].length)] : []);
+      });
+      break;
+    case "objc":
+      each(/^\s*#\s*(?:import|include)\s*(?:"([^"]+)"|<([^>]+)>)/gm, code, (m) => pushStmt("include", m.index, m.index + m[0].length, (m[1] ?? m[2]) as string));
+      break;
+    case "r":
+      each(/\b(?:library|require)\s*\(\s*"?([A-Za-z_.][\w.]*)"?\s*\)/g, code, (m) => pushStmt("import", m.index, m.index + m[0].length, m[1] as string, [binding(m[1] as string, m[1] as string, "namespace", m.index, m.index + m[0].length)]));
+      each(/\bsource\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*\)/g, code, (m) => pushStmt("source", m.index, m.index + m[0].length, (m[1] ?? m[2]) as string));
+      break;
+    case "solidity":
+      each(/^\s*import\s+(?:(\*)\s+as\s+(\w+)|(\{[^}]*\})\s+from\s+)?"([^"]+)"/gm, code, (m) => {
+        const binds: SyntaxBinding[] = [];
+        if (m[2] !== undefined) binds.push(binding("*", m[2], "namespace", m.index, m.index + m[0].length));
+        else if (m[3] !== undefined) for (const raw of (m[3] as string).replace(/[{}]/g, "").split(",")) { const n = raw.trim(); if (n !== "") binds.push(binding(n, n, "named", m.index, m.index + m[0].length)); }
+        pushStmt("import", m.index, m.index + m[0].length, m[4] as string, binds);
+      });
+      break;
+    case "nix":
+      each(/(?:([A-Za-z_][\w'-]*)\s*=\s*)?\bimport\s+(\.\.?\/[^\s;]+|<[^>]+>|\/[^\s;]+)/g, code, (m) => {
+        const spec = (m[2] as string).replace(/;$/, "").replace(/\)$/, "");
+        pushStmt("import", m.index, m.index + m[0].length, spec, m[1] !== undefined ? [binding(spec, m[1] as string, "named", m.index, m.index + m[0].length)] : []);
+      });
+      break;
+    case "cfml":
+      each(/<cfinclude\b[^>]*?\btemplate\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, code, (m) => pushStmt("include", m.index, m.index + m[0].length, (m[1] ?? m[2]) as string));
+      break;
+    case "cfquery": {
+      const m = /\bdatasource\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(code);
+      if (m !== null) pushStmt("source", m.index, m.index + m[0].length, (m[1] ?? m[2]) as string);
+      break;
+    }
+    case "cobol":
+      each(/\bCOPY\s+([A-Za-z][\w-]*)\s*\./gi, code, (m) => pushStmt("include", m.index, m.index + m[0].length, m[1] as string));
+      break;
+    case "vbnet":
+      each(/^\s*Imports\s+([A-Za-z_][\w.]*)/gim, code, (m) => pushStmt("import", m.index, m.index + m[0].length, m[1] as string, [binding(lastSeg(m[1] as string), lastSeg(m[1] as string), "named", m.index, m.index + m[0].length)]));
+      break;
+    case "erlang":
+      each(/-include\(\s*"([^"]+)"\s*\)/g, code, (m) => pushStmt("include", m.index, m.index + m[0].length, m[1] as string));
+      each(/-import\(\s*([\w@]+)\s*,\s*\[([^\]]*)\]\)/g, code, (m) => {
+        const binds = (m[2] as string).split(",").map((s) => s.trim().split("/")[0] as string).filter((s) => s !== "")
+          .map((n) => binding(n, n, "named", m.index, m.index + m[0].length));
+        pushStmt("use", m.index, m.index + m[0].length, m[1] as string, binds);
+      });
+      each(/^\s*-module\(\s*([\w@]+)\s*\)/gm, code, (m) => pushStmt("package", m.index, m.index + m[0].length, m[1] as string, [], [m[1] as string]));
+      break;
+    case "terraform":
+      each(/\bsource\s*=\s*"([^"]+)"/g, code, (m) => pushStmt("source", m.index, m.index + m[0].length, m[1] as string));
+      break;
+    default: break;
+  }
+
+  const seenCall = new Set<string>();
+  const pushCall = (calleeText: string, start: number, end: number): void => {
+    const property = calleeText.includes(".") ? (calleeText.split(".").pop() as string) : null;
+    const base = calleeText.split(".")[0] ?? calleeText;
+    if (LEX_CALL_KEYWORDS.has(property ?? base)) return;
+    const key = `${start}:${calleeText}`;
+    if (seenCall.has(key)) return;
+    seenCall.add(key);
+    if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); return; }
+    calls.push({
+      kind: "call", calleeText, calleeBaseName: base, calleePropertyName: property,
+      text: source.slice(start, Math.min(end, start + MAX_TEXT_CHARS)), enclosingName: null, range: rangeIn(start, end),
+    });
+  };
+  if (grammar === "cobol") {
+    each(/\bCALL\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z][\w-]*))/gi, code, (m) => {
+      const name = (m[1] ?? m[2] ?? m[3]) as string;
+      pushCall(name, m.index, m.index + m[0].length);
+    });
+  }
+  {
+    const callRe = /([A-Za-z_][\w]*(?:[.!:][\w]+)*)\s*\(/g;
+    for (let m = callRe.exec(masked); m !== null; m = callRe.exec(masked)) {
+      const callee = (m[1] as string).replace(/\s+/g, "");
+      if (declNameOffsets.has(m.index)) continue;
+      pushCall(callee, m.index, m.index + (m[1] as string).length);
+    }
+  }
+
+  const byStart = <T extends { readonly range: SyntaxRange }>(a: T, b: T): number => a.range.startUtf16 - b.range.startUtf16 || a.range.endUtf16 - b.range.endUtf16;
+  statements.sort(byStart); declarations.sort(byStart); calls.sort(byStart);
+  return {
+    path, grammar, language: grammar,
+    parseStatus: "ok",
+    provenance: "verified-syntax",
+    confidence: "none",
+    evidenceTier: "textual-candidate",
+    errors: [], truncated, limitReasons, source: baseSource,
+    statements, declarations, calls, topLevelKeys: [],
+  };
+}
+
+function extractArktsFacts(
+  source: string,
+  path: string,
+  backend: MultilangAstBackend,
+  baseSource: MultilangSyntaxFileFacts["source"],
+): MultilangSyntaxFileFacts {
+  const limitReasons = [`arkts: delegated-ast (partial) — whole file parsed with the builtin TypeScript grammar; ArkTS-only declarative syntax (@Component struct/build, decorators beyond TS) may parser-fail honestly`];
+  try {
+    const bf = extractSyntaxFactsFromSource(source, { path, backend, grammar: "TypeScript" });
+    const failed = bf.parseStatus !== "ok" || bf.errors.length > 0;
+    return {
+      path, grammar: "arkts", language: "arkts",
+      parseStatus: failed ? "parser-failure" : "ok",
+      provenance: "verified-syntax",
+      confidence: failed && bf.declarations.length === 0 ? "none" : "verified-syntax",
+      evidenceTier: "delegated-ast",
+      errors: bf.errors, truncated: bf.truncated, limitReasons, source: baseSource,
+      statements: bf.statements.map((stmt) => ({
+        kind: stmt.kind, text: stmt.text, range: stmt.range, specifier: stmt.specifier,
+        bindings: stmt.bindings, declaredNames: stmt.declaredNames, isNamespace: stmt.isNamespace,
+        isSideEffect: stmt.isSideEffect, partial: false, targetKind: stmt.specifier !== null ? "module" : "unknown",
+      })),
+      declarations: bf.declarations.map((d) => ({ name: d.name, kind: d.kind, exported: d.exported, visibility: null, enclosingName: null, signature: d.signature, text: d.text, range: d.range })),
+      calls: bf.calls.map((c) => ({ kind: c.kind === "new" ? "new" as const : "call" as const, calleeText: c.calleeText, calleeBaseName: c.calleeBaseName, calleePropertyName: c.calleePropertyName, text: c.text, enclosingName: c.enclosingName, range: c.range })),
+      topLevelKeys: [],
+    };
+  } catch (error) {
+    return {
+      path, grammar: "arkts", language: "arkts", parseStatus: "parser-failure",
+      provenance: "verified-syntax", confidence: "none", evidenceTier: "delegated-ast",
+      errors: [{ message: `parser-failure: arkts TS delegation failed: ${error instanceof Error ? error.message : String(error)}` }],
+      truncated: false, limitReasons, source: baseSource,
+      statements: [], declarations: [], calls: [], topLevelKeys: [],
+    };
+  }
+}
+
+function findBalancedBlockEnd(source: string, openBrace: number): number {
+  let depth = 0;
+  let i = openBrace;
+  while (i < source.length) {
+    const ch = source[i] as string;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch; i++;
+      while (i < source.length && source[i] !== quote) { if (source[i] === "\\") i++; i++; }
+      i++; continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") { while (i < source.length && source[i] !== "\n") i++; continue; }
+    if (ch === "/" && source[i + 1] === "*") { const e = source.indexOf("*/", i + 2); i = e === -1 ? source.length : e + 2; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}") { depth--; if (depth === 0) return i; }
+    i++;
+  }
+  return -1;
+}
+
+function extractRazorFacts(
+  source: string,
+  path: string,
+  backend: MultilangAstBackend,
+  baseSource: MultilangSyntaxFileFacts["source"],
+): MultilangSyntaxFileFacts {
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const rangeIn = (s: number, e: number): SyntaxRange => rangeInSource(source, lineStarts, bytePrefix, s, e);
+  const statements: MultilangStatementFact[] = [];
+  const declarations: MultilangDeclaration[] = [];
+  const calls: MultilangCallFact[] = [];
+  const errors: SyntaxParseError[] = [];
+  const limitReasons = [`razor: delegated-ast (partial) — @code/@functions/@{ } blocks delegate to the C# grammar and <script> blocks to TS/JS with ranges remapped to the original file; markup contributes only @using/@model statements, @expr() calls, and PascalCase component usages (markup expressions are not parsed as code)`];
+  const maskSpans: { start: number; end: number }[] = [];
+  let failed = false;
+  let truncated = false;
+  const noteTrunc = (reason: string): void => { truncated = true; if (!limitReasons.includes(reason)) limitReasons.push(reason); };
+
+  const remapRange = (r: SyntaxRange, delta: number): SyntaxRange => rangeIn(r.startUtf16 + delta, r.endUtf16 + delta);
+
+  const delegateCsharp = (content: string, contentStart: number, prefix: string, label: string): void => {
+    maskSpans.push({ start: contentStart - 1, end: contentStart + content.length + 1 });
+    const wrapped = prefix + content + "}";
+    let bf: MultilangSyntaxFileFacts;
+    try {
+      bf = extractMultilangSyntaxFactsFromSource(wrapped, { path, backend, grammar: "csharp" });
+    } catch (error) {
+      failed = true;
+      errors.push({ message: `razor ${label} block at line ${rangeIn(contentStart, contentStart).startLine}: parser-failure: ${error instanceof Error ? error.message : String(error)}` });
+      return;
+    }
+    const delta = contentStart - prefix.length;
+    if (bf.parseStatus !== "ok" || bf.errors.length > 0) {
+      failed = true;
+      for (const e of bf.errors) errors.push({ message: `razor ${label} block at line ${rangeIn(contentStart, contentStart).startLine}: ${e.message}` });
+      // Bounded lexical fallback for this block only: method shapes + calls.
+      const methodRe = /\b(?:void|int|string|bool|var|Task(?:<[^>\n]+>)?|async\s+Task(?:<[^>\n]+>)?)\s+([A-Za-z_]\w*)\s*\(/g;
+      for (let m = methodRe.exec(content); m !== null; m = methodRe.exec(content)) {
+        if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); break; }
+        const at = contentStart + m.index;
+        declarations.push({ name: m[1] as string, kind: "method", exported: true, visibility: null, enclosingName: null, signature: m[0].trim().slice(0, MAX_SIGNATURE_CHARS), text: m[0], range: rangeIn(at, at + m[0].length) });
+      }
+      const callRe = /([A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)*)\s*\(/g;
+      for (let m = callRe.exec(content); m !== null; m = callRe.exec(content)) {
+        if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+        const callee = m[1] as string;
+        const at = contentStart + m.index;
+        calls.push({ kind: "call", calleeText: callee, calleeBaseName: callee.split(".")[0] ?? callee, calleePropertyName: callee.includes(".") ? (callee.split(".").pop() as string) : null, text: m[0], enclosingName: null, range: rangeIn(at, at + callee.length) });
+      }
+      return;
+    }
+    for (const stmt of bf.statements) {
+      if (stmt.range.startUtf16 < prefix.length) continue;
+      if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("statement facts truncated at cap"); break; }
+      statements.push({ ...stmt, range: remapRange(stmt.range, delta), bindings: stmt.bindings.map((b) => ({ ...b, range: remapRange(b.range, delta) })) });
+    }
+    for (const d of bf.declarations) {
+      if (d.range.startUtf16 < prefix.length) continue;
+      if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); break; }
+      declarations.push({ ...d, enclosingName: null, range: remapRange(d.range, delta) });
+    }
+    for (const c of bf.calls) {
+      if (c.range.startUtf16 < prefix.length) continue;
+      if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+      calls.push({ ...c, range: remapRange(c.range, delta) });
+    }
+  };
+
+  const blockRe = /@(?:code|functions)\s*\{/g;
+  for (let m = blockRe.exec(source); m !== null; m = blockRe.exec(source)) {
+    const brace = m.index + m[0].length - 1;
+    const end = findBalancedBlockEnd(source, brace);
+    if (end === -1) { failed = true; errors.push({ message: `razor @code block at line ${rangeIn(m.index, m.index).startLine}: unclosed brace; block not parsed`, range: rangeIn(m.index, source.length) }); continue; }
+    delegateCsharp(source.slice(brace + 1, end), brace + 1, "class __RazorBlock { ", "@code");
+  }
+  const inlineRe = /@\{/g;
+  for (let m = inlineRe.exec(source); m !== null; m = inlineRe.exec(source)) {
+    const brace = m.index + 1;
+    const end = findBalancedBlockEnd(source, brace);
+    if (end === -1) { failed = true; errors.push({ message: `razor @{ } block at line ${rangeIn(m.index, m.index).startLine}: unclosed brace; block not parsed`, range: rangeIn(m.index, source.length) }); continue; }
+    delegateCsharp(source.slice(brace + 1, end), brace + 1, "class __RazorBlock { void __RazorMethod() { ", "@{ }");
+  }
+
+  const scriptRe = /<script(\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/script\s*>)/g;
+  for (let m = scriptRe.exec(source); m !== null; m = scriptRe.exec(source)) {
+    maskSpans.push({ start: m.index, end: m.index + m[0].length });
+    if (m[2] === undefined) continue;
+    const contentStart = m.index + m[0].indexOf(">") + 1;
+    try {
+      const bf = extractSyntaxFactsFromSource(m[2], { path, backend, grammar: sfcBlockGrammar(m[1]) });
+      const remap = (r: SyntaxRange): SyntaxRange => rangeIn(contentStart + r.startUtf16, contentStart + r.endUtf16);
+      if (bf.parseStatus !== "ok" || bf.errors.length > 0) {
+        failed = true;
+        for (const e of bf.errors) errors.push({ message: `razor <script> block at line ${rangeIn(m.index, m.index).startLine}: ${e.message}` });
+      }
+      for (const stmt of bf.statements) {
+        if (statements.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("statement facts truncated at cap"); break; }
+        statements.push({ kind: stmt.kind, text: stmt.text, range: remap(stmt.range), specifier: stmt.specifier, bindings: stmt.bindings.map((b) => ({ ...b, range: remap(b.range) })), declaredNames: stmt.declaredNames, isNamespace: stmt.isNamespace, isSideEffect: stmt.isSideEffect, partial: false, targetKind: stmt.specifier !== null ? "module" : "unknown" });
+      }
+      for (const d of bf.declarations) {
+        if (declarations.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("declaration facts truncated at cap"); break; }
+        declarations.push({ name: d.name, kind: d.kind, exported: d.exported, visibility: null, enclosingName: null, signature: d.signature, text: d.text, range: remap(d.range) });
+      }
+      for (const c of bf.calls) {
+        if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+        calls.push({ kind: c.kind === "new" ? "new" : "call", calleeText: c.calleeText, calleeBaseName: c.calleeBaseName, calleePropertyName: c.calleePropertyName, text: c.text, enclosingName: c.enclosingName, range: remap(c.range) });
+      }
+    } catch (error) {
+      failed = true;
+      errors.push({ message: `razor <script> block at line ${rangeIn(m.index, m.index).startLine}: parser-failure: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+
+  const inMask = (index: number): boolean => maskSpans.some((s) => index >= s.start && index < s.end);
+  const usingRe = /^\s*@(using|model)\s+([A-Za-z_][\w.]*)/gm;
+  for (let m = usingRe.exec(source); m !== null; m = usingRe.exec(source)) {
+    if (inMask(m.index)) continue;
+    maskSpans.push({ start: m.index, end: m.index + m[0].length });
+    const spec = m[2] as string;
+    const last = spec.split(".").pop() as string;
+    if (statements.length < MULTILANG_MAX_FACTS_PER_KIND) {
+      statements.push({
+        kind: "use", text: m[0], range: rangeIn(m.index, m.index + m[0].length), specifier: spec,
+        bindings: [{ kind: m[1] === "using" ? "namespace" : "named", sourceName: last, localName: last, exportedName: null, isTypeOnly: false, text: spec, range: rangeIn(m.index, m.index + m[0].length) }],
+        declaredNames: [], isNamespace: m[1] === "using", isSideEffect: false, partial: false, targetKind: "namespace",
+      });
+    } else noteTrunc("statement facts truncated at cap");
+  }
+  const exprRe = /@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\(/g;
+  for (let m = exprRe.exec(source); m !== null; m = exprRe.exec(source)) {
+    if (inMask(m.index)) continue;
+    if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+    const callee = m[1] as string;
+    calls.push({ kind: "call", calleeText: callee, calleeBaseName: callee.split(".")[0] ?? callee, calleePropertyName: callee.includes(".") ? (callee.split(".").pop() as string) : null, text: m[0], enclosingName: null, range: rangeIn(m.index + 1, m.index + 1 + callee.length) });
+  }
+  const tagRe = /<([A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*)/g;
+  for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
+    if (inMask(m.index)) continue;
+    if (calls.length >= MULTILANG_MAX_FACTS_PER_KIND) { noteTrunc("call facts truncated at cap"); break; }
+    const tag = m[1] as string;
+    calls.push({ kind: "call", calleeText: tag, calleeBaseName: tag.split(".")[0] ?? tag, calleePropertyName: null, text: m[0], enclosingName: null, range: rangeIn(m.index, m.index + m[0].length) });
+  }
+
+  const byStart = <T extends { readonly range: SyntaxRange }>(a: T, b: T): number => a.range.startUtf16 - b.range.startUtf16 || a.range.endUtf16 - b.range.endUtf16;
+  statements.sort(byStart); declarations.sort(byStart); calls.sort(byStart);
+  return {
+    path, grammar: "razor", language: "razor",
+    parseStatus: failed ? "parser-failure" : "ok",
+    provenance: "verified-syntax",
+    confidence: failed && declarations.length === 0 && statements.length === 0 ? "none" : "verified-syntax",
+    evidenceTier: "delegated-ast",
+    errors, truncated, limitReasons, source: baseSource,
+    statements, declarations, calls, topLevelKeys: [],
+  };
+}
+
 /**
  * Extracts multi-language syntax facts from one already-read source with a supplied
  * backend (sync; the caller gates `ensureLanguage` — see the FromFile variant). Never
@@ -871,6 +1607,7 @@ export function extractMultilangSyntaxFactsFromSource(
     parseStatus,
     provenance: "verified-syntax",
     confidence: "none",
+    evidenceTier: evidenceTierOf(grammar),
     errors,
     truncated,
     limitReasons,
@@ -900,6 +1637,15 @@ export function extractMultilangSyntaxFactsFromSource(
   }
   if (MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar)) {
     return extractCustomFileFacts(source, input.path, grammar, baseSource);
+  }
+  if (grammar === "arkts") {
+    return extractArktsFacts(source, input.path, input.backend, baseSource);
+  }
+  if (grammar === "razor") {
+    return extractRazorFacts(source, input.path, input.backend, baseSource);
+  }
+  if (MULTILANG_LEXICAL_GRAMMARS.has(grammar)) {
+    return extractLexicalFacts(source, input.path, grammar, baseSource);
   }
 
   let root: MultilangAstNodeLike;
@@ -2738,7 +3484,7 @@ export async function extractMultilangSyntaxFactsFromFile(
     );
   }
 
-  const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar);
+  const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || MULTILANG_LEXICAL_GRAMMARS.has(grammar);
   let backend: MultilangAstBackend | null = null;
   if (!isCustom) {
     const loadBackend = options.loadBackend ?? loadDefaultMultilangBackend;
@@ -2759,7 +3505,7 @@ export async function extractMultilangSyntaxFactsFromFile(
       let available = false;
       try {
         // SFC grammars have no package of their own: probe the delegated TS grammar.
-        available = await backend.ensureLanguage(MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar);
+        available = await backend.ensureLanguage(MULTILANG_SFC_GRAMMARS.has(grammar) || grammar === "arkts" ? "TypeScript" : grammar === "razor" ? "csharp" : grammar);
       } catch {
         available = false;
       }

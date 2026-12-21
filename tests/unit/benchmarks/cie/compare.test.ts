@@ -238,12 +238,17 @@ describe("codegraph language gap matrix (T22)", () => {
     assert.equal(rows.length, 41);
     assert.equal(rows.filter((r) => r.codegraphExtractor).length, 31);
     const covered = rows.filter((r) => r.cieGrammar !== null).map((r) => r.language).sort();
-    assert.deepEqual(covered, ["astro", "c", "cpp", "csharp", "go", "java", "javascript", "jsx", "liquid", "lua", "php", "properties", "python", "ruby", "rust", "svelte", "tsx", "twig", "typescript", "vue", "xml", "yaml"]);
+    assert.equal(covered.length, 41);
+    assert.deepEqual(covered, [...CODEGRAPH_LANGUAGES].sort());
     const missing = rows.filter((r) => r.cieGrammar === null).map((r) => r.language);
-    assert.equal(missing.length, 19);
-    assert.deepEqual(missing, ["arkts", "razor", "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform"]);
+    assert.equal(missing.length, 0);
+    const lexical = rows.filter((r) => r.confidenceTier === "textual-partial").map((r) => r.language).sort();
+    assert.deepEqual(lexical, ["cfml", "cfquery", "cfscript", "cobol", "dart", "erlang", "kotlin", "liquid", "luau", "nix", "objc", "pascal", "properties", "r", "scala", "solidity", "swift", "terraform", "twig", "vbnet", "xml"]);
+    for (const lang of ["arkts", "razor"]) {
+      assert.equal(rows.find((r) => r.language === lang)?.confidenceTier, "delegated-ast", lang);
+    }
     const php = rows.find((r) => r.language === "php");
-    assert.deepEqual(php, { language: "php", codegraphExtractor: true, cieGrammar: "php", installedOptionalPackage: "@ast-grep/lang-php" });
+    assert.deepEqual(php, { language: "php", codegraphExtractor: true, cieGrammar: "php", installedOptionalPackage: "@ast-grep/lang-php", confidenceTier: "verified-syntax" });
     assert.equal(languageForPath("src/a.php"), "php");
   });
 
@@ -298,8 +303,8 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("n=1"));
     assert.ok(md.includes("CodeGraph vs gold: recall=0.00"));
     assert.ok(md.includes("CodeGraph language gap matrix"));
-    assert.ok(md.includes("| php | yes | php | @ast-grep/lang-php |"));
-    assert.ok(md.includes("| swift | yes | missing | none installed |"));
+    assert.ok(md.includes("| php | yes | php | verified-syntax | @ast-grep/lang-php |"));
+    assert.ok(md.includes("| swift | yes | swift | textual-partial |"));
   });
 });
 

@@ -965,3 +965,33 @@ describe("createCodeIntelligenceProvider: SFC + custom file-level languages (T22
     }
   });
 });
+
+describe("createCodeIntelligenceProvider: T22 remaining-19 languages (T22b)", () => {
+  test("open/search report arkts/razor/swift and find declarations; lexical search stays a candidate", async () => {
+    const tree = makeTempTree();
+    tree.write("package.json", JSON.stringify({ name: "t22b-demo", type: "module" }));
+    tree.write("src/Greeter.swift", `import Foundation\nfunc swiftGreetMarkerT22b() { print("hi") }\n`);
+    tree.write("src/View.cshtml", `@code {\n  public string razorMarkerT22b() { return "x"; }\n}\n`);
+    tree.write("src/Ark.ets", `export function arktsMarkerT22b() { return 1 }\n`);
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const opened = await provider.open(contextFor(tree.root));
+      assert.equal(opened.status, "ready");
+      assert.ok(opened.status === "ready");
+      for (const lang of ["arkts", "razor", "swift"]) {
+        assert.ok(opened.index.languages.includes(lang), `status languages include ${lang}: ${opened.index.languages.join(",")}`);
+      }
+      const caps = provider.capabilities();
+      assert.ok(caps.languages.includes("swift") && caps.languages.includes("razor") && caps.languages.includes("arkts"));
+      for (const term of ["swiftGreetMarkerT22b", "razorMarkerT22b", "arktsMarkerT22b"]) {
+        const found = await provider.search(contextFor(tree.root), { term });
+        assert.equal(found.status, "ok", `${term}: ${JSON.stringify(found)}`);
+        const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+        assert.ok(items.some((i) => i["name"] === term), `${term}: ${JSON.stringify(items)}`);
+      }
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+});

@@ -244,6 +244,9 @@ export interface CieQueryWorkspace {
 /** Languages whose multilang graph carries code relationships (JSON/YAML are structural-only). */
 export const MULTILANG_RELATIONSHIP_GRAMMARS: ReadonlySet<string> = new Set([
   "python", "rust", "go", "java", "c", "cpp", "csharp", "php", "ruby", "lua", "bash",
+  "vue", "svelte", "astro", "xml", "properties", "liquid", "twig",
+  "arkts", "razor", "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r",
+  "solidity", "nix", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform",
 ]);
 
 function normalizeMultilangFacts(

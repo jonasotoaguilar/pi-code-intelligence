@@ -1204,3 +1204,135 @@ describe("SFC + custom file-level grammars (T22)", () => {
     assert.equal(decl(twig, "field")?.kind, "function");
   });
 });
+
+describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks", () => {
+  const throwing: MultilangAstBackend = {
+    parse: () => { throw new Error("must not be called for lexical grammars"); },
+    pattern: () => { throw new Error("must not be called"); },
+  };
+  const lex = (path: string, source: string) =>
+    extractMultilangSyntaxFactsFromSource(source, { path, backend: throwing });
+
+  const cases: readonly { file: string; grammar: string; source: string; decls: readonly string[]; spec?: string; callee?: string }[] = [
+    { file: "Greeter.swift", grammar: "swift", source: `import Foundation\nclass Greeter {\n  func greet() { helper() }\n}\nfunc helper() {}\n`, decls: ["Greeter", "greet", "helper"], spec: "Foundation", callee: "helper" },
+    { file: "Greeter.kt", grammar: "kotlin", source: `import com.example.lib.Helper\nclass Greeter {\n  fun greet(): String { return helper() }\n}\nfun helper(): Int = 1\n`, decls: ["Greeter", "greet", "helper"], spec: "com.example.lib.Helper", callee: "helper" },
+    { file: "greeter.dart", grammar: "dart", source: `import 'src/helper.dart';\nclass Greeter {\n  String greet() { return helper(); }\n}\nString helper() => 'x';\n`, decls: ["Greeter", "greet", "helper"], spec: "src/helper.dart", callee: "helper" },
+    { file: "Demo.pas", grammar: "pascal", source: `unit Demo;\ninterface\nuses SysUtils;\ntype Greeter = class\nend;\nprocedure Run;\nbegin\n  Helper;\nend;\nfunction Helper(): Integer;\nbegin\n  Result := 1;\nend;\n`, decls: ["Demo", "Greeter", "Run", "Helper"], spec: "SysUtils" },
+    { file: "Greeter.scala", grammar: "scala", source: `import com.example.lib._\npackage demo\nclass Greeter {\n  def greet(): String = helper()\n}\ndef helper(): Int = 1\n`, decls: ["Greeter", "greet", "helper"], spec: "com.example.lib", callee: "helper" },
+    { file: "greeter.luau", grammar: "luau", source: `local Helper = require("src.Helper")\nlocal function greet() return helper() end\nfunction helper() return 1 end\n`, decls: ["greet", "helper"], spec: "src.Helper", callee: "helper" },
+    { file: "Greeter.m", grammar: "objc", source: `#import "Helper.h"\n@interface Greeter : NSObject\n- (void)greet;\n@end\n@implementation Greeter\n- (void)greet { helper(); }\n@end\n`, decls: ["Greeter", "greet"], spec: "Helper.h", callee: "helper" },
+    { file: "greeter.R", grammar: "r", source: `library(dplyr)\nsource("R/helper.R")\ngreet <- function(name) { helper(name) }\nhelper <- function(x) x\n`, decls: ["greet", "helper"], spec: "dplyr", callee: "helper" },
+    { file: "Greeter.sol", grammar: "solidity", source: `import "./Helper.sol";\ncontract Greeter {\n  function greet() public { helper(); }\n  function helper() internal {}\n}\n`, decls: ["Greeter", "greet", "helper"], spec: "./Helper.sol", callee: "helper" },
+    { file: "greeter.nix", grammar: "nix", source: `let\n  helper = import ./helper.nix;\nin\n{\n  greet = helper.greet;\n}\n`, decls: ["helper", "greet"], spec: "./helper.nix" },
+    { file: "Greeter.cfm", grammar: "cfml", source: `<cfcomponent name="Greeter">\n<cffunction name="greet"><cfset x = helper()></cffunction>\n<cfset helperResult = 1>\n<cfinclude template="helper.cfm">\n<cfquery name="getUsers" datasource="appdb">SELECT * FROM users</cfquery>\n</cfcomponent>\n`, decls: ["Greeter", "greet", "getUsers"], spec: "helper.cfm", callee: "helper" },
+    { file: "Greeter.cfs", grammar: "cfscript", source: `component Greeter {\n  public function greet() { return helper(); }\n  private function helper() { return 1; }\n}\n`, decls: ["Greeter", "greet", "helper"], callee: "helper" },
+    { file: "q.cfquery", grammar: "cfquery", source: `<cfquery name="getUsers" datasource="appdb">SELECT * FROM users</cfquery>\n`, decls: ["getUsers"], spec: "appdb" },
+    { file: "GREETER.cbl", grammar: "cobol", source: `IDENTIFICATION DIVISION.\nPROGRAM-ID. GREETER.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 GREET-COUNT PIC 9.\nPROCEDURE DIVISION.\nRUN-PARA.\n    CALL "HELPER"\n    COPY HELPER.\n`, decls: ["GREETER", "GREET-COUNT", "RUN-PARA"], spec: "HELPER", callee: "HELPER" },
+    { file: "Greeter.vb", grammar: "vbnet", source: `Imports System.Text\nPublic Class Greeter\n  Public Function Greet() As String\n    Return Helper()\n  End Function\nEnd Class\n`, decls: ["Greeter", "Greet"], spec: "System.Text", callee: "Helper" },
+    { file: "greeter.erl", grammar: "erlang", source: `-module(greeter).\n-include("helper.hrl").\ngreet(Name) -> helper(Name).\nhelper(X) -> X.\n`, decls: ["greeter", "greet", "helper"], spec: "helper.hrl", callee: "helper" },
+    { file: "main.tf", grammar: "terraform", source: `resource "aws_s3_bucket" "bucket" {\n  bucket = "x"\n}\nvariable "region" {}\nmodule "vpc" { source = "./vpc" }\noutput "bucket_id" { value = aws_s3_bucket.bucket.id }\n`, decls: ["bucket", "region", "vpc", "bucket_id"], spec: "./vpc" },
+  ];
+
+  test("registry maps all 19 remaining extensions", () => {
+    const want: Record<string, string> = {
+      "a.ets": "arkts", "a.cshtml": "razor", "a.razor": "razor", "a.swift": "swift", "a.kt": "kotlin",
+      "a.kts": "kotlin", "a.dart": "dart", "a.pas": "pascal", "a.dpr": "pascal", "a.scala": "scala",
+      "a.sc": "scala", "a.luau": "luau", "a.m": "objc", "a.mm": "objc", "a.R": "r", "a.r": "r",
+      "a.sol": "solidity", "a.nix": "nix", "a.cfc": "cfml", "a.cfm": "cfml", "a.cfs": "cfscript",
+      "a.cfquery": "cfquery", "a.cbl": "cobol", "a.cob": "cobol", "a.cpy": "cobol", "a.vb": "vbnet",
+      "a.erl": "erlang", "a.hrl": "erlang", "a.tf": "terraform", "a.tfvars": "terraform", "a.tofu": "terraform",
+    };
+    for (const [p, g] of Object.entries(want)) assert.equal(multilangGrammarForPath(p), g, p);
+  });
+
+  for (const c of cases) {
+    test(`lexical ${c.grammar}: declarations/imports/calls with honest textual-candidate tier`, () => {
+      const facts = lex(c.file, c.source);
+      assert.equal(facts.grammar, c.grammar, c.file);
+      assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+      assert.equal((facts as { evidenceTier?: string }).evidenceTier, "textual-candidate", c.grammar);
+      assert.ok(facts.limitReasons.join("\n").includes("textual-candidate"), facts.limitReasons.join("\n"));
+      assert.ok(facts.limitReasons.join("\n").includes("partial"), facts.limitReasons.join("\n"));
+      for (const name of c.decls) assert.ok(decl(facts, name), `${c.grammar} decl ${name}: ${JSON.stringify(facts.declarations.map((d) => d.name))}`);
+      if (c.spec !== undefined) assert.ok(facts.statements.some((s) => s.specifier === c.spec), `${c.grammar} spec ${c.spec}: ${JSON.stringify(facts.statements.map((s) => s.specifier))}`);
+      if (c.callee !== undefined) assert.ok(callByCallee(facts, c.callee), `${c.grammar} call ${c.callee}: ${JSON.stringify(facts.calls.map((x) => x.calleeText))}`);
+      const ranged = [...facts.declarations, ...facts.statements, ...facts.calls];
+      for (const f of ranged) assert.ok(sourceSlice(c.source, f.range) !== undefined && f.range.startUtf16 <= f.range.endUtf16);
+    });
+  }
+
+  function sourceSlice(source: string, r: { startUtf16: number; endUtf16: number }): string {
+    return source.slice(r.startUtf16, r.endUtf16);
+  }
+
+  test("lexical masking: comments and strings never become declarations or calls", () => {
+    const source = [
+      `// class CommentedOut {}`,
+      `/* func commentedCall() {} */`,
+      `class Real { func greet() { let s = "func fakeCall()"; helper() } }`,
+      ``,
+    ].join("\n");
+    const facts = lex("Real.swift", source);
+    assert.equal(decl(facts, "CommentedOut"), undefined);
+    assert.equal(decl(facts, "commentedCall"), undefined);
+    assert.equal(callByCallee(facts, "fakeCall"), undefined);
+    assert.equal(callByCallee(facts, "commentedCall"), undefined);
+    assert.ok(decl(facts, "Real"));
+    assert.ok(callByCallee(facts, "helper"));
+  });
+
+  test("lexical unterminated string/comment is bounded: prior facts retained, never throws", () => {
+    const facts = lex("Real.swift", `class Real {}\nlet s = "unterminated func fake() {\n`);
+    assert.ok(decl(facts, "Real"));
+    assert.equal(decl(facts, "fake"), undefined);
+    const blocked = lex("Real.swift", `/* unterminated\nclass Hidden {}\n`);
+    assert.equal(blocked.declarations.length, 0);
+  });
+
+  test("arkts: .ets delegates to the TypeScript grammar with original ranges", async () => {
+    const source = [
+      `import { helper } from './helper'`,
+      `export class Greeter {`,
+      `  greet(): string { return helper() }`,
+      `}`,
+      `export function top() { return helper() }`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("Greeter.ets", source);
+    assert.equal(facts.grammar, "arkts");
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    assert.equal((facts as { evidenceTier?: string }).evidenceTier, "delegated-ast");
+    assert.ok(facts.statements.some((s) => s.specifier === "./helper" && s.range.startLine === 1));
+    assert.equal(decl(facts, "Greeter")?.range.startLine, 2);
+    assert.equal(callByCallee(facts, "helper")?.range.startLine, 3);
+    assert.equal(source.slice(facts.declarations[0]!.range.startUtf16, facts.declarations[0]!.range.endUtf16).includes("Greeter"), true);
+  });
+
+  test("razor: @code C# + <script> JS delegate with remapped ranges; @using and markup calls", async () => {
+    const source = [
+      `@using MyApp.Models`,
+      `@code {`,
+      `  public string Greet() { return Helper(); }`,
+      `}`,
+      `<script>`,
+      `function initWidget() { helper(); }`,
+      `</script>`,
+      `<p>@Helper()</p>`,
+      ``,
+    ].join("\n");
+    const facts = await factsFor("View.cshtml", source);
+    assert.equal(facts.grammar, "razor");
+    assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
+    assert.equal((facts as { evidenceTier?: string }).evidenceTier, "delegated-ast");
+    assert.ok(facts.statements.some((s) => s.specifier === "MyApp.Models" && s.range.startLine === 1), JSON.stringify(facts.statements));
+    const greet = decl(facts, "Greet");
+    assert.ok(greet, JSON.stringify(facts.declarations.map((d) => d.name)));
+    assert.equal(greet?.range.startLine, 3);
+    assert.equal(source.slice(greet!.range.startUtf16, greet!.range.endUtf16).includes("Greet"), true);
+    assert.equal(callByCallee(facts, "Helper")?.range.startLine, 3);
+    assert.equal(decl(facts, "initWidget")?.range.startLine, 6);
+    assert.equal(callByCallee(facts, "helper")?.range.startLine, 6);
+    assert.ok(facts.calls.some((c) => c.range.startLine === 8), JSON.stringify(facts.calls));
+    assert.ok(facts.limitReasons.join("\n").includes("partial"));
+  });
+});

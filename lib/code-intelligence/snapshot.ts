@@ -2,7 +2,10 @@
  * CIE safe workspace snapshot loader (T6, S1/S7): loads a bounded, deterministic
  * in-memory snapshot of the JS/TS sources, the multi-language grammar sources
  * (`syntax-multilang.ts`: python/rust/go/java/c/cpp/csharp/ruby/lua/bash/json/yaml/php
- * plus vue/svelte/astro SFC and xml/properties/liquid/twig file-level grammars),
+ * plus vue/svelte/astro SFC, xml/properties/liquid/twig file-level grammars,
+ * arkts (TS-delegated) / razor (C#/JS block-delegated), and the 17 bounded
+ * lexical textual-candidate grammars swift/kotlin/dart/pascal/scala/luau/objc/
+ * r/solidity/nix/cfml/cfscript/cfquery/cobol/vbnet/erlang/terraform),
  * and resolver config files under a real workspace root, for the CIE query layer
  * (`query.ts`) / resolver.
  *

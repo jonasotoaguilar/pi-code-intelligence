@@ -213,6 +213,8 @@ export const KNOWN_REPOS: Readonly<Record<string, string>> = Object.freeze({
 const KNOWN_LANGUAGES: readonly string[] = [
   "python", "rust", "go", "java", "cpp", "csharp", "ruby", "lua", "bash", "json", "yaml", "php", "typescript",
   "vue", "svelte", "astro", "xml", "properties", "liquid", "twig",
+  "arkts", "razor", "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix",
+  "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform",
 ];
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -612,6 +614,9 @@ const FALLBACK_FILES: Readonly<Record<string, string>> = Object.freeze({
   "demo.cpp": "#include <string>\n\nstd::string greet() { return \"hi\"; }\n\nint main() { return greet().empty() ? 1 : 0; }\n",
   "data.json": "{\n  \"name\": \"cie-fallback\",\n  \"version\": \"0.1.0\",\n  \"private\": true\n}\n",
   "config.yaml": "name: cie-fallback\nversion: 0.1.0\nfeatures:\n  cie: true\n",
+  "Greeter.swift": "import Foundation\nclass Greeter {\n  func greet() { helper() }\n}\nfunc helper() {}\n",
+  "greeter.dart": "import 'src/helper.dart';\nclass Greeter {\n  String greet() { return helper(); }\n}\nString helper() => 'x';\n",
+  "main.tf": "variable \"region\" {}\nmodule \"vpc\" { source = \"./vpc\" }\n",
 });
 
 const FALLBACK_GOLD_CALLERS: readonly string[] = ["src/barrel-user.ts", "src/host.ts", "src/user.ts"];
@@ -885,6 +890,8 @@ export interface CodegraphLanguageRow {
   readonly cieGrammar: string | null;
   /** Installed `@ast-grep/lang-*` package, or null (builtin / not installed). */
   readonly installedOptionalPackage: string | null;
+  /** CIE confidence tier: verified-syntax (native AST), delegated-ast (ArkTS/Razor/SFC blocks), textual-partial (bounded lexical/custom scans). */
+  readonly confidenceTier: "verified-syntax" | "delegated-ast" | "textual-partial" | "missing";
 }
 
 const CODEGRAPH_EXTRACTOR_LANGUAGES: ReadonlySet<string> = new Set([
@@ -910,6 +917,11 @@ const CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE: Readonly<Record<string, string>> = Obje
   // extractor (no package); file-level grammars use custom textual extractors.
   vue: "vue", svelte: "svelte", astro: "astro",
   xml: "xml", properties: "properties", liquid: "liquid", twig: "twig",
+  // T22b: ArkTS delegates whole-file to TS, Razor delegates C#/JS blocks;
+  // the 17 WASM-only languages use bounded lexical textual-candidate extraction.
+  arkts: "arkts", razor: "razor", swift: "swift", kotlin: "kotlin", dart: "dart", pascal: "pascal",
+  scala: "scala", luau: "luau", objc: "objc", r: "r", solidity: "solidity", nix: "nix", cfml: "cfml",
+  cfscript: "cfscript", cfquery: "cfquery", cobol: "cobol", vbnet: "vbnet", erlang: "erlang", terraform: "terraform",
 });
 
 /** CIE grammars backed by an installed `@ast-grep/lang-*` package. */
@@ -918,6 +930,13 @@ const CIE_DYNAMIC_PACKAGE_GRAMMARS: ReadonlySet<string> = new Set([
 ]);
 
 /** Exact per-language matrix: every CodeGraph-supported language (41 excl. `unknown`) vs CIE coverage + installed optional deps. */
+const CIE_TEXTUAL_PARTIAL_GRAMMARS: ReadonlySet<string> = new Set([
+  "xml", "properties", "liquid", "twig",
+  "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix",
+  "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform",
+]);
+const CIE_DELEGATED_AST_GRAMMARS: ReadonlySet<string> = new Set(["vue", "svelte", "astro", "arkts", "razor"]);
+
 export function codegraphLanguageMatrix(): readonly CodegraphLanguageRow[] {
   return CODEGRAPH_LANGUAGES.map((language) => {
     const cieGrammar = CIE_GRAMMAR_BY_CODEGRAPH_LANGUAGE[language] ?? null;
@@ -926,6 +945,10 @@ export function codegraphLanguageMatrix(): readonly CodegraphLanguageRow[] {
       codegraphExtractor: CODEGRAPH_EXTRACTOR_LANGUAGES.has(language),
       cieGrammar,
       installedOptionalPackage: cieGrammar !== null && CIE_DYNAMIC_PACKAGE_GRAMMARS.has(cieGrammar) ? `@ast-grep/lang-${cieGrammar}` : null,
+      confidenceTier: cieGrammar === null ? "missing"
+        : CIE_TEXTUAL_PARTIAL_GRAMMARS.has(cieGrammar) ? "textual-partial"
+        : CIE_DELEGATED_AST_GRAMMARS.has(cieGrammar) ? "delegated-ast"
+        : "verified-syntax",
     };
   });
 }
@@ -1758,12 +1781,12 @@ export function renderMarkdown(report: CompareReport): string {
     const rows = report.codegraphLanguageGap ?? codegraphLanguageMatrix();
     const covered = rows.filter((r) => r.cieGrammar !== null);
     const missing = rows.filter((r) => r.cieGrammar === null);
-    lines.push(`Upstream CodeGraph declares 42 languages incl. the \`unknown\` sentinel (41 real, below); ${String(CODEGRAPH_EXTRACTOR_LANGUAGES.size)} ship a dedicated extractor. CIE covers ${String(covered.length)} of them (builtin JS/TS grammars, 13 optional \`@ast-grep/lang-*\` grammars incl. php, SFC delegation to TS/JS for vue/svelte/astro, and custom file-level extractors for xml/properties/liquid/twig — all since T22, no new packages); ${String(missing.length)} are still missing from CIE and no grammar is installed for them in this slice: ${missing.map((r) => r.language).join(", ")}. CIE-only grammars with no CodeGraph counterpart: ${CIE_ONLY_GRAMMARS.join(", ")} (upstream list has no bash/json language).`);
+    lines.push(`Upstream CodeGraph declares 42 languages incl. the \`unknown\` sentinel (41 real, below); ${String(CODEGRAPH_EXTRACTOR_LANGUAGES.size)} ship a dedicated extractor. CIE covers ${String(covered.length)} of 41 (builtin JS/TS grammars and 13 optional \`@ast-grep/lang-*\` grammars incl. php = verified-syntax; SFC vue/svelte/astro, ArkTS (whole-file TS), and Razor (C#/JS blocks) = delegated-ast; xml/properties/liquid/twig custom scans and the 17 WASM-only languages swift/kotlin/dart/pascal/scala/luau/objc/r/solidity/nix/cfml/cfscript/cfquery/cobol/vbnet/erlang/terraform = textual-partial bounded lexical fallback — all since T22/T22b, no new packages, no network); ${String(missing.length)} are missing from CIE: ${missing.map((r) => r.language).join(", ") || "none"}. CIE-only grammars with no CodeGraph counterpart: ${CIE_ONLY_GRAMMARS.join(", ")} (upstream list has no bash/json language).`);
     lines.push("");
-    lines.push("| CodeGraph language | CodeGraph extractor | CIE grammar | Installed optional package |");
-    lines.push("|---|---|---|---|");
+    lines.push("| CodeGraph language | CodeGraph extractor | CIE grammar | CIE confidence tier | Installed optional package |");
+    lines.push("|---|---|---|---|---|");
     for (const r of rows) {
-      lines.push(`| ${r.language} | ${r.codegraphExtractor ? "yes" : "no (listed only)"} | ${r.cieGrammar ?? "missing"} | ${r.cieGrammar === null ? "none installed" : r.installedOptionalPackage ?? "builtin / TS-JS delegation / custom (no package)"} |`);
+      lines.push(`| ${r.language} | ${r.codegraphExtractor ? "yes" : "no (listed only)"} | ${r.cieGrammar ?? "missing"} | ${r.confidenceTier} | ${r.cieGrammar === null ? "none installed" : r.installedOptionalPackage ?? "builtin / TS-JS delegation / custom-lexical (no package)"} |`);
     }
     lines.push("");
   }
@@ -1776,7 +1799,7 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("- CodeGraph was not indexed on large caches in place; temp-copy/skip reasons are recorded per case.");
   lines.push("- Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.");
   lines.push("- Per-language gold rows (gold-multilang-*) measure exact definition/caller/importer/test files on bounded Serena scopes; JSON/YAML rows are structural top-level keys (relationships are fallback-only in CIE).");
-  lines.push("- Languages CodeGraph supports beyond CIE's grammars are not probed by this harness; absence of a row is not parity evidence (see the CodeGraph language gap matrix above for the exact missing set).");
+  lines.push("- Coverage is now 41/41 by registry, but tiers differ: verified-syntax (JS/TS + 13 @ast-grep grammars), delegated-ast (vue/svelte/astro/arkts/razor blocks), textual-partial (custom scans + 17 lexical fallbacks). Textual/delegated rows are NOT parity evidence at verified-syntax strength. The default-switch decision is UNCHANGED: `providers.structural` stays `codegraph` until per-language parity benchmarks/gates pass (T22 remains open).");
   lines.push("");
   lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
   lines.push("");

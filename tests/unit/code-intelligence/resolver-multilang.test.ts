@@ -869,3 +869,51 @@ describe("sfc + custom file-level resolver (T22)", () => {
     assert.equal(graph.limits.some((l) => l.includes("vue/svelte/astro")), false);
   });
 });
+
+describe("T22 lexical fallbacks + ArkTS/Razor (resolver)", () => {
+  test("dart: file import resolves, binding traces with textual-candidate confidence, callers + exports + limits", async () => {
+    const graph = await build({
+      "src/helper.dart": lines(
+        `String helperFn() => 'x';`,
+        `class HelperThing {}`,
+      ),
+      "src/greeter.dart": lines(
+        `import 'helper.dart';`,
+        `class Greeter {`,
+        `  String greet() { return helperFn(); }`,
+        `}`,
+      ),
+      "src/dyn.dart": lines(
+        `void run() { print(helperFn()); }`,
+      ),
+    });
+    assert.equal(graph.resolveModule("src/greeter.dart", "helper.dart").targetFile, "src/helper.dart");
+    const binding = graph.resolveBinding("src/greeter.dart", "helperFn");
+    assert.equal(binding.status, "resolved", JSON.stringify(binding));
+    assert.equal(binding.origin?.file, "src/helper.dart");
+    assert.equal(binding.confidence, "textual-candidate", JSON.stringify(binding));
+    assert.ok(graph.listExports("src/helper.dart").some((e) => e.exportedName === "helperFn"));
+    const callers = graph.callersOfBinding("src/helper.dart", "helperFn");
+    assert.ok(callers.some((c) => c.file === "src/greeter.dart"), JSON.stringify(callers));
+    assert.ok(graph.limits.some((l) => l.includes("textual-candidate") && l.includes("partial")), graph.limits.join("\n"));
+  });
+
+  test("swift: bare module imports stay external/unresolved, never fabricated resolved", async () => {
+    const graph = await build({
+      "src/a.swift": lines(`import Foundation`, `func greetSwift() { helperSwift() }`),
+      "src/b.swift": lines(`func helperSwift() {}`),
+    });
+    const res = graph.resolveModule("src/a.swift", "Foundation");
+    assert.notEqual(res.status, "resolved", JSON.stringify(res));
+    assert.ok(graph.listExports("src/b.swift").some((e) => e.exportedName === "helperSwift"));
+  });
+
+  test("arkts: relative .ets import resolves inside the multilang graph", async () => {
+    const graph = await build({
+      "src/helper.ets": lines(`export function helperFn(): string { return 'x' }`),
+      "src/main.ets": lines(`import { helperFn } from './helper.ets'`, `export function runArkts() { return helperFn() }`),
+    });
+    assert.equal(graph.resolveModule("src/main.ets", "./helper.ets").targetFile, "src/helper.ets");
+    assert.ok(graph.listExports("src/helper.ets").some((e) => e.exportedName === "helperFn"));
+  });
+});
