@@ -63,7 +63,7 @@ matters when verified evidence and coverage are trustworthy.
 
 | Context pillar | Already in this package | Gaps / constraints |
 |---|---|---|
-| Code graph / evidence | CIE: syntax/statements/multilang (15 grammars), content-addressed manifest/indexer, JS/TS resolver (CJS/reexports/aliases/tests), query layer, provider adapter, shipped-default config `providers.structural:"cie"` since T22 (41/41 languages by registry, real/delegated AST), lazy per-session index manager, CodeGraph fallback on terminal CIE outcomes, verified byte/hash refs; offline compare report with CIE fewer bytes on 21/21 cases. | Multilang relationships unsupported for some constructs (fallback-only); dynamic `import()`/some CJS/`tsconfig extends` limits; semantic-depth for more languages pending. |
+| Code graph / evidence | CIE: syntax/statements/multilang (15 grammars), content-addressed manifest/indexer, JS/TS resolver (CJS/reexports/aliases/tests), query layer, provider adapter, shipped-default config `providers.structural:"cie"` since T22 (41/41 languages by registry, real/delegated AST), lazy per-session index manager, honest typed outcomes on terminal CIE results, verified byte/hash refs; offline compare report with CIE fewer bytes on 21/21 cases. | Multilang relationships unsupported for some constructs (fallback-only); dynamic `import()`/some CJS/`tsconfig extends` limits; semantic-depth for more languages pending. |
 | Knowledge base / memory | Knowledge provider for md/json/yaml/toml/text docs/config (authorized roots, bounded discovery, policy/sensitive exclusions, no symlinks), session-scoped **recall store** (raw/normalized/rendered, hash-verified, retention/byte caps), package prompts/roles/models, prefetch/failure retrieval/augmentation annotations. | No persistent cross-session repo/team knowledge base in-package by itself (recall is session-scoped); **Engram is the designated Knowledge Base/memory backend** (external prerequisite; installed/verified in our environment; setup in `docs/ENGRAM_KNOWLEDGE_BASE.md`), but package adapter/context-plan wiring is still pending; no AGENTS.md/CLAUDE/skills project-rules loader found; `features.knowledgeIndex` referenced in contracts/ADR but absent from config/code; no FTS5 index verified on Node 22.19 floor; dotfiles ignored (e.g. `.github` docs excluded); no generated module/API summaries. |
 | Static analysis | `tsc`/vitest/jest bash-output adapters; AutoTest adapters/graph/store/oracles (vitest/jest/node/pytest/go/rust/junit), verification-nudge command classifier (`eslint/biome/ruff/mypy/tsc/...` recognized, not run internally), AST parser ERROR/MISSING detection. | No structured lint/SAST/SARIF/type-check provider; no diagnostic facts attached to CIE symbols/impact; no cached diagnostics; no internal rule engine; heavy scanners must stay opt-in/no new default deps. |
 | Project & change context | Workspace identity (root/gitCommonDir/head/branch), git log/status output adapters, CIE snapshot content-addressed per root; prefetch task-path/symbol extraction. | No native read-only git history/diff/blame/co-change provider; no PR/issue/description/intent ingestion; no semantic diff; no cross-repo query except scope/roots; no ownership/convention facts. |
@@ -84,7 +84,7 @@ Code Graph / Evidence (CIE)                 Knowledge Base + Project/Change Cont
   syntax/statements/imports/exports           docs/ADRs/rules/AGENTS/skills, generated module
   resolver/import origins/tests/impact/flow   summaries, session recall + opt-in persistent memory,
   multilang syntax, content-addressed indexer  git history/diff/blame/co-change, PR/issue intent
-  verified byte/hash refs, fallback CodeGraph  (local read-only; optional MCP/issue adapters)
+  verified byte/hash refs  (local read-only; optional MCP/issue adapters)
         │                                               │
         └───────────────┬───────────────────────────────┘
                         ▼
@@ -113,7 +113,7 @@ unless benchmark proves otherwise.
 ### Pillar design details
 
 - **Code Graph (CIE, already built):** keep verified syntax/statement/origin evidence, content-
-  addressed worktree cache/indexer, multilang syntax, JS/TS resolver first, CodeGraph/ripgrep
+  addressed worktree cache/indexer, multilang syntax, JS/TS resolver first, CIE/ripgrep
   fallback; add more language resolvers only with gold tests.
 - **Knowledge Base / Memory:**
   - Repo rules/docs: load `AGENTS.md`/`CLAUDE.md`/README/ADRs/docs/skills (within authorized read

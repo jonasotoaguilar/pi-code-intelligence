@@ -214,7 +214,7 @@ describe("explore tool with knowledge retrieval on", () => {
     assert.deepEqual(
       structured.coverage.providers.map((provider) => [provider.name, provider.status]),
       [
-        ["codegraph", "skipped"],
+        ["cie", "skipped"],
         ["ripgrep", "skipped"],
         ["knowledge", "answered"],
       ],
@@ -301,7 +301,7 @@ describe("the configured default of the content selector", () => {
     }).coverage;
     assert.deepEqual(
       (coverage?.providers ?? []).map((provider) => provider.name),
-      ["codegraph", "ripgrep"],
+      ["cie", "ripgrep"],
       "the shipped behaviour is unchanged when the key is absent",
     );
   });

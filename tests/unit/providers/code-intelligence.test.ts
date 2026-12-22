@@ -522,7 +522,7 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
   function fakeFallback(tree: TempTree): { provider: StructuralProvider; calls: string[] } {
     const calls: string[] = [];
     const provider: StructuralProvider = {
-      providerName: "codegraph",
+      providerName: "structural-fallback",
       capabilities: () => ({
         search: true, inspect: true, relationships: true, impact: true,
         sync: true, consistentSnapshot: false, cancellation: true, languages: [],
@@ -599,7 +599,7 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
       assert.deepEqual(fake.calls, ["search"]);
       assert.equal(delegated.status, "partial");
       assert.equal(provider.providerName, "cie");
-      assert.equal(provider.fallbackProviderName, "codegraph", "the injected fallback label travels with the CIE provider");
+      assert.equal(provider.fallbackProviderName, "structural-fallback", "the injected fallback label travels with the CIE provider");
       assert.ok(delegated.status === "partial" && delegated.limits.some((l) => l.startsWith("fallback:cie-denied:")));
       const delegatedItems = (valued(delegated).value as { items: readonly { provenance: { provider: string } }[] }).items;
       assert.equal(delegatedItems[0]?.provenance.provider, "fake", "delegated evidence keeps the fallback's own provenance");

@@ -150,7 +150,7 @@ export type MultilangGrammarId =
 /** Single-file-component grammars: script/frontmatter blocks delegate to the builtin JS/TS extractor in `./syntax.ts` (no extra grammar package). */
 export const MULTILANG_SFC_GRAMMARS: ReadonlySet<string> = new Set(["vue", "svelte", "astro"]);
 
-/** Custom file-level grammars extracted with bounded textual scans (no AST grammar, like upstream CodeGraph file-level languages): xml/properties/liquid/twig. */
+/** Custom file-level grammars extracted with bounded textual scans (no AST grammar, like the upstream file-level languages): xml/properties/liquid/twig. */
 export const MULTILANG_CUSTOM_FILE_GRAMMARS: ReadonlySet<string> = new Set(["xml", "properties", "liquid", "twig"]);
 
 /** Grammars delegating whole files/blocks to an installed grammar: ArkTS -> TypeScript (whole file), Razor -> C#/TS blocks. */

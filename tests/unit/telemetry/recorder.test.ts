@@ -38,7 +38,7 @@ describe("opt-out", () => {
 
     const span = telemetry.begin({ operation: "explore", callId: "call-1", prompt: "find it" });
     assert.equal(span.recording, false);
-    span.child({ operation: "codegraph", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
     span.end({ outcome: "ok", outputBytes: 10, limitations: ["index-dirty"] });
     assert.deepEqual(telemetry.flush(), { written: 0, dropped: 0, failed: 0 });
 
@@ -52,8 +52,8 @@ describe("correlation and nesting", () => {
     const { recorder: telemetry, sink } = recorder();
 
     const span = telemetry.begin({ operation: "explore", callId: "call-1" });
-    span.child({ operation: "codegraph", outcome: "ok", outputBytes: 0 });
-    span.child({ operation: "codegraph", outcome: "partial", outputBytes: 0 });
+    span.child({ operation: "cie", outcome: "ok", outputBytes: 0 });
+    span.child({ operation: "cie", outcome: "partial", outputBytes: 0 });
     span.child({ operation: "ripgrep", outcome: "ok", outputBytes: 0 });
     span.end({ outcome: "ok", outputBytes: 120 });
 
@@ -97,8 +97,8 @@ describe("bounded queue", () => {
     const { recorder: telemetry, sink } = recorder({ maxQueue: 2 });
 
     const span = telemetry.begin({ operation: "explore", callId: "call-1" });
-    span.child({ operation: "codegraph", outcome: "ok" });
-    span.child({ operation: "codegraph", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
     span.child({ operation: "ripgrep", outcome: "ok" });
     span.child({ operation: "ripgrep", outcome: "ok" });
     const report = span.end({ outcome: "ok", outputBytes: 10 });
@@ -125,7 +125,7 @@ describe("failure isolation", () => {
     const { recorder: telemetry } = recorder({ sink });
 
     const span = telemetry.begin({ operation: "explore", callId: "call-1" });
-    span.child({ operation: "codegraph", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
     const report = span.end({ outcome: "ok", outputBytes: 10 });
 
     assert.equal(report.failed, 2);

@@ -27,12 +27,8 @@ const integration = Type.Object(
 );
 const providers = Type.Object(
   {
-    // `cie` is the shipped default (T22): the first-party provider (41/41 languages by registry,
-    // real or delegated AST) serves structural queries with the official CodeGraph provider
-    // injected as fallback on its terminal outcomes. Explicit `codegraph` remains opt-in via a
-    // user/global/session layer; a project-layer codegraph pin is unchanged — it only takes
-    // effect when codegraph is already effective (repeat), never as a project-side switch.
-    structural: Type.Union([Type.Literal("codegraph"), Type.Literal("cie"), Type.Literal("none")]),
+    // `cie` is the shipped default (T22). Any other structural value is invalid.
+    structural: Type.Union([Type.Literal("cie"), Type.Literal("none")]),
     textual: Type.Union([Type.Literal("ripgrep"), Type.Literal("none")]),
   },
   strict,
@@ -243,9 +239,7 @@ const AUTOTEST_SCOPE_TIGHTNESS: Readonly<Record<string, number>> = {
  * Project layers may only tighten `providers.structural` to `none` (or repeat the value already
  * in effect): selecting a provider, or switching providers at all, is a user/global/session
  * choice, never something a repository config can turn on. Repeating the effective value
- * changes nothing — so an explicit project `codegraph` pin still works exactly when a
- * user/global/session layer already selected codegraph, and a project `cie` pin is a no-op
- * repeat while `cie` is the shipped default (T22).
+ * changes nothing — a project `cie` pin is a no-op repeat while `cie` is the shipped default.
  */
 function projectStructuralIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
   if (path !== "providers.structural") return undefined;

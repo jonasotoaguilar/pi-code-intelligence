@@ -65,12 +65,10 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
     status: "documented",
     evidence:
       "T22 default switch after CIE reached 41/41 languages by registry (real or delegated AST) with " +
-      "per-language parity benchmarks: the first-party CIE provider is the shipped default, with the " +
-      "official CodeGraph provider injected as fallback on terminal CIE outcomes (ADR-0005 CLI " +
-      "transport remains the fallback/explicit path). Explicit `codegraph` stays opt-in via a " +
-      "user/global/session layer; a project layer may only tighten it to `none` (or repeat the " +
-      "effective value, so a project codegraph pin works only when codegraph is already effective), " +
-      "and an untrusted project layer is ignored entirely",
+      "per-language parity benchmarks: the first-party CIE provider is the shipped default and the " +
+      "only structural provider composed; no fallback provider is injected. A user/global/session " +
+      "layer may select `none`; a project layer may only tighten to `none` (or repeat the effective " +
+      "value), and an untrusted project layer is ignored entirely",
     readers: [{ path: "lib/pi/index.ts", symbol: "providers.structural" }],
   },
   "providers.textual": {

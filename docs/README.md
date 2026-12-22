@@ -26,17 +26,17 @@ One file per decision in [docs/adrs/](adrs/), numbered oldest first. A record st
 
 | ADR | Decision in one line |
 |---|---|
-| [0001](adrs/0001-typescript-modular-extension.md) | One native TypeScript package with a host-independent core; CodeGraph is an adapter, not the product |
+| [0001](adrs/0001-typescript-modular-extension.md) | One native TypeScript package with a host-independent core; the structural provider is an adapter, not the product |
 | [0002](adrs/0002-native-shell-semantics.md) | Execute the script once, unchanged; optimize only the observed output |
 | [0003](adrs/0003-pi-1-8-host-contract.md) | Pi 1.8.0 declarations are the host contract: no build step, host-provided peers, `node:sqlite` |
 | [0004](adrs/0004-bash-capture.md) | Hook-only bash capture; no owned wrapper in P0 |
-| [0005](adrs/0005-codegraph-transport.md) | CodeGraph CLI JSON subcommands as the primary structural transport |
+| 0005 | Historical transport decision for the structural provider (superseded: CIE is first-party, in-process) |
 | [0006](adrs/0006-session-recall-store.md) | `recall` reads a bounded ephemeral store per (workspace, session); scope is the authorization |
 | [0007](adrs/0007-explore-retrieval.md) | `explore` runs one bounded pipeline: rank fusion, verified ranges, typed limitations |
 | [0008](adrs/0008-document-and-configuration-retrieval.md) | Document and configuration retrieval through `explore`; planned P1, no second tool |
 | [0009](adrs/0009-gentle-shell-compatibility.md) | Same-name `read`/`grep` replacement beside Gentle Shell is unsafe; `augmented` only |
 | [0010](adrs/0010-context-visibility.md) | A visibility registry is safe as a bounded claim; omitting evidence on it is not |
-| [0011](adrs/0011-knowledge-retrieval-feasibility.md) | CodeGraph holds no documents; Markdown/JSON extraction feasible, YAML/TOML partial, FTS5 present |
+| [0011](adrs/0011-knowledge-retrieval-feasibility.md) | The structural index holds no documents; Markdown/JSON extraction feasible, YAML/TOML partial, FTS5 present |
 | [0012](adrs/0012-same-name-replacement.md) | Replacing a built-in is silent and works; a second extension registering the same name aborts the host; no seam adds a parameter |
 
 ## Conventions

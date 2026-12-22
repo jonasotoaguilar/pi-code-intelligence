@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -75,12 +75,12 @@ test('known fallback survives lazy open and the next operation in the same reque
   assert.deepEqual(calls, ['status', '--version', 'init', 'status', 'status', 'query', 'status']);
 });
 
-test('real doctor command reports old CLI and separate existing index diagnostics without mutation', async (t) => {
+test('real doctor command no longer probes a structural provider or spawns its binary', async (t) => {
   const tree = makeTempTree(); t.after(tree.cleanup);
   const root = tree.path('project'); mkdirSync(root);
   const bin = tree.path('bin'); mkdirSync(bin);
   const agent = tree.path('agent');
-  tree.write('agent/code-intelligence/config.json', JSON.stringify({ features: { explore: true }, providers: { structural: 'codegraph' }, telemetry: { enabled: false } }));
+  tree.write('agent/code-intelligence/config.json', JSON.stringify({ features: { explore: true }, telemetry: { enabled: false } }));
   const index = tree.write('project/.codegraph/index.db', 'untouched index');
   const source = tree.write('project/src/math.ts', 'export function report() { return 17; }\n');
   t.after(fake(bin, `printf '%s\\n' "$1" >> calls
@@ -98,10 +98,8 @@ printf '{"initialized":true,"projectPath":"%s","version":"1.6.4","index":{"state
   const before = [index, source].map((p) => sha256Hex(readFileSync(p)));
   await handler('doctor', ctx as never);
   const report = notices.at(-1) ?? '';
-  console.log(report.split('\n').filter((line) => /explore|read|grep|upgrade/i.test(line)).join('\n'));
   assert.deepEqual([index, source].map((p) => sha256Hex(readFileSync(p))), before);
-  assert.equal(readFileSync(join(root, 'calls'), 'utf8'), 'status\n');
-  assert.match(report, /codegraph: unavailable.*cli: 1\.6\.4.*min 1\.6\.5.*tested 1\.6\.7/);
-  assert.match(report, /codegraph upgrade/);
-  assert.match(report, /built with: 1\.6\.7; reindex recommended: yes/);
+  assert.equal(existsSync(join(root, 'calls')), false, 'doctor spawns no structural binary');
+  assert.match(report, /^explore: on \(structural provider not probed\)$/m);
+  assert.doesNotMatch(report, /codegraph/i);
 });

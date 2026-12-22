@@ -107,7 +107,7 @@ pi-code-intelligence/
 │   │   ├── handoff/
 │   │   └── budgets/
 │   ├── providers/
-│   │   ├── codegraph/
+│   │   ├── code-intelligence/
 │   │   ├── ripgrep/
 │   │   ├── knowledge/           # documentation and configuration retrieval
 │   │   │   ├── discovery/
@@ -131,7 +131,7 @@ pi-code-intelligence/
 ├── tests/
 │   ├── unit/{intelligence,shell,output,context,workspace,profiles}/
 │   ├── contract/{tools,providers,storage}/
-│   ├── integration/{pi,shell,codegraph,git,worktrees,compatibility}/
+│   ├── integration/{pi,shell,git,worktrees,compatibility}/
 │   ├── e2e/{rpc,package,permissions}/
 │   ├── fixtures/{repositories,outputs,transcripts,profiles}/
 │   └── support/
@@ -176,7 +176,7 @@ flowchart TB
     App --> Context[Context services]
     App --> Workspace[Workspace services]
     Evidence --> Ports[Provider contracts]
-    Ports --> CG[CodeGraph adapter]
+    Ports --> CG[CIE adapter]
     Ports --> RG[Ripgrep adapter]
     Ports --> KN[Knowledge provider: docs and config]
     Ports --> Git[Git adapter]
@@ -198,7 +198,7 @@ flowchart TB
 | workspace/profiles | contracts, injected ports | Pi session globals or direct tool registration |
 | providers/storage | contracts, runtime libraries, external programs through controlled adapters | Pi, UI, higher-level policy |
 | application | all modules needed for composition | circular imports or hidden singletons |
-| lib/pi | application interfaces, contracts and public Pi APIs | direct access to CodeGraph DB or unscoped filesystem |
+| lib/pi | application interfaces, contracts and public Pi APIs | direct access to a structural index DB or unscoped filesystem |
 | extensions | composition root and Pi adapter | business rules, duplicated hook logic |
 | tests/benchmarks | public contracts/modules, test support | production code importing test fixtures |
 
@@ -232,7 +232,7 @@ flowchart LR
     F --> X[Adaptive expansion on observable signals]
 ```
 
-The knowledge provider is a peer of the CodeGraph and ripgrep adapters behind the same port style, not a wrapper around them: it discovers eligible non-code resources, extracts exact spans on demand, and reports `no-matches`, `unsupported`, `denied`, `timeout`, `partial` and `stale` the same way the existing adapters do. Code, documentation and configuration candidates stay in separate pools until composition, so a long README cannot outrank an implementation and a code-heavy repository cannot bury a direct documentation answer.
+The knowledge provider is a peer of the CIE and ripgrep adapters behind the same port style, not a wrapper around them: it discovers eligible non-code resources, extracts exact spans on demand, and reports `no-matches`, `unsupported`, `denied`, `timeout`, `partial` and `stale` the same way the existing adapters do. Code, documentation and configuration candidates stay in separate pools until composition, so a long README cannot outrank an implementation and a code-heavy repository cannot bury a direct documentation answer.
 
 Discovery and extraction use the existing scope guard and ignore policy; nothing in this provider starts a daemon, fetches a URL or evaluates repository content. The provider's discovery, extraction and per-format rules are owned by [Technical spec §3.2](TECHNICAL_SPEC.md#32-non-code-resources-classification-discovery-and-extraction); this section fixes only the module and its boundary.
 
@@ -244,7 +244,7 @@ The module is a new layer inside this package, not a separate service or tool fa
 
 The store records every hook or shell test run with content-addressed dependency sets and an environment fingerprint. Recycling is conservative: a pass is recycled only from a complete, unfiltered, hermetic run over identical inputs; failures, errors, skips, flaky, new, changed and unknown tests always re-run; a partial-suite pass never becomes a full-suite pass; runner config, lockfile, environment, dynamic-boundary, generated-file or parse-gap changes widen to the whole suite. Soundness outranks savings: when the graph cannot prove a test unaffected, the test runs.
 
-**Read-only engine, own layer.** The structural engine (CIE by default since T22, with CodeGraph as its fallback and an explicit opt-in) is used read-only through its public API and is never patched or modified. Capabilities it lacks are built in our own layer: same-file and runner-config-driven test classification, dynamic `import(expr)`/`require(expr)`, anonymous default exports and higher-order wrappers, Python doctests, per-symbol test mapping, and one runner adapter per test-runner family (file or test-name selection where supported, otherwise the file). An optional language-server sidecar is the precision escalation, not a dependency. Because engine index build and per-query CLI startup are too slow for an edit hook, the module keeps the engine in-process or in a warm worker and keeps a precomputed test-to-dependency table in its own store; the warm selection budget is 100 ms with a 500 ms hard timeout and a fallback to the edited file's tests. Selection latency is benchmarked separately from runner latency, against whole-file and whole-suite baselines.
+**Read-only engine, own layer.** The structural engine (CIE, the shipped default since T22) is used read-only through its public API and is never patched or modified. Capabilities it lacks are built in our own layer: same-file and runner-config-driven test classification, dynamic `import(expr)`/`require(expr)`, anonymous default exports and higher-order wrappers, Python doctests, per-symbol test mapping, and one runner adapter per test-runner family (file or test-name selection where supported, otherwise the file). An optional language-server sidecar is the precision escalation, not a dependency. Because engine index build and per-query CLI startup are too slow for an edit hook, the module keeps the engine in-process or in a warm worker and keeps a precomputed test-to-dependency table in its own store; the warm selection budget is 100 ms with a 500 ms hard timeout and a fallback to the edited file's tests. Selection latency is benchmarked separately from runner latency, against whole-file and whole-suite baselines.
 
 ## 4. Package discovery and build contract
 
@@ -300,7 +300,7 @@ sequenceDiagram
 
 The extension factory registers handlers only; no daemon or watcher at import time. Use the actual tool execution root, not a presumed session cwd. Each workspace lease is keyed by canonical checkout and common Git directory. Cross-process coordination uses SQLite transactions and bounded locks; an independent service is not required initially.
 
-**CodeGraph managed worktree indexes.** This managed layout backs the CodeGraph provider, which since T22 is the fallback behind the CIE default (and an explicit opt-in), not the shipped default; CIE keeps its own content-addressed store. `lib/providers/codegraph.ts` verifies both the CLI `status --json` `projectPath` and the live `.codegraph` binding against the exact canonical workspace root before reads and mutations, so sibling and nested linked worktrees never serve an ancestor or another worktree's index. `lib/workspace/codegraph-store.ts` owns the managed layout keyed by `sha256(repoIdentity\0canonicalWorktreeRoot\0sourcePath)`: metadata under `projects/<key>/metadata.json`, a per-key `locks/<key>.lock` directory with owner pid/token, and a short-lived `locks/<key>.lock.sqlite` transition database. The default root is `${XDG_CACHE_HOME:-~/.cache}/pi-code-intelligence/codegraph-index`, overridden by `PI_CODE_INTELLIGENCE_CODEGRAPH_STORE`. Existing real local `.codegraph` directories stay local; foreign symlinks, redirected store components and mismatched metadata are refused. Managed binding happens only on the provider's lazy-init path; reads and sync validate the binding, init/sync mutations take the per-key lock when the store is available, and stale-lock claim transitions serialize inside the SQLite transaction so no claimant can move a live lock. A store-unavailable local fallback occurs only after binding inspection and is reported as a limit; foreign or dangling bindings fail closed. `garbageCollectCodegraphIndexes` is a manual exported helper, not a CLI command or scheduled task, and only removes aged, unlocked, identity-matching managed directories with definitive worktree absence. The CLI compatibility gate in `lib/providers/codegraph-version.ts` requires at least 1.6.5 and records 1.6.7 as preferred/tested without raising the floor. Compatibility follows `status --json` `version` (the running CLI), not `index.builtWithVersion`: `open`/doctor may probe `--version` only when status omits a version, while a version-bearing status adds no probe; compatible fallback evidence is carried only within the same open-led request and never overrides an explicit status version, and a fresh query-only missing version still refuses. Old, invalid, unknown or query-only missing versions cannot authorize `init`/`sync` and report found/unknown, minimum and upgrade guidance through typed unavailable/unsupported outcomes, leaving native textual fallback usable. `doctor`, provider open results and benchmark index preparation report the running CLI, minimum/tested, index `builtWithVersion` and `reindexRecommended` where available, including exact-root index diagnostics when an old CLI is refused; benchmark preparation checks the exact worktree root and version before initializing and reports an explicit post-init downgrade as failure without discarding the created index. An index whose status reports `reindexRecommended=true` is unusable for reads until the provider rebuilds it with `codegraph index -q`, copying `codegraph.db`, `codegraph.db-wal` and `codegraph.db-shm` into a temporary backup while the originals stay in place for the in-place `codegraph index -q` run, restoring them on failure (reported as `reindex-failed:<reason>`) and discarding the backup on success, after which the rebuilt index answers without the `reindex-recommended` limit; explicit and automatic sync use the same rebuild path, no rebuild starts while `rebuildInProgress` is set, and request-local status snapshots are invalidated before and after the mutation. Request-local status reuse (T3/S4) keeps a WeakMap keyed by the request's per-call AbortSignal and workspace/session/branch/call/parent-call scope: only validated ready, version-bearing snapshots from the exact root with a safe local or managed `.codegraph` binding are eligible. Each snapshot records a live binding identity (status/path plus device/inode, managed link target and stable metadata) and a workspace source-metadata fingerprint captured before and after the status probe; every reuse re-runs live `.codegraph` ownership inspection, compares the live binding identity and workspace fingerprint (forcing a fresh status path on replacement or source change), and all returned ranges remain verified against current bytes. Missing-version statuses keep S3's fresh probe/fallback and explicit-version precedence; failed, unparseable, unsupported, uninitialized, dirty and rebuilding statuses are never cached as ready. Init/sync invalidate the snapshot before and after the mutation attempt across request scopes through a provider mutation epoch, including failure/cancellation; per-scope generation and monotonic probe publication order prevent older in-flight probes from overwriting fresh state, and fresh call IDs/signals or concurrent requests never share ready snapshots. Warm pinned-repo provider-chain measurements (baseline `29f5d6d`, CLI 1.6.7) are in `benchmarks/engine-probe/PROBE.md` and `provider-chain-report.json`. Assumptions are a local POSIX-like filesystem and cooperating writers using this protocol; mixed-version writers and nonlocal filesystems are not tested. Central placement does not deduplicate databases or establish disk/time savings, and existing native fallback tools remain available.
+**CIE worktree indexes.** CIE keeps its own content-addressed store (`PI_CIE_INDEX_STORE`, else `${XDG_CACHE_HOME:-~/.cache}/pi-code-intelligence/cie-index.db`), with per-worktree manifests and facts shared across worktrees of the same repository. No external index binary is spawned; a terminal CIE outcome is reported honestly and textual fallback answers from there.
 
 Never stop an unrelated daemon. Handle reload, abnormal termination, stale leases and cancellation. A provider may own its own shared daemon; do not duplicate it by default.
 
@@ -330,8 +330,7 @@ Authorization is fail-closed; optimization is fail-safe. Repository contents, ou
 
 Accepted decisions are recorded as ADRs in [`adrs/`](adrs/); the initial design decisions are [ADR-0001](adrs/0001-typescript-modular-extension.md) and [ADR-0002](adrs/0002-native-shell-semantics.md). Use one ADR per significant departure, including alternatives, actual evidence, risks and reversibility.
 
-- If CodeGraph exposes insufficient evidence, first test its programmatic API and alternate providers.
-- Build a native structural engine only after a documented benchmark and explicit scope approval.
+- If CIE exposes insufficient evidence, report the gap honestly and use textual fallback; expand CIE coverage behind a documented benchmark and explicit scope approval.
 - A TypeScript service/worker may be introduced for process isolation if measured; it is not the initial architecture.
 - Rust is deliberately excluded from this implementation handoff.
 - [ADR-0008](adrs/0008-document-and-configuration-retrieval.md) records the non-code retrieval decision: one tool with a content selector, an internal provider, on-demand extraction first and a conditional per-checkout index.

@@ -186,9 +186,9 @@ describe("recorder provider-response events", () => {
   test("the bounded queue still drops excess queued events with a counted marker, parent usage survives", () => {
     const { recorder, sink } = recorderFor(createRecordingSink(), { maxQueue: 2 });
     const span = recorder.begin({ operation: "provider-response", callId: "response-1" });
-    span.child({ operation: "codegraph", outcome: "ok" });
-    span.child({ operation: "codegraph", outcome: "ok" });
-    span.child({ operation: "codegraph", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
     const report = span.end({ outcome: "ok", providerUsage: REPORTED, ttftMs: 100 });
     assert.ok(report.dropped >= 1, "dropped queued events are counted, not silently lost");
     const parent = sink.events.find((event) => event.callId === "response-1") as unknown as TelemetryEventWithResponse | undefined;
@@ -202,7 +202,7 @@ describe("recorder provider-response events", () => {
 });
 
 describe("instrumented structural providers", () => {
-  test("a cie provider's calls are recorded as cie, never mislabeled codegraph", async () => {
+  test("a cie provider's calls are recorded as cie", async () => {
     const { recorder, sink } = recorderFor(createRecordingSink());
     const ok = async () => ({ status: "ok", value: {} });
     const cie = {
@@ -226,14 +226,13 @@ describe("instrumented structural providers", () => {
     assert.equal(child?.operation, "cie", JSON.stringify(sink.events.map((e) => e.operation)));
     const summary = summarizeTelemetry(sink.events as never);
     assert.equal(summary.backends["cie"]?.calls, 1);
-    assert.equal(summary.backends["codegraph"], undefined);
+    assert.deepEqual(Object.keys(summary.backends), ["cie"]);
   });
 
-  test("a codegraph provider's calls stay recorded as codegraph", async () => {
+  test("an unlabelled structural provider's calls are recorded under the generic cie label", async () => {
     const { recorder, sink } = recorderFor(createRecordingSink());
     const ok = async () => ({ status: "ok", value: {} });
     const cg = {
-      providerName: "codegraph",
       capabilities: () => ({ languages: [], consistentSnapshot: false }),
       open: ok,
       search: ok,
@@ -244,13 +243,13 @@ describe("instrumented structural providers", () => {
       synchronize: ok,
       snapshot: async () => ({ status: "unsupported" }),
     };
-    const span = recorder.begin({ operation: "explore", callId: "call-cg" });
+    const span = recorder.begin({ operation: "explore", callId: "call-unlabelled" });
     const wrapped = instrumentProviders({ structural: cg as never }, recorder, span);
     assert.ok(wrapped.structural);
     await wrapped.structural.search({} as never, {} as never);
     span.end({ outcome: "ok" });
-    const child = sink.events.find((e) => e.parentCallId === "call-cg");
-    assert.equal(child?.operation, "codegraph");
+    const child = sink.events.find((e) => e.parentCallId === "call-unlabelled");
+    assert.equal(child?.operation, "cie");
   });
 });
 

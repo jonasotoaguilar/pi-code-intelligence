@@ -7,7 +7,7 @@ import type { StorageScope, TelemetryEventInput, TelemetryRepository } from "../
  *
  * The in-memory sink is for tests and diagnostics. The SQLite sink reuses the existing
  * `telemetry_events` repository: one bounded event becomes a few dotted rows (`explore.ok`,
- * `bash-shaping.shape.shaped`, `codegraph.ok`, `bash-shaping.limit.item-budget`), so run-level
+ * `bash-shaping.shape.shaped`, `cie.ok`, `bash-shaping.limit.item-budget`), so run-level
  * counters stay in the one table the data contract already defines.
  */
 

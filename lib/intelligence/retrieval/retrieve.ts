@@ -50,20 +50,20 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
 /**
  * The one bounded retrieval call behind `explore`.
  *
- * CodeGraph answers when the index is ready, ripgrep answers literal-looking queries always and
+ * The structural provider answers when its index is ready, ripgrep answers literal-looking queries always and
  * stands in for everything when the graph cannot, expansion is bounded and only happens while an
  * observable gap exists, and every returned range is verified against current bytes. Nothing here
  * throws: a provider failure is a limitation reported next to whatever evidence exists.
  */
 
-/** Historical default structural report label, kept for providers that declare none. */
-export const STRUCTURAL_PROVIDER_NAME = "codegraph";
+/** Default structural report label, kept for providers that declare none. */
+export const STRUCTURAL_PROVIDER_NAME = "cie";
 export const TEXTUAL_PROVIDER_NAME = "ripgrep";
 
 /**
  * The structural report label for one call: an explicit deps override wins, then the
- * composed provider's declared `providerName`, then the historical `codegraph` default
- * (so unlabelled providers and test doubles report exactly as before).
+ * composed provider's declared `providerName`, then the `cie` default
+ * (so unlabelled providers report under the shipped label).
  */
 function structuralBaseLabel(deps: ExploreRetrievalDeps): string {
   return deps.structuralProviderName ?? deps.structural?.providerName ?? STRUCTURAL_PROVIDER_NAME;
@@ -72,7 +72,7 @@ function structuralBaseLabel(deps: ExploreRetrievalDeps): string {
 /**
  * When a valued structural result reports delegation (`fallback:…` limits, as the CIE
  * provider emits), the structural coverage entry is renamed to name both providers
- * (e.g. `cie+codegraph-fallback`) so a delegated answer is never presented as the
+ * so a delegated answer is never presented as the
  * primary provider's own. Returns the entry's current (possibly upgraded) name.
  */
 function upgradedStructuralName(
@@ -137,7 +137,7 @@ export interface ExploreRetrievalDeps {
   /**
    * Report-label override for the structural provider, winning over its declared
    * `providerName`. Absent (the shipped wiring): the provider's own label, else the
-   * historical `codegraph` default.
+   * `cie` default.
    */
   readonly structuralProviderName?: string;
   readonly textual?: TextSearchProvider;
@@ -292,8 +292,7 @@ function candidateFrom(
   }
   // Structural evidence carries its real provider/operation in its provenance (the
   // provider that actually answered — primary or delegated fallback); the call-site
-  // values remain the default for evidence that declares none. For the shipped
-  // CodeGraph provider these are the same strings, so its output is unchanged.
+  // values remain the default for evidence that declares none.
   const base = {
     id: evidence.id,
     provider: fromProvenance && evidence.provenance.provider.length > 0 ? evidence.provenance.provider : provider,

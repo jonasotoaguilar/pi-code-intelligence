@@ -411,21 +411,18 @@ export interface CommandRunner {
   run(command: string, request: CommandRequest): Promise<CommandResult>;
 }
 
-/** Structural graph provider (CodeGraph CLI in the current transport). */
+/** Structural graph provider. */
 export interface StructuralProvider {
   /**
-   * Report label for this provider (for example `codegraph` or `cie`), used for coverage
-   * provider entries and for telemetry backend-operation naming. Optional for backwards
-   * compatibility: when absent, retrieval and telemetry fall back to the historical label
-   * (`codegraph`), so existing providers and test doubles keep their previous reporting
-   * unchanged — shipped providers always declare it.
+   * Report label for this provider (for example `cie`), used for coverage provider
+   * entries and for telemetry backend-operation naming. Optional: when absent, retrieval
+   * and telemetry fall back to the structural-query label.
    */
   providerName?: string;
   /**
    * Report label of a fallback provider this provider delegates to on its terminal
-   * outcomes (for example `codegraph` behind a `cie` primary). Retrieval uses it only to
-   * label delegated evidence honestly (e.g. `cie+codegraph-fallback`); absent means no
-   * fallback label is available and a generic `fallback` suffix is used instead.
+   * outcomes. Retrieval uses it only to label delegated evidence honestly; absent means
+   * no fallback label is available and a generic `fallback` suffix is used instead.
    */
   fallbackProviderName?: string;
   capabilities(): ProviderCapabilities;

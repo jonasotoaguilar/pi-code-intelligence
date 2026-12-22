@@ -254,35 +254,35 @@ test("formatDoctorReport states the explore flag, provider readiness and index s
     features: { explore: true },
     explore: { enabled: true, provider: { status: "ready", indexState: "ready" } },
   });
-  assert.match(report, /^explore: on \(codegraph: ready; index: ready\)$/m);
+  assert.match(report, /^explore: on \(structural: ready; index: ready\)$/m);
 });
 
-test("a non-CodeGraph structural provider reports that no CodeGraph probe ran", () => {
+test("a structural provider that was not probed reports that honestly", () => {
   const report = formatDoctorReport({
     version: "0.1.0",
     capabilities: ALL_PRESENT,
     features: { explore: true },
     explore: { enabled: true },
   });
-  assert.match(report, /^explore: on \(no CodeGraph probe: active structural provider is not CodeGraph\)$/m);
+  assert.match(report, /^explore: on \(structural provider not probed\)$/m);
 });
 
 test("an unavailable or uninitialized provider is named with its reason", () => {
   const unavailable: DoctorExploreState = {
     enabled: true,
-    provider: { status: "unavailable", detail: "codegraph is not installed on PATH" },
+    provider: { status: "unavailable", detail: "structural backend is not installed on PATH" },
   };
   const missing: DoctorExploreState = {
     enabled: true,
-    provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+    provider: { status: "missing", detail: "structural index is not initialized", indexState: "missing" },
   };
   assert.match(
     formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: unavailable }),
-    /^explore: on \(codegraph: unavailable — codegraph is not installed on PATH\)$/m,
+    /^explore: on \(structural: unavailable — structural backend is not installed on PATH\)$/m,
   );
   assert.match(
     formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: missing }),
-    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+    /^explore: on \(structural: not-initialized; index: missing — structural index is not initialized\)$/m,
   );
 });
 
@@ -306,7 +306,7 @@ test("formatDoctorReport reports running CLI, minimum/tested and index build dia
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: yes\)$/m,
+    /^explore: on \(structural: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: yes\)$/m,
   );
 });
 
@@ -319,7 +319,7 @@ test("an old CLI is reported with found version, minimum and upgrade guidance", 
       enabled: true,
       provider: {
         status: "unavailable",
-        detail: "CodeGraph CLI 1.6.4 is below the required minimum 1.6.5; run `codegraph upgrade`",
+        detail: "structural CLI 1.6.4 is below the required minimum 1.6.5; run `structural upgrade`",
         cliVersion: "1.6.4",
         minimumVersion: "1.6.5",
         testedVersion: "1.6.7",
@@ -328,7 +328,7 @@ test("an old CLI is reported with found version, minimum and upgrade guidance", 
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: unavailable; cli: 1\.6\.4 \(min 1\.6\.5, tested 1\.6\.7\) — CodeGraph CLI 1\.6\.4 .*codegraph upgrade.*\)$/m,
+    /^explore: on \(structural: unavailable; cli: 1\.6\.4 \(min 1\.6\.5, tested 1\.6\.7\) — structural CLI 1\.6\.4 .*structural upgrade.*\)$/m,
   );
 });
 
@@ -341,7 +341,7 @@ test("a missing CLI stays unavailable and still reports minimum/tested hints", (
       enabled: true,
       provider: {
         status: "unavailable",
-        detail: "codegraph is not installed on PATH",
+        detail: "structural backend is not installed on PATH",
         minimumVersion: "1.6.5",
         testedVersion: "1.6.7",
       },
@@ -349,7 +349,7 @@ test("a missing CLI stays unavailable and still reports minimum/tested hints", (
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: unavailable; cli: unavailable \(min 1\.6\.5, tested 1\.6\.7\) — codegraph is not installed on PATH\)$/m,
+    /^explore: on \(structural: unavailable; cli: unavailable \(min 1\.6\.5, tested 1\.6\.7\) — structural backend is not installed on PATH\)$/m,
   );
 });
 
@@ -366,7 +366,7 @@ test("the doctor command reports live explore state alongside the store", async 
 
   await handler(DOCTOR_ARGUMENT, ctx);
 
-  assert.match(messages[0] ?? "", /^explore: on \(codegraph: ready; index: ready\)$/m);
+  assert.match(messages[0] ?? "", /^explore: on \(structural: ready; index: ready\)$/m);
   assert.match(messages[0] ?? "", /^recall store: opened$/m);
 });
 
@@ -525,7 +525,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
         telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 100 }),
         telemetryEvent({
           callId: "explore-1:child:1",
-          operation: "codegraph",
+          operation: "cie",
           nested: true,
           parentCallId: "explore-1",
         }),
@@ -538,7 +538,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
     [
       "pi-code-intelligence doctor",
       "package version: 0.1.0",
-      "explore: on (codegraph: ready; index: ready)",
+      "explore: on (structural: ready; index: ready)",
       "host capabilities:",
       "  registerTool: present",
       "  registerCommand: present",
@@ -564,7 +564,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
       "  explore: calls: 1, bytes: 400",
       "  recall: calls: 1, bytes: 100",
-      "  codegraph: calls: 1, bytes: 0",
+      "  cie: calls: 1, bytes: 0",
     ].join("\n"),
   );
 });
@@ -577,7 +577,7 @@ test("an unavailable store reports no schema and claims no measurement", () => {
     storage: { status: "unavailable", reason: "database-open-failed" },
     explore: {
       enabled: true,
-      provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+      provider: { status: "missing", detail: "structural index is not initialized", indexState: "missing" },
     },
     config: configState(),
   });
@@ -585,7 +585,7 @@ test("an unavailable store reports no schema and claims no measurement", () => {
   assert.match(report, /^recall store: unavailable \(database-open-failed\)$/m);
   assert.match(
     report,
-    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+    /^explore: on \(structural: not-initialized; index: missing — structural index is not initialized\)$/m,
   );
   assert.match(report, /^telemetry: on \(no measurements: the store is not open\)$/m);
   assert.doesNotMatch(report, /^store schema:/m);
@@ -758,7 +758,7 @@ test("metric counts are aggregated per name and disclose what was not retained",
         telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
         telemetryEvent({ callId: "explore-2", outputBytes: 100 }),
         telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 50 }),
-        telemetryEvent({ callId: "explore-1:child:1", operation: "codegraph", nested: true }),
+        telemetryEvent({ callId: "explore-1:child:1", operation: "cie", nested: true }),
         telemetryEvent({ callId: "telemetry-1", operation: "telemetry", outcome: "partial", dropped: 2 }),
       ],
       omitted: 5,
@@ -772,7 +772,7 @@ test("metric counts are aggregated per name and disclose what was not retained",
   assert.deepEqual(report.split("\n").slice(-3), [
     "  explore: calls: 2, bytes: 500",
     "  recall: calls: 1, bytes: 50",
-    "  codegraph: calls: 1, bytes: 0",
+    "  cie: calls: 1, bytes: 0",
   ]);
   assert.match(report, /^store schema: version 2, warnings: none$/m);
 });

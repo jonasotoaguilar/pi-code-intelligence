@@ -264,7 +264,7 @@ describe("explore retrieval", () => {
     assert.deepEqual(
       result.coverage.providers.map((provider) => [provider.name, provider.role, provider.status]),
       [
-        ["codegraph", "structural", "answered"],
+        ["cie", "structural", "answered"],
         ["ripgrep", "textual", "answered"],
       ],
     );
@@ -273,7 +273,7 @@ describe("explore retrieval", () => {
     assert.deepEqual(result.intent, { shape: "question", mode: "hybrid" });
   });
 
-  test("the default (unlabelled) structural provider keeps exact codegraph provenance and operations", async () => {
+  test("the default (unlabelled) structural provider reports cie, keeping its evidence provenance", async () => {
     const structural = fakeStructural({
       search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
       relationships: callersOf({
@@ -291,10 +291,10 @@ describe("explore retrieval", () => {
     assert.ok(caller, JSON.stringify(result.groups));
     assert.deepEqual(caller.items[0]?.provenance, { provider: "codegraph", operation: "callers --json" });
     const report = result.coverage.providers.find((p) => p.role === "structural");
-    assert.deepEqual([report?.name, report?.status], ["codegraph", "answered"]);
+    assert.deepEqual([report?.name, report?.status], ["cie", "answered"]);
   });
 
-  test("a cie-labelled provider reports cie provenance with its real operations, never codegraph", async () => {
+  test("a cie-labelled provider reports cie provenance with its real operations", async () => {
     const structural = asCie(
       fakeStructural({
         search: (query) =>
@@ -328,7 +328,7 @@ describe("explore retrieval", () => {
     assert.doesNotMatch(rendered, /codegraph/);
   });
 
-  test("delegated fallback evidence keeps the fallback provider provenance and is labelled cie+codegraph-fallback", async () => {
+  test("delegated fallback evidence keeps the fallback provider provenance and is labelled cie+other-index-fallback", async () => {
     const delegated: EvidenceOutcome = {
       status: "partial",
       value: {
@@ -344,7 +344,7 @@ describe("explore retrieval", () => {
         search: () => evidenceResult([cieSymbol("src/session.ts", 10, 12, "refreshSession")]),
         relationships: () => delegated,
       }),
-      "codegraph",
+      "other-index",
     );
     const result = await retrieveExploration(
       { query: "who calls refreshSession?", ctx: contextFor(fixture.root) },
@@ -352,18 +352,18 @@ describe("explore retrieval", () => {
     );
     const caller = result.groups.find((group) => group.group === "caller");
     assert.ok(caller, JSON.stringify(result.groups));
-    // The delegated edge is never claimed as a CIE answer: its own provenance stays codegraph.
+    // The delegated edge is never claimed as a CIE answer: its own provenance stays the fallback fixture's.
     assert.deepEqual(caller.items[0]?.provenance, { provider: "codegraph", operation: "callers --json" });
     const primary = result.groups.find((group) => group.group === "primary");
     assert.deepEqual(primary?.items[0]?.provenance, { provider: "cie", operation: "search:declaration" });
     const report = result.coverage.providers.find((p) => p.role === "structural");
-    assert.equal(report?.name, "cie+codegraph-fallback");
+    assert.equal(report?.name, "cie+other-index-fallback");
     assert.ok(
       result.coverage.limits.some((l) => l.startsWith("fallback:cie-unsupported:")),
       result.coverage.limits.join(" | "),
     );
     assert.equal(result.coverage.completeness, "partial");
-    assert.match(formatExploreResult(result), /cie\+codegraph-fallback \(structural\)/);
+    assert.match(formatExploreResult(result), /cie\+other-index-fallback \(structural\)/);
   });
 
   test("an explicit structural report label survives an unnamed fallback without changing item provenance", async () => {
@@ -650,7 +650,7 @@ describe("explore retrieval", () => {
 
   test("a structural provider that is not initialized falls back to text and says so", async () => {
     const structural = fakeStructural({
-      open: { status: "missing", detail: "CodeGraph index is not initialized" },
+      open: { status: "missing", detail: "structural index is not initialized" },
     });
     const textual = fakeTextual(() =>
       evidenceResult([textMatch("src/session.ts", 10, "export function refreshSession(")]),
@@ -679,7 +679,7 @@ describe("explore retrieval", () => {
 
   test("a missing backend binary is reported as unavailable while text evidence answers", async () => {
     const structural = fakeStructural({
-      open: { status: "unavailable", detail: "codegraph is not installed on PATH" },
+      open: { status: "unavailable", detail: "structural backend is not installed on PATH" },
     });
     const textual = fakeTextual(() => evidenceResult([textMatch("src/session.ts", 10, "export function refreshSession(")]));
     const result = await retrieveExploration(

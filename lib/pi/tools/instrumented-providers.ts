@@ -45,17 +45,16 @@ function statusOf(value: unknown): string {
 
 /**
  * The backend operation a structural provider's calls are recorded under, derived from the
- * provider's own declared `providerName`: CIE calls are `cie`, never mislabeled `codegraph`.
- * A provider that declares no name keeps the historical `codegraph` label (the same fallback
- * retrieval reporting uses), so existing providers and test doubles are unchanged.
+ * provider's own declared `providerName`: CIE calls are `cie`. A provider that declares no
+ * name uses the generic `cie` structural label (the same fallback retrieval reporting uses).
  */
-function structuralOperation(provider: StructuralProvider): "codegraph" | "cie" {
-  return provider.providerName === "cie" ? "cie" : "codegraph";
+function structuralOperation(_provider: StructuralProvider): "cie" {
+  return "cie";
 }
 
 function measured<Args extends readonly unknown[], Value>(
   call: (...args: Args) => Promise<Value>,
-  operation: "codegraph" | "cie" | "ripgrep",
+  operation: "cie" | "ripgrep",
   recorder: TelemetryRecorder,
   span: TelemetrySpan,
 ): (...args: Args) => Promise<Value> {
@@ -83,7 +82,7 @@ export function instrumentProviders(
 ): InstrumentedProviderBundle {
   const structural = providers.structural;
   const textual = providers.textual;
-  const operation = structural === undefined ? "codegraph" : structuralOperation(structural);
+  const operation = structural === undefined ? "cie" : structuralOperation(structural);
   return {
     ...(structural === undefined
       ? {}

@@ -783,7 +783,7 @@ export function createMultilangResolverGraph(
   }
   // PHP FQN index: fully-qualified top-level type/function/const -> decls.
   // Keyed case-sensitively and by lowercase (PHP names are case-insensitive;
-  // exact matches win, lowercase is the fallback — CodeGraph parity).
+  // exact matches win, lowercase is the fallback).
   const phpFqnIndex = new Map<string, DeclRec[]>();
   const phpFqnLowerIndex = new Map<string, DeclRec[]>();
   const phpTopLevel = (g: FileGraphML, d: MultilangDeclaration): string | null => {

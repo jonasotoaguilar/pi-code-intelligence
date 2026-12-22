@@ -243,7 +243,7 @@ Rules for provider outcomes:
 
 ## 2. Storage schema and indexes
 
-Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs`, `telemetry_events`, `leases` and (migration 3) `result_deltas` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
+Use migrations owned by the plugin, in a database separate from the structural index. `lib/storage/sqlite/migrations.ts` creates `workspaces`, `sessions`, `tool_results`, `blobs`, `telemetry_events`, `leases` and (migration 3) `result_deltas` today; the other rows below are proposed (columns subject to SPIKE-02/03; all foreign keys and scoped lookup validated):
 
 | Table | Key / indexes | Purpose |
 |---|---|---|
@@ -266,7 +266,7 @@ Use migrations owned by the plugin, in a database separate from CodeGraph. `lib/
 | benchmark_runs | run ID, variant, task ID | reproducibility metadata |
 | blobs | content hash + scope, size, retention | bounded raw/normalized/rendered storage |
 
-A persistent documentation index (EXP) adds its own tables in the same per-checkout database, never in CodeGraph's: `knowledge_documents` (workspace, path, content hash, kind, size, parser version) and an FTS5 virtual table over section/property text with `external content` pointing at verified rows. Rows are removed transactionally when a file is deleted, renamed or rehashed, and an index hit is a candidate whose bytes are verified before it is rendered. These tables are proposed, not implemented, and are created only after SPIKE-07 confirms FTS5 in the runtime; [ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1, and 22.19.0 remains unverified.
+A persistent documentation index (EXP) adds its own tables in the same per-checkout database, never in the structural index's: `knowledge_documents` (workspace, path, content hash, kind, size, parser version) and an FTS5 virtual table over section/property text with `external content` pointing at verified rows. Rows are removed transactionally when a file is deleted, renamed or rehashed, and an index hit is a candidate whose bytes are verified before it is rendered. These tables are proposed, not implemented, and are created only after SPIKE-07 confirms FTS5 in the runtime; [ADR-0011](../docs/adrs/0011-knowledge-retrieval-feasibility.md) observed it on Node 22.23.4 and 26.8.1, and 22.19.0 remains unverified.
 
 Rules for storage:
 
