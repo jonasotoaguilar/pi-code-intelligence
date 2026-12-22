@@ -1298,6 +1298,36 @@ describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
     assert.ok(callByCallee(facts, "helper"));
   });
 
+  test("wasm vbnet: member invocation in assignment position emits a call fact (array-access grammar shape)", async () => {
+    const source = [`Module Module1`, `  Sub Main()`, `    Dim calculator As New Calculator()`, `    Dim result As Integer = calculator.Add(5, 3)`, `  End Sub`, `End Module`, `Class Calculator`, `  Public Function Add(a As Integer, b As Integer) As Integer`, `    Return a + b`, `  End Function`, `End Class`, ``].join("\n");
+    const facts = await lex("Module1.vb", source);
+    const call = callByCallee(facts, "calculator.Add");
+    assert.ok(call, JSON.stringify(facts.calls.map((c) => c.calleeText)));
+    assert.equal(call.calleeBaseName, "calculator");
+    assert.equal(call.calleePropertyName, "Add");
+    assert.equal(call.enclosingName, "Main");
+  });
+
+  test("wasm erlang: remote call keeps module:function callee text, local call stays plain", async () => {
+    const source = `-module(t).\nfoo() -> utils:capitalize("x"), local_fun(1).\n`;
+    const facts = await lex("t.erl", source);
+    const remote = callByCallee(facts, "utils:capitalize");
+    assert.ok(remote, JSON.stringify(facts.calls.map((c) => c.calleeText)));
+    assert.equal(remote.calleeBaseName, "utils");
+    assert.equal(remote.calleePropertyName, "capitalize");
+    assert.equal(callByCallee(facts, "capitalize"), undefined, "remote fun must not also emit a plain local call");
+    assert.ok(callByCallee(facts, "local_fun"));
+  });
+
+  test("wasm terraform: var traversal emits a reference call fact", async () => {
+    const source = `resource "x" "y" {\n  region = var.aws_region\n}\n`;
+    const facts = await lex("main.tf", source);
+    const ref = callByCallee(facts, "var.aws_region");
+    assert.ok(ref, JSON.stringify(facts.calls.map((c) => c.calleeText)));
+    assert.equal(ref.calleeBaseName, "var");
+    assert.equal(ref.calleePropertyName, "aws_region");
+  });
+
   test("wasm unterminated string/comment: parser-failure partial, prior facts retained, never throws", async () => {
     const facts = await lex("Real.swift", `class Real {}\nfunc broken( {\n`);
     assert.equal(facts.parseStatus, "parser-failure", JSON.stringify(facts.errors));

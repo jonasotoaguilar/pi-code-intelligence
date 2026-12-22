@@ -897,7 +897,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "src/utils.swift", line: 10, name: "calculateArea" }],
     goldCallers: ["src/main.swift"], goldImporters: [], goldTests: [],
     includeFiles: ["src/utils.swift", "src/main.swift"],
-    limitNote: "CIE swift relationship resolution is file/name-based within the snapshot (same-module Utils.calculateArea member call in main.swift may not resolve); definitions are exact and CodeGraph parity is measured on the identical scoped copy",
+    limitNote: "CIE swift same-module member calls (Utils.calculateArea) resolve via unique type-owner matching within the snapshot; definitions are exact and CodeGraph parity is measured on the identical scoped copy",
   },
   {
     id: "gold-multilang-kotlin", language: "kotlin", serenaLanguage: "kotlin", subpath: "",
@@ -905,7 +905,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "src/main/kotlin/test_repo/Utils.kt", line: 4, name: "printHello" }],
     goldCallers: ["src/main/kotlin/test_repo/Main.kt"], goldImporters: [], goldTests: [],
     includeFiles: ["src/main/kotlin/test_repo/Utils.kt", "src/main/kotlin/test_repo/Main.kt", "src/main/kotlin/test_repo/Model.kt", "src/main/kotlin/test_repo/ModelUser.kt"],
-    limitNote: "CIE kotlin relationship resolution is file/name-based (same-package Utils.printHello member call may not resolve); definitions are exact",
+    limitNote: "CIE kotlin same-package object member calls (Utils.printHello) resolve via the package peer group and unique owner; definitions are exact",
   },
   {
     id: "gold-multilang-dart", language: "dart", serenaLanguage: "dart", subpath: "",
@@ -913,7 +913,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "lib/helper.dart", line: 5, name: "subtract" }],
     goldCallers: ["lib/main.dart"], goldImporters: ["lib/main.dart"], goldTests: [],
     includeFiles: ["lib/helper.dart", "lib/main.dart"],
-    limitNote: "CIE dart plain-call resolution after a library import is partial (subtract() in main.dart may stay unverified); definitions/import statement are exact",
+    limitNote: "CIE dart plain calls resolve through the library import when the name is unshadowed at top level; definitions/import statement are exact",
   },
   {
     id: "gold-multilang-pascal", language: "pascal", serenaLanguage: "pascal", subpath: "",
@@ -931,7 +931,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     targetFile: "Utils.scala", exportedName: "multiply",
     definitions: [{ file: "Utils.scala", line: 8, name: "multiply" }],
     goldCallers: ["Main.scala"], goldImporters: [], goldTests: [],
-    limitNote: "CIE scala relationship resolution is file/name-based (same-package Utils.multiply member call may not resolve); definitions are exact",
+    limitNote: "CIE scala same-package object member calls (Utils.multiply) resolve via the package peer group and unique owner; definitions are exact",
   },
   {
     id: "gold-multilang-luau", language: "luau", serenaLanguage: "luau", subpath: "",
@@ -945,7 +945,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "R/utils.R", line: 37, name: "create_data_frame" }],
     goldCallers: ["examples/analysis.R"], goldImporters: [], goldTests: [],
     includeFiles: ["R/utils.R", "R/models.R", "examples/analysis.R"],
-    limitNote: "the fixture script calls package functions with no source() edge, so CIE R callers stay unverified/textual candidates; definitions are exact WASM facts",
+    limitNote: "the fixture script calls package functions with no source() edge; CIE resolves the unique snapshot function after library() as an honest textual candidate; definitions are exact WASM facts",
   },
   {
     id: "gold-multilang-solidity", language: "solidity", serenaLanguage: "solidity", subpath: "",
@@ -968,7 +968,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "Module1.vb", line: 15, name: "Add" }],
     goldCallers: ["Module1.vb"], goldImporters: [], goldTests: [],
     includeFiles: ["Module1.vb", "Models/Person.vb"],
-    limitNote: "CIE vbnet member-call resolution (calculator.Add in the same file) is measured as-is; definitions are exact WASM facts",
+    limitNote: "CIE vbnet member-call resolution (calculator.Add in the same file) matches the unique method in the visibility group; definitions are exact WASM facts",
   },
   {
     id: "gold-multilang-erlang", language: "erlang", serenaLanguage: "erlang", subpath: "",
@@ -980,7 +980,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldCallers: ["test/utils_tests.erl"], goldImporters: [], goldTests: ["test/utils_tests.erl"],
     excludePrefixes: ["ignored_dir/"],
     excludeFiles: ["src/diagnostics_sample.erl", "include/types.hrl"],
-    limitNote: "CIE erlang remote-call resolution (utils:capitalize) may stay unverified; definitions are exact per clause",
+    limitNote: "CIE erlang remote-call resolution (utils:capitalize) matches the owning module by -module name; definitions are exact per clause. Test-importer recall stays 0 because queryTests derives tests from importer edges and eunit files have no import edge (the test file is a gold caller at recall 1.00)",
   },
   {
     id: "gold-multilang-terraform", language: "terraform", serenaLanguage: "terraform", subpath: "",
@@ -988,7 +988,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     definitions: [{ file: "variables.tf", line: 3, name: "aws_region" }],
     goldCallers: ["main.tf"], goldImporters: [], goldTests: [],
     excludeFiles: ["diagnostics_sample.tf"],
-    limitNote: "terraform references (var.aws_region in main.tf) are not calls; CIE terraform relationship resolution for references is a recorded gap, definitions are exact",
+    limitNote: "terraform traversals (var.aws_region in main.tf) are emitted as reference facts and resolve to the variable declaration in the same directory (root module); definitions are exact",
   },
   {
     id: "gold-multilang-arkts", language: "arkts", serenaLanguage: "arkts", subpath: "",
@@ -999,7 +999,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "src/helper.ets": "export function helper() { return 1 }\n",
       "src/main.ets": "import { helper } from './helper';\nexport function main() { return helper(); }\n",
     },
-    limitNote: "no Serena arkts fixture exists; synthetic embedded fixture. CIE arkts cross-file call resolution is measured as-is",
+    limitNote: "no Serena arkts fixture exists; synthetic embedded fixture. CIE arkts cross-file calls trace the relative .ets import (extensionless probing included)",
   },
   {
     id: "gold-multilang-razor", language: "razor", serenaLanguage: "razor", subpath: "",
@@ -1010,7 +1010,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "Greeter.cshtml": "@code {\n  public string Greet() { return \"x\"; }\n}\n",
       "Index.cshtml": "@using Lib\n<p>@Greeter.Greet()</p>\n",
     },
-    limitNote: "no Serena razor fixture exists; synthetic embedded fixture. CIE razor delegates @code blocks to C# but does not parse markup expressions as code, so the template call is a recorded CIE gap; CodeGraph parity is attempted on the same copy",
+    limitNote: "no Serena razor fixture exists; synthetic embedded fixture. CIE razor delegates @code blocks to C# and resolves @Greeter.Greet() markup calls by component file stem; CodeGraph parity is attempted on the same copy",
   },
   {
     id: "gold-multilang-cfml", language: "cfml", serenaLanguage: "cfml", subpath: "",
@@ -1051,7 +1051,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "HELPER.cbl": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. HELPER.\n       PROCEDURE DIVISION.\n       RUN-PARA.\n           DISPLAY \"hi\".\n",
       "MAIN.cbl": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GREETER.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL \"HELPER\".\n",
     },
-    limitNote: "no Serena cobol fixture exists; synthetic embedded fixed-format fixture. CIE cobol CALL resolution may stay unverified",
+    limitNote: "no Serena cobol fixture exists; synthetic embedded fixed-format fixture. CIE cobol CALL resolution matches the unique PROGRAM-ID declaration",
   },
   {
     id: "gold-multilang-objc", language: "objc", serenaLanguage: "objc", subpath: "",
@@ -1063,7 +1063,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "Helper.m": "#import \"Helper.h\"\n@implementation Helper\n- (NSInteger)greetHelper { return 1; }\n@end\n",
       "Main.m": "#import \"Helper.h\"\n@implementation Main\n- (void)run { Helper *h = [[Helper alloc] init]; [h greetHelper]; }\n@end\n",
     },
-    limitNote: "no Serena objc fixture exists; synthetic embedded fixture. CIE objc message-send resolution ([h greetHelper]) is measured as-is",
+    limitNote: "no Serena objc fixture exists; synthetic embedded fixture. CIE objc message-send resolution ([h greetHelper]) matches via the imported sibling header (Helper.h/Helper.m)",
   },
 ] as MultilangGoldCase[]);
 

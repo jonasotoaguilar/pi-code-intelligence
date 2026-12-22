@@ -81,7 +81,7 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   scala: "scala: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   luau: "luau: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   objc: "objc: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
-  r: "r: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  r: "r: WASM AST facts (verified-syntax); unqualified calls to a uniquely-declared snapshot function after library()/require() are textual candidates (the loaded package identity is not in the snapshot), and dynamic dispatch/constructs the grammar cannot represent may be missed (partial)",
   solidity: "solidity: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   nix: "nix: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   cfml: "cfml: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
@@ -641,6 +641,17 @@ export function createMultilangResolverGraph(
     const bucket = javaFilesByPackage.get(g.packageName) ?? [];
     bucket.push(g.path);
     javaFilesByPackage.set(g.packageName, bucket);
+  }
+  // Kotlin/Scala packages (`package a.b` statements): same-package files
+  // can reference each other's object/type members unqualified-by-import,
+  // exactly like Java packages.
+  const pkgFilesByPackage = new Map<string, string[]>();
+  for (const g of graphs.values()) {
+    if (g.lang !== "kotlin" && g.lang !== "scala") continue;
+    if (g.packageName === null) continue;
+    const bucket = pkgFilesByPackage.get(g.packageName) ?? [];
+    bucket.push(g.path);
+    pkgFilesByPackage.set(g.packageName, bucket);
   }
   // C# namespaces.
   const csFilesByNamespace = new Map<string, string[]>();
@@ -1250,7 +1261,7 @@ export function createMultilangResolverGraph(
     return resolvePhpNamespace(fromFile, specifier);
   }
 
-  const SFC_EXTS = [".vue", ".svelte", ".astro", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".json"] as const;
+  const SFC_EXTS = [".vue", ".svelte", ".astro", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".json", ".ets", ".arkts"] as const;
   function probeSfcBase(base: string): ModuleHit {
     const candidates: string[] = [base];
     const ext = extensionOf(base);
@@ -1333,6 +1344,14 @@ export function createMultilangResolverGraph(
     if (exact.status === "ambiguous") return ambiguousRes(specifier, fromFile, exact.candidates, "package");
     const suffix = suffixFiles(specifier).filter((f) => exts.includes(extensionOf(f)) || extensionOf(f) === "");
     if (suffix.length === 1) return resolvedRes(specifier, fromFile, suffix[0] as string, "package", suffix);
+    // Pascal `uses` names are unit names matched case-insensitively against
+    // file stems (Delphi/Lazarus unit search is case-insensitive); a unique
+    // stem match resolves, ambiguity stays ambiguous.
+    if (lang === "pascal" && !specifier.includes("/") && extensionOf(specifier) === "") {
+      const ci = sortedKept.filter((f) => exts.includes(extensionOf(f)) && stemOf(f).toLowerCase() === specifier.toLowerCase());
+      if (ci.length === 1) return resolvedRes(specifier, fromFile, ci[0] as string, "package", ci);
+      if (ci.length > 1) return ambiguousRes(specifier, fromFile, ci, "package");
+    }
     if (suffix.length > 1) return ambiguousRes(specifier, fromFile, suffix, "package");
     if (!specifier.includes("/") && extensionOf(specifier) === "") {
       return externalRes(specifier, fromFile, "external-module", `${lang} bare specifier "${specifier}" is outside the supplied snapshot (resolution is file/name-based within the snapshot only)`);
@@ -2199,6 +2218,20 @@ export function createMultilangResolverGraph(
     if (g === undefined) return [file];
     if (g.lang === "go") return goPackageGroupOf(g);
     if (g.lang === "java" && g.packageName !== null) return [...(javaFilesByPackage.get(g.packageName) ?? [file])];
+    if ((g.lang === "kotlin" || g.lang === "scala") && g.packageName !== null) return [...(pkgFilesByPackage.get(g.packageName) ?? [file])];
+    if (g.lang === "objc") {
+      // Header/implementation siblings share a stem (`Helper.h`/`Helper.m`/
+      // `Helper.mm` in one directory): the interface and its implementation
+      // are one module surface, so an importer of the header imports the
+      // implementation's methods.
+      const dir = dirnamePosix(file);
+      const stem = stemOf(file);
+      const out = new Set<string>([file]);
+      for (const p of sortedKept) {
+        if (dirnamePosix(p) === dir && stemOf(p) === stem && ["objc", "c", "cpp"].includes(graphs.get(p)?.lang ?? "")) out.add(p);
+      }
+      return [...out].sort();
+    }
     if (g.lang === "csharp") {
       const out = new Set<string>([file]);
       for (const ns of g.namespaces) for (const peer of csFilesByNamespace.get(ns) ?? []) out.add(peer);
@@ -2219,6 +2252,8 @@ export function createMultilangResolverGraph(
     if (ga === undefined || gb === undefined) return false;
     if (ga.lang === "go" && gb.lang === "go") return dirnamePosix(a) === dirnamePosix(b) && goPackageGroupOf(ga).includes(b);
     if (ga.lang === "java" && gb.lang === "java") return ga.packageName !== null && ga.packageName === gb.packageName;
+    if ((ga.lang === "kotlin" || ga.lang === "scala") && ga.lang === gb.lang) return ga.packageName !== null && ga.packageName === gb.packageName;
+    if ((ga.lang === "objc" || gb.lang === "objc") && dirnamePosix(a) === dirnamePosix(b) && stemOf(a) === stemOf(b) && (ga.lang === "objc" || ga.lang === "c" || ga.lang === "cpp") && (gb.lang === "objc" || gb.lang === "c" || gb.lang === "cpp")) return true;
     if (ga.lang === "csharp" && gb.lang === "csharp") return [...ga.namespaces].some((ns) => gb.namespaces.has(ns));
     if (ga.lang === "php" && gb.lang === "php") {
       return (ga.packageName !== null && ga.packageName === gb.packageName) || [...ga.namespaces].some((ns) => gb.namespaces.has(ns));
@@ -2293,6 +2328,10 @@ export function createMultilangResolverGraph(
         targetPeers.some((p) => traceExportTop(p, exportedName).status === "resolved"));
 
     for (const site of importSites()) {
+      // A file never imports itself for this query: e.g. an ObjC
+      // implementation importing its own header (a sibling peer) must not
+      // surface as its own importer.
+      if (site.file === targetFile) continue;
       const binding = site.binding;
       const isTypeOnly = binding?.isTypeOnly ?? false;
       if (isTypeOnly && !includeTypeOnly) continue;
@@ -2324,6 +2363,23 @@ export function createMultilangResolverGraph(
           continue;
         }
         const category = binding?.category ?? "side-effect";
+        // Dart library imports bind no individual local name: the whole
+        // library's top-level declarations become visible unqualified, so
+        // a namespace import of the target library is a direct importer of
+        // every exported member (guarded by targetExportsName).
+        if (graphs.get(site.file)?.lang === "dart" && binding !== null && binding.kind === "namespace" && targetExportsName) {
+          direct.push(entryFor("direct", [step], "resolved-config"));
+          continue;
+        }
+        // Pascal `uses <Unit>` binds the unit, not an individual symbol:
+        // importing the unit that declares the target makes the importer a
+        // direct importer of every unit member (guarded likewise).
+        if (graphs.get(site.file)?.lang === "pascal" && binding !== null && targetExportsName &&
+          (binding.localName?.toLowerCase() === stemOf(site.resolution.targetFile as string).toLowerCase() ||
+            binding.sourceName?.toLowerCase() === stemOf(site.resolution.targetFile as string).toLowerCase())) {
+          direct.push(entryFor("direct", [step], "resolved-config"));
+          continue;
+        }
         if (category === "named" || category === "static") {
           const trace = siteBindingTrace(site);
           if (trace.status === "resolved" && matchesOriginName(trace.origin, targetFile, exportedName, trace.origin?.file ?? targetFile)) {
@@ -2677,6 +2733,110 @@ export function createMultilangResolverGraph(
                 chain: [stmtStep(path, "import", site.stmt, { targetFile: target.originFile, sourceName: prop, localName: base })],
                 localName: base,
               };
+            }
+          }
+        }
+        // Structural owner/plain matching for the WASM languages (T22
+        // parity): same-module/package static member calls
+        // (`Utils.calculateArea()`), Erlang remote calls (`utils:capitalize`),
+        // Razor component calls (`@Greeter.Greet()`), Terraform `var.*`
+        // references, instance calls whose method is unique in the
+        // visibility group, Dart library-import plain calls, R package
+        // functions after library(), and COBOL CALL "PROGRAM". Every rule
+        // requires the target declaration itself plus unique-owner evidence
+        // in the snapshot; ambiguous or shadowed names abstain (precision
+        // over recall) instead of guessing.
+        if (matched === null && target.declRec !== undefined && (MULTILANG_WASM_GRAMMARS.has(g.lang ?? "") || g.lang === "razor")) {
+          const tdecl = target.declRec.decl;
+          const ciLang = g.lang === "vbnet" || g.lang === "cobol" || g.lang === "pascal";
+          const eqName = (a: string | null, b: string | null): boolean => a !== null && b !== null && (ciLang ? a.toLowerCase() === b.toLowerCase() : a === b);
+          const site = importTargets.siteByFile.get(target.originFile) ?? importTargets.siteByFile.get(targetFile);
+          const importsTargetOrSibling = hasImportToTarget || [...importTargets.files].some((f) => samePackageGroup(f, target.originFile) || samePackageGroup(f, targetFile));
+          const groupOk = path === target.originFile || samePackageGroup(path, target.originFile) || dirnamePosix(path) === dirnamePosix(target.originFile) || importsTargetOrSibling;
+          const chainForLocal = (localName: string): ProvenanceStep[] => site !== undefined
+            ? [stmtStep(path, "import", site.stmt, { targetFile: target.originFile, sourceName: tdecl.name, localName })]
+            : [declStep(target.declRec as DeclRec)];
+          if (prop !== null && base !== null && eqName(prop, tdecl.name ?? exportedName)) {
+            let evidence: "owner-type" | "owner-module" | "owner-component-file" | "owner-var" | null = null;
+            if (eqName(base, tdecl.enclosingName)) evidence = "owner-type";
+            else if (g.lang === "erlang" && eqName(base, graphs.get(target.originFile)?.packageName ?? null)) evidence = "owner-module";
+            else if (g.lang === "razor" && base === stemOf(target.originFile)) evidence = "owner-component-file";
+            else if (g.lang === "terraform" && base === "var" && tdecl.kind === "variable") evidence = "owner-var";
+            if (evidence !== null) {
+              const owners = new Set<string>();
+              for (const p of sortedKept) {
+                const pg = graphs.get(p);
+                if (pg === undefined) continue;
+                for (const r of pg.decls) {
+                  if (!eqName(r.decl.name, prop)) continue;
+                  if (evidence === "owner-type" && eqName(r.decl.enclosingName, base)) owners.add(p);
+                  else if (evidence === "owner-module" && eqName(pg.packageName, base)) owners.add(p);
+                  else if (evidence === "owner-component-file" && stemOf(p) === base) owners.add(p);
+                  else if (evidence === "owner-var" && r.decl.kind === "variable") owners.add(p);
+                }
+              }
+              const visible = evidence === "owner-module" ? true : groupOk;
+              if (visible && owners.size === 1 && owners.has(target.originFile)) {
+                matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
+              }
+            }
+            if (matched === null) {
+              const baseDecls = g.declsByName.get(base) ?? [];
+              const baseIsInstance = baseDecls.some((r) => r.decl.kind === "variable" || r.decl.kind === "property" || r.decl.kind === "field");
+              const objcInstance = g.lang === "objc" && importsTargetOrSibling && baseDecls.length === 0;
+              if ((baseIsInstance || objcInstance) && groupOk) {
+                const groupFiles = new Set<string>([path, target.originFile, ...packagePeerFiles(target.originFile), ...packagePeerFiles(path)]);
+                for (const p of sortedKept) {
+                  if (dirnamePosix(p) === dirnamePosix(target.originFile) || dirnamePosix(p) === dirnamePosix(path)) groupFiles.add(p);
+                }
+                const hits = new Set<string>();
+                for (const p of groupFiles) {
+                  const pg = graphs.get(p);
+                  if (pg === undefined) continue;
+                  for (const r of pg.decls) {
+                    if (eqName(r.decl.name, prop) && (r.decl.kind === "method" || r.decl.kind === "function")) hits.add(`${p}#${String(r.decl.range.startUtf16)}`);
+                  }
+                }
+                const only = [...hits][0];
+                if (hits.size === 1 && only !== undefined && only.startsWith(`${target.originFile}#`)) {
+                  matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
+                }
+              }
+            }
+          }
+          if (matched === null && prop === null && base !== null && eqName(base, tdecl.name ?? exportedName)) {
+            if (g.lang === "dart" && tdecl.enclosingName === null && path !== target.originFile && hasImportToTarget) {
+              const named = g.declsByName.get(base) ?? [];
+              const topShadow = named.some((r) => r.decl.enclosingName === null && r.file !== target.originFile);
+              const encDecl = call.enclosingName !== null ? chooseDecl(g.declsByName.get(call.enclosingName) ?? [])[0] : undefined;
+              const encType = encDecl?.decl.enclosingName ?? null;
+              const instShadow = encType !== null && named.some((r) => r.decl.enclosingName === encType);
+              if (!topShadow && !instShadow) {
+                matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
+              }
+            } else if (g.lang === "r" && tdecl.kind === "function" && path !== target.originFile) {
+              const hasPackageLoad = g.facts.calls.some((c) => c.calleeText === "library" || c.calleeText === "require") || g.stmts.some((s) => s.kind === "import" || s.kind === "source");
+              const shadow = (g.declsByName.get(base) ?? []).length > 0;
+              const uniqFiles = new Set<string>();
+              for (const p of sortedKept) {
+                const pg = graphs.get(p);
+                if (pg === undefined) continue;
+                for (const r of pg.decls) if (eqName(r.decl.name, base) && r.decl.kind === "function") uniqFiles.add(p);
+              }
+              if (hasPackageLoad && !shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+                matched = { confidence: "textual-candidate", via: "direct", specifier: "", chain: [declStep(target.declRec as DeclRec)], localName: base };
+              }
+            } else if (g.lang === "cobol" && tdecl.kind === "module" && path !== target.originFile) {
+              const uniqFiles = new Set<string>();
+              for (const p of sortedKept) {
+                const pg = graphs.get(p);
+                if (pg === undefined) continue;
+                for (const r of pg.decls) if (eqName(r.decl.name, base) && r.decl.kind === "module") uniqFiles.add(p);
+              }
+              const shadow = g.decls.some((r) => eqName(r.decl.name, base) && r.decl.kind === "module");
+              if (!shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+                matched = { confidence: "resolved-config", via: "direct", specifier: "", chain: [declStep(target.declRec as DeclRec)], localName: base };
+              }
             }
           }
         }

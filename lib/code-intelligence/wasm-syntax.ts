@@ -46,7 +46,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Bump when extraction tables change; part of every parse-cache key. */
-export const WASM_EXTRACTOR_VERSION = "wasm-extractors-v1";
+export const WASM_EXTRACTOR_VERSION = "wasm-extractors-v2";
 
 /** The 18 WASM grammars this module serves (grammar id = multilang grammar id). */
 export const WASM_GRAMMARS: readonly string[] = Object.freeze([
@@ -1288,15 +1288,31 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         visitKids(ctx);
         return;
       }
+      if (type === "remote") {
+        // Erlang remote call shape in this grammar build (probed):
+        // `remote -> remote_module(atom) + call(atom, expr_args)` — the call
+        // node sits INSIDE remote, so without handling `remote` here the
+        // walker emitted a plain local call for the fun name and lost the
+        // module. Emit `mod:fun` once and descend only into the arguments
+        // (nested calls there still count), never into the fun atom call.
+        const callKid = kids(node).find((k) => k.type === "call");
+        const modKid = kids(node).find((k) => k.type === "remote_module");
+        const mod = modKid !== undefined ? idText(kids(modKid)[0] ?? null) : null;
+        const fun = callKid !== undefined ? idText(kids(callKid).find((k) => k.type === "atom") ?? null) : null;
+        pushCall(mod !== null && fun !== null ? `${mod}:${fun}` : (fun ?? dottedText(node)));
+        if (callKid !== undefined) {
+          let prev: WasmNodeLike | null = null;
+          for (const kid of kids(callKid)) {
+            if (kid.type === "atom") continue;
+            visit(w, kid, ctx, insideError, prev);
+            prev = kid;
+          }
+        }
+        return;
+      }
       if (type === "call") {
         const expr = field(node, "expr");
-        if (expr !== null && expr.type === "remote") {
-          const mod = idText(field(expr, "module") ?? kids(expr).find((k) => k.type === "remote_module") ?? null);
-          const fun = idText(field(expr, "fun"));
-          pushCall(mod !== null && fun !== null ? `${mod}:${fun}` : (dottedText(expr)));
-        } else {
-          pushCall(expr !== null ? (idText(expr) ?? dottedText(expr)) : null);
-        }
+        pushCall(expr !== null ? (idText(expr) ?? dottedText(expr)) : null);
         visitKids(ctx);
         return;
       }
@@ -1563,6 +1579,26 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         visitKids(ctx);
         return;
       }
+      if (type === "expression") {
+        // Traversal reference shape (probed): `expression -> variable_expr
+        // + get_attr*`, e.g. `var.aws_region`, `module.m.out`,
+        // `aws_instance.web.id`. Terraform references are not calls, but the
+        // call-fact channel is the reference evidence the resolver consumes;
+        // a bare `variable_expr` with no get_attr is a plain name, not a
+        // traversal, and stays unclaimed.
+        const named = kids(node);
+        const head = named[0];
+        if (head !== undefined && head.type === "variable_expr" && named.length > 1 && named.slice(1).every((k) => k.type === "get_attr")) {
+          const parts = [head.text.trim()];
+          for (const ga of named.slice(1)) {
+            const tail = idText(kids(ga)[0] ?? null) ?? ga.text.replace(/^\./, "").trim();
+            if (tail !== "") parts.push(tail);
+          }
+          if (parts.length > 1) pushCall(parts.join("."));
+        }
+        visitKids(ctx);
+        return;
+      }
       break;
     }
     case "vbnet": {
@@ -1596,6 +1632,21 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         visitKids(ctx);
         return;
       }
+      if (type === "array_access_expression") {
+        // VBNet quirk (probed): EVERY parenthesized invocation parses as
+        // array_access_expression in this grammar build, member calls
+        // included (`calculator.Add(5, 3)` in assignment position is
+        // array_access -> member_access_expression + args). A dotted
+        // (member-access) array is a method invocation in value position;
+        // a plain identifier array stays an index/call ambiguity handled
+        // only at statement position by the shared fallthrough below.
+        const arr = field(node, "array");
+        if (arr !== null && arr.type === "member_access_expression") {
+          pushCall(dottedText(arr));
+        }
+        visitKids(ctx);
+        return;
+      }
       break;
     }
     default:
@@ -1610,7 +1661,9 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
     for (const kid of kids(node)) {
       if (kid.type === "array_access_expression") {
         const arr = field(kid, "array");
-        if (arr !== null && !insideError) {
+        // Member-access arrays are handled in the vbnet case above; the
+        // statement-position hack here covers only plain-identifier arrays.
+        if (arr !== null && arr.type !== "member_access_expression" && !insideError) {
           const calleeText = dottedText(arr);
           if (calleeText !== null && w.calls.length < w.maxFacts) {
             const { base, property } = calleeParts(calleeText);

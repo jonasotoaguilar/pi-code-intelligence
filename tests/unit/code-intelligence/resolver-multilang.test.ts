@@ -938,4 +938,160 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.equal(graph.resolveModule("src/main.ets", "./helper.ets").targetFile, "src/helper.ets");
     assert.ok(graph.listExports("src/helper.ets").some((e) => e.exportedName === "helperFn"));
   });
+
+  test("arkts: extensionless relative import resolves and its plain call is a caller", async () => {
+    const graph = await build({
+      "src/helper.ets": lines(`export function helper() { return 1 }`),
+      "src/main.ets": lines(`import { helper } from './helper'`, `export function main() { return helper() }`),
+    });
+    assert.equal(graph.resolveModule("src/main.ets", "./helper").targetFile, "src/helper.ets");
+    const callers = graph.callersOfBinding("src/helper.ets", "helper");
+    assert.ok(callers.some((c) => c.file === "src/main.ets"), JSON.stringify(callers));
+    const imps = graph.importersOfBinding("src/helper.ets", "helper");
+    assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "src/main.ets"), JSON.stringify(imps));
+  });
+
+  test("swift: same-module static member call Utils.calculateArea resolves to the unique owner decl", async () => {
+    const graph = await build({
+      "src/utils.swift": lines(`public struct Utils {`, `  public static func calculateArea(radius: Double) -> Double { return radius }`, `}`),
+      "src/main.swift": lines(`func main() {`, `  let area = Utils.calculateArea(radius: 5.0)`, `  _ = area`, `}`),
+    });
+    const callers = graph.callersOfBinding("src/utils.swift", "calculateArea");
+    assert.ok(callers.some((c) => c.file === "src/main.swift"), JSON.stringify(callers));
+  });
+
+  test("swift decoy: two same-named owner types make the member call ambiguous, never guessed", async () => {
+    const graph = await build({
+      "src/a.swift": lines(`public struct Utils { public static func calculateArea(radius: Double) -> Double { return radius } }`),
+      "src/b.swift": lines(`public struct Utils { public static func calculateArea(radius: Double) -> Double { return radius } }`),
+      "src/main.swift": lines(`func main() { let area = Utils.calculateArea(radius: 5.0); _ = area }`),
+    });
+    for (const target of ["src/a.swift", "src/b.swift"]) {
+      const callers = graph.callersOfBinding(target, "calculateArea");
+      assert.equal(callers.some((c) => c.file === "src/main.swift"), false, JSON.stringify(callers));
+    }
+  });
+
+  test("kotlin: same-package object member call resolves; scala: same-package object member call resolves", async () => {
+    const kotlin = await build({
+      "src/main/kotlin/test_repo/Utils.kt": lines(`package test_repo`, ``, `object Utils {`, `  fun printHello() { println("x") }`, `}`),
+      "src/main/kotlin/test_repo/Main.kt": lines(`package test_repo`, ``, `object Main {`, `  fun main(args: Array<String>) { Utils.printHello() }`, `}`),
+    });
+    assert.ok(kotlin.callersOfBinding("src/main/kotlin/test_repo/Utils.kt", "printHello").some((c) => c.file === "src/main/kotlin/test_repo/Main.kt"), JSON.stringify(kotlin.callersOfBinding("src/main/kotlin/test_repo/Utils.kt", "printHello")));
+    const scala = await build({
+      "Utils.scala": lines(`package com.example`, ``, `object Utils {`, `  def multiply(x: Int, y: Int): Int = x * y`, `}`),
+      "Main.scala": lines(`package com.example`, ``, `object Main {`, `  def main(args: Array[String]): Unit = { val r = Utils.multiply(3, 4); println(r) }`, `}`),
+    });
+    assert.ok(scala.callersOfBinding("Utils.scala", "multiply").some((c) => c.file === "Main.scala"), JSON.stringify(scala.callersOfBinding("Utils.scala", "multiply")));
+  });
+
+  test("dart: library-import plain call resolves despite a same-named method in an unrelated class; shadowed top-level stays honest", async () => {
+    const graph = await build({
+      "lib/helper.dart": lines(`int subtract(int a, int b) { return a - b; }`),
+      "lib/main.dart": lines(
+        `import 'helper.dart';`,
+        `class Calculator {`,
+        `  int performSubtract(int a, int b) { return subtract(a, b); }`,
+        `}`,
+        `class CalculatorInterface {`,
+        `  int subtract(int a, int b) { return a - b; }`,
+        `}`,
+      ),
+    });
+    const callers = graph.callersOfBinding("lib/helper.dart", "subtract");
+    assert.ok(callers.some((c) => c.file === "lib/main.dart"), JSON.stringify(callers));
+    const imps = graph.importersOfBinding("lib/helper.dart", "subtract");
+    assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "lib/main.dart"), JSON.stringify(imps));
+    const shadowed = await build({
+      "lib/helper.dart": lines(`int subtract(int a, int b) { return a - b; }`),
+      "lib/main.dart": lines(`import 'helper.dart';`, `int subtract(int a, int b) { return a - b; }`, `int run(int a, int b) { return subtract(a, b); }`),
+    });
+    assert.equal(shadowed.callersOfBinding("lib/helper.dart", "subtract").some((c) => c.file === "lib/main.dart"), false, JSON.stringify(shadowed.callersOfBinding("lib/helper.dart", "subtract")));
+  });
+
+  test("r: package function called unqualified after library() resolves via the unique snapshot decl", async () => {
+    const graph = await build({
+      "R/utils.R": lines(`create_data_frame <- function(n = 100) {`, `  data.frame(id = 1:n)`, `}`),
+      "examples/analysis.R": lines(`library(testpackage)`, `sample_data <- create_data_frame(n = 50)`),
+    });
+    const callers = graph.callersOfBinding("R/utils.R", "create_data_frame");
+    assert.ok(callers.some((c) => c.file === "examples/analysis.R"), JSON.stringify(callers));
+  });
+
+  test("vbnet: same-file instance member call in assignment resolves to the unique method", async () => {
+    const graph = await build({
+      "Module1.vb": lines(
+        `Module Module1`,
+        `  Sub Main()`,
+        `    Dim calculator As New Calculator()`,
+        `    Dim result As Integer = calculator.Add(5, 3)`,
+        `  End Sub`,
+        `End Module`,
+        `Class Calculator`,
+        `  Public Function Add(a As Integer, b As Integer) As Integer`,
+        `    Return a + b`,
+        `  End Function`,
+        `End Class`,
+      ),
+    });
+    const callers = graph.callersOfBinding("Module1.vb", "Add");
+    assert.ok(callers.some((c) => c.file === "Module1.vb" && c.calleeText === "calculator.Add"), JSON.stringify(callers));
+  });
+
+  test("erlang: remote module:function call resolves to the owning module file", async () => {
+    const graph = await build({
+      "src/utils.erl": lines(`-module(utils).`, `capitalize([]) -> [];`, `capitalize([H|T]) -> [H|T].`),
+      "test/utils_tests.erl": lines(`-module(utils_tests).`, `capitalize_test() -> utils:capitalize("hello").`),
+    });
+    const callers = graph.callersOfBinding("src/utils.erl", "capitalize");
+    assert.ok(callers.some((c) => c.file === "test/utils_tests.erl"), JSON.stringify(callers));
+  });
+
+  test("terraform: var.<name> reference in a sibling .tf file resolves to the variable declaration", async () => {
+    const graph = await build({
+      "variables.tf": lines(`variable "aws_region" {`, `  default = "us-west-2"`, `}`),
+      "main.tf": lines(`resource "aws_instance" "web" {`, `  region = var.aws_region`, `}`),
+    });
+    const callers = graph.callersOfBinding("variables.tf", "aws_region");
+    assert.ok(callers.some((c) => c.file === "main.tf"), JSON.stringify(callers));
+  });
+
+  test("razor: component-file member call @Greeter.Greet() resolves to the .cshtml @code method", async () => {
+    const graph = await build({
+      "Greeter.cshtml": lines(`@code {`, `  public string Greet() { return "x"; }`, `}`),
+      "Index.cshtml": lines(`@using Lib`, `<p>@Greeter.Greet()</p>`),
+    });
+    const callers = graph.callersOfBinding("Greeter.cshtml", "Greet");
+    assert.ok(callers.some((c) => c.file === "Index.cshtml"), JSON.stringify(callers));
+  });
+
+  test("cobol: CALL \"HELPER\" resolves to the PROGRAM-ID declaration in the other file", async () => {
+    const graph = await build({
+      "HELPER.cbl": lines(`       IDENTIFICATION DIVISION.`, `       PROGRAM-ID. HELPER.`, `       PROCEDURE DIVISION.`, `       RUN-PARA.`, `           DISPLAY "hi".`),
+      "MAIN.cbl": lines(`       IDENTIFICATION DIVISION.`, `       PROGRAM-ID. GREETER.`, `       PROCEDURE DIVISION.`, `       MAIN-PARA.`, `           CALL "HELPER".`),
+    });
+    const callers = graph.callersOfBinding("HELPER.cbl", "HELPER");
+    assert.ok(callers.some((c) => c.file === "MAIN.cbl"), JSON.stringify(callers));
+  });
+
+  test("objc: message send to an instance whose header is imported resolves; header import counts as importer of the implementation", async () => {
+    const graph = await build({
+      "Helper.h": lines(`#import <Foundation/Foundation.h>`, `@interface Helper : NSObject`, `- (NSInteger)greetHelper;`, `@end`),
+      "Helper.m": lines(`#import "Helper.h"`, `@implementation Helper`, `- (NSInteger)greetHelper { return 1; }`, `@end`),
+      "Main.m": lines(`#import "Helper.h"`, `@implementation Main`, `- (void)run { Helper *h = [[Helper alloc] init]; [h greetHelper]; }`, `@end`),
+    });
+    const callers = graph.callersOfBinding("Helper.m", "greetHelper");
+    assert.ok(callers.some((c) => c.file === "Main.m"), JSON.stringify(callers));
+    const imps = graph.importersOfBinding("Helper.m", "greetHelper");
+    assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "Main.m"), JSON.stringify(imps));
+  });
+
+  test("pascal: unit `uses Helper` in another directory counts as a direct importer of a unit function", async () => {
+    const graph = await build({
+      "lib/helper.pas": lines(`unit Helper;`, `interface`, `function GetHelperMessage(): String;`, `implementation`, `function GetHelperMessage(): String;`, `begin`, `  Result := 'hi';`, `end;`, `end.`),
+      "main.pas": lines(`program Main;`, `uses Helper;`, `begin`, `end.`),
+    });
+    const imps = graph.importersOfBinding("lib/helper.pas", "GetHelperMessage");
+    assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "main.pas"), JSON.stringify(imps));
+  });
 });
