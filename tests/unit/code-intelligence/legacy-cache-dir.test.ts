@@ -76,6 +76,22 @@ describe("legacy cache directories (generic hidden-dir rules)", () => {
     }
   });
 
+  test("canonical CIE layout does not write into a retired index directory", async () => {
+    const tree = makeTempTree("pi-cie-retired-index-");
+    tree.write(".codegraph/keep.txt", "existing retired index\n");
+    const storePath = defaultCieIndexStorePath({
+      XDG_CACHE_HOME: join(tree.root, ".codegraph"),
+    });
+    const manager = createCieIndexManager({ storePath });
+    try {
+      assert.equal((await manager.start()).status, "unavailable");
+      assert.equal(existsSync(join(tree.root, ".codegraph", "pi-code-intelligence")), false);
+    } finally {
+      await manager.close();
+      tree.cleanup();
+    }
+  });
+
   test("knowledge policy ignores hidden directories generically", () => {
     assert.equal(isIgnoredDirectory(".legacy-index"), true);
     assert.equal(isIgnoredDirectory(".cache"), true);
