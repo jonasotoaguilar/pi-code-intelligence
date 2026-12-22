@@ -16,9 +16,12 @@ import {
   byteLen,
   extractCodegraphCallerFiles,
   extractCodegraphDefinitions,
+  codegraphImpactMetricFiles,
   extractCodegraphImpactFiles,
   extractMatchFiles,
+  goldDefinitionActuals,
   goldDefinitionHits,
+  goldImpactActualFiles,
   isSafeExecArgv,
   languageForPath,
   MULTILANG_GOLD_CASES,
@@ -219,6 +222,57 @@ describe("multilang gold cases (T21)", () => {
     assert.deepEqual(hits.missed, ["a.py:4:f"]);
     assert.deepEqual(hits.actual, ["a.py:3:f", "config.json:2:app"]);
     assert.deepEqual(hits.lines, ["hit a.py:3:f", "hit config.json:2:app", "miss a.py:4:f"]);
+  });
+
+  test("goldDefinitionActuals keeps dotted-member and SFC-stem definitions in origin files only", () => {
+    // Lua: export `add`, definition named `calculator.add` in the target file.
+    const lua = multilangGoldCaseForLanguage("lua") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.deepEqual(
+      goldDefinitionActuals(["src/calculator.lua:6:calculator.add", "src/calculator.lua:11:calculator.subtract", "main.lua:17:add"], lua),
+      ["src/calculator.lua:6:calculator.add"],
+    );
+    assert.deepEqual(setMetrics(lua.definitions.map((d) => `${d.file}:${String(d.line)}:${d.name}`), goldDefinitionActuals(["src/calculator.lua:6:calculator.add"], lua)).recall, 1);
+    // Vue/Svelte/Astro: export `default`, definition is the file-stem component.
+    for (const [lang, file, name] of [
+      ["vue", "src/components/CalculatorButton.vue", "CalculatorButton"],
+      ["svelte", "src/lib/components/Header.svelte", "Header"],
+      ["astro", "src/components/Card.astro", "Card"],
+    ] as const) {
+      const gold = multilangGoldCaseForLanguage(lang) as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+      assert.deepEqual(goldDefinitionActuals([`${file}:1:${name}`], gold), [`${file}:1:${name}`], lang);
+    }
+    // C#: the same-named interface method in another file is a different origin.
+    const cs = multilangGoldCaseForLanguage("csharp") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.deepEqual(
+      goldDefinitionActuals(["Services/ConsoleGreeter.cs:5:FormatGreeting", "Services/IGreeter.cs:5:FormatGreeting"], cs),
+      ["Services/ConsoleGreeter.cs:5:FormatGreeting"],
+    );
+    // Dart: the abstract-interface `subtract` in main.dart is not the helper origin.
+    const dart = multilangGoldCaseForLanguage("dart") as NonNullable<ReturnType<typeof multilangGoldCaseForLanguage>>;
+    assert.deepEqual(
+      goldDefinitionActuals(["lib/helper.dart:5:subtract", "lib/main.dart:67:subtract"], dart),
+      ["lib/helper.dart:5:subtract"],
+    );
+    // Lua importer gold is source-derived: both files require src.calculator.
+    assert.deepEqual(lua.goldImporters, ["main.lua", "tests/test_calculator.lua"]);
+  });
+
+  test("gold impact actuals exclude the definition-origin exporter artifact on both arms", () => {
+    assert.deepEqual(
+      goldImpactActualFiles({ targetFile: "extobjc/EXTNil.m", importerFiles: [], testFiles: ["Tests/EXTNilTest.m"], callerFiles: ["Tests/EXTNilTest.m"], exporterFiles: ["extobjc/EXTNil.m"] }),
+      ["Tests/EXTNilTest.m"],
+    );
+    // A genuine self-caller in the target file still counts via callerFiles.
+    assert.deepEqual(
+      goldImpactActualFiles({ targetFile: "HELPER.cbl", importerFiles: [], testFiles: [], callerFiles: ["HELPER.cbl"], exporterFiles: ["HELPER.cbl"] }),
+      ["HELPER.cbl"],
+    );
+    assert.deepEqual(codegraphImpactMetricFiles(["Tests/EXTNilTest.m", "extobjc/EXTNil.m"], "extobjc/EXTNil.m", ["Tests/EXTNilTest.m"]), ["Tests/EXTNilTest.m"]);
+    assert.deepEqual(codegraphImpactMetricFiles(["HELPER.cbl"], "HELPER.cbl", ["HELPER.cbl"]), ["HELPER.cbl"]);
+    // Kotlin gold callers include the source-verified UtilTest extension calls.
+    const kotlin = REAL_REPO_GOLD_CASES.find((c) => c.id === "real-kotlin-escapeIfNecessary");
+    assert.ok(kotlin);
+    assert.ok(kotlin.goldCallers.some((f) => f.endsWith("UtilTest.kt")), JSON.stringify(kotlin.goldCallers));
   });
 
   test("extractCodegraphCallerFiles keeps calls relationships and relativizes temp paths", () => {

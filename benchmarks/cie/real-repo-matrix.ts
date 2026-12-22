@@ -96,6 +96,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       `${KOTLINPOET}/Import.kt`,
       `${KOTLINPOET}/Util.kt`,
       `${KOTLINPOET_JVM}/TypeSpec.kt`,
+      `${KOTLINPOET_TEST}/UtilTest.kt`,
     ],
     goldImporters: [],
     goldTests: [`${KOTLINPOET_TEST}/UtilTest.kt`],
@@ -112,7 +113,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       `${KOTLINPOET_TEST}/UtilTest.kt`,
     ],
     limitNote:
-      "String.escapeIfNecessary extension calls verified at Import.kt:25, Util.kt:383 (escapeSegmentsIfNecessary) and TypeSpec.kt:434; same-package calls have no import edge so importer gold is empty. Scope is whitelisted to those four files. CIE extracts the extension declaration under its post-dot name (not the String receiver type) and binds receivers through the same-package peer group when the extension is snapshot-unique.",
+      "String.escapeIfNecessary extension calls verified at Import.kt:25, Util.kt:383 (escapeSegmentsIfNecessary), TypeSpec.kt:434 and UtilTest.kt:125-128,181,186; same-package calls have no import edge so importer gold is empty. Scope is whitelisted to those four files. CIE extracts the extension declaration under its post-dot name (not the String receiver type) and binds receivers through the same-package peer group when the extension is snapshot-unique.",
   },
   {
     id: "real-dart-encodingForContentTypeHeader",

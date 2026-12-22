@@ -1279,6 +1279,14 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.ok(graph.callersOfBinding("src/Util.kt", "escapeIfNecessary").some((c) => c.file === "src/Import.kt"), JSON.stringify(graph.callersOfBinding("src/Util.kt", "escapeIfNecessary")));
   });
 
+  test("Kotlin does not bind an external method to a top-level non-extension", async () => {
+    const graph = await build({
+      "src/Local.kt": lines("package demo", 'fun normalize(): String = "local"'),
+      "src/Caller.kt": lines("package demo", "import com.example.Remote", "fun check(remote: Remote): String = remote.normalize()"),
+    });
+    assert.deepEqual(graph.callersOfBinding("src/Local.kt", "normalize"), []);
+  });
+
   test("swift: test file importing the module directory resolves Logger.currentModule", async () => {
     const graph = await build({
       "Sources/Logging/Logger.swift": lines(`public struct Logger {`, `  public static func currentModule(filePath: String) -> String { return filePath }`, `}`),

@@ -1148,14 +1148,20 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     );
     const items: Evidence[] = [];
     const stale: StaleLocation[] = [];
-    for (const candidate of candidates) {
-      if (query.kind !== undefined) {
-        const matches =
-          candidate.symbolKind === query.kind ||
-          candidate.targetKind === query.kind ||
-          candidate.statementKind === query.kind;
-        if (!matches) continue;
-      }
+    // Kind-eligible candidates in emission order; if the limit stops the
+    // loop before this list is exhausted, the result is truncated and must
+    // never claim complete coverage (exact-name precedence is preserved:
+    // the segment fallback above only runs when no exact candidate exists).
+    const kindEligible = candidates.filter(
+      (candidate) =>
+        query.kind === undefined ||
+        candidate.symbolKind === query.kind ||
+        candidate.targetKind === query.kind ||
+        candidate.statementKind === query.kind,
+    );
+    let truncatedAtLimit = false;
+    for (let candidateIndex = 0; candidateIndex < kindEligible.length; candidateIndex += 1) {
+      const candidate = kindEligible[candidateIndex] as SearchCandidate;
       const verified = await verify(ctx, entry, candidate.file, candidate.range, query.term);
       if (verified.stale !== undefined) {
         stale.push(verified.stale);
@@ -1192,7 +1198,13 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             ...(candidate.signature !== undefined ? { signature: candidate.signature } : {}),
           };
       items.push(evidence);
-      if (items.length >= limit) break;
+      if (items.length >= limit) {
+        truncatedAtLimit = candidateIndex + 1 < kindEligible.length;
+        break;
+      }
+    }
+    if (truncatedAtLimit) {
+      gaps.push(`limit: search results truncated at limit ${String(limit)} of ${String(kindEligible.length)} candidates`);
     }
 
     const completeness =

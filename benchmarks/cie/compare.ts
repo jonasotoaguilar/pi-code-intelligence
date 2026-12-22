@@ -830,6 +830,72 @@ export function goldDefinitionHits(
   return { hits: definitions.length - missed.length, total: definitions.length, missed, actual: [...actualSet].sort(), lines };
 }
 
+/**
+ * Definition keys that count as answers for one gold target: declarations in
+ * the target's origin files (the target file plus every gold definition
+ * file, e.g. C++ `b.hpp`+`b.cpp`) whose name is the queried export, a dotted
+ * member of it (`calculator.add` for export `add`), or a gold definition
+ * name (SFC components export `default` but are defined under their file-stem
+ * name, e.g. `CalculatorButton`). Same-named declarations in other origin
+ * files (a C# interface method, a Dart abstract-interface method) are real
+ * declarations of a DIFFERENT origin symbol, not answers for this target.
+ */
+export function goldDefinitionActuals(
+  actual: readonly string[],
+  gold: Pick<MultilangGoldCase, "targetFile" | "exportedName" | "definitions">,
+): readonly string[] {
+  const originFiles = new Set<string>([gold.targetFile, ...gold.definitions.map((d) => d.file)]);
+  const goldNames = new Set<string>(gold.definitions.map((d) => d.name));
+  return actual.filter((key) => {
+    const parts = key.split(":");
+    const name = parts.slice(2).join(":");
+    const file = parts.slice(0, -2).join(":");
+    return (
+      originFiles.has(file) &&
+      (name === gold.exportedName || name.endsWith(`.${gold.exportedName}`) || goldNames.has(name))
+    );
+  });
+}
+
+/**
+ * CIE impact files for gold comparison: downstream importers/tests/callers
+ * plus re-exporters, EXCEPT the target file contributed only as an exporter
+ * (being the definition origin is not being impacted by it). A self-reference
+ * in the target file still counts, via the caller/importer/test sets.
+ */
+export function goldImpactActualFiles(parts: {
+  readonly targetFile: string;
+  readonly importerFiles: readonly string[];
+  readonly testFiles: readonly string[];
+  readonly callerFiles: readonly string[];
+  readonly exporterFiles: readonly string[];
+}): readonly string[] {
+  return dedupeSorted([
+    ...parts.importerFiles,
+    ...parts.testFiles,
+    ...parts.callerFiles,
+    ...parts.exporterFiles.filter((f) => f !== parts.targetFile),
+  ]);
+}
+
+/**
+ * CodeGraph impact files for gold comparison, same rule as the CIE arm: the
+ * definition-origin file (the target node itself in the impact payload) is
+ * not counted as impacted unless the gold impact set includes it (a genuine
+ * self-referential gold case, e.g. COBOL PERFORM in the same program).
+ * The raw extracted file list is preserved in the relation outcome; only
+ * the metric actual set applies this origin-artifact exclusion.
+ */
+export function codegraphImpactMetricFiles(
+  files: readonly string[],
+  targetFile: string | undefined,
+  goldImpactFiles: readonly string[] | undefined,
+): readonly string[] {
+  if (targetFile === undefined || goldImpactFiles === undefined) return files;
+  if (goldImpactFiles.includes(targetFile)) return files;
+  return files.filter((f) => f !== targetFile);
+}
+
 /** Caller files from a CodeGraph `callers -j` payload (calls relationships only; imports-only file entries excluded). */
 export function extractCodegraphCallerFiles(stdout: string, root: string): readonly string[] {
   try {
@@ -918,8 +984,8 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     id: "gold-multilang-lua", language: "lua", serenaLanguage: "lua", subpath: "",
     targetFile: "src/calculator.lua", exportedName: "add",
     definitions: [{ file: "src/calculator.lua", line: 6, name: "calculator.add" }],
-    goldCallers: ["main.lua", "tests/test_calculator.lua"], goldImporters: [], goldTests: ["tests/test_calculator.lua"],
-    limitNote: "CIE queryTests does not surface Lua require-based test importers for member exports (calculator.add); the test file is still a gold caller",
+    goldCallers: ["main.lua", "tests/test_calculator.lua"], goldImporters: ["main.lua", "tests/test_calculator.lua"], goldTests: ["tests/test_calculator.lua"],
+    limitNote: "both main.lua and tests/test_calculator.lua require(\"src.calculator\") at source (main.lua:5, tests/test_calculator.lua:3), so both are importer gold; CIE surfaces the test file as a test importer",
   },
   {
     id: "gold-multilang-bash", language: "bash", serenaLanguage: "bash", subpath: "",
@@ -1412,6 +1478,8 @@ export interface CodegraphGoldRelations {
   readonly definitions?: readonly GoldDefinition[];
   readonly goldCallers?: readonly string[];
   readonly goldImpactFiles?: readonly string[];
+  /** Definition-origin file, excluded from the impact metric actual set (origin artifact; see codegraphImpactMetricFiles). */
+  readonly targetFile?: string;
 }
 
 async function codegraphOnTempCopy(
@@ -1478,7 +1546,9 @@ async function codegraphOnTempCopy(
           if (goldRelations?.definitions !== undefined) metrics = codegraphDefinitionMetrics(goldRelations.definitions, defKeys, symbol);
         } else if (command === "impact") {
           files = extractCodegraphImpactFiles(run.stdout, tempRoot);
-          if (goldRelations?.goldImpactFiles !== undefined) metrics = setMetrics(goldRelations.goldImpactFiles, files);
+          if (goldRelations?.goldImpactFiles !== undefined) {
+            metrics = setMetrics(goldRelations.goldImpactFiles, codegraphImpactMetricFiles(files, goldRelations.targetFile, goldRelations.goldImpactFiles));
+          }
         }
       }
       relations.push({
@@ -2112,17 +2182,15 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
       const metrics = setMetrics(gold.goldCallers, callerFiles);
       const importerMetrics = setMetrics(gold.goldImporters, importerFiles);
       const testMetrics = setMetrics(gold.goldTests, testFiles);
-      const impactFiles = dedupeSorted([
-        ...importerFiles,
-        ...testFiles,
-        ...callerFiles,
-        ...impact.exporters.items.map((e) => e.file),
-      ]);
-      const impactMetrics = gold.goldImpactFiles !== undefined ? setMetrics(gold.goldImpactFiles, impactFiles) : undefined;
-      const defActualForName = defHits.actual.filter((k) => {
-        const name = k.split(":").slice(2).join(":");
-        return name === gold.exportedName || name.startsWith(`${gold.exportedName}:`);
+      const impactFiles = goldImpactActualFiles({
+        targetFile: gold.targetFile,
+        importerFiles,
+        testFiles,
+        callerFiles,
+        exporterFiles: impact.exporters.items.map((e) => e.file),
       });
+      const impactMetrics = gold.goldImpactFiles !== undefined ? setMetrics(gold.goldImpactFiles, impactFiles) : undefined;
+      const defActualForName = goldDefinitionActuals(defHits.actual, gold);
       cieRelations = {
         definitions: setMetrics(gold.definitions.map(goldDefinitionKey), defActualForName),
         callers: metrics,
@@ -2162,6 +2230,7 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
       definitions: gold.definitions,
       goldCallers: gold.structural === true ? undefined : gold.goldCallers,
       goldImpactFiles: gold.goldImpactFiles,
+      targetFile: gold.targetFile,
     });
     if (gold.structural === true) notes.push("structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)");
     if (gold.structural === true) notes.push(`Bash baseline is one bounded rg search for ${JSON.stringify(gold.exportedName)} (a single key), not a per-key sweep of all gold structural files`);

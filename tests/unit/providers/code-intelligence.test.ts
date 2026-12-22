@@ -185,6 +185,21 @@ describe("createCodeIntelligenceProvider: search", () => {
       tree.cleanup();
     }
   });
+
+  test("a capped inferred segment search does not claim complete coverage", async () => {
+    const tree = makeTempTree();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write("lib.ts", "export function hydrateSession() {}\nexport function rotateSession() {}\n");
+      const { value } = valued(await provider.search(contextFor(tree.root), { term: "session", limit: 1 }));
+      assert.equal(value.items[0]?.confidence, "inferred");
+      assert.notEqual(value.completeness, "complete-within-scope");
+      assert.ok(value.limits.some((l) => /limit|truncat/i.test(l)), JSON.stringify(value.limits));
+    } finally {
+      await provider.close();
+      tree.cleanup();
+    }
+  });
 });
 
 describe("createCodeIntelligenceProvider: relationships and impact", () => {

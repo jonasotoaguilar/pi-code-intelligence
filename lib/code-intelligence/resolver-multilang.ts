@@ -3078,8 +3078,28 @@ export function createMultilangResolverGraph(
               // the receiver name is neither the owner type nor necessarily
               // a local declaration, so a unique snapshot-wide extension
               // declaration in visibility range is the evidence (guarded
-              // again by the uniqueness check below).
-              const extensionTarget = (g.lang === "kotlin" || g.lang === "scala") && tdecl.enclosingName === null && (tdecl.kind === "function" || tdecl.kind === "method");
+              // again by the uniqueness check below). Only a REAL extension
+              // declaration may bind this way: Kotlin `fun Receiver.name(`
+              // (a dot before the name in the `fun` head) or Scala
+              // `extension (...) def name`. An ordinary top-level function
+              // (`fun normalize()`) is NOT an extension, so an external
+              // receiver's same-named method must never bind to it.
+              const isRealExtensionDecl = ((): boolean => {
+                if (tdecl.enclosingName !== null || (tdecl.kind !== "function" && tdecl.kind !== "method")) return false;
+                const headText = tdecl.text.length > 0 ? tdecl.text : tdecl.signature;
+                const declName = tdecl.name;
+                if (declName === null) return false;
+                if (g.lang === "kotlin") {
+                  const funHead = /\bfun\b[^;{=]*/.exec(headText)?.[0] ?? "";
+                  const at = funHead.lastIndexOf(declName);
+                  return at > 0 && funHead.slice(0, at).includes(".");
+                }
+                if (g.lang === "scala") {
+                  return /\bextension\s*\(/.test(headText.slice(0, headText.indexOf(declName) + declName.length));
+                }
+                return false;
+              })();
+              const extensionTarget = isRealExtensionDecl;
               if ((baseIsInstance || objcInstance || extensionTarget) && groupOk) {
                 const groupFiles = new Set<string>([path, target.originFile, ...packagePeerFiles(target.originFile), ...packagePeerFiles(path)]);
                 for (const p of sortedKept) {
