@@ -272,7 +272,10 @@ function isHiddenStorePath(storePath: string): boolean {
     const dir = parts.slice(0, i + 1).join(sep) || sep;
     if (existsSync(dir)) {
       try {
-        if (readdirSync(dir).length > 0) return true;
+        const entries = readdirSync(dir);
+        // Reopening an explicit hidden root is allowed once CIE created its
+        // own layout there; other pre-existing hidden state stays untouched.
+        if (entries.length > 0 && !entries.includes("pi-code-intelligence")) return true;
       } catch {
         return true;
       }
