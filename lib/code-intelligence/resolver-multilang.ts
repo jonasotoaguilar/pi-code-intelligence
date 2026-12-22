@@ -81,7 +81,7 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   scala: "scala: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   luau: "luau: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   objc: "objc: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
-  r: "r: WASM AST facts (verified-syntax); calls to a uniquely-declared snapshot function bind (textual candidate) only when the file loads the workspace package named by a snapshot DESCRIPTION (library()/require() of that Package, respecting character.only) or has a resolved source()/import edge to the target — library() of any other package is not proof, and pkg::fn binds only for the workspace package; dynamic dispatch/constructs the grammar cannot represent may be missed (partial)",
+  r: "r: WASM AST facts (verified-syntax); calls to a uniquely-declared snapshot function bind (textual candidate) only when the file loads the target function's owning workspace package (nearest-ancestor DESCRIPTION Package, respecting character.only) or has a resolved source()/import edge to the target — loading any other package is not proof, and pkg::fn binds only when pkg is the target's owning package; dynamic dispatch/constructs the grammar cannot represent may be missed (partial)",
   solidity: "solidity: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   nix: "nix: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   cfml: "cfml: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
@@ -599,15 +599,42 @@ export function createMultilangResolverGraph(
     } catch { /* malformed .luaurc: @aliases stay undefined and unresolved */ }
   }
 
-  // R workspace packages: DESCRIPTION `Package:` fields name the package(s)
-  // this workspace IS. library()/require() of any other name (e.g. stats)
-  // proves nothing about workspace functions, so unqualified R binding below
-  // requires loading one of THESE packages (or a real source() edge).
-  const rWorkspacePackages = new Set<string>();
+  // R workspace packages: each DESCRIPTION names the package rooted at its
+  // directory. A file's OWNING package is its nearest ancestor DESCRIPTION
+  // (nested packages shadow outer ones; a root DESCRIPTION owns the rest).
+  // Binding below requires the loaded/qualified package to be THE TARGET's
+  // owning package — loading any OTHER workspace package (alphapkg when the
+  // target lives in betapkg) proves nothing about the target's functions.
+  const rPackageByDir = new Map<string, string>();
+  const rPackageDirsByName = new Map<string, Set<string>>();
   for (const path of sortedKept) {
     if (basenamePosix(path) !== "DESCRIPTION") continue;
     const m = /^Package:[ \t]*(\S+)[ \t]*$/m.exec(contentByPath.get(path) as string);
-    if (m) rWorkspacePackages.add(m[1] as string);
+    if (!m) continue;
+    const dir = dirnamePosix(path);
+    const name = m[1] as string;
+    if (!rPackageByDir.has(dir)) rPackageByDir.set(dir, name);
+    const dirs = rPackageDirsByName.get(name) ?? new Set<string>();
+    dirs.add(dir);
+    rPackageDirsByName.set(name, dirs);
+  }
+  // A package name declared by two roots is ambiguous: library(name) and
+  // name::fn cannot tell which root is meant, so such names never bind.
+  const rAmbiguousPackages = new Set<string>([...rPackageDirsByName].filter(([, dirs]) => dirs.size > 1).map(([name]) => name));
+  const rOwnerByFile = new Map<string, string | null>();
+  function rOwningPackageName(file: string): string | null {
+    const cached = rOwnerByFile.get(file);
+    if (cached !== undefined) return cached;
+    let result: string | null = null;
+    let dir = dirnamePosix(file);
+    for (;;) {
+      const name = rPackageByDir.get(dir);
+      if (name !== undefined) { result = name; break; }
+      if (dir === "") break;
+      dir = dirnamePosix(dir);
+    }
+    rOwnerByFile.set(file, result);
+    return result;
   }
   // Package named by a library()/require() call text: quoted or bare first
   // argument (optionally `package = ...`); with character.only=TRUE a bare
@@ -631,23 +658,27 @@ export function createMultilangResolverGraph(
     if (/character\.only\s*=\s*(?:TRUE|T|true)\b/.test(callText)) return null;
     return /^[A-Za-z_][A-Za-z0-9_.-]*/.exec(rest)?.[0] ?? null;
   }
-  const rWorkspaceLoadByFile = new Map<string, boolean>();
-  function rLoadsWorkspacePackage(file: string): boolean {
-    const cached = rWorkspaceLoadByFile.get(file);
+  const rLoadedNamesByFile = new Map<string, ReadonlySet<string>>();
+  function rLoadedPackageNames(file: string): ReadonlySet<string> {
+    const cached = rLoadedNamesByFile.get(file);
     if (cached !== undefined) return cached;
-    let result = false;
-    if (rWorkspacePackages.size > 0) {
-      const fg = graphs.get(file);
-      if (fg !== undefined) {
-        for (const c of fg.facts.calls) {
-          if (c.calleeText !== "library" && c.calleeText !== "require") continue;
-          const name = rLoadedPackageName(c.text);
-          if (name !== null && rWorkspacePackages.has(name)) { result = true; break; }
-        }
+    const names = new Set<string>();
+    const fg = graphs.get(file);
+    if (fg !== undefined) {
+      for (const c of fg.facts.calls) {
+        if (c.calleeText !== "library" && c.calleeText !== "require") continue;
+        const name = rLoadedPackageName(c.text);
+        if (name !== null) names.add(name);
       }
     }
-    rWorkspaceLoadByFile.set(file, result);
-    return result;
+    rLoadedNamesByFile.set(file, names);
+    return names;
+  }
+  // True only when `file` loaded THE package that owns `targetFile`'s
+  // functions (by an unambiguous workspace package name).
+  function rLoadsOwningPackage(file: string, targetFile: string): boolean {
+    const owner = rOwningPackageName(targetFile);
+    return owner !== null && !rAmbiguousPackages.has(owner) && rLoadedPackageNames(file).has(owner);
   }
 
   // Python module index: every dotted suffix -> files providing it.
@@ -2969,9 +3000,9 @@ export function createMultilangResolverGraph(
               }
             }
             // R qualified calls bind only to their own package: `pkg::fn`
-            // with pkg = the DESCRIPTION-declared workspace package;
-            // an external qualifier (stats::median) never binds here.
-            if (matched === null && g.lang === "r" && tdecl.kind === "function" && path !== target.originFile && rWorkspacePackages.has(base)) {
+            // requires pkg === the target function's owning package; any
+            // other qualifier (stats::median, alphapkg::betaOnly) never binds.
+            if (matched === null && g.lang === "r" && tdecl.kind === "function" && path !== target.originFile && !rAmbiguousPackages.has(base) && rOwningPackageName(target.originFile) === base) {
               const shadow = (g.declsByName.get(prop) ?? []).length > 0;
               const uniqFiles = new Set<string>();
               for (const p of sortedKept) {
@@ -2996,9 +3027,9 @@ export function createMultilangResolverGraph(
               }
             } else if (g.lang === "r" && tdecl.kind === "function" && path !== target.originFile) {
               // Provenance: SOME library()/require() is not proof — only
-              // loading the DESCRIPTION-declared workspace package, or a
-              // resolved source()/import edge to this target, binds.
-              const hasWorkspaceLoad = rLoadsWorkspacePackage(path) || hasImportToTarget;
+              // loading the TARGET's owning (DESCRIPTION-declared) package,
+              // or a resolved source()/import edge to this target, binds.
+              const hasWorkspaceLoad = rLoadsOwningPackage(path, target.originFile) || hasImportToTarget;
               const shadow = (g.declsByName.get(base) ?? []).length > 0;
               const uniqFiles = new Set<string>();
               for (const p of sortedKept) {

@@ -305,6 +305,44 @@ describe("createCodeIntelligenceProvider: relationships and impact", () => {
     }
   });
 
+  test("r: multi-package attribution — alphapkg load/qualifier never attribute to betapkg", async () => {
+    const tree = makeTempTree();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write("alphapkg/DESCRIPTION", "Package: alphapkg\n");
+      tree.write("alphapkg/R/alpha.R", "alphaOnly <- function() { 1 }\n");
+      tree.write("betapkg/DESCRIPTION", "Package: betapkg\n");
+      tree.write("betapkg/R/beta.R", "betaOnly <- function() { 2 }\n");
+      tree.write("caller.R", [
+        "library(alphapkg)",
+        "a <- alphaOnly()",
+        "b <- betaOnly()",
+        "c <- alphapkg::betaOnly()",
+        "d <- alphapkg::alphaOnly()",
+        "e <- betapkg::betaOnly()",
+        "",
+      ].join("\n"));
+      const ctx = contextFor(tree.root);
+      const callLines = (outcome: Awaited<ReturnType<typeof provider.relationships>>): readonly number[] => {
+        if (!("value" in outcome)) return [];
+        const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+        return items
+          .filter((i) => i["kind"] === "relation" && i["relation"] === "calls")
+          .flatMap((i) => (i["refs"] as readonly Record<string, unknown>[]).map((r) => Number(r["startLine"])))
+          .sort();
+      };
+      const beta = await provider.relationships(ctx, { direction: "callers", symbol: "betaOnly", limit: 50 });
+      assert.deepEqual(callLines(beta), [6], `only betapkg::betaOnly (line 6) may attribute: ${JSON.stringify(beta).slice(0, 800)}`);
+      assert.equal(beta.status, "partial", `unresolved alphapkg sites must stay honest: ${JSON.stringify(beta).slice(0, 800)}`);
+      const alpha = await provider.relationships(ctx, { direction: "callers", symbol: "alphaOnly", limit: 50 });
+      assert.deepEqual(callLines(alpha), [2, 5], JSON.stringify(alpha).slice(0, 800));
+      assert.equal(alpha.status, "ok", JSON.stringify(alpha).slice(0, 800));
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
   test("impact is always partial with depth limits honored", async () => {
     const tree = fixture();
     const provider = createCodeIntelligenceProvider();

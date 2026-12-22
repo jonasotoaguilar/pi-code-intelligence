@@ -1,6 +1,6 @@
 # CIE vs Bash-equivalent vs CodeGraph — offline comparison
 
-Generated 2026-12-22T01:52:26.976Z by `node benchmarks/cie/compare.ts` on Node v22.23.3.
+Generated 2026-12-22T02:20:39.634Z by `node benchmarks/cie/compare.ts` on Node v22.23.3.
 Offline/local only: no network, no installs, no paid/model runs, no private material.
 Token figures are the bytes/4 proxy. Latencies are single-run (n=1, non-statistical); cold
 CIE build time is reported separately from warm query time where applicable. CodeGraph runs
@@ -19,78 +19,78 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 
 | Case | Lang/Project | Files | CIE status · ms · bytes (~tok) | Bash status · ms · bytes (~tok) | CodeGraph | Gold/CIE recall |
 |---|---|---:|---|---|---|---|
-| gold-vitest-stringify-callers | typescript / vitest | 2768 | partial · 189ms · 861 (~216) | ok · 7.4s · 23892 (~5973) | skipped | 1.00 |
-| gold-nest-execution-context | typescript / nest | 2657 | partial · 904ms · 1432 (~358) | ok · 8.2s · 18133 (~4534) | skipped | 1.00 |
-| gold-nest-helpers-impact | typescript / nest | 2657 | partial-or-complete · 45ms · 574 (~144) | ok · 6.1s · 6302 (~1576) | skipped | 1.00 |
-| gold-vitest-start-flow | typescript / vitest | 2768 | partial · 53ms · 297 (~75) | ok · 5.1s · 9252 (~2313) | skipped | 1.00 |
-| gold-fastify-request-flow | javascript / fastify | 311 | partial · 13ms · 396 (~99) | ok · 2.1s · 2580 (~645) | skipped | 1.00 |
-| gold-hono-middleware-reexports | typescript / hono | 472 | partial · 2ms · 140 (~35) | ok · 2.7s · 703 (~176) | skipped | 1.00 |
-| real-hono-class | javascript / hono | 472 | partial · 82ms · 196 (~49) | ok · 2.6s · 101010 (~25253) | skipped | — |
-| real-express-createApplication | javascript / express | 144 | partial · 33ms · 25538 (~6385) | ok · 792ms · 164 (~41) | ok · 1.1s · 152696 B | — |
-| multilang-python | python / serena/python | 18 | ok · 167ms · 1252 (~313) | ok · 211ms · 3101 (~776) | skipped | — |
-| multilang-rust | rust / serena/rust | 3 | ok · 7ms · 36 (~9) | ok · 205ms · 205 (~52) | skipped | — |
-| multilang-go | go / serena/go | 6 | ok · 12ms · 66 (~17) | ok · 210ms · 182 (~46) | skipped | — |
-| multilang-java | java / serena/java | 10 | ok · 16ms · 119 (~30) | ok · 212ms · 687 (~172) | skipped | — |
-| multilang-cpp | cpp / serena/cpp | 6 | ok · 7ms · 69 (~18) | ok · 206ms · 675 (~169) | skipped | — |
-| multilang-csharp | csharp / serena/csharp | 5 | ok · 31ms · 96 (~24) | ok · 220ms · 230 (~58) | skipped | — |
-| multilang-ruby | ruby / serena/ruby | 7 | ok · 41ms · 446 (~112) | ok · 252ms · 578 (~145) | skipped | — |
-| multilang-lua | lua / serena/lua | 5 | ok · 43ms · 120 (~30) | ok · 211ms · 5057 (~1265) | skipped | — |
-| multilang-bash | bash / serena/bash | 4 | ok · 50ms · 75 (~19) | ok · 222ms · 307 (~77) | skipped | — |
-| multilang-json | json / serena/json | 3 | ok · 5ms · 22 (~6) | ok · 201ms · 75 (~19) | skipped | — |
-| multilang-yaml | yaml / serena/yaml | 4 | ok · 12ms · 22 (~6) | ok · 200ms · 62 (~16) | skipped | — |
-| multilang-php | php / serena/php | 5 | ok · 18ms · 114 (~29) | ok · 209ms · 368 (~92) | skipped | — |
-| multilang-typescript | typescript / serena/typescript | 7 | ok · 26ms · 65 (~17) | ok · 204ms · 84 (~21) | skipped | — |
-| multilang-vue | vue / serena/vue | 6 | ok · 45ms · 106 (~27) | ok · 216ms · 2555 (~639) | skipped | — |
-| multilang-svelte | svelte / serena/svelte | 7 | ok · 34ms · 114 (~29) | ok · 207ms · 614 (~154) | skipped | — |
-| multilang-astro | astro / serena/astro | 5 | ok · 6ms · 133 (~34) | ok · 224ms · 145 (~37) | skipped | — |
-| multilang-swift | swift / serena/swift | 4 | ok · 41ms · 62 (~16) | ok · 272ms · 74 (~19) | skipped | — |
-| multilang-kotlin | kotlin / serena/kotlin | 6 | ok · 13ms · 101 (~26) | ok · 233ms · 532 (~133) | skipped | — |
-| multilang-dart | dart / serena/dart | 4 | ok · 32ms · 87 (~22) | ok · 239ms · 817 (~205) | skipped | — |
-| multilang-pascal | pascal / serena/pascal | 3 | ok · 25ms · 112 (~28) | ok · 237ms · 343 (~86) | skipped | — |
-| multilang-scala | scala / serena/scala | 1 | ok · 3ms · 77 (~20) | ok · 224ms · 82 (~21) | skipped | — |
-| multilang-luau | luau / serena/luau | 2 | ok · 5ms · 34 (~9) | ok · 230ms · 239 (~60) | skipped | — |
-| multilang-r | r / serena/r | 3 | ok · 10ms · 76 (~19) | ok · 207ms · 490 (~123) | skipped | — |
-| multilang-solidity | solidity / serena/solidity | 4 | ok · 18ms · 92 (~23) | ok · 220ms · 1139 (~285) | skipped | — |
-| multilang-nix | nix / serena/nix | 8 | ok · 38ms · 666 (~167) | ok · 208ms · 1132 (~283) | skipped | — |
-| multilang-vbnet | vbnet / serena/vbnet | 2 | ok · 9ms · 73 (~19) | ok · 218ms · 273 (~69) | skipped | — |
-| multilang-erlang | erlang / serena/erlang | 12 | ok · 91ms · 249 (~63) | ok · 275ms · 713 (~179) | skipped | — |
-| multilang-terraform | terraform / serena/terraform | 5 | ok · 24ms · 56 (~14) | ok · 225ms · 182 (~46) | skipped | — |
-| gold-multilang-python | python / serena/python | 19 | partial · 14ms · 150 (~38) | ok · 241ms · 366 (~92) | ok · 1.1s · 7590 B | 1.00 |
-| gold-multilang-rust | rust / serena/rust | 4 | complete-within-scope · 3ms · 76 (~19) | ok · 243ms · 154 (~39) | ok · 1.2s · 6514 B | 1.00 |
-| gold-multilang-go | go / serena/go | 7 | complete-within-scope · 2ms · 89 (~23) | ok · 216ms · 169 (~43) | ok · 1.2s · 5978 B | 1.00 |
-| gold-multilang-java | java / serena/java | 11 | partial · 2ms · 121 (~31) | ok · 232ms · 143 (~36) | ok · 1.1s · 4720 B | 1.00 |
-| gold-multilang-c | c / serena/cpp | 2 | complete-within-scope · 1ms · 53 (~14) | ok · 209ms · 62 (~16) | ok · 1.1s · 57 B | 1.00 |
-| gold-multilang-cpp | cpp / serena/cpp | 3 | complete-within-scope · 2ms · 90 (~23) | ok · 247ms · 100 (~25) | ok · 1.2s · 4197 B | 1.00 |
-| gold-multilang-csharp | csharp / serena/csharp | 8 | complete-within-scope · 3ms · 121 (~31) | ok · 223ms · 230 (~58) | ok · 1.2s · 8854 B | 1.00 |
-| gold-multilang-ruby | ruby / serena/ruby | 8 | complete-within-scope · 4ms · 101 (~26) | ok · 214ms · 568 (~142) | ok · 1.2s · 6485 B | 1.00 |
-| gold-multilang-lua | lua / serena/lua | 6 | complete-within-scope · 4ms · 359 (~90) | ok · 242ms · 459 (~115) | ok · 1.2s · 11649 B | 1.00 |
-| gold-multilang-bash | bash / serena/bash | 3 | partial · 1ms · 64 (~16) | ok · 228ms · 85 (~22) | ok · 1.1s · 71 B | 1.00 |
-| gold-multilang-json | json / serena/json | 2 | complete-within-scope · 1ms · 152 (~38) | ok · 205ms · 75 (~19) | ok · 1.1s · 57 B | 1.00 |
-| gold-multilang-yaml | yaml / serena/yaml | 3 | complete-within-scope · 0ms · 264 (~66) | ok · 231ms · 62 (~16) | ok · 1.0s · 57 B | 1.00 |
-| gold-multilang-php | php / serena/php | 4 | complete-within-scope · 1ms · 139 (~35) | ok · 214ms · 119 (~30) | ok · 1.1s · 6060 B | 1.00 |
-| gold-multilang-vue | vue / serena/vue | 19 | partial · 2ms · 607 (~152) | ok · 212ms · 332 (~83) | ok · 1.1s · 1561 B | 1.00 |
-| gold-multilang-svelte | svelte / serena/svelte | 20 | partial · 2ms · 132 (~33) | ok · 275ms · 214 (~54) | ok · 1.0s · 65 B | 1.00 |
-| gold-multilang-astro | astro / serena/astro | 12 | partial · 1ms · 114 (~29) | ok · 205ms · 51 (~13) | ok · 1.1s · 65 B | 1.00 |
-| gold-multilang-swift | swift / serena/swift | 2 | complete-within-scope · 2ms · 91 (~23) | ok · 217ms · 154 (~39) | ok · 1.1s · 5211 B | 1.00 |
-| gold-multilang-kotlin | kotlin / serena/kotlin | 4 | complete-within-scope · 0ms · 121 (~31) | ok · 222ms · 127 (~32) | ok · 1.1s · 4726 B | 1.00 |
-| gold-multilang-dart | dart / serena/dart | 2 | partial · 1ms · 96 (~24) | ok · 208ms · 340 (~85) | ok · 1.1s · 8922 B | 1.00 |
-| gold-multilang-pascal | pascal / serena/pascal | 2 | partial · 2ms · 96 (~24) | ok · 227ms · 110 (~28) | ok · 1.1s · 2919 B | 1.00 |
-| gold-multilang-scala | scala / serena/scala | 2 | complete-within-scope · 1ms · 71 (~18) | ok · 230ms · 109 (~28) | ok · 1.1s · 4430 B | 1.00 |
-| gold-multilang-luau | luau / serena/luau | 3 | complete-within-scope · 2ms · 101 (~26) | ok · 227ms · 195 (~49) | ok · 1.1s · 4534 B | 1.00 |
-| gold-multilang-r | r / serena/r | 4 | complete-within-scope · 3ms · 91 (~23) | ok · 218ms · 121 (~31) | ok · 1.1s · 4474 B | 1.00 |
-| gold-multilang-solidity | solidity / serena/solidity | 5 | complete-within-scope · 1ms · 244 (~61) | ok · 202ms · 2878 (~720) | ok · 1.1s · 15104 B | 1.00 |
-| gold-multilang-nix | nix / serena/nix | 2 | partial · 2ms · 73 (~19) | ok · 209ms · 134 (~34) | ok · 1.1s · 4742 B | 1.00 |
-| gold-multilang-vbnet | vbnet / serena/vbnet | 2 | complete-within-scope · 0ms · 66 (~17) | ok · 215ms · 155 (~39) | ok · 1.1s · 4378 B | 1.00 |
-| gold-multilang-erlang | erlang / serena/erlang | 10 | partial · 6ms · 270 (~68) | ok · 224ms · 476 (~119) | ok · 1.1s · 6461 B | 1.00 |
-| gold-multilang-terraform | terraform / serena/terraform | 4 | partial · 1ms · 72 (~18) | ok · 203ms · 124 (~31) | ok · 1.1s · 5165 B | 1.00 |
-| gold-multilang-arkts | arkts / synthetic-embedded/arkts | 2 | complete-within-scope · 1ms · 88 (~22) | ok · 227ms · 170 (~43) | ok · 1.1s · 7005 B | 1.00 |
-| gold-multilang-razor | razor / synthetic-embedded/razor | 2 | complete-within-scope · 1ms · 72 (~18) | ok · 220ms · 100 (~25) | ok · 1.1s · 648 B | 1.00 |
-| gold-multilang-cfml | cfml / synthetic-embedded/cfml | 1 | complete-within-scope · 1ms · 62 (~16) | ok · 218ms · 143 (~36) | ok · 1.1s · 4316 B | 1.00 |
-| gold-multilang-cfscript | cfscript / synthetic-embedded/cfscript | 1 | partial · 1ms · 60 (~15) | ok · 226ms · 119 (~30) | ok · 1.1s · 5908 B | 1.00 |
-| gold-multilang-cfquery | cfquery / synthetic-embedded/cfquery | 1 | complete-within-scope · 0ms · 29 (~8) | ok · 255ms · 92 (~23) | ok · 1.1s · 67 B | 1.00 |
-| gold-multilang-cobol | cobol / synthetic-embedded/cobol | 2 | partial · 1ms · 58 (~15) | ok · 225ms · 81 (~21) | ok · 1.2s · 5831 B | 1.00 |
-| gold-multilang-objc | objc / synthetic-embedded/objc | 3 | partial · 1ms · 82 (~21) | ok · 265ms · 170 (~43) | ok · 1.2s · 4387 B | 1.00 |
-| fallback-synthetic-js-ts | typescript / embedded-fallback | 22 | complete-within-scope · 1ms · 191 (~48) | ok · 221ms · 687 (~172) | ok · 1.2s · 26794 B | 1.00 |
+| gold-vitest-stringify-callers | typescript / vitest | 2768 | partial · 414ms · 861 (~216) | ok · 12.0s · 23892 (~5973) | skipped | 1.00 |
+| gold-nest-execution-context | typescript / nest | 2657 | partial · 2.0s · 1432 (~358) | ok · 14.0s · 18133 (~4534) | skipped | 1.00 |
+| gold-nest-helpers-impact | typescript / nest | 2657 | partial-or-complete · 132ms · 574 (~144) | ok · 11.5s · 6302 (~1576) | skipped | 1.00 |
+| gold-vitest-start-flow | typescript / vitest | 2768 | partial · 126ms · 297 (~75) | ok · 8.8s · 9252 (~2313) | skipped | 1.00 |
+| gold-fastify-request-flow | javascript / fastify | 311 | partial · 84ms · 396 (~99) | ok · 3.4s · 2580 (~645) | skipped | 1.00 |
+| gold-hono-middleware-reexports | typescript / hono | 472 | partial · 5ms · 140 (~35) | ok · 4.2s · 703 (~176) | skipped | 1.00 |
+| real-hono-class | javascript / hono | 472 | partial · 260ms · 196 (~49) | ok · 4.0s · 101010 (~25253) | skipped | — |
+| real-express-createApplication | javascript / express | 144 | partial · 65ms · 25538 (~6385) | ok · 1.1s · 164 (~41) | ok · 2.0s · 152696 B | — |
+| multilang-python | python / serena/python | 18 | ok · 333ms · 1252 (~313) | ok · 335ms · 3101 (~776) | skipped | — |
+| multilang-rust | rust / serena/rust | 3 | ok · 25ms · 36 (~9) | ok · 331ms · 205 (~52) | skipped | — |
+| multilang-go | go / serena/go | 6 | ok · 17ms · 66 (~17) | ok · 334ms · 182 (~46) | skipped | — |
+| multilang-java | java / serena/java | 10 | ok · 36ms · 119 (~30) | ok · 332ms · 687 (~172) | skipped | — |
+| multilang-cpp | cpp / serena/cpp | 6 | ok · 16ms · 69 (~18) | ok · 332ms · 675 (~169) | skipped | — |
+| multilang-csharp | csharp / serena/csharp | 5 | ok · 25ms · 96 (~24) | ok · 332ms · 230 (~58) | skipped | — |
+| multilang-ruby | ruby / serena/ruby | 7 | ok · 76ms · 446 (~112) | ok · 330ms · 578 (~145) | skipped | — |
+| multilang-lua | lua / serena/lua | 5 | ok · 97ms · 120 (~30) | ok · 342ms · 5057 (~1265) | skipped | — |
+| multilang-bash | bash / serena/bash | 4 | ok · 36ms · 75 (~19) | ok · 329ms · 307 (~77) | skipped | — |
+| multilang-json | json / serena/json | 3 | ok · 8ms · 22 (~6) | ok · 331ms · 75 (~19) | skipped | — |
+| multilang-yaml | yaml / serena/yaml | 4 | ok · 29ms · 22 (~6) | ok · 331ms · 62 (~16) | skipped | — |
+| multilang-php | php / serena/php | 5 | ok · 32ms · 114 (~29) | ok · 343ms · 368 (~92) | skipped | — |
+| multilang-typescript | typescript / serena/typescript | 7 | ok · 60ms · 65 (~17) | ok · 334ms · 84 (~21) | skipped | — |
+| multilang-vue | vue / serena/vue | 6 | ok · 97ms · 106 (~27) | ok · 337ms · 2555 (~639) | skipped | — |
+| multilang-svelte | svelte / serena/svelte | 7 | ok · 40ms · 114 (~29) | ok · 333ms · 614 (~154) | skipped | — |
+| multilang-astro | astro / serena/astro | 5 | ok · 11ms · 133 (~34) | ok · 332ms · 145 (~37) | skipped | — |
+| multilang-swift | swift / serena/swift | 4 | ok · 92ms · 62 (~16) | ok · 489ms · 74 (~19) | skipped | — |
+| multilang-kotlin | kotlin / serena/kotlin | 6 | ok · 31ms · 101 (~26) | ok · 407ms · 532 (~133) | skipped | — |
+| multilang-dart | dart / serena/dart | 4 | ok · 138ms · 87 (~22) | ok · 492ms · 817 (~205) | skipped | — |
+| multilang-pascal | pascal / serena/pascal | 3 | ok · 81ms · 112 (~28) | ok · 497ms · 343 (~86) | skipped | — |
+| multilang-scala | scala / serena/scala | 1 | ok · 4ms · 77 (~20) | ok · 399ms · 82 (~21) | skipped | — |
+| multilang-luau | luau / serena/luau | 2 | ok · 11ms · 34 (~9) | ok · 416ms · 239 (~60) | skipped | — |
+| multilang-r | r / serena/r | 3 | ok · 63ms · 76 (~19) | ok · 350ms · 490 (~123) | skipped | — |
+| multilang-solidity | solidity / serena/solidity | 4 | ok · 45ms · 92 (~23) | ok · 424ms · 1139 (~285) | skipped | — |
+| multilang-nix | nix / serena/nix | 8 | ok · 172ms · 666 (~167) | ok · 341ms · 1132 (~283) | skipped | — |
+| multilang-vbnet | vbnet / serena/vbnet | 2 | ok · 13ms · 73 (~19) | ok · 400ms · 273 (~69) | skipped | — |
+| multilang-erlang | erlang / serena/erlang | 12 | ok · 155ms · 249 (~63) | ok · 506ms · 713 (~179) | skipped | — |
+| multilang-terraform | terraform / serena/terraform | 5 | ok · 102ms · 56 (~14) | ok · 572ms · 182 (~46) | skipped | — |
+| gold-multilang-python | python / serena/python | 19 | partial · 33ms · 150 (~38) | ok · 361ms · 366 (~92) | ok · 2.1s · 7590 B | 1.00 |
+| gold-multilang-rust | rust / serena/rust | 4 | complete-within-scope · 3ms · 76 (~19) | ok · 366ms · 154 (~39) | ok · 2.0s · 6514 B | 1.00 |
+| gold-multilang-go | go / serena/go | 7 | complete-within-scope · 6ms · 89 (~23) | ok · 342ms · 169 (~43) | ok · 2.0s · 5978 B | 1.00 |
+| gold-multilang-java | java / serena/java | 11 | partial · 4ms · 121 (~31) | ok · 331ms · 143 (~36) | ok · 2.0s · 4720 B | 1.00 |
+| gold-multilang-c | c / serena/cpp | 2 | complete-within-scope · 2ms · 53 (~14) | ok · 328ms · 62 (~16) | ok · 2.0s · 57 B | 1.00 |
+| gold-multilang-cpp | cpp / serena/cpp | 3 | complete-within-scope · 2ms · 90 (~23) | ok · 343ms · 100 (~25) | ok · 2.1s · 4197 B | 1.00 |
+| gold-multilang-csharp | csharp / serena/csharp | 8 | complete-within-scope · 7ms · 121 (~31) | ok · 354ms · 230 (~58) | ok · 2.1s · 8854 B | 1.00 |
+| gold-multilang-ruby | ruby / serena/ruby | 8 | complete-within-scope · 11ms · 101 (~26) | ok · 351ms · 568 (~142) | ok · 2.1s · 6485 B | 1.00 |
+| gold-multilang-lua | lua / serena/lua | 6 | complete-within-scope · 12ms · 359 (~90) | ok · 360ms · 459 (~115) | ok · 1.9s · 11649 B | 1.00 |
+| gold-multilang-bash | bash / serena/bash | 3 | partial · 5ms · 64 (~16) | ok · 332ms · 85 (~22) | ok · 1.9s · 71 B | 1.00 |
+| gold-multilang-json | json / serena/json | 2 | complete-within-scope · 0ms · 152 (~38) | ok · 333ms · 75 (~19) | ok · 1.9s · 57 B | 1.00 |
+| gold-multilang-yaml | yaml / serena/yaml | 3 | complete-within-scope · 0ms · 264 (~66) | ok · 353ms · 62 (~16) | ok · 1.9s · 57 B | 1.00 |
+| gold-multilang-php | php / serena/php | 4 | complete-within-scope · 4ms · 139 (~35) | ok · 332ms · 119 (~30) | ok · 1.9s · 6060 B | 1.00 |
+| gold-multilang-vue | vue / serena/vue | 19 | partial · 6ms · 607 (~152) | ok · 348ms · 332 (~83) | ok · 1.9s · 1561 B | 1.00 |
+| gold-multilang-svelte | svelte / serena/svelte | 20 | partial · 5ms · 132 (~33) | ok · 348ms · 214 (~54) | ok · 1.9s · 65 B | 1.00 |
+| gold-multilang-astro | astro / serena/astro | 12 | partial · 3ms · 114 (~29) | ok · 325ms · 51 (~13) | ok · 1.9s · 65 B | 1.00 |
+| gold-multilang-swift | swift / serena/swift | 2 | complete-within-scope · 2ms · 91 (~23) | ok · 324ms · 154 (~39) | ok · 2.0s · 5211 B | 1.00 |
+| gold-multilang-kotlin | kotlin / serena/kotlin | 4 | complete-within-scope · 2ms · 121 (~31) | ok · 326ms · 127 (~32) | ok · 2.0s · 4726 B | 1.00 |
+| gold-multilang-dart | dart / serena/dart | 2 | partial · 4ms · 96 (~24) | ok · 324ms · 340 (~85) | ok · 1.9s · 8922 B | 1.00 |
+| gold-multilang-pascal | pascal / serena/pascal | 2 | partial · 3ms · 96 (~24) | ok · 346ms · 110 (~28) | ok · 1.9s · 2919 B | 1.00 |
+| gold-multilang-scala | scala / serena/scala | 2 | complete-within-scope · 1ms · 71 (~18) | ok · 329ms · 109 (~28) | ok · 1.9s · 4430 B | 1.00 |
+| gold-multilang-luau | luau / serena/luau | 3 | complete-within-scope · 3ms · 101 (~26) | ok · 326ms · 195 (~49) | ok · 1.9s · 4534 B | 1.00 |
+| gold-multilang-r | r / serena/r | 4 | complete-within-scope · 4ms · 91 (~23) | ok · 326ms · 121 (~31) | ok · 1.9s · 4474 B | 1.00 |
+| gold-multilang-solidity | solidity / serena/solidity | 5 | complete-within-scope · 4ms · 244 (~61) | ok · 327ms · 2878 (~720) | ok · 1.9s · 15104 B | 1.00 |
+| gold-multilang-nix | nix / serena/nix | 2 | partial · 4ms · 73 (~19) | ok · 328ms · 134 (~34) | ok · 1.9s · 4742 B | 1.00 |
+| gold-multilang-vbnet | vbnet / serena/vbnet | 2 | complete-within-scope · 1ms · 66 (~17) | ok · 325ms · 155 (~39) | ok · 1.9s · 4378 B | 1.00 |
+| gold-multilang-erlang | erlang / serena/erlang | 10 | partial · 17ms · 270 (~68) | ok · 327ms · 476 (~119) | ok · 1.9s · 6461 B | 1.00 |
+| gold-multilang-terraform | terraform / serena/terraform | 4 | partial · 2ms · 72 (~18) | ok · 329ms · 124 (~31) | ok · 1.9s · 5165 B | 1.00 |
+| gold-multilang-arkts | arkts / synthetic-embedded/arkts | 2 | complete-within-scope · 1ms · 88 (~22) | ok · 325ms · 170 (~43) | ok · 2.0s · 7005 B | 1.00 |
+| gold-multilang-razor | razor / synthetic-embedded/razor | 2 | complete-within-scope · 1ms · 72 (~18) | ok · 324ms · 100 (~25) | ok · 1.9s · 648 B | 1.00 |
+| gold-multilang-cfml | cfml / synthetic-embedded/cfml | 1 | complete-within-scope · 0ms · 62 (~16) | ok · 335ms · 143 (~36) | ok · 1.9s · 4316 B | 1.00 |
+| gold-multilang-cfscript | cfscript / synthetic-embedded/cfscript | 1 | partial · 1ms · 60 (~15) | ok · 336ms · 119 (~30) | ok · 1.9s · 5908 B | 1.00 |
+| gold-multilang-cfquery | cfquery / synthetic-embedded/cfquery | 1 | complete-within-scope · 0ms · 29 (~8) | ok · 331ms · 92 (~23) | ok · 1.9s · 67 B | 1.00 |
+| gold-multilang-cobol | cobol / synthetic-embedded/cobol | 2 | partial · 3ms · 58 (~15) | ok · 332ms · 81 (~21) | ok · 2.1s · 5831 B | 1.00 |
+| gold-multilang-objc | objc / synthetic-embedded/objc | 3 | partial · 2ms · 82 (~21) | ok · 386ms · 170 (~43) | ok · 2.1s · 4387 B | 1.00 |
+| fallback-synthetic-js-ts | typescript / embedded-fallback | 22 | complete-within-scope · 1ms · 191 (~48) | ok · 366ms · 687 (~172) | ok · 2.1s · 26794 B | 1.00 |
 
 ## Case details
 
@@ -102,7 +102,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - CodeGraph: bounded budget: vitest cache too large for temp-copy indexing here; CodeGraph measured on fallback + express temp copies (see those cases)
 - CIE vs gold: recall=1.00 precision=1.00 hits=7/7
 - Bash vs gold: recall=1.00 precision=0.10 hits=7/7
-- Note: CIE snapshot 2768 files/8487364 B in 862 ms; truncated=false
+- Note: CIE snapshot 2768 files/8487364 B in 1163 ms; truncated=false
 
 ### gold-nest-execution-context — typescript / nest
 
@@ -112,7 +112,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - CodeGraph: bounded budget: nest cache too large for temp-copy indexing here; CodeGraph measured on fallback + express temp copies (see those cases)
 - CIE vs gold: recall=1.00 precision=1.00 hits=11/11
 - Bash vs gold: recall=1.00 precision=0.30 hits=11/11
-- Note: CIE snapshot 2657 files/9841667 B in 774 ms; truncated=false
+- Note: CIE snapshot 2657 files/9841667 B in 1298 ms; truncated=false
 - Note: import partition vs gold: direct recall=1.00 via recall=1.00
 
 ### gold-nest-helpers-impact — typescript / nest
@@ -123,7 +123,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - CodeGraph: bounded budget: same large-cache reason as gold-nest-execution-context
 - CIE vs gold: recall=1.00 precision=1.00 hits=3/3
 - Bash vs gold: recall=1.00 precision=0.14 hits=3/3
-- Note: CIE snapshot 2657 files/9841667 B in 724 ms; truncated=false
+- Note: CIE snapshot 2657 files/9841667 B in 973 ms; truncated=false
 - Note: unaffected partition recall=1.00
 
 ### gold-vitest-start-flow — typescript / vitest
@@ -133,7 +133,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Bash: rg search "startVitest|prepareVitest|createVitest|resolveConfig|deepMerge" in packages; exit=0
 - CodeGraph: bounded budget: large-cache temp-copy indexing skipped here; CodeGraph measured on fallback + express temp copies
 - CIE vs gold: recall=1.00 precision=1.00 hits=4/4
-- Note: CIE snapshot 2768 files/8487364 B in 533 ms; truncated=false
+- Note: CIE snapshot 2768 files/8487364 B in 1064 ms; truncated=false
 
 ### gold-fastify-request-flow — javascript / fastify
 
@@ -142,7 +142,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Bash: rg search "routeHandler|runPreParsing|handleRequest|preValidationCallback|validationCompleted|preHandlerCallback|Reply\\.prototype\\.send" in lib; exit=0
 - CodeGraph: bounded budget: large-cache temp-copy indexing skipped here; CodeGraph measured on fallback + express temp copies
 - CIE vs gold: recall=1.00 precision=1.00 hits=3/3
-- Note: CIE snapshot 311 files/2394545 B in 95 ms; truncated=false
+- Note: CIE snapshot 311 files/2394545 B in 1412 ms; truncated=false
 
 ### gold-hono-middleware-reexports — typescript / hono
 
@@ -152,7 +152,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - CodeGraph: bounded budget: temp-copy indexing skipped here; CodeGraph measured on fallback + express temp copies
 - CIE vs gold: recall=1.00 precision=1.00 hits=6/6
 - Bash vs gold: recall=1.00 precision=0.86 hits=6/6
-- Note: CIE snapshot 472 files/3476518 B in 152 ms; truncated=false
+- Note: CIE snapshot 472 files/3476518 B in 181 ms; truncated=false
 
 ### real-hono-class — javascript / hono
 
@@ -160,7 +160,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - CIE: declarations=5 verifiedCallers=0 unverified=61; coverage=partial
 - Bash: rg search "Hono" in src; exit=0
 - CodeGraph: bounded budget: large-cache temp-copy indexing skipped in this harness run
-- Note: CIE snapshot 472 files/3476518 B in 106 ms; truncated=false
+- Note: CIE snapshot 472 files/3476518 B in 378 ms; truncated=false
 - Note: no full gold for this repo: sets compare CIE vs Bash agreement (Jaccard), not recall
 - Note: CIE found declarations of Hono but no verified callers (possible CJS/dynamic/export-shape limit; see query limits)
 - Note: CIE-declaration files vs Bash match files Jaccard=0.03 (CIE 5 files, Bash 134 files)
@@ -170,8 +170,8 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: pinned-cache (read-only snapshot; CodeGraph on temp copy when run); files scanned: 144 (567630 source bytes); scope truncated: no
 - CIE: declarations=1 verifiedCallers=678 unverified=0; coverage=partial
 - Bash: rg search "createApplication" in lib; exit=0
-- CodeGraph: temp-copy index (init 2750 ms); query:ok, callers:ok, impact:ok
-- Note: CIE snapshot 144 files/567630 B in 57 ms; truncated=false
+- CodeGraph: temp-copy index (init 6385 ms); query:ok, callers:ok, impact:ok
+- Note: CIE snapshot 144 files/567630 B in 60 ms; truncated=false
 - Note: no full gold for this repo: sets compare CIE vs Bash agreement (Jaccard), not recall
 - Note: CIE-declaration files vs Bash match files Jaccard=1.00 (CIE 1 files, Bash 1 files)
 
@@ -438,11 +438,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 19 (44246 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=1 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=test_repo/models.py#create_user_object
 - Bash: rg search "create_user_object" in .; exit=0
-- CodeGraph: temp-copy index (init 1255 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 3233 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 19 files/44246 B in 129 ms (ok=17); truncated=false
+- Note: CIE multilang workspace 19 files/44246 B in 321 ms (ok=17); truncated=false
 - Note: gold scope excludes gitignored duplicate tree(s): ignore_this_dir_with_postfix/
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 19 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; python: relative imports resolve through package (__init__.py) chains; dynamic imports (__import__/importlib) are not resolved)
@@ -452,11 +452,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 4 (950 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=src/lib.rs#add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1106 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2515 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 4 files/950 B in 17 ms (ok=3); truncated=false
+- Note: CIE multilang workspace 4 files/950 B in 14 ms (ok=3); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): Cargo.lock
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 4 files (removed after run)
 
@@ -465,11 +465,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 7 (1938 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=main.go#Helper
 - Bash: rg search "Helper" in .; exit=0
-- CodeGraph: temp-copy index (init 1099 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2508 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 7 files/1938 B in 9 ms (ok=6); truncated=false
+- Note: CIE multilang workspace 7 files/1938 B in 14 ms (ok=6); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 7 files (removed after run)
 
 ### gold-multilang-java — java / serena/java
@@ -477,11 +477,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 11 (4743 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=9 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=src/main/java/test_repo/Utils.java#printHello
 - Bash: rg search "printHello" in .; exit=0
-- CodeGraph: temp-copy index (init 1086 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2515 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 11 files/4743 B in 16 ms (ok=11); truncated=false
+- Note: CIE multilang workspace 11 files/4743 B in 34 ms (ok=11); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 11 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; xml: file-level facts only (element id/name/namespace declarations and include refid/href edges); no code relationships beyond includes; java: wildcard and static imports are heuristic (textual-candidate); package visibility is approximated by package declarations and directory layout)
 
@@ -490,11 +490,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture/C (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (105 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=b.h#add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1098 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2466 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/105 B in 2 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/105 B in 4 ms (ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: CodeGraph missed gold callers: a.c (caller files from its callers command; see bytes/status)
 
@@ -503,7 +503,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 3 (169 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 2/2; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=2 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=2; exportChain origin=b.hpp#add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1087 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2368 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.33 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
@@ -516,11 +516,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 8 (5155 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=Services/ConsoleGreeter.cs#FormatGreeting
 - Bash: rg search "FormatGreeting" in .; exit=0
-- CodeGraph: temp-copy index (init 1089 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2645 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.33 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=0.50 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 8 files/5155 B in 24 ms (ok=5); truncated=false
+- Note: CIE multilang workspace 8 files/5155 B in 29 ms (ok=5); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 8 files (removed after run)
 - Note: CodeGraph extra caller files vs gold: Services/IGreeter.cs
 
@@ -529,11 +529,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 8 (9577 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=2 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=2; exportChain origin=lib.rb#add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1079 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2536 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.20 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 8 files/9577 B in 37 ms (ok=8); truncated=false
+- Note: CIE multilang workspace 8 files/9577 B in 81 ms (ok=8); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 8 files (removed after run)
 
 ### gold-multilang-lua — lua / serena/lua
@@ -541,11 +541,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 6 (12094 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=2 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=2 viaReexport=0 (gold recall=1.00); tests=1 (gold recall=1.00); impact importers=2; exportChain origin=src/calculator.lua#calculator.add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1087 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2382 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=2/2
 - Bash vs gold: recall=1.00 precision=0.67 hits=2/2
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=2/2 (caller files from the callers command)
-- Note: CIE multilang workspace 6 files/12094 B in 70 ms (ok=5); truncated=false
+- Note: CIE multilang workspace 6 files/12094 B in 103 ms (ok=5); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 6 files (removed after run)
 - Note: CIE extra importer files vs gold: main.lua, tests/test_calculator.lua
 
@@ -554,11 +554,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 3 (5381 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=5 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=main.sh#greet_user
 - Bash: rg search "greet_user" in .; exit=0
-- CodeGraph: temp-copy index (init 1004 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1689 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
-- Note: CIE multilang workspace 3 files/5381 B in 19 ms (ok=3); truncated=false
+- Note: CIE multilang workspace 3 files/5381 B in 31 ms (ok=3); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): diagnostics_sample.sh
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 3 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; bash: only literal source/. script paths are resolved; dynamic sourcing and PATH command lookup are not resolved)
@@ -569,10 +569,10 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (915 source bytes); scope truncated: no
 - CIE: structural keys definitions hits=6/6 exact file:line:name (actual=6); exportChain(app)=resolved coverage=complete-within-scope
 - Bash: rg search "app" in .; exit=0
-- CodeGraph: temp-copy index (init 986 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1686 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=6/6
 - Bash vs gold: recall=0.50 precision=1.00 hits=1/2
-- Note: CIE multilang workspace 2 files/915 B in 5 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/915 B in 6 ms (ok=2); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): diagnostics_sample.json
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)
@@ -583,10 +583,10 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 3 (1797 source bytes); scope truncated: no
 - CIE: structural keys definitions hits=10/10 exact file:line:name (actual=10); exportChain(app)=resolved coverage=complete-within-scope
 - Bash: rg search "app" in .; exit=0
-- CodeGraph: temp-copy index (init 1053 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1818 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=10/10
 - Bash vs gold: recall=0.33 precision=1.00 hits=1/3
-- Note: CIE multilang workspace 3 files/1797 B in 20 ms (ok=3); truncated=false
+- Note: CIE multilang workspace 3 files/1797 B in 16 ms (ok=3); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): diagnostics_sample.yaml
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 3 files (removed after run)
 - Note: structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)
@@ -597,11 +597,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 4 (2895 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=helper.php#helperFunction
 - Bash: rg search "helperFunction" in .; exit=0
-- CodeGraph: temp-copy index (init 1068 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1940 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 4 files/2895 B in 13 ms (ok=4); truncated=false
+- Note: CIE multilang workspace 4 files/2895 B in 26 ms (ok=4); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): diagnostics_sample.php, drupal_module.module
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 4 files (removed after run)
 
@@ -610,11 +610,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 19 (35842 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=8 unverified=1; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=src/components/CalculatorButton.vue#CalculatorButton
 - Bash: rg search "default" in .; exit=0
-- CodeGraph: temp-copy index (init 1279 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2731 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=0.00 precision=0.00 hits=0/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
-- Note: CIE multilang workspace 19 files/35842 B in 112 ms (ok=8); truncated=false
+- Note: CIE multilang workspace 19 files/35842 B in 200 ms (ok=8); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): src/DiagnosticsSample.vue
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 19 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; tsconfig/jsconfig: only simple paths/baseUrl from the nearest applicable config are honoured; extends is not followed; json/yaml: no code relationships; only top-level keys are exposed as structural declarations; vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC)
@@ -625,11 +625,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 20 (66936 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=4 unverified=1; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=src/lib/components/Header.svelte#Header
 - Bash: rg search "default" in .; exit=0
-- CodeGraph: temp-copy index (init 1531 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2529 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=0.00 precision=0.00 hits=0/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
-- Note: CIE multilang workspace 20 files/66936 B in 142 ms (ok=9); truncated=false
+- Note: CIE multilang workspace 20 files/66936 B in 182 ms (ok=9); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): src/lib/diagnostics_sample.svelte
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 20 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; tsconfig/jsconfig: only simple paths/baseUrl from the nearest applicable config are honoured; extends is not followed; json/yaml: no code relationships; only top-level keys are exposed as structural declarations; vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC)
@@ -640,11 +640,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 12 (2610 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=2 unverified=0; importers direct=1 viaReexport=2 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=3; exportChain origin=src/components/Card.astro#Card
 - Bash: rg search "default" in .; exit=0
-- CodeGraph: temp-copy index (init 1113 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2181 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=0.00 precision=0.00 hits=0/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
-- Note: CIE multilang workspace 12 files/2610 B in 12 ms (ok=7); truncated=false
+- Note: CIE multilang workspace 12 files/2610 B in 21 ms (ok=7); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 12 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; tsconfig/jsconfig: only simple paths/baseUrl from the nearest applicable config are honoured; extends is not followed; json/yaml: no code relationships; only top-level keys are exposed as structural declarations; vue/svelte/astro: only <script>/frontmatter blocks are resolved as code; template expressions are not parsed (PascalCase component usages only), style ignored, and imports of TS/JS targets trace within this multilang graph only when the target file is an SFC)
 - Note: CodeGraph missed gold callers: src/pages/index.astro (caller files from its callers command; see bytes/status)
@@ -654,11 +654,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (1611 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=src/utils.swift#calculateArea
 - Bash: rg search "calculateArea" in .; exit=0
-- CodeGraph: temp-copy index (init 1069 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1930 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/1611 B in 2 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/1611 B in 3 ms (ok=2); truncated=false
 - Note: gold scope whitelist: src/utils.swift, src/main.swift
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 
@@ -667,11 +667,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 4 (611 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=src/main/kotlin/test_repo/Utils.kt#printHello
 - Bash: rg search "printHello" in .; exit=0
-- CodeGraph: temp-copy index (init 1066 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1956 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 4 files/611 B in 1 ms (ok=4); truncated=false
+- Note: CIE multilang workspace 4 files/611 B in 3 ms (ok=4); truncated=false
 - Note: gold scope whitelist: src/main/kotlin/test_repo/Utils.kt, src/main/kotlin/test_repo/Main.kt, src/main/kotlin/test_repo/Model.kt, src/main/kotlin/test_repo/ModelUser.kt
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 4 files (removed after run)
 
@@ -680,11 +680,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (5085 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=1 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=lib/helper.dart#subtract
 - Bash: rg search "subtract" in .; exit=0
-- CodeGraph: temp-copy index (init 1037 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1961 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/5085 B in 2 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/5085 B in 3 ms (ok=2); truncated=false
 - Note: gold scope whitelist: lib/helper.dart, lib/main.dart
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; dart: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial))
@@ -694,7 +694,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (3338 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 2/2; callers=0 coverage=partial unresolved=1 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=lib/helper.pas#GetHelperMessage
 - Bash: rg search "GetHelperMessage" in .; exit=0
-- CodeGraph: temp-copy index (init 1034 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1975 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=0/0
 - Bash vs gold: recall=1.00 precision=0.00 hits=0/0
 - CodeGraph vs gold: recall=1.00 precision=0.00 hits=0/0 (caller files from the callers command)
@@ -709,11 +709,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture/src/main/scala/com/example (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (717 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=Utils.scala#multiply
 - Bash: rg search "multiply" in .; exit=0
-- CodeGraph: temp-copy index (init 1054 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1939 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/717 B in 4 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/717 B in 8 ms (ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 
 ### gold-multilang-luau — luau / serena/luau
@@ -721,7 +721,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 3 (859 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=src/module.luau#process
 - Bash: rg search "process" in .; exit=0
-- CodeGraph: temp-copy index (init 997 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1928 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=0.00 precision=0.00 hits=0/1 (caller files from the callers command)
@@ -735,7 +735,7 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 4 (3387 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=R/utils.R#create_data_frame
 - Bash: rg search "create_data_frame" in .; exit=0
-- CodeGraph: temp-copy index (init 985 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1894 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
@@ -748,11 +748,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 5 (7182 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=contracts/lib/SafeMath.sol#add
 - Bash: rg search "add" in .; exit=0
-- CodeGraph: temp-copy index (init 1029 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1961 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.33 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 5 files/7182 B in 1 ms (ok=3); truncated=false
+- Note: CIE multilang workspace 5 files/7182 B in 3 ms (ok=3); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): contracts/DiagnosticsSample.sol
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 5 files (removed after run)
 
@@ -761,11 +761,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (7907 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=unresolved
 - Bash: rg search "factorial" in .; exit=0
-- CodeGraph: temp-copy index (init 1031 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1966 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/7907 B in 2 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/7907 B in 4 ms (ok=2); truncated=false
 - Note: gold scope whitelist: lib/utils.nix, default.nix
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; nix: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial); binding "factorial" in lib/utils.nix traces as unresolved (export-not-found); relational evidence for it is incomplete)
@@ -775,11 +775,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 2 (1768 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=Module1.vb#Add
 - Bash: rg search "Add" in .; exit=0
-- CodeGraph: temp-copy index (init 1032 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2018 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 2 files/1768 B in 1 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/1768 B in 2 ms (ok=2); truncated=false
 - Note: gold scope whitelist: Module1.vb, Models/Person.vb
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 
@@ -788,11 +788,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 10 (22464 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 2/2; callers=1 coverage=partial unresolved=3 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=1 (gold recall=1.00); impact importers=0; exportChain origin=src/utils.erl#capitalize
 - Bash: rg search "capitalize" in .; exit=0
-- CodeGraph: temp-copy index (init 1052 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2084 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 10 files/22464 B in 4 ms (ok=9); truncated=false
+- Note: CIE multilang workspace 10 files/22464 B in 8 ms (ok=9); truncated=false
 - Note: gold scope excludes gitignored duplicate tree(s): ignored_dir/
 - Note: gold scope excludes intentionally broken/lock fixture(s): src/diagnostics_sample.erl, include/types.hrl
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 10 files (removed after run)
@@ -803,11 +803,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: upstream serena fixture (read-only CIE; scoped temp copy for Bash/CodeGraph); files scanned: 4 (5890 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=unresolved
 - Bash: rg search "aws_region" in .; exit=0
-- CodeGraph: temp-copy index (init 1017 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2032 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.33 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=0.50 hits=1/1 (caller files from the callers command)
-- Note: CIE multilang workspace 4 files/5890 B in 1 ms (ok=4); truncated=false
+- Note: CIE multilang workspace 4 files/5890 B in 4 ms (ok=4); truncated=false
 - Note: gold scope excludes intentionally broken/lock fixture(s): diagnostics_sample.tf
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 4 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; terraform: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial); binding "aws_region" in variables.tf traces as unresolved (export-not-found); relational evidence for it is incomplete)
@@ -818,12 +818,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 2 (117 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=src/helper.ets#helper
 - Bash: rg search "helper" in .; exit=0
-- CodeGraph: temp-copy index (init 1045 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1968 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for arkts (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 2 files/117 B in 6 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/117 B in 7 ms (ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 
 ### gold-multilang-razor — razor / synthetic-embedded/razor
@@ -831,12 +831,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 2 (85 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=Greeter.cshtml#Greet
 - Bash: rg search "Greet" in .; exit=0
-- CodeGraph: temp-copy index (init 1005 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1915 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=0.00 precision=1.00 hits=0/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for razor (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 2 files/85 B in 3 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/85 B in 5 ms (ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: CodeGraph missed gold callers: Index.cshtml (caller files from its callers command; see bytes/status)
 
@@ -845,12 +845,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 1 (155 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=complete-within-scope unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=Greeter.cfm#helper
 - Bash: rg search "helper" in .; exit=0
-- CodeGraph: temp-copy index (init 1096 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1983 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for cfml (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 1 files/155 B in 7 ms (ok=1); truncated=false
+- Note: CIE multilang workspace 1 files/155 B in 13 ms (ok=1); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 1 files (removed after run)
 
 ### gold-multilang-cfscript — cfscript / synthetic-embedded/cfscript
@@ -858,12 +858,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 1 (110 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=unresolved
 - Bash: rg search "helper" in .; exit=0
-- CodeGraph: temp-copy index (init 1046 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1956 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for cfscript (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 1 files/110 B in 5 ms (ok=1); truncated=false
+- Note: CIE multilang workspace 1 files/110 B in 8 ms (ok=1); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 1 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; cfscript: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial); binding "helper" in Helper.cfs traces as unresolved (export-not-found); relational evidence for it is incomplete)
 
@@ -872,11 +872,11 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 1 (74 source bytes); scope truncated: no
 - CIE: structural keys definitions hits=1/1 exact file:line:name (actual=1); exportChain(getUsers)=unresolved coverage=partial
 - Bash: rg search "getUsers" in .; exit=0
-- CodeGraph: temp-copy index (init 927 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 1922 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=1.00 hits=1/1
 - Note: synthetic embedded fixture for cfquery (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 1 files/74 B in 21 ms (parser-failure=1); truncated=false
+- Note: CIE multilang workspace 1 files/74 B in 18 ms (parser-failure=1); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 1 files (removed after run)
 - Note: structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)
 - Note: Bash baseline is one bounded rg search for "getUsers" (a single key), not a per-key sweep of all gold structural files
@@ -886,12 +886,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 2 (259 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=0 unverified=0; importers direct=0 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=0; exportChain origin=unresolved
 - Bash: rg search "HELPER" in .; exit=0
-- CodeGraph: temp-copy index (init 1214 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2484 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.50 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for cobol (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 2 files/259 B in 50 ms (ok=2); truncated=false
+- Note: CIE multilang workspace 2 files/259 B in 54 ms (ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 2 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; cobol: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial); binding "HELPER" in HELPER.cbl traces as unresolved (export-not-found); relational evidence for it is incomplete)
 
@@ -900,12 +900,12 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph); files scanned: 3 (293 source bytes); scope truncated: no
 - CIE: queryCallers/importers/tests/impact on multilang resolver: definitions 1/1; callers=1 coverage=partial unresolved=0 unverified=0; importers direct=1 viaReexport=0 (gold recall=1.00); tests=0 (gold recall=1.00); impact importers=1; exportChain origin=Helper.m#greetHelper
 - Bash: rg search "greetHelper" in .; exit=0
-- CodeGraph: temp-copy index (init 1186 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 2801 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=1/1
 - Bash vs gold: recall=1.00 precision=0.33 hits=1/1
 - CodeGraph vs gold: recall=1.00 precision=1.00 hits=1/1 (caller files from the callers command)
 - Note: synthetic embedded fixture for objc (no Serena fixture; temp root removed after run)
-- Note: CIE multilang workspace 3 files/293 B in 18 ms (parser-failure=1 ok=2); truncated=false
+- Note: CIE multilang workspace 3 files/293 B in 26 ms (parser-failure=1 ok=2); truncated=false
 - Note: Bash/CodeGraph measured on scoped temp copy of the same 3 files (removed after run)
 - Note: CIE callers coverage=partial (limits: dynamic import() specifiers are not resolved in this slice; c/cpp: macro includes, conditional compilation, overloads, and header search beyond the snapshot (includer dir, workspace root, include dirs) are partial; syntax facts for Helper.h are parser-failure; its statements may be partial; objc: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial))
 
@@ -914,10 +914,10 @@ only on disposable temp copies; large caches are skipped with a recorded reason.
 - Root: self-contained temp fixture (embedded in compare.ts); files scanned: 22 (2133 source bytes); scope truncated: no
 - CIE: queryCallers(stringify) caller files=3; test importers=1 (gold 1, recall=1.00)
 - Bash: rg search "stringify" in .; exit=0
-- CodeGraph: temp-copy index (init 1564 ms); query:ok, callers:ok, impact:ok
+- CodeGraph: temp-copy index (init 3361 ms); query:ok, callers:ok, impact:ok
 - CIE vs gold: recall=1.00 precision=1.00 hits=3/3
 - Bash vs gold: recall=1.00 precision=0.43 hits=3/3
-- Note: temp fixture at /tmp/gpduQk9T/ga0s9OnB/cie-compare-fallback-TNzqZ4 (removed after run)
+- Note: temp fixture at /tmp/gpduQk9T/ga3RbbMU/cie-compare-fallback-7HUffE (removed after run)
 
 ## Summary
 
@@ -993,7 +993,7 @@ Upstream CodeGraph declares 42 languages incl. the `unknown` sentinel (41 real, 
 - Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.
 - Per-language gold rows (gold-multilang-*) measure exact definition/caller/importer/test files on bounded Serena scopes; JSON/YAML rows are structural top-level keys (relationships are fallback-only in CIE).
 - Coverage is now 41/41 by registry, with tiers: verified-syntax (33 = JS/TS/tsx/jsx + 11 @ast-grep-backed CodeGraph languages + 18 tree-sitter WASM grammars), delegated-ast (vue/svelte/astro/razor blocks, 4), textual-partial (xml/properties/liquid/twig custom scans, 4). Delegated/textual rows are NOT parity evidence at verified-syntax strength. The default switch has LANDED (T22): `providers.structural` now defaults to `cie`, with explicit `codegraph` retained as the fallback/opt-in provider.
-- WASM runtime (measured this run): loaded grammars=arkts, cfml, cfquery, cfscript, cobol, dart, erlang, kotlin, luau, nix, objc, pascal, r, scala, solidity, swift, terraform, vbnet; RSS=4336664 KiB; scopes: /home/sv-home/dev/upstream/serena/test/resources/repos/dart/test_repo: parses=4 cacheHits=2 parseMs=28 entries=4; /home/sv-home/dev/upstream/serena/test/resources/repos/pascal/test_repo: parses=3 cacheHits=2 parseMs=19 entries=3; /home/sv-home/dev/upstream/serena/test/resources/repos/scala/src/main/scala/com/example: parses=2 cacheHits=0 parseMs=3 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/luau/test_repo: parses=2 cacheHits=2 parseMs=4 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/r/test_repo: parses=3 cacheHits=3 parseMs=7 entries=3; /home/sv-home/dev/upstream/serena/test/resources/repos/solidity/test_repo: parses=4 cacheHits=3 parseMs=9 entries=4; /home/sv-home/dev/upstream/serena/test/resources/repos/nix/test_repo: parses=8 cacheHits=2 parseMs=31 entries=8; /home/sv-home/dev/upstream/serena/test/resources/repos/vbnet/test_repo: parses=2 cacheHits=2 parseMs=7 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/erlang/test_repo: parses=12 cacheHits=9 parseMs=76 entries=12; /home/sv-home/dev/upstream/serena/test/resources/repos/terraform/test_repo: parses=5 cacheHits=4 parseMs=19 entries=5; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-6VxJ2j: parses=2 cacheHits=0 parseMs=4 entries=2; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-gRXxIN: parses=1 cacheHits=0 parseMs=5 entries=1; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-5uURQ4: parses=1 cacheHits=0 parseMs=4 entries=1; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-lmSIXR: parses=1 cacheHits=0 parseMs=18 entries=1; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-v0Mr9r: parses=2 cacheHits=0 parseMs=48 entries=2; /tmp/gpduQk9T/ga0s9OnB/cie-compare-gold-fixture-oPjUfK: parses=2 cacheHits=0 parseMs=17 entries=2. Grammars lazy-load once per process and parse results are cached per worktree scope (max scopes=16, oldest-first eviction).
-- WASM cold-start (measured once before per-case warm timers, never billed inside a case ms): cold-start=1.0s; preload=1.0s; init=23ms; grammarLoad=161ms.
+- WASM runtime (measured this run): loaded grammars=arkts, cfml, cfquery, cfscript, cobol, dart, erlang, kotlin, luau, nix, objc, pascal, r, scala, solidity, swift, terraform, vbnet; RSS=4071880 KiB; scopes: /home/sv-home/dev/upstream/serena/test/resources/repos/dart/test_repo: parses=4 cacheHits=2 parseMs=129 entries=4; /home/sv-home/dev/upstream/serena/test/resources/repos/pascal/test_repo: parses=3 cacheHits=2 parseMs=69 entries=3; /home/sv-home/dev/upstream/serena/test/resources/repos/scala/src/main/scala/com/example: parses=2 cacheHits=0 parseMs=5 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/luau/test_repo: parses=2 cacheHits=2 parseMs=8 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/r/test_repo: parses=3 cacheHits=3 parseMs=19 entries=3; /home/sv-home/dev/upstream/serena/test/resources/repos/solidity/test_repo: parses=4 cacheHits=3 parseMs=18 entries=4; /home/sv-home/dev/upstream/serena/test/resources/repos/nix/test_repo: parses=8 cacheHits=2 parseMs=161 entries=8; /home/sv-home/dev/upstream/serena/test/resources/repos/vbnet/test_repo: parses=2 cacheHits=2 parseMs=11 entries=2; /home/sv-home/dev/upstream/serena/test/resources/repos/erlang/test_repo: parses=12 cacheHits=9 parseMs=139 entries=12; /home/sv-home/dev/upstream/serena/test/resources/repos/terraform/test_repo: parses=5 cacheHits=4 parseMs=43 entries=5; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-jtI9Sk: parses=2 cacheHits=0 parseMs=5 entries=2; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-iOUBp3: parses=1 cacheHits=0 parseMs=12 entries=1; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-kfNUpY: parses=1 cacheHits=0 parseMs=8 entries=1; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-kaQBPO: parses=1 cacheHits=0 parseMs=15 entries=1; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-a0KAKc: parses=2 cacheHits=0 parseMs=52 entries=2; /tmp/gpduQk9T/ga3RbbMU/cie-compare-gold-fixture-q0tvJK: parses=2 cacheHits=0 parseMs=18 entries=2. Grammars lazy-load once per process and parse results are cached per worktree scope (max scopes=16, oldest-first eviction).
+- WASM cold-start (measured once before per-case warm timers, never billed inside a case ms): cold-start=593ms; preload=593ms; init=56ms; grammarLoad=193ms.
 
 Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).

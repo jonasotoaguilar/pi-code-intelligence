@@ -1093,6 +1093,47 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.notEqual(decoy.coverage, "complete-within-scope", `stats decoy must not claim complete coverage: ${decoy.coverage}`);
   });
 
+  test("r: multi-package — load/qualifier must match the TARGET's owning package", async () => {
+    const graph = await build({
+      "alphapkg/DESCRIPTION": lines(`Package: alphapkg`),
+      "alphapkg/R/alpha.R": lines(`alphaOnly <- function() { 1 }`),
+      "betapkg/DESCRIPTION": lines(`Package: betapkg`),
+      "betapkg/R/beta.R": lines(`betaOnly <- function() { 2 }`),
+      "caller.R": lines(
+        `library(alphapkg)`,
+        `a <- alphaOnly()`,
+        `b <- betaOnly()`,
+        `c <- alphapkg::betaOnly()`,
+        `d <- alphapkg::alphaOnly()`,
+        `e <- betapkg::betaOnly()`,
+      ),
+    });
+    const alphaCallees = graph.callersOfBinding("alphapkg/R/alpha.R", "alphaOnly").map((c) => c.calleeText).sort();
+    assert.deepEqual(alphaCallees, ["alphaOnly", "alphapkg::alphaOnly"], JSON.stringify(alphaCallees));
+    const betaCallees = graph.callersOfBinding("betapkg/R/beta.R", "betaOnly").map((c) => c.calleeText);
+    assert.deepEqual(betaCallees, ["betapkg::betaOnly"], `library(alphapkg) and alphapkg:: must not attribute to betapkg: ${JSON.stringify(betaCallees)}`);
+  });
+
+  test("r: nested DESCRIPTION shadows outer package; duplicate package names abstain", async () => {
+    const graph = await build({
+      DESCRIPTION: lines(`Package: rootpkg`),
+      "R/root.R": lines(`rootFn <- function() { 1 }`),
+      "sub/DESCRIPTION": lines(`Package: subpkg`),
+      "sub/R/sub.R": lines(`subFn <- function() { 2 }`),
+      "x/DESCRIPTION": lines(`Package: dup`),
+      "x/R/x.R": lines(`dupFn <- function() { 3 }`),
+      "y/DESCRIPTION": lines(`Package: dup`),
+      "caller-root.R": lines(`library(rootpkg)`, `a <- subFn()`, `b <- rootFn()`),
+      "caller-sub.R": lines(`library(subpkg)`, `c <- subFn()`),
+      "caller-dup.R": lines(`library(dup)`, `d <- dupFn()`, `e <- dup::dupFn()`),
+    });
+    const subCallers = graph.callersOfBinding("sub/R/sub.R", "subFn");
+    assert.deepEqual(subCallers.map((c) => c.file), ["caller-sub.R"], `only library(subpkg) binds subFn; library(rootpkg) must not: ${JSON.stringify(subCallers)}`);
+    const rootCallers = graph.callersOfBinding("R/root.R", "rootFn");
+    assert.deepEqual(rootCallers.map((c) => c.file), ["caller-root.R"], JSON.stringify(rootCallers));
+    assert.deepEqual(graph.callersOfBinding("x/R/x.R", "dupFn"), [], "ambiguous duplicate package name must abstain");
+  });
+
   test("vbnet: same-file instance member call in assignment resolves to the unique method", async () => {
     const graph = await build({
       "Module1.vb": lines(
