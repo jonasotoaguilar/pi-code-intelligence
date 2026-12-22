@@ -53,7 +53,7 @@
  * backend/grammar set changes.
  */
 
-import { watch, type FSWatcher } from "node:fs";
+import { existsSync, readdirSync, watch, type FSWatcher } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -263,9 +263,22 @@ function isAllowedHiddenSegment(segment: string): boolean {
 }
 
 function isHiddenStorePath(storePath: string): boolean {
-  return storePath
-    .split(sep)
-    .some((segment) => segment.startsWith(".") && segment !== "." && segment !== ".." && !isAllowedHiddenSegment(segment));
+  const parts = storePath.split(sep);
+  const canonical = storePath.endsWith(`${sep}pi-code-intelligence${sep}cie-index.db`);
+  for (let i = 0; i < parts.length; i++) {
+    const segment = parts[i] ?? "";
+    if (!segment.startsWith(".") || segment === "." || segment === ".." || isAllowedHiddenSegment(segment)) continue;
+    if (!canonical) return true;
+    const dir = parts.slice(0, i + 1).join(sep) || sep;
+    if (existsSync(dir)) {
+      try {
+        if (readdirSync(dir).length > 0) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isValidManifestKey(key: string): boolean {

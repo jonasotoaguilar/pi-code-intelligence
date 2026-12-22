@@ -76,6 +76,24 @@ describe("legacy cache directories (generic hidden-dir rules)", () => {
     }
   });
 
+  test("CIE starts under fresh hidden XDG and explicit store roots", async () => {
+    const tree = makeTempTree("pi-cie-hidden-explicit-");
+    try {
+      const xdgStore = defaultCieIndexStorePath({ XDG_CACHE_HOME: join(tree.root, ".xdg") });
+      const xdgManager = createCieIndexManager({ storePath: xdgStore });
+      assert.deepEqual(await xdgManager.start(), { status: "ready" });
+      await xdgManager.close();
+      const explicitStore = defaultCieIndexStorePath({
+        PI_CIE_INDEX_STORE: join(tree.root, ".company-state", "pi-code-intelligence", "cie-index.db"),
+      });
+      const explicitManager = createCieIndexManager({ storePath: explicitStore });
+      assert.deepEqual(await explicitManager.start(), { status: "ready" });
+      await explicitManager.close();
+    } finally {
+      tree.cleanup();
+    }
+  });
+
   test("canonical CIE layout does not write into a retired index directory", async () => {
     const tree = makeTempTree("pi-cie-retired-index-");
     tree.write(".codegraph/keep.txt", "existing retired index\n");
