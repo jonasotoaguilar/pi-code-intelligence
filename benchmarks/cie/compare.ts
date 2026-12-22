@@ -980,7 +980,7 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldCallers: ["test/utils_tests.erl"], goldImporters: [], goldTests: ["test/utils_tests.erl"],
     excludePrefixes: ["ignored_dir/"],
     excludeFiles: ["src/diagnostics_sample.erl", "include/types.hrl"],
-    limitNote: "CIE erlang remote-call resolution (utils:capitalize) matches the owning module by -module name; definitions are exact per clause. Test-importer recall stays 0 because queryTests derives tests from importer edges and eunit files have no import edge (the test file is a gold caller at recall 1.00)",
+    limitNote: "CIE erlang remote-call resolution (utils:capitalize) matches the owning module by -module name; definitions are exact per clause. Eunit test files exercise the module via remote calls with no import edge, so queryTests surfaces them as verified test-classified callers (importer sections stay empty, never fabricated)",
   },
   {
     id: "gold-multilang-terraform", language: "terraform", serenaLanguage: "terraform", subpath: "",

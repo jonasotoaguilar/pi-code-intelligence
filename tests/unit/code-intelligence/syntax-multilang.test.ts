@@ -1319,6 +1319,18 @@ describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
     assert.ok(callByCallee(facts, "local_fun"));
   });
 
+  test("wasm luau: bare and assignment require statements emit require facts; script chains keep their dotted specifier", async () => {
+    const bare = await lex("a.luau", `require("./side")\n`);
+    assert.ok(bare.statements.some((s) => s.kind === "require" && s.specifier === "./side"), JSON.stringify(bare.statements));
+    const assigned = await lex("a.luau", `local m = nil\nm = require("./module")\n`);
+    assert.ok(assigned.statements.some((s) => s.kind === "require" && s.specifier === "./module" && s.bindings.some((b) => b.localName === "m")), JSON.stringify(assigned.statements));
+    const scriptChain = await lex("a.luau", `local m = require(script.Parent.Module)\n`);
+    assert.ok(scriptChain.statements.some((s) => s.kind === "require" && s.specifier === "script.Parent.Module"), JSON.stringify(scriptChain.statements));
+    const dynamic = await lex("a.luau", `local m = require(someVar)\n`);
+    const dynStmt = dynamic.statements.find((s) => s.kind === "require");
+    assert.ok(dynStmt !== undefined && dynStmt.specifier === null && dynStmt.partial, JSON.stringify(dynamic.statements));
+  });
+
   test("wasm terraform: var traversal emits a reference call fact", async () => {
     const source = `resource "x" "y" {\n  region = var.aws_region\n}\n`;
     const facts = await lex("main.tf", source);

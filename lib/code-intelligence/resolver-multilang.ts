@@ -178,6 +178,9 @@ export function isMultilangTestPath(path: string): boolean {
   if (/^test_.*\.(sh|bash)$/.test(basename) || /_test\.(sh|bash)$/.test(basename)) return true;
   if (/^(test_|.*_test)\.(c|cc|cpp|cxx|h|hpp|hxx)$/.test(basename)) return true;
   if (/Test(s)?\.php$/.test(basename) || /^test_.*\.php$/i.test(basename)) return true;
+  // Erlang eunit: `*_tests.erl` / `*_test.erl` / `test_*.erl` (the `test/`
+  // directory heuristic above covers the common layout; these cover the rest).
+  if (/_tests?\.erl$/.test(basename) || /^test_.*\.erl$/.test(basename)) return true;
   return false;
 }
 
@@ -420,6 +423,11 @@ function normalizeStatements(facts: MultilangSyntaxFileFacts): NormStmt[] {
         if (m) specifier = (m[1] as string).replace(/;$/, "");
       }
       for (const b of bindings) b.category = "side-effect";
+    } else if (lang === "luau") {
+      // Luau `local M = require(...)` binds the whole module table returned
+      // by the required chunk (same semantics as Lua require): category
+      // "module", so the require site imports every exported member.
+      for (const b of bindings) b.category = stmt.kind === "require" && b.localName !== null ? "module" : "side-effect";
     } else if (lang === "vue" || lang === "svelte" || lang === "astro" || lang === "arkts" || lang === "razor" || (lang !== null && MULTILANG_WASM_GRAMMARS.has(lang))) {
       for (const b of bindings) b.category = b.localName !== null ? "named" : "side-effect";
     } else if (lang === "php") {
@@ -571,6 +579,25 @@ export function createMultilangResolverGraph(
   };
   const suffixFiles = (suffix: string): string[] =>
     sortedKept.filter((p) => p === suffix || p.endsWith(`/${suffix}`));
+
+  // Luau `.luaurc` aliases (`require("@Packages/Foo")`): alias name -> workspace prefix.
+  const luauAliases = new Map<string, string>();
+  for (const path of sortedKept) {
+    if (basenamePosix(path) !== ".luaurc") continue;
+    try {
+      const parsed = JSON.parse(contentByPath.get(path) as string) as { aliases?: Record<string, unknown> };
+      const aliases = parsed?.aliases;
+      if (aliases !== null && typeof aliases === "object") {
+        for (const [name, target] of Object.entries(aliases)) {
+          if (typeof target !== "string" || target === "") continue;
+          const clean = target.replace(/\/+$/, "").replace(/^\.\//, "");
+          const dir = dirnamePosix(path);
+          const prefix = dir === "" ? clean : joinPosix(dir, clean) ?? clean;
+          if (!luauAliases.has(name)) luauAliases.set(name, prefix);
+        }
+      }
+    } catch { /* malformed .luaurc: @aliases stay undefined and unresolved */ }
+  }
 
   // Python module index: every dotted suffix -> files providing it.
   const pythonSuffixMap = new Map<string, string[]>();
@@ -1167,6 +1194,92 @@ export function createMultilangResolverGraph(
     return unresolvedRes(specifier, fromFile, "module-not-found", [`no lua module file matches require "${specifier}" in the snapshot`], "package");
   }
 
+  function resolveLuau(fromFile: string | null, specifier: string): ModuleResolution {
+    const stemsFor = (base: string): string[] => [base.endsWith(".luau") ? base : `${base}.luau`, `${base}/init.luau`];
+    const probeTier = (tier: readonly string[]): ModuleResolution | null => {
+      const hit = firstExisting(tier);
+      return hit.status === "resolved" && hit.targetFile !== undefined ? resolvedRes(specifier, fromFile, hit.targetFile, "package", hit.candidates) : null;
+    };
+    const uniqueSuffix = (converted: string): ModuleResolution | null => {
+      const stems = stemsFor(converted);
+      const all = [...new Set([...suffixFiles(stems[0] as string), ...suffixFiles(stems[1] as string)])].sort();
+      if (all.length === 1) return resolvedRes(specifier, fromFile, all[0] as string, "package", all);
+      if (all.length > 1) return ambiguousRes(specifier, fromFile, all, "package");
+      return null;
+    };
+    // `@Alias/...` (.luaurc aliases) and `@self/...` (importer directory).
+    if (specifier.startsWith("@")) {
+      const m = /^@([^/]+)(?:\/(.*))?$/.exec(specifier);
+      const alias = m?.[1] ?? "";
+      const rest = m?.[2] ?? "";
+      let prefix: string | null = null;
+      if (alias === "self") prefix = fromFile !== null ? dirnamePosix(fromFile) : null;
+      else if (luauAliases.has(alias)) prefix = luauAliases.get(alias) as string;
+      if (prefix === null) {
+        return unresolvedRes(specifier, fromFile, "missing-file", [`luau alias "@${alias}" is not defined by any .luaurc in the snapshot`], "package");
+      }
+      const base = rest === "" ? prefix : prefix === "" ? rest : `${prefix}/${rest}`;
+      const hit = probeTier(stemsFor(base));
+      if (hit !== null) return hit;
+      return unresolvedRes(specifier, fromFile, "missing-file", [`luau alias "@${alias}" maps to "${prefix}" but no module file matches "${specifier}"`], "package");
+    }
+    // Static instance-path requires: `script.Parent.Module`, `game.Services.X`.
+    const chain = /^(script|game|workspace)((?:\.[A-Za-z_][A-Za-z0-9_]*)+)$/.exec(specifier);
+    if (chain !== null) {
+      const head = chain[1] as string;
+      const segs = (chain[2] as string).slice(1).split(".");
+      if (head === "script") {
+        let ups = 0;
+        while (segs[ups] === "Parent") ups += 1;
+        const rest = segs.slice(ups).join("/");
+        if (fromFile !== null && rest !== "") {
+          const base = joinPosix(dirnamePosix(fromFile), `${"../".repeat(ups)}${rest}`);
+          if (base !== null) {
+            const hit = probeTier(stemsFor(base));
+            if (hit !== null) return hit;
+          }
+        }
+        const suffix = rest === "" ? null : uniqueSuffix(rest);
+        if (suffix !== null) return suffix;
+        return unresolvedRes(specifier, fromFile, "missing-file", [`no luau file in the snapshot matches instance path "${specifier}"`], "package");
+      }
+      const rest = segs.join("/");
+      const hit = probeTier(stemsFor(rest));
+      if (hit !== null) return hit;
+      const suffix = uniqueSuffix(rest);
+      if (suffix !== null) return suffix;
+      return unresolvedRes(specifier, fromFile, "missing-file", [`no luau file in the snapshot matches instance path "${specifier}"`], "package");
+    }
+    // Relative string requires: `require("./module")`, `require("../shared/util")`.
+    if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+      if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative luau requires need an importing file");
+      const joined = joinPosix(dirnamePosix(fromFile), specifier);
+      if (joined === null || joined === "") return invalidRes(specifier, fromFile, "outside-workspace", "relative luau require escapes the workspace root");
+      const hit = probeTier(stemsFor(joined));
+      if (hit !== null) return { ...hit, via: "relative" };
+      return unresolvedRes(specifier, fromFile, "missing-file", [`no luau file in the snapshot matches "${joined}"`], "relative");
+    }
+    // Dotted module paths (`require("src.Helper")`) and plain paths/names:
+    // importer-relative, then workspace-root, then a unique suffix — never guessed.
+    const converted = specifier.includes("/") || specifier.endsWith(".luau") ? specifier : specifier.replace(/\./g, "/");
+    const tiers: string[][] = [];
+    if (fromFile !== null) {
+      const dir = dirnamePosix(fromFile);
+      tiers.push(stemsFor(dir === "" ? converted : `${dir}/${converted}`));
+    }
+    tiers.push(stemsFor(converted));
+    for (const tier of tiers) {
+      const hit = probeTier(tier);
+      if (hit !== null) return hit;
+    }
+    const suffix = uniqueSuffix(converted);
+    if (suffix !== null) return suffix;
+    if (!specifier.includes("/") && !specifier.includes(".")) {
+      return externalRes(specifier, fromFile, "external-module", `luau bare require "${specifier}" has no matching module file in the supplied snapshot`);
+    }
+    return unresolvedRes(specifier, fromFile, "missing-file", [`no luau file in the snapshot matches require "${specifier}"`], "package");
+  }
+
   function resolveBash(fromFile: string | null, specifier: string): ModuleResolution {
     if (/[$`]/.test(specifier)) {
       return unresolvedRes(specifier, fromFile, "dynamic-source", ["dynamic bash source paths (variables/substitution) are not resolved"], "relative");
@@ -1406,6 +1519,7 @@ export function createMultilangResolverGraph(
       case "csharp": return resolveCSharp(fromFile, specifier);
       case "ruby": return resolveRuby(fromFile, specifier, opts);
       case "lua": return resolveLua(fromFile, specifier);
+      case "luau": return resolveLuau(fromFile, specifier);
       case "bash": return resolveBash(fromFile, specifier);
       case "php": return resolvePhp(fromFile, specifier, opts);
       case "vue": case "svelte": case "astro": case "arkts": case "razor": return resolveSfc(fromFile, specifier);
@@ -2048,7 +2162,7 @@ export function createMultilangResolverGraph(
       if (resolution.status !== "resolved" || resolution.targetFile === undefined) {
         return unresolvedTrace(resolution.reason ?? "module-unresolved", [...resolution.limits], [step]);
       }
-      const originName = g.lang === "lua"
+      const originName = g.lang === "lua" || g.lang === "luau"
         ? stemOf(resolution.targetFile) === "init" ? basenamePosix(dirnamePosix(resolution.targetFile)) : stemOf(resolution.targetFile)
         : (binding.sourceName ?? "").split(".").pop() ?? binding.localName;
       return {
@@ -2124,7 +2238,7 @@ export function createMultilangResolverGraph(
       declRecs = declRecs.filter((r) => r.decl.kind !== "module");
     }
     const distinctImports = new Set(importEntries.map((e) => `${e.stmt.specifier ?? ""}#${e.binding.sourceName}#${e.binding.path ?? ""}`));
-    if (distinctImports.size > 1 || (importEntries.length === 1 && declRecs.length > 0 && g.lang !== "lua")) {
+    if (distinctImports.size > 1 || (importEntries.length === 1 && declRecs.length > 0 && g.lang !== "lua" && g.lang !== "luau")) {
       return {
         status: "ambiguous", reason: "duplicate-local-binding", chain: [],
         limits: [`local name "${localName}" is bound more than once in ${file}; refusing to guess`],
@@ -2393,7 +2507,7 @@ export function createMultilangResolverGraph(
         // require site as a direct importer — this is what lets queryTests
         // surface `tests/test_calculator.lua`. Guarded by targetExportsName
         // so a missing member never gains module importers.
-        if (category === "module" && graphs.get(site.file)?.lang === "lua" && site.stmt.kind === "require" && targetExportsName) {
+        if (category === "module" && (graphs.get(site.file)?.lang === "lua" || graphs.get(site.file)?.lang === "luau") && site.stmt.kind === "require" && targetExportsName) {
           direct.push(entryFor("direct", [step], "resolved-config"));
           continue;
         }

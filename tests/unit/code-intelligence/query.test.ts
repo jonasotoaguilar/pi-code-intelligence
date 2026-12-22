@@ -763,6 +763,36 @@ describe("purity: determinism, no input mutation, graph-only workspace, frozen f
     assert.equal(queryCallers(jsWs, { targetFile: "a.ts", exportedName: "f" }).items[0]?.file, "b.ts");
   });
 
+  test("erlang: queryTests surfaces eunit callers with no import edge, without fabricating an importer", async () => {
+    const loaded = await loadDefaultMultilangBackend();
+    assert.ok(loaded, "optional @ast-grep/napi backend expected");
+    const { ensureWasmGrammar } = await import("../../../lib/code-intelligence/syntax-multilang.ts");
+    await ensureWasmGrammar("erlang");
+    const files: Record<string, string> = {
+      "src/utils.erl": "-module(utils).\n-export([capitalize/1]).\ncapitalize([]) -> [];\ncapitalize([H|T]) -> [H|T].\n",
+      "test/utils_tests.erl": "-module(utils_tests).\n-include_lib(\"eunit/include/eunit.hrl\").\ncapitalize_test() -> ?assertEqual(\"Hello\", utils:capitalize(\"hello\")).\n",
+      "src/other.erl": "-module(other).\nrun() -> utils:capitalize(\"x\").\n",
+    };
+    const multilangFacts = [];
+    for (const [path, content] of Object.entries(files)) {
+      const grammar = multilangGrammarForPath(path);
+      assert.ok(grammar);
+      multilangFacts.push(extractMultilangSyntaxFactsFromSource(content, { path, backend: loaded }));
+    }
+    const ws = await buildQueryWorkspace(new Map(Object.entries(files)), {
+      backend: (await sharedBackend()) as never,
+      multilangFacts,
+    });
+    const tests = queryTests(ws, { targetFile: "src/utils.erl", exportedName: "capitalize" });
+    assert.deepEqual([...tests.direct.items, ...tests.viaReexport.items].map((i) => i.file), ["test/utils_tests.erl"], JSON.stringify(tests));
+    assert.ok(tests.direct.items[0]?.calls.some((c) => c.calleeText === "utils:capitalize"), JSON.stringify(tests.direct.items[0]));
+    // No import edge exists in Erlang remote calls: importers stay empty (never fabricated).
+    const importers = queryImporters(ws, { targetFile: "src/utils.erl", exportedName: "capitalize" });
+    assert.equal(importers.direct.total + importers.viaReexport.total, 0, JSON.stringify(importers));
+    // A non-test caller never appears as a test candidate.
+    assert.ok(!tests.direct.items.some((i) => i.file === "src/other.erl"));
+  });
+
   test("isTestPath classifies .test./.spec./__tests__ only", () => {
     assert.equal(isTestPath("test/show.test.ts"), true);
     assert.equal(isTestPath("src/foo.spec.tsx"), true);

@@ -465,6 +465,8 @@ interface Walker {
   truncated: boolean;
   missingNoted: boolean;
   readonly maxFacts: number;
+  /** Luau require call start offsets already emitted as statements (assignment forms own them). */
+  readonly handledRequires: Set<number>;
 }
 
 function utf16ByByteIndex(source: string): Uint32Array {
@@ -1319,6 +1321,31 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
       break;
     }
     case "luau": {
+      // Luau require specifier: a string literal, or a static instance path
+      // (`script.Parent.Module`, `game.Services.X`) spelled as a dotted chain.
+      // Plain variables/calls stay partial (dynamic) instead of guessed.
+      const luauRequireSpec = (callNode: WasmNodeLike): string | null => {
+        const args = field(callNode, "arguments");
+        if (args === null) return null;
+        const argKids = kids(args);
+        const strKid = argKids.find((k) => k.type === "string");
+        if (strKid !== undefined) return stringValue(strKid);
+        const first = argKids[0];
+        if (first === undefined) return null;
+        const text = dottedText(first);
+        return text !== null && /^(script|game|workspace)(\.[A-Za-z_][A-Za-z0-9_]*)+$/.test(text) ? text : null;
+      };
+      const pushLuauRequire = (callNode: WasmNodeLike, names: readonly string[]): void => {
+        if (w.handledRequires.has(callNode.startIndex)) return;
+        w.handledRequires.add(callNode.startIndex);
+        const spec = luauRequireSpec(callNode);
+        pushStmt({
+          kind: "require", specifier: spec,
+          bindings: names.map((nm) => binding(nm, nm, "named")),
+          declaredNames: [], isNamespace: false, isSideEffect: names.length === 0,
+          partial: spec === null, targetKind: "module",
+        });
+      };
       if (type === "variable_declaration") {
         const assign = kids(node).find((k) => k.type === "assignment_statement") ?? node;
         const varList = kids(assign).find((k) => k.type === "variable_list");
@@ -1333,15 +1360,30 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         if (valueList !== undefined) {
           for (const kid of kids(valueList)) {
             if (kid.type === "function_call" && idText(field(kid, "name")) === "require") {
-              const args = field(kid, "arguments");
-              const strKid = args !== null ? kids(args).find((k) => k.type === "string") : undefined;
-              const spec = strKid !== undefined ? stringValue(strKid) : null;
-              pushStmt({
-                kind: "require", specifier: spec,
-                bindings: names.map((nm) => binding(nm, nm, "named")),
-                declaredNames: [], isNamespace: false, isSideEffect: names.length === 0,
-                partial: spec === null, targetKind: "module",
-              });
+              pushLuauRequire(kid, names);
+            }
+          }
+        }
+        visitKids(ctx);
+        return;
+      }
+      if (type === "assignment_statement") {
+        // `m = require(...)` (non-local assignment): same require fact, with
+        // the assigned names as bindings. Inside a variable_declaration the
+        // require was already handled above (handledRequires) and is skipped.
+        const varList = kids(node).find((k) => k.type === "variable_list");
+        const valueList = kids(node).find((k) => k.type === "expression_list");
+        if (valueList !== undefined) {
+          const names: string[] = [];
+          if (varList !== undefined) {
+            for (const kid of kids(varList)) {
+              const nm = idText(kid);
+              if (nm !== null) names.push(nm);
+            }
+          }
+          for (const kid of kids(valueList)) {
+            if (kid.type === "function_call" && idText(field(kid, "name")) === "require") {
+              pushLuauRequire(kid, names);
             }
           }
         }
@@ -1361,7 +1403,11 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         return;
       }
       if (type === "function_call") {
-        pushCall(dottedText(field(node, "name") ?? kids(node)[0] ?? null));
+        const callee = dottedText(field(node, "name") ?? kids(node)[0] ?? null);
+        pushCall(callee);
+        // Bare/statement require (`require("./side")`, `return require(...)`):
+        // a side-effect require fact unless an assignment form already owned it.
+        if (callee === "require") pushLuauRequire(node, []);
         visitKids(ctx);
         return;
       }
@@ -1730,7 +1776,7 @@ export function extractWasmSyntaxFacts(
   const walker: Walker = {
     grammar, source, utf16ByByte: utf16ByByteIndex(source),
     statements: [], declarations: [], calls: [], errors: [], limitReasons: [],
-    truncated: false, missingNoted: false, maxFacts,
+    truncated: false, missingNoted: false, maxFacts, handledRequires: new Set(),
   };
   try {
     visit(walker, tree.rootNode, { enclosingName: null, enclosingKind: null, visibility: null }, false, null);

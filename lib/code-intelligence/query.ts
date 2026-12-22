@@ -1158,6 +1158,45 @@ export function queryTests(
   const { limit, offset } = sanitizeLimitOffset(input, notes);
   const { direct, viaReexport, parts, typeOnly } = collectImporterSections(ws, { ...input, testsOnlyEffective: true });
   const includeTypeOnly = typeOnly !== "exclude";
+  // Test candidates are not only importers: languages whose calls carry no
+  // import edge (Erlang remote `mod:fun(...)` calls from eunit files, Go
+  // same-package tests) exercise a binding from a test file that never
+  // imports it. A verified caller in a test-classified file is an honest
+  // test candidate for the binding; union those files here only (importer
+  // sections above stay edge-derived and are never fabricated).
+  let directAll = direct;
+  let viaReexportAll = viaReexport;
+  if (parts.normalizedTarget !== null && input.exportedName !== undefined) {
+    const known = new Set([...direct, ...viaReexport].map((e) => e.file));
+    const callerDirect: ImporterEvidence[] = [];
+    const callerVia: ImporterEvidence[] = [];
+    for (const caller of parts.graph.callersOfBinding(parts.normalizedTarget, input.exportedName, { includeTypeOnly })) {
+      if (known.has(caller.file)) continue;
+      if (!parts.scope.matches(caller.file)) continue;
+      if (!isAnyTestPath(ws, caller.file)) continue;
+      const callerIsTypeOnly = caller.chain.some((s) => s.isTypeOnly);
+      if (typeOnly === "only" && !callerIsTypeOnly) continue;
+      known.add(caller.file);
+      const entry: ImporterEvidence = {
+        file: caller.file,
+        localName: caller.localName,
+        sourceName: input.exportedName,
+        specifier: caller.specifier,
+        via: caller.via,
+        isTypeOnly: callerIsTypeOnly,
+        isTest: true,
+        resolutionTargetFile: parts.normalizedTarget,
+        confidence: caller.confidence,
+        provenance: "resolved-config",
+        chain: typedChain(caller.chain),
+      };
+      (caller.via === "re-export" ? callerVia : callerDirect).push(entry);
+    }
+    if (callerDirect.length > 0 || callerVia.length > 0) {
+      directAll = sortImporters([...direct, ...callerDirect]);
+      viaReexportAll = sortImporters([...viaReexport, ...callerVia]);
+    }
+  }
   const attachCalls = (entries: ImporterEvidence[]): TestEvidence[] =>
     entries.map((entry) => {
       let calls: CallerCallEvidence[] = [];
@@ -1186,8 +1225,8 @@ export function queryTests(
     { ws, scopedFiles: parts.scopedFiles, scope: parts.scope, needsFacts: false, forceUnknown: parts.forceUnknown, extraPartial: parts.extraPartial, notes: [...parts.notes, ...notes], graph: parts.graph },
   );
   return {
-    direct: pageOf(attachCalls(direct), limit, offset),
-    viaReexport: pageOf(attachCalls(viaReexport), limit, offset),
+    direct: pageOf(attachCalls(directAll), limit, offset),
+    viaReexport: pageOf(attachCalls(viaReexportAll), limit, offset),
     coverage: meta.coverage,
     unresolved: meta.unresolved,
     unresolvedTotal: meta.unresolvedTotal,

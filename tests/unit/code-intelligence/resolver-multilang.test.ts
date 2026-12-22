@@ -1086,6 +1086,61 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "Main.m"), JSON.stringify(imps));
   });
 
+  test("luau: relative require binds the whole module; the require site is a direct importer of its members", async () => {
+    const graph = await build({
+      "src/module.luau": lines(`local function process(data: { name: string }): string`, `  return data.name`, `end`, `return { process = process }`),
+      "src/init.luau": lines(`local module = require("./module")`, `local function main()`, `  return module.process({ name = "x" })`, `end`),
+    });
+    assert.equal(graph.resolveModule("src/init.luau", "./module").targetFile, "src/module.luau");
+    assert.equal(graph.resolveModule("src/init.luau", "./module.luau").targetFile, "src/module.luau");
+    const imps = graph.importersOfBinding("src/module.luau", "process");
+    assert.ok(imps.direct.some((i) => i.importerFile === "src/init.luau"), JSON.stringify(imps));
+    const callers = graph.callersOfBinding("src/module.luau", "process");
+    assert.ok(callers.some((c) => c.file === "src/init.luau"), JSON.stringify(callers));
+    assert.equal(graph.unresolved.some((u) => u.file === "src/init.luau" && u.reason === "export-not-found"), false, JSON.stringify(graph.unresolved));
+  });
+
+  test("luau: dotted, script-relative and @alias requires resolve uniquely; unknown/ambiguous stay unresolved", async () => {
+    const graph = await build({
+      ".luaurc": lines(`{ "aliases": { "Packages": "Packages/" } }`),
+      "Packages/Foo.luau": lines(`local function foo() return 1 end`, `return { foo = foo }`),
+      "src/Helper.luau": lines(`local function help() return 2 end`, `return { help = help }`),
+      "src/Module.luau": lines(`local function run() return 3 end`, `return { run = run }`),
+      "src/main.luau": lines(
+        `local a = require("src.Helper")`,
+        `local b = require(script.Module)`,
+        `local c = require("@Packages/Foo")`,
+        `local d = require("./missing")`,
+        `local e = require(someVar)`,
+      ),
+    });
+    assert.equal(graph.resolveModule("src/main.luau", "src.Helper").targetFile, "src/Helper.luau", JSON.stringify(graph.resolveModule("src/main.luau", "src.Helper")));
+    assert.equal(graph.resolveModule("src/main.luau", "script.Module").targetFile, "src/Module.luau", JSON.stringify(graph.resolveModule("src/main.luau", "script.Module")));
+    assert.equal(graph.resolveModule("src/main.luau", "@Packages/Foo").targetFile, "Packages/Foo.luau", JSON.stringify(graph.resolveModule("src/main.luau", "@Packages/Foo")));
+    assert.notEqual(graph.resolveModule("src/main.luau", "./missing").status, "resolved");
+    assert.notEqual(graph.resolveModule("src/main.luau", "@Nope/Foo").status, "resolved");
+    const imps = graph.importersOfBinding("Packages/Foo.luau", "foo");
+    assert.ok(imps.direct.some((i) => i.importerFile === "src/main.luau"), JSON.stringify(imps));
+  });
+
+  test("luau: ambiguous dotted suffix is refused, never guessed", async () => {
+    const graph = await build({
+      "a/Helper.luau": lines(`local function help() return 1 end`, `return { help = help }`),
+      "b/Helper.luau": lines(`local function help() return 2 end`, `return { help = help }`),
+      "src/main.luau": lines(`local m = require("Helper")`),
+    });
+    const res = graph.resolveModule("src/main.luau", "Helper");
+    assert.notEqual(res.status, "resolved", JSON.stringify(res));
+  });
+
+  test("erlang: eunit test path classification covers *_tests.erl outside a test dir", () => {
+    assert.equal(isMultilangTestPath("src/utils_tests.erl"), true);
+    assert.equal(isMultilangTestPath("src/utils_test.erl"), true);
+    assert.equal(isMultilangTestPath("test/utils_tests.erl"), true);
+    assert.equal(isMultilangTestPath("src/utils.erl"), false);
+    assert.equal(isMultilangTestPath("src/contest.erl"), false);
+  });
+
   test("pascal: unit `uses Helper` in another directory counts as a direct importer of a unit function", async () => {
     const graph = await build({
       "lib/helper.pas": lines(`unit Helper;`, `interface`, `function GetHelperMessage(): String;`, `implementation`, `function GetHelperMessage(): String;`, `begin`, `  Result := 'hi';`, `end;`, `end.`),
