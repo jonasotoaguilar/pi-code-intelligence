@@ -944,8 +944,8 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     targetFile: "R/utils.R", exportedName: "create_data_frame",
     definitions: [{ file: "R/utils.R", line: 37, name: "create_data_frame" }],
     goldCallers: ["examples/analysis.R"], goldImporters: [], goldTests: [],
-    includeFiles: ["R/utils.R", "R/models.R", "examples/analysis.R"],
-    limitNote: "the fixture script calls package functions with no source() edge; CIE resolves the unique snapshot function after library() as an honest textual candidate; definitions are exact WASM facts",
+    includeFiles: ["DESCRIPTION", "R/utils.R", "R/models.R", "examples/analysis.R"],
+    limitNote: "the fixture script has no source() edge; CIE binds the unique snapshot function only because the file loads the DESCRIPTION-declared workspace package (library(testpackage)) as an honest textual candidate — a library() of any other package would not bind; definitions are exact WASM facts",
   },
   {
     id: "gold-multilang-solidity", language: "solidity", serenaLanguage: "solidity", subpath: "",

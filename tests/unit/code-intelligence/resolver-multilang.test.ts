@@ -1009,13 +1009,88 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.equal(shadowed.callersOfBinding("lib/helper.dart", "subtract").some((c) => c.file === "lib/main.dart"), false, JSON.stringify(shadowed.callersOfBinding("lib/helper.dart", "subtract")));
   });
 
-  test("r: package function called unqualified after library() resolves via the unique snapshot decl", async () => {
+  test("r: package function called unqualified after library(workspacePackage) resolves via the unique snapshot decl", async () => {
     const graph = await build({
+      DESCRIPTION: lines(`Package: testpackage`, `Version: 0.1.0`),
       "R/utils.R": lines(`create_data_frame <- function(n = 100) {`, `  data.frame(id = 1:n)`, `}`),
       "examples/analysis.R": lines(`library(testpackage)`, `sample_data <- create_data_frame(n = 50)`),
     });
     const callers = graph.callersOfBinding("R/utils.R", "create_data_frame");
     assert.ok(callers.some((c) => c.file === "examples/analysis.R"), JSON.stringify(callers));
+  });
+
+  test("r: quoted/require workspace-package loads bind; character.only=TRUE variable arg does not", async () => {
+    const graph = await build({
+      DESCRIPTION: lines(`Package: testpackage`),
+      "R/utils.R": lines(`create_data_frame <- function(n = 100) { n }`),
+      "a.R": lines(`library("testpackage", character.only = TRUE)`, `x <- create_data_frame(1)`),
+      "b.R": lines(`require('testpackage')`, `y <- create_data_frame(2)`),
+      "c.R": lines(`library(pkg_var, character.only = TRUE)`, `z <- create_data_frame(3)`),
+      "d.R": lines(`library(testpackage, character.only = FALSE)`, `w <- create_data_frame(4)`),
+    });
+    const files = graph.callersOfBinding("R/utils.R", "create_data_frame").map((c) => c.file);
+    assert.ok(files.includes("a.R"), JSON.stringify(files));
+    assert.ok(files.includes("b.R"), JSON.stringify(files));
+    assert.ok(files.includes("d.R"), JSON.stringify(files));
+    assert.ok(!files.includes("c.R"), `character.only=TRUE unquoted arg is a variable, not a package name: ${JSON.stringify(files)}`);
+  });
+
+  test("r: library(stats) decoy (unqualified and stats:: qualified) never binds to workspace median", async () => {
+    const graph = await build({
+      DESCRIPTION: lines(`Package: testpackage`),
+      "R/utils.R": lines(`median <- function(x) { 1 }`),
+      "decoy-unqualified.R": lines(`library(stats)`, `m <- median(c(1, 2))`),
+      "decoy-qualified.R": lines(`library(stats)`, `k <- stats::median(c(1, 2))`),
+    });
+    const callers = graph.callersOfBinding("R/utils.R", "median");
+    assert.deepEqual(callers, [], JSON.stringify(callers));
+  });
+
+  test("r: no DESCRIPTION / non-matching DESCRIPTION means no package-function binding", async () => {
+    const noDesc = await build({
+      "R/utils.R": lines(`create_data_frame <- function(n = 100) { n }`),
+      "examples/analysis.R": lines(`library(testpackage)`, `sample_data <- create_data_frame(n = 50)`),
+    });
+    assert.deepEqual(noDesc.callersOfBinding("R/utils.R", "create_data_frame"), []);
+    const wrongDesc = await build({
+      DESCRIPTION: lines(`Package: otherpkg`),
+      "R/utils.R": lines(`median <- function(x) { 1 }`),
+      "decoy.R": lines(`library(stats)`, `m <- median(c(1, 2))`),
+    });
+    assert.deepEqual(wrongDesc.callersOfBinding("R/utils.R", "median"), []);
+  });
+
+  test("r: source() edge to the target binds without any library() load", async () => {
+    const graph = await build({
+      "R/utils.R": lines(`create_data_frame <- function(n = 100) { n }`),
+      "script.R": lines(`source("R/utils.R")`, `x <- create_data_frame(1)`),
+    });
+    const callers = graph.callersOfBinding("R/utils.R", "create_data_frame");
+    assert.ok(callers.some((c) => c.file === "script.R"), JSON.stringify(callers));
+  });
+
+  test("r: workspace-package qualified call binds; query coverage stays honest for the stats decoy", async () => {
+    const loaded = await backend();
+    await ensureWasmGrammar("r");
+    const map: Record<string, string> = {
+      DESCRIPTION: lines(`Package: testpackage`),
+      "R/utils.R": lines(`create_data_frame <- function(n = 100) { n }`, `median <- function(x) { 1 }`),
+      "qualified.R": lines(`v <- testpackage::create_data_frame(1)`),
+      "decoy.R": lines(`library(stats)`, `m <- stats::median(c(1, 2))`, `u <- median(c(1, 2))`),
+    };
+    const inputs = Object.entries(map).map(([path, content]) => ({ path, content }));
+    const facts: MultilangSyntaxFileFacts[] = [];
+    for (const input of inputs) {
+      const grammar = multilangGrammarForPath(input.path);
+      if (grammar === null) continue;
+      facts.push(extractMultilangSyntaxFactsFromSource(input.content, { path: input.path, backend: loaded }));
+    }
+    const ws = createQueryWorkspace({ snapshot: inputs, multilangFacts: facts });
+    const positive = queryCallers(ws, { targetFile: "R/utils.R", exportedName: "create_data_frame" });
+    assert.ok(positive.items.some((c) => c.file === "qualified.R"), JSON.stringify(positive.items));
+    const decoy = queryCallers(ws, { targetFile: "R/utils.R", exportedName: "median" });
+    assert.deepEqual(decoy.items, [], JSON.stringify(decoy.items));
+    assert.notEqual(decoy.coverage, "complete-within-scope", `stats decoy must not claim complete coverage: ${decoy.coverage}`);
   });
 
   test("vbnet: same-file instance member call in assignment resolves to the unique method", async () => {

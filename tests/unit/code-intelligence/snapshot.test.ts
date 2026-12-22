@@ -325,6 +325,28 @@ describe("loadWorkspaceSnapshot: multi-language grammar files", () => {
     }
   });
 
+  test("loads .luaurc and R DESCRIPTION as resolver configs (include-bypassing, never observed languages)", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write(".luaurc", JSON.stringify({ aliases: { Packages: "src/packages/" } }) + "\n");
+      tree.write("DESCRIPTION", "Package: testpackage\nVersion: 0.1.0\n");
+      tree.write("src/main.luau", "local M = require('@Packages/foo')\n");
+      tree.write("R/utils.R", "create_data_frame <- function(n = 100) { n }\n");
+      const outcome = await loadWorkspaceSnapshot({ root: tree.root, include: ["src/**", "R/**"] });
+      assert.equal(outcome.status, "loaded");
+      assert.ok(outcome.status === "loaded");
+      const snap = outcome.snapshot;
+      assert.deepEqual(snap.entries.map((e) => e.path), [".luaurc", "DESCRIPTION", "R/utils.R", "src/main.luau"]);
+      assert.equal(snap.files.get(".luaurc"), JSON.stringify({ aliases: { Packages: "src/packages/" } }) + "\n");
+      assert.equal(snap.files.get("DESCRIPTION"), "Package: testpackage\nVersion: 0.1.0\n");
+      // Config basenames load as resolver inputs only: the observed languages
+      // come solely from the real .luau/.R sources.
+      assert.deepEqual([...snap.languages].sort(), ["luau", "r"]);
+    } finally {
+      tree.cleanup();
+    }
+  });
+
   test("binary, oversize, and symlinked multilang files are still refused fail-closed", async () => {
     const tree = makeTempTree();
     const outside = makeTempTree();

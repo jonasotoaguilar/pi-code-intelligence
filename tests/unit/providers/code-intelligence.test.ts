@@ -252,6 +252,59 @@ describe("createCodeIntelligenceProvider: relationships and impact", () => {
     }
   });
 
+  test("luau: .luaurc alias from disk resolves @Packages requires end-to-end (no missing-file)", async () => {
+    const tree = makeTempTree();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write(".luaurc", JSON.stringify({ aliases: { Packages: "src/packages/" } }) + "\n");
+      tree.write("src/packages/foo.luau", "local function foo() return 1 end\nreturn { foo = foo }\n");
+      tree.write("src/main.luau", "local M = require(\"@Packages/foo\")\nlocal function main()\n  return M.foo()\nend\n");
+      const ctx = contextFor(tree.root);
+      const outcome = await provider.relationships(ctx, { direction: "callers", symbol: "foo", limit: 50 });
+      const text = JSON.stringify(outcome);
+      assert.ok(!text.includes("missing-file"), text.slice(0, 600));
+      assert.ok("value" in outcome, text.slice(0, 600));
+      const items = (valued(outcome).value as { items: readonly Record<string, unknown>[] }).items;
+      const calls = items.filter((i) => i["kind"] === "relation" && i["relation"] === "calls");
+      assert.ok(
+        calls.some((i) => ((i["refs"] as readonly Record<string, unknown>[])[0]?.["relativePath"]) === "src/main.luau"),
+        JSON.stringify(calls),
+      );
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
+  test("r: DESCRIPTION workspace package binds its callers; library(stats) decoy never becomes a calls relation or ok", async () => {
+    const tree = makeTempTree();
+    const provider = createCodeIntelligenceProvider();
+    try {
+      tree.write("DESCRIPTION", "Package: testpackage\nVersion: 0.1.0\n");
+      tree.write("R/utils.R", "create_data_frame <- function(n = 100) { n }\nmedian <- function(x) { 1 }\n");
+      tree.write("examples/analysis.R", "library(testpackage)\nsample_data <- create_data_frame(n = 50)\n");
+      tree.write("decoy.R", "library(stats)\nm <- median(c(1, 2))\n");
+      const ctx = contextFor(tree.root);
+      const positive = await provider.relationships(ctx, { direction: "callers", symbol: "create_data_frame", limit: 50 });
+      assert.equal(positive.status, "ok", JSON.stringify(positive).slice(0, 600));
+      const posItems = (valued(positive).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.ok(
+        posItems.some((i) => i["kind"] === "relation" && i["relation"] === "calls" && ((i["refs"] as readonly Record<string, unknown>[])[0]?.["relativePath"]) === "examples/analysis.R"),
+        JSON.stringify(posItems),
+      );
+      const decoy = await provider.relationships(ctx, { direction: "callers", symbol: "median", limit: 50 });
+      assert.notEqual(decoy.status, "ok", JSON.stringify(decoy).slice(0, 600));
+      const decoyItems = "value" in decoy ? (valued(decoy).value as { items: readonly Record<string, unknown>[] }).items : [];
+      assert.ok(
+        !decoyItems.some((i) => i["kind"] === "relation" && i["relation"] === "calls" && ((i["refs"] as readonly Record<string, unknown>[])[0]?.["relativePath"]) === "decoy.R"),
+        JSON.stringify(decoyItems),
+      );
+    } finally {
+      tree.cleanup();
+      await provider.close();
+    }
+  });
+
   test("impact is always partial with depth limits honored", async () => {
     const tree = fixture();
     const provider = createCodeIntelligenceProvider();

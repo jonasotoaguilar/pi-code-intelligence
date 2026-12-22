@@ -25,10 +25,12 @@
  * - Included files are the CIE-supported syntax extensions
  *   (JS/TS/TSX/JSX families, see `syntaxGrammarForPath`, plus every extension
  *   `multilangGrammarForPath` maps) plus resolver config files (`package.json`,
- *   `tsconfig.json`, `jsconfig.json`) at any depth outside skipped directories.
+ *   `tsconfig.json`, `jsconfig.json`, Luau `.luaurc`, R `DESCRIPTION`) at any
+ *   depth outside skipped directories.
  *   Config files are included even when an `include` filter restricts sources,
  *   because the resolver needs them. `package.json`/`tsconfig.json`/`jsconfig.json`
- *   are also `.json` grammar files, but each path loads exactly once as a single
+ *   are also `.json` grammar files; `.luaurc`/`DESCRIPTION` carry the alias and
+ *   package-identity facts their resolvers read. Each path loads exactly once as a single
  *   entry: config-ness only changes the `include`-filter bypass, never a second
  *   copy, second count, or second byte charge against the caps. Non-config
  *   JSON/YAML files load as ordinary language files subject to `include`.
@@ -73,7 +75,7 @@ export const SNAPSHOT_DEFAULT_EXCLUDE_DIRS: readonly string[] = Object.freeze([
   "target",
 ]);
 
-const CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json"]);
+const CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json", ".luaurc", "DESCRIPTION"]);
 
 export interface SnapshotEntry {
   /** Workspace-relative POSIX path, sorted deterministically. */

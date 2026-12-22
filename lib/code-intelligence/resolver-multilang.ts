@@ -81,7 +81,7 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   scala: "scala: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   luau: "luau: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   objc: "objc: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
-  r: "r: WASM AST facts (verified-syntax); unqualified calls to a uniquely-declared snapshot function after library()/require() are textual candidates (the loaded package identity is not in the snapshot), and dynamic dispatch/constructs the grammar cannot represent may be missed (partial)",
+  r: "r: WASM AST facts (verified-syntax); calls to a uniquely-declared snapshot function bind (textual candidate) only when the file loads the workspace package named by a snapshot DESCRIPTION (library()/require() of that Package, respecting character.only) or has a resolved source()/import edge to the target — library() of any other package is not proof, and pkg::fn binds only for the workspace package; dynamic dispatch/constructs the grammar cannot represent may be missed (partial)",
   solidity: "solidity: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   nix: "nix: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
   cfml: "cfml: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
@@ -597,6 +597,57 @@ export function createMultilangResolverGraph(
         }
       }
     } catch { /* malformed .luaurc: @aliases stay undefined and unresolved */ }
+  }
+
+  // R workspace packages: DESCRIPTION `Package:` fields name the package(s)
+  // this workspace IS. library()/require() of any other name (e.g. stats)
+  // proves nothing about workspace functions, so unqualified R binding below
+  // requires loading one of THESE packages (or a real source() edge).
+  const rWorkspacePackages = new Set<string>();
+  for (const path of sortedKept) {
+    if (basenamePosix(path) !== "DESCRIPTION") continue;
+    const m = /^Package:[ \t]*(\S+)[ \t]*$/m.exec(contentByPath.get(path) as string);
+    if (m) rWorkspacePackages.add(m[1] as string);
+  }
+  // Package named by a library()/require() call text: quoted or bare first
+  // argument (optionally `package = ...`); with character.only=TRUE a bare
+  // argument is a variable whose value is unknown here, never a literal name.
+  function rLoadedPackageName(callText: string): string | null {
+    const open = callText.indexOf("(");
+    if (open === -1) return null;
+    let rest = callText.slice(open + 1).trimStart();
+    const named = /^package\s*=\s*/.exec(rest);
+    if (named) rest = rest.slice(named[0].length).trimStart();
+    const quote = rest[0];
+    if (quote === '"' || quote === "'") {
+      let name = "";
+      let i = 1;
+      while (i < rest.length && rest[i] !== quote) {
+        if (rest[i] === "\\" && i + 1 < rest.length) { name += rest[i + 1]; i += 2; }
+        else { name += rest[i]; i += 1; }
+      }
+      return i < rest.length && name !== "" ? name : null;
+    }
+    if (/character\.only\s*=\s*(?:TRUE|T|true)\b/.test(callText)) return null;
+    return /^[A-Za-z_][A-Za-z0-9_.-]*/.exec(rest)?.[0] ?? null;
+  }
+  const rWorkspaceLoadByFile = new Map<string, boolean>();
+  function rLoadsWorkspacePackage(file: string): boolean {
+    const cached = rWorkspaceLoadByFile.get(file);
+    if (cached !== undefined) return cached;
+    let result = false;
+    if (rWorkspacePackages.size > 0) {
+      const fg = graphs.get(file);
+      if (fg !== undefined) {
+        for (const c of fg.facts.calls) {
+          if (c.calleeText !== "library" && c.calleeText !== "require") continue;
+          const name = rLoadedPackageName(c.text);
+          if (name !== null && rWorkspacePackages.has(name)) { result = true; break; }
+        }
+      }
+    }
+    rWorkspaceLoadByFile.set(file, result);
+    return result;
   }
 
   // Python module index: every dotted suffix -> files providing it.
@@ -2917,6 +2968,21 @@ export function createMultilangResolverGraph(
                 }
               }
             }
+            // R qualified calls bind only to their own package: `pkg::fn`
+            // with pkg = the DESCRIPTION-declared workspace package;
+            // an external qualifier (stats::median) never binds here.
+            if (matched === null && g.lang === "r" && tdecl.kind === "function" && path !== target.originFile && rWorkspacePackages.has(base)) {
+              const shadow = (g.declsByName.get(prop) ?? []).length > 0;
+              const uniqFiles = new Set<string>();
+              for (const p of sortedKept) {
+                const pg = graphs.get(p);
+                if (pg === undefined) continue;
+                for (const r of pg.decls) if (eqName(r.decl.name, prop) && r.decl.kind === "function") uniqFiles.add(p);
+              }
+              if (!shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+                matched = { confidence: "textual-candidate", via: "direct", specifier: base, chain: [declStep(target.declRec as DeclRec)], localName: base };
+              }
+            }
           }
           if (matched === null && prop === null && base !== null && eqName(base, tdecl.name ?? exportedName)) {
             if (g.lang === "dart" && tdecl.enclosingName === null && path !== target.originFile && hasImportToTarget) {
@@ -2929,7 +2995,10 @@ export function createMultilangResolverGraph(
                 matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
               }
             } else if (g.lang === "r" && tdecl.kind === "function" && path !== target.originFile) {
-              const hasPackageLoad = g.facts.calls.some((c) => c.calleeText === "library" || c.calleeText === "require") || g.stmts.some((s) => s.kind === "import" || s.kind === "source");
+              // Provenance: SOME library()/require() is not proof — only
+              // loading the DESCRIPTION-declared workspace package, or a
+              // resolved source()/import edge to this target, binds.
+              const hasWorkspaceLoad = rLoadsWorkspacePackage(path) || hasImportToTarget;
               const shadow = (g.declsByName.get(base) ?? []).length > 0;
               const uniqFiles = new Set<string>();
               for (const p of sortedKept) {
@@ -2937,7 +3006,7 @@ export function createMultilangResolverGraph(
                 if (pg === undefined) continue;
                 for (const r of pg.decls) if (eqName(r.decl.name, base) && r.decl.kind === "function") uniqFiles.add(p);
               }
-              if (hasPackageLoad && !shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+              if (hasWorkspaceLoad && !shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
                 matched = { confidence: "textual-candidate", via: "direct", specifier: "", chain: [declStep(target.declRec as DeclRec)], localName: base };
               }
             } else if (g.lang === "cobol" && tdecl.kind === "module" && path !== target.originFile) {

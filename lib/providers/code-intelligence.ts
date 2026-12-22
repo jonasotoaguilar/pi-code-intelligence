@@ -167,7 +167,7 @@ export interface CodeIntelligenceProviderOptions {
 }
 
 const SUPPORTED_LANGUAGES: readonly string[] = ["javascript", "typescript"];
-const RESOLVER_CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json"]);
+const RESOLVER_CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json", ".luaurc", "DESCRIPTION"]);
 const EMPTY_MULTILANG_FACTS: ReadonlyMap<string, MultilangSyntaxFileFacts> = new Map();
 const NO_PENDING = { added: 0, modified: 0, removed: 0 } as const;
 
