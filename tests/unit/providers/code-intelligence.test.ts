@@ -519,6 +519,35 @@ describe("createCodeIntelligenceProvider: fallback delegation", () => {
     }
   });
 
+  test("a throwing fallback produces a typed backend failure after one attempt", async () => {
+    const tree = fixture();
+    const other = makeTempTree();
+    try {
+      const { provider: fallback } = fakeFallback(tree);
+      let attempts = 0;
+      const provider = createCodeIntelligenceProvider({
+        fallback: {
+          ...fallback,
+          async search() {
+            attempts += 1;
+            throw new Error("fixture fallback failed");
+          },
+        },
+      });
+      const outcome = await provider.search(contextFor(tree.root, { readRoots: [other.root] }), {
+        term: "stringify",
+      });
+
+      assert.equal(attempts, 1);
+      assert.ok(outcome.status === "backend-failure", outcome.status);
+      assert.equal(outcome.reason, "internal");
+      assert.match(outcome.detail, /fixture fallback failed/);
+    } finally {
+      tree.cleanup();
+      other.cleanup();
+    }
+  });
+
   test("open delegates to fallback when CIE reports missing", async () => {
     const tree = fixture();
     const fake = fakeFallback(tree);

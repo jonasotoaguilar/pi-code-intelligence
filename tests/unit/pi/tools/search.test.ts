@@ -1424,6 +1424,72 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(plain), /application\/json/);
   });
 
+  test("context coalesces overlapping windows and keeps match markers in numeric line order", async () => {
+    const path = "gran-overlap.txt";
+    const lines = Array.from({ length: 12 }, (_, i) => `line ${String(i + 1)}`);
+    lines[8] = "needle nine";
+    lines[9] = "needle ten";
+    await fixture.write(path, lines.join("\n"));
+    const hash = await fixture.hash(path);
+    const hits = [10, 9, 10].map((line): Evidence => ({
+      id: `text:${String(line)}`,
+      kind: "text-match",
+      provenance: { provider: "ripgrep", operation: "rg --json", revision: hash },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), hash, path, line, line)],
+      mode: "literal",
+      line,
+      preview: lines[line - 1] ?? "",
+    }));
+    const textual = fakeTextual(() => evidenceResult(hits, ["match-limit:3"]));
+    const tool = createSearchTool(deps({ textual })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "context-overlap", { query: '"needle"', scope: path, context: 1, offset: 1, limit: 2 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    assert.deepEqual(textual.searches, [{ pattern: "needle", mode: "literal", paths: [path], maxMatches: 3 }]);
+    assert.deepEqual(textOf(outcome).split("\n").slice(1), [
+      `${path}-9- needle nine`,
+      `${path}:10: needle ten`,
+      `${path}-11- line 11`,
+      "[search: match-limit:3]",
+    ]);
+
+    const both = await tool.execute(
+      "context-both", { query: '"needle"', scope: path, context: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(both["isError"], undefined, textOf(both));
+    assert.deepEqual(textOf(both).split("\n").slice(1), [
+      `${path}-8- line 8`,
+      `${path}:9: needle nine`,
+      `${path}:10: needle ten`,
+      `${path}-11- line 11`,
+      "[search: match-limit:3]",
+    ]);
+  });
+
+  test("cancellation while the textual provider responds takes precedence over an empty result", async () => {
+    const controller = new AbortController();
+    const textual = fakeTextual(() => {
+      controller.abort();
+      return { status: "no-matches", value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] } };
+    });
+    const tool = createSearchTool(deps({ textual })) as unknown as Registered;
+    const result = await tool.execute(
+      "text-cancel", { query: '"needle"', output_mode: "count" },
+      controller.signal, undefined, toolContext(fixture.root),
+    );
+
+    assert.equal(textual.searches.length, 1);
+    assert.equal(result["isError"], true);
+    assert.match(textOf(result), /textual search cancelled/);
+    assert.doesNotMatch(textOf(result), /count: 0|No matches found/);
+  });
+
   test("offset+limit paginate content/files_with_matches/count; past end is an explicit notice", async () => {
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
     const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;

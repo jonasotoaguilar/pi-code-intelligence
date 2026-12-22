@@ -366,6 +366,37 @@ describe("explore retrieval", () => {
     assert.match(formatExploreResult(result), /cie\+codegraph-fallback \(structural\)/);
   });
 
+  test("an explicit structural report label survives an unnamed fallback without changing item provenance", async () => {
+    const delegation = "fallback:cie-unsupported:relationships";
+    const definition = cieSymbol("src/session.ts", 10, 12, "refreshSession");
+    const caller = relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession");
+    const request = { query: "who calls refreshSession?", ctx: contextFor(fixture.root) };
+    for (const { limits, expected } of [
+      { limits: [], expected: "local-index" },
+      { limits: [delegation], expected: "local-index-fallback" },
+    ]) {
+      const structural = asCie(fakeStructural({
+        search: () => evidenceResult([definition]),
+        relationships: () => limits.length > 0 ? evidenceResult([caller], limits) : evidenceResult([]),
+      }));
+      const result = await retrieveExploration(request, {
+        structural, structuralProviderName: "local-index", now: () => 0,
+      });
+
+      const reports = result.coverage.providers.filter((p) => p.role === "structural");
+      assert.deepEqual(reports.map((p) => [p.name, p.status]), [[expected, "answered"]]);
+      const items = result.groups.flatMap((group) => group.items);
+      assert.deepEqual(items.find((item) => item.symbol === "refreshSession")?.provenance,
+        { provider: "cie", operation: "search:declaration" });
+      assert.equal(result.coverage.limits.includes(delegation), limits.length > 0);
+      if (limits.length > 0) {
+        assert.equal(result.coverage.completeness, "partial");
+        assert.deepEqual(items.find((item) => item.symbol === "requireSession")?.provenance,
+          { provider: "codegraph", operation: "callers --json" });
+      }
+    }
+  });
+
   test("real CIE multilang (python) callers are accepted by retrieval as cie evidence, never labelled fallback", async () => {
     await fixture.write("src/pygreet.py", "def pygreet():\n    return 1\n");
     await fixture.write("src/pycaller.py", "from pygreet import pygreet\n\ndef use_pygreet():\n    return pygreet()\n");

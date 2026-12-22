@@ -250,6 +250,31 @@ test("an explicit maxMatches above the configured default is honored and the lim
   }
 });
 
+test("a page request above the contract ceiling reports the effective match limit", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/handlers.ts", HANDLERS);
+    const match = rgEvent();
+    // Replay one verified line to exercise the bound without a large source fixture.
+    const provider = createRipgrepProvider({
+      runner: scriptedRunner(() => commandResult({ stdout: stream(Array<string>(10_001).fill(match)) })),
+    });
+    const outcome = await provider.search(contextFor(tree.root), {
+      pattern: "user.created",
+      mode: "literal",
+      maxMatches: 10_500,
+    });
+
+    assert.ok(outcome.status === "partial", outcome.status);
+    assert.equal(outcome.value.items.length, 10_000);
+    assert.equal(outcome.value.completeness, "partial");
+    assert.deepEqual(outcome.limits, ["match-limit:10000"]);
+    assert.deepEqual(outcome.value.limits, outcome.limits);
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("the configured default still bounds a query that omits maxMatches", async () => {
   const tree = makeTempTree();
   try {
