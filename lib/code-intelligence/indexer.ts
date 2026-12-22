@@ -259,9 +259,13 @@ export function defaultCieIndexStorePath(
  * under `$XDG_CACHE_HOME`/`~/.cache`.
  */
 function isHiddenStorePath(storePath: string): boolean {
-  return storePath
+  const hidden = storePath
     .split(sep)
     .some((segment) => segment.startsWith(".") && segment !== "." && segment !== ".." && segment !== ".cache" && segment !== ".local");
+  if (!hidden) return false;
+  // An operator-configured XDG_CACHE_HOME may itself be hidden; the default
+  // CIE cache layout under that root remains a valid explicit store.
+  return !storePath.endsWith(`${sep}pi-code-intelligence${sep}cie-index.db`);
 }
 
 function isValidManifestKey(key: string): boolean {

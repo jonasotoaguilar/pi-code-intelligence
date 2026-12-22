@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { createCieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
+import { createCieIndexManager, defaultCieIndexStorePath } from "../../../lib/code-intelligence/indexer.ts";
 import { loadWorkspaceSnapshot } from "../../../lib/code-intelligence/snapshot.ts";
 import { isIgnoredDirectory } from "../../../lib/providers/knowledge/policy.ts";
 import { makeTempTree } from "../workspace/support.ts";
@@ -59,6 +59,20 @@ describe("legacy cache directories (generic hidden-dir rules)", () => {
       assert.equal(existsSync(legacyDir), false, "the legacy directory must never be created/touched");
     } finally {
       await manager.close();
+    }
+  });
+
+  test("CIE starts under an explicit hidden XDG cache root", async () => {
+    const tree = makeTempTree("pi-cie-hidden-xdg-");
+    const storePath = defaultCieIndexStorePath({
+      XDG_CACHE_HOME: join(tree.root, ".company-cache"),
+    });
+    const manager = createCieIndexManager({ storePath });
+    try {
+      assert.deepEqual(await manager.start(), { status: "ready" });
+    } finally {
+      await manager.close();
+      tree.cleanup();
     }
   });
 
