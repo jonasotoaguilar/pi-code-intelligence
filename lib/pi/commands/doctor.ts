@@ -230,7 +230,7 @@ function exploreLine(explore: DoctorExploreState | undefined): string {
   }
   const provider = explore.provider;
   if (provider === undefined) {
-    return "explore: on (no structural provider configured)";
+    return "explore: on (no CodeGraph probe: active structural provider is not CodeGraph)";
   }
   const label = provider.status === "missing" ? "not-initialized" : provider.status;
   const index = provider.indexState === undefined ? "" : `; index: ${provider.indexState}`;

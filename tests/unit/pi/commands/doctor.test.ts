@@ -257,6 +257,16 @@ test("formatDoctorReport states the explore flag, provider readiness and index s
   assert.match(report, /^explore: on \(codegraph: ready; index: ready\)$/m);
 });
 
+test("a non-CodeGraph structural provider reports that no CodeGraph probe ran", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: { enabled: true },
+  });
+  assert.match(report, /^explore: on \(no CodeGraph probe: active structural provider is not CodeGraph\)$/m);
+});
+
 test("an unavailable or uninitialized provider is named with its reason", () => {
   const unavailable: DoctorExploreState = {
     enabled: true,
