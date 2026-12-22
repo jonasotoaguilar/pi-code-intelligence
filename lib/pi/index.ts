@@ -9,6 +9,11 @@ import { createCieIndexManager, type CieIndexManager } from "../code-intelligenc
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../workspace/identity.ts";
+import { verifySourceRange } from "../workspace/source.ts";
+import {
+  withContextEngineStructuralProvider,
+  type ContextEngineCallInfo,
+} from "../intelligence/context/engine.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { openAutotestStore, type AutotestStore } from "../autotest/store.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
@@ -108,6 +113,8 @@ export interface RegisterOptions {
   onPromptDiagnostics?: (diagnostics: PromptHookDiagnostics) => void;
   /** Test seam: clock for the session recorder and response timing; defaults to `Date.now`. */
   now?: () => number;
+  /** Observes each structural call the Context Engine governs over CIE; never alters outcomes. */
+  onContextEngineCall?: (info: ContextEngineCallInfo) => void;
 }
 
 interface SessionState {
@@ -204,10 +211,16 @@ function configStateOf(state: SessionState): DoctorConfigState | undefined {
   if (state.loaded === undefined) {
     return undefined;
   }
+  // Discarded layers name only layer, field path and code: never the supplied value or the
+  // diagnostic message, so an invalid selection cannot echo what was removed.
+  const discardedConfig = state.loaded.diagnostics
+    .filter((d) => d.code !== "untrusted")
+    .map((d) => `${d.layer} config${d.path === "" ? "" : ` ${d.path}`} (${d.code})`);
   return {
     config: state.config,
     layers: configLayers(state.loaded.sources),
     projectTrusted: state.loaded.projectTrusted,
+    ...(discardedConfig.length === 0 ? {} : { discardedConfig }),
   };
 }
 
@@ -358,18 +371,37 @@ export function structuralProviders(
   state: SessionState,
   _allowLazyIndex = true,
   _syncBeforeQuery?: boolean,
+  onContextEngineCall?: (info: ContextEngineCallInfo) => void,
 ): StructuralProvider | undefined {
   if (state.config.providers.structural === "none") {
     return undefined;
   }
-  return createCodeIntelligenceProvider({
-    indexManager: cieIndexManagerFor(state),
-    // The composition seam's providers are normally discarded per call without `close()`,
-    // so the session release below is the authoritative cleanup. An explicit provider
-    // `close()` (the seam's only cleanup) closes the shared manager, and the next
-    // composition lazily recreates one over the persisted store (`cieIndexManagerFor`).
-    closeIndexManager: true,
-  });
+  // Production search/explore reach CIE only through the Context Engine adapter: it derives
+  // the plan for each structural call from the call's role/profile/deadline and runs the
+  // returned CIE evidence through the verification gate against current bytes. Supported
+  // evidence is delegated byte-identical; contradicted evidence is downgraded honestly.
+  return withContextEngineStructuralProvider(
+    createCodeIntelligenceProvider({
+      indexManager: cieIndexManagerFor(state),
+      // The composition seam's providers are normally discarded per call without `close()`,
+      // so the session release below is the authoritative cleanup. An explicit provider
+      // `close()` (the seam's only cleanup) closes the shared manager, and the next
+      // composition lazily recreates one over the persisted store (`cieIndexManagerFor`).
+      closeIndexManager: true,
+    }),
+    {
+      verifySourceRangeFor: (ctx) => (req) =>
+        verifySourceRange(ctx, {
+          workspaceId: ctx.workspace.id,
+          relativePath: req.relativePath,
+          contentHash: req.expectedContentHash ?? "",
+          startLine: req.startLine,
+          endLine: req.endLine,
+          ...(req.symbol === undefined ? {} : { symbol: req.symbol }),
+        }),
+      ...(onContextEngineCall === undefined ? {} : { onContextEngineCall }),
+    },
+  );
 }
 
 /**
@@ -583,7 +615,11 @@ async function releaseSession(box: SessionBox): Promise<void> {
 function authorizationPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
-  options: { readonly lazyIndex: boolean; readonly syncBeforeQuery?: boolean },
+  options: {
+    readonly lazyIndex: boolean;
+    readonly syncBeforeQuery?: boolean;
+    readonly onContextEngineCall?: (info: ContextEngineCallInfo) => void;
+  },
 ): ExplorePlan {
   const read = readActiveTools(host);
   if (read.status === "unknown") {
@@ -596,7 +632,7 @@ function authorizationPlan(
     status: "authorized",
     tools: Object.freeze([...read.tools]),
     providers: {
-      structural: structuralProviders(state, options.lazyIndex, options.syncBeforeQuery),
+      structural: structuralProviders(state, options.lazyIndex, options.syncBeforeQuery, options.onContextEngineCall),
       textual: textualProviders(state.config),
       ...(knowledge === undefined ? {} : { knowledge }),
       lazyIndex: options.lazyIndex,
@@ -615,6 +651,7 @@ function authorizationPlan(
 function searchPlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
+  onContextEngineCall?: (info: ContextEngineCallInfo) => void,
 ): ExplorePlan {
   if (state.config.features.search !== true) {
     return {
@@ -622,7 +659,7 @@ function searchPlan(
       denial: { code: "feature-off", reason: "the search arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: false, syncBeforeQuery: false });
+  return authorizationPlan(state, host, { lazyIndex: false, syncBeforeQuery: false, onContextEngineCall });
 }
 
 /**
@@ -632,6 +669,7 @@ function searchPlan(
 function explorePlan(
   state: SessionState,
   host: Pick<ExtensionAPI, "getActiveTools">,
+  onContextEngineCall?: (info: ContextEngineCallInfo) => void,
 ): ExplorePlan {
   if (state.features.explore !== true) {
     return {
@@ -639,7 +677,7 @@ function explorePlan(
       denial: { code: "feature-off", reason: "the explore arm is off in this session; no backend call was made" },
     };
   }
-  return authorizationPlan(state, host, { lazyIndex: true });
+  return authorizationPlan(state, host, { lazyIndex: true, onContextEngineCall });
 }
 
 export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOptions = {}): void {
@@ -1333,7 +1371,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       if (box.state.features.explore === true && !exploreToolRegistered) {
         exploreToolRegistered = registerExploreTool(pi, {
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
-          authorization: () => explorePlan(box.state, pi),
+          authorization: () => explorePlan(box.state, pi, options.onContextEngineCall),
           telemetry: () => box.state.telemetry,
           // The selector is part of this tool's own registration, so it is decided here.
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
@@ -1349,7 +1387,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspaceFresh: resolveWorkspaceFresh,
           delivered: deliveredFunctions,
           isNestedCall: (id) => nestedToolCallIds.has(id),
-          authorization: () => searchPlan(box.state, pi),
+          authorization: () => searchPlan(box.state, pi, options.onContextEngineCall),
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           defaultContent: box.state.config.explore.defaultContent,

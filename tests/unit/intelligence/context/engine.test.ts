@@ -19,8 +19,10 @@ import {
   contextEngineFromProviders,
   createContextEngine,
   exploreOptionsFromContextPlan,
+  withContextEngineStructuralProvider,
   type CodeEvidenceProvider,
   type CodeEvidenceRequest,
+  type ContextEngineCallInfo,
   type ContextEngineDependencies,
 } from "../../../../lib/intelligence/context/engine.ts";
 
@@ -691,6 +693,90 @@ describe("verification stage in the bundle", () => {
   });
 });
 
+describe("production structural adapter (Context Engine over CIE)", () => {
+  function fakeStructural(outcome: unknown): StructuralProvider {
+    const base = {
+      providerName: "cie",
+      capabilities: () => ({}) as never,
+      open: async () => { throw new Error("unused"); },
+      search: async () => outcome as never,
+      relationships: async () => outcome as never,
+      inspect: async () => outcome as never,
+      impact: async () => { throw new Error("unused"); },
+      status: async () => { throw new Error("unused"); },
+      synchronize: async () => { throw new Error("unused"); },
+      snapshot: async () => ({ status: "unsupported", capability: "snapshot", detail: "no" }) as never,
+      close: async () => {},
+    };
+    return base satisfies StructuralProvider;
+  }
+
+  test("supported CIE evidence passes through byte-identical and reports the plan to the hook", async () => {
+    const calls: ContextEngineCallInfo[] = [];
+    const outcome = {
+      status: "ok",
+      value: { items: [symbolEvidence()], completeness: "complete-within-scope", unresolved: [], limits: [] },
+    };
+    const provider = withContextEngineStructuralProvider(fakeStructural(outcome), {
+      verifySourceRangeFor: () => (req) => ({
+        status: "verified",
+        contentHash: HASH_A,
+        text: "export function foo() { return 1; }\n",
+        lineCount: 1,
+        ref: { relativePath: req.relativePath, contentHash: HASH_A, startLine: req.startLine, endLine: req.endLine },
+      }),
+      onContextEngineCall: (info) => calls.push(info),
+    });
+    assert.equal(provider.providerName, "cie");
+    const result = await provider.search(requestContext(), { term: "foo", limit: 10 });
+    assert.deepEqual(result, outcome, "supported evidence keeps the provider outcome unchanged");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.operation, "search");
+    assert.equal(calls[0]?.query, "foo");
+    assert.ok(calls[0]?.taskKind);
+    assert.equal(calls[0]?.verification?.supported, 1);
+    assert.equal(calls[0]?.verification?.contradicted, 0);
+  });
+
+  test("stale CIE evidence is contradicted by the gate and downgraded to partial with a named limit", async () => {
+    const outcome = {
+      status: "ok",
+      value: { items: [symbolEvidence()], completeness: "complete-within-scope", unresolved: [], limits: [] },
+    };
+    const provider = withContextEngineStructuralProvider(fakeStructural(outcome), {
+      verifySourceRangeFor: () => () => ({
+        status: "stale",
+        stale: { relativePath: "src/foo.ts", reason: "content-changed", detail: "bytes changed" },
+        current: { contentHash: "b".repeat(64), lineCount: 2 },
+      }),
+    });
+    const result = await provider.search(requestContext(), { term: "foo", limit: 10 }) as {
+      status: string; value: { items: unknown[]; completeness: string; limits: string[] }; limits?: string[];
+    };
+    assert.equal(result.status, "partial");
+    assert.equal(result.value.items.length, 1);
+    assert.equal(result.value.completeness, "partial");
+    assert.ok(result.value.limits.some((l) => l.startsWith("context-engine:verification-contradicted:")));
+    assert.ok((result.limits ?? []).some((l) => l.startsWith("context-engine:")));
+  });
+
+  test("without a verifier the provider outcome is delegated unchanged (plan hook still fires)", async () => {
+    const calls: ContextEngineCallInfo[] = [];
+    const outcome = {
+      status: "no-matches",
+      value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] },
+    };
+    const provider = withContextEngineStructuralProvider(fakeStructural(outcome), {
+      onContextEngineCall: (info) => calls.push(info),
+    });
+    const result = await provider.relationships(requestContext(), { kind: "callers", symbol: "foo" } as never);
+    assert.deepEqual(result, outcome);
+    assert.equal(calls[0]?.operation, "relationships");
+    assert.equal(calls[0]?.query, "foo");
+    assert.equal(calls[0]?.verification, undefined);
+  });
+});
+
 describe("provider convenience adapter", () => {
   test("contextEngineFromProviders adapts a StructuralProvider and an Engram client", async () => {
     const searches: { term?: string }[] = [];
@@ -765,7 +851,8 @@ describe("surface hygiene", () => {
     const source = readFileSync(new URL("../../../../lib/intelligence/context/engine.ts", import.meta.url), "utf8");
     assert.doesNotMatch(source, /node:fs|child_process|@earendil-works|registerTool|createTool|fetch\s*\(/);
     assert.doesNotMatch(source, /from\s+["'][^"']*pi\/index/);
-    assert.doesNotMatch(source, /"search"|"explore"|"recall"/); // no new model-facing tool names as registrations
+    // No tool registrations: engine operation labels (provider methods) are not tool names.
+    assert.doesNotMatch(source, /registerTool|name:\s*["'](?:search|explore|recall)["']/);
   });
 
   test("createContextEngine with no deps yields honest unavailable sections, never fabricated completeness", async () => {

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
-import { registerCodeIntelligence, structuralProviders } from "../../../lib/pi/index.ts";
+import { registerCodeIntelligence, structuralProviders, type RegisterOptions } from "../../../lib/pi/index.ts";
+import type { ContextEngineCallInfo } from "../../../lib/intelligence/context/engine.ts";
 import { resolveConfig } from "../../../contracts/config.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
@@ -37,7 +38,7 @@ const LEGACY_SURFACE_PIN = {
   features: { search: false, rewrite: false },
 };
 
-async function harness(baseline = false): Promise<Harness> {
+async function harness(baseline = false, extraOptions: Partial<RegisterOptions> = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "pi-ci-wiring-"));
   roots.push(root);
   const agentDir = join(root, "agent");
@@ -83,6 +84,7 @@ async function harness(baseline = false): Promise<Harness> {
     registerCodeIntelligence(host.pi as never, {
       agentDir: () => agentDir,
       onPromptDiagnostics: (value) => diagnostics.push(value),
+      ...extraOptions,
     });
   } finally {
     for (const [name, value] of previousEnv) {
@@ -584,6 +586,11 @@ describe("extension wiring", () => {
     assert.match(warning, /providers\.structural/, `expected a config warning naming the field, got: ${notifications.join(" | ")}`);
     assert.doesNotMatch(warning, /codegraph/i, "the warning must not echo the removed provider name");
     assert.equal(await readFile(join(agentDir, "code-intelligence", "config.json"), "utf8"), configBytes, "the invalid config file stays byte-identical");
+    await emitCommand(host, ctx);
+    const doctorReport = notifications.at(-1) ?? "";
+    assert.match(doctorReport, /^config source: defaults$/m, doctorReport);
+    assert.match(doctorReport, /^config discarded: global config providers\.structural \(invalid\)$/m, doctorReport);
+    assert.doesNotMatch(doctorReport, /codegraph/i, "doctor must not echo the removed provider value");
     await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
   });
 
@@ -603,6 +610,34 @@ describe("extension wiring", () => {
       await emit(good.host, "session_start", { type: "session_start", reason: "startup" }, good.ctx);
       assert.equal(good.notifications.some((n) => /providers\.structural/.test(n)), false, `${value} must resolve without a warning`);
       await emit(good.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, good.ctx);
+    }
+  });
+
+  test("production search runs through the Context Engine adapter over CIE (plan + verification hook fires, output stays CIE)", async () => {
+    const calls: ContextEngineCallInfo[] = [];
+    const { agentDir, cwd, host, ctx } = await harness(true, { onContextEngineCall: (info) => calls.push(info) });
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-context-engine-"));
+    roots.push(storeRootDir);
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = join(storeRootDir, "cie-index.db");
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-context-engine", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
+      assert.ok(calls.length >= 1, "production search must reach the Context Engine adapter");
+      assert.ok(calls.some((call) => call.operation === "search" && call.query === "refreshSession"), JSON.stringify(calls));
+      assert.ok(calls.some((call) => (call.verification?.supported ?? 0) >= 1), JSON.stringify(calls));
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
     }
   });
 

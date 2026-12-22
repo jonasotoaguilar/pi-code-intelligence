@@ -19,7 +19,15 @@
  * others proceed.
  */
 
-import type { Completeness, Evidence, EvidenceOutcome } from "../../../contracts/evidence.ts";
+import type {
+  Completeness,
+  Evidence,
+  EvidenceOutcome,
+  ImpactQuery,
+  RelationQuery,
+  SourceRef,
+  SymbolQuery,
+} from "../../../contracts/evidence.ts";
 import type { StructuralProvider } from "../../../contracts/ports.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import { createEngramKnowledgeProvider } from "./engram.ts";
@@ -50,6 +58,7 @@ import {
   type ContextSource,
   type ContextTaskInput,
   type PlanRequestContext,
+  type TaskKind,
 } from "./plan.ts";
 import {
   dedupeDiagnostics,
@@ -1136,4 +1145,123 @@ export function contextEngineFromProviders(providers: ContextEngineProviders = {
     testOutcomes: providers.testOutcomes,
     now: providers.now,
   });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Production structural adapter: Context Engine over the CIE provider       */
+/* -------------------------------------------------------------------------- */
+
+/** One structural call the Context Engine governed, reported to the composing host. */
+export interface ContextEngineCallInfo {
+  readonly operation: "search" | "relationships" | "impact" | "inspect";
+  readonly query: string;
+  readonly taskKind: TaskKind;
+  readonly verification?: {
+    readonly supported: number;
+    readonly contradicted: number;
+    readonly partial: number;
+    readonly unresolved: number;
+  };
+}
+
+export interface ContextEngineStructuralOptions {
+  /** Current-bytes verifier for this call's context; absent, evidence is delegated unverified. */
+  readonly verifySourceRangeFor?: (ctx: RequestContext) => SourceRangeVerifier | undefined;
+  /** Observable hook for the composing host (tests, telemetry); never alters the outcome. */
+  readonly onContextEngineCall?: (info: ContextEngineCallInfo) => void;
+  /** Injected engine whose plan governs each call; defaults to a plan-only engine. */
+  readonly engine?: ContextEngine;
+}
+
+/**
+ * Wrap a structural provider (in production: CIE) so every evidence-bearing
+ * call goes through the Context Engine: the plan is derived from the call's
+ * role/profile/deadline, the provider answers unchanged, and — when the
+ * composition injects a current-bytes verifier — the returned evidence is
+ * run through the verification gate. Supported evidence keeps the provider
+ * outcome byte-identical; contradicted or unverifiable evidence is honestly
+ * downgraded to `partial` with a named `context-engine:` limit. All other
+ * methods delegate untouched, and provider labels pass through so coverage
+ * provenance still names CIE.
+ */
+export function withContextEngineStructuralProvider(
+  base: StructuralProvider,
+  options: ContextEngineStructuralOptions = {},
+): StructuralProvider {
+  const engine = options.engine ?? createContextEngine({});
+
+  async function govern<T extends EvidenceOutcome>(
+    operation: ContextEngineCallInfo["operation"],
+    query: string,
+    ctx: RequestContext,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    const plan = engine.planFor({
+      query,
+      role: ctx.role,
+      modelProfile: ctx.modelProfile,
+      deadlineMs: ctx.deadlineMs,
+      requestContext: ctx,
+    });
+    const outcome = await call();
+    let verification: ContextEngineCallInfo["verification"];
+    let result: T = outcome;
+    const valued =
+      outcome.status === "ok" || outcome.status === "no-matches" || outcome.status === "partial" || outcome.status === "stale";
+    const verifier = options.verifySourceRangeFor?.(ctx);
+    if (valued && verifier !== undefined) {
+      const claims = outcome.value.items
+        .map((item) => claimFromEvidence(item))
+        .filter((claim) => claim.file !== undefined && claim.range !== undefined && claim.expectedHash !== undefined)
+        .map((claim) => ({ ...claim, evidenceText: undefined, expectedText: undefined }));
+      if (claims.length > 0) {
+        const report = await verifyClaims(dedupeClaims(claims), {
+          verifySourceRange: verifier,
+          signal: ctx.signal,
+        });
+        verification = {
+          supported: report.summary.supported,
+          contradicted: report.summary.contradicted,
+          partial: report.summary.partial,
+          unresolved: report.summary.unresolved,
+        };
+        const bad: string[] = [];
+        if (verification.contradicted > 0) bad.push(`context-engine:verification-contradicted:${verification.contradicted}`);
+        if (verification.unresolved > 0) bad.push(`context-engine:verification-unresolved:${verification.unresolved}`);
+        if (bad.length > 0) {
+          const limits = unique([...outcome.value.limits, ...bad]);
+          const value = { ...outcome.value, limits, completeness: "partial" as const };
+          result = (outcome.status === "stale"
+            ? { ...outcome, value }
+            : outcome.status === "partial"
+              ? { ...outcome, value, limits }
+              : { status: "partial", value, limits }) as T;
+        }
+      }
+    }
+    options.onContextEngineCall?.({
+      operation,
+      query,
+      taskKind: plan.taskKind,
+      ...(verification === undefined ? {} : { verification }),
+    });
+    return result;
+  }
+
+  const wrapped: StructuralProvider = {
+    ...(base.providerName === undefined ? {} : { providerName: base.providerName }),
+    ...(base.fallbackProviderName === undefined ? {} : { fallbackProviderName: base.fallbackProviderName }),
+    capabilities: () => base.capabilities(),
+    open: (ctx) => base.open(ctx),
+    search: (ctx, query: SymbolQuery) => govern("search", query.term, ctx, () => base.search(ctx, query)),
+    inspect: (ctx, ref: SourceRef) => govern("inspect", ref.symbol ?? ref.relativePath, ctx, () => base.inspect(ctx, ref)),
+    relationships: (ctx, query: RelationQuery) =>
+      govern("relationships", query.symbol, ctx, () => base.relationships(ctx, query)),
+    impact: (ctx, query: ImpactQuery) => govern("impact", query.symbol, ctx, () => base.impact(ctx, query)),
+    status: (ctx) => base.status(ctx),
+    synchronize: (ctx) => base.synchronize(ctx),
+    snapshot: (ctx) => base.snapshot(ctx),
+    close: () => base.close(),
+  };
+  return wrapped;
 }

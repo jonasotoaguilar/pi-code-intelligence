@@ -619,6 +619,34 @@ test("an untrusted project is named with the defaults it fell back to", () => {
   assert.match(report, /^project config: ignored \(the project is not trusted\)$/m);
 });
 
+test("a discarded invalid config layer is surfaced beside the effective source, naming only layer, field and code", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    config: configState({}, {
+      layers: [],
+      projectTrusted: true,
+      discardedConfig: ["global config providers.structural (invalid)"],
+    }),
+  });
+  assert.match(report, /^config source: defaults$/m);
+  assert.match(report, /^config discarded: global config providers\.structural \(invalid\)$/m);
+  assert.doesNotMatch(report, /discarded.*bogus|bogus-provider/);
+});
+
+test("valid cie/none selections (no discarded layer) stay silent", () => {
+  for (const structural of ["cie", "none"] as const) {
+    const report = formatDoctorReport({
+      version: "0.1.0",
+      capabilities: ALL_PRESENT,
+      config: configState({ providers: { structural, textual: "ripgrep" } }, { layers: ["global"] }),
+    });
+    assert.match(report, /^config source: global file$/m);
+    assert.doesNotMatch(report, /^config discarded:/m);
+  }
+});
+
 test("a trusted project with no file reports plain defaults as trusted", () => {
   const report = formatDoctorReport({
     version: "0.1.0",

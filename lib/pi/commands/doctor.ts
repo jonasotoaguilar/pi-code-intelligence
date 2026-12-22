@@ -93,6 +93,12 @@ export interface DoctorConfigState {
   config: Config;
   /** Layer files that supplied at least one effective setting; empty means pure defaults. */
   layers: readonly ConfigLayerName[];
+  /**
+   * Invalid layers resolution discarded, as `layer config path (code)` strings naming only the
+   * layer, rejected field and diagnostic code — never a supplied value. Absent or empty when
+   * every layer was valid, so a valid selection stays silent.
+   */
+  discardedConfig?: readonly string[];
   /** Whether the host trusts the project directory (an untrusted project file is ignored). */
   projectTrusted: boolean;
 }
@@ -247,12 +253,18 @@ function configLines(state: DoctorConfigState): string[] {
     state.layers.length === 0
       ? "defaults"
       : state.layers.map((layer) => layerLabel(layer)).join(", ");
-  return [
+  const lines = [
     `config source: ${source}`,
     state.projectTrusted
       ? "project config: trusted"
       : "project config: ignored (the project is not trusted)",
   ];
+  // A discarded layer supplied no effective setting, so the source above can read as pure
+  // defaults; name the discard beside it. Only layer, field and code are carried here.
+  if (state.discardedConfig !== undefined && state.discardedConfig.length > 0) {
+    lines.push(`config discarded: ${state.discardedConfig.join("; ")}`);
+  }
+  return lines;
 }
 
 /**
