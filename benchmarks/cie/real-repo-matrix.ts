@@ -80,7 +80,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "Tests/LoggingTests/LoggingTest.swift",
     ],
     limitNote:
-      "same-module swift: Logger.currentModule call sites in LogEvent/LogHandler/LoggingTest verified in source; test file imports the Logging module but there is no per-symbol import edge, so importer gold is empty. Logger.swift is a CIE parser-failure file with recovered declarations.",
+      "same-module swift: Logger.currentModule call sites in LogEvent/LogHandler/LoggingTest verified in source; test file imports the Logging module but there is no per-symbol import edge, so importer gold is empty. Logger.swift is a CIE parser-failure file with recovered declarations; CIE anchors the declaration range at the func line (not the preceding @inlinable line) and resolves the test caller through the Sources/Logging module-directory import.",
   },
   {
     id: "real-kotlin-escapeIfNecessary",
@@ -112,7 +112,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       `${KOTLINPOET_TEST}/UtilTest.kt`,
     ],
     limitNote:
-      "String.escapeIfNecessary extension calls verified at Import.kt:25, Util.kt:383 (escapeSegmentsIfNecessary) and TypeSpec.kt:434; same-package calls have no import edge so importer gold is empty. Scope is whitelisted to those four files.",
+      "String.escapeIfNecessary extension calls verified at Import.kt:25, Util.kt:383 (escapeSegmentsIfNecessary) and TypeSpec.kt:434; same-package calls have no import edge so importer gold is empty. Scope is whitelisted to those four files. CIE extracts the extension declaration under its post-dot name (not the String receiver type) and binds receivers through the same-package peer group when the extension is snapshot-unique.",
   },
   {
     id: "real-dart-encodingForContentTypeHeader",
@@ -155,7 +155,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       `${SCALA_TEST_INPUT}/OffsetPositionTest.scala`,
     ],
     limitNote:
-      "op.lineContents member calls in OffsetPositionTest verified in source (same package, no import edge). OffsetPosition.scala is a CIE parser-failure file with recovered declarations; Position.scala trait/longString callers are outside the whitelist scope.",
+      "op.lineContents member calls in OffsetPositionTest verified in source (same package, no import edge). OffsetPosition.scala is a CIE parser-failure file with recovered declarations; CIE composes the two Scala package clauses (scala + util.parsing.input) and emits paren-less field access as a call fact, so the test caller resolves. Position.scala trait/longString callers are outside the whitelist scope.",
   },
   {
     id: "real-r-pluralize",
@@ -173,7 +173,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldImpactFiles: ["tests/testthat/test-pluralization.R"],
     includeFiles: ["DESCRIPTION", "R/pluralize.R", "tests/testthat/test-pluralization.R"],
     limitNote:
-      "pluralize() calls in test-pluralization.R verified in source; the test file has no source()/library() edge to R/pluralize.R inside the whitelist, so importer gold is empty and CIE R binding depends on the DESCRIPTION package link.",
+      "pluralize() calls in test-pluralization.R verified in source; the test file has no source()/library() edge to R/pluralize.R inside the whitelist, so importer gold is empty. CIE binds the call through the same-package testthat context (the test file lives under the owning DESCRIPTION package's tests/ tree, is unambiguous, and unshadowed); other packages' test files never bind across packages.",
   },
   {
     id: "real-erlang-path",
@@ -231,7 +231,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
       "contracts/UniswapV2Pair.sol",
     ],
     limitNote:
-      "SafeMath.add via `using SafeMath for uint` verified in UniswapV2ERC20.sol (totalSupply.add/balanceOf.add) and UniswapV2Pair.sol (rootK.mul(5).add). Only UniswapV2ERC20.sol directly imports SafeMath.sol (line 4); UniswapV2Pair.sol has no direct SafeMath import in source, so it is caller-only gold.",
+      "SafeMath.add via `using SafeMath for uint` verified in UniswapV2ERC20.sol (totalSupply.add/balanceOf.add) and UniswapV2Pair.sol (rootK.mul(5).add). Only UniswapV2ERC20.sol directly imports SafeMath.sol (line 4); UniswapV2Pair.sol has no direct SafeMath import in source, so it is caller-only gold. CIE binds the chained .add through Pair's using-for directive naming SafeMath plus the unique library declaration.",
   },
   {
     id: "real-nix-buildPackage",
@@ -249,7 +249,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldImpactFiles: ["examples/hello-world/flake.nix", "readme.nix"],
     includeFiles: ["default.nix", "examples/hello-world/flake.nix", "readme.nix"],
     limitNote:
-      "naersk(.').buildPackage attribute accesses verified at examples/hello-world/flake.nix:22 and readme.nix:10; CIE nix cross-file attribute access is a known relationship gap, so caller recall may be <1 and is recorded, not hidden.",
+      "naersk(.').buildPackage attribute accesses verified at examples/hello-world/flake.nix:22 and readme.nix:10; CIE binds the attribute access when the base binding is assigned via pkgs.callPackage (readme.nix even references ./default.nix directly) and the attribute name is declared exactly once in the snapshot.",
   },
   {
     id: "real-objc-null",
@@ -267,7 +267,7 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldImpactFiles: ["Tests/EXTNilTest.m"],
     includeFiles: ["extobjc/EXTNil.m", "extobjc/EXTNil.h", "Tests/EXTNilTest.m", "Tests/EXTNilTest.h"],
     limitNote:
-      "[EXTNil null] sends verified at EXTNilTest.m:16/37/48. The import edge is header-mediated (EXTNilTest.m -> EXTNilTest.h -> EXTNil.h), not a direct .m -> EXTNil.m import, so importer gold is empty. CIE objc fact name for this method may differ from the source selector `null`.",
+      "[EXTNil null] sends verified at EXTNilTest.m:16/37/48. The import edge is header-mediated (EXTNilTest.m -> EXTNilTest.h -> EXTNil.h), not a direct .m -> EXTNil.m import, so importer gold is empty. CIE names the method by its selector (`null`, not body identifiers), scans the parser-failure headers' #import lines for the header chain, and abstains on capitalised external receivers such as [NSNull null].",
   },
   {
     id: "real-luau-concat",
@@ -321,6 +321,6 @@ export const REAL_REPO_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldImpactFiles: [`${RAZOR8}/Pages/ParentChild.razor`],
     includeFiles: [`${RAZOR8}/Shared/Child.razor`, `${RAZOR8}/Pages/ParentChild.razor`],
     limitNote:
-      "Blazor component usage <Child> verified at ParentChild.razor:7; the component is defined by the Child.razor file stem (line 1) with @code properties only, so CIE razor facts emit no file-stem declaration for it today — definition recall <1 is an expected recorded gap, not weakened gold.",
+      "Blazor component usage <Child> verified at ParentChild.razor:7; the component is defined by the Child.razor file stem (line 1) with @code properties only. CIE emits the PascalCase file-stem component declaration at line 1 and binds the <Child> usage when the stem is unique in the snapshot.",
   },
 ] as MultilangGoldCase[]);

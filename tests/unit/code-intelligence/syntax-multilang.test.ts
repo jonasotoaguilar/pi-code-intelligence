@@ -1498,6 +1498,47 @@ describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
     assert.ok(facts.calls.some((c) => c.range.startLine === 8), JSON.stringify(facts.calls));
     assert.ok(facts.limitReasons.join("\n").includes("partial"));
   });
+
+  test("kotlin: extension function declaration takes the post-dot name, not the receiver type", async () => {
+    const facts = await lex("Util.kt", `package demo\ninternal fun String.escapeIfNecessary(validate: Boolean = true): String = "x"\nfun plain() {}\n`);
+    const ext = decl(facts, "escapeIfNecessary");
+    assert.ok(ext, JSON.stringify(facts.declarations.map((d) => d.name)));
+    assert.equal(ext?.range.startLine, 2);
+    assert.equal(decl(facts, "String"), undefined, JSON.stringify(facts.declarations.map((d) => d.name)));
+  });
+
+  test("swift: declaration range starts at the func line, not a preceding attribute line", async () => {
+    const facts = await lex("Logger.swift", `extension Logger {\n    @inlinable\n    internal static func currentModule(filePath: String) -> String { return "" }\n}\n`);
+    assert.equal(decl(facts, "currentModule")?.range.startLine, 3, JSON.stringify(facts.declarations));
+  });
+
+  test("erlang: fun_decl range starts at the function clause, not the -spec line", async () => {
+    const facts = await lex("cowboy.erl", `-spec path(req()) -> binary().\npath(#{path := Path}) ->\n\tPath.\n`);
+    assert.equal(decl(facts, "path")?.range.startLine, 2, JSON.stringify(facts.declarations));
+  });
+
+  test("scala: paren-less member access is a call fact", async () => {
+    const facts = await lex("T.scala", `class OffsetPosition(source: String) { def lineContents: String = source }\nclass T { def check(op: OffsetPosition) = op.lineContents }\n`);
+    assert.ok(callByCallee(facts, "op.lineContents"), JSON.stringify(facts.calls.map((c) => c.calleeText)));
+  });
+
+  test("terraform: var traversal nested in a binary operation is a call fact", async () => {
+    const facts = await lex("main.tf", `locals {\n  create_bucket = var.create_bucket && var.other\n}\n`);
+    assert.ok(facts.calls.some((c) => c.calleeText === "var.create_bucket"), JSON.stringify(facts.calls.map((c) => c.calleeText)));
+  });
+
+  test("objc: method name is the selector, never body identifiers", async () => {
+    const facts = await lex("EXTNil.m", `@implementation EXTNil\n+ (EXTNil *)null { return singletonValue; }\n- (id)copyWithZone:(NSZone *)zone { return self; }\n@end\n`);
+    assert.ok(decl(facts, "null"), JSON.stringify(facts.declarations.map((d) => d.name)));
+    assert.equal(facts.declarations.some((d) => (d.name ?? "").includes("singleton")), false, JSON.stringify(facts.declarations.map((d) => d.name)));
+  });
+
+  test("razor: .razor file stem is a component declaration at line 1", async () => {
+    const facts = await factsFor("Child.razor", `<p>Hello</p>\n@code {\n  public string? Title { get; set; }\n}\n`);
+    const comp = decl(facts, "Child");
+    assert.ok(comp, JSON.stringify(facts.declarations.map((d) => d.name)));
+    assert.equal(comp?.range.startLine, 1);
+  });
 });
 
 describe("hoisted npm grammar resolution (tree-sitter-wasms via package resolution)", () => {

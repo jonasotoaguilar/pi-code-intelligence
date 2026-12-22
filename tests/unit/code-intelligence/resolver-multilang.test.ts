@@ -1255,6 +1255,12 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     assert.equal(isMultilangTestPath("test/utils_tests.erl"), true);
     assert.equal(isMultilangTestPath("src/utils.erl"), false);
     assert.equal(isMultilangTestPath("src/contest.erl"), false);
+    // PascalCase layouts (SwiftPM Tests/, Kotlin jvmTest/, ObjC *Test.m)
+    assert.equal(isMultilangTestPath("Tests/LoggingTests/LoggingTest.swift"), true);
+    assert.equal(isMultilangTestPath("kotlinpoet/src/jvmTest/kotlin/com/squareup/kotlinpoet/UtilTest.kt"), true);
+    assert.equal(isMultilangTestPath("Tests/EXTNilTest.m"), true);
+    assert.equal(isMultilangTestPath("Sources/Logging/Logger.swift"), false);
+    assert.equal(isMultilangTestPath("src/main/kotlin/demo/Util.kt"), false);
   });
 
   test("pascal: unit `uses Helper` in another directory counts as a direct importer of a unit function", async () => {
@@ -1264,5 +1270,86 @@ describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
     });
     const imps = graph.importersOfBinding("lib/helper.pas", "GetHelperMessage");
     assert.ok([...imps.direct, ...imps.viaReexport].some((i) => i.importerFile === "main.pas"), JSON.stringify(imps));
+  });
+
+  test("kotlin: same-package extension calls resolve to the unique extension declaration", async () => {
+    const graph = await build({
+      "src/Util.kt": lines(`package demo`, `internal fun String.escapeIfNecessary(): String = this`), "src/Import.kt": lines(`package demo`, `fun render(alias: String): String { return alias.escapeIfNecessary() }`),
+    });
+    assert.ok(graph.callersOfBinding("src/Util.kt", "escapeIfNecessary").some((c) => c.file === "src/Import.kt"), JSON.stringify(graph.callersOfBinding("src/Util.kt", "escapeIfNecessary")));
+  });
+
+  test("swift: test file importing the module directory resolves Logger.currentModule", async () => {
+    const graph = await build({
+      "Sources/Logging/Logger.swift": lines(`public struct Logger {`, `  public static func currentModule(filePath: String) -> String { return filePath }`, `}`),
+      "Tests/LoggingTests/LoggingTest.swift": lines(`import Logging`, `func check() { _ = Logger.currentModule(filePath: "x") }`),
+    });
+    assert.ok(graph.callersOfBinding("Sources/Logging/Logger.swift", "currentModule").some((c) => c.file === "Tests/LoggingTests/LoggingTest.swift"), JSON.stringify(graph.callersOfBinding("Sources/Logging/Logger.swift", "currentModule")));
+  });
+
+  test("scala: composed package clauses + paren-less access resolve the test caller", async () => {
+    const graph = await build({
+      "shared/src/main/scala/scala/util/parsing/input/OffsetPosition.scala": lines(`package scala`, `package util.parsing.input`, `case class OffsetPosition(source: String) {`, `  def lineContents: String = source`, `}`),
+      "shared/src/test/scala/scala/util/parsing/input/OffsetPositionTest.scala": lines(`package scala.util.parsing.input`, `class OffsetPositionTest {`, `  def check(): Unit = {`, `    val op = new OffsetPosition("x")`, `    val s = op.lineContents`, `    val _ = s`, `  }`, `}`),
+    });
+    assert.ok(graph.callersOfBinding("shared/src/main/scala/scala/util/parsing/input/OffsetPosition.scala", "lineContents").some((c) => c.file.endsWith("OffsetPositionTest.scala")), JSON.stringify(graph.callersOfBinding("shared/src/main/scala/scala/util/parsing/input/OffsetPosition.scala", "lineContents")));
+  });
+
+  test("r: testthat file inside the owning package binds without library(); other-package test abstains", async () => {
+    const graph = await build({
+      DESCRIPTION: lines(`Package: cli`),
+      "R/pluralize.R": lines(`pluralize <- function(x) { x }`),
+      "tests/testthat/test-pluralization.R": lines(`test_that("x", { print(pluralize("hi")) })`),
+      "otherpkg/DESCRIPTION": lines(`Package: otherpkg`),
+      "otherpkg/tests/testthat/test-other.R": lines(`test_that("y", { print(pluralize("hi")) })`),
+    });
+    assert.ok(graph.callersOfBinding("R/pluralize.R", "pluralize").some((c) => c.file === "tests/testthat/test-pluralization.R"), JSON.stringify(graph.callersOfBinding("R/pluralize.R", "pluralize")));
+    assert.equal(graph.callersOfBinding("R/pluralize.R", "pluralize").some((c) => c.file.startsWith("otherpkg/")), false, JSON.stringify(graph.callersOfBinding("R/pluralize.R", "pluralize")));
+  });
+
+  test("terraform: var traversal inside && binds the variable declaration", async () => {
+    const graph = await build({
+      "variables.tf": lines(`variable "create_bucket" {`, `  type = bool`, `}`),
+      "main.tf": lines(`locals {`, `  create_bucket = var.create_bucket && var.other`, `}`),
+    });
+    assert.ok(graph.callersOfBinding("variables.tf", "create_bucket").some((c) => c.file === "main.tf"), JSON.stringify(graph.callersOfBinding("variables.tf", "create_bucket")));
+  });
+
+  test("solidity: using-for chained call .mul(5).add binds SafeMath.add", async () => {
+    const graph = await build({
+      "contracts/libraries/SafeMath.sol": lines(`library SafeMath {`, `  function add(uint a, uint b) internal pure returns (uint) { return a + b; }`, `  function mul(uint a, uint b) internal pure returns (uint) { return a * b; }`, `}`),
+      "contracts/Pair.sol": lines(`contract Pair {`, `  using SafeMath for uint;`, `  function f(uint rootK) public pure returns (uint) { return rootK.mul(5).add(1); }`, `}`),
+    });
+    assert.ok(graph.callersOfBinding("contracts/libraries/SafeMath.sol", "add").some((c) => c.file === "contracts/Pair.sol"), JSON.stringify(graph.callersOfBinding("contracts/libraries/SafeMath.sol", "add")));
+  });
+
+  test("objc: header-mediated test caller binds [EXTNil null]", async () => {
+    const graph = await build({
+      "extobjc/EXTNil.h": lines(`@interface EXTNil : NSProxy`, `+ (id)null;`, `@end`),
+      "extobjc/EXTNil.m": lines(`#import "EXTNil.h"`, `@implementation EXTNil`, `+ (EXTNil *)null { return nil; }`, `@end`),
+      "Tests/EXTNilTest.h": lines(`#import "EXTNil.h"`, `@interface EXTNilTest : NSObject`, `@end`),
+      "Tests/EXTNilTest.m": lines(`#import "EXTNilTest.h"`, `@implementation EXTNilTest`, `- (void)testReturnValues { id obj = [EXTNil null]; }`, `@end`),
+    });
+    assert.ok(graph.callersOfBinding("extobjc/EXTNil.m", "null").some((c) => c.file === "Tests/EXTNilTest.m"), JSON.stringify(graph.callersOfBinding("extobjc/EXTNil.m", "null")));
+  });
+
+  test("nix: callPackage-assigned attr access binds the unique buildPackage declaration", async () => {
+    const graph = await build({
+      "default.nix": lines(`{ pkgs }:`, `let`, `  buildPackage = arg: arg;`, `in buildPackage`),
+      "readme.nix": lines(`{ pkgs }:`, `let`, `  naersk = pkgs.callPackage ./default.nix {};`, `  docparse = naersk.buildPackage { src = ./docparse; };`, `in docparse`),
+    });
+    assert.ok(graph.callersOfBinding("default.nix", "buildPackage").some((c) => c.file === "readme.nix"), JSON.stringify(graph.callersOfBinding("default.nix", "buildPackage")));
+  });
+
+  test("razor: <Child> component usage binds the file-stem declaration", async () => {
+    const loaded = await backend();
+    const inputs = [
+      { path: "Shared/Child.razor", content: lines(`<p>child</p>`, `@code {`, `  public string? Title { get; set; }`, `}`) },
+      { path: "Pages/ParentChild.razor", content: lines(`@page "/parent"`, `<Child Title="x" />`) },
+    ];
+    const facts: MultilangSyntaxFileFacts[] = [];
+    for (const input of inputs) facts.push(extractMultilangSyntaxFactsFromSource(input.content, { path: input.path, backend: loaded }));
+    const graph = createMultilangResolverGraph(inputs, facts);
+    assert.ok(graph.callersOfBinding("Shared/Child.razor", "Child").some((c) => c.file === "Pages/ParentChild.razor"), JSON.stringify(graph.callersOfBinding("Shared/Child.razor", "Child")));
   });
 });

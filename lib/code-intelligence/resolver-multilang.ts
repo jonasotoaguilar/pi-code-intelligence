@@ -169,6 +169,11 @@ export function isMultilangTestPath(path: string): boolean {
   const basename = segments[segments.length - 1] ?? "";
   const dirSegments = segments.slice(0, -1);
   if (dirSegments.some((s) => s === "tests" || s === "test" || s === "spec" || s === "__tests__")) return true;
+  // PascalCase test directories: Tests/, LoggingTests/, jvmTest/, src/test...
+  if (dirSegments.some((s) => /^(tests?|specs?)$/i.test(s) || /[a-z0-9](Test|Tests|Spec|Specs)$/.test(s))) return true;
+  // PascalCase test basenames across JVM/Apple/native suites (UtilTest.kt,
+  // LoggingTest.swift, EXTNilTest.m): capitalised Test/Tests/Spec suffix.
+  if (/[A-Za-z0-9](Test|Tests)\.[^./]+$/.test(basename)) return true;
   if (/\.(test|spec)\.[^/]+$/.test(basename)) return true;
   if (/^test_.*\.pyi?$/.test(basename) || /_test\.pyi?$/.test(basename)) return true;
   if (/(_test|\.test)\.go$/.test(basename)) return true;
@@ -554,12 +559,15 @@ export function createMultilangResolverGraph(
       }
     }
     const packageStmt = stmts.find((s) => s.kind === "package");
-    // Single-segment package declarations arrive with a null specifier (no
-    // scoped-identifier node in the syntax facts); recover the name from the
-    // retained statement text (`package demo;`) instead of losing the package.
-    const packageName =
-      packageStmt?.specifier ??
-      (packageStmt !== undefined ? (/^package\s+([A-Za-z_][\w.]*)\s*;?$/.exec(packageStmt.text.trim())?.[1] ?? null) : null);
+    const packageStmtName = (s: NormStmt): string | null =>
+      s.specifier ?? (/^package\s+([A-Za-z_][\w.]*)\s*;?$/.exec(s.text.trim())?.[1] ?? null);
+    // Scala package clauses compose (`package scala` + `package util.parsing.input`
+    // is scala.util.parsing.input); single-segment package declarations may
+    // arrive with a null specifier and are recovered from statement text.
+    const composedPackageName = lang === "scala"
+      ? stmts.filter((s) => s.kind === "package").map(packageStmtName).filter((n): n is string => n !== null).join(".")
+      : "";
+    const packageName = composedPackageName !== "" ? composedPackageName : (packageStmt !== undefined ? packageStmtName(packageStmt) : null);
     const namespaces = new Set<string>();
     for (const rec of decls) if (rec.decl.kind === "namespace" && rec.decl.name !== null) namespaces.add(rec.decl.name);
     graphs.set(path, {
@@ -679,6 +687,21 @@ export function createMultilangResolverGraph(
   function rLoadsOwningPackage(file: string, targetFile: string): boolean {
     const owner = rOwningPackageName(targetFile);
     return owner !== null && !rAmbiguousPackages.has(owner) && rLoadedPackageNames(file).has(owner);
+  }
+  // testthat context: tests under the owning package's own tests/ tree run
+  // with that package loaded (pkgload / R CMD check), so a plain call there
+  // binds only when the caller's owning package IS the target's owning
+  // package (same unambiguous DESCRIPTION root) — a test file belonging to
+  // any other package never binds across packages.
+  function rSamePackageTestFile(file: string, targetFile: string): boolean {
+    const owner = rOwningPackageName(targetFile);
+    if (owner === null || rAmbiguousPackages.has(owner)) return false;
+    if (rOwningPackageName(file) !== owner) return false;
+    let rootDir: string | null = null;
+    for (const [dir, name] of rPackageByDir) if (name === owner) rootDir = dir;
+    if (rootDir === null) return false;
+    const prefix = rootDir === "" ? "tests/" : `${rootDir}/tests/`;
+    return file.startsWith(prefix);
   }
 
   // Python module index: every dotted suffix -> files providing it.
@@ -2457,6 +2480,55 @@ export function createMultilangResolverGraph(
     return false;
   }
 
+  // ObjC header-mediated reachability: a .m file imports a header in its own
+  // directory, that header imports the surface header of the target, and the
+  // target implementation is the surface header's same-stem sibling
+  // (EXTNilTest.m -> EXTNilTest.h -> EXTNil.h -> EXTNil.m). Bounded BFS over
+  // resolved include edges plus same-stem siblings (quoted-import basename
+  // fallback mirrors header search paths when the relative file is absent).
+  function objcHeaderChainReaches(fromFile: string, targetFile: string): boolean {
+    if (fromFile === targetFile) return true;
+    const visited = new Set<string>([fromFile]);
+    const queue: string[] = [fromFile];
+    while (queue.length > 0 && visited.size <= 300) {
+      const cur = queue.shift() as string;
+      const cg = graphs.get(cur);
+      if (cg === undefined) continue;
+      const reached = new Set<string>();
+      for (const p of sortedKept) {
+        if (dirnamePosix(p) === dirnamePosix(cur) && stemOf(p) === stemOf(cur)) reached.add(p);
+      }
+      for (const stmt of cg.stmts) {
+        if (stmt.specifier === null || stmt.kind === "package") continue;
+        const res = stmtResolution(cur, stmt);
+        if (res.status === "resolved" && res.targetFile !== undefined) reached.add(res.targetFile);
+        else if (res.candidates !== undefined) for (const c of res.candidates) reached.add(c);
+        else {
+          const base = basenamePosix(stmt.specifier);
+          for (const p of sortedKept) if (basenamePosix(p) === base) reached.add(p);
+        }
+      }
+      // Headers the ObjC grammar cannot parse still carry their import
+      // lines in the snapshot content; scan them directly (quoted form).
+      const curContent = contentByPath.get(cur) ?? "";
+      for (const m of curContent.matchAll(/^\s*#\s*(?:import|include)\s+"([^"\n]+)"/gm)) {
+        const spec = m[1] as string;
+        const res = resolveModuleInternal(cur, spec);
+        if (res.status === "resolved" && res.targetFile !== undefined) reached.add(res.targetFile);
+        else if (res.candidates !== undefined && res.candidates.length > 0) for (const c of res.candidates) reached.add(c);
+        else {
+          const base = basenamePosix(spec);
+          for (const p of sortedKept) if (basenamePosix(p) === base) reached.add(p);
+        }
+      }
+      for (const p of reached) {
+        if (p === targetFile) return true;
+        if (!visited.has(p)) { visited.add(p); queue.push(p); }
+      }
+    }
+    return false;
+  }
+
   function importSites(): ImportSite[] {
     if (importSitesCache !== undefined) return importSitesCache;
     const sites: ImportSite[] = [];
@@ -2646,7 +2718,14 @@ export function createMultilangResolverGraph(
   function targetInfoFor(targetFile: string, exportedName: string): TargetInfo | null {
     const trace = traceExportTop(targetFile, exportedName);
     if (trace.status === "resolved" && trace.origin !== undefined) {
-      return { originFile: trace.origin.file, originName: trace.origin.name ?? exportedName, declRec: trace.declaration ? graphs.get(trace.origin.file)?.decls.find((r) => r.decl.name === trace.origin?.name && r.decl.range.startUtf16 === trace.declaration?.range.startUtf16) : undefined, trace };
+      // The trace declaration may come from a peer header (ObjC .h/.m pair)
+      // whose range offsets do not exist in the origin file; fall back to
+      // the same-named declaration in the origin file itself.
+      const declRec = trace.declaration
+        ? graphs.get(trace.origin.file)?.decls.find((r) => r.decl.name === trace.origin?.name && r.decl.range.startUtf16 === trace.declaration?.range.startUtf16)
+          ?? graphs.get(trace.origin.file)?.decls.find((r) => r.decl.name === trace.origin?.name)
+        : undefined;
+      return { originFile: trace.origin.file, originName: trace.origin.name ?? exportedName, declRec, trace };
     }
     // Declaration fallback: unexported/package-local definitions (Go helpers,
     // Lua locals) are still call targets even though they are not exports.
@@ -2910,7 +2989,12 @@ export function createMultilangResolverGraph(
             const baseResolvesElsewhere = baseTrace.status === "resolved" && baseTrace.origin !== undefined &&
               baseTrace.origin.file !== target.originFile && !samePackageGroup(baseTrace.origin.file, target.originFile) &&
               baseDecls.some((r) => TYPE_KINDS.has(r.decl.kind));
-            if (!baseIsType && !baseResolvesElsewhere) {
+            // A capitalised receiver that does not trace to the target
+            // origin is an external class (`[NSNull null]`, `[JSON kink]`),
+            // never an instance of the target: abstain here and let the
+            // owner-type structural rule below decide class receivers.
+            const capitalizedExternal = /^[A-Z_]/.test(base) && !(baseTrace.status === "resolved" && baseTrace.origin?.file === target.originFile) && base !== (target.declRec?.decl.enclosingName ?? "");
+            if (!baseIsType && !baseResolvesElsewhere && !capitalizedExternal) {
               const site = importTargets.siteByFile.get(target.originFile) ?? importTargets.siteByFile.get(targetFile) ??
                 [...importTargets.siteByFile.values()][0];
               matched = {
@@ -2948,7 +3032,13 @@ export function createMultilangResolverGraph(
           const eqName = (a: string | null, b: string | null): boolean => a !== null && b !== null && (ciLang ? a.toLowerCase() === b.toLowerCase() : a === b);
           const site = importTargets.siteByFile.get(target.originFile) ?? importTargets.siteByFile.get(targetFile);
           const importsTargetOrSibling = hasImportToTarget || [...importTargets.files].some((f) => samePackageGroup(f, target.originFile) || samePackageGroup(f, targetFile));
-          const groupOk = path === target.originFile || samePackageGroup(path, target.originFile) || dirnamePosix(path) === dirnamePosix(target.originFile) || importsTargetOrSibling;
+          // SwiftPM: Sources/<Module>/ files form the <Module> target, so a
+          // file importing that module (`import Logging`, incl. @testable)
+          // sees the target even across the Tests/ boundary.
+          const swiftModuleDir = basenamePosix(dirnamePosix(target.originFile));
+          const swiftModuleVisible = g.lang === "swift" && g.stmts.some((s) => s.kind === "import" && (s.specifier === swiftModuleDir || s.bindings.some((b) => b.localName === swiftModuleDir || b.sourceName === swiftModuleDir)));
+          const objcVisible = g.lang === "objc" && objcHeaderChainReaches(path, target.originFile);
+          const groupOk = path === target.originFile || samePackageGroup(path, target.originFile) || dirnamePosix(path) === dirnamePosix(target.originFile) || importsTargetOrSibling || swiftModuleVisible || objcVisible;
           const chainForLocal = (localName: string): ProvenanceStep[] => site !== undefined
             ? [stmtStep(path, "import", site.stmt, { targetFile: target.originFile, sourceName: tdecl.name, localName })]
             : [declStep(target.declRec as DeclRec)];
@@ -2979,8 +3069,18 @@ export function createMultilangResolverGraph(
             if (matched === null) {
               const baseDecls = g.declsByName.get(base) ?? [];
               const baseIsInstance = baseDecls.some((r) => r.decl.kind === "variable" || r.decl.kind === "property" || r.decl.kind === "field");
-              const objcInstance = g.lang === "objc" && importsTargetOrSibling && baseDecls.length === 0;
-              if ((baseIsInstance || objcInstance) && groupOk) {
+              // A capitalised receiver with no local declaration is a class
+              // receiver, not an instance: `[NSNull null]` must never bind
+              // to EXTNil's `null` (class receivers bind via owner-type).
+              const objcInstance = g.lang === "objc" && importsTargetOrSibling && baseDecls.length === 0 && !/^[A-Z_]/.test(base);
+              // Kotlin/Scala extension functions are top-level declarations
+              // invoked on a receiver of the extended type (`x.escape()`);
+              // the receiver name is neither the owner type nor necessarily
+              // a local declaration, so a unique snapshot-wide extension
+              // declaration in visibility range is the evidence (guarded
+              // again by the uniqueness check below).
+              const extensionTarget = (g.lang === "kotlin" || g.lang === "scala") && tdecl.enclosingName === null && (tdecl.kind === "function" || tdecl.kind === "method");
+              if ((baseIsInstance || objcInstance || extensionTarget) && groupOk) {
                 const groupFiles = new Set<string>([path, target.originFile, ...packagePeerFiles(target.originFile), ...packagePeerFiles(path)]);
                 for (const p of sortedKept) {
                   if (dirnamePosix(p) === dirnamePosix(target.originFile) || dirnamePosix(p) === dirnamePosix(path)) groupFiles.add(p);
@@ -2994,9 +3094,67 @@ export function createMultilangResolverGraph(
                   }
                 }
                 const only = [...hits][0];
-                if (hits.size === 1 && only !== undefined && only.startsWith(`${target.originFile}#`)) {
+                let extensionUnique = true;
+                if (extensionTarget && !baseIsInstance && !objcInstance) {
+                  extensionUnique = false;
+                  const everywhere = new Set<string>();
+                  for (const p of sortedKept) {
+                    const pg = graphs.get(p);
+                    if (pg === undefined) continue;
+                    for (const r of pg.decls) {
+                      if (eqName(r.decl.name, prop) && (r.decl.kind === "method" || r.decl.kind === "function")) everywhere.add(`${p}#${String(r.decl.range.startUtf16)}`);
+                    }
+                  }
+                  extensionUnique = everywhere.size === 1 && [...everywhere][0] === only;
+                }
+                if (extensionUnique && hits.size === 1 && only !== undefined && only.startsWith(`${target.originFile}#`)) {
                   matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
                 }
+              }
+            }
+            // Solidity `using SafeMath for uint;` makes the library's
+            // functions callable in dot notation on any uint receiver,
+            // including chained results (`rootK.mul(5).add(...)`): the
+            // using-for directive naming the target's library plus a
+            // unique library declaration for the property is the evidence.
+            if (matched === null && g.lang === "solidity" && tdecl.enclosingName !== null && path !== target.originFile) {
+              const content = contentByPath.get(path) ?? "";
+              const usingLibs = new Set<string>();
+              for (const m of content.matchAll(/\busing\s+([A-Za-z_][\w]*)\s+for\b/g)) usingLibs.add(m[1] as string);
+              if (usingLibs.has(tdecl.enclosingName)) {
+                const baseDecls = g.declsByName.get(base) ?? [];
+                const baseIsType = baseDecls.some((r) => TYPE_KINDS.has(r.decl.kind));
+                const hits = new Set<string>();
+                for (const p of sortedKept) {
+                  const pg = graphs.get(p);
+                  if (pg === undefined) continue;
+                  for (const r of pg.decls) {
+                    if (eqName(r.decl.name, prop) && r.decl.enclosingName !== null && usingLibs.has(r.decl.enclosingName)) hits.add(`${p}#${String(r.decl.range.startUtf16)}`);
+                  }
+                }
+                const onlyHit = [...hits][0];
+                if (!baseIsType && hits.size === 1 && onlyHit !== undefined && onlyHit.startsWith(`${target.originFile}#`)) {
+                  matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
+                }
+              }
+            }
+            // Nix attribute access (`naersk.buildPackage { ... }`): the base
+            // is a local binding assigned from `pkgs.callPackage <target>`
+            // (readme.nix shape) or any callPackage application, and the
+            // attribute name is declared exactly once in the snapshot.
+            if (matched === null && g.lang === "nix" && tdecl.enclosingName === null && (tdecl.kind === "variable" || tdecl.kind === "function" || tdecl.kind === "method")) {
+              const baseRecs = g.declsByName.get(base) ?? [];
+              const baseText = baseRecs.map((r) => r.decl.text).join("\n");
+              const strongRef = baseText.includes(basenamePosix(target.originFile));
+              const callPackageAssign = /\bcallPackage\b/.test(baseText);
+              const uniqFiles = new Set<string>();
+              for (const p of sortedKept) {
+                const pg = graphs.get(p);
+                if (pg === undefined) continue;
+                for (const r of pg.decls) if (eqName(r.decl.name, prop) && (r.decl.kind === "variable" || r.decl.kind === "function" || r.decl.kind === "method")) uniqFiles.add(p);
+              }
+              if (baseRecs.length > 0 && (strongRef || callPackageAssign) && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+                matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
               }
             }
             // R qualified calls bind only to their own package: `pkg::fn`
@@ -3029,7 +3187,7 @@ export function createMultilangResolverGraph(
               // Provenance: SOME library()/require() is not proof — only
               // loading the TARGET's owning (DESCRIPTION-declared) package,
               // or a resolved source()/import edge to this target, binds.
-              const hasWorkspaceLoad = rLoadsOwningPackage(path, target.originFile) || hasImportToTarget;
+              const hasWorkspaceLoad = rLoadsOwningPackage(path, target.originFile) || hasImportToTarget || rSamePackageTestFile(path, target.originFile);
               const shadow = (g.declsByName.get(base) ?? []).length > 0;
               const uniqFiles = new Set<string>();
               for (const p of sortedKept) {
@@ -3039,6 +3197,20 @@ export function createMultilangResolverGraph(
               }
               if (hasWorkspaceLoad && !shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
                 matched = { confidence: "textual-candidate", via: "direct", specifier: "", chain: [declStep(target.declRec as DeclRec)], localName: base };
+              }
+            } else if (g.lang === "razor" && tdecl.enclosingName === null && path !== target.originFile && stemOf(target.originFile) === base) {
+              // `<Child />` component usage: the PascalCase tag names the
+              // file-stem component; bind only when the stem is unique in
+              // the snapshot and the caller declares no shadow of its own.
+              const uniqFiles = new Set<string>();
+              for (const p of sortedKept) {
+                if (stemOf(p) !== base) continue;
+                const pg = graphs.get(p);
+                if (pg !== undefined && pg.decls.some((r) => eqName(r.decl.name, base))) uniqFiles.add(p);
+              }
+              const shadow = (g.declsByName.get(base) ?? []).some((r) => r.file !== target.originFile);
+              if (!shadow && uniqFiles.size === 1 && uniqFiles.has(target.originFile)) {
+                matched = { confidence: "resolved-config", via: "direct", specifier: site?.stmt.specifier ?? "", chain: chainForLocal(base), localName: base };
               }
             } else if (g.lang === "cobol" && tdecl.kind === "module" && path !== target.originFile) {
               const uniqFiles = new Set<string>();

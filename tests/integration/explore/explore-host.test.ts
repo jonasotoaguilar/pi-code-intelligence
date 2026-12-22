@@ -183,17 +183,17 @@ describe("explore on the installed host", () => {
     assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
     assert.equal(result.intent.shape, "question");
 
-    // CIE gap (tracked for the next phase): a natural-language flow query ("session
-    // refresh") does not match the `refreshSession` declaration structurally, so the
-    // implementation is located by the textual path and CIE honestly reports no-matches.
-    // What must hold now: the exact implementation is located with verified ranges, the
-    // test candidate is found, and no external structural provider is involved.
-    const implementation = items(result).find((item) => item.relativePath === "src/session.ts" && item.startLine === 10);
+    // Natural-language flow query ("session refresh"): CIE's segment fallback now
+    // answers structurally — the `refreshSession` declaration is found by its
+    // camelCase segments and labelled inferred (never verified), with its real
+    // verified range; the textual path corroborates the same implementation.
+    const implementation = items(result).find((item) => item.relativePath === "src/session.ts" && item.startLine === 10 && item.symbol === "refreshSession");
     assert.ok(implementation, JSON.stringify(items(result)));
     assert.ok(implementation.endLine >= implementation.startLine, "a verified range, never a fabricated one");
-    assert.equal(implementation.symbol, undefined, "text evidence carries no symbol claim");
+    assert.equal(implementation.symbol, "refreshSession");
+    assert.equal(implementation.provenance.provider, "cie");
     assert.notEqual(implementation.provenance.provider, "codegraph");
-    assert.equal(implementation.confidence, "verified");
+    assert.equal(implementation.confidence, "inferred");
     assert.equal(implementation.freshness, "current");
     assert.ok(
       items(result).some((item) => item.relativePath === "tests/session.test.ts"),
@@ -270,9 +270,9 @@ describe("explore on the installed host", () => {
     assert.ok(items(result).length > 0, "text evidence answered");
     const structural = provider(result, "structural");
     assert.ok(structural, JSON.stringify(result.coverage.providers));
-    assert.equal(structural.status, "no-matches", "CIE reports the natural-language gap honestly; text answers");
+    assert.equal(structural.status, "answered", "CIE segment fallback answers the natural-language query structurally");
     const rendered = text(record);
-    assert.match(rendered, /^providers: cie \(structural\) no-matches/m);
+    assert.match(rendered, /^providers: cie \(structural\) answered/m);
     assert.doesNotMatch(rendered, /codegraph/i);
     assert.match(rendered, /src\/session\.ts:10/, "the implementation is located natively");
   });

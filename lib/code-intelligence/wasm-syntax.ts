@@ -636,23 +636,24 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
     const reason = `${kind} facts truncated at cap`;
     if (!w.limitReasons.includes(reason)) w.limitReasons.push(reason);
   };
-  const pushDecl = (name: string | null, kind: string, declCtx: WalkCtx, visibilityOverride?: string | null): void => {
+  const pushDecl = (name: string | null, kind: string, declCtx: WalkCtx, visibilityOverride?: string | null, at?: { start: number; end: number }): void => {
     if (name === null || name === "") return;
     if (insideError && node.hasError) return;
     if (w.declarations.length >= w.maxFacts) { noteTrunc("declaration"); return; }
     const visibility = visibilityOverride ?? detectVisibility(node) ?? declCtx.visibility;
     const exported = !["variable", "property", "field"].includes(kind) && visibility !== "private";
-    w.declarations.push({ name, kind, exported, visibility, enclosingName: declCtx.enclosingName, ...rng });
+    w.declarations.push({ name, kind, exported, visibility, enclosingName: declCtx.enclosingName, ...(at ?? rng) });
   };
-  const pushCall = (calleeText: string | null, kind: "call" | "new" | "command" | "macro" = "call"): void => {
+  const pushCall = (calleeText: string | null, kind: "call" | "new" | "command" | "macro" = "call", at?: { start: number; end: number }): void => {
     if (calleeText === null || calleeText.trim() === "" || insideError) return;
     if (w.calls.length >= w.maxFacts) { noteTrunc("call"); return; }
     const { base, property } = calleeParts(calleeText);
     w.calls.push({
       kind, calleeText: calleeText.trim(), calleeBaseName: base, calleePropertyName: property,
-      enclosingName: ctx.enclosingName, ...rng,
+      enclosingName: ctx.enclosingName, ...(at ?? rng),
     });
   };
+  const rangeOf = (n: WasmNodeLike): { start: number; end: number } => ({ start: w.utf16ByByte[n.startIndex] ?? 0, end: w.utf16ByByte[n.endIndex] ?? 0 });
   const binding = (sourceName: string, localName: string | null, kind: WasmRawBinding["kind"], at: { start: number; end: number } = rng): WasmRawBinding =>
     ({ sourceName, localName, kind, isTypeOnly: false, start: at.start, end: at.end });
   const pushStmt = (stmt: Omit<WasmRawStatement, "start" | "end"> & { at?: { start: number; end: number } }): void => {
@@ -792,7 +793,13 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         }
         if (type === "property_declaration" && ctx.enclosingKind === "type") kind = "property";
         if (type === "function_declaration" && ctx.enclosingKind === "type") kind = "method";
-        pushDecl(name, kind, ctx);
+        // A preceding attribute (e.g. `@inlinable` on its own line) is part of
+        // the modifiers node, so the declaration would start one line above
+        // the `func` line gold points at; anchor the range at `func`.
+        const funcKid = (type === "function_declaration" || type === "protocol_function_declaration")
+          ? allKids(node).find((k) => k.type === "func")
+          : undefined;
+        pushDecl(name, kind, ctx, undefined, funcKid !== undefined ? { start: rangeOf(funcKid).start, end: rng.end } : undefined);
         visitKids(childCtxFor(name, kind));
         return;
       }
@@ -830,7 +837,18 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
       }
       if (declTable !== undefined && declTable[type] !== undefined) {
         let kind = declTable[type] as string;
-        const name = nameFrom(node, []);
+        // Extension declarations (`fun String.escapeIfNecessary()`) carry the
+        // receiver as a user_type before the dot; the fallback in nameFrom
+        // would otherwise name the declaration after the receiver type. The
+        // declared name is the direct simple_identifier before the parameter
+        // list (the receiver type_identifier is nested, never direct).
+        let name = nameFrom(node, []);
+        if (type === "function_declaration" || type === "property_declaration") {
+          for (const kid of kids(node)) {
+            if (kid.type === "function_value_parameters" || kid.type === "function_body") break;
+            if (kid.type === "simple_identifier") name = kid.text.trim();
+          }
+        }
         if (type === "class_declaration" || type === "object_declaration") {
           const head = node.text.slice(0, 120);
           if (/\binterface\b/.test(head.split(name ?? "\0")[0] ?? "")) kind = "interface";
@@ -971,6 +989,13 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         visitKids(ctx);
         return;
       }
+      if (type === "field_expression") {
+        // Paren-less member access (`op.lineContents`) invokes a parameterless
+        // def; emit it as a call fact (the resolver binds only unique owners).
+        pushCall(dottedText(node));
+        visitKids(ctx);
+        return;
+      }
       break;
     }
     case "objc": {
@@ -989,11 +1014,16 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         const kind = declTable[type] as string;
         let name: string | null;
         if (kind === "method") {
+          // Selector parts are the direct identifiers before the body;
+          // method_parameter kids contribute an (anonymous) colon segment.
+          // Descending into compound_statement (the body) would leak body
+          // identifiers such as `singleton` into the name (`null:singleton`).
           const parts: string[] = [];
           for (const kid of kids(node)) {
+            if (kid.type === "compound_statement") break;
             if (kid.type === "method_type") continue;
-            const text = idText(kid);
-            if (text !== null) parts.push(text);
+            if (kid.type === "method_parameter") { parts.push(""); continue; }
+            if (isIdentifierType(kid.type)) parts.push(kid.text.trim());
           }
           name = parts.length > 0 ? parts.join(":") : null;
         } else if (kind === "property") {
@@ -1280,7 +1310,12 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
       if (type === "fun_decl") {
         const clause = kids(node).find((k) => k.type === "function_clause") ?? node;
         const name = idText(field(clause, "name"));
-        pushDecl(name, "function", ctx);
+        // The clause range can start at the newline terminating the preceding
+        // -spec line; the declaration line is the clause's own first line.
+        const at = rangeOf(clause);
+        let declStart = at.start;
+        while (declStart < at.end && /\s/.test(w.source[declStart] as string)) declStart += 1;
+        pushDecl(name, "function", ctx, undefined, { start: declStart, end: at.end });
         visitKids(childCtxFor(name, "function"));
         return;
       }
@@ -1625,25 +1660,36 @@ function visit(w: Walker, node: WasmNodeLike, ctx: WalkCtx, insideError: boolean
         visitKids(ctx);
         return;
       }
-      if (type === "expression") {
-        // Traversal reference shape (probed): `expression -> variable_expr
-        // + get_attr*`, e.g. `var.aws_region`, `module.m.out`,
-        // `aws_instance.web.id`. Terraform references are not calls, but the
-        // call-fact channel is the reference evidence the resolver consumes;
+      {
+        // Traversal reference shape (probed): `variable_expr + get_attr+`
+        // as direct siblings under their parent (expression, binary_operation,
+        // conditional, ...), e.g. `var.aws_region`, `var.create_bucket && x`.
+        // Scanning every node's direct kids catches traversals nested inside
+        // binary/conditional operations exactly once (at their parent);
         // a bare `variable_expr` with no get_attr is a plain name, not a
         // traversal, and stays unclaimed.
-        const named = kids(node);
-        const head = named[0];
-        if (head !== undefined && head.type === "variable_expr" && named.length > 1 && named.slice(1).every((k) => k.type === "get_attr")) {
+        const named = allKids(node).filter((k) => k.isNamed);
+        for (let i = 0; i < named.length; i += 1) {
+          const head = named[i] as WasmNodeLike;
+          if (head.type !== "variable_expr") continue;
           const parts = [head.text.trim()];
-          for (const ga of named.slice(1)) {
+          let j = i + 1;
+          while (j < named.length && (named[j] as WasmNodeLike).type === "get_attr") {
+            const ga = named[j] as WasmNodeLike;
             const tail = idText(kids(ga)[0] ?? null) ?? ga.text.replace(/^\./, "").trim();
             if (tail !== "") parts.push(tail);
+            j += 1;
           }
-          if (parts.length > 1) pushCall(parts.join("."));
+          if (parts.length > 1) {
+            const lastGa = named[j - 1] as WasmNodeLike;
+            pushCall(parts.join("."), "call", { start: rangeOf(head).start, end: rangeOf(lastGa).end });
+          }
+          i = j - 1;
         }
-        visitKids(ctx);
-        return;
+        if (type === "expression" || type === "binary_operation" || type === "operation") {
+          visitKids(ctx);
+          return;
+        }
       }
       break;
     }

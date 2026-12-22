@@ -1601,6 +1601,23 @@ function extractRazorFacts(
     const callee = m[1] as string;
     calls.push({ kind: "call", calleeText: callee, calleeBaseName: callee.split(".")[0] ?? callee, calleePropertyName: callee.includes(".") ? (callee.split(".").pop() as string) : null, text: m[0], enclosingName: null, range: rangeIn(m.index + 1, m.index + 1 + callee.length) });
   }
+  // Component (file-level) declaration: a .razor file IS its component,
+  // named by the PascalCase file stem at line 1 (mirrors the SFC stem decl).
+  const razorStem = sfcStem(path);
+  if (/^[A-Z][A-Za-z0-9]*$/.test(razorStem)) {
+    const firstBreak = source.indexOf("\n");
+    const compEnd = firstBreak === -1 ? source.length : firstBreak;
+    declarations.push({
+      name: razorStem,
+      kind: "class",
+      exported: true,
+      visibility: null,
+      enclosingName: null,
+      signature: "<razor component>",
+      text: source.slice(0, Math.min(source.length, 200)),
+      range: rangeIn(0, compEnd),
+    });
+  }
   const tagRe = /<([A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*)/g;
   for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
     if (inMask(m.index)) continue;

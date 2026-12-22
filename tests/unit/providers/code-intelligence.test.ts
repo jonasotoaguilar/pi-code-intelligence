@@ -1243,4 +1243,24 @@ describe("createCodeIntelligenceProvider: worktree/branch isolation (T22)", () =
       tree.cleanup(); await provider.close();
     }
   });
+
+  test("search: a natural-language segment term finds the camelCase declaration as inferred", async () => {
+    const tree = fixture();
+    tree.write("src/session.ts", `export function refreshSession(state: string): string { return state }\n`);
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const ctx = contextFor(tree.root);
+      const segment = await provider.search(ctx, { term: "refresh" });
+      assert.equal(segment.status, "ok", JSON.stringify(segment));
+      const items = (valued(segment).value as { items: readonly Record<string, unknown>[] }).items;
+      const hit = items.find((i) => i["name"] === "refreshSession");
+      assert.ok(hit, JSON.stringify(items));
+      assert.equal(hit["confidence"], "inferred");
+      const exact = await provider.search(ctx, { term: "refreshSession" });
+      const exactItems = (valued(exact).value as { items: readonly Record<string, unknown>[] }).items;
+      assert.equal(exactItems.find((i) => i["name"] === "refreshSession")?.["confidence"], "verified");
+    } finally {
+      tree.cleanup(); await provider.close();
+    }
+  });
 });

@@ -1100,6 +1100,45 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         });
       }
     }
+    // Natural-language segment fallback: a question term such as `refresh`
+    // names no exact symbol (`refreshSession`), so when the exact lookup
+    // found nothing, declarations whose camelCase/snake_case segments
+    // contain every term segment are offered as INFERRED evidence (never
+    // verified) with their real ranges byte-verified below.
+    if (byRange.size === 0) {
+      const segmentsOf = (name: string): string[] =>
+        name.split(/[^A-Za-z0-9]+/).flatMap((part) =>
+          part.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").split(" "),
+        ).map((s) => s.toLowerCase()).filter((s) => s !== "");
+      const termSegments = segmentsOf(query.term);
+      const segmentMatches = (name: string | null): boolean => {
+        if (name === null || termSegments.length === 0) return false;
+        const segs = segmentsOf(name);
+        return termSegments.every((t) => segs.includes(t)) || segs.join("") === termSegments.join("");
+      };
+      for (const [file, facts] of entry.ws.factsByPath) {
+        if (entry.multilangFacts.has(file)) continue;
+        for (const decl of facts.declarations) {
+          if (!segmentMatches(decl.name)) continue;
+          addCandidate({
+            file, range: decl.range, name: decl.name as string, symbolKind: decl.kind,
+            signature: decl.signature !== "" ? decl.signature : firstLine(decl.text),
+            declaration: true, operation: "search:declaration", inferred: true,
+          });
+        }
+      }
+      for (const [file, facts] of entry.multilangFacts) {
+        const grammar = facts.grammar ?? "unknown";
+        for (const decl of facts.declarations) {
+          if (!segmentMatches(decl.name)) continue;
+          addCandidate({
+            file, range: decl.range, name: decl.name as string, symbolKind: decl.kind,
+            signature: decl.signature, declaration: true,
+            operation: `search:multilang-declaration:${grammar}`, inferred: true,
+          });
+        }
+      }
+    }
     const candidates = [...byRange.values()].sort(
       (a, b) =>
         a.file.localeCompare(b.file) ||
