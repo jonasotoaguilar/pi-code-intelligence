@@ -26,7 +26,7 @@ Official references (reviewed 2026-12-20):
   explicitly configured).
 - **CIE (Code Intelligence Engine)** is deterministic code evidence: syntax/statements/imports/
   exports, import-origin/reexport resolution, callers/tests/impact/flow, verified current bytes
-  and hashes, content-addressed worktree index, with CodeGraph/ripgrep fallback.
+  and hashes, content-addressed worktree index, with ripgrep fallback.
 - **Together:** Engram answers “what did we decide/learn/convention apply?”; CIE answers “what does
   the code currently say, where, and with what provenance?”. A knowledge assertion about code is
   advisory until verified against current CIE/source bytes; conflicts are labeled, not silently

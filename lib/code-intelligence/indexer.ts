@@ -40,8 +40,8 @@
  * Safety: source files are never mutated; the store lives at an injected
  * path or the cache/env convention (`PI_CIE_INDEX_STORE`, else
  * `$XDG_CACHE_HOME`/`~/.cache` + `pi-code-intelligence/cie-index.db`) and a
- * store path containing a `.codegraph` segment is refused outright — this
- * manager never touches `.codegraph`/CodeGraph. Worktree identity is derived
+ * store path inside a hidden index/cache directory is refused outright.
+ * Worktree identity is derived
  * without a shell: explicit key, else a hash of workspace id + git common
  * dir (read from `.git`/`commondir` files) + canonical root.
  *
@@ -253,6 +253,17 @@ export function defaultCieIndexStorePath(
   return join(base, "pi-code-intelligence", "cie-index.db");
 }
 
+/**
+ * Store paths refuse hidden index/cache directories generically. The known
+ * cache roots (`.cache`, `.local`) stay allowed: the default store lives
+ * under `$XDG_CACHE_HOME`/`~/.cache`.
+ */
+function isHiddenStorePath(storePath: string): boolean {
+  return storePath
+    .split(sep)
+    .some((segment) => segment.startsWith(".") && segment !== "." && segment !== ".." && segment !== ".cache" && segment !== ".local");
+}
+
 function isValidManifestKey(key: string): boolean {
   if (key.length === 0 || key.length > 256) return false;
   for (const ch of key) {
@@ -391,8 +402,8 @@ export class CieIndexManager {
     const raw = options.storePath ?? defaultCieIndexStorePath();
     this.#storePath = raw === ":memory:" ? raw : resolve(raw);
     this.#storePathInvalid =
-      this.#storePath !== ":memory:" && this.#storePath.split(sep).includes(".codegraph")
-        ? "store path contains a .codegraph segment; refusing to touch it"
+      this.#storePath !== ":memory:" && isHiddenStorePath(this.#storePath)
+        ? "store path is inside a hidden directory; refusing to touch it"
         : null;
   }
 
@@ -788,7 +799,7 @@ export class CieIndexManager {
       if (filename !== null && filename.length > 0) {
         const rel = String(filename).split(sep).join("/");
         const segments = rel.split("/");
-        if (segments.includes(".codegraph") || segments.includes(".git")) return;
+        if (segments.some((segment) => segment.startsWith("."))) return;
         this.notePathChanged(state.handle, rel);
       } else {
         this.notePathChanged(state.handle);

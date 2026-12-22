@@ -565,10 +565,11 @@ describe("extension wiring", () => {
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
   });
 
-  test("a config with the removed structural value is discarded whole and search still answers via cie, creating no external index", async () => {
-    const { agentDir, cwd, host, ctx } = await harness(true);
+  test("a config with the removed structural value warns, stays byte-identical, is discarded whole, and search still answers via cie", async () => {
+    const { agentDir, cwd, host, ctx, notifications } = await harness(true);
     await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-    await writeFile(join(agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: "codegraph" } }), "utf8");
+    const configBytes = JSON.stringify({ providers: { structural: "codegraph" } });
+    await writeFile(join(agentDir, "code-intelligence", "config.json"), configBytes, "utf8");
     await mkdir(join(cwd, "src"), { recursive: true });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
     await writeFile(join(cwd, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
@@ -579,7 +580,30 @@ describe("extension wiring", () => {
     assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
     assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
     assert.equal(await exists(join(cwd, ".codegraph")), false, "no external index may be created");
+    const warning = notifications.find((n) => /config/i.test(n) && /providers\.structural/.test(n)) ?? "";
+    assert.match(warning, /providers\.structural/, `expected a config warning naming the field, got: ${notifications.join(" | ")}`);
+    assert.doesNotMatch(warning, /codegraph/i, "the warning must not echo the removed provider name");
+    assert.equal(await readFile(join(agentDir, "code-intelligence", "config.json"), "utf8"), configBytes, "the invalid config file stays byte-identical");
     await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+  });
+
+  test("a config with any other invalid structural value warns the same way, and explicit cie/none stay silent", async () => {
+    const bad = await harness(true);
+    await mkdir(join(bad.agentDir, "code-intelligence"), { recursive: true });
+    const badBytes = JSON.stringify({ providers: { structural: "bogus-provider" } });
+    await writeFile(join(bad.agentDir, "code-intelligence", "config.json"), badBytes, "utf8");
+    await emit(bad.host, "session_start", { type: "session_start", reason: "startup" }, bad.ctx);
+    assert.ok(bad.notifications.some((n) => /providers\.structural/.test(n)), bad.notifications.join(" | "));
+    assert.equal(await readFile(join(bad.agentDir, "code-intelligence", "config.json"), "utf8"), badBytes);
+    await emit(bad.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, bad.ctx);
+    for (const value of ["cie", "none"] as const) {
+      const good = await harness(true);
+      await mkdir(join(good.agentDir, "code-intelligence"), { recursive: true });
+      await writeFile(join(good.agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: value } }), "utf8");
+      await emit(good.host, "session_start", { type: "session_start", reason: "startup" }, good.ctx);
+      assert.equal(good.notifications.some((n) => /providers\.structural/.test(n)), false, `${value} must resolve without a warning`);
+      await emit(good.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, good.ctx);
+    }
   });
 
   test("structuralProviders selects cie/none by config, with no fallback provider, spawning nothing", async () => {

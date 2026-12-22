@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-import { DEFAULT_CONFIG, type Config, type ConfigLayerName } from "../../contracts/config.ts";
+import { DEFAULT_CONFIG, type Config, type ConfigDiagnostic, type ConfigLayerName } from "../../contracts/config.ts";
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
 import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
@@ -115,7 +115,7 @@ interface SessionState {
   features: Record<string, boolean>;
   storage: DoctorStorageState;
   /** Where the effective configuration came from and whether the project layer was allowed. */
-  loaded?: Pick<LoadedConfig, "sources"> & { projectTrusted: boolean };
+  loaded?: Pick<LoadedConfig, "sources" | "diagnostics"> & { projectTrusted: boolean };
   /**
    * The compatibility adapter's read of this session: the observed integration mode, the overlay
    * and child provenance, and the resolved role and model profile `doctor` reports.
@@ -184,6 +184,19 @@ function idleState(cwd = ""): SessionState {
 function configLayers(sources: LoadedConfig["sources"]): ConfigLayerName[] {
   const present = new Set<ConfigLayerName>(Object.values(sources));
   return (["global", "project", "session"] as const).filter((layer) => present.has(layer));
+}
+
+/**
+ * One startup warning for invalid configuration, or undefined when every layer was valid.
+ * An invalid layer is discarded whole by resolution; name the rejected field and the next
+ * action here, so the fallback never reads as the configured choice. The untrusted-project
+ * notice is excluded: an ignored project file is expected, not an invalid value.
+ */
+function configWarning(diagnostics: readonly ConfigDiagnostic[]): string | undefined {
+  const shown = diagnostics.filter((d) => d.code !== "untrusted");
+  if (shown.length === 0) return undefined;
+  const parts = shown.map((d) => `${d.layer} config${d.path === "" ? "" : ` ${d.path}`}: ${d.message}`);
+  return `Invalid configuration; layer discarded. ${parts.join("; ")}. Fix the value and restart; the config file was not changed and defaults stay in effect.`;
 }
 
 /** The effective configuration this session resolved; absent until a session start read it. */
@@ -396,7 +409,7 @@ async function openSession(
     config: loaded.config,
     features: gateFlags(loaded.config),
     storage: { status: "not-opened" },
-    loaded: { sources: loaded.sources, projectTrusted: trusted },
+    loaded: { sources: loaded.sources, diagnostics: loaded.diagnostics, projectTrusted: trusted },
     cwd: ctx.cwd,
   };
   if (loaded.config.features.autoTest === true) {
@@ -1277,6 +1290,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         agentDir(),
         gateReport,
       );
+      const warning = configWarning(box.state.loaded?.diagnostics ?? []);
+      if (warning !== undefined) {
+        try {
+          ctx.ui?.notify(warning, "warning");
+        } catch {
+          // A notification that cannot be shown never blocks the session.
+        }
+      }
       // No structural work at session start; initialization stays lazy, on first use.
       if (box.state.features.recall === true && box.state.store !== undefined && !recallToolRegistered) {
         // Read through the live box, so a store closed at shutdown answers `unavailable`.

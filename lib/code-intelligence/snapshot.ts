@@ -19,7 +19,7 @@
  * - Symlinks are never followed: symlinked directories and files are skipped
  *   and recorded, so an escape through a link cannot leak outside content.
  * - Only regular files load. Default-skipped directories (`.git`,
- *   `node_modules`, `.codegraph`, build/cache output) and hidden directories
+ *   `node_modules`, build/cache output) and hidden directories
  *   are configurable (`excludeDirs` replaces the defaults when supplied,
  *   `includeHidden` opts hidden directories in).
  * - Included files are the CIE-supported syntax extensions
@@ -63,7 +63,6 @@ export const SNAPSHOT_DEFAULT_MAX_FILE_BYTES = SYNTAX_MAX_SOURCE_BYTES;
 export const SNAPSHOT_DEFAULT_EXCLUDE_DIRS: readonly string[] = Object.freeze([
   ".git",
   "node_modules",
-  ".codegraph",
   ".cache",
   ".next",
   ".nuxt",

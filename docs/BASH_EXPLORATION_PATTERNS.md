@@ -1,6 +1,6 @@
 # Bash exploration patterns observed in sessions and benchmarks
 
-This catalog exists to drive a native, CodeGraph-independent code-intelligence provider ("Gentle
+This catalog exists to drive a native code-intelligence provider ("Gentle
 Graph"). It records how the agent actually explores with Bash and tools, what evidence each
 command combination produces, how many turns/tokens it consumes, and what native operation could
 replace it (or must not).

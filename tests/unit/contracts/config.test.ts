@@ -84,7 +84,7 @@ describe("DEFAULT_CONFIG", () => {
     const none = resolve({ projectTrusted: true, global: { providers: { structural: "none" } } });
     assert.equal(none.config.providers.structural, "none");
     // The removed structural value is unsupported: the layer is discarded whole, default stays.
-    const removed = resolve({ projectTrusted: true, global: { providers: { structural: "codegraph" } } });
+    const removed = resolve({ projectTrusted: true, global: { providers: { structural: "legacy-provider" } } });
     assert.equal(removed.config.providers.structural, "cie");
     assert.ok(removed.diagnostics.some((d) => d.path === "providers.structural" && d.layer === "global"));
   });
@@ -261,7 +261,7 @@ describe("validateConfigLayer", () => {
 
   it("accepts cie as a structural provider value and rejects other names", () => {
     assert.equal(validateConfigLayer({ providers: { structural: "cie" } }).ok, true);
-    assert.equal(validateConfigLayer({ providers: { structural: "codegraph" } }).ok, false);
+    assert.equal(validateConfigLayer({ providers: { structural: "legacy-provider" } }).ok, false);
     assert.equal(validateConfigLayer({ providers: { structural: "none" } }).ok, true);
     for (const value of ["code-intelligence", "CIE", "auto", 1, null]) {
       const result = validateConfigLayer({ providers: { structural: value } });

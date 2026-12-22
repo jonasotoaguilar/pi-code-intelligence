@@ -132,16 +132,15 @@ Sources: local RTK clone `/home/sv-home/dev/upstream/rtk` and repo studies
   (bytes/4 proxy, gold recall, wall/RSS), paid model runs only with explicit cap.
 - **Multi-language smoke:** use upstream `serena/test/resources/repos/*` fixtures and pinned real
   repos (`vitest`, `nest`, `hono`, `fastify`, `express`, plus Python/Rust/Go/Java/C/C++/C#/Ruby/
-  Lua/Bash) to test grammar/statement coverage and fallback honesty; compare CodeGraph/Bash.
+  Lua/Bash) to test grammar/statement coverage and fallback honesty; compare the retired external provider/Bash.
 - **Real-project check:** read-only snapshots/temp copies only; never index private repos in
   place; verify outputs against gold facts/source bytes.
 
 ## 5. What to build next (T6+)
 
-1. CIE `StructuralProvider` adapter + optional provider/config switch (`providers.structural`
-   new value + opt-in flag, project tighten-only; CodeGraph/ripgrep fallback), returning the
-   evidence above with plans to surface provenance correctly (retrieval currently hardcodes
-   `codegraph` name/ops).
+1. CIE `StructuralProvider` adapter + provider/config switch (`providers.structural`:
+   `cie` default, `none` tightens; ripgrep textual fallback), returning the evidence above
+   with provenance surfaced as `cie`.
 2. Background/lazy indexer + watcher/backstop + worktree/multi-session manifest reuse, with
    generated/ignored/binary/size limits and own-child lifecycle; no new model-facing tool.
 3. Tool surface experiments only as benchmark arms after CIE is wired; no default change until

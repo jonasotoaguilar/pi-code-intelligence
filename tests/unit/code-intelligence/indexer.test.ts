@@ -3,7 +3,7 @@
  * reuse across worktrees, edit/delete/rename/untracked refresh, two managers
  * sharing one store (multi-session), watcher/manual-note refresh, stale
  * labelling, cancellation/caps/scope/symlink handling, persistence, and
- * cleanup without touching `.codegraph`.
+ * cleanup without touching hidden legacy index directories.
  */
 
 import assert from "node:assert/strict";
@@ -151,7 +151,7 @@ describe("CieIndexManager: lazy start, persistence, store path", () => {
     }
   });
 
-  test("default store path follows env/cache convention and refuses a .codegraph location", async () => {
+  test("default store path follows env/cache convention and refuses a hidden legacy-index location", async () => {
     assert.equal(
       defaultCieIndexStorePath({ XDG_CACHE_HOME: "/tmp/cache-x" }),
       "/tmp/cache-x/pi-code-intelligence/cie-index.db",
@@ -162,10 +162,10 @@ describe("CieIndexManager: lazy start, persistence, store path", () => {
     );
     const tree = makeTempTree("pi-cie-indexer-");
     try {
-      const bad = createCieIndexManager({ storePath: join(tree.root, ".codegraph", "cie.db") });
+      const bad = createCieIndexManager({ storePath: join(tree.root, ".legacy-index", "cie.db") });
       const started = await bad.start();
       assert.equal(started.status, "unavailable");
-      assert.equal(existsSync(join(tree.root, ".codegraph")), false, ".codegraph must never be created/touched");
+      assert.equal(existsSync(join(tree.root, ".legacy-index")), false, "the hidden legacy directory must never be created/touched");
       await bad.close();
     } finally {
       tree.cleanup();
@@ -361,7 +361,7 @@ describe("CieIndexManager: refresh semantics", () => {
   });
 });
 
-describe("CieIndexManager: safety (scope, symlink, .codegraph)", () => {
+describe("CieIndexManager: safety (scope, symlink, hidden legacy dirs)", () => {
   test("scope denial is typed and writes no manifest; symlinks are skipped fail-closed", async () => {
     const { tree, storePath, manager } = await fixture();
     const other = makeTempTree("pi-cie-indexer-other-");
@@ -400,18 +400,18 @@ describe("CieIndexManager: safety (scope, symlink, .codegraph)", () => {
     }
   });
 
-  test("never touches .codegraph inside the workspace", async () => {
+  test("never touches a hidden legacy index directory inside the workspace", async () => {
     const { tree, storePath, manager } = await fixture();
     const storeDir = join(storePath, "..");
     try {
-      mkdirSync(join(tree.root, ".codegraph"), { recursive: true });
-      writeFileSync(join(tree.root, ".codegraph", "index.ts"), "export const cg = 1;\n");
-      const before = readFileSync(join(tree.root, ".codegraph", "index.ts"), "utf8");
+      mkdirSync(join(tree.root, ".legacy-index"), { recursive: true });
+      writeFileSync(join(tree.root, ".legacy-index", "index.ts"), "export const cg = 1;\n");
+      const before = readFileSync(join(tree.root, ".legacy-index", "index.ts"), "utf8");
       const ws = await openOk(manager, { root: tree.root, workspaceKey: "wt-cg" });
       const refreshed = await refreshOk(manager, ws);
-      assert.equal(refreshed.snapshot.files.has(".codegraph/index.ts"), false);
-      assert.equal(readFileSync(join(tree.root, ".codegraph", "index.ts"), "utf8"), before);
-      assert.equal(existsSync(join(tree.root, ".codegraph", "cie.db")), false);
+      assert.equal(refreshed.snapshot.files.has(".legacy-index/index.ts"), false);
+      assert.equal(readFileSync(join(tree.root, ".legacy-index", "index.ts"), "utf8"), before);
+      assert.equal(existsSync(join(tree.root, ".legacy-index", "cie.db")), false);
     } finally {
       await manager.close().catch(() => undefined);
       tree.cleanup();
