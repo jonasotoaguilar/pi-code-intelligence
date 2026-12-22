@@ -40,6 +40,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -301,20 +302,40 @@ function moduleRepoRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
 
+/**
+ * Hoisted-install candidate: resolve `tree-sitter-wasms` through Node's own
+ * package resolution from this module, so a grammar hoisted to a parent
+ * `node_modules` (npm/yarn/pnpm hoisting, unrelated checkout cwd/rootHint
+ * with no local `node_modules`) is still found. Guarded: any resolution
+ * failure simply contributes no candidate.
+ */
+function packageWasmCandidate(file: string): string | null {
+  try {
+    const pkgJson = createRequire(import.meta.url).resolve("tree-sitter-wasms/package.json");
+    return join(dirname(pkgJson), "out", file);
+  } catch {
+    return null;
+  }
+}
+
 function wasmCandidates(grammar: string, options: WasmEnsureOptions): string[] {
   if (options.wasmPath !== undefined) return [isAbsolute(options.wasmPath) ? options.wasmPath : resolve(options.wasmPath)];
   const file = WASM_FILE_BY_GRAMMAR[grammar];
   if (file === undefined) return [];
-  const bases: string[] = [];
-  if (options.rootHint !== undefined && options.rootHint !== "") bases.push(resolve(options.rootHint));
-  bases.push(moduleRepoRoot(), process.cwd());
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const base of bases) {
-    for (const prefix of WASM_PATH_PREFIXES) {
-      const candidate = join(base, prefix, file);
-      if (!seen.has(candidate)) { seen.add(candidate); out.push(candidate); }
-    }
+  const push = (candidate: string): void => {
+    if (!seen.has(candidate)) { seen.add(candidate); out.push(candidate); }
+  };
+  // Explicit root hint first (worktree isolation), then the Node-resolved
+  // hoisted package location, then module-root/cwd fallbacks (dev checkout).
+  if (options.rootHint !== undefined && options.rootHint !== "") {
+    for (const prefix of WASM_PATH_PREFIXES) push(join(resolve(options.rootHint), prefix, file));
+  }
+  const packaged = packageWasmCandidate(file);
+  if (packaged !== null) push(packaged);
+  for (const base of [moduleRepoRoot(), process.cwd()]) {
+    for (const prefix of WASM_PATH_PREFIXES) push(join(base, prefix, file));
   }
   return out;
 }

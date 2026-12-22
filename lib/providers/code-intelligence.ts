@@ -732,17 +732,42 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         }
       }
     }
-    const loaded = await loadEntry(ctx);
-    if ("kind" in loaded) return loaded as EnsureResult;
-    const enriched = await attachMultilang(ctx, loaded);
-    if ("kind" in enriched) return enriched;
-    const stamped: CachedWorkspace = {
-      ...enriched,
-      diskHeadToken: await readDiskHeadToken(ctx.workspace.root).catch(() => ""),
+    // Bounded build with a HEAD-token bracket: read the on-disk token BEFORE
+    // building and again AFTER. If both are readable and differ, the snapshot
+    // may straddle a branch switch/commit, so discard it and rebuild the
+    // whole entry; never cache a snapshot stamped with a token it was not
+    // built under (that turned a mid-build switch into a stale complete
+    // no-matches). Still changing after the bound -> honest backend-failure
+    // (terminal, so an injected fallback may answer), nothing cached.
+    // No readable `.git` (empty token) keeps the plain single-build path.
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const beforeToken = await readDiskHeadToken(ctx.workspace.root).catch(() => "");
+      const loaded = await loadEntry(ctx);
+      if ("kind" in loaded) return loaded as EnsureResult;
+      const enriched = await attachMultilang(ctx, loaded);
+      if ("kind" in enriched) return enriched;
+      const afterToken = await readDiskHeadToken(ctx.workspace.root).catch(() => "");
+      if (beforeToken !== "" && afterToken !== "" && beforeToken !== afterToken) {
+        if (attempt < 3) continue;
+        return {
+          kind: "backend-failure",
+          reason: "internal",
+          detail: `code-intelligence snapshot HEAD changed during build (3 attempts, last ${beforeToken} -> ${afterToken}); refusing to cache a mismatched snapshot`,
+        };
+      }
+      const stamped: CachedWorkspace = {
+        ...enriched,
+        diskHeadToken: beforeToken !== "" ? beforeToken : afterToken,
+      };
+      noteObservedLanguages(stamped.snapshot);
+      cache.set(key, stamped);
+      return { kind: "ready", entry: stamped };
+    }
+    return {
+      kind: "backend-failure",
+      reason: "internal",
+      detail: "code-intelligence snapshot HEAD changed during build; refusing to cache a mismatched snapshot",
     };
-    noteObservedLanguages(stamped.snapshot);
-    cache.set(key, stamped);
-    return { kind: "ready", entry: stamped };
   }
 
   function ensureToEvidenceOutcome(ensure: EnsureResult): EvidenceOutcome | null {

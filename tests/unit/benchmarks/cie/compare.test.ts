@@ -163,7 +163,7 @@ describe("args parsing", () => {
 describe("multilang gold cases (T21)", () => {
   test("covers every required language exactly once with hand-derived gold", () => {
     const languages = MULTILANG_GOLD_CASES.map((g) => g.language).sort();
-    assert.deepEqual(languages, ["astro", "bash", "c", "cpp", "csharp", "go", "java", "json", "lua", "php", "python", "ruby", "rust", "svelte", "vue", "yaml"]);
+    assert.deepEqual(languages, ["arkts", "astro", "bash", "c", "cfml", "cfquery", "cfscript", "cobol", "cpp", "csharp", "dart", "erlang", "go", "java", "json", "kotlin", "lua", "luau", "nix", "objc", "pascal", "php", "python", "r", "razor", "ruby", "rust", "scala", "solidity", "svelte", "swift", "terraform", "vbnet", "vue", "yaml"]);
     const ids = MULTILANG_GOLD_CASES.map((g) => g.id);
     assert.equal(new Set(ids).size, ids.length);
     for (const gold of MULTILANG_GOLD_CASES) {
@@ -171,6 +171,10 @@ describe("multilang gold cases (T21)", () => {
       assert.ok(gold.targetFile.length > 0 && gold.exportedName.length > 0, gold.id);
       if (gold.structural === true) {
         assert.deepEqual(gold.goldCallers, [], gold.id);
+      } else if (gold.goldCallers.length === 0) {
+        // Empty caller gold only where the fixture visibly has no call site
+        // (pascal `uses Helper` importer-only): importer gold + limit note required.
+        assert.ok(gold.goldImporters.length > 0 && gold.limitNote !== undefined && gold.limitNote.length > 0, gold.id);
       } else {
         assert.ok(gold.goldCallers.length > 0, gold.id);
       }
@@ -180,7 +184,7 @@ describe("multilang gold cases (T21)", () => {
     }
     assert.equal(multilangGoldCaseForLanguage("rust")?.id, "gold-multilang-rust");
     assert.equal(multilangGoldCaseForLanguage("php")?.id, "gold-multilang-php");
-    assert.equal(multilangGoldCaseForLanguage("kotlin"), undefined);
+    assert.equal(multilangGoldCaseForLanguage("kotlin")?.id, "gold-multilang-kotlin");
   });
 
   test("gold scopes are bounded: whitelist, excluded prefixes/files respected", () => {
@@ -319,6 +323,7 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("bytes/4"));
     assert.ok(md.includes("n=1"));
     assert.ok(md.includes("CodeGraph vs gold: recall=0.00"));
+    assert.ok(md.includes("CodeGraph parity attempts: 0/1"), md.slice(md.indexOf("CodeGraph parity"), md.indexOf("CodeGraph parity") + 200));
     assert.ok(md.includes("CodeGraph language gap matrix"));
     assert.ok(md.includes("| php | yes | php | verified-syntax | @ast-grep/lang-php |"));
     assert.ok(md.includes("| swift | yes | swift | verified-syntax | web-tree-sitter WASM |"));
@@ -351,5 +356,71 @@ describe("SFC gold cases + matrix rows (T22)", () => {
     assert.equal(languageForPath("src/Card.astro"), "astro");
     assert.equal(languageForPath("conf/mapper.xml"), "xml");
     assert.equal(languageForPath("app.properties"), "properties");
+  });
+});
+
+describe("T22 verifier parity gold extension (D)", () => {
+  test("every new Serena-fixture language has a gold case with exact definitions", () => {
+    const expected: Readonly<Record<string, readonly [string, string, readonly string[]]>> = {
+      swift: ["src/utils.swift", "calculateArea", ["src/main.swift"]],
+      kotlin: ["src/main/kotlin/test_repo/Utils.kt", "printHello", ["src/main/kotlin/test_repo/Main.kt"]],
+      dart: ["lib/helper.dart", "subtract", ["lib/main.dart"]],
+      scala: ["Utils.scala", "multiply", ["Main.scala"]],
+      luau: ["src/module.luau", "process", ["src/init.luau"]],
+      solidity: ["contracts/lib/SafeMath.sol", "add", ["contracts/Token.sol"]],
+      erlang: ["src/utils.erl", "capitalize", ["test/utils_tests.erl"]],
+      terraform: ["variables.tf", "aws_region", ["main.tf"]],
+      vbnet: ["Module1.vb", "Add", ["Module1.vb"]],
+    };
+    for (const [lang, [targetFile, exportedName, callers]] of Object.entries(expected)) {
+      const gold = multilangGoldCaseForLanguage(lang);
+      assert.ok(gold, lang);
+      assert.equal(gold?.targetFile, targetFile, lang);
+      assert.equal(gold?.exportedName, exportedName, lang);
+      assert.deepEqual([...(gold?.goldCallers ?? [])], callers, lang);
+      assert.equal(gold?.embeddedFiles, undefined, `${lang} reads the pinned Serena fixture`);
+    }
+    // Pascal: importer-only gold (fixture has no GetHelperMessage call site).
+    const pascal = multilangGoldCaseForLanguage("pascal");
+    assert.deepEqual(pascal?.goldCallers, []);
+    assert.deepEqual(pascal?.goldImporters, ["main.pas"]);
+    assert.equal(pascal?.definitions.length, 2, "interface + implementation definitions");
+    // Scala sources live outside test_repo in the pinned fixture tree.
+    assert.equal(multilangGoldCaseForLanguage("scala")?.rootFromLanguageDir, "src/main/scala/com/example");
+  });
+
+  test("languages without Serena fixtures carry synthetic embedded fixtures and honest limit notes", () => {
+    for (const lang of ["arkts", "razor", "cfml", "cfscript", "cfquery", "cobol", "objc"]) {
+      const gold = multilangGoldCaseForLanguage(lang);
+      assert.ok(gold, lang);
+      assert.ok(gold?.embeddedFiles !== undefined && Object.keys(gold.embeddedFiles).length > 0, lang);
+      assert.ok(Object.keys(gold?.embeddedFiles ?? {}).includes(gold?.targetFile ?? ""), `${lang} embedded fixture contains its target file`);
+      assert.ok(gold?.limitNote !== undefined && gold.limitNote.length > 0, `${lang} documents its CIE/CodeGraph gap honestly`);
+    }
+    const cfquery = multilangGoldCaseForLanguage("cfquery");
+    assert.equal(cfquery?.structural, true, "cfquery grammar cannot represent the tag wrapper: structural/lexical tier only");
+    assert.match(cfquery?.limitNote ?? "", /textual-candidate/);
+  });
+
+  test("gold-multilang skipped CodeGraph is a recorded defect (never a silent pass)", () => {
+    const md = renderMarkdown({
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      nodeVersion: "v22.0.0",
+      options: { maxFiles: 6000, maxBytes: 1000, langMaxFiles: 60, codegraph: "auto", includeSerena: true },
+      tools: { rg: { available: true, version: "ripgrep 14" }, grep: { available: false, version: null }, codegraph: { available: false, version: null } },
+      reposPresent: {},
+      serenaPresent: true,
+      cases: [{
+        id: "gold-multilang-swift", kind: "gold-multilang", language: "swift", project: "serena/swift",
+        rootKind: "fixture", filesScanned: 2, sourceBytes: 100, truncatedScope: false,
+        cie: { status: "ok", ms: 1, outputBytes: 10, tokensProxy: 3, calls: 1, answerFiles: [], answerLines: [], detail: "cie" },
+        bash: { status: "ok", ms: 1, outputBytes: 10, tokensProxy: 3, calls: 1, answerFiles: [], answerLines: [], detail: "bash" },
+        codegraph: { status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0, answerFiles: [], detail: "codegraph CLI not on PATH" },
+        notes: [],
+      }],
+      summary: { totalCases: 1, goldCases: 1, cieWinsBytes: 0, bashWinsBytes: 0, defects: ["gold-multilang-swift: CodeGraph parity not attempted for this gold case (codegraph CLI not on PATH)"] },
+    });
+    assert.ok(md.includes("CodeGraph parity attempts: 0/1"));
+    assert.ok(md.includes("CodeGraph parity not attempted"), "the skipped parity attempt is rendered, not hidden");
   });
 });

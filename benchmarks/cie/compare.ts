@@ -662,6 +662,10 @@ export interface MultilangGoldCase {
   readonly language: string;
   readonly serenaLanguage: string;
   readonly subpath: string;
+  /** Root relative to the Serena language dir (e.g. scala's real sources live outside test_repo). */
+  readonly rootFromLanguageDir?: string;
+  /** Self-contained synthetic fixture (languages with no Serena fixture); written to a temp root, never read from disk inputs. */
+  readonly embeddedFiles?: Readonly<Record<string, string>>;
   readonly targetFile: string;
   readonly exportedName: string;
   readonly definitions: readonly GoldDefinition[];
@@ -879,7 +883,189 @@ export const MULTILANG_GOLD_CASES: readonly MultilangGoldCase[] = Object.freeze(
     goldCallers: ["src/pages/index.astro"], goldImporters: ["src/pages/index.astro"], goldTests: [],
     limitNote: "CIE resolves the relative default import and the <Card /> template usage in index.astro; Astro template expressions ({formatTitle(title)}) are not parsed as code, so frontmatter functions used only in markup have no caller facts",
   },
-]);
+  // --- T22 verifier parity extension (D): WASM-language gold on the pinned
+  // Serena fixtures (definitions/callers read from the fixture sources;
+  // CIE relationship resolution for member-call languages is name/file-based
+  // within the snapshot, so several caller recalls below are honestly <1
+  // and recorded as defects, not hidden) plus synthetic embedded fixtures
+  // for languages with no Serena fixture (arkts/razor/cfml/cfscript/cfquery/
+  // cobol/objc/vbnet). CodeGraph is attempted on a scoped temp copy for
+  // every gold case; init/query outcomes are recorded exactly.
+  {
+    id: "gold-multilang-swift", language: "swift", serenaLanguage: "swift", subpath: "",
+    targetFile: "src/utils.swift", exportedName: "calculateArea",
+    definitions: [{ file: "src/utils.swift", line: 10, name: "calculateArea" }],
+    goldCallers: ["src/main.swift"], goldImporters: [], goldTests: [],
+    includeFiles: ["src/utils.swift", "src/main.swift"],
+    limitNote: "CIE swift relationship resolution is file/name-based within the snapshot (same-module Utils.calculateArea member call in main.swift may not resolve); definitions are exact and CodeGraph parity is measured on the identical scoped copy",
+  },
+  {
+    id: "gold-multilang-kotlin", language: "kotlin", serenaLanguage: "kotlin", subpath: "",
+    targetFile: "src/main/kotlin/test_repo/Utils.kt", exportedName: "printHello",
+    definitions: [{ file: "src/main/kotlin/test_repo/Utils.kt", line: 4, name: "printHello" }],
+    goldCallers: ["src/main/kotlin/test_repo/Main.kt"], goldImporters: [], goldTests: [],
+    includeFiles: ["src/main/kotlin/test_repo/Utils.kt", "src/main/kotlin/test_repo/Main.kt", "src/main/kotlin/test_repo/Model.kt", "src/main/kotlin/test_repo/ModelUser.kt"],
+    limitNote: "CIE kotlin relationship resolution is file/name-based (same-package Utils.printHello member call may not resolve); definitions are exact",
+  },
+  {
+    id: "gold-multilang-dart", language: "dart", serenaLanguage: "dart", subpath: "",
+    targetFile: "lib/helper.dart", exportedName: "subtract",
+    definitions: [{ file: "lib/helper.dart", line: 5, name: "subtract" }],
+    goldCallers: ["lib/main.dart"], goldImporters: ["lib/main.dart"], goldTests: [],
+    includeFiles: ["lib/helper.dart", "lib/main.dart"],
+    limitNote: "CIE dart plain-call resolution after a library import is partial (subtract() in main.dart may stay unverified); definitions/import statement are exact",
+  },
+  {
+    id: "gold-multilang-pascal", language: "pascal", serenaLanguage: "pascal", subpath: "",
+    targetFile: "lib/helper.pas", exportedName: "GetHelperMessage",
+    definitions: [
+      { file: "lib/helper.pas", line: 19, name: "GetHelperMessage" },
+      { file: "lib/helper.pas", line: 39, name: "GetHelperMessage" },
+    ],
+    goldCallers: [], goldImporters: ["main.pas"], goldTests: [],
+    includeFiles: ["lib/helper.pas", "main.pas"],
+    limitNote: "the fixture's main.pas `uses Helper` (importer gold above) but contains no call site for GetHelperMessage, so caller gold is empty where applicable; interface+implementation definitions are exact",
+  },
+  {
+    id: "gold-multilang-scala", language: "scala", serenaLanguage: "scala", subpath: "", rootFromLanguageDir: "src/main/scala/com/example",
+    targetFile: "Utils.scala", exportedName: "multiply",
+    definitions: [{ file: "Utils.scala", line: 8, name: "multiply" }],
+    goldCallers: ["Main.scala"], goldImporters: [], goldTests: [],
+    limitNote: "CIE scala relationship resolution is file/name-based (same-package Utils.multiply member call may not resolve); definitions are exact",
+  },
+  {
+    id: "gold-multilang-luau", language: "luau", serenaLanguage: "luau", subpath: "",
+    targetFile: "src/module.luau", exportedName: "process",
+    definitions: [{ file: "src/module.luau", line: 1, name: "process" }],
+    goldCallers: ["src/init.luau"], goldImporters: ["src/init.luau"], goldTests: [],
+  },
+  {
+    id: "gold-multilang-r", language: "r", serenaLanguage: "r", subpath: "",
+    targetFile: "R/utils.R", exportedName: "create_data_frame",
+    definitions: [{ file: "R/utils.R", line: 37, name: "create_data_frame" }],
+    goldCallers: ["examples/analysis.R"], goldImporters: [], goldTests: [],
+    includeFiles: ["R/utils.R", "R/models.R", "examples/analysis.R"],
+    limitNote: "the fixture script calls package functions with no source() edge, so CIE R callers stay unverified/textual candidates; definitions are exact WASM facts",
+  },
+  {
+    id: "gold-multilang-solidity", language: "solidity", serenaLanguage: "solidity", subpath: "",
+    targetFile: "contracts/lib/SafeMath.sol", exportedName: "add",
+    definitions: [{ file: "contracts/lib/SafeMath.sol", line: 8, name: "add" }],
+    goldCallers: ["contracts/Token.sol"], goldImporters: ["contracts/Token.sol"], goldTests: [],
+    excludeFiles: ["contracts/DiagnosticsSample.sol"],
+  },
+  {
+    id: "gold-multilang-nix", language: "nix", serenaLanguage: "nix", subpath: "",
+    targetFile: "lib/utils.nix", exportedName: "factorial",
+    definitions: [{ file: "lib/utils.nix", line: 8, name: "factorial" }],
+    goldCallers: ["lib/utils.nix"], goldImporters: [], goldTests: [],
+    includeFiles: ["lib/utils.nix", "default.nix"],
+    limitNote: "nix exports are attribute-set paths (lists.unique etc.); the measured gold is the same-file recursive factorial call, cross-file attr access stays a CIE relationship gap",
+  },
+  {
+    id: "gold-multilang-vbnet", language: "vbnet", serenaLanguage: "vbnet", subpath: "",
+    targetFile: "Module1.vb", exportedName: "Add",
+    definitions: [{ file: "Module1.vb", line: 15, name: "Add" }],
+    goldCallers: ["Module1.vb"], goldImporters: [], goldTests: [],
+    includeFiles: ["Module1.vb", "Models/Person.vb"],
+    limitNote: "CIE vbnet member-call resolution (calculator.Add in the same file) is measured as-is; definitions are exact WASM facts",
+  },
+  {
+    id: "gold-multilang-erlang", language: "erlang", serenaLanguage: "erlang", subpath: "",
+    targetFile: "src/utils.erl", exportedName: "capitalize",
+    definitions: [
+      { file: "src/utils.erl", line: 41, name: "capitalize" },
+      { file: "src/utils.erl", line: 42, name: "capitalize" },
+    ],
+    goldCallers: ["test/utils_tests.erl"], goldImporters: [], goldTests: ["test/utils_tests.erl"],
+    excludePrefixes: ["ignored_dir/"],
+    excludeFiles: ["src/diagnostics_sample.erl", "include/types.hrl"],
+    limitNote: "CIE erlang remote-call resolution (utils:capitalize) may stay unverified; definitions are exact per clause",
+  },
+  {
+    id: "gold-multilang-terraform", language: "terraform", serenaLanguage: "terraform", subpath: "",
+    targetFile: "variables.tf", exportedName: "aws_region",
+    definitions: [{ file: "variables.tf", line: 3, name: "aws_region" }],
+    goldCallers: ["main.tf"], goldImporters: [], goldTests: [],
+    excludeFiles: ["diagnostics_sample.tf"],
+    limitNote: "terraform references (var.aws_region in main.tf) are not calls; CIE terraform relationship resolution for references is a recorded gap, definitions are exact",
+  },
+  {
+    id: "gold-multilang-arkts", language: "arkts", serenaLanguage: "arkts", subpath: "",
+    targetFile: "src/helper.ets", exportedName: "helper",
+    definitions: [{ file: "src/helper.ets", line: 1, name: "helper" }],
+    goldCallers: ["src/main.ets"], goldImporters: ["src/main.ets"], goldTests: [],
+    embeddedFiles: {
+      "src/helper.ets": "export function helper() { return 1 }\n",
+      "src/main.ets": "import { helper } from './helper';\nexport function main() { return helper(); }\n",
+    },
+    limitNote: "no Serena arkts fixture exists; synthetic embedded fixture. CIE arkts cross-file call resolution is measured as-is",
+  },
+  {
+    id: "gold-multilang-razor", language: "razor", serenaLanguage: "razor", subpath: "",
+    targetFile: "Greeter.cshtml", exportedName: "Greet",
+    definitions: [{ file: "Greeter.cshtml", line: 2, name: "Greet" }],
+    goldCallers: ["Index.cshtml"], goldImporters: [], goldTests: [],
+    embeddedFiles: {
+      "Greeter.cshtml": "@code {\n  public string Greet() { return \"x\"; }\n}\n",
+      "Index.cshtml": "@using Lib\n<p>@Greeter.Greet()</p>\n",
+    },
+    limitNote: "no Serena razor fixture exists; synthetic embedded fixture. CIE razor delegates @code blocks to C# but does not parse markup expressions as code, so the template call is a recorded CIE gap; CodeGraph parity is attempted on the same copy",
+  },
+  {
+    id: "gold-multilang-cfml", language: "cfml", serenaLanguage: "cfml", subpath: "",
+    targetFile: "Greeter.cfm", exportedName: "helper",
+    definitions: [{ file: "Greeter.cfm", line: 3, name: "helper" }],
+    goldCallers: ["Greeter.cfm"], goldImporters: [], goldTests: [],
+    embeddedFiles: {
+      "Greeter.cfm": "<cfcomponent name=\"Greeter\">\n<cffunction name=\"greet\"><cfset x = helper()></cffunction>\n<cffunction name=\"helper\"><cfreturn 1></cffunction>\n</cfcomponent>\n",
+    },
+    limitNote: "no Serena cfml fixture exists; synthetic embedded fixture (same-file cffunction call)",
+  },
+  {
+    id: "gold-multilang-cfscript", language: "cfscript", serenaLanguage: "cfscript", subpath: "",
+    targetFile: "Helper.cfs", exportedName: "helper",
+    definitions: [{ file: "Helper.cfs", line: 3, name: "helper" }],
+    goldCallers: ["Helper.cfs"], goldImporters: [], goldTests: [],
+    embeddedFiles: {
+      "Helper.cfs": "component Helper {\n  public function greet() { return helper(); }\n  private function helper() { return 1; }\n}\n",
+    },
+    limitNote: "no Serena cfscript fixture exists; synthetic embedded fixture (same-component call)",
+  },
+  {
+    id: "gold-multilang-cfquery", language: "cfquery", serenaLanguage: "cfquery", subpath: "", structural: true,
+    targetFile: "query.cfquery", exportedName: "getUsers",
+    definitions: [{ file: "query.cfquery", line: 1, name: "getUsers" }],
+    goldCallers: [], goldImporters: [], goldTests: [],
+    embeddedFiles: {
+      "query.cfquery": "<cfquery name=\"getUsers\" datasource=\"appdb\">SELECT * FROM users</cfquery>\n",
+    },
+    limitNote: "no Serena cfquery fixture exists; synthetic embedded fixture measured as structural keys: the installed cfquery grammar cannot represent the <cfquery> tag wrapper, so CIE recovers getUsers lexically (textual-candidate tier) — recorded honestly, never claimed verified-syntax",
+  },
+  {
+    id: "gold-multilang-cobol", language: "cobol", serenaLanguage: "cobol", subpath: "",
+    targetFile: "HELPER.cbl", exportedName: "HELPER",
+    definitions: [{ file: "HELPER.cbl", line: 2, name: "HELPER" }],
+    goldCallers: ["MAIN.cbl"], goldImporters: [], goldTests: [],
+    embeddedFiles: {
+      "HELPER.cbl": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. HELPER.\n       PROCEDURE DIVISION.\n       RUN-PARA.\n           DISPLAY \"hi\".\n",
+      "MAIN.cbl": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GREETER.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL \"HELPER\".\n",
+    },
+    limitNote: "no Serena cobol fixture exists; synthetic embedded fixed-format fixture. CIE cobol CALL resolution may stay unverified",
+  },
+  {
+    id: "gold-multilang-objc", language: "objc", serenaLanguage: "objc", subpath: "",
+    targetFile: "Helper.m", exportedName: "greetHelper",
+    definitions: [{ file: "Helper.m", line: 3, name: "greetHelper" }],
+    goldCallers: ["Main.m"], goldImporters: ["Main.m"], goldTests: [],
+    embeddedFiles: {
+      "Helper.h": "#import <Foundation/Foundation.h>\n@interface Helper : NSObject\n- (NSInteger)greetHelper;\n@end\n",
+      "Helper.m": "#import \"Helper.h\"\n@implementation Helper\n- (NSInteger)greetHelper { return 1; }\n@end\n",
+      "Main.m": "#import \"Helper.h\"\n@implementation Main\n- (void)run { Helper *h = [[Helper alloc] init]; [h greetHelper]; }\n@end\n",
+    },
+    limitNote: "no Serena objc fixture exists; synthetic embedded fixture. CIE objc message-send resolution ([h greetHelper]) is measured as-is",
+  },
+] as MultilangGoldCase[]);
 
 export function multilangGoldCaseForLanguage(language: string): MultilangGoldCase | undefined {
   return MULTILANG_GOLD_CASES.find((g) => g.language === language);
@@ -1612,9 +1798,27 @@ function writeScopedTempCopy(root: string, relFiles: readonly string[]): string 
 }
 
 async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOptions, tools: CompareReport["tools"]): Promise<CaseResult> {
-  const langRoot = serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage) as string;
-  const root = gold.subpath === "" ? langRoot : join(langRoot, gold.subpath);
+  // Embedded synthetic fixtures (no Serena fixture for the language) live in
+  // a disposable temp root; Serena cases resolve read-only from the pinned
+  // fixture tree (scala sources sit outside its test_repo).
+  let embeddedRoot: string | null = null;
+  let root: string;
+  if (gold.embeddedFiles !== undefined) {
+    embeddedRoot = mkdtempSync(join(tmpdir(), "cie-compare-gold-fixture-"));
+    for (const [rel, content] of Object.entries(gold.embeddedFiles)) {
+      const abs = join(embeddedRoot, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+    }
+    root = embeddedRoot;
+  } else if (gold.rootFromLanguageDir !== undefined) {
+    root = join(DEFAULT_SERENA, gold.serenaLanguage, gold.rootFromLanguageDir);
+  } else {
+    const langRoot = serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage) as string;
+    root = gold.subpath === "" ? langRoot : join(langRoot, gold.subpath);
+  }
   const notes: string[] = [];
+  if (embeddedRoot !== null) notes.push(`synthetic embedded fixture for ${gold.language} (no Serena fixture; temp root removed after run)`);
   const built = await buildMultilangGoldWorkspace(root, gold, opts);
   notes.push(`CIE ${built.detail}`);
   if (gold.includeFiles !== undefined) notes.push(`gold scope whitelist: ${gold.includeFiles.join(", ")}`);
@@ -1684,8 +1888,10 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
     if (cg.metrics !== undefined && cg.metrics.missed.length > 0) notes.push(`CodeGraph missed gold callers: ${cg.metrics.missed.join(", ")} (caller files from its callers command; see bytes/status)`);
     if (cg.metrics !== undefined && cg.metrics.extra.length > 0) notes.push(`CodeGraph extra caller files vs gold: ${cg.metrics.extra.join(", ")}`);
     return {
-      id: gold.id, kind: "gold-multilang", language: gold.language, project: `serena/${gold.serenaLanguage}`,
-      rootKind: `upstream serena fixture${gold.subpath === "" ? "" : `/${gold.subpath}`} (read-only CIE; scoped temp copy for Bash/CodeGraph)`,
+      id: gold.id, kind: "gold-multilang", language: gold.language, project: gold.embeddedFiles !== undefined ? `synthetic-embedded/${gold.language}` : `serena/${gold.serenaLanguage}`,
+      rootKind: gold.embeddedFiles !== undefined
+        ? "synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph)"
+        : `upstream serena fixture${gold.rootFromLanguageDir !== undefined ? `/${gold.rootFromLanguageDir}` : gold.subpath === "" ? "" : `/${gold.subpath}`} (read-only CIE; scoped temp copy for Bash/CodeGraph)`,
       filesScanned: built.filesScanned, sourceBytes: built.sourceBytes, truncatedScope: built.truncatedScope,
       cie, bash: bash.result,
       codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail, ...(cg.metrics !== undefined ? { metrics: cg.metrics } : {}) },
@@ -1693,6 +1899,7 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
     };
   } finally {
     cleanupTemp(tempRoot);
+    if (embeddedRoot !== null) cleanupTemp(embeddedRoot);
   }
 }
 
@@ -1801,6 +2008,16 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("## Summary");
   lines.push("");
   lines.push(`- Cases: ${String(report.summary.totalCases)} (${String(report.summary.goldCases)} with exact gold)`);
+  {
+    const golds = report.cases.filter((c) => c.kind === "gold-multilang" || c.kind === "gold-js" || c.kind === "fallback");
+    const attempted = golds.filter((c) => c.codegraph.available);
+    const cgRecalls = golds.flatMap((c) => {
+      const m = c.codegraph.metrics;
+      return m === undefined ? [] : [`${c.id}: CG recall=${m.recall.toFixed(2)} vs CIE recall=${c.cie.metrics !== undefined ? c.cie.metrics.recall.toFixed(2) : "—"}`];
+    });
+    lines.push(`- CodeGraph parity attempts: ${String(attempted.length)}/${String(golds.length)} gold cases attempted on temp copies (available=true; skips carry an exact recorded reason, never a silent pass).`);
+    if (cgRecalls.length > 0) lines.push(`- CodeGraph vs CIE caller recall on gold: ${cgRecalls.join("; ")}.`);
+  }
   lines.push(`- CIE delivered fewer output bytes than Bash in ${String(report.summary.cieWinsBytes)} case(s); Bash fewer in ${String(report.summary.bashWinsBytes)} case(s).`);
   lines.push("- Attempts/calls per answer: CIE 1 query (plus a separately timed cold snapshot/build), Bash 1 search command, CodeGraph 3 commands after a separately timed temp-copy init. These are call counts, not measured model turns.");
   if (report.summary.defects.length === 0) {
@@ -1866,6 +2083,9 @@ function deriveDefects(cases: readonly CaseResult[]): readonly string[] {
     if (c.codegraph.status.startsWith("init-")) {
       defects.push(`${c.id}: CodeGraph temp-copy init did not complete (${c.codegraph.detail})`);
     }
+    if (c.kind === "gold-multilang" && c.codegraph.status === "skipped") {
+      defects.push(`${c.id}: CodeGraph parity not attempted for this gold case (${c.codegraph.detail})`);
+    }
   }
   return dedupeSorted(defects);
 }
@@ -1919,7 +2139,12 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
       cases.push(await runMultilangCase(language, root, opts, tools));
     }
     for (const gold of MULTILANG_GOLD_CASES) {
-      if (serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage) === null) continue;
+      if (gold.embeddedFiles === undefined) {
+        const goldRoot = gold.rootFromLanguageDir !== undefined
+          ? join(DEFAULT_SERENA, gold.serenaLanguage, gold.rootFromLanguageDir)
+          : serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage);
+        if (goldRoot === null || !existsSync(goldRoot)) continue;
+      }
       cases.push(await runMultilangGoldCase(gold, opts, tools));
     }
   }

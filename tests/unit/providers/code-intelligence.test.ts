@@ -1080,6 +1080,62 @@ describe("createCodeIntelligenceProvider: worktree/branch isolation (T22)", () =
     }
   });
 
+  test("HEAD change during snapshot build retries and serves the fresh snapshot, never stale no-matches", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", `ref: refs/heads/main\n`);
+    tree.write(".git/refs/heads/main", `aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\n`);
+    let loads = 0;
+    const provider = createCodeIntelligenceProvider({
+      snapshotLoader: async (req) => {
+        loads += 1;
+        const outcome = await loadWorkspaceSnapshot(req);
+        if (loads === 1) {
+          // Simulate a branch switch landing mid-build: new content + new HEAD
+          // sha appear while the first snapshot (old content) is in flight.
+          tree.write("src/display.ts", `export function gammaMidBuild() { return 1 }\n`);
+          tree.write(".git/refs/heads/main", `bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\n`);
+        }
+        return outcome;
+      },
+    });
+    try {
+      const found = await provider.search(contextFor(tree.root), { term: "gammaMidBuild" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      assert.equal(loads, 2, "mid-build HEAD change must retry the whole build once");
+      const gone = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.notEqual(gone.status, "ok", "the fresh snapshot replaced display.ts; stale stringify must not be served");
+      assert.equal(loads, 2, "same-HEAD warm hit after the retry must not reload");
+    } finally {
+      tree.cleanup(); await provider.close();
+    }
+  });
+
+  test("HEAD changing on every build attempt yields an honest backend-failure and caches nothing", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", `ref: refs/heads/main\n`);
+    tree.write(".git/refs/heads/main", `aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\n`);
+    let loads = 0;
+    const provider = createCodeIntelligenceProvider({
+      snapshotLoader: async (req) => {
+        loads += 1;
+        const outcome = await loadWorkspaceSnapshot(req);
+        tree.write(".git/refs/heads/main", `${"0".repeat(38)}${String(loads).padStart(2, "0")}\n`);
+        return outcome;
+      },
+    });
+    try {
+      const first = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(first.status, "backend-failure", JSON.stringify(first));
+      assert.ok(first.status === "backend-failure" && /HEAD changed during/.test(first.detail), JSON.stringify(first));
+      assert.equal(loads, 3, "bounded to 3 build attempts");
+      const second = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(second.status, "backend-failure", "nothing was cached under a mismatched token; the next query retries honestly");
+      assert.equal(loads, 6, "second query makes its own bounded attempts (no poisoned cache hit)");
+    } finally {
+      tree.cleanup(); await provider.close();
+    }
+  });
+
   test("on-disk .git HEAD change refreshes even when ctx identity is stale", async () => {
     const tree = fixture();
     tree.write(".git/HEAD", `ref: refs/heads/main\n`);

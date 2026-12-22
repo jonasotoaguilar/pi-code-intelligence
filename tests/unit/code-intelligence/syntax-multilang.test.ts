@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1454,5 +1455,57 @@ describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
     assert.equal(callByCallee(facts, "helper")?.range.startLine, 6);
     assert.ok(facts.calls.some((c) => c.range.startLine === 8), JSON.stringify(facts.calls));
     assert.ok(facts.limitReasons.join("\n").includes("partial"));
+  });
+});
+
+describe("hoisted npm grammar resolution (tree-sitter-wasms via package resolution)", () => {
+  test("swift resolves from a hoisted tree-sitter-wasms and arkts from package assets when rootHint/cwd carry no node_modules", async () => {
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const hoisted = mkdtempSync(join(tmpdir(), "cie-hoisted-"));
+    scratch.push(hoisted);
+    // Installed-package layout: pkg under hoisted/node_modules/pkg with NO
+    // pkg/node_modules (tree-sitter-wasms + web-tree-sitter hoisted beside it).
+    const pkgLib = join(hoisted, "node_modules", "pkg", "lib", "code-intelligence");
+    mkdirSync(pkgLib, { recursive: true });
+    const copiedModule = join(pkgLib, "wasm-syntax.mjs");
+    // Installed packages ship JS: transpile the TS source with Node's own
+    // strip-types helper (type stripping refuses files under node_modules).
+    const moduleApi = await import("node:module") as unknown as { stripTypeScriptTypes?: (code: string) => string };
+    assert.equal(typeof moduleApi.stripTypeScriptTypes, "function", "node:module stripTypeScriptTypes required");
+    writeFileSync(copiedModule, (moduleApi.stripTypeScriptTypes as (code: string) => string)(readFileSync(join(repoRoot, "lib", "code-intelligence", "wasm-syntax.ts"), "utf8")));
+    const pkgAssets = join(hoisted, "node_modules", "pkg", "assets", "grammars");
+    mkdirSync(pkgAssets, { recursive: true });
+    copyFileSync(join(repoRoot, "assets", "grammars", "tree-sitter-arkts.wasm"), join(pkgAssets, "tree-sitter-arkts.wasm"));
+    const wasmsPkg = join(hoisted, "node_modules", "tree-sitter-wasms");
+    mkdirSync(join(wasmsPkg, "out"), { recursive: true });
+    writeFileSync(join(wasmsPkg, "package.json"), JSON.stringify({ name: "tree-sitter-wasms", version: "0.1.13" }));
+    copyFileSync(
+      join(repoRoot, "node_modules", "tree-sitter-wasms", "out", "tree-sitter-swift.wasm"),
+      join(wasmsPkg, "out", "tree-sitter-swift.wasm"),
+    );
+    symlinkSync(join(repoRoot, "node_modules", "web-tree-sitter"), join(hoisted, "node_modules", "web-tree-sitter"), "dir");
+    // Unrelated checkout: no node_modules anywhere under rootHint or cwd.
+    const unrelated = mkdtempSync(join(tmpdir(), "cie-unrelated-"));
+    scratch.push(unrelated);
+    const childScript = join(hoisted, "child.mts");
+    writeFileSync(childScript, [
+      `import { ensureWasmGrammar, extractWasmSyntaxFacts } from ${JSON.stringify("file://" + copiedModule)};`,
+      `const rootHint = ${JSON.stringify(unrelated)};`,
+      `const swiftOk = await ensureWasmGrammar("swift", { rootHint });`,
+      `const arkOk = await ensureWasmGrammar("arkts", { rootHint });`,
+      `const swiftFacts = extractWasmSyntaxFacts("swift", "func hoistedHelper() {}", { cacheScope: rootHint });`,
+      `const arkFacts = extractWasmSyntaxFacts("arkts", "export function hoistedArk() { return 1 }", { cacheScope: rootHint });`,
+      `console.log(JSON.stringify({ swiftOk, arkOk, swiftDecls: swiftFacts?.declarations.map((d) => d.name) ?? null, arkDecls: arkFacts?.declarations.map((d) => d.name) ?? null }));`,
+      ``,
+    ].join("\n"));
+    const run = spawnSync(process.execPath, [childScript], { cwd: unrelated, encoding: "utf8", timeout: 60_000 });
+    assert.equal(run.status, 0, `child failed: ${run.stderr} ${run.stdout}`);
+    const parsed = JSON.parse(run.stdout.trim()) as { swiftOk: boolean; arkOk: boolean; swiftDecls: string[] | null; arkDecls: string[] | null };
+    assert.equal(parsed.swiftOk, true, "swift grammar must resolve via the hoisted tree-sitter-wasms package");
+    assert.equal(parsed.arkOk, true, "arkts asset grammar must still load from package assets");
+    assert.ok(parsed.swiftDecls?.includes("hoistedHelper"), JSON.stringify(parsed));
+    assert.ok(parsed.arkDecls?.includes("hoistedArk"), JSON.stringify(parsed));
+    // The copied source under test is the real module (guards against a stale copy).
+    assert.ok(readFileSync(join(repoRoot, "lib", "code-intelligence", "wasm-syntax.ts"), "utf8").includes("tree-sitter-wasms"));
   });
 });
