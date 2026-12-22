@@ -43,9 +43,19 @@ function statusOf(value: unknown): string {
   return "unknown";
 }
 
+/**
+ * The backend operation a structural provider's calls are recorded under, derived from the
+ * provider's own declared `providerName`: CIE calls are `cie`, never mislabeled `codegraph`.
+ * A provider that declares no name keeps the historical `codegraph` label (the same fallback
+ * retrieval reporting uses), so existing providers and test doubles are unchanged.
+ */
+function structuralOperation(provider: StructuralProvider): "codegraph" | "cie" {
+  return provider.providerName === "cie" ? "cie" : "codegraph";
+}
+
 function measured<Args extends readonly unknown[], Value>(
   call: (...args: Args) => Promise<Value>,
-  operation: "codegraph" | "ripgrep",
+  operation: "codegraph" | "cie" | "ripgrep",
   recorder: TelemetryRecorder,
   span: TelemetrySpan,
 ): (...args: Args) => Promise<Value> {
@@ -73,20 +83,21 @@ export function instrumentProviders(
 ): InstrumentedProviderBundle {
   const structural = providers.structural;
   const textual = providers.textual;
+  const operation = structural === undefined ? "codegraph" : structuralOperation(structural);
   return {
     ...(structural === undefined
       ? {}
       : {
           structural: {
             ...structural,
-            open: measured(structural.open.bind(structural), "codegraph", recorder, span),
-            search: measured(structural.search.bind(structural), "codegraph", recorder, span),
-            inspect: measured(structural.inspect.bind(structural), "codegraph", recorder, span),
-            relationships: measured(structural.relationships.bind(structural), "codegraph", recorder, span),
-            impact: measured(structural.impact.bind(structural), "codegraph", recorder, span),
-            status: measured(structural.status.bind(structural), "codegraph", recorder, span),
-            synchronize: measured(structural.synchronize.bind(structural), "codegraph", recorder, span),
-            snapshot: measured(structural.snapshot.bind(structural), "codegraph", recorder, span),
+            open: measured(structural.open.bind(structural), operation, recorder, span),
+            search: measured(structural.search.bind(structural), operation, recorder, span),
+            inspect: measured(structural.inspect.bind(structural), operation, recorder, span),
+            relationships: measured(structural.relationships.bind(structural), operation, recorder, span),
+            impact: measured(structural.impact.bind(structural), operation, recorder, span),
+            status: measured(structural.status.bind(structural), operation, recorder, span),
+            synchronize: measured(structural.synchronize.bind(structural), operation, recorder, span),
+            snapshot: measured(structural.snapshot.bind(structural), operation, recorder, span),
           } satisfies StructuralProvider,
         }),
     ...(textual === undefined

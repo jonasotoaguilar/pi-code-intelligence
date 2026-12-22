@@ -568,7 +568,11 @@ describe("extension wiring", () => {
   });
 
   test("search initializes a missing index on the safe session root (bounded) and falls back honestly when init fails", async () => {
-    const { cwd, host, ctx } = await harness(true);
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    // Explicit codegraph pin: this test proves CodeGraph index maintenance, which the CIE
+    // default (fallback on terminal outcomes only) must not trigger on a `.txt` answer path.
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(join(agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: "codegraph" } }), "utf8");
     const random = await mkdtemp(join(tmpdir(), "pi-ci-search-bin-"));
     roots.push(random);
     const calls = join(random, "calls.log");
@@ -606,7 +610,10 @@ describe("extension wiring", () => {
   });
 
   test("search on an initialized reindex-recommended index performs no maintenance and answers with a truthful limit", async () => {
-    const { cwd, host, ctx } = await harness(true);
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    // Explicit codegraph pin: proves the CodeGraph provider's search maintenance contract.
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(join(agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: "codegraph" } }), "utf8");
     const random = await mkdtemp(join(tmpdir(), "pi-ci-search-reindex-bin-"));
     roots.push(random);
     const calls = join(random, "calls.log");
@@ -662,7 +669,8 @@ describe("extension wiring", () => {
 
   test("explore on an initialized reindex-recommended index still rebuilds it", async () => {
     const { agentDir, cwd, host, ctx } = await harness();
-    await enableExplore(agentDir);
+    // Explicit codegraph pin (explore on): proves explore's bounded CodeGraph rebuild path.
+    await configure(agentDir, { providers: { structural: "codegraph" }, features: { explore: true } });
     const random = await mkdtemp(join(tmpdir(), "pi-ci-explore-reindex-bin-"));
     roots.push(random);
     const calls = join(random, "calls.log");
@@ -702,7 +710,11 @@ describe("extension wiring", () => {
   });
 
   test("a read symbol on an initialized reindex-recommended index keeps its previous maintenance", async () => {
-    const { cwd, host, ctx } = await harness(true);
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    // Explicit codegraph pin: proves the read-symbol CodeGraph maintenance path directly,
+    // instead of reaching it only through CIE's terminal-outcome fallback.
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await writeFile(join(agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: "codegraph" } }), "utf8");
     const random = await mkdtemp(join(tmpdir(), "pi-ci-read-reindex-bin-"));
     roots.push(random);
     const calls = join(random, "calls.log");
@@ -757,7 +769,7 @@ describe("extension wiring", () => {
     assert.equal(cie.fallbackProviderName, "codegraph", "the cie composition wires its fallback label");
     await cie.close();
     const codegraph = structuralProviders(stateFor("codegraph"));
-    assert.ok(codegraph, "default codegraph composition unchanged");
+    assert.ok(codegraph, "explicit codegraph composition unchanged");
     assert.equal(codegraph.providerName, "codegraph");
     assert.equal(codegraph.fallbackProviderName, undefined);
     assert.deepEqual([...codegraph.capabilities().languages], []);
@@ -2459,7 +2471,13 @@ exit 1
     };
     const agentDir = join(root, "agent");
     await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-    // No config file: shipped defaults (search on) are what the keeper warm keys on.
+    // Explicit codegraph pin: the keeper pre-warm is codegraph-only by design (under the CIE
+    // default no `.codegraph` daemon is touched), while shipped defaults keep search on.
+    await writeFile(
+      join(agentDir, "code-intelligence", "config.json"),
+      JSON.stringify({ providers: { structural: "codegraph" } }),
+      "utf8",
+    );
     const host = createFakeHost();
     (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall", "rewrite"];
     const previousPath = process.env["PATH"];

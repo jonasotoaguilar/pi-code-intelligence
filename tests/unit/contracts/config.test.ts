@@ -16,7 +16,7 @@ describe("DEFAULT_CONFIG", () => {
     assert.deepEqual(DEFAULT_CONFIG, {
       schemaVersion: 1,
       integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
-      providers: { structural: "codegraph", textual: "ripgrep" },
+      providers: { structural: "cie", textual: "ripgrep" },
       features: {
         augmentation: false,
         prefetch: false,
@@ -71,15 +71,17 @@ describe("DEFAULT_CONFIG", () => {
     assert.equal(disabled.sources["features.rewrite"], "global");
   });
 
-  it("keeps the structural provider at codegraph by default; cie is opt-in only", () => {
-    assert.equal(DEFAULT_CONFIG.providers.structural, "codegraph");
-    assert.equal(resolve().config.providers.structural, "codegraph");
+  it("ships cie as the structural provider by default; explicit codegraph remains opt-in", () => {
+    assert.equal(DEFAULT_CONFIG.providers.structural, "cie");
+    assert.equal(resolve().config.providers.structural, "cie");
     assert.equal(resolve().sources["providers.structural"], "default");
     for (const layer of ["global", "session"] as const) {
-      const resolved = resolve({ projectTrusted: true, [layer]: { providers: { structural: "cie" } } });
-      assert.equal(resolved.config.providers.structural, "cie", layer);
-      assert.equal(resolved.sources["providers.structural"], layer);
-      assert.deepEqual(resolved.diagnostics, [], layer);
+      for (const value of ["cie", "codegraph"] as const) {
+        const resolved = resolve({ projectTrusted: true, [layer]: { providers: { structural: value } } });
+        assert.equal(resolved.config.providers.structural, value, `${layer}:${value}`);
+        assert.equal(resolved.sources["providers.structural"], layer);
+        assert.deepEqual(resolved.diagnostics, [], `${layer}:${value}`);
+      }
     }
     const none = resolve({ projectTrusted: true, global: { providers: { structural: "none" } } });
     assert.equal(none.config.providers.structural, "none");
@@ -492,15 +494,15 @@ describe("resolveConfig project layer safety", () => {
   });
 
   it("lets a project layer only tighten providers.structural to none, never select cie or switch providers", () => {
-    // Trusted or not, a project layer may not opt into cie: selecting a provider is user/global/session privilege.
-    const widen = resolve({ projectTrusted: true, project: { providers: { structural: "cie" } } });
-    assert.equal(widen.config.providers.structural, "codegraph");
-    assert.deepEqual(
-      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
-      ["providers.structural"],
-    );
+    // Trusted or not, a project layer may not switch providers: selecting a provider is
+    // user/global/session privilege. Repeating the shipped default (now cie) is a no-op.
+    const repeatDefault = resolve({ projectTrusted: true, project: { providers: { structural: "cie" } } });
+    assert.equal(repeatDefault.config.providers.structural, "cie");
+    assert.deepEqual(repeatDefault.diagnostics, []);
 
-    // Switching providers at all is not tightening, even away from cie back to codegraph.
+    // Switching providers at all is not tightening, even away from cie back to codegraph:
+    // a project codegraph pin takes effect only when codegraph is already effective via a
+    // user/global/session layer (a repeat), exactly as before the default switched.
     const swap = resolve({
       projectTrusted: true,
       global: { providers: { structural: "cie" } },
@@ -509,6 +511,17 @@ describe("resolveConfig project layer safety", () => {
     assert.equal(swap.config.providers.structural, "cie");
     assert.deepEqual(
       swap.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+      ["providers.structural"],
+    );
+
+    const swapToCie = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "codegraph" } },
+      project: { providers: { structural: "cie" } },
+    });
+    assert.equal(swapToCie.config.providers.structural, "codegraph");
+    assert.deepEqual(
+      swapToCie.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
       ["providers.structural"],
     );
 
@@ -533,7 +546,7 @@ describe("resolveConfig project layer safety", () => {
 
   it("ignores a cie selection from an untrusted project layer entirely", () => {
     const result = resolve({ projectTrusted: false, project: { providers: { structural: "cie" } } });
-    assert.equal(result.config.providers.structural, "codegraph");
+    assert.equal(result.config.providers.structural, "cie", "the shipped default, not the ignored project layer");
     assert.ok(result.diagnostics.some((d) => d.layer === "project" && d.code === "untrusted"));
   });
 

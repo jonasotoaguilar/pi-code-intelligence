@@ -61,13 +61,16 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "a declined gate leaves them native as the compatibility fallback",
   },
   "providers.structural": {
-    value: "codegraph",
+    value: "cie",
     status: "documented",
     evidence:
-      "ADR-0005 CLI transport; plan §12 structural provider, offline measurements only. CIE T6 adds the " +
-      "opt-in `cie` value (first-party provider with CodeGraph injected as fallback) without changing this " +
-      "default; only a user/global/session layer may select it — a project layer may only tighten it to " +
-      "`none` (or repeat the effective value), and an untrusted project layer is ignored entirely",
+      "T22 default switch after CIE reached 41/41 languages by registry (real or delegated AST) with " +
+      "per-language parity benchmarks: the first-party CIE provider is the shipped default, with the " +
+      "official CodeGraph provider injected as fallback on terminal CIE outcomes (ADR-0005 CLI " +
+      "transport remains the fallback/explicit path). Explicit `codegraph` stays opt-in via a " +
+      "user/global/session layer; a project layer may only tighten it to `none` (or repeat the " +
+      "effective value, so a project codegraph pin works only when codegraph is already effective), " +
+      "and an untrusted project layer is ignored entirely",
     readers: [{ path: "lib/pi/index.ts", symbol: "providers.structural" }],
   },
   "providers.textual": {

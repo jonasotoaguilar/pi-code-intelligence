@@ -577,7 +577,7 @@ The example below represents an initial safe baseline, not all features activate
 {
   "schemaVersion": 1,
   "integration": { "mode": "augmented", "replaceTools": [] },
-  "providers": { "structural": "codegraph", "textual": "ripgrep" },
+  "providers": { "structural": "cie", "textual": "ripgrep" },
   "features": {
     "augmentation": false, "prefetch": false, "failureRetrieval": false,
     "changeRetrieval": false, "incrementalResults": false,

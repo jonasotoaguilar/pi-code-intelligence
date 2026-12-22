@@ -241,7 +241,7 @@ after(() => {
 describe("workspace lease wiring", () => {
   test("a session with an open store leases the lazy warm-up and releases it afterwards", async () => {
     const files = harness();
-    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { textual: "none" } });
+    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { structural: "codegraph", textual: "none" } });
     await emit(files.host, "session_start", { type: "session_start", reason: "startup" }, files.ctx);
     assert.equal(existsSync(files.databasePath), true, "the session store is open for this session");
 
@@ -261,7 +261,7 @@ describe("workspace lease wiring", () => {
 
   test("a second live owner is refused and no concurrent mutation is attempted", async () => {
     const files = harness();
-    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { textual: "none" } });
+    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { structural: "codegraph", textual: "none" } });
     await emit(files.host, "session_start", { type: "session_start", reason: "startup" }, files.ctx);
 
     const db = new DatabaseSync(files.databasePath, { readOnly: true });
@@ -299,7 +299,7 @@ describe("workspace lease wiring", () => {
     // explicitly so this session really has no store to lease from.
     configure(files.agentDir, {
       features: { explore: true },
-      providers: { textual: "none" },
+      providers: { structural: "codegraph", textual: "none" },
       telemetry: { enabled: false },
     });
     await emit(files.host, "session_start", { type: "session_start", reason: "startup" }, files.ctx);
@@ -313,7 +313,7 @@ describe("workspace lease wiring", () => {
 
   test("the doctor probe stays read-only and leaves no lease behind", async () => {
     const files = harness();
-    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { textual: "none" } });
+    configure(files.agentDir, { features: { explore: true, recall: true }, providers: { structural: "codegraph", textual: "none" } });
     await emit(files.host, "session_start", { type: "session_start", reason: "startup" }, files.ctx);
     // A ready index: the doctor probe only reads status, so it must never take the lease.
     writeFileSync(files.markerPath, "");

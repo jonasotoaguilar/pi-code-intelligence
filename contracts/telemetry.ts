@@ -30,6 +30,7 @@ export const TELEMETRY_OPERATIONS = [
   "recall",
   "bash-shaping",
   "codegraph",
+  "cie",
   "ripgrep",
   "filesystem",
   /** The recorder's own drop marker; never a tool operation. */
@@ -39,7 +40,7 @@ export type TelemetryOperation = (typeof TELEMETRY_OPERATIONS)[number];
 export const TelemetryOperationSchema = Type.Enum(TELEMETRY_OPERATIONS);
 
 /** Backend operations are the provider calls a tool operation makes. */
-export const TELEMETRY_BACKEND_OPERATIONS = ["codegraph", "ripgrep", "filesystem"] as const;
+export const TELEMETRY_BACKEND_OPERATIONS = ["codegraph", "cie", "ripgrep", "filesystem"] as const;
 export type TelemetryBackendOperation = (typeof TELEMETRY_BACKEND_OPERATIONS)[number];
 
 /** Tool operations are what the host asked for; their event is the parent of every child. */

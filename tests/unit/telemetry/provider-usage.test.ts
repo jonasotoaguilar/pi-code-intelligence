@@ -13,6 +13,7 @@ import { createTelemetryRecorder } from "../../../lib/telemetry/recorder.ts";
 import { sanitizeProviderUsage } from "../../../lib/telemetry/redaction.ts";
 import { estimateTokens } from "../../../lib/telemetry/redaction.ts";
 import { createRepositoryTelemetrySink } from "../../../lib/telemetry/sinks.ts";
+import { instrumentProviders } from "../../../lib/pi/tools/instrumented-providers.ts";
 import { createRecordingSink } from "./support.ts";
 
 const REPORTED = {
@@ -197,6 +198,59 @@ describe("recorder provider-response events", () => {
     const marker = sink.events.at(-1);
     assert.ok(marker !== undefined);
     assert.equal(marker.operation, "telemetry");
+  });
+});
+
+describe("instrumented structural providers", () => {
+  test("a cie provider's calls are recorded as cie, never mislabeled codegraph", async () => {
+    const { recorder, sink } = recorderFor(createRecordingSink());
+    const ok = async () => ({ status: "ok", value: {} });
+    const cie = {
+      providerName: "cie",
+      capabilities: () => ({ languages: [], consistentSnapshot: false }),
+      open: ok,
+      search: ok,
+      inspect: ok,
+      relationships: ok,
+      impact: ok,
+      status: ok,
+      synchronize: ok,
+      snapshot: async () => ({ status: "unsupported" }),
+    };
+    const span = recorder.begin({ operation: "explore", callId: "call-cie" });
+    const wrapped = instrumentProviders({ structural: cie as never }, recorder, span);
+    assert.ok(wrapped.structural);
+    await wrapped.structural.search({} as never, {} as never);
+    span.end({ outcome: "ok" });
+    const child = sink.events.find((e) => e.parentCallId === "call-cie");
+    assert.equal(child?.operation, "cie", JSON.stringify(sink.events.map((e) => e.operation)));
+    const summary = summarizeTelemetry(sink.events as never);
+    assert.equal(summary.backends["cie"]?.calls, 1);
+    assert.equal(summary.backends["codegraph"], undefined);
+  });
+
+  test("a codegraph provider's calls stay recorded as codegraph", async () => {
+    const { recorder, sink } = recorderFor(createRecordingSink());
+    const ok = async () => ({ status: "ok", value: {} });
+    const cg = {
+      providerName: "codegraph",
+      capabilities: () => ({ languages: [], consistentSnapshot: false }),
+      open: ok,
+      search: ok,
+      inspect: ok,
+      relationships: ok,
+      impact: ok,
+      status: ok,
+      synchronize: ok,
+      snapshot: async () => ({ status: "unsupported" }),
+    };
+    const span = recorder.begin({ operation: "explore", callId: "call-cg" });
+    const wrapped = instrumentProviders({ structural: cg as never }, recorder, span);
+    assert.ok(wrapped.structural);
+    await wrapped.structural.search({} as never, {} as never);
+    span.end({ outcome: "ok" });
+    const child = sink.events.find((e) => e.parentCallId === "call-cg");
+    assert.equal(child?.operation, "codegraph");
   });
 });
 

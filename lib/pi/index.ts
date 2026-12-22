@@ -399,8 +399,9 @@ function codegraphStructuralProvider(
 
 /**
  * The structural provider this session composes, by `providers.structural`:
- * - `codegraph` (the shipped default): the official CodeGraph provider, configured above.
- * - `cie` (opt-in only, CIE T6): the first-party CIE provider serves JS/TS through this
+ * - `codegraph` (explicit opt-in; the fallback behind `cie`): the official CodeGraph provider,
+ *   configured above.
+ * - `cie` (the shipped default, T22): the first-party CIE provider serves through this
  *   session's CIE index manager (`cieIndexManagerFor`: lazy, shared across the per-call
  *   providers a session composes, content-addressed store at the indexer's env/cache default;
  *   `synchronize` is a manifest refresh reusing stored facts, no process spawn), with the
@@ -617,7 +618,12 @@ function openTelemetry(
   });
 }
 
-/** Read-only explore diagnostics: the flag, a bounded provider probe and the last index state. */
+/**
+ * Read-only explore diagnostics: the flag, a bounded provider probe and the last index state.
+ * The probe is CodeGraph-only by design: under the CIE default (and `none`) doctor returns the
+ * flag alone — it must neither claim a CodeGraph probe that never ran nor trigger CIE indexing
+ * from a read-only diagnostic, and CodeGraph fallback stays on-demand through the provider.
+ */
 async function exploreState(box: SessionBox): Promise<DoctorExploreState> {
   const state = box.state;
   const enabled = state.features.explore === true;

@@ -80,7 +80,7 @@ test('real doctor command reports old CLI and separate existing index diagnostic
   const root = tree.path('project'); mkdirSync(root);
   const bin = tree.path('bin'); mkdirSync(bin);
   const agent = tree.path('agent');
-  tree.write('agent/code-intelligence/config.json', JSON.stringify({ features: { explore: true }, telemetry: { enabled: false } }));
+  tree.write('agent/code-intelligence/config.json', JSON.stringify({ features: { explore: true }, providers: { structural: 'codegraph' }, telemetry: { enabled: false } }));
   const index = tree.write('project/.codegraph/index.db', 'untouched index');
   const source = tree.write('project/src/math.ts', 'export function report() { return 17; }\n');
   t.after(fake(bin, `printf '%s\\n' "$1" >> calls

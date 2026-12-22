@@ -415,9 +415,10 @@ export interface CommandRunner {
 export interface StructuralProvider {
   /**
    * Report label for this provider (for example `codegraph` or `cie`), used for coverage
-   * provider entries. Optional for backwards compatibility: when absent, retrieval falls
-   * back to its historical default label (`codegraph`), so existing providers and test
-   * doubles keep their previous reporting unchanged.
+   * provider entries and for telemetry backend-operation naming. Optional for backwards
+   * compatibility: when absent, retrieval and telemetry fall back to the historical label
+   * (`codegraph`), so existing providers and test doubles keep their previous reporting
+   * unchanged — shipped providers always declare it.
    */
   providerName?: string;
   /**

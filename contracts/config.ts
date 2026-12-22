@@ -27,8 +27,11 @@ const integration = Type.Object(
 );
 const providers = Type.Object(
   {
-    // `cie` is opt-in only (CIE T6): the first-party provider serves JS/TS with the official
-    // CodeGraph provider injected as fallback. The shipped default stays `codegraph`.
+    // `cie` is the shipped default (T22): the first-party provider (41/41 languages by registry,
+    // real or delegated AST) serves structural queries with the official CodeGraph provider
+    // injected as fallback on its terminal outcomes. Explicit `codegraph` remains opt-in via a
+    // user/global/session layer; a project-layer codegraph pin is unchanged — it only takes
+    // effect when codegraph is already effective (repeat), never as a project-side switch.
     structural: Type.Union([Type.Literal("codegraph"), Type.Literal("cie"), Type.Literal("none")]),
     textual: Type.Union([Type.Literal("ripgrep"), Type.Literal("none")]),
   },
@@ -155,7 +158,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
   // (per-call `workdir`). Every one delegates to the host's own execution when its added form is
   // not used; the pre-registration gate still declines beside Gentle Shell quiet tools.
   integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
-  providers: { structural: "codegraph", textual: "ripgrep" },
+  providers: { structural: "cie", textual: "ripgrep" },
   features: {
     // E02 delivered behind this key: with it on, the owned `read` and the Bash hook add one
     // delimited annotation block. Nothing has measured that yet, so it ships off.
@@ -238,8 +241,11 @@ const AUTOTEST_SCOPE_TIGHTNESS: Readonly<Record<string, number>> = {
 
 /**
  * Project layers may only tighten `providers.structural` to `none` (or repeat the value already
- * in effect): selecting `cie`, or switching providers at all, is a user/global/session choice,
- * never something a repository config can turn on. Repeating the effective value changes nothing.
+ * in effect): selecting a provider, or switching providers at all, is a user/global/session
+ * choice, never something a repository config can turn on. Repeating the effective value
+ * changes nothing — so an explicit project `codegraph` pin still works exactly when a
+ * user/global/session layer already selected codegraph, and a project `cie` pin is a no-op
+ * repeat while `cie` is the shipped default (T22).
  */
 function projectStructuralIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
   if (path !== "providers.structural") return undefined;

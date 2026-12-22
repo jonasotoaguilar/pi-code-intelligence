@@ -40,7 +40,10 @@ import {
 } from "./host-driver.ts";
 import type { ExploreProbePlan, ProbeCall } from "./probe-extension.ts";
 
-const GATE_ARMS = { features: { explore: true } };
+// Explicit codegraph pin: this suite proves the CodeGraph-backed explore host path
+// (provenance, renderer line, missing-CLI degradation). The shipped CIE default has its
+// own unit coverage; pinning here keeps every assertion below about CodeGraph true.
+const GATE_ARMS = { features: { explore: true }, providers: { structural: "codegraph" } };
 const DISABLED = { features: { explore: false } };
 
 // keeper-daemon-exemption:start
