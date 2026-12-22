@@ -15,6 +15,8 @@ import {
   CODEGRAPH_LANGUAGES,
   byteLen,
   extractCodegraphCallerFiles,
+  extractCodegraphDefinitions,
+  extractCodegraphImpactFiles,
   extractMatchFiles,
   goldDefinitionHits,
   isSafeExecArgv,
@@ -24,12 +26,15 @@ import {
   multilangGoldScopeIncludes,
   parseCompareArgs,
   renderMarkdown,
+  resolveRealRepoDir,
+  resolveRealReposRoot,
   runBounded,
   selectBoundedFiles,
   setMetrics,
   tokenProxy,
   type CompareReport,
 } from "../../../../benchmarks/cie/compare.ts";
+import { REAL_REPO_GAPS, REAL_REPO_GOLD_CASES } from "../../../../benchmarks/cie/real-repo-matrix.ts";
 
 describe("metrics helpers", () => {
   test("byteLen counts UTF-8 bytes; tokenProxy is bytes/4 rounded up", () => {
@@ -269,6 +274,111 @@ describe("codegraph language gap matrix (T22)", () => {
     assert.equal(multilangGoldScopeIncludes(php, "helper.php"), true);
     assert.equal(multilangGoldScopeIncludes(php, "drupal_module.module"), false);
     assert.equal(multilangGoldScopeIncludes(php, "diagnostics_sample.php"), false);
+  });
+});
+
+describe("real-repo matrix (T22)", () => {
+  test("real-repos root resolution clamps to inside the project and rejects escapes", () => {
+    const repoRoot = "/repo";
+    assert.equal(resolveRealReposRoot(undefined, repoRoot), "/repo/benchmarks/.real-repos");
+    assert.equal(resolveRealReposRoot("benchmarks/.real-repos", repoRoot), "/repo/benchmarks/.real-repos");
+    assert.equal(resolveRealReposRoot("/repo/custom-repos", repoRoot), "/repo/custom-repos");
+    // Escape attempts clamp back to the in-project default, never outside.
+    assert.equal(resolveRealReposRoot("../outside", repoRoot), "/repo/benchmarks/.real-repos");
+    assert.equal(resolveRealReposRoot("/etc/repos", repoRoot), "/repo/benchmarks/.real-repos");
+    const opts = parseCompareArgs(["--real-repos-root=benchmarks/.real-repos"]);
+    assert.equal(opts.includeRealRepos, true);
+    assert.ok(opts.realReposRoot.endsWith("benchmarks/.real-repos"), opts.realReposRoot);
+    assert.equal(parseCompareArgs(["--no-real-repos"]).includeRealRepos, false);
+  });
+
+  test("real repo dir resolution stays under the base root (no traversal, no mutation)", () => {
+    const base = "/repo/benchmarks/.real-repos";
+    assert.equal(resolveRealRepoDir(base, "swift"), `${base}/swift`);
+    assert.equal(resolveRealRepoDir(base, "dart/pkgs"), `${base}/dart/pkgs`);
+    assert.equal(resolveRealRepoDir(base, "../swift"), null);
+    assert.equal(resolveRealRepoDir(base, "../../etc"), null);
+    assert.equal(resolveRealRepoDir(base, "/etc"), null);
+    assert.equal(resolveRealRepoDir(base, ""), null);
+  });
+
+  test("every available real repo has a gold case; cfml/vbnet gaps are recorded honestly", () => {
+    const langs = REAL_REPO_GOLD_CASES.map((g) => g.language).sort();
+    assert.deepEqual(langs, ["cobol", "dart", "erlang", "kotlin", "luau", "nix", "objc", "r", "razor", "scala", "solidity", "swift", "terraform"]);
+    for (const gold of REAL_REPO_GOLD_CASES) {
+      assert.ok(gold.realRepoDir !== undefined && gold.realRepoDir.length > 0, gold.id);
+      assert.ok(gold.embeddedFiles === undefined, `${gold.id} reads the real repo, not a synthetic fixture`);
+      assert.ok(gold.definitions.length > 0, gold.id);
+      assert.ok(gold.includeFiles !== undefined && gold.includeFiles.length > 0, `${gold.id} scope is whitelisted/bounded`);
+      assert.ok(gold.goldImpactFiles !== undefined, `${gold.id} carries impact gold`);
+      assert.ok(gold.limitNote !== undefined && gold.limitNote.length > 0, gold.id);
+    }
+    const gapLangs = REAL_REPO_GAPS.map((g) => g.language).sort();
+    assert.deepEqual(gapLangs, ["cfml", "vbnet"]);
+    for (const gap of REAL_REPO_GAPS) assert.ok(gap.reason.length > 20, gap.language);
+  });
+
+  test("extractCodegraphDefinitions reads query nodes and skips import/file nodes", () => {
+    const root = "/tmp/cie-cg-X";
+    const payload = JSON.stringify([
+      { node: { name: "greet", kind: "function", filePath: "src/a.ts", startLine: 1 }, score: 9 },
+      { node: { name: "./a", kind: "import", filePath: "src/b.ts", startLine: 1 }, score: 1 },
+      { node: { name: "use", kind: "function", filePath: `${root}/src/b.ts`, startLine: 3 }, score: 2 },
+    ]);
+    assert.deepEqual(extractCodegraphDefinitions(payload, root), ["src/a.ts:1:greet", "src/b.ts:3:use"]);
+    assert.deepEqual(extractCodegraphDefinitions("not json", root), []);
+  });
+
+  test("extractCodegraphImpactFiles reads affected filePaths from the impact payload", () => {
+    const payload = JSON.stringify({
+      affected: [
+        { name: "greet", filePath: "src/a.ts" },
+        { name: "use", filePath: "src/b.ts" },
+        { name: "b.ts", kind: "file", filePath: "src/b.ts" },
+      ],
+    });
+    assert.deepEqual(extractCodegraphImpactFiles(payload, "/tmp/cie-cg-X"), ["src/a.ts", "src/b.ts"]);
+  });
+
+  test("real-repo cases render provenance, per-relation parity and honest importers gap", () => {
+    const md = renderMarkdown({
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      nodeVersion: "v22.0.0",
+      options: { maxFiles: 6000, maxBytes: 1000, langMaxFiles: 60, codegraph: "auto", includeSerena: true },
+      tools: { rg: { available: true, version: "ripgrep 14" }, grep: { available: false, version: null }, codegraph: { available: true, version: "codegraph 1" } },
+      reposPresent: {},
+      serenaPresent: false,
+      realRepoGaps: REAL_REPO_GAPS,
+      cases: [{
+        id: "real-swift-currentModule", kind: "gold-real-repo", language: "swift", project: "apple/swift-log",
+        rootKind: "real repo (read-only)", filesScanned: 4, sourceBytes: 100, truncatedScope: false,
+        provenance: { repoDir: "swift", repoLabel: "apple/swift-log", commit: "acdb8ec12345", realReposRoot: "benchmarks/.real-repos" },
+        cie: { status: "ok", ms: 1, outputBytes: 10, tokensProxy: 3, calls: 1, answerFiles: [], answerLines: [], metrics: setMetrics(["a.swift"], ["a.swift"]), detail: "cie" },
+        cieRelations: {
+          definitions: setMetrics(["Sources/Logging/Logger.swift:1384:currentModule"], ["Sources/Logging/Logger.swift:1384:currentModule"]),
+          callers: setMetrics(["Sources/Logging/LogEvent.swift"], ["Sources/Logging/LogEvent.swift"]),
+          importers: setMetrics([], []),
+          impact: setMetrics(["Sources/Logging/LogEvent.swift"], []),
+          tests: setMetrics(["Tests/LoggingTests/LoggingTest.swift"], []),
+        },
+        bash: { status: "ok", ms: 1, outputBytes: 10, tokensProxy: 3, calls: 1, answerFiles: [], answerLines: [], detail: "bash" },
+        codegraph: {
+          status: "ok", available: true, initMs: 5, queryMs: 7, outputBytes: 99, tokensProxy: 25, answerFiles: [], detail: "cg",
+          relations: [
+            { relation: "query", status: "ok", files: ["Sources/Logging/Logger.swift"], bytes: 40, ms: 3, metrics: setMetrics(["Sources/Logging/Logger.swift:1384:currentModule"], ["Sources/Logging/Logger.swift:1384:currentModule"]) },
+            { relation: "importers", status: "not-available", files: [], bytes: 0, ms: 0, detail: "codegraph CLI has no importers command" },
+          ],
+        },
+        notes: [],
+      }],
+      summary: { totalCases: 1, goldCases: 1, cieWinsBytes: 0, bashWinsBytes: 0, defects: [] },
+    });
+    assert.ok(md.includes("## Real-repo parity matrix"), "real-repo section present");
+    assert.ok(md.includes("apple/swift-log"), "provenance label rendered");
+    assert.ok(md.includes("acdb8ec12345"), "commit rendered");
+    assert.ok(md.includes("not-available"), "unsupported CodeGraph importers rendered honestly");
+    assert.ok(md.includes("cfml"), "cfml gap listed");
+    assert.ok(md.includes("vbnet"), "vbnet gap listed");
   });
 });
 

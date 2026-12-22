@@ -63,6 +63,9 @@ import {
   type MultilangSyntaxFileFacts,
 } from "../../lib/code-intelligence/syntax-multilang.ts";
 import { WASM_GRAMMARS } from "../../lib/code-intelligence/wasm-syntax.ts";
+import { REAL_REPO_GAPS, REAL_REPO_GOLD_CASES, type RealRepoGap } from "./real-repo-matrix.ts";
+
+export { REAL_REPO_GAPS, REAL_REPO_GOLD_CASES, type RealRepoGap };
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested; no I/O)
@@ -188,6 +191,8 @@ export function extractMatchFiles(stdout: string): readonly string[] {
 
 export interface CompareOptions {
   readonly repos: readonly string[] | null;
+  readonly realReposRoot: string;
+  readonly includeRealRepos: boolean;
   readonly maxFiles: number;
   readonly maxBytes: number;
   readonly langMaxFiles: number;
@@ -202,6 +207,66 @@ export interface CompareOptions {
 }
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+export function defaultRealReposRoot(repoRoot: string = REPO_ROOT): string {
+  return join(repoRoot, "benchmarks", ".real-repos");
+}
+
+/**
+ * Resolve the real-repos base root, clamped inside the project: relative
+ * inputs resolve against the repo root; absolute inputs must already be
+ * inside it. Anything escaping the project clamps to the default
+ * benchmarks/.real-repos (never a path outside the project).
+ */
+export function resolveRealReposRoot(input: string | undefined, repoRoot: string = REPO_ROOT): string {
+  const fallback = defaultRealReposRoot(repoRoot);
+  if (input === undefined || input === "") return fallback;
+  const resolved = resolve(repoRoot, input);
+  if (resolved === repoRoot || resolved.startsWith(repoRoot + sep)) return resolved;
+  return fallback;
+}
+
+/**
+ * Resolve one real repo dir under the base root. Returns null for empty,
+ * absolute, or traversal inputs that would escape the base root.
+ */
+export function resolveRealRepoDir(baseRoot: string, realRepoDir: string): string | null {
+  if (realRepoDir === "" || realRepoDir.startsWith("/") || /^[A-Za-z]:/.test(realRepoDir)) return null;
+  const resolved = resolve(baseRoot, realRepoDir);
+  if (resolved !== baseRoot && !resolved.startsWith(resolve(baseRoot) + sep)) return null;
+  if (resolved === resolve(baseRoot)) return null;
+  return resolved;
+}
+
+/** Short commit for a copied real repo, read from its .git without running git; null when unavailable. */
+export function readGitCommitShort(root: string): string | null {
+  try {
+    let gitDir = join(root, ".git");
+    const headPath = join(gitDir, "HEAD");
+    if (!existsSync(headPath)) return null;
+    let head = readFileSync(headPath, "utf8").trim();
+    if (head.startsWith("gitdir:")) {
+      gitDir = resolve(root, head.slice("gitdir:".length).trim());
+      head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    }
+    if (!head.startsWith("ref:")) return head.length > 0 ? head.slice(0, 12) : null;
+    const ref = head.slice("ref:".length).trim();
+    const refPath = join(gitDir, ref);
+    if (existsSync(refPath)) {
+      const sha = readFileSync(refPath, "utf8").trim();
+      return sha.length > 0 ? sha.slice(0, 12) : null;
+    }
+    const packed = join(gitDir, "packed-refs");
+    if (existsSync(packed)) {
+      for (const line of readFileSync(packed, "utf8").split("\n")) {
+        if (line.endsWith(` ${ref}`)) return line.slice(0, 12);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 const DEFAULT_CACHE = join(process.env["HOME"] ?? tmpdir(), ".cache", "pi-code-intelligence", "bench-repos");
 const DEFAULT_SERENA = "/home/sv-home/dev/upstream/serena/test/resources/repos";
 
@@ -237,6 +302,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareOptions {
   const reposRaw = value("repos");
   return {
     repos: reposRaw === undefined || reposRaw === "" ? null : reposRaw.split(",").map((s) => s.trim()).filter((s) => s.length > 0),
+    realReposRoot: resolveRealReposRoot(value("real-repos-root")),
+    includeRealRepos: !flag("no-real-repos"),
     maxFiles: clampInt(value("max-files"), 6000, 1, 10_000),
     maxBytes: clampInt(value("max-bytes"), 128 * 1024 * 1024, 1024, 512 * 1024 * 1024),
     langMaxFiles: clampInt(value("lang-max-files"), 60, 1, 500),
@@ -264,6 +331,8 @@ export const HELP_TEXT = [
   "  --max-buffer-bytes=N output cap per child command (default 4194304)",
   "  --no-codegraph       skip CodeGraph probes entirely",
   "  --no-serena          skip the upstream Serena multi-language fixtures",
+  "  --real-repos-root=PATH  base root for real repos (default benchmarks/.real-repos, clamped inside the project)",
+  "  --no-real-repos      skip the real-repo gold matrix (benchmarks/.real-repos)",
   "  --out-md=PATH        markdown report path",
   "  --out-json=PATH      JSON report path",
   "",
@@ -345,9 +414,34 @@ export interface ApproachResult {
   readonly detail: string;
 }
 
+export interface CodegraphRelationOutcome {
+  readonly relation: "query" | "callers" | "impact" | "importers";
+  readonly status: string;
+  readonly files: readonly string[];
+  readonly bytes: number;
+  readonly ms: number;
+  readonly detail?: string;
+  readonly metrics?: SetMetrics;
+}
+
+export interface CieRelationMetrics {
+  readonly definitions?: SetMetrics;
+  readonly callers?: SetMetrics;
+  readonly importers?: SetMetrics;
+  readonly impact?: SetMetrics;
+  readonly tests?: SetMetrics;
+}
+
+export interface CaseProvenance {
+  readonly repoDir: string;
+  readonly repoLabel?: string;
+  readonly commit: string | null;
+  readonly realReposRoot: string;
+}
+
 export interface CaseResult {
   readonly id: string;
-  readonly kind: "gold-js" | "real-js" | "multilang" | "gold-multilang" | "fallback";
+  readonly kind: "gold-js" | "real-js" | "multilang" | "gold-multilang" | "gold-real-repo" | "fallback";
   readonly language: string;
   readonly project: string;
   readonly rootKind: string;
@@ -355,6 +449,8 @@ export interface CaseResult {
   readonly sourceBytes: number;
   readonly truncatedScope: boolean;
   readonly cie: ApproachResult;
+  readonly cieRelations?: CieRelationMetrics;
+  readonly provenance?: CaseProvenance;
   readonly bash: ApproachResult;
   readonly codegraph: {
     readonly status: string;
@@ -366,6 +462,8 @@ export interface CaseResult {
     readonly answerFiles: readonly string[];
     readonly detail: string;
     readonly metrics?: SetMetrics;
+    /** Per-relation CodeGraph evidence (query/callers/impact measured; importers not-available when the CLI has no command). */
+    readonly relations?: readonly CodegraphRelationOutcome[];
   };
   readonly notes: readonly string[];
 }
@@ -379,7 +477,11 @@ export interface CompareReport {
     readonly langMaxFiles: number;
     readonly codegraph: string;
     readonly includeSerena: boolean;
+    readonly realReposRoot?: string;
+    readonly includeRealRepos?: boolean;
   };
+  /** Real-repo languages with no source-derived gold (honest gaps, never silent skips). */
+  readonly realRepoGaps?: readonly RealRepoGap[];
   readonly tools: {
     readonly rg: { readonly available: boolean; readonly version: string | null };
     readonly grep: { readonly available: boolean; readonly version: string | null };
@@ -662,6 +764,12 @@ export interface MultilangGoldCase {
   readonly language: string;
   readonly serenaLanguage: string;
   readonly subpath: string;
+  /** Real-repo case: directory under the real-repos base root (benchmarks/.real-repos by default). Resolved read-only; never mutated/indexed in place. */
+  readonly realRepoDir?: string;
+  /** Human-readable upstream repo label for provenance (e.g. apple/swift-log). */
+  readonly repoLabel?: string;
+  /** Gold files affected by changing the target (callers ∪ importers ∪ tests within scope). */
+  readonly goldImpactFiles?: readonly string[];
   /** Root relative to the Serena language dir (e.g. scala's real sources live outside test_repo). */
   readonly rootFromLanguageDir?: string;
   /** Self-contained synthetic fixture (languages with no Serena fixture); written to a temp root, never read from disk inputs. */
@@ -1201,6 +1309,83 @@ interface CodegraphOutcome {
   readonly answerFiles: readonly string[];
   readonly detail: string;
   readonly metrics?: SetMetrics;
+  readonly relations?: readonly CodegraphRelationOutcome[];
+}
+
+/** CodeGraph CLI has no importers command (verified against `codegraph --help`); recorded honestly, never invented. */
+export const CODEGRAPH_IMPORTERS_UNAVAILABLE = "codegraph CLI has no importers command (checked `codegraph --help`): importers are CIE-only";
+
+function relativizeCodegraphPath(file: string, root: string): string {
+  return file.startsWith(root) ? toPosix(relative(root, file)) : file.replace(/^\.\//, "");
+}
+
+/**
+ * Definition keys (`file:line:name`) from a CodeGraph `query -j` payload:
+ * nodes carrying filePath+name+startLine, excluding import/file nodes
+ * (query hits for the search string that are not definitions).
+ */
+export function extractCodegraphDefinitions(stdout: string, root: string): readonly string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout) as unknown;
+  } catch {
+    return [];
+  }
+  const keys = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (value !== null && typeof value === "object") {
+      const rec = value as Record<string, unknown>;
+      const node = (rec["node"] !== null && typeof rec["node"] === "object" ? rec["node"] : rec) as Record<string, unknown>;
+      const fp = node["filePath"] ?? node["file"];
+      const name = node["name"];
+      const line = node["startLine"] ?? node["line"];
+      const kind = node["kind"];
+      if (typeof fp === "string" && typeof name === "string" && typeof line === "number" && kind !== "import" && kind !== "file") {
+        keys.add(`${relativizeCodegraphPath(fp, root)}:${String(line)}:${name}`);
+      }
+      for (const v of Object.values(rec)) visit(v);
+    }
+  };
+  visit(parsed);
+  return dedupeSorted([...keys]);
+}
+
+/** Files from a CodeGraph `impact -j` payload (affected nodes' filePaths). */
+export function extractCodegraphImpactFiles(stdout: string, root: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(stdout) as unknown;
+    const files = new Set<string>();
+    const visit = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+        return;
+      }
+      if (value !== null && typeof value === "object") {
+        const rec = value as Record<string, unknown>;
+        const fp = rec["filePath"];
+        if (typeof fp === "string") files.add(relativizeCodegraphPath(fp, root));
+        for (const v of Object.values(rec)) visit(v);
+      }
+    };
+    visit(parsed);
+    if (files.size > 0) return dedupeSorted([...files]);
+  } catch {
+    // fall through
+  }
+  return extractCodegraphFiles(stdout, root);
+}
+
+function codegraphDefinitionMetrics(goldDefinitions: readonly GoldDefinition[], cgKeys: readonly string[], exportedName: string): SetMetrics {
+  const expected = goldDefinitions.map(goldDefinitionKey);
+  const actual = cgKeys.filter((k) => {
+    const name = k.split(":").slice(2).join(":");
+    return name === exportedName || name.endsWith(`.${exportedName}`) || name.endsWith(`:${exportedName}`);
+  });
+  return setMetrics(expected, actual);
 }
 
 const CODEGRAPH_SKIP: CodegraphOutcome = {
@@ -1223,6 +1408,12 @@ function extractCodegraphFiles(stdout: string, root: string): readonly string[] 
   return dedupeSorted(rel);
 }
 
+export interface CodegraphGoldRelations {
+  readonly definitions?: readonly GoldDefinition[];
+  readonly goldCallers?: readonly string[];
+  readonly goldImpactFiles?: readonly string[];
+}
+
 async function codegraphOnTempCopy(
   sourceRoot: string,
   symbol: string,
@@ -1230,6 +1421,7 @@ async function codegraphOnTempCopy(
   tools: CompareReport["tools"],
   fileFilter: ((rel: string) => boolean) | null,
   goldCallers?: readonly string[],
+  goldRelations?: CodegraphGoldRelations,
 ): Promise<CodegraphOutcome> {
   if (opts.codegraph === "off") return { ...CODEGRAPH_SKIP, detail: "codegraph disabled by --no-codegraph" };
   if (!tools.codegraph.available) return { ...CODEGRAPH_SKIP, detail: "codegraph CLI not on PATH (install is out of scope for this offline harness)" };
@@ -1263,25 +1455,51 @@ async function codegraphOnTempCopy(
     let totalBytes = 0;
     const allFiles = new Set<string>();
     const callerFiles = new Set<string>();
+    const relations: CodegraphRelationOutcome[] = [];
     const details: string[] = [];
     for (const argv of commands) {
+      const command = argv[0] as string;
       const run = await runBounded("codegraph", [...argv, "-p", tempRoot], { timeoutMs: opts.bashTimeoutMs, maxBufferBytes: opts.maxBufferBytes });
       totalMs += run.ms;
       totalBytes += run.bytes;
-      details.push(`${argv[0]}:${run.status}`);
+      details.push(`${command}:${run.status}`);
+      let files: readonly string[] = [];
+      let metrics: SetMetrics | undefined;
       if (run.stdout.length > 0) {
         for (const f of extractCodegraphFiles(run.stdout, tempRoot)) allFiles.add(f);
-        if (argv[0] === "callers") {
-          for (const f of extractCodegraphCallerFiles(run.stdout, tempRoot)) callerFiles.add(f);
+        if (command === "callers") {
+          files = extractCodegraphCallerFiles(run.stdout, tempRoot);
+          for (const f of files) callerFiles.add(f);
+          const gold = goldRelations?.goldCallers ?? goldCallers;
+          if (gold !== undefined) metrics = setMetrics(gold, files);
+        } else if (command === "query") {
+          const defKeys = extractCodegraphDefinitions(run.stdout, tempRoot);
+          files = dedupeSorted(defKeys.map((k) => k.split(":").slice(0, -2).join(":")));
+          if (goldRelations?.definitions !== undefined) metrics = codegraphDefinitionMetrics(goldRelations.definitions, defKeys, symbol);
+        } else if (command === "impact") {
+          files = extractCodegraphImpactFiles(run.stdout, tempRoot);
+          if (goldRelations?.goldImpactFiles !== undefined) metrics = setMetrics(goldRelations.goldImpactFiles, files);
         }
       }
+      relations.push({
+        relation: command === "query" ? "query" : command === "callers" ? "callers" : "impact",
+        status: run.status, files, bytes: run.bytes, ms: run.ms,
+        ...(metrics !== undefined ? { metrics } : {}),
+      });
     }
+    // Importers: the CodeGraph CLI exposes no importers command (checked
+    // against `codegraph --help`); record not-available explicitly instead
+    // of fabricating an importer set. Importer gold is CIE-only evidence.
+    relations.push({ relation: "importers", status: "not-available", files: [], bytes: 0, ms: 0, detail: CODEGRAPH_IMPORTERS_UNAVAILABLE });
+    details.push("importers:not-available");
+    const callerGold = goldRelations?.goldCallers ?? goldCallers;
     return {
       status: "ok", available: true, initMs: init.ms, queryMs: totalMs,
       outputBytes: totalBytes, tokensProxy: tokenProxy(totalBytes),
       answerFiles: dedupeSorted([...allFiles]),
-      detail: `temp-copy index (init ${String(init.ms)} ms); ${details.join(", ")}`,
-      ...(goldCallers !== undefined ? { metrics: setMetrics(goldCallers, dedupeSorted([...callerFiles])) } : {}),
+      detail: `temp-copy index (init ${String(init.ms)} ms); ${details.join(", ")}; importers not-available (no CLI command)`,
+      relations,
+      ...(callerGold !== undefined ? { metrics: setMetrics(callerGold, dedupeSorted([...callerFiles])) } : {}),
     };
   } finally {
     cleanupTemp(tempRoot);
@@ -1803,7 +2021,29 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
   // fixture tree (scala sources sit outside its test_repo).
   let embeddedRoot: string | null = null;
   let root: string;
-  if (gold.embeddedFiles !== undefined) {
+  let provenance: CaseProvenance | undefined;
+  let realRepoMissing: string | null = null;
+  if (gold.realRepoDir !== undefined) {
+    // Real-repo cases (T22): resolve under the clamped base root and read
+    // read-only. Never init/index/mutate in place; CodeGraph below runs
+    // only on the scoped temp copy of the whitelist files.
+    const resolved = resolveRealRepoDir(opts.realReposRoot, gold.realRepoDir);
+    if (resolved === null) {
+      realRepoMissing = `real repo dir ${JSON.stringify(gold.realRepoDir)} escapes the real-repos base root ${opts.realReposRoot} (clamped resolution refused)`;
+      root = opts.realReposRoot;
+    } else if (!existsSync(resolved)) {
+      realRepoMissing = `real repo not present at ${resolved} (copy the repo under benchmarks/.real-repos or pass --real-repos-root)`;
+      root = resolved;
+    } else {
+      root = resolved;
+    }
+    provenance = {
+      repoDir: gold.realRepoDir,
+      ...(gold.repoLabel !== undefined ? { repoLabel: gold.repoLabel } : {}),
+      commit: existsSync(root) ? readGitCommitShort(root) : null,
+      realReposRoot: opts.realReposRoot,
+    };
+  } else if (gold.embeddedFiles !== undefined) {
     embeddedRoot = mkdtempSync(join(tmpdir(), "cie-compare-gold-fixture-"));
     for (const [rel, content] of Object.entries(gold.embeddedFiles)) {
       const abs = join(embeddedRoot, rel);
@@ -1818,6 +2058,21 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
     root = gold.subpath === "" ? langRoot : join(langRoot, gold.subpath);
   }
   const notes: string[] = [];
+  const isRealRepo = gold.realRepoDir !== undefined;
+  if (realRepoMissing !== null) {
+    notes.push(`real-repo gold case unavailable: ${realRepoMissing}; recorded as a gap, never a silent skip`);
+    notes.push(`provenance: repoDir=${gold.realRepoDir ?? "?"} label=${gold.repoLabel ?? "(unlabeled)"} commit=${provenance?.commit ?? "unknown"}`);
+    return {
+      id: gold.id, kind: "gold-real-repo", language: gold.language, project: gold.repoLabel ?? `real/${gold.realRepoDir ?? "?"}`,
+      rootKind: `real repo ${gold.realRepoDir ?? "?"} under ${opts.realReposRoot} (missing; read-only, nothing indexed in place)`,
+      filesScanned: 0, sourceBytes: 0, truncatedScope: false,
+      cie: failedApproach("real-repo-unavailable", realRepoMissing),
+      ...(provenance !== undefined ? { provenance } : {}),
+      bash: failedApproach("real-repo-unavailable", realRepoMissing),
+      codegraph: { status: "skipped", available: false, initMs: null, queryMs: null, outputBytes: 0, tokensProxy: 0, answerFiles: [], detail: `CodeGraph not attempted: ${realRepoMissing}; importers ${CODEGRAPH_IMPORTERS_UNAVAILABLE}` },
+      notes,
+    };
+  }
   if (embeddedRoot !== null) notes.push(`synthetic embedded fixture for ${gold.language} (no Serena fixture; temp root removed after run)`);
   const built = await buildMultilangGoldWorkspace(root, gold, opts);
   notes.push(`CIE ${built.detail}`);
@@ -1830,6 +2085,7 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
   notes.push(`Bash/CodeGraph measured on scoped temp copy of the same ${String(built.relFiles.length)} files (removed after run)`);
   try {
     let cie: ApproachResult;
+    let cieRelations: CieRelationMetrics | undefined;
     const t0 = Date.now();
     if (gold.structural === true) {
       const chain = queryExportChain(built.ws, gold.targetFile, gold.exportedName, { limit: 1000 });
@@ -1856,6 +2112,26 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
       const metrics = setMetrics(gold.goldCallers, callerFiles);
       const importerMetrics = setMetrics(gold.goldImporters, importerFiles);
       const testMetrics = setMetrics(gold.goldTests, testFiles);
+      const impactFiles = dedupeSorted([
+        ...importerFiles,
+        ...testFiles,
+        ...callerFiles,
+        ...impact.exporters.items.map((e) => e.file),
+      ]);
+      const impactMetrics = gold.goldImpactFiles !== undefined ? setMetrics(gold.goldImpactFiles, impactFiles) : undefined;
+      const defActualForName = defHits.actual.filter((k) => {
+        const name = k.split(":").slice(2).join(":");
+        return name === gold.exportedName || name.startsWith(`${gold.exportedName}:`);
+      });
+      cieRelations = {
+        definitions: setMetrics(gold.definitions.map(goldDefinitionKey), defActualForName),
+        callers: metrics,
+        importers: importerMetrics,
+        ...(impactMetrics !== undefined ? { impact: impactMetrics } : {}),
+        tests: testMetrics,
+      };
+      if (impactMetrics !== undefined && impactMetrics.missed.length > 0) notes.push(`CIE missed gold impact files: ${impactMetrics.missed.join(", ")}`);
+      if (impactMetrics !== undefined && impactMetrics.extra.length > 0) notes.push(`CIE extra impact files vs gold: ${impactMetrics.extra.join(", ")}`);
       const lines = [
         ...defHits.lines,
         ...callers.items.map((c) => `${c.file}:${String(c.range.startLine)} call ${c.calleeText} via=${c.via}`),
@@ -1882,19 +2158,29 @@ async function runMultilangGoldCase(gold: MultilangGoldCase, opts: CompareOption
     const bashGoldFiles = gold.structural === true ? dedupeSorted(gold.definitions.map((d) => d.file)) : gold.goldCallers;
     const bash = await bashSearch(tempRoot, gold.exportedName, { ...opts, tools, scopePath: ".", goldFiles: bashGoldFiles });
     const cgOpts: CompareOptions = { ...opts, timeoutMs: Math.min(opts.timeoutMs, 30_000), bashTimeoutMs: Math.min(opts.bashTimeoutMs, 15_000) };
-    const cg = await codegraphOnTempCopy(tempRoot, gold.exportedName, cgOpts, tools, null, gold.structural === true ? undefined : gold.goldCallers);
+    const cg = await codegraphOnTempCopy(tempRoot, gold.exportedName, cgOpts, tools, null, gold.structural === true ? undefined : gold.goldCallers, {
+      definitions: gold.definitions,
+      goldCallers: gold.structural === true ? undefined : gold.goldCallers,
+      goldImpactFiles: gold.goldImpactFiles,
+    });
     if (gold.structural === true) notes.push("structural JSON/YAML: CodeGraph probed for availability/query only (no caller gold; CIE/Bash measured on top-level keys)");
     if (gold.structural === true) notes.push(`Bash baseline is one bounded rg search for ${JSON.stringify(gold.exportedName)} (a single key), not a per-key sweep of all gold structural files`);
     if (cg.metrics !== undefined && cg.metrics.missed.length > 0) notes.push(`CodeGraph missed gold callers: ${cg.metrics.missed.join(", ")} (caller files from its callers command; see bytes/status)`);
     if (cg.metrics !== undefined && cg.metrics.extra.length > 0) notes.push(`CodeGraph extra caller files vs gold: ${cg.metrics.extra.join(", ")}`);
+    if (isRealRepo) {
+      notes.push(`real repo provenance: ${gold.repoLabel ?? gold.realRepoDir} at benchmarks/.real-repos/${gold.realRepoDir} commit=${provenance?.commit ?? "unknown"} (gitignored; never staged/committed; read-only CIE, CodeGraph only on scoped temp copy)`);
+      notes.push(`CodeGraph importers: ${CODEGRAPH_IMPORTERS_UNAVAILABLE}; importer gold is CIE-only evidence`);
+    }
     return {
-      id: gold.id, kind: "gold-multilang", language: gold.language, project: gold.embeddedFiles !== undefined ? `synthetic-embedded/${gold.language}` : `serena/${gold.serenaLanguage}`,
-      rootKind: gold.embeddedFiles !== undefined
-        ? "synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph)"
-        : `upstream serena fixture${gold.rootFromLanguageDir !== undefined ? `/${gold.rootFromLanguageDir}` : gold.subpath === "" ? "" : `/${gold.subpath}`} (read-only CIE; scoped temp copy for Bash/CodeGraph)`,
+      id: gold.id, kind: isRealRepo ? "gold-real-repo" : "gold-multilang", language: gold.language, project: isRealRepo ? (gold.repoLabel ?? `real/${gold.realRepoDir}`) : gold.embeddedFiles !== undefined ? `synthetic-embedded/${gold.language}` : `serena/${gold.serenaLanguage}`,
+      rootKind: isRealRepo
+        ? `real repo ${gold.realRepoDir} under ${opts.realReposRoot} (read-only CIE; scoped temp copy for Bash/CodeGraph; never indexed in place)`
+        : gold.embeddedFiles !== undefined
+          ? "synthetic embedded fixture in temp root (scoped temp copy for Bash/CodeGraph)"
+          : `upstream serena fixture${gold.rootFromLanguageDir !== undefined ? `/${gold.rootFromLanguageDir}` : gold.subpath === "" ? "" : `/${gold.subpath}`} (read-only CIE; scoped temp copy for Bash/CodeGraph)`,
       filesScanned: built.filesScanned, sourceBytes: built.sourceBytes, truncatedScope: built.truncatedScope,
-      cie, bash: bash.result,
-      codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail, ...(cg.metrics !== undefined ? { metrics: cg.metrics } : {}) },
+      cie, ...(cieRelations !== undefined ? { cieRelations } : {}), ...(provenance !== undefined ? { provenance } : {}), bash: bash.result,
+      codegraph: { status: cg.status, available: cg.available, initMs: cg.initMs, queryMs: cg.queryMs, outputBytes: cg.outputBytes, tokensProxy: cg.tokensProxy, answerFiles: cg.answerFiles, detail: cg.detail, ...(cg.metrics !== undefined ? { metrics: cg.metrics } : {}), ...(cg.relations !== undefined ? { relations: cg.relations } : {}) },
       notes,
     };
   } finally {
@@ -1972,7 +2258,7 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push(`- codegraph: ${report.tools.codegraph.available ? `available (${report.tools.codegraph.version ?? "version unknown"})` : "unavailable (recorded skip, never installed)"}`);
   lines.push(`- repos present: ${Object.entries(report.reposPresent).map(([k, v]) => `${k}=${v ? "yes" : "no"}`).join(", ")}`);
   lines.push(`- serena fixtures present: ${report.serenaPresent ? "yes" : "no (fallback fixtures used)"}`);
-  lines.push(`- bounds: maxFiles=${String(report.options.maxFiles)} maxBytes=${String(report.options.maxBytes)} langMaxFiles=${String(report.options.langMaxFiles)} codegraph=${report.options.codegraph}`);
+  lines.push(`- bounds: maxFiles=${String(report.options.maxFiles)} maxBytes=${String(report.options.maxBytes)} langMaxFiles=${String(report.options.langMaxFiles)} codegraph=${report.options.codegraph} realRepos=${report.options.includeRealRepos === false ? "off" : `on (${report.options.realReposRoot ?? defaultRealReposRoot()})`}`);
   lines.push("");
   lines.push("## Per-case metrics");
   lines.push("");
@@ -2002,14 +2288,49 @@ export function renderMarkdown(report: CompareReport): string {
     if (c.codegraph.metrics !== undefined) {
       lines.push(`- CodeGraph vs gold: recall=${c.codegraph.metrics.recall.toFixed(2)} precision=${c.codegraph.metrics.precision.toFixed(2)} hits=${String(c.codegraph.metrics.hits)}/${String(c.codegraph.metrics.expectedCount)} (caller files from the callers command)`);
     }
+    if (c.cieRelations !== undefined) {
+      const rel = (name: string, m?: SetMetrics): string => (m === undefined ? `${name}=n/a` : `${name} recall=${m.recall.toFixed(2)} precision=${m.precision.toFixed(2)} hits=${String(m.hits)}/${String(m.expectedCount)}`);
+      lines.push(`- CIE per-relation vs gold: ${rel("definitions", c.cieRelations.definitions)}; ${rel("callers", c.cieRelations.callers)}; ${rel("importers", c.cieRelations.importers)}; ${rel("impact", c.cieRelations.impact)}; ${rel("tests", c.cieRelations.tests)}`);
+    }
+    if (c.codegraph.relations !== undefined) {
+      for (const r of c.codegraph.relations) {
+        const m = r.metrics !== undefined ? ` recall=${r.metrics.recall.toFixed(2)} precision=${r.metrics.precision.toFixed(2)} hits=${String(r.metrics.hits)}/${String(r.metrics.expectedCount)}` : "";
+        lines.push(`- CodeGraph ${r.relation}: status=${r.status} files=${String(r.files.length)} bytes=${String(r.bytes)} ms=${String(r.ms)}${m}${r.detail !== undefined ? ` (${r.detail})` : ""}`);
+      }
+    }
     for (const note of c.notes) lines.push(`- Note: ${note}`);
   }
   lines.push("");
+  lines.push("## Real-repo parity matrix (T22)");
+  lines.push("");
+  {
+    const realCases = report.cases.filter((c) => c.kind === "gold-real-repo");
+    const gaps = report.realRepoGaps ?? [];
+    lines.push(`Real repos are read-only copies under \`benchmarks/.real-repos\` (gitignored, never staged/committed, never indexed in place; CodeGraph runs only on scoped temp copies). CodeGraph importers are not-available on every row (the CLI has no importers command, checked against \`codegraph --help\`); importer gold is CIE-only evidence. Tests are likewise CIE-only (no CodeGraph tests command is probed).`);
+    lines.push("");
+    lines.push("| Case | Lang/Repo | Commit | CIE def/caller/importer/impact/test recall | CodeGraph def/caller/impact recall · importers | CG status · bytes · ms | CIE bytes · ms | Bash bytes · ms |");
+    lines.push("|---|---|---|---|---|---|---|---|");
+    for (const c of realCases) {
+      const r = (m?: SetMetrics): string => (m === undefined ? "n/a" : m.recall.toFixed(2));
+      const cgRel = (name: "query" | "callers" | "impact"): string => {
+        const rel = c.codegraph.relations?.find((x) => x.relation === name);
+        return rel === undefined ? "n/a" : `${rel.status} ${r(rel.metrics)}`;
+      };
+      const cgImp = c.codegraph.relations?.find((x) => x.relation === "importers")?.status ?? "n/a";
+      lines.push(`| ${c.id} | ${c.language} / ${c.project} | ${c.provenance?.commit ?? "unknown"} | ${r(c.cieRelations?.definitions)}/${r(c.cieRelations?.callers)}/${r(c.cieRelations?.importers)}/${r(c.cieRelations?.impact)}/${r(c.cieRelations?.tests)} | ${cgRel("query")}/${cgRel("callers")}/${cgRel("impact")} · ${cgImp} | ${c.codegraph.status} · ${String(c.codegraph.outputBytes)} B · ${c.codegraph.queryMs === null ? "—" : fmtMs(c.codegraph.queryMs)} | ${String(c.cie.outputBytes)} B · ${fmtMs(c.cie.ms)} | ${String(c.bash.outputBytes)} B · ${fmtMs(c.bash.ms)} |`);
+    }
+    if (realCases.length === 0) lines.push("| (no real-repo cases run) | — | — | — | — | — | — | — |");
+    lines.push("");
+    lines.push(`Real-repo gold cases: ${String(realCases.length)}. Gaps (recorded, never silent):`);
+    for (const g of gaps) lines.push(`  - ${g.language} (${g.repo}): ${g.reason}`);
+    if (gaps.length === 0) lines.push("  - none recorded");
+    lines.push("");
+  }
   lines.push("## Summary");
   lines.push("");
   lines.push(`- Cases: ${String(report.summary.totalCases)} (${String(report.summary.goldCases)} with exact gold)`);
   {
-    const golds = report.cases.filter((c) => c.kind === "gold-multilang" || c.kind === "gold-js" || c.kind === "fallback");
+    const golds = report.cases.filter((c) => c.kind === "gold-multilang" || c.kind === "gold-js" || c.kind === "fallback" || c.kind === "gold-real-repo");
     const attempted = golds.filter((c) => c.codegraph.available);
     const cgRecalls = golds.flatMap((c) => {
       const m = c.codegraph.metrics;
@@ -2083,7 +2404,7 @@ function deriveDefects(cases: readonly CaseResult[]): readonly string[] {
     if (c.codegraph.status.startsWith("init-")) {
       defects.push(`${c.id}: CodeGraph temp-copy init did not complete (${c.codegraph.detail})`);
     }
-    if (c.kind === "gold-multilang" && c.codegraph.status === "skipped") {
+    if ((c.kind === "gold-multilang" || c.kind === "gold-real-repo") && c.codegraph.status === "skipped") {
       defects.push(`${c.id}: CodeGraph parity not attempted for this gold case (${c.codegraph.detail})`);
     }
   }
@@ -2127,7 +2448,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
   // Warm the WASM runtime once, before any per-case timer, and bill its cost
   // as report-level cold-start data (not inside any case's CIE ms).
   let wasmPreloadMs = 0;
-  if (opts.includeSerena && serenaPresent) {
+  if ((opts.includeSerena && serenaPresent) || opts.includeRealRepos) {
     const preloadStarted = Date.now();
     await preloadWasmGrammars([...WASM_GRAMMARS]);
     wasmPreloadMs = Date.now() - preloadStarted;
@@ -2145,6 +2466,11 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
           : serenaLanguageRoot(DEFAULT_SERENA, gold.serenaLanguage);
         if (goldRoot === null || !existsSync(goldRoot)) continue;
       }
+      cases.push(await runMultilangGoldCase(gold, opts, tools));
+    }
+  }
+  if (opts.includeRealRepos) {
+    for (const gold of REAL_REPO_GOLD_CASES) {
       cases.push(await runMultilangGoldCase(gold, opts, tools));
     }
   }
@@ -2170,10 +2496,13 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
       langMaxFiles: opts.langMaxFiles,
       codegraph: opts.codegraph,
       includeSerena: opts.includeSerena,
+      realReposRoot: opts.realReposRoot,
+      includeRealRepos: opts.includeRealRepos,
     },
     tools,
     reposPresent,
     serenaPresent,
+    realRepoGaps: opts.includeRealRepos ? REAL_REPO_GAPS : [],
     codegraphLanguageGap: codegraphLanguageMatrix(),
     // Cold-start reported as the measured preload wall time when larger than
     // the sum of instrumented segments (import+init+Language.load), so the
@@ -2182,7 +2511,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
     cases,
     summary: {
       totalCases: cases.length,
-      goldCases: cases.filter((c) => c.kind === "gold-js" || c.kind === "fallback" || c.kind === "gold-multilang").length,
+      goldCases: cases.filter((c) => c.kind === "gold-js" || c.kind === "fallback" || c.kind === "gold-multilang" || c.kind === "gold-real-repo").length,
       cieWinsBytes: cieWins,
       bashWinsBytes: bashWins,
       defects: deriveDefects(cases),
