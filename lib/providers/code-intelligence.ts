@@ -99,11 +99,13 @@ import { RESOLVER_DYNAMIC_IMPORT_LIMIT, RESOLVER_TSCONFIG_LIMIT } from "../code-
 import { syntaxGrammarForPath } from "../code-intelligence/syntax.ts";
 import type { SyntaxAstBackend, SyntaxBackendLoader, SyntaxRange as CieRange } from "../code-intelligence/syntax.ts";
 import {
+  ensureWasmGrammar,
   extractMultilangSyntaxFactsFromSource,
+  isWasmGrammarLoaded,
   loadDefaultMultilangBackend,
   MULTILANG_CUSTOM_FILE_GRAMMARS,
-  MULTILANG_LEXICAL_GRAMMARS,
   MULTILANG_SFC_GRAMMARS,
+  MULTILANG_WASM_GRAMMARS,
   multilangGrammarForPath,
   type MultilangAstBackend,
   type MultilangBackendLoader,
@@ -128,7 +130,7 @@ const MULTILANG_RELATIONSHIP_GRAMMARS_WITH_PHP: ReadonlySet<string> = new Set([
   ...MULTILANG_SFC_GRAMMARS,
   "arkts",
   "razor",
-  ...MULTILANG_LEXICAL_GRAMMARS,
+  ...MULTILANG_WASM_GRAMMARS,
 ]);
 
 export interface CodeIntelligenceProviderOptions {
@@ -586,19 +588,28 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       if (blocked !== null) return blocked;
       const grammar = multilangGrammarForPath(target.path) as string;
       let facts: MultilangSyntaxFileFacts;
-      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || MULTILANG_LEXICAL_GRAMMARS.has(grammar);
+      const isWasm = MULTILANG_WASM_GRAMMARS.has(grammar);
+      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || isWasm;
       if (backend === null && !isCustom) {
         facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
       } else {
         let available = grammarAvailable.get(grammar);
         if (available === undefined) {
-          if (isCustom) {
+          if (isWasm) {
+            // Real tree-sitter WASM grammar (probed by grammar id, lazy-loaded
+            // once per process). Extraction falls back honestly when the
+            // wasm file is unavailable in this worktree.
+            if (!isWasmGrammarLoaded(grammar)) {
+              await ensureWasmGrammar(grammar, { rootHint: ctx.workspace.root }).catch(() => false);
+            }
+            available = true;
+          } else if (isCustom) {
             available = true; // custom file-level extractors need no AST grammar
           } else if (backend === null) {
             available = false;
           } else {
             // SFC grammars have no package of their own: probe the delegated TS grammar.
-            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) || grammar === "arkts" ? "TypeScript" : grammar === "razor" ? "csharp" : grammar;
+            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar === "razor" ? "csharp" : grammar;
             available = backend.ensureLanguage !== undefined
               ? await backend.ensureLanguage(probeGrammar).catch(() => false)
               : true;
@@ -612,10 +623,12 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             facts = extractMultilangSyntaxFactsFromSource(target.content, {
               path: target.path,
               backend: backend ?? {
-                parse: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
-                pattern: () => { throw new Error("custom file-level grammars do not use an AST backend"); },
+                parse: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
+                pattern: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
               },
               grammar,
+              // Worktree-scoped parse cache: facts/caches never cross roots.
+              cacheScope: ctx.workspace.root,
             });
           } catch (error) {
             facts = emptyMultilangFacts(target.path, grammar, "parser-failure", `parser-failure: ${error instanceof Error ? error.message : String(error)}`);
@@ -626,6 +639,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       if (facts.parseStatus === "grammar-unavailable") gaps.push(`multilang-grammar-unavailable:${grammar}:${target.path}`);
       else if (facts.parseStatus === "parser-failure") gaps.push(`multilang-parser-failure:${target.path}`);
       else if (facts.parseStatus !== "ok") gaps.push(`multilang-${facts.parseStatus}:${target.path}`);
+      else if (facts.evidenceTier === "textual-candidate" && MULTILANG_WASM_GRAMMARS.has(grammar)) gaps.push(`multilang-wasm-unavailable:${grammar}:${target.path}`);
       else if (facts.truncated) gaps.push(`multilang-truncated:${target.path}`);
     }
     return {
@@ -948,7 +962,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           signature: decl.signature,
           declaration: true,
           operation: `search:multilang-declaration:${grammar}`,
-          ...(MULTILANG_LEXICAL_GRAMMARS.has(grammar) ? { inferred: true } : {}),
+          ...(facts.evidenceTier === "textual-candidate" ? { inferred: true } : {}),
         });
       }
       for (const stmt of facts.statements) {
@@ -967,7 +981,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           statementKind: stmt.kind,
           targetKind: stmt.targetKind,
           operation: `search:multilang-statement:${stmt.kind}`,
-          ...(MULTILANG_LEXICAL_GRAMMARS.has(grammar) ? { inferred: true } : {}),
+          ...(facts.evidenceTier === "textual-candidate" ? { inferred: true } : {}),
         });
       }
       for (const keyFact of facts.topLevelKeys) {

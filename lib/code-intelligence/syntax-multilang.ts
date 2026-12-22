@@ -4,9 +4,15 @@
  * grammars of the shared registry (python, rust, go, java, c, cpp, csharp, ruby, lua,
  * bash, json, yaml, php), plus T22 SFC grammars (vue/svelte/astro: script/frontmatter
  * blocks delegated to the TS/JS extractor in `./syntax.ts` with ranges remapped to the
- * original file; template/style are never parsed as code) and custom file-level
- * grammars (xml/properties/liquid/twig: bounded textual scans, no AST backend). JS/TS/TSX/JSX stay in `./syntax.ts`; this module imports nothing
- * from `lib/pi/` (lib-core isolation) and talks to `@ast-grep/napi` directly.
+ * original file; template/style are never parsed as code), custom file-level
+ * grammars (xml/properties/liquid/twig: bounded textual scans, no AST backend),
+ * and the 18 real tree-sitter WASM grammars of `./wasm-syntax.ts` (arkts, swift,
+ * kotlin, dart, pascal, scala, luau, objc, r, solidity, nix, cfml, cfscript,
+ * cfquery, cobol, vbnet, erlang, terraform — actual AST walks, probed node
+ * tables; the bounded lexical extractor survives only as a labelled fallback
+ * when a WASM grammar cannot be loaded/parsed in this process). JS/TS/TSX/JSX
+ * stay in `./syntax.ts`; this module imports nothing from `lib/pi/`
+ * (lib-core isolation) and talks to `@ast-grep/napi` directly.
  *
  * Fact honesty, per language:
  * - Statements are COMPLETE source statements (multiline blocks included), never line
@@ -83,6 +89,21 @@ import {
   type SyntaxParseStatus,
   type SyntaxRange,
 } from "./syntax.ts";
+import {
+  ensureWasmGrammar,
+  extractWasmSyntaxFacts,
+  type WasmEnsureOptions,
+} from "./wasm-syntax.ts";
+
+export {
+  ensureWasmGrammar,
+  isWasmGrammarLoaded,
+  preloadWasmGrammars,
+  wasmSyntaxStats,
+  __resetWasmSyntaxForTests,
+  extractWasmSyntaxFacts,
+} from "./wasm-syntax.ts";
+export type { WasmEnsureOptions } from "./wasm-syntax.ts";
 
 /** The 13 dynamic grammars this slice extracts under (mirrors the shared registry minus builtin JS/TS), plus SFC and custom file-level grammars (T22). */
 export type MultilangGrammarId =
@@ -135,11 +156,25 @@ export const MULTILANG_CUSTOM_FILE_GRAMMARS: ReadonlySet<string> = new Set(["xml
 /** Grammars delegating whole files/blocks to an installed grammar: ArkTS -> TypeScript (whole file), Razor -> C#/TS blocks. */
 export const MULTILANG_TS_DELEGATED_GRAMMARS: ReadonlySet<string> = new Set(["arkts"]);
 
-/** WASM-only languages with NO installed grammar package in this environment: bounded lexical (textual-candidate, partial) extraction only — never an AST claim. */
-export const MULTILANG_LEXICAL_GRAMMARS: ReadonlySet<string> = new Set([
-  "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix",
+/**
+ * Languages served by REAL tree-sitter WASM grammars via `./wasm-syntax.ts`
+ * (T22): `web-tree-sitter` parses the actual AST; extracted facts are
+ * verified-syntax when the parse has no ERROR nodes. The bounded lexical
+ * extractor remains ONLY as a labelled fallback when a grammar cannot be
+ * loaded/parsed in this process (textual-candidate, never an AST claim).
+ */
+export const MULTILANG_WASM_GRAMMARS: ReadonlySet<string> = new Set([
+  "arkts", "swift", "kotlin", "dart", "pascal", "scala", "luau", "objc", "r", "solidity", "nix",
   "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform",
 ]);
+
+/**
+ * @deprecated No grammar is lexical-only any more (all 18 former lexical
+ * grammars now have real WASM ASTs). Retained empty for import compatibility;
+ * lexical extraction survives only as the labelled missing-grammar fallback
+ * inside `extractWasmFacts` below.
+ */
+export const MULTILANG_LEXICAL_GRAMMARS: ReadonlySet<string> = new Set<string>();
 
 /** Optional `@ast-grep/lang-*` package per DYNAMIC grammar (mirrors `lib/pi/tools/ast-languages.ts`; duplicated because lib core cannot import lib/pi). SFC/custom grammars have no package. */
 const MULTILANG_PACKAGE_BY_GRAMMAR: Readonly<Record<string, string>> = Object.freeze({
@@ -366,8 +401,8 @@ export interface MultilangSyntaxFileFacts {
   readonly parseStatus: SyntaxParseStatus;
   readonly provenance: "verified-syntax";
   readonly confidence: "verified-syntax" | "none";
-  /** Honesty tier beyond the legacy literal fields: "textual-candidate" for bounded lexical fallback grammars, "delegated-ast" for ArkTS/Razor block delegation; undefined = native AST grammar. */
-  readonly evidenceTier?: "textual-candidate" | "delegated-ast";
+  /** Honesty tier beyond the legacy literal fields: "textual-candidate" for bounded lexical fallback grammars, "delegated-ast" for ArkTS/Razor block delegation, "wasm-ast" for real tree-sitter WASM parses; undefined = native AST grammar. */
+  readonly evidenceTier?: "textual-candidate" | "delegated-ast" | "wasm-ast";
   readonly errors: readonly SyntaxParseError[];
   readonly truncated: boolean;
   readonly limitReasons: readonly string[];
@@ -390,6 +425,11 @@ export interface ExtractMultilangSyntaxFromSourceInput {
   /** Defaults to `multilangGrammarForPath(path)`; pass explicitly to probe a supplied/fake grammar. */
   readonly grammar?: string;
   readonly maxSourceBytes?: number;
+  /**
+   * Worktree scope key for the WASM parse cache (pass the workspace root):
+   * caches never cross worktrees/branches. Defaults to the empty scope.
+   */
+  readonly cacheScope?: string;
 }
 
 export interface ExtractMultilangSyntaxFromFileOptions {
@@ -397,6 +437,10 @@ export interface ExtractMultilangSyntaxFromFileOptions {
   readonly loadBackend?: MultilangBackendLoader;
   readonly grammar?: string;
   readonly maxSourceBytes?: number;
+  /** Worktree scope key for the WASM parse cache (see `ExtractMultilangSyntaxFromSourceInput.cacheScope`). */
+  readonly cacheScope?: string;
+  /** Explicit WASM grammar location override (tests/missing-grammar honesty probes). */
+  readonly wasmPath?: string;
 }
 
 /**
@@ -921,9 +965,9 @@ function extractCustomFileFacts(
 // resolver's textual-candidate confidences carry the truth — never an AST
 // claim), partial limits, comment/string masking, and the shared caps.
 
-function evidenceTierOf(grammar: string | null): "textual-candidate" | "delegated-ast" | undefined {
-  if (grammar !== null && MULTILANG_LEXICAL_GRAMMARS.has(grammar)) return "textual-candidate";
-  if (grammar === "arkts" || grammar === "razor") return "delegated-ast";
+function evidenceTierOf(grammar: string | null): "textual-candidate" | "delegated-ast" | "wasm-ast" | undefined {
+  if (grammar !== null && MULTILANG_WASM_GRAMMARS.has(grammar)) return "wasm-ast";
+  if (grammar === "razor") return "delegated-ast";
   return undefined;
 }
 
@@ -1579,6 +1623,128 @@ function extractRazorFacts(
 }
 
 /**
+ * Converts raw WASM AST facts (UTF-16 offsets from `./wasm-syntax.ts`) into
+ * the shared fact shapes, or returns null when the grammar is not loaded in
+ * this process. ERROR-node parses are `parser-failure` with facts outside
+ * ERROR nodes retained; a parse that yields no facts at all (e.g. cfquery's
+ * `<cfquery>` tag wrapper or free-form COBOL, which their grammars cannot
+ * represent) falls back to bounded lexical recovery, labelled
+ * textual-candidate — never silently upgraded to an AST claim.
+ */
+function extractWasmFacts(
+  source: string,
+  path: string,
+  grammar: string,
+  baseSource: MultilangSyntaxFileFacts["source"],
+  cacheScope?: string,
+): MultilangSyntaxFileFacts | null {
+  const raw = extractWasmSyntaxFacts(grammar, source, {
+    maxFactsPerKind: MULTILANG_MAX_FACTS_PER_KIND,
+    ...(cacheScope !== undefined ? { cacheScope } : {}),
+  });
+  if (raw === null) return null;
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const rangeIn = (start: number, end: number): SyntaxRange => rangeInSource(source, lineStarts, bytePrefix, start, end);
+  const textIn = (start: number, end: number): string =>
+    source.slice(Math.max(0, start), Math.min(source.length, Math.max(start, end), start + MAX_TEXT_CHARS));
+  const errors: SyntaxParseError[] = raw.errors.map((e) => ({
+    message: e.message,
+    text: textIn(e.start, e.end).slice(0, 200),
+    range: rangeIn(e.start, e.end),
+  }));
+  const failed = errors.length > 0;
+  const limitReasons: string[] = [...raw.limitReasons];
+  if (failed) {
+    limitReasons.push(
+      "parser-failure: facts inside ERROR node(s) suppressed; complete facts outside ERROR nodes retained (see errors for line ranges)",
+    );
+  }
+  const statements: MultilangStatementFact[] = raw.statements.map((stmt) => ({
+    kind: stmt.kind,
+    text: textIn(stmt.start, stmt.end),
+    range: rangeIn(stmt.start, stmt.end),
+    specifier: stmt.specifier,
+    bindings: stmt.bindings.map((b) => ({
+      kind: b.kind,
+      sourceName: b.sourceName,
+      localName: b.localName,
+      exportedName: null,
+      isTypeOnly: b.isTypeOnly,
+      text: textIn(b.start, b.end),
+      range: rangeIn(b.start, b.end),
+    })),
+    declaredNames: stmt.declaredNames,
+    isNamespace: stmt.isNamespace,
+    isSideEffect: stmt.isSideEffect,
+    partial: stmt.partial,
+    targetKind: stmt.targetKind,
+  }));
+  const declarations: MultilangDeclaration[] = raw.declarations.map((d) => {
+    const text = textIn(d.start, d.end);
+    return {
+      name: d.name,
+      kind: d.kind as MultilangDeclarationKind,
+      exported: d.exported,
+      visibility: d.visibility,
+      enclosingName: d.enclosingName,
+      signature: text.slice(0, MAX_SIGNATURE_CHARS),
+      text,
+      range: rangeIn(d.start, d.end),
+    };
+  });
+  const calls: MultilangCallFact[] = raw.calls.map((c) => ({
+    kind: c.kind,
+    calleeText: c.calleeText,
+    calleeBaseName: c.calleeBaseName,
+    calleePropertyName: c.calleePropertyName,
+    text: textIn(c.start, c.end),
+    enclosingName: c.enclosingName,
+    range: rangeIn(c.start, c.end),
+  }));
+  if (failed && declarations.length === 0 && statements.length === 0 && calls.length === 0) {
+    const lex = extractLexicalFacts(source, path, grammar, baseSource);
+    return {
+      ...lex,
+      parseStatus: "parser-failure",
+      confidence: "none",
+      evidenceTier: "textual-candidate",
+      errors,
+      truncated: lex.truncated || raw.truncated,
+      limitReasons: [
+        `${grammar}: tree-sitter WASM parse produced ERROR nodes and no AST facts (grammar cannot represent this source shape); facts below are bounded lexical recovery over the same source (partial)`,
+        ...limitReasons,
+        ...lex.limitReasons,
+      ],
+    };
+  }
+  return {
+    path, grammar, language: grammar,
+    parseStatus: failed ? "parser-failure" : "ok",
+    provenance: "verified-syntax",
+    confidence: failed && declarations.length === 0 && statements.length === 0 ? "none" : "verified-syntax",
+    evidenceTier: "wasm-ast",
+    errors, truncated: raw.truncated, limitReasons, source: baseSource,
+    statements, declarations, calls, topLevelKeys: [],
+  };
+}
+
+/** Async source extraction: preloads the WASM grammar (when applicable) then extracts synchronously. */
+export async function extractMultilangSyntaxFactsFromSourceAsync(
+  source: string,
+  input: ExtractMultilangSyntaxFromSourceInput & { readonly wasm?: WasmEnsureOptions },
+): Promise<MultilangSyntaxFileFacts> {
+  const grammar = input.grammar ?? multilangGrammarForPath(input.path);
+  if (grammar !== null && MULTILANG_WASM_GRAMMARS.has(grammar)) {
+    await ensureWasmGrammar(grammar, {
+      ...input.wasm,
+      rootHint: input.wasm?.rootHint ?? input.cacheScope,
+    });
+  }
+  return extractMultilangSyntaxFactsFromSource(source, input);
+}
+
+/**
  * Extracts multi-language syntax facts from one already-read source with a supplied
  * backend (sync; the caller gates `ensureLanguage` — see the FromFile variant). Never
  * throws for grammar/parser/limit conditions: they become labelled statuses.
@@ -1638,14 +1804,25 @@ export function extractMultilangSyntaxFactsFromSource(
   if (MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar)) {
     return extractCustomFileFacts(source, input.path, grammar, baseSource);
   }
-  if (grammar === "arkts") {
-    return extractArktsFacts(source, input.path, input.backend, baseSource);
-  }
   if (grammar === "razor") {
     return extractRazorFacts(source, input.path, input.backend, baseSource);
   }
-  if (MULTILANG_LEXICAL_GRAMMARS.has(grammar)) {
-    return extractLexicalFacts(source, input.path, grammar, baseSource);
+  if (MULTILANG_WASM_GRAMMARS.has(grammar)) {
+    const wasm = extractWasmFacts(source, input.path, grammar, baseSource, input.cacheScope);
+    if (wasm !== null) return wasm;
+    // WASM grammar not loaded in this process: honest labelled fallback only
+    // (ArkTS keeps its TS delegation; everything else bounded lexical).
+    if (grammar === "arkts") {
+      return extractArktsFacts(source, input.path, input.backend, baseSource);
+    }
+    const lex = extractLexicalFacts(source, input.path, grammar, baseSource);
+    return {
+      ...lex,
+      limitReasons: [
+        `${grammar}: tree-sitter WASM grammar not loaded in this process (preload via ensureWasmGrammar); bounded lexical fallback (partial) — never an AST claim`,
+        ...lex.limitReasons,
+      ],
+    };
   }
 
   let root: MultilangAstNodeLike;
@@ -3484,7 +3661,7 @@ export async function extractMultilangSyntaxFactsFromFile(
     );
   }
 
-  const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || MULTILANG_LEXICAL_GRAMMARS.has(grammar);
+  const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || MULTILANG_WASM_GRAMMARS.has(grammar);
   let backend: MultilangAstBackend | null = null;
   if (!isCustom) {
     const loadBackend = options.loadBackend ?? loadDefaultMultilangBackend;
@@ -3505,7 +3682,7 @@ export async function extractMultilangSyntaxFactsFromFile(
       let available = false;
       try {
         // SFC grammars have no package of their own: probe the delegated TS grammar.
-        available = await backend.ensureLanguage(MULTILANG_SFC_GRAMMARS.has(grammar) || grammar === "arkts" ? "TypeScript" : grammar === "razor" ? "csharp" : grammar);
+        available = await backend.ensureLanguage(MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar === "razor" ? "csharp" : grammar);
       } catch {
         available = false;
       }
@@ -3524,6 +3701,12 @@ export async function extractMultilangSyntaxFactsFromFile(
     const detail = error instanceof Error ? error.message : String(error);
     return emptyFacts("read-failure", [{ message: `read-failure: could not read "${path}": ${detail}` }]);
   }
+  if (MULTILANG_WASM_GRAMMARS.has(grammar)) {
+    await ensureWasmGrammar(grammar, {
+      ...(options.wasmPath !== undefined ? { wasmPath: options.wasmPath } : {}),
+      ...(options.cacheScope !== undefined ? { rootHint: options.cacheScope } : {}),
+    });
+  }
   return extractMultilangSyntaxFactsFromSource(source, {
     path,
     backend: backend ?? {
@@ -3532,5 +3715,6 @@ export async function extractMultilangSyntaxFactsFromFile(
     },
     grammar,
     maxSourceBytes,
+    ...(options.cacheScope !== undefined ? { cacheScope: options.cacheScope } : {}),
   });
 }

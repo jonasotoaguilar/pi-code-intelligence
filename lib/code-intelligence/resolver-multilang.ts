@@ -39,7 +39,7 @@ import {
   type UnresolvedEntry,
 } from "./resolver.ts";
 import {
-  MULTILANG_LEXICAL_GRAMMARS,
+  MULTILANG_WASM_GRAMMARS,
   RUST_EVALUATING_MACROS,
   multilangGrammarForPath,
   type MultilangDeclaration,
@@ -72,25 +72,25 @@ export const MULTILANG_RESOLVER_LIMITS = Object.freeze({
   properties: "properties: file-level key facts only; no code relationships",
   liquid: "liquid/twig: file-level include/import/extends edges and assign/set/block/macro declarations only; template expressions are not evaluated",
   twig: "liquid/twig: file-level include/import/extends edges and assign/set/block/macro declarations only; template expressions are not evaluated",
-  arkts: "arkts: delegated to the TypeScript grammar (partial) — ArkTS-only declarative syntax may not parse; cross-file traces run through the multilang graph over TS-delegated facts",
+  arkts: "arkts: WASM AST facts (verified-syntax); ArkTS-only declarative syntax beyond the grammar may parser-fail honestly, and cross-file traces run through the multilang graph (partial)",
   razor: "razor: @code/@functions/@{} blocks delegate to the C# grammar and <script> blocks to TS/JS (partial); markup expressions, tag helpers, and @identifier references beyond @expr() calls are not evaluated",
-  swift: "swift: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  kotlin: "kotlin: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  dart: "dart: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  pascal: "pascal: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  scala: "scala: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  luau: "luau: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  objc: "objc: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  r: "r: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  solidity: "solidity: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  nix: "nix: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  cfml: "cfml: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  cfscript: "cfscript: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  cfquery: "cfquery: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  cobol: "cobol: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  vbnet: "vbnet: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  erlang: "erlang: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
-  terraform: "terraform: textual-candidate lexical fallback (partial) — no AST grammar installed; declarations/imports/calls are bounded regex facts and resolution is file/name-based only, so dynamic or overloaded dispatch may be missed",
+  swift: "swift: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  kotlin: "kotlin: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  dart: "dart: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  pascal: "pascal: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  scala: "scala: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  luau: "luau: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  objc: "objc: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  r: "r: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  solidity: "solidity: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  nix: "nix: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  cfml: "cfml: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  cfscript: "cfscript: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  cfquery: "cfquery: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  cobol: "cobol: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  vbnet: "vbnet: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  erlang: "erlang: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
+  terraform: "terraform: WASM AST facts (verified-syntax); dynamic dispatch, macros, and constructs the grammar cannot represent may be missed — resolution is file/name-based within the snapshot (partial)",
 });
 
 const MAX_PATH_LENGTH = 4096;
@@ -420,7 +420,7 @@ function normalizeStatements(facts: MultilangSyntaxFileFacts): NormStmt[] {
         if (m) specifier = (m[1] as string).replace(/;$/, "");
       }
       for (const b of bindings) b.category = "side-effect";
-    } else if (lang === "vue" || lang === "svelte" || lang === "astro" || lang === "arkts" || lang === "razor" || (lang !== null && MULTILANG_LEXICAL_GRAMMARS.has(lang))) {
+    } else if (lang === "vue" || lang === "svelte" || lang === "astro" || lang === "arkts" || lang === "razor" || (lang !== null && MULTILANG_WASM_GRAMMARS.has(lang))) {
       for (const b of bindings) b.category = b.localName !== null ? "named" : "side-effect";
     } else if (lang === "php") {
       for (const b of bindings) b.category = stmt.kind === "use" && b.localName !== null ? "named" : "side-effect";
@@ -1308,9 +1308,10 @@ export function createMultilangResolverGraph(
   }
 
   function resolveLexical(fromFile: string | null, specifier: string, lang: string): ModuleResolution {
-    // Bounded textual resolution (partial): relative-to-importer probing with
-    // the importer's own extension, then a unique workspace suffix match.
-    // Bare specifiers are external — never guessed into the snapshot.
+    // WASM-language module resolution (partial): relative-to-importer probing
+    // with the importer's own extension, then a unique workspace suffix match.
+    // Bare specifiers are external — never guessed into the snapshot. (Name
+    // kept from the former lexical tier; facts are now real WASM ASTs.)
     const ownExt = fromFile !== null ? extensionOf(fromFile) : "";
     const altExts: Record<string, readonly string[]> = {
       kotlin: [".kt", ".kts"], pascal: [".pas", ".dpr", ".dpk", ".lpr"], scala: [".scala", ".sc"],
@@ -1321,11 +1322,11 @@ export function createMultilangResolverGraph(
     };
     const exts = [...new Set([ownExt, ...(altExts[lang] ?? [])].filter((e) => e !== ""))];
     if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
-      if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative specifiers need an importing file (textual-candidate resolution)");
+      if (fromFile === null) return invalidRes(specifier, fromFile, "missing-importer", "relative specifiers need an importing file (WASM-language resolution)");
       const joined = joinPosix(dirnamePosix(fromFile), specifier === "." ? "." : specifier);
       if (joined === null) return invalidRes(specifier, fromFile, "outside-workspace", "relative specifier escapes the workspace root");
       const hit = probeWithExts(joined, exts);
-      return fromModuleHit(specifier, fromFile, hit, "relative", "missing-file", `no ${lang} file in the snapshot matches "${joined}" (textual-candidate, partial)`);
+      return fromModuleHit(specifier, fromFile, hit, "relative", "missing-file", `no ${lang} file in the snapshot matches "${joined}" (partial)`);
     }
     const exact = probeWithExts(specifier.replace(/^\//, ""), exts);
     if (exact.status === "resolved") return resolvedRes(specifier, fromFile, exact.targetFile as string, "package", exact.candidates);
@@ -1334,9 +1335,9 @@ export function createMultilangResolverGraph(
     if (suffix.length === 1) return resolvedRes(specifier, fromFile, suffix[0] as string, "package", suffix);
     if (suffix.length > 1) return ambiguousRes(specifier, fromFile, suffix, "package");
     if (!specifier.includes("/") && extensionOf(specifier) === "") {
-      return externalRes(specifier, fromFile, "external-module", `${lang} bare specifier "${specifier}" is outside the supplied snapshot (textual-candidate resolution is file/name-based only)`);
+      return externalRes(specifier, fromFile, "external-module", `${lang} bare specifier "${specifier}" is outside the supplied snapshot (resolution is file/name-based within the snapshot only)`);
     }
-    return unresolvedRes(specifier, fromFile, "missing-file", [`no ${lang} file in the snapshot matches "${specifier}" (textual-candidate, partial)`], "package");
+    return unresolvedRes(specifier, fromFile, "missing-file", [`no ${lang} file in the snapshot matches "${specifier}" (partial)`], "package");
   }
 
   function resolveGeneric(fromFile: string | null, specifier: string): ModuleResolution {
@@ -1391,7 +1392,7 @@ export function createMultilangResolverGraph(
       case "vue": case "svelte": case "astro": case "arkts": case "razor": return resolveSfc(fromFile, specifier);
       case "xml": case "properties": case "liquid": case "twig": return resolveCustomFile(fromFile, specifier);
       default:
-        if (lang !== null && MULTILANG_LEXICAL_GRAMMARS.has(lang)) return resolveLexical(fromFile, specifier, lang);
+        if (lang !== null && MULTILANG_WASM_GRAMMARS.has(lang)) return resolveLexical(fromFile, specifier, lang);
         break;
     }
     // No importer language: infer from the specifier shape.
@@ -1552,7 +1553,7 @@ export function createMultilangResolverGraph(
         if (!include) continue;
         push({ exportedName: d.name, sourceName: d.name, localName: d.name, decl: rec, isReExport: false, isTypeOnly: false }, d.range.startUtf16, declExportPriority(d));
       }
-    } else if (lang === "vue" || lang === "svelte" || lang === "astro" || lang === "arkts" || lang === "razor" || (lang !== null && MULTILANG_LEXICAL_GRAMMARS.has(lang))) {
+    } else if (lang === "vue" || lang === "svelte" || lang === "astro" || lang === "arkts" || lang === "razor" || (lang !== null && MULTILANG_WASM_GRAMMARS.has(lang))) {
       for (const rec of g.decls) {
         const d = rec.decl;
         if (d.name === null || !d.exported) continue;
@@ -1849,18 +1850,20 @@ export function createMultilangResolverGraph(
       }
       return null;
     }
-    if (lang !== null && MULTILANG_LEXICAL_GRAMMARS.has(lang)) {
-      // Textual-candidate visibility (partial): a resolved import/include edge
-      // makes the target file's exported declarations visible by name. This is
-      // the lexical tier's file/name-based resolution — confidence stays
-      // textual-candidate via the override (and finalize()).
+    if (lang !== null && MULTILANG_WASM_GRAMMARS.has(lang)) {
+      // WASM-AST visibility: a resolved import/include edge makes the target
+      // file's exported declarations visible by name, with resolved-config
+      // confidence via finalize(). Lexical-recovery facts (missing grammar /
+      // unparseable shape, evidenceTier textual-candidate) stay honest
+      // textual-candidate through the override.
+      const lexicalOrigin = factsByPath.get(file)?.evidenceTier === "textual-candidate";
       for (const stmt of g.stmts) {
         if (stmt.kind !== "import" && stmt.kind !== "require" && stmt.kind !== "include" && stmt.kind !== "use" && stmt.kind !== "source") continue;
         const resolution = stmtResolution(file, stmt);
         if (resolution.status !== "resolved" || resolution.targetFile === undefined) continue;
         const targets = [...new Set([resolution.targetFile, ...(resolution.candidates ?? [])])];
         const decls = declCandidatesInFiles(targets, name, exportFilter);
-        const trace = uniqueDeclTrace(decls, name, (rec) => [stmtStep(file, "import", stmt, { targetFile: rec.file, sourceName: name, localName: name })], "textual-candidate");
+        const trace = uniqueDeclTrace(decls, name, (rec) => [stmtStep(file, "import", stmt, { targetFile: rec.file, sourceName: name, localName: name })], lexicalOrigin ? "textual-candidate" : undefined);
         if (trace !== null) return trace;
       }
       return null;
@@ -2163,8 +2166,8 @@ export function createMultilangResolverGraph(
     let confidence: ResolverConfidence = "unresolved";
     if (trace.status === "resolved") {
       confidence = trace.confidenceOverride ?? (trace.chain.some((s) => s.specifier !== undefined) ? "resolved-config" : "verified-syntax");
-      const originLang = graphs.get(trace.origin?.file ?? file)?.lang;
-      if (originLang !== undefined && originLang !== null && MULTILANG_LEXICAL_GRAMMARS.has(originLang)) {
+      const originFile = trace.origin?.file ?? file;
+      if (factsByPath.get(originFile)?.evidenceTier === "textual-candidate") {
         confidence = "textual-candidate";
       }
     }

@@ -967,7 +967,7 @@ describe("createCodeIntelligenceProvider: SFC + custom file-level languages (T22
 });
 
 describe("createCodeIntelligenceProvider: T22 remaining-19 languages (T22b)", () => {
-  test("open/search report arkts/razor/swift and find declarations; lexical search stays a candidate", async () => {
+  test("open/search report arkts/razor/swift and find declarations; WASM search is verified, not inferred", async () => {
     const tree = makeTempTree();
     tree.write("package.json", JSON.stringify({ name: "t22b-demo", type: "module" }));
     tree.write("src/Greeter.swift", `import Foundation\nfunc swiftGreetMarkerT22b() { print("hi") }\n`);
@@ -987,8 +987,14 @@ describe("createCodeIntelligenceProvider: T22 remaining-19 languages (T22b)", ()
         const found = await provider.search(contextFor(tree.root), { term });
         assert.equal(found.status, "ok", `${term}: ${JSON.stringify(found)}`);
         const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
-        assert.ok(items.some((i) => i["name"] === term), `${term}: ${JSON.stringify(items)}`);
+        const hit = items.find((i) => i["name"] === term);
+        assert.ok(hit, `${term}: ${JSON.stringify(items)}`);
       }
+      const swiftFound = await provider.search(contextFor(tree.root), { term: "swiftGreetMarkerT22b" });
+      const swiftItems = (valued(swiftFound).value as { items: readonly Record<string, unknown>[] }).items;
+      const swiftHit = swiftItems.find((i) => i["name"] === "swiftGreetMarkerT22b");
+      assert.ok(swiftHit);
+      assert.notEqual(swiftHit["confidence"], "inferred", `swift WASM search must not be inferred: ${JSON.stringify(swiftHit)}`);
     } finally {
       tree.cleanup();
       await provider.close();

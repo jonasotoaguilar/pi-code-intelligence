@@ -6,12 +6,18 @@ import { after, describe, test } from "node:test";
 
 import {
   MULTILANG_MAX_SOURCE_BYTES,
+  ensureWasmGrammar,
   extractMultilangSyntaxFactsFromFile,
   extractMultilangSyntaxFactsFromSource,
   loadDefaultMultilangBackend,
   multilangGrammarForPath,
   type MultilangAstBackend,
 } from "../../../lib/code-intelligence/syntax-multilang.ts";
+import {
+  __resetWasmSyntaxForTests,
+  extractWasmSyntaxFacts,
+  wasmSyntaxStats,
+} from "../../../lib/code-intelligence/wasm-syntax.ts";
 
 /**
  * CIE multi-language syntax facts slice (T7 first slice, S2-S3/S5): per-language
@@ -1205,19 +1211,22 @@ describe("SFC + custom file-level grammars (T22)", () => {
   });
 });
 
-describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks", () => {
+describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
   const throwing: MultilangAstBackend = {
-    parse: () => { throw new Error("must not be called for lexical grammars"); },
+    parse: () => { throw new Error("must not be called for WASM grammars"); },
     pattern: () => { throw new Error("must not be called"); },
   };
-  const lex = (path: string, source: string) =>
-    extractMultilangSyntaxFactsFromSource(source, { path, backend: throwing });
+  const lex = async (path: string, source: string) => {
+    const grammar = multilangGrammarForPath(path) as string;
+    assert.equal(await ensureWasmGrammar(grammar), true, `${grammar} wasm must load`);
+    return extractMultilangSyntaxFactsFromSource(source, { path, backend: throwing });
+  };
 
-  const cases: readonly { file: string; grammar: string; source: string; decls: readonly string[]; spec?: string; callee?: string }[] = [
+  const cases: readonly { file: string; grammar: string; source: string; decls: readonly string[]; spec?: string; callee?: string; parseStatus?: string; tier?: string }[] = [
     { file: "Greeter.swift", grammar: "swift", source: `import Foundation\nclass Greeter {\n  func greet() { helper() }\n}\nfunc helper() {}\n`, decls: ["Greeter", "greet", "helper"], spec: "Foundation", callee: "helper" },
     { file: "Greeter.kt", grammar: "kotlin", source: `import com.example.lib.Helper\nclass Greeter {\n  fun greet(): String { return helper() }\n}\nfun helper(): Int = 1\n`, decls: ["Greeter", "greet", "helper"], spec: "com.example.lib.Helper", callee: "helper" },
     { file: "greeter.dart", grammar: "dart", source: `import 'src/helper.dart';\nclass Greeter {\n  String greet() { return helper(); }\n}\nString helper() => 'x';\n`, decls: ["Greeter", "greet", "helper"], spec: "src/helper.dart", callee: "helper" },
-    { file: "Demo.pas", grammar: "pascal", source: `unit Demo;\ninterface\nuses SysUtils;\ntype Greeter = class\nend;\nprocedure Run;\nbegin\n  Helper;\nend;\nfunction Helper(): Integer;\nbegin\n  Result := 1;\nend;\n`, decls: ["Demo", "Greeter", "Run", "Helper"], spec: "SysUtils" },
+    { file: "Demo.pas", grammar: "pascal", source: `unit Demo;\ninterface\nuses SysUtils;\ntype Greeter = class\nend;\nprocedure Run;\nfunction Helper(): Integer;\nimplementation\nprocedure Run;\nbegin\n  Helper;\nend;\nfunction Helper(): Integer;\nbegin\n  Result := 1;\nend;\nend.\n`, decls: ["Demo", "Greeter", "Run", "Helper"], spec: "SysUtils" },
     { file: "Greeter.scala", grammar: "scala", source: `import com.example.lib._\npackage demo\nclass Greeter {\n  def greet(): String = helper()\n}\ndef helper(): Int = 1\n`, decls: ["Greeter", "greet", "helper"], spec: "com.example.lib", callee: "helper" },
     { file: "greeter.luau", grammar: "luau", source: `local Helper = require("src.Helper")\nlocal function greet() return helper() end\nfunction helper() return 1 end\n`, decls: ["greet", "helper"], spec: "src.Helper", callee: "helper" },
     { file: "Greeter.m", grammar: "objc", source: `#import "Helper.h"\n@interface Greeter : NSObject\n- (void)greet;\n@end\n@implementation Greeter\n- (void)greet { helper(); }\n@end\n`, decls: ["Greeter", "greet"], spec: "Helper.h", callee: "helper" },
@@ -1226,8 +1235,8 @@ describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks
     { file: "greeter.nix", grammar: "nix", source: `let\n  helper = import ./helper.nix;\nin\n{\n  greet = helper.greet;\n}\n`, decls: ["helper", "greet"], spec: "./helper.nix" },
     { file: "Greeter.cfm", grammar: "cfml", source: `<cfcomponent name="Greeter">\n<cffunction name="greet"><cfset x = helper()></cffunction>\n<cfset helperResult = 1>\n<cfinclude template="helper.cfm">\n<cfquery name="getUsers" datasource="appdb">SELECT * FROM users</cfquery>\n</cfcomponent>\n`, decls: ["Greeter", "greet", "getUsers"], spec: "helper.cfm", callee: "helper" },
     { file: "Greeter.cfs", grammar: "cfscript", source: `component Greeter {\n  public function greet() { return helper(); }\n  private function helper() { return 1; }\n}\n`, decls: ["Greeter", "greet", "helper"], callee: "helper" },
-    { file: "q.cfquery", grammar: "cfquery", source: `<cfquery name="getUsers" datasource="appdb">SELECT * FROM users</cfquery>\n`, decls: ["getUsers"], spec: "appdb" },
-    { file: "GREETER.cbl", grammar: "cobol", source: `IDENTIFICATION DIVISION.\nPROGRAM-ID. GREETER.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 GREET-COUNT PIC 9.\nPROCEDURE DIVISION.\nRUN-PARA.\n    CALL "HELPER"\n    COPY HELPER.\n`, decls: ["GREETER", "GREET-COUNT", "RUN-PARA"], spec: "HELPER", callee: "HELPER" },
+    { file: "q.cfquery", grammar: "cfquery", source: `<cfquery name="getUsers" datasource="appdb">SELECT * FROM users</cfquery>\n`, decls: ["getUsers"], spec: "appdb", parseStatus: "parser-failure", tier: "textual-candidate" },
+    { file: "GREETER.cbl", grammar: "cobol", source: `       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GREETER.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 GREET-COUNT PIC 9.\n       PROCEDURE DIVISION.\n       RUN-PARA.\n           CALL "HELPER".\n           COPY HELPER.\n`, decls: ["GREETER", "GREET-COUNT", "RUN-PARA"], spec: "HELPER", callee: "HELPER" },
     { file: "Greeter.vb", grammar: "vbnet", source: `Imports System.Text\nPublic Class Greeter\n  Public Function Greet() As String\n    Return Helper()\n  End Function\nEnd Class\n`, decls: ["Greeter", "Greet"], spec: "System.Text", callee: "Helper" },
     { file: "greeter.erl", grammar: "erlang", source: `-module(greeter).\n-include("helper.hrl").\ngreet(Name) -> helper(Name).\nhelper(X) -> X.\n`, decls: ["greeter", "greet", "helper"], spec: "helper.hrl", callee: "helper" },
     { file: "main.tf", grammar: "terraform", source: `resource "aws_s3_bucket" "bucket" {\n  bucket = "x"\n}\nvariable "region" {}\nmodule "vpc" { source = "./vpc" }\noutput "bucket_id" { value = aws_s3_bucket.bucket.id }\n`, decls: ["bucket", "region", "vpc", "bucket_id"], spec: "./vpc" },
@@ -1246,13 +1255,19 @@ describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks
   });
 
   for (const c of cases) {
-    test(`lexical ${c.grammar}: declarations/imports/calls with honest textual-candidate tier`, () => {
-      const facts = lex(c.file, c.source);
+    test(`wasm ${c.grammar}: declarations/imports/calls via real tree-sitter WASM AST`, async () => {
+      const facts = await lex(c.file, c.source);
       assert.equal(facts.grammar, c.grammar, c.file);
-      assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
-      assert.equal((facts as { evidenceTier?: string }).evidenceTier, "textual-candidate", c.grammar);
-      assert.ok(facts.limitReasons.join("\n").includes("textual-candidate"), facts.limitReasons.join("\n"));
-      assert.ok(facts.limitReasons.join("\n").includes("partial"), facts.limitReasons.join("\n"));
+      const wantTier = c.tier ?? "wasm-ast";
+      const wantStatus = c.parseStatus ?? "ok";
+      assert.equal(facts.parseStatus, wantStatus, JSON.stringify(facts.errors));
+      assert.equal((facts as { evidenceTier?: string }).evidenceTier, wantTier, c.grammar);
+      if (wantTier === "textual-candidate") {
+        assert.equal(facts.confidence, "none", c.grammar);
+        assert.ok(facts.limitReasons.join("\n").includes("partial"), facts.limitReasons.join("\n"));
+      } else {
+        assert.equal(facts.confidence, "verified-syntax", c.grammar);
+      }
       for (const name of c.decls) assert.ok(decl(facts, name), `${c.grammar} decl ${name}: ${JSON.stringify(facts.declarations.map((d) => d.name))}`);
       if (c.spec !== undefined) assert.ok(facts.statements.some((s) => s.specifier === c.spec), `${c.grammar} spec ${c.spec}: ${JSON.stringify(facts.statements.map((s) => s.specifier))}`);
       if (c.callee !== undefined) assert.ok(callByCallee(facts, c.callee), `${c.grammar} call ${c.callee}: ${JSON.stringify(facts.calls.map((x) => x.calleeText))}`);
@@ -1265,14 +1280,14 @@ describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks
     return source.slice(r.startUtf16, r.endUtf16);
   }
 
-  test("lexical masking: comments and strings never become declarations or calls", () => {
+  test("wasm masking: comments and strings never become declarations or calls", async () => {
     const source = [
       `// class CommentedOut {}`,
       `/* func commentedCall() {} */`,
       `class Real { func greet() { let s = "func fakeCall()"; helper() } }`,
       ``,
     ].join("\n");
-    const facts = lex("Real.swift", source);
+    const facts = await lex("Real.swift", source);
     assert.equal(decl(facts, "CommentedOut"), undefined);
     assert.equal(decl(facts, "commentedCall"), undefined);
     assert.equal(callByCallee(facts, "fakeCall"), undefined);
@@ -1281,15 +1296,69 @@ describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks
     assert.ok(callByCallee(facts, "helper"));
   });
 
-  test("lexical unterminated string/comment is bounded: prior facts retained, never throws", () => {
-    const facts = lex("Real.swift", `class Real {}\nlet s = "unterminated func fake() {\n`);
+  test("wasm unterminated string/comment: parser-failure partial, prior facts retained, never throws", async () => {
+    const facts = await lex("Real.swift", `class Real {}\nfunc broken( {\n`);
+    assert.equal(facts.parseStatus, "parser-failure", JSON.stringify(facts.errors));
+    assert.ok(facts.errors.length > 0);
     assert.ok(decl(facts, "Real"));
     assert.equal(decl(facts, "fake"), undefined);
-    const blocked = lex("Real.swift", `/* unterminated\nclass Hidden {}\n`);
+    const unterminated = await lex("Real.swift", `class Real {}\nlet s = "unterminated func fake() {\n`);
+    assert.ok(decl(unterminated, "Real"));
+    assert.equal(decl(unterminated, "fake"), undefined);
+    const blocked = await lex("Real.swift", `// class Hidden {}\n/* func hidden2() {} */\n`);
     assert.equal(blocked.declarations.length, 0);
+    assert.equal(decl(blocked, "Hidden"), undefined);
   });
 
-  test("arkts: .ets delegates to the TypeScript grammar with original ranges", async () => {
+  test("wasm exact ranges: declaration/import/call ranges slice the original source", async () => {
+    const source = `import Foundation\nclass Greeter {\n  func greet() { helper() }\n}\n`;
+    const facts = await lex("Greeter.swift", source);
+    const greeter = decl(facts, "Greeter");
+    assert.ok(greeter);
+    assert.equal(greeter.range.startLine, 2);
+    assert.equal(greeter.range.startColumnUtf16, 0);
+    assert.ok(source.slice(greeter.range.startUtf16, greeter.range.endUtf16).startsWith("class Greeter"));
+    const stmt = facts.statements[0];
+    assert.ok(stmt);
+    assert.equal(stmt.range.startLine, 1);
+    assert.equal(source.slice(stmt.range.startUtf16, stmt.range.endUtf16), "import Foundation");
+    const call = callByCallee(facts, "helper");
+    assert.ok(call);
+    assert.equal(call.range.startLine, 3);
+    assert.equal(source.slice(call.range.startUtf16, call.range.endUtf16), "helper()");
+    assert.equal(call.enclosingName, "greet");
+  });
+
+  test("wasm missing grammar file: lexical fallback only, honestly labelled textual-candidate", async () => {
+    __resetWasmSyntaxForTests();
+    assert.equal(await ensureWasmGrammar("swift", { wasmPath: "/nonexistent/tree-sitter-swift.wasm" }), false);
+    const fallback = extractMultilangSyntaxFactsFromSource(`class Real {}\n`, { path: "Real.swift", backend: throwing });
+    assert.equal(fallback.parseStatus, "ok");
+    assert.equal((fallback as { evidenceTier?: string }).evidenceTier, "textual-candidate");
+    assert.equal(fallback.confidence, "none");
+    assert.ok(fallback.limitReasons.join("\n").toLowerCase().includes("wasm"), fallback.limitReasons.join("\n"));
+    assert.ok(decl(fallback, "Real"));
+    assert.equal(await ensureWasmGrammar("swift"), true);
+    const real = extractMultilangSyntaxFactsFromSource(`class Real {}\n`, { path: "Real.swift", backend: throwing });
+    assert.equal((real as { evidenceTier?: string }).evidenceTier, "wasm-ast");
+  });
+
+  test("wasm parse cache is scoped per worktree root and bounded", async () => {
+    __resetWasmSyntaxForTests();
+    assert.equal(await ensureWasmGrammar("swift"), true);
+    const source = `func scopedHelper() {}\n`;
+    const a1 = extractWasmSyntaxFacts("swift", source, { cacheScope: "/worktree-a" });
+    const a2 = extractWasmSyntaxFacts("swift", source, { cacheScope: "/worktree-a" });
+    const b1 = extractWasmSyntaxFacts("swift", source, { cacheScope: "/worktree-b" });
+    assert.ok(a1 && a2 && b1);
+    const stats = wasmSyntaxStats();
+    assert.equal(stats.scopes["/worktree-a"]?.cacheHits, 1, JSON.stringify(stats));
+    assert.equal(stats.scopes["/worktree-a"]?.parses, 1, JSON.stringify(stats));
+    assert.equal(stats.scopes["/worktree-b"]?.parses, 1, JSON.stringify(stats));
+    assert.equal(stats.scopes["/worktree-b"]?.entries, 1);
+  });
+
+  test("arkts: .ets parses with the real ArkTS WASM grammar at original ranges", async () => {
     const source = [
       `import { helper } from './helper'`,
       `export class Greeter {`,
@@ -1301,7 +1370,8 @@ describe("T22 remaining 19: ArkTS/Razor delegation + lexical WASM-only fallbacks
     const facts = await factsFor("Greeter.ets", source);
     assert.equal(facts.grammar, "arkts");
     assert.equal(facts.parseStatus, "ok", JSON.stringify(facts.errors));
-    assert.equal((facts as { evidenceTier?: string }).evidenceTier, "delegated-ast");
+    assert.equal((facts as { evidenceTier?: string }).evidenceTier, "wasm-ast");
+    assert.equal(facts.confidence, "verified-syntax");
     assert.ok(facts.statements.some((s) => s.specifier === "./helper" && s.range.startLine === 1));
     assert.equal(decl(facts, "Greeter")?.range.startLine, 2);
     assert.equal(callByCallee(facts, "helper")?.range.startLine, 3);

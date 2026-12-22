@@ -7,6 +7,8 @@ import {
 } from "../../../lib/code-intelligence/resolver-multilang.ts";
 import { createResolverGraph as createJsResolverGraph } from "../../../lib/code-intelligence/resolver.ts";
 import {
+  MULTILANG_WASM_GRAMMARS,
+  ensureWasmGrammar,
   extractMultilangSyntaxFactsFromSource,
   loadDefaultMultilangBackend,
   multilangGrammarForPath,
@@ -37,7 +39,8 @@ async function build(map: Record<string, string>) {
   for (const input of inputs) {
     const grammar = multilangGrammarForPath(input.path);
     if (grammar === null) continue;
-    if (loaded.ensureLanguage) await loaded.ensureLanguage(grammar);
+    if (MULTILANG_WASM_GRAMMARS.has(grammar)) await ensureWasmGrammar(grammar);
+    else if (loaded.ensureLanguage) await loaded.ensureLanguage(grammar);
     facts.push(extractMultilangSyntaxFactsFromSource(input.content, { path: input.path, backend: loaded }));
   }
   return createMultilangResolverGraph(inputs, facts);
@@ -870,8 +873,8 @@ describe("sfc + custom file-level resolver (T22)", () => {
   });
 });
 
-describe("T22 lexical fallbacks + ArkTS/Razor (resolver)", () => {
-  test("dart: file import resolves, binding traces with textual-candidate confidence, callers + exports + limits", async () => {
+describe("T22 WASM AST languages + ArkTS/Razor (resolver)", () => {
+  test("dart: file import resolves, binding traces with verified confidence, callers + exports + limits", async () => {
     const graph = await build({
       "src/helper.dart": lines(
         `String helperFn() => 'x';`,
@@ -891,11 +894,12 @@ describe("T22 lexical fallbacks + ArkTS/Razor (resolver)", () => {
     const binding = graph.resolveBinding("src/greeter.dart", "helperFn");
     assert.equal(binding.status, "resolved", JSON.stringify(binding));
     assert.equal(binding.origin?.file, "src/helper.dart");
-    assert.equal(binding.confidence, "textual-candidate", JSON.stringify(binding));
+    assert.ok(["resolved-config", "verified-syntax"].includes(binding.confidence), JSON.stringify(binding));
     assert.ok(graph.listExports("src/helper.dart").some((e) => e.exportedName === "helperFn"));
     const callers = graph.callersOfBinding("src/helper.dart", "helperFn");
     assert.ok(callers.some((c) => c.file === "src/greeter.dart"), JSON.stringify(callers));
-    assert.ok(graph.limits.some((l) => l.includes("textual-candidate") && l.includes("partial")), graph.limits.join("\n"));
+    assert.ok(graph.limits.some((l) => l.includes("WASM AST") && l.includes("partial")), graph.limits.join("\n"));
+    assert.equal(graph.limits.some((l) => l.includes("no AST grammar installed")), false, graph.limits.join("\n"));
   });
 
   test("swift: bare module imports stay external/unresolved, never fabricated resolved", async () => {
@@ -906,6 +910,24 @@ describe("T22 lexical fallbacks + ArkTS/Razor (resolver)", () => {
     const res = graph.resolveModule("src/a.swift", "Foundation");
     assert.notEqual(res.status, "resolved", JSON.stringify(res));
     assert.ok(graph.listExports("src/b.swift").some((e) => e.exportedName === "helperSwift"));
+  });
+
+  test("solidity/erlang/terraform: relative import/include/module-source resolve with verified confidence", async () => {
+    const graph = await build({
+      "src/Helper.sol": lines(`contract Helper { function help() public pure returns (uint) { return 1; } }`),
+      "src/Greeter.sol": lines(`import "./Helper.sol";`, `contract Greeter { function greet() public { helper(); } }`),
+      "src/greeter.erl": lines(`-module(greeter).`, `-include("helper.hrl").`, `greet(Name) -> helper(Name).`),
+      "src/helper.hrl": lines(`-record(helper_state, {name}).`),
+      "main.tf": lines(`module "vpc" { source = "./vpc" }`),
+      "vpc.tf": lines(`variable "region" {}`),
+    });
+    assert.equal(graph.resolveModule("src/Greeter.sol", "./Helper.sol").targetFile, "src/Helper.sol");
+    assert.equal(graph.resolveModule("src/greeter.erl", "helper.hrl").targetFile, "src/helper.hrl");
+    assert.equal(graph.resolveModule("main.tf", "./vpc").targetFile, "vpc.tf");
+    assert.ok(graph.listExports("src/Helper.sol").some((e) => e.exportedName === "help" || e.exportedName === "Helper"), JSON.stringify(graph.listExports("src/Helper.sol")));
+    const binding = graph.resolveBinding("src/Greeter.sol", "Helper");
+    assert.ok(["resolved", "unresolved"].includes(binding.status));
+    if (binding.status === "resolved") assert.ok(["resolved-config", "verified-syntax"].includes(binding.confidence), JSON.stringify(binding));
   });
 
   test("arkts: relative .ets import resolves inside the multilang graph", async () => {
