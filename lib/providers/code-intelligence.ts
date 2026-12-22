@@ -57,6 +57,8 @@
  * only clears this provider's own caches.
  */
 
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import type {
   Evidence,
   EvidenceOutcome,
@@ -178,6 +180,8 @@ interface CachedWorkspace {
   readonly multilangFacts: ReadonlyMap<string, MultilangSyntaxFileFacts>;
   /** Named gaps for multi-language files that could not be parsed cleanly. */
   readonly multilangGaps: readonly string[];
+  /** On-disk git HEAD token captured at build; a change forces a rebuild even when ctx identity is stale. */
+  readonly diskHeadToken?: string;
 }
 
 interface SearchCandidate {
@@ -204,6 +208,50 @@ type EnsureResult =
 
 function dedupe(values: readonly string[]): readonly string[] {
   return [...new Set(values)];
+}
+
+/**
+ * Best-effort on-disk HEAD token for a checkout root: `ref@sha` (or the
+ * detached sha), `ref@` when no loose/packed sha resolves, `""` when the
+ * root carries no readable `.git`. Handles linked worktrees (`.git` file +
+ * `commondir`). A few small reads; never throws.
+ */
+async function readDiskHeadToken(root: string): Promise<string> {
+  try {
+    let gitDir = join(root, ".git");
+    try {
+      const dotGit = await readFile(join(root, ".git"), "utf8");
+      const m = /^gitdir:\s*(.+)$/m.exec(dotGit);
+      if (m !== null) {
+        const target = (m[1] as string).trim();
+        gitDir = isAbsolute(target) ? target : resolve(root, target);
+      }
+    } catch { /* `.git` is a directory (normal checkout) or absent */ }
+    const headText = (await readFile(join(gitDir, "HEAD"), "utf8")).trim().split("\n")[0]?.trim() ?? "";
+    if (headText === "") return "";
+    if (!headText.startsWith("ref:")) return headText.slice(0, 128);
+    const ref = headText.slice(4).trim();
+    let commonDir = gitDir;
+    try {
+      const common = (await readFile(join(gitDir, "commondir"), "utf8")).trim();
+      if (common !== "") commonDir = isAbsolute(common) ? common : resolve(gitDir, common);
+    } catch { /* main worktree: refs live in gitDir itself */ }
+    for (const base of [gitDir, commonDir]) {
+      try {
+        const sha = (await readFile(join(base, ref), "utf8")).trim().split(/\s+/)[0] ?? "";
+        if (sha !== "") return `${ref}@${sha}`;
+      } catch { /* try next base / packed-refs */ }
+    }
+    try {
+      const packed = await readFile(join(commonDir, "packed-refs"), "utf8");
+      for (const line of packed.split("\n")) {
+        if (line.endsWith(` ${ref}`)) return `${ref}@${line.split(/\s+/)[0] ?? ""}`;
+      }
+    } catch { /* no packed refs */ }
+    return `${ref}@`;
+  } catch {
+    return "";
+  }
 }
 
 const INFORMATIONAL_SNAPSHOT_LIMIT_PREFIXES = ["snapshot-unsupported-files:", "snapshot-excluded-dirs:"] as const;
@@ -291,9 +339,27 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   // exact per-snapshot observed languages, never this union.
   const observedLanguages = new Set<string>(SUPPORTED_LANGUAGES);
 
-  function cacheKey(ctx: RequestContext): string {
+  /** Stable worktree/scope identity (manager-handle key): one handle per checkout+scope. */
+  function workspaceKey(ctx: RequestContext): string {
     const roots = [...ctx.authorizedScope.readRoots].sort().join("\0");
     return [ctx.workspace.id, ctx.workspace.root, roots, ctx.authorizedScope.policyVersion].join("\0");
+  }
+
+  /**
+   * Entry-cache key: workspace identity PLUS branch/HEAD freshness tokens
+   * (`workspace.head`/`workspace.branch` git checkout metadata and the
+   * call's `branchId`). A branch switch or HEAD move therefore misses the
+   * cache and rebuilds instead of serving the previous branch's snapshot;
+   * same-token warm hits stay cheap (no rescan). The on-disk `.git/HEAD`
+   * token validated in `ensure()` covers switches where ctx identity is stale.
+   */
+  function cacheKey(ctx: RequestContext): string {
+    return [
+      workspaceKey(ctx),
+      ctx.workspace.head ?? "",
+      ctx.workspace.branch ?? "",
+      ctx.branchId ?? "",
+    ].join("\0");
   }
 
   function precheck(ctx: RequestContext): EnsureResult | null {
@@ -440,7 +506,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
   async function loadEntryViaManager(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
     const manager = indexManager as CieIndexManager;
-    const key = cacheKey(ctx);
+    const key = workspaceKey(ctx);
     let handle = managerHandles.get(key);
     if (handle === undefined) {
       const opened = await manager.openWorkspace({
@@ -656,15 +722,27 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const key = cacheKey(ctx);
     if (!forceRefresh) {
       const hit = cache.get(key);
-      if (hit !== undefined) return { kind: "ready", entry: hit };
+      if (hit !== undefined) {
+        // Freshness gate: a changed on-disk HEAD (branch switch/commit in
+        // this checkout) invalidates the hit even if ctx tokens are stale.
+        // No readable `.git` (temp/plain trees) keeps the plain cache hit.
+        const diskToken = await readDiskHeadToken(ctx.workspace.root).catch(() => "");
+        if (diskToken === "" || hit.diskHeadToken === diskToken) {
+          return { kind: "ready", entry: hit };
+        }
+      }
     }
     const loaded = await loadEntry(ctx);
     if ("kind" in loaded) return loaded as EnsureResult;
     const enriched = await attachMultilang(ctx, loaded);
     if ("kind" in enriched) return enriched;
-    noteObservedLanguages(enriched.snapshot);
-    cache.set(key, enriched);
-    return { kind: "ready", entry: enriched };
+    const stamped: CachedWorkspace = {
+      ...enriched,
+      diskHeadToken: await readDiskHeadToken(ctx.workspace.root).catch(() => ""),
+    };
+    noteObservedLanguages(stamped.snapshot);
+    cache.set(key, stamped);
+    return { kind: "ready", entry: stamped };
   }
 
   function ensureToEvidenceOutcome(ensure: EnsureResult): EvidenceOutcome | null {

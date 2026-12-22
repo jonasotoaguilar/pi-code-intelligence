@@ -58,9 +58,11 @@ import {
   extractMultilangSyntaxFactsFromSourceAsync,
   multilangGrammarForPath,
   loadDefaultMultilangBackend,
+  preloadWasmGrammars,
   wasmSyntaxStats,
   type MultilangSyntaxFileFacts,
 } from "../../lib/code-intelligence/syntax-multilang.ts";
+import { WASM_GRAMMARS } from "../../lib/code-intelligence/wasm-syntax.ts";
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested; no I/O)
@@ -390,8 +392,16 @@ export interface CompareReport {
   /** Measured WASM runtime evidence (lazy loads, parse ms, cache per scope) + RSS at report time. */
   readonly wasmRuntime?: {
     readonly loadedGrammars: readonly string[];
+    readonly loadedGrammarPaths?: Readonly<Record<string, string>>;
     readonly scopes: Readonly<Record<string, { readonly parses: number; readonly cacheHits: number; readonly cacheMisses: number; readonly parseMs: number; readonly entries: number }>>;
     readonly rssBytes: number;
+    /** Cold WASM init+grammar-load ms, measured before per-case warm timers; never billed inside a case's ms. */
+    readonly coldStartMs?: number;
+    readonly preloadMs?: number;
+    readonly initMs?: number | null;
+    readonly grammarLoadMs?: number;
+    readonly grammarLoadMsByGrammar?: Readonly<Record<string, number>>;
+    readonly maxCacheScopes?: number;
   };
   readonly cases: readonly CaseResult[];
   readonly summary: {
@@ -1406,6 +1416,16 @@ async function runMultilangCase(language: string, root: string, opts: CompareOpt
     maxFileBytes: 512 * 1024,
     accept: (rel) => (isTs ? syntaxGrammarForPath(rel) !== null : multilangGrammarForPath(rel) === language),
   });
+  // Cold start (backend dynamic import + WASM grammar init) is warmed BEFORE
+  // t0 and reported separately at report level: per-case ms below is warm
+  // extraction only, never first-init cost (the old Swift 11.9s artifact).
+  let multilangBackend: Awaited<ReturnType<typeof loadDefaultMultilangBackend>> = null;
+  if (!isTs) {
+    multilangBackend = await loadDefaultMultilangBackend();
+    if (WASM_GRAMMARS.includes(language)) {
+      await preloadWasmGrammars([language], { rootHint: root });
+    }
+  }
   const t0 = Date.now();
   const statusCounts: Record<string, number> = {};
   let declCount = 0;
@@ -1444,13 +1464,13 @@ async function runMultilangCase(language: string, root: string, opts: CompareOpt
       }
     }
   } else {
-    const backend = await loadDefaultMultilangBackend();
+    const backend = multilangBackend;
     for (const abs of walk.files) {
       let facts: MultilangSyntaxFileFacts;
       try {
         facts = backend === null
-          ? await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => null })
-          : await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => backend });
+          ? await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => null, cacheScope: root })
+          : await extractMultilangSyntaxFactsFromFile(abs, { loadBackend: async () => backend, cacheScope: root });
       } catch {
         continue;
       }
@@ -1532,6 +1552,9 @@ async function runMultilangCase(language: string, root: string, opts: CompareOpt
 let multilangBackendCache: Awaited<ReturnType<typeof loadDefaultMultilangBackend>> | undefined;
 
 async function buildMultilangGoldWorkspace(root: string, gold: MultilangGoldCase, opts: CompareOptions) {
+  // Backend cold load (first dynamic import) happens before the workspace
+  // timer so buildMs stays a warm-build measurement.
+  multilangBackendCache ??= await loadDefaultMultilangBackend();
   const t0 = Date.now();
   const walk = walkFilesBounded(root, {
     maxFiles: opts.langMaxFiles,
@@ -1549,7 +1572,6 @@ async function buildMultilangGoldWorkspace(root: string, gold: MultilangGoldCase
       continue;
     }
   }
-  multilangBackendCache ??= await loadDefaultMultilangBackend();
   const backend = multilangBackendCache;
   const facts: MultilangSyntaxFileFacts[] = [];
   for (const entry of snapshot) {
@@ -1815,7 +1837,10 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("- Coverage is now 41/41 by registry, with tiers: verified-syntax (33 = JS/TS/tsx/jsx + 11 @ast-grep-backed CodeGraph languages + 18 tree-sitter WASM grammars), delegated-ast (vue/svelte/astro/razor blocks, 4), textual-partial (xml/properties/liquid/twig custom scans, 4). Delegated/textual rows are NOT parity evidence at verified-syntax strength. The default-switch decision is UNCHANGED: `providers.structural` stays `codegraph` until per-language parity benchmarks/gates pass (T22 remains open).");
   if (report.wasmRuntime !== undefined) {
     const scope = Object.entries(report.wasmRuntime.scopes).map(([k, v]) => `${k || "(default)"}: parses=${String(v.parses)} cacheHits=${String(v.cacheHits)} parseMs=${String(v.parseMs)} entries=${String(v.entries)}`).join("; ") || "none";
-    lines.push(`- WASM runtime (measured this run): loaded grammars=${report.wasmRuntime.loadedGrammars.join(", ") || "none"}; RSS=${String(Math.round(report.wasmRuntime.rssBytes / 1024))} KiB; scopes: ${scope}. Grammars lazy-load once per process and parse results are cached per worktree scope.`);
+    lines.push(`- WASM runtime (measured this run): loaded grammars=${report.wasmRuntime.loadedGrammars.join(", ") || "none"}; RSS=${String(Math.round(report.wasmRuntime.rssBytes / 1024))} KiB; scopes: ${scope}. Grammars lazy-load once per process and parse results are cached per worktree scope (max scopes=${String(report.wasmRuntime.maxCacheScopes ?? "?")}, oldest-first eviction).`);
+    if (report.wasmRuntime.coldStartMs !== undefined || report.wasmRuntime.preloadMs !== undefined) {
+      lines.push(`- WASM cold-start (measured once before per-case warm timers, never billed inside a case ms): cold-start=${fmtMs(report.wasmRuntime.coldStartMs ?? report.wasmRuntime.preloadMs ?? 0)}; preload=${fmtMs(report.wasmRuntime.preloadMs ?? 0)}; init=${fmtMs(report.wasmRuntime.initMs ?? 0)}; grammarLoad=${fmtMs(report.wasmRuntime.grammarLoadMs ?? 0)}.`);
+    }
   }
   lines.push("");
   lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
@@ -1879,6 +1904,14 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
   }
 
   const serenaPresent = existsSync(DEFAULT_SERENA);
+  // Warm the WASM runtime once, before any per-case timer, and bill its cost
+  // as report-level cold-start data (not inside any case's CIE ms).
+  let wasmPreloadMs = 0;
+  if (opts.includeSerena && serenaPresent) {
+    const preloadStarted = Date.now();
+    await preloadWasmGrammars([...WASM_GRAMMARS]);
+    wasmPreloadMs = Date.now() - preloadStarted;
+  }
   if (opts.includeSerena && serenaPresent) {
     for (const language of KNOWN_LANGUAGES) {
       const root = serenaLanguageRoot(DEFAULT_SERENA, language);
@@ -1902,6 +1935,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
     }
   }
 
+  const wasmStats = wasmSyntaxStats();
   return {
     generatedAt: new Date().toISOString(),
     nodeVersion: process.version,
@@ -1916,7 +1950,10 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
     reposPresent,
     serenaPresent,
     codegraphLanguageGap: codegraphLanguageMatrix(),
-    wasmRuntime: { ...wasmSyntaxStats(), rssBytes: process.memoryUsage().rss },
+    // Cold-start reported as the measured preload wall time when larger than
+    // the sum of instrumented segments (import+init+Language.load), so the
+    // report never understates first-use cost.
+    wasmRuntime: { ...wasmStats, rssBytes: process.memoryUsage().rss, preloadMs: wasmPreloadMs, coldStartMs: Math.max(wasmStats.coldStartMs, wasmPreloadMs) },
     cases,
     summary: {
       totalCases: cases.length,

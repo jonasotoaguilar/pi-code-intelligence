@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 
 import {
@@ -1356,6 +1357,55 @@ describe("T22 remaining 19: ArkTS/Razor delegation + WASM AST grammars", () => {
     assert.equal(stats.scopes["/worktree-a"]?.parses, 1, JSON.stringify(stats));
     assert.equal(stats.scopes["/worktree-b"]?.parses, 1, JSON.stringify(stats));
     assert.equal(stats.scopes["/worktree-b"]?.entries, 1);
+  });
+
+  test("wasm scope cache is bounded to 16 scopes (oldest-first eviction)", async () => {
+    __resetWasmSyntaxForTests();
+    assert.equal(await ensureWasmGrammar("swift"), true);
+    const source = `func boundedHelper() {}\n`;
+    for (let i = 0; i < 17; i++) {
+      assert.ok(extractWasmSyntaxFacts("swift", source, { cacheScope: `/wt-${String(i)}` }));
+    }
+    const stats = wasmSyntaxStats();
+    const scopes = Object.keys(stats.scopes);
+    assert.ok(scopes.length <= 16, `expected <=16 scopes, got ${String(scopes.length)}: ${scopes.join(",")}`);
+    assert.equal(stats.scopes["/wt-0"], undefined, "oldest scope must be evicted");
+    assert.ok(stats.scopes["/wt-16"], "newest scope retained");
+    assert.equal(stats.maxCacheScopes, 16);
+  });
+
+  test("wasm cold-start stats separate init/grammar-load from warm parse ms", async () => {
+    __resetWasmSyntaxForTests();
+    const before = wasmSyntaxStats();
+    assert.equal(before.initMs, null);
+    assert.equal(await ensureWasmGrammar("swift"), true);
+    const stats = wasmSyntaxStats();
+    assert.equal(typeof stats.initMs, "number");
+    assert.ok((stats.initMs as number) >= 0);
+    assert.ok("swift" in stats.grammarLoadMsByGrammar, JSON.stringify(stats));
+    assert.ok(stats.grammarLoadMs >= 0);
+    assert.equal(stats.coldStartMs, (stats.initMs as number) + stats.grammarLoadMs);
+    const parsed = extractWasmSyntaxFacts("swift", `func coldHelper() {}\n`, { cacheScope: "/cold" });
+    assert.ok(parsed);
+    assert.ok(wasmSyntaxStats().scopes["/cold"]);
+  });
+
+  test("wasm explicit wasmPath switches builds and a bad explicit path never serves the old build", async () => {
+    __resetWasmSyntaxForTests();
+    assert.equal(await ensureWasmGrammar("swift"), true);
+    const dir = mkdtempSync(join(tmpdir(), "cie-wasm-path-"));
+    scratch.push(dir);
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const src = join(repoRoot, "node_modules", "tree-sitter-wasms", "out", "tree-sitter-swift.wasm");
+    assert.ok(existsSync(src), src);
+    const copy = join(dir, "tree-sitter-swift.wasm");
+    copyFileSync(src, copy);
+    assert.equal(await ensureWasmGrammar("swift", { wasmPath: copy }), true);
+    assert.equal(wasmSyntaxStats().loadedGrammarPaths["swift"], copy);
+    assert.equal(await ensureWasmGrammar("swift", { wasmPath: join(dir, "missing.wasm") }), false);
+    assert.equal(extractWasmSyntaxFacts("swift", `func x() {}\n`), null, "old build must not serve after an explicit-path failure");
+    assert.equal(await ensureWasmGrammar("swift"), true, "default candidate reloads after eviction");
+    assert.ok(extractWasmSyntaxFacts("swift", `func x() {}\n`));
   });
 
   test("arkts: .ets parses with the real ArkTS WASM grammar at original ranges", async () => {

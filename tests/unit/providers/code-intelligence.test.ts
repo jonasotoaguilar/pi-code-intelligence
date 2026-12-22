@@ -14,10 +14,11 @@ import type { EvidenceOutcome, ProviderOpenResult } from "../../../contracts/evi
 import type { StructuralProvider } from "../../../contracts/ports.ts";
 import { createCodeIntelligenceProvider } from "../../../lib/providers/code-intelligence.ts";
 import { createCieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
+import { loadWorkspaceSnapshot } from "../../../lib/code-intelligence/snapshot.ts";
 import type { SyntaxAstBackend } from "../../../lib/code-intelligence/syntax.ts";
 import { loadDefaultMultilangBackend } from "../../../lib/code-intelligence/syntax-multilang.ts";
 import { loadDefaultAstGrepBackend } from "../../../lib/pi/tools/rewrite-ast.ts";
-import { contextFor, makeTempTree, sha256Hex, type TempTree } from "../workspace/support.ts";
+import { contextFor, makeTempTree, sha256Hex, workspaceFor, type TempTree } from "../workspace/support.ts";
 
 const DISPLAY = `export function stringify(value: unknown): string {\n  return JSON.stringify(value);\n}\nexport interface DisplayOptions { pretty?: boolean }\n`;
 const BARREL = `export { stringify } from "./display";\n`;
@@ -1027,6 +1028,72 @@ describe("createCodeIntelligenceProvider: T22 remaining-19 languages (T22b)", ()
     } finally {
       tree.cleanup();
       await provider.close();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: worktree/branch isolation (T22)", () => {
+  test("different roots never share provider entries", async () => {
+    const a = makeTempTree();
+    const b = makeTempTree();
+    a.write("package.json", JSON.stringify({ name: "wt-a", type: "module" }));
+    b.write("package.json", JSON.stringify({ name: "wt-b", type: "module" }));
+    a.write("src/a.ts", `export function alphaOnlyInA() { return 1 }\n`);
+    b.write("src/b.ts", `export function betaOnlyInB() { return 2 }\n`);
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const ra = await provider.search(contextFor(a.root), { term: "alphaOnlyInA" });
+      assert.equal(ra.status, "ok", JSON.stringify(ra));
+      const rbSame = await provider.search(contextFor(b.root), { term: "alphaOnlyInA" });
+      assert.equal(rbSame.status, "no-matches", JSON.stringify(rbSame));
+      const rb = await provider.search(contextFor(b.root), { term: "betaOnlyInB" });
+      assert.equal(rb.status, "ok", JSON.stringify(rb));
+    } finally {
+      a.cleanup(); b.cleanup(); await provider.close();
+    }
+  });
+
+  test("HEAD/branch change in ctx refreshes the cached entry; same token cache-hits", async () => {
+    const tree = fixture();
+    let loads = 0;
+    const provider = createCodeIntelligenceProvider({
+      snapshotLoader: async (req) => { loads += 1; return loadWorkspaceSnapshot(req); },
+    });
+    const ctxMain = contextFor(tree.root, { workspace: workspaceFor(tree.root, { head: "aaaa1111", branch: "main" }) });
+    const ctxFeature = contextFor(tree.root, { workspace: workspaceFor(tree.root, { head: "bbbb2222", branch: "feature" }) });
+    try {
+      const before = await provider.search(ctxMain, { term: "stringify" });
+      assert.equal(before.status, "ok", JSON.stringify(before));
+      assert.equal(loads, 1);
+      // Same HEAD token: warm cache hit, no rescan.
+      const warm = await provider.search(ctxMain, { term: "stringify" });
+      assert.equal(warm.status, "ok", JSON.stringify(warm));
+      assert.equal(loads, 1, "same-token warm hit must not reload the snapshot");
+      tree.write("src/display.ts", `export function betaReplaced() { return 1 }\n`);
+      // Branch/HEAD switch: stale entry must not be served.
+      const switched = await provider.search(ctxFeature, { term: "betaReplaced" });
+      assert.equal(switched.status, "ok", JSON.stringify(switched));
+      const gone = await provider.search(ctxFeature, { term: "stringify" });
+      assert.notEqual(gone.status, "ok", JSON.stringify(gone));
+    } finally {
+      tree.cleanup(); await provider.close();
+    }
+  });
+
+  test("on-disk .git HEAD change refreshes even when ctx identity is stale", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", `ref: refs/heads/main\n`);
+    tree.write(".git/refs/heads/main", `aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\n`);
+    const provider = createCodeIntelligenceProvider();
+    try {
+      const before = await provider.search(contextFor(tree.root), { term: "stringify" });
+      assert.equal(before.status, "ok", JSON.stringify(before));
+      tree.write("src/display.ts", `export function gammaOnDisk() { return 1 }\n`);
+      tree.write(".git/refs/heads/main", `bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\n`);
+      const after = await provider.search(contextFor(tree.root), { term: "gammaOnDisk" });
+      assert.equal(after.status, "ok", JSON.stringify(after));
+    } finally {
+      tree.cleanup(); await provider.close();
     }
   });
 });

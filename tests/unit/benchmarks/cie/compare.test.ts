@@ -297,6 +297,18 @@ describe("markdown rendering", () => {
           notes: ["note one"],
         },
       ],
+      wasmRuntime: {
+        loadedGrammars: ["swift"],
+        scopes: {},
+        rssBytes: 1024,
+        coldStartMs: 1234,
+        preloadMs: 1234,
+        initMs: 900,
+        grammarLoadMs: 334,
+        grammarLoadMsByGrammar: { swift: 334 },
+        loadedGrammarPaths: { swift: "node_modules/tree-sitter-wasms/out/tree-sitter-swift.wasm" },
+        maxCacheScopes: 16,
+      },
       summary: { totalCases: 1, goldCases: 1, cieWinsBytes: 1, bashWinsBytes: 0, defects: [] },
     };
     const md = renderMarkdown(report);
@@ -310,6 +322,8 @@ describe("markdown rendering", () => {
     assert.ok(md.includes("CodeGraph language gap matrix"));
     assert.ok(md.includes("| php | yes | php | verified-syntax | @ast-grep/lang-php |"));
     assert.ok(md.includes("| swift | yes | swift | verified-syntax | web-tree-sitter WASM |"));
+    assert.ok(md.includes("cold-start"), md);
+    assert.ok(md.includes("1.2s"), md);
   });
 });
 

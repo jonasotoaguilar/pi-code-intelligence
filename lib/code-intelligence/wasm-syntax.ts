@@ -39,6 +39,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -167,6 +168,8 @@ interface LoadedGrammar {
 }
 
 const DEFAULT_CACHE_CAP_PER_SCOPE = 256;
+/** Hard bound on retained cache scopes (worktrees); oldest scope evicted first. */
+export const MAX_WASM_CACHE_SCOPES = 16;
 const MAX_ERRORS = 20;
 
 const loadedGrammars = new Map<string, LoadedGrammar>();
@@ -187,19 +190,43 @@ interface ScopeStats {
 
 const scopeStatsMap = new Map<string, ScopeStats>();
 const scopeCaches = new Map<string, Map<string, WasmExtractResult>>();
+/** Cold-start evidence: Parser.init duration (null until first init) and per-grammar Language.load ms. */
+let coldInitMs: number | null = null;
+const grammarLoadMsByGrammar = new Map<string, number>();
+let grammarLoadMsTotal = 0;
+
+function evictOldestScope(keep?: string): void {
+  for (const oldest of scopeStatsMap.keys()) {
+    if (oldest === keep) continue;
+    scopeStatsMap.delete(oldest);
+    scopeCaches.delete(oldest);
+    return;
+  }
+  for (const oldest of scopeCaches.keys()) {
+    if (oldest === keep) continue;
+    scopeCaches.delete(oldest);
+    return;
+  }
+}
 
 function statsFor(scope: string): ScopeStats {
   let s = scopeStatsMap.get(scope);
-  if (s === undefined) {
-    s = { parses: 0, cacheHits: 0, cacheMisses: 0, parseMs: 0, entries: 0 };
+  if (s !== undefined) {
+    // Refresh recency so eviction stays oldest-first over *unused* scopes.
+    scopeStatsMap.delete(scope);
     scopeStatsMap.set(scope, s);
+    return s;
   }
+  while (scopeStatsMap.size >= MAX_WASM_CACHE_SCOPES) evictOldestScope(scope);
+  s = { parses: 0, cacheHits: 0, cacheMisses: 0, parseMs: 0, entries: 0 };
+  scopeStatsMap.set(scope, s);
   return s;
 }
 
-/** Measured runtime evidence for the benchmark harness (latency/cache/RSS inputs). */
+/** Measured runtime evidence for the benchmark harness (latency/cache/RSS inputs). Cold-start (`initMs`/`grammarLoadMs`) is reported separately from warm per-scope `parseMs` so first-init cost is never billed to a warm query. */
 export function wasmSyntaxStats(): {
   readonly loadedGrammars: readonly string[];
+  readonly loadedGrammarPaths: Readonly<Record<string, string>>;
   readonly scopes: Readonly<Record<string, {
     readonly parses: number;
     readonly cacheHits: number;
@@ -207,10 +234,26 @@ export function wasmSyntaxStats(): {
     readonly parseMs: number;
     readonly entries: number;
   }>>;
+  readonly initMs: number | null;
+  readonly grammarLoadMs: number;
+  readonly grammarLoadMsByGrammar: Readonly<Record<string, number>>;
+  readonly coldStartMs: number;
+  readonly maxCacheScopes: number;
 } {
   const scopes: Record<string, ScopeStats> = {};
   for (const [scope, s] of scopeStatsMap) scopes[scope] = { ...s };
-  return { loadedGrammars: [...loadedGrammars.keys()].sort(), scopes };
+  const loadedGrammarPaths: Record<string, string> = {};
+  for (const [grammar, loaded] of loadedGrammars) loadedGrammarPaths[grammar] = loaded.wasmPath;
+  return {
+    loadedGrammars: [...loadedGrammars.keys()].sort(),
+    loadedGrammarPaths,
+    scopes,
+    initMs: coldInitMs,
+    grammarLoadMs: grammarLoadMsTotal,
+    grammarLoadMsByGrammar: Object.fromEntries(grammarLoadMsByGrammar),
+    coldStartMs: (coldInitMs ?? 0) + grammarLoadMsTotal,
+    maxCacheScopes: MAX_WASM_CACHE_SCOPES,
+  };
 }
 
 /** Test-only reset of every process-wide WASM/cache state. */
@@ -224,10 +267,14 @@ export function __resetWasmSyntaxForTests(): void {
   parserModule = null;
   scopeStatsMap.clear();
   scopeCaches.clear();
+  coldInitMs = null;
+  grammarLoadMsByGrammar.clear();
+  grammarLoadMsTotal = 0;
 }
 
 async function ensureParserModule(): Promise<boolean> {
   initPromise ??= (async (): Promise<boolean> => {
+    const coldStarted = Date.now();
     try {
       const mod = (await import("web-tree-sitter")) as unknown as {
         Parser: (new () => WasmParserLike) & { init(moduleOptions?: unknown): Promise<void> };
@@ -239,6 +286,8 @@ async function ensureParserModule(): Promise<boolean> {
       // The ESM build's dynamic-require of node builtins is broken for path
       // loading in Node, so grammars are loaded from bytes we read ourselves.
       await init();
+      // Cold init includes the dynamic import of web-tree-sitter itself.
+      coldInitMs = Date.now() - coldStarted;
       parserModule = mod;
       return true;
     } catch {
@@ -276,9 +325,35 @@ function wasmCandidates(grammar: string, options: WasmEnsureOptions): string[] {
  * missing/unloadable; callers then fall back honestly.
  */
 export async function ensureWasmGrammar(grammar: string, options: WasmEnsureOptions = {}): Promise<boolean> {
-  if (loadedGrammars.has(grammar)) return true;
   const file = WASM_FILE_BY_GRAMMAR[grammar];
   if (file === undefined) return false;
+  const explicitPath = options.wasmPath !== undefined
+    ? (isAbsolute(options.wasmPath) ? options.wasmPath : resolve(options.wasmPath))
+    : undefined;
+  const loaded = loadedGrammars.get(grammar);
+  if (loaded !== undefined) {
+    if (explicitPath !== undefined) {
+      if (loaded.wasmPath === explicitPath) return true;
+      // Caller asked for a specific (different) build: fall through and load
+      // it; a parser built from another worktree's candidate must never
+      // silently serve this request.
+    } else if (options.rootHint !== undefined && options.rootHint !== "") {
+      // Prefer a grammar that actually exists under the hinted root; if that
+      // resolves to a different build than the loaded one, reload from it.
+      // When the hinted root carries no grammar, the package-installed
+      // fallback (module-root candidate, same bytes per install) is used —
+      // worktree isolation then rests on the per-scope parse cache below,
+      // not on grammar bytes. Recorded limitation: grammar *builds* are
+      // per-install artifacts, not per-worktree state.
+      const resolvedHint = resolve(options.rootHint);
+      const hinted = wasmCandidates(grammar, { rootHint: options.rootHint })
+        .filter((c) => c.startsWith(resolvedHint));
+      const preferred = hinted.find((c) => existsSync(c));
+      if (preferred === undefined || preferred === loaded.wasmPath) return true;
+    } else {
+      return true;
+    }
+  }
   if (!(await ensureParserModule()) || parserModule === null) return false;
   for (const candidate of wasmCandidates(grammar, options)) {
     if (failedPaths.has(candidate)) continue;
@@ -289,14 +364,31 @@ export async function ensureWasmGrammar(grammar: string, options: WasmEnsureOpti
       failedPaths.add(candidate);
       continue;
     }
+    const loadStarted = Date.now();
     try {
       const language = await parserModule.Language.load(new Uint8Array(bytes));
       const parser = new parserModule.Parser();
       parser.setLanguage(language);
+      const loadMs = Date.now() - loadStarted;
+      grammarLoadMsByGrammar.set(grammar, (grammarLoadMsByGrammar.get(grammar) ?? 0) + loadMs);
+      grammarLoadMsTotal += loadMs;
+      const previous = loadedGrammars.get(grammar);
+      if (previous !== undefined && previous.wasmPath !== candidate) {
+        try { previous.parser.delete?.(); } catch { /* already gone */ }
+      }
       loadedGrammars.set(grammar, { parser, wasmPath: candidate });
       return true;
     } catch {
       failedPaths.add(candidate);
+    }
+  }
+  // An explicit candidate that cannot load must not leave a parser built
+  // from a different path serving later extractions for this grammar.
+  if (explicitPath !== undefined) {
+    const current = loadedGrammars.get(grammar);
+    if (current !== undefined && current.wasmPath !== explicitPath) {
+      try { current.parser.delete?.(); } catch { /* already gone */ }
+      loadedGrammars.delete(grammar);
     }
   }
   return false;
@@ -1539,6 +1631,12 @@ export function extractWasmSyntaxFacts(
   if (cache === undefined) {
     cache = new Map();
     scopeCaches.set(scope, cache);
+    while (scopeCaches.size > MAX_WASM_CACHE_SCOPES) {
+      const oldest = scopeCaches.keys().next().value as string;
+      if (oldest === scope) break;
+      scopeCaches.delete(oldest);
+      scopeStatsMap.delete(oldest);
+    }
   }
   const key = `${grammar}${createHash("sha256").update(source).digest("hex")}${WASM_EXTRACTOR_VERSION}${String(maxFacts)}`;
   const hit = cache.get(key);

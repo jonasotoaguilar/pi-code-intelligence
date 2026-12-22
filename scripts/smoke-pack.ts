@@ -15,6 +15,8 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { ensureWasmGrammar, extractWasmSyntaxFacts } from "../lib/code-intelligence/wasm-syntax.ts";
+
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const COMMAND_NAME = "code-intelligence";
 const DOCTOR_ARGUMENT = "doctor";
@@ -95,6 +97,70 @@ export function comparePackedFiles(expected: readonly string[], packed: readonly
     const forbidden = FORBIDDEN_PREFIXES.find((prefix) => file.startsWith(prefix));
     if (forbidden !== undefined) {
       problems.push(`forbidden path in tarball: ${file} (matches ${forbidden})`);
+    }
+  }
+  return problems;
+}
+
+/** Grammars shipped as packed assets (`assets/grammars/tree-sitter-<g>.wasm`, via the `files` allowlist). */
+export const ASSET_WASM_GRAMMARS: readonly string[] = Object.freeze([
+  "arkts", "cfml", "cfquery", "cfscript", "cobol", "erlang", "luau", "nix", "pascal", "r", "terraform", "vbnet",
+]);
+
+/** Grammars supplied only by the installed `tree-sitter-wasms` dependency (never packed as assets). */
+export const DEP_ONLY_WASM_GRAMMARS: readonly string[] = Object.freeze([
+  "dart", "kotlin", "objc", "scala", "solidity", "swift",
+]);
+
+/**
+ * Pure packed-WASM expectation check: every asset grammar must be in the
+ * packed file list and every dep-only grammar file must be present in the
+ * installed `tree-sitter-wasms` output. `installedDepFiles` holds basenames.
+ */
+export function packedWasmProblems(packed: readonly string[], installedDepFiles: ReadonlySet<string>): string[] {
+  const problems: string[] = [];
+  const packedSet = new Set(packed);
+  for (const grammar of ASSET_WASM_GRAMMARS) {
+    const file = `assets/grammars/tree-sitter-${grammar}.wasm`;
+    if (!packedSet.has(file)) {
+      problems.push(`packed WASM grammar missing from tarball: ${file} (${grammar})`);
+    }
+  }
+  for (const grammar of DEP_ONLY_WASM_GRAMMARS) {
+    const file = `tree-sitter-${grammar}.wasm`;
+    if (!installedDepFiles.has(file)) {
+      problems.push(`dependency WASM grammar missing from installed tree-sitter-wasms: node_modules/tree-sitter-wasms/out/${file} (${grammar})`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * End-to-end packed-install WASM proof: load+parse one asset grammar
+ * (arkts) and one dep-only grammar (swift) from `packageRoot` and require
+ * real declarations. Returns clear problems; never throws for missing files.
+ */
+export async function verifyPackedWasmGrammars(packageRoot: string): Promise<string[]> {
+  const problems: string[] = [];
+  const depOutDir = join(packageRoot, "node_modules", "tree-sitter-wasms", "out");
+  for (const grammar of DEP_ONLY_WASM_GRAMMARS) {
+    if (!existsSync(join(depOutDir, `tree-sitter-${grammar}.wasm`))) {
+      problems.push(`dependency WASM grammar missing from installed tree-sitter-wasms: node_modules/tree-sitter-wasms/out/tree-sitter-${grammar}.wasm (${grammar})`);
+    }
+  }
+  const probes: readonly { grammar: string; source: string; wantDecl: string }[] = [
+    { grammar: "arkts", source: `export class Greeter { greet(): string { return helper() } }\n`, wantDecl: "Greeter" },
+    { grammar: "swift", source: `import Foundation\nclass Greeter { func greet() { helper() } }\n`, wantDecl: "Greeter" },
+  ];
+  for (const probe of probes) {
+    const loaded = await ensureWasmGrammar(probe.grammar, { rootHint: packageRoot }).catch(() => false);
+    if (!loaded) {
+      problems.push(`packed WASM grammar failed to load: ${probe.grammar}`);
+      continue;
+    }
+    const facts = extractWasmSyntaxFacts(probe.grammar, probe.source, { cacheScope: packageRoot });
+    if (facts === null || !facts.declarations.some((d) => d.name === probe.wantDecl)) {
+      problems.push(`packed WASM grammar ${probe.grammar} loaded but did not parse declaration ${probe.wantDecl}`);
     }
   }
   return problems;
@@ -245,7 +311,17 @@ async function main(): Promise<number> {
     }
   }
 
+  const depOutDir = join(PACKAGE_ROOT, "node_modules", "tree-sitter-wasms", "out");
+  const installedDepFiles = new Set<string>();
+  try {
+    for (const entry of readdirSync(depOutDir)) installedDepFiles.add(entry);
+  } catch { /* verifyPackedWasmGrammars reports each missing dep file */ }
+  problems.push(...packedWasmProblems(packed, installedDepFiles));
+  const wasmProblems = await verifyPackedWasmGrammars(PACKAGE_ROOT);
+  problems.push(...wasmProblems);
+
   console.log(`pack: ${packed.length} files, allowlist ${expected.length} files, ${problems.length} problems`);
+  console.log(`wasm smoke: ${wasmProblems.length === 0 ? "asset (arkts) + dep (swift) grammars load and parse" : `${String(wasmProblems.length)} problem(s)`}`);
   if (problems.length > 0) {
     for (const problem of problems) {
       console.error(`  ${problem}`);
