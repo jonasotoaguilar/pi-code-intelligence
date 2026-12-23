@@ -1259,6 +1259,136 @@ describe("createCodeIntelligenceProvider: worktree/branch isolation (T22)", () =
     }
   });
 
+  test("T2: manager notePathChanged makes the next search see new bytes without synchronize (no stale definition)", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      const before = await provider.search(ctx, { term: "stringify" });
+      assert.equal(before.status, "ok", JSON.stringify(before));
+
+      const edited = DISPLAY.replace("stringify", "renamedThing");
+      tree.write("src/display.ts", edited);
+      assert.equal(manager.notePathChanged(tree.root, "src/display.ts"), true);
+      // No synchronize and no waiting for the debounce: the pending manager
+      // change alone must miss the provider warm cache.
+      const after = await provider.search(ctx, { term: "renamedThing" });
+      assert.equal(after.status, "ok", JSON.stringify(after));
+      const items = (valued(after).value as { items: readonly Record<string, unknown>[] }).items;
+      const decl = items.find((i) => i["name"] === "renamedThing" && i["symbolKind"] === "function");
+      assert.ok(decl, JSON.stringify(items));
+      const refs = decl["refs"] as readonly Record<string, unknown>[];
+      assert.equal(refs[0]?.["contentHash"], sha256Hex(edited), "second search serves the new bytes, never the stale hash");
+      const gone = await provider.search(ctx, { term: "stringify" });
+      const goneItems = "value" in gone ? (valued(gone).value as { items: readonly Record<string, unknown>[] }).items : [];
+      assert.ok(
+        !goneItems.some((i) => i["name"] === "stringify" && i["symbolKind"] === "function" && String(i["id"]).includes("display")),
+        `stale stringify definition from src/display.ts must not be served: ${JSON.stringify(goneItems)}`,
+      );
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("T2/T3: on-disk branch switch (same ctx, .git/HEAD ref change) invalidates a manager-backed entry", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", "ref: refs/heads/main\n");
+    tree.write(".git/refs/heads/main", `${"a".repeat(40)}\n`);
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      tree.write("src/display.ts", "export function gammaBranch() { return 1 }\n");
+      tree.write(".git/refs/heads/feature", `${"b".repeat(40)}\n`);
+      tree.write(".git/HEAD", "ref: refs/heads/feature\n");
+      const after = await provider.search(ctx, { term: "gammaBranch" });
+      assert.equal(after.status, "ok", JSON.stringify(after));
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("blocker 3: real branch switch with UPDATED host ctx scans and serves the new branch (no held reuse on key miss)", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", "ref: refs/heads/main\n");
+    tree.write(".git/refs/heads/main", `${"a".repeat(40)}\n`);
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctxMain = contextFor(tree.root, { workspace: workspaceFor(tree.root, { head: "aaaa1111", branch: "main" }) });
+      assert.equal((await provider.search(ctxMain, { term: "stringify" })).status, "ok");
+      // Real switch: on-disk HEAD/content change AND updated host ctx tokens.
+      const switched = `export function deltaSwitched() { return 1 }\n`;
+      tree.write("src/display.ts", switched);
+      tree.write(".git/refs/heads/feature", `${"b".repeat(40)}\n`);
+      tree.write(".git/HEAD", "ref: refs/heads/feature\n");
+      const ctxFeature = contextFor(tree.root, { workspace: workspaceFor(tree.root, { head: "bbbb2222", branch: "feature" }) });
+      const found = await provider.search(ctxFeature, { term: "deltaSwitched" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+      const decl = items.find((i) => i["name"] === "deltaSwitched" && i["symbolKind"] === "function");
+      assert.ok(decl, JSON.stringify(items));
+      const refs = decl["refs"] as readonly Record<string, unknown>[];
+      assert.equal(refs[0]?.["contentHash"], sha256Hex(switched), "new-branch search serves exact new content");
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("blocker 4: cold provider sharing a manager after the primed root was removed answers missing-index", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const primed = createCodeIntelligenceProvider({ indexManager: manager });
+    const cold = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await primed.search(ctx, { term: "stringify" })).status, "ok");
+      tree.cleanup();
+      const gone = await cold.search(ctx, { term: "stringify" });
+      assert.equal(gone.status, "backend-failure", JSON.stringify(gone));
+      assert.ok(gone.status === "backend-failure" && gone.reason === "missing-index", JSON.stringify(gone));
+    } finally {
+      await primed.close().catch(() => undefined);
+      await cold.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      storeTree.cleanup();
+    }
+  });
+
+  test("T3: a removed workspace root answers missing-index, never a fabricated ok from cache", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      tree.cleanup();
+      const gone = await provider.search(ctx, { term: "stringify" });
+      assert.equal(gone.status, "backend-failure", JSON.stringify(gone));
+      assert.ok(gone.status === "backend-failure" && gone.reason === "missing-index", JSON.stringify(gone));
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      storeTree.cleanup();
+    }
+  });
+
   test("search: a natural-language segment term finds the camelCase declaration as inferred", async () => {
     const tree = fixture();
     tree.write("src/session.ts", `export function refreshSession(state: string): string { return state }\n`);
@@ -1276,6 +1406,193 @@ describe("createCodeIntelligenceProvider: worktree/branch isolation (T22)", () =
       assert.equal(exactItems.find((i) => i["name"] === "refreshSession")?.["confidence"], "verified");
     } finally {
       tree.cleanup(); await provider.close();
+    }
+  });
+});
+
+describe("createCodeIntelligenceProvider: T4 two providers over one store", () => {
+  test("after the other provider refreshes, this provider rebuilds instead of silently serving its stale cache", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const storePath = join(storeTree.root, "cie.db");
+    const manager1 = createCieIndexManager({ storePath, debounceMs: 10 });
+    const manager2 = createCieIndexManager({ storePath, debounceMs: 10 });
+    const provider1 = createCodeIntelligenceProvider({ indexManager: manager1 });
+    const provider2 = createCodeIntelligenceProvider({ indexManager: manager2 });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider1.search(ctx, { term: "stringify" })).status, "ok");
+      assert.equal((await provider2.search(ctx, { term: "stringify" })).status, "ok");
+
+      tree.write("src/display.ts", `${DISPLAY}export function stringifyV2(value: unknown): string { return String(value); }\n`);
+      assert.equal((await provider2.synchronize(ctx)).status, "ok");
+      assert.equal((await provider2.search(ctx, { term: "stringifyV2" })).status, "ok");
+
+      // provider1 never synchronized: the manager store revision moved under
+      // it, so its warm entry must miss and rebuild to the new snapshot.
+      const seen = await provider1.search(ctx, { term: "stringifyV2" });
+      assert.equal(seen.status, "ok", JSON.stringify(seen));
+    } finally {
+      await provider1.close().catch(() => undefined);
+      await provider2.close().catch(() => undefined);
+      await manager1.close().catch(() => undefined);
+      await manager2.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("alternating searches on two warm providers with unchanged files keep a stable store revision (no miss churn)", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const storePath = join(storeTree.root, "cie.db");
+    const manager1 = createCieIndexManager({ storePath, debounceMs: 10 });
+    const manager2 = createCieIndexManager({ storePath, debounceMs: 10 });
+    const provider1 = createCodeIntelligenceProvider({ indexManager: manager1 });
+    const provider2 = createCodeIntelligenceProvider({ indexManager: manager2 });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider1.search(ctx, { term: "stringify" })).status, "ok");
+      assert.equal((await provider2.search(ctx, { term: "stringify" })).status, "ok");
+      const revAfterWarm = manager1.status().workspaces[0]?.storeManifestRevision;
+      assert.ok(revAfterWarm !== null && revAfterWarm !== undefined);
+      for (let i = 0; i < 3; i += 1) {
+        assert.equal((await provider1.search(ctx, { term: "stringify" })).status, "ok");
+        assert.equal((await provider2.search(ctx, { term: "stringify" })).status, "ok");
+      }
+      assert.equal(manager1.status().workspaces[0]?.storeManifestRevision, revAfterWarm, "manager1 store revision must stay stable");
+      assert.equal(manager2.status().workspaces[0]?.storeManifestRevision, revAfterWarm, "manager2 store revision must stay stable");
+    } finally {
+      await provider1.close().catch(() => undefined);
+      await provider2.close().catch(() => undefined);
+      await manager1.close().catch(() => undefined);
+      await manager2.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("cache miss against an already-refreshed manager reuses its held snapshot (no second scan); synchronize still forces a refresh", async () => {
+    const tree = fixture();
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      tree.write("src/display.ts", `${DISPLAY}export function heldReuseFn(): number { return 7; }\n`);
+      assert.equal(manager.notePathChanged(tree.root, "src/display.ts"), true);
+      await manager.whenIdle(tree.root);
+      let refreshCalls = 0;
+      const original = manager.refreshWorkspace.bind(manager);
+      (manager as unknown as Record<string, unknown>)["refreshWorkspace"] = async (ws: unknown, opts?: unknown) => { refreshCalls += 1; return original(ws as never, opts as never); };
+      const seen = await provider.search(ctx, { term: "heldReuseFn" });
+      assert.equal(seen.status, "ok", JSON.stringify(seen));
+      assert.equal(refreshCalls, 0, "provider must reuse the manager held snapshot instead of a second refreshWorkspace scan");
+      refreshCalls = 0;
+      assert.equal((await provider.synchronize(ctx)).status, "ok");
+      assert.ok(refreshCalls >= 1, "synchronize must still force a fresh refreshWorkspace scan");
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("HEAD change during held-reuse build disables held reuse on retry and scans the new branch", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", "ref: refs/heads/main\n");
+    tree.write(".git/refs/heads/main", `${"a".repeat(40)}\n`);
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      // Manager refreshes and holds a pre-switch snapshot (heldReuseFn).
+      tree.write("src/display.ts", `${DISPLAY}export function heldReuseFn(): number { return 7; }\n`);
+      assert.equal(manager.notePathChanged(tree.root, "src/display.ts"), true);
+      await manager.whenIdle(tree.root);
+      let refreshCalls = 0;
+      const originalRefresh = manager.refreshWorkspace.bind(manager);
+      (manager as unknown as Record<string, unknown>)["refreshWorkspace"] = async (ws: unknown, opts?: unknown) => { refreshCalls += 1; return originalRefresh(ws as never, opts as never); };
+      // A branch switch lands while the held snapshot is being reused on
+      // attempt 1: new content + new HEAD appear, the held snapshot returned
+      // for that attempt is still the pre-switch one.
+      const switched = "export function gammaAfterSwitch() { return 1 }\n";
+      let switchedMidBuild = false;
+      const originalHeld = manager.heldWorkspaceSnapshot.bind(manager);
+      (manager as unknown as Record<string, unknown>)["heldWorkspaceSnapshot"] = (ws: unknown) => {
+        const held = originalHeld(ws as never);
+        if (!switchedMidBuild) {
+          switchedMidBuild = true;
+          tree.write("src/display.ts", switched);
+          tree.write(".git/refs/heads/main", `${"b".repeat(40)}\n`);
+        }
+        return held;
+      };
+      const found = await provider.search(ctx, { term: "gammaAfterSwitch" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+      const decl = items.find((i) => i["name"] === "gammaAfterSwitch" && i["symbolKind"] === "function");
+      assert.ok(decl, JSON.stringify(items));
+      const refs = decl["refs"] as readonly Record<string, unknown>[];
+      assert.equal(refs[0]?.["contentHash"], sha256Hex(switched), "retry must serve exact new-branch content, not the pre-switch held snapshot");
+      assert.ok(refreshCalls >= 1, "retry after a HEAD-token mismatch must force a manager refreshWorkspace scan, not reuse the held snapshot");
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("HEAD switch after the warm check but before the build token read does not reuse the pre-switch held snapshot", async () => {
+    const tree = fixture();
+    tree.write(".git/HEAD", "ref: refs/heads/main\n");
+    tree.write(".git/refs/heads/main", `${"a".repeat(40)}\n`);
+    const storeTree = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(storeTree.root, "cie.db"), debounceMs: 10 });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      // Manager refreshes and holds a pre-switch snapshot (heldReuseFn).
+      tree.write("src/display.ts", `${DISPLAY}export function heldReuseFn(): number { return 7; }\n`);
+      assert.equal(manager.notePathChanged(tree.root, "src/display.ts"), true);
+      await manager.whenIdle(tree.root);
+      let refreshCalls = 0;
+      const originalRefresh = manager.refreshWorkspace.bind(manager);
+      (manager as unknown as Record<string, unknown>)["refreshWorkspace"] = async (ws: unknown, opts?: unknown) => { refreshCalls += 1; return originalRefresh(ws as never, opts as never); };
+      // The switch lands after the provider's warm hit check read the old
+      // HEAD token (and during its manager-status gate, which runs before
+      // the build's beforeToken read): new content + new HEAD sha appear,
+      // while the manager still holds the pre-switch snapshot.
+      const switched = "export function gammaBeforeBuildSwitch() { return 1 }\n";
+      let switchedBeforeBuild = false;
+      const originalStatus = manager.status.bind(manager);
+      (manager as unknown as Record<string, unknown>)["status"] = (ws?: unknown) => {
+        if (!switchedBeforeBuild) {
+          switchedBeforeBuild = true;
+          tree.write("src/display.ts", switched);
+          tree.write(".git/refs/heads/main", `${"b".repeat(40)}\n`);
+        }
+        return originalStatus(ws as never);
+      };
+      const found = await provider.search(ctx, { term: "gammaBeforeBuildSwitch" });
+      assert.equal(found.status, "ok", JSON.stringify(found));
+      const items = (valued(found).value as { items: readonly Record<string, unknown>[] }).items;
+      const decl = items.find((i) => i["name"] === "gammaBeforeBuildSwitch" && i["symbolKind"] === "function");
+      assert.ok(decl, JSON.stringify(items));
+      const refs = decl["refs"] as readonly Record<string, unknown>[];
+      assert.equal(refs[0]?.["contentHash"], sha256Hex(switched), "must serve exact new-branch content, not the pre-switch held snapshot stamped with the new token");
+      assert.ok(refreshCalls >= 1, "a HEAD-token change before the build must force a manager refreshWorkspace scan, not held reuse");
+    } finally {
+      await provider.close().catch(() => undefined);
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      storeTree.cleanup();
     }
   });
 });

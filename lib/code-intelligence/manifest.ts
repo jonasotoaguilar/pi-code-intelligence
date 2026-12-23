@@ -506,6 +506,21 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
       const bad = validateEntries(entries);
       if (bad) return { status: "invalid", reason: bad.reason };
       const revision = withTx(() => {
+        // No-op dedupe: an identical entry set (same path -> contentHash/sizeBytes)
+        // keeps the stored revision and rewrites nothing, so a refresh of unchanged
+        // files never churns other sessions' warm caches. Only real content/path/
+        // size changes bump. (mtimeMs is deliberately not part of identity.)
+        const existing = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
+        if (existing !== undefined) {
+          const stored = db.prepare("SELECT path, content_hash, size_bytes FROM manifest_entries WHERE workspace_key = ?").all(workspaceKey) as Record<string, unknown>[];
+          const byPath = new Map<string, { contentHash: string; sizeBytes: number | null }>();
+          for (const r of stored) byPath.set(String(r.path), { contentHash: String(r.content_hash), sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes) });
+          const identical = byPath.size === entries.length && entries.every((e) => {
+            const prev = byPath.get(e.path);
+            return prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === (e.sizeBytes ?? null);
+          });
+          if (identical) return Number(existing.revision);
+        }
         const rev = bump(workspaceKey, ensureManifest(workspaceKey));
         db.prepare("DELETE FROM manifest_entries WHERE workspace_key = ?").run(workspaceKey);
         const ins = db.prepare("INSERT INTO manifest_entries (workspace_key, path, content_hash, size_bytes, mtime_ms) VALUES (?, ?, ?, ?, ?)");

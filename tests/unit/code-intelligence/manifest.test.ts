@@ -265,6 +265,33 @@ test("manifest scan helper builds entries from a map/array of bytes and replaces
   assert.equal(manifestEntriesFromBytes(new Map([["../evil.ts", text("x")]])).status, "invalid");
 });
 
+test("identical replaceManifest is a no-op: same path→hash/size keeps the stored revision; only content/path/size changes bump it", (t) => {
+  const dir = tempDir(t);
+  const store = openStore(t, dir);
+  const entries = [
+    { path: "src/a.ts", contentHash: HASH_A, sizeBytes: 5 },
+    { path: "src/b.ts", contentHash: HASH_B, sizeBytes: 4 },
+  ];
+  const first = store.replaceManifest("wt-1", entries);
+  assert.equal(first.status, "stored");
+  const rev = first.status === "stored" ? first.revision : -1;
+  // Identical set (even reordered) must not bump or rewrite.
+  const again = store.replaceManifest("wt-1", [...entries].reverse());
+  assert.equal(again.status, "stored");
+  assert.equal(again.status === "stored" ? again.revision : -1, rev, "identical replace must keep revision");
+  const m = store.readManifest("wt-1");
+  assert.equal(m.status, "found");
+  if (m.status === "found") assert.equal(m.manifest.revision, rev);
+  // Size-only change bumps.
+  const resized = store.replaceManifest("wt-1", [{ ...entries[0]!, sizeBytes: 6 }, entries[1]!]);
+  assert.equal(resized.status, "stored");
+  assert.ok(resized.status === "stored" && resized.revision > rev, "size change must bump revision");
+  // Hash change bumps.
+  const rev2 = resized.status === "stored" ? resized.revision : -1;
+  const hashed = store.replaceManifest("wt-1", [{ path: "src/a.ts", contentHash: HASH_B, sizeBytes: 6 }, entries[1]!]);
+  assert.ok(hashed.status === "stored" && hashed.revision > rev2, "hash change must bump revision");
+});
+
 test("freshness verifies current bytes: fresh, changed, missing, directory, symlink escape and size cap", async (t) => {
   const dir = tempDir(t);
   const root = join(dir, "wt");

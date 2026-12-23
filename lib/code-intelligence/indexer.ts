@@ -53,10 +53,10 @@
  * backend/grammar set changes.
  */
 
-import { existsSync, readdirSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { DenialReason } from "../../contracts/evidence.ts";
 import type { AuthorizedScope, WorkspaceIdentity } from "../../contracts/workspace.ts";
@@ -207,6 +207,18 @@ export type CieGetSnapshotOutcome =
   | { readonly status: "not-found"; readonly detail: string }
   | { readonly status: "unavailable"; readonly reason: string; readonly detail?: string };
 
+/** Cheap view of a manager-held fresh snapshot: no scan, no disk-byte verification. */
+export interface CieHeldWorkspaceSnapshot {
+  readonly workspaceKey: string;
+  readonly root: string;
+  readonly snapshot: WorkspaceSnapshot;
+  readonly queryWorkspace: CieQueryWorkspace;
+  readonly manifestRevision: number;
+  readonly limits: readonly string[];
+  readonly unresolved: readonly string[];
+  readonly freshness: "fresh";
+}
+
 export interface CieWorkspaceStatus {
   readonly workspaceKey: string;
   readonly root: string;
@@ -214,6 +226,13 @@ export interface CieWorkspaceStatus {
   readonly staleReasons: readonly string[];
   /** Manifest revision last committed by this manager; null before first refresh. */
   readonly manifestRevision: number | null;
+  /**
+   * Revision currently committed in the shared store for this workspace, as
+   * read from this manager's open store connection (another session/process
+   * may have moved it). Null when the store is not open or holds no manifest
+   * for the workspace. Cheap freshness signal: no file bytes are read.
+   */
+  readonly storeManifestRevision: number | null;
   readonly files: number;
   readonly pending: boolean;
   readonly refreshing: boolean;
@@ -450,6 +469,15 @@ export class CieIndexManager {
         freshness: s.freshness,
         staleReasons: [...s.staleReasons],
         manifestRevision: s.manifestRevision,
+        storeManifestRevision: (() => {
+          if (this.#store === null) return null;
+          try {
+            const manifest = this.#store.readManifest(s.handle.workspaceKey);
+            return manifest.status === "found" ? manifest.manifest.revision : null;
+          } catch {
+            return null;
+          }
+        })(),
         files: s.snapshot?.stats.files ?? 0,
         pending: s.dirtyPaths.size > 0 || s.debounceTimer !== null || s.pendingRerun,
         refreshing: s.inFlight !== null,
@@ -597,6 +625,13 @@ export class CieIndexManager {
     const state = this.#resolve(workspace);
     if (state === null) return { status: "not-found", detail: `unknown CIE workspace: ${String(workspace)}` };
     if (this.#closed) return { status: "unavailable", reason: "closed", snapshot: state.snapshot };
+    if (state.debounceTimer !== null) {
+      // A refresh that starts/runs now supersedes any pending debounced
+      // refresh for this workspace: clear it so the same change is not
+      // scanned twice (once here, once when the timer fires).
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
     if (state.inFlight !== null) {
       state.pendingRerun = true;
       return state.inFlight;
@@ -717,6 +752,39 @@ export class CieIndexManager {
     };
   }
 
+  /**
+   * Cheap held-snapshot reuse: returns the manager's current snapshot only
+   * when it exists, is labelled fresh, nothing is pending/refreshing, and
+   * its manifest revision still matches the store's current revision. No
+   * scan and no per-file disk verification (that is `getWorkspaceSnapshot`);
+   * null in every other case so callers fall back to `refreshWorkspace`.
+   */
+  heldWorkspaceSnapshot(workspace: CieWorkspaceHandle | string): CieHeldWorkspaceSnapshot | null {
+    if (this.#closed) return null;
+    const state = this.#resolve(workspace);
+    if (state === null) return null;
+    if (state.snapshot === null || state.queryWorkspace === null || state.manifestRevision === null) return null;
+    if (state.freshness !== "fresh") return null;
+    if (state.inFlight !== null || state.pendingRerun || state.debounceTimer !== null || state.dirtyPaths.size > 0) return null;
+    if (this.#store === null) return null;
+    try {
+      const manifest = this.#store.readManifest(state.handle.workspaceKey);
+      if (manifest.status !== "found" || manifest.manifest.revision !== state.manifestRevision) return null;
+    } catch {
+      return null;
+    }
+    return {
+      workspaceKey: state.handle.workspaceKey,
+      root: state.snapshot.root,
+      snapshot: state.snapshot,
+      queryWorkspace: state.queryWorkspace,
+      manifestRevision: state.manifestRevision,
+      limits: [...state.limits],
+      unresolved: [...state.unresolved],
+      freshness: "fresh",
+    };
+  }
+
   /** Idempotent shutdown: own timers/watchers cancelled, own store closed. */
   async close(): Promise<void> {
     if (this.#closed) return;
@@ -814,9 +882,29 @@ export class CieIndexManager {
   #ensureWatching(state: WorkspaceState): void {
     if (this.#closed || state.watcher !== null) return;
     const root = state.snapshot?.root ?? state.handle.root;
+    // The manager's own store (and SQLite sidecars) must never trigger a
+    // refresh, even when the store path lives inside the watched root:
+    // compare the resolved store path relative to the watched root.
+    const ownStorePaths = new Set<string>();
+    if (this.#storePath !== ":memory:") {
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        const candidate = resolve(`${this.#storePath}${suffix}`);
+        ownStorePaths.add(candidate);
+        try { ownStorePaths.add(realpathSync(candidate)); } catch { /* sidecar may not exist yet */ }
+        const relToRoot = relative(resolve(root), candidate);
+        if (relToRoot !== "" && relToRoot !== ".." && !relToRoot.startsWith(`..${sep}`) && !isAbsolute(relToRoot)) {
+          ownStorePaths.add(candidate);
+        }
+      }
+    }
     const onEvent = (_event: string, filename: string | Buffer | null): void => {
       if (this.#closed) return;
       if (filename !== null && filename.length > 0) {
+        const rawName = String(filename);
+        const absolute = isAbsolute(rawName) ? resolve(rawName) : resolve(root, rawName);
+        if (ownStorePaths.has(absolute)) return;
+        try { if (ownStorePaths.has(realpathSync(absolute))) return; } catch { /* gone or unresolvable: fall through */ }
+        // Also match by store-relative form when the root spelling differs.
         const rel = String(filename).split(sep).join("/");
         const segments = rel.split("/");
         if (segments.some((segment) => segment.startsWith("."))) return;

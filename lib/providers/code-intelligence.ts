@@ -57,7 +57,7 @@
  * only clears this provider's own caches.
  */
 
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type {
   Evidence,
@@ -146,8 +146,11 @@ export interface CodeIntelligenceProviderOptions {
    * manifest/fact store — unchanged blobs are reused across worktrees and
    * sessions instead of being re-parsed, and `synchronize` becomes a
    * manifest refresh. Wins over `snapshotLoader`. The provider still owns
-   * its in-memory entry cache exactly as before (hits until `synchronize`),
-   * and per-ref byte verification is unchanged.
+   * its in-memory entry cache, but a warm hit is gated on the manager: a
+   * pending/refreshing/stale workspace or a moved store manifest revision
+   * misses the entry and rebuilds from the manager's current snapshot
+   * (in addition to the on-disk HEAD-token gate), and per-ref byte
+   * verification is unchanged.
    */
   readonly indexManager?: CieIndexManager;
   /** Also close the injected index manager on provider `close()` (default false: the manager outlives the provider). */
@@ -182,6 +185,8 @@ interface CachedWorkspace {
   readonly multilangGaps: readonly string[];
   /** On-disk git HEAD token captured at build; a change forces a rebuild even when ctx identity is stale. */
   readonly diskHeadToken?: string;
+  /** Store manifest revision this entry was built from (manager-backed builds only); a moved store revision forces a rebuild. */
+  readonly managerRevision?: number;
 }
 
 interface SearchCandidate {
@@ -504,7 +509,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
   }
 
-  async function loadEntryViaManager(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
+  async function loadEntryViaManager(ctx: RequestContext, forceRefresh = false, allowHeldReuse = false): Promise<EnsureResult | CachedWorkspace> {
     const manager = indexManager as CieIndexManager;
     const key = workspaceKey(ctx);
     let handle = managerHandles.get(key);
@@ -531,6 +536,23 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       handle = opened.workspace;
       managerHandles.set(key, handle);
     }
+    if (!forceRefresh && allowHeldReuse) {
+      // Cheap held reuse: when this same manager already refreshed and holds
+      // a fresh snapshot matching the store revision, reuse it instead of a
+      // second full `refreshWorkspace` scan. `synchronize` (force) never
+      // takes this path; a missing/stale/pending held state falls through.
+      const held = typeof manager.heldWorkspaceSnapshot === "function" ? manager.heldWorkspaceSnapshot(handle) : null;
+      if (held !== null) {
+        return {
+          snapshot: held.snapshot,
+          ws: held.queryWorkspace,
+          hashByPath: new Map(held.snapshot.entries.map((e) => [e.path, e.contentHash])),
+          multilangFacts: EMPTY_MULTILANG_FACTS,
+          multilangGaps: [],
+          managerRevision: held.manifestRevision,
+        };
+      }
+    }
     const refreshed = await manager.refreshWorkspace(handle, { signal: ctx.signal, deadlineMs: ctx.deadlineMs });
     switch (refreshed.status) {
       case "refreshed":
@@ -540,6 +562,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           hashByPath: new Map(refreshed.snapshot.entries.map((e) => [e.path, e.contentHash])),
           multilangFacts: EMPTY_MULTILANG_FACTS,
           multilangGaps: [],
+          managerRevision: refreshed.manifestRevision,
         };
       case "denied":
         return { kind: "denied", reason: refreshed.reason, detail: refreshed.detail };
@@ -562,12 +585,12 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
   }
 
-  async function loadEntry(ctx: RequestContext): Promise<EnsureResult | CachedWorkspace> {
+  async function loadEntry(ctx: RequestContext, forceRefresh = false, allowHeldReuse = false): Promise<EnsureResult | CachedWorkspace> {
     const pre = precheck(ctx);
     if (pre !== null) return pre;
     if (indexManager !== undefined) {
       try {
-        return await loadEntryViaManager(ctx);
+        return await loadEntryViaManager(ctx, forceRefresh, allowHeldReuse);
       } catch (error) {
         return {
           kind: "backend-failure",
@@ -720,15 +743,58 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     const pre = precheck(ctx);
     if (pre !== null) return pre;
     const key = cacheKey(ctx);
+    // Held reuse is allowed ONLY when an existing cached entry for THIS
+    // exact cache key was hit, passed the HEAD-token check below, the
+    // miss was manager-driven (pending/refreshing/stale/moved revision),
+    // and that hit's recorded disk HEAD token still equals the token read
+    // at the build attempt (checked in the loop below). Never on a cold
+    // provider, a key change (branch/head ctx change), a HEAD-token/root
+    // miss, or `synchronize`/force: the manager's held snapshot may
+    // predate an on-disk branch switch or removal it never saw, so those
+    // paths must scan via `refreshWorkspace`.
+    let allowHeldReuse = false;
+    let heldHitToken: string | undefined;
     if (!forceRefresh) {
       const hit = cache.get(key);
       if (hit !== undefined) {
         // Freshness gate: a changed on-disk HEAD (branch switch/commit in
         // this checkout) invalidates the hit even if ctx tokens are stale.
-        // No readable `.git` (temp/plain trees) keeps the plain cache hit.
+        // No readable `.git` (temp/plain trees) keeps the plain cache hit —
+        // unless the root itself is gone, which must miss so the rebuild
+        // answers the honest missing-index outcome instead of cache.
         const diskToken = await readDiskHeadToken(ctx.workspace.root).catch(() => "");
-        if (diskToken === "" || hit.diskHeadToken === diskToken) {
-          return { kind: "ready", entry: hit };
+        const tokenOk = diskToken === ""
+          ? await access(ctx.workspace.root).then(() => true, () => false)
+          : hit.diskHeadToken === diskToken;
+        if (tokenOk) {
+          if (indexManager === undefined) {
+            return { kind: "ready", entry: hit };
+          }
+          // Manager-backed gate: a manager-side refresh/change (watcher,
+          // mutation note, poll, or another session committing to the shared
+          // store) moves the store manifest revision, or leaves the
+          // workspace pending/refreshing/stale. Any of those misses the warm
+          // entry so the rebuild below serves the manager's current snapshot
+          // instead of this cached one. The HEAD-token gate above still
+          // applies first, and `synchronize` (forceRefresh) is unchanged.
+          const handle = managerHandles.get(workspaceKey(ctx));
+          const wsStatus = handle !== undefined
+            ? indexManager.status(handle).workspaces[0]
+            : undefined;
+          if (wsStatus === undefined) {
+            return { kind: "ready", entry: hit };
+          }
+          const storeRevision = wsStatus.storeManifestRevision ?? wsStatus.manifestRevision;
+          const managerMoved =
+            wsStatus.pending ||
+            wsStatus.refreshing ||
+            wsStatus.freshness === "stale" ||
+            (hit.managerRevision !== undefined && storeRevision !== null && storeRevision !== hit.managerRevision);
+          if (!managerMoved) {
+            return { kind: "ready", entry: hit };
+          }
+          allowHeldReuse = true;
+          heldHitToken = hit.diskHeadToken ?? "";
         }
       }
     }
@@ -742,7 +808,16 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     // No readable `.git` (empty token) keeps the plain single-build path.
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const beforeToken = await readDiskHeadToken(ctx.workspace.root).catch(() => "");
-      const loaded = await loadEntry(ctx);
+      // Held reuse is attempt-1 only, and only when the matched hit's
+      // recorded disk HEAD token still equals the token read at this build
+      // attempt: a switch landing after the warm check but before this read
+      // makes the tokens differ, so the pre-switch held snapshot must not
+      // be re-stamped with the new token — fall through to a scan. After
+      // any HEAD-token mismatch below, a retry likewise forces a
+      // `refreshWorkspace` scan instead of reusing that held snapshot.
+      const reuseHeld =
+        attempt === 1 && allowHeldReuse && heldHitToken !== undefined && heldHitToken === beforeToken;
+      const loaded = await loadEntry(ctx, forceRefresh, reuseHeld);
       if ("kind" in loaded) return loaded as EnsureResult;
       const enriched = await attachMultilang(ctx, loaded);
       if ("kind" in enriched) return enriched;

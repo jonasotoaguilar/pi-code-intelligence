@@ -171,6 +171,36 @@ describe("CieIndexManager: lazy start, persistence, store path", () => {
       tree.cleanup();
     }
   });
+
+  test("canonical hidden-store tail: refused with unrelated entries and no pi-code-intelligence, allowed when that entry also exists", async () => {
+    // Refused: `.private-data` holds unrelated entries but no `pi-code-intelligence`.
+    const refusedTree = makeTempTree("pi-cie-indexer-hidden-refused-");
+    try {
+      mkdirSync(join(refusedTree.root, ".private-data"), { recursive: true });
+      writeFileSync(join(refusedTree.root, ".private-data", "unrelated.txt"), "not cie\n");
+      const refusedPath = join(refusedTree.root, ".private-data", "pi-code-intelligence", "cie-index.db");
+      const refused = createCieIndexManager({ storePath: refusedPath });
+      assert.equal((await refused.start()).status, "unavailable");
+      assert.equal(existsSync(join(refusedTree.root, ".private-data", "pi-code-intelligence")), false, "refused hidden store must never be created");
+      await refused.close();
+    } finally {
+      refusedTree.cleanup();
+    }
+    // Allowed (reopening the CIE-created layout): `.private-data` holds BOTH
+    // `pi-code-intelligence` and unrelated entries.
+    const allowedTree = makeTempTree("pi-cie-indexer-hidden-allowed-");
+    try {
+      mkdirSync(join(allowedTree.root, ".private-data", "pi-code-intelligence"), { recursive: true });
+      writeFileSync(join(allowedTree.root, ".private-data", "unrelated.txt"), "not cie\n");
+      const allowedPath = join(allowedTree.root, ".private-data", "pi-code-intelligence", "cie-index.db");
+      const allowed = createCieIndexManager({ storePath: allowedPath });
+      assert.equal((await allowed.start()).status, "ready");
+      assert.equal(existsSync(allowedPath), true, "canonical hidden store opens alongside unrelated entries");
+      await allowed.close();
+    } finally {
+      allowedTree.cleanup();
+    }
+  });
 });
 
 describe("CieIndexManager: content-addressed sharing across worktrees", () => {
@@ -511,6 +541,118 @@ describe("CieIndexManager: background scheduling (manual note + watcher)", () =>
     }
   });
 
+  test("implicit start via first refresh watches only the refreshed workspace; explicit start() watches all prior registrations", async () => {
+    const { tree, storePath, manager } = await fixture({ watch: true });
+    const second = makeTempTree("pi-cie-indexer-watch-second-");
+    const third = makeTempTree("pi-cie-indexer-watch-third-");
+    const storeDir = join(storePath, "..");
+    try {
+      for (const t of [second, third]) {
+        t.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+        t.write("src/a.ts", A_V1);
+      }
+      const watchingOf = (handle: CieWorkspaceHandle) => manager.status(handle).workspaces[0]?.watching;
+      const ws1 = await openOk(manager, { root: tree.root, workspaceKey: "wt-watch-first" });
+      const ws2 = await openOk(manager, { root: second.root, workspaceKey: "wt-watch-second" });
+      assert.equal(manager.status().started, false);
+      assert.equal(watchingOf(ws1), false, "nothing watches before start/refresh");
+      assert.equal(watchingOf(ws2), false);
+      // No explicit start(): the first refresh implicitly starts the manager
+      // but watches only the workspace it refreshed.
+      await refreshOk(manager, ws1);
+      assert.equal(manager.status().started, true, "first refresh implicitly starts the manager");
+      assert.equal(watchingOf(ws1), true, "refreshed workspace is watched");
+      assert.equal(watchingOf(ws2), false, "previously registered other workspace stays unwatched until its own refresh/watch/start");
+      // A workspace registered after that implicit start is watched on registration.
+      const ws3 = await openOk(manager, { root: third.root, workspaceKey: "wt-watch-third" });
+      assert.equal(watchingOf(ws3), true, "new registration after start is watched immediately");
+      // An explicit start() watches every prior registration.
+      assert.equal((await manager.start()).status, "ready");
+      assert.equal(watchingOf(ws2), true, "explicit start() watches all prior registrations");
+    } finally {
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      second.cleanup();
+      third.cleanup();
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("heldWorkspaceSnapshot reuses a fresh held snapshot cheaply and refuses while pending", async () => {
+    const { tree, storePath, manager } = await fixture();
+    const storeDir = join(storePath, "..");
+    try {
+      const ws = await openOk(manager, { root: tree.root, workspaceKey: "wt-held" });
+      const heldFn = (manager as unknown as Record<string, unknown>)["heldWorkspaceSnapshot"];
+      assert.equal(typeof heldFn, "function", "manager must expose a cheap held-snapshot accessor");
+      const held = () => (manager as unknown as { heldWorkspaceSnapshot: (w: unknown) => unknown }).heldWorkspaceSnapshot(ws) as Record<string, unknown> | null;
+      assert.equal(held(), null, "no held snapshot before first refresh");
+      const refreshed = await refreshOk(manager, ws);
+      const after = held();
+      assert.ok(after !== null, "fresh held snapshot available after refresh");
+      assert.equal(after["manifestRevision"], refreshed.manifestRevision);
+      assert.equal(after["freshness"], "fresh");
+      assert.ok(after["snapshot"] !== undefined && after["queryWorkspace"] !== undefined);
+      manager.notePathChanged(ws, "src/a.ts");
+      assert.equal(held(), null, "pending change must refuse the held snapshot");
+      await manager.whenIdle(ws);
+      assert.ok(held() !== null, "held snapshot available again after the debounced refresh");
+    } finally {
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("an explicit refresh cancels a pending debounce so no second debounced scan runs", async () => {
+    const { tree, storePath, manager } = await fixture();
+    const storeDir = join(storePath, "..");
+    try {
+      const ws = await openOk(manager, { root: tree.root, workspaceKey: "wt-debounce-cancel" });
+      await refreshOk(manager, ws);
+      let refreshCalls = 0;
+      const original = manager.refreshWorkspace.bind(manager);
+      (manager as unknown as Record<string, unknown>)["refreshWorkspace"] = async (ws: unknown, opts?: unknown) => { refreshCalls += 1; return original(ws as never, opts as never); };
+      tree.write("src/a.ts", A_V2);
+      assert.equal(manager.notePathChanged(ws, "src/a.ts"), true);
+      const explicit = await original(ws);
+      assert.equal(explicit.status, "refreshed");
+      refreshCalls = 0;
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(refreshCalls, 0, "the pending debounce must have been cancelled by the explicit refresh");
+      const got = await manager.getWorkspaceSnapshot(ws);
+      assert.ok(got.status === "fresh" && got.snapshot.files.get("src/a.ts") === A_V2);
+    } finally {
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("watcher ignores its own in-checkout store DB and sidecars: no self-triggered refresh loop", async () => {
+    const tree = makeTempTree("pi-cie-indexer-watchstore-");
+    tree.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    tree.write("src/a.ts", A_V1);
+    const storePath = join(tree.root, "cie-store.db");
+    const backend = await countingBackend();
+    const manager = createCieIndexManager({ storePath, backend, debounceMs: 10, watch: true });
+    try {
+      const ws = await openOk(manager, { root: tree.root, workspaceKey: "wt-watch-store" });
+      await refreshOk(manager, ws);
+      // A second refresh writes the store (in RED: manifest rewrite); the watcher must not turn
+      // that write into another refresh, and so on.
+      const second = await refreshOk(manager, ws);
+      const rev = second.manifestRevision;
+      await new Promise((r) => setTimeout(r, 350));
+      await manager.whenIdle(ws);
+      assert.equal(manager.status(ws).workspaces[0]?.manifestRevision, rev, "revision must stay stable with no source edits");
+      assert.equal(manager.status(ws).workspaces[0]?.pending, false);
+    } finally {
+      await manager.close().catch(() => undefined);
+      tree.cleanup();
+    }
+  });
+
   test("poll backstop refreshes on an interval and stop()/close() cleans up timers", async () => {
     const tree = makeTempTree("pi-cie-indexer-");
     const storeTree = makeTempTree("pi-cie-indexer-store-");
@@ -548,6 +690,134 @@ describe("CieIndexManager: background scheduling (manual note + watcher)", () =>
       await manager.close().catch(() => undefined);
       tree.cleanup();
       storeTree.cleanup();
+    }
+  });
+});
+
+describe("CieIndexManager: T3 linked worktree lifecycle", () => {
+  function linkedWorktreeFixture(): { main: TempTree; wt2: TempTree } {
+    const main = makeTempTree("pi-cie-indexer-main-");
+    const wt2 = makeTempTree("pi-cie-indexer-linked-");
+    main.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    main.write("src/a.ts", A_V1);
+    main.write("src/b.ts", B_V1);
+    // Linked-worktree layout without spawning git: main .git dir, a
+    // worktrees/<name> gitdir with commondir back to the main .git, and the
+    // linked root carrying a `.git` file pointing at that gitdir.
+    main.write(".git/worktrees/wt2/commondir", "../..\n");
+    main.write(".git/worktrees/wt2/HEAD", "ref: refs/heads/wt2\n");
+    wt2.write(".git", `gitdir: ${join(main.root, ".git", "worktrees", "wt2")}\n`);
+    wt2.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    wt2.write("src/a.ts", A_V1);
+    wt2.write("src/c.ts", B_V1);
+    return { main, wt2 };
+  }
+
+  test("linked worktree added later loads lazily with a distinct manifest and shared facts; removed root never refreshes ok", async () => {
+    const { main, wt2 } = linkedWorktreeFixture();
+    const storeTree = makeTempTree("pi-cie-indexer-store-");
+    const storePath = join(storeTree.root, "cie.db");
+    const backend = await countingBackend();
+    const manager = createCieIndexManager({ storePath, backend, debounceMs: 10 });
+    try {
+      const handleMain = await openOk(manager, { root: main.root });
+      await refreshOk(manager, handleMain);
+      const parsesAfterMain = backend.parses;
+      assert.ok(parsesAfterMain >= 2);
+
+      // Worktree appears later: registration is lazy, first refresh loads it
+      // with its own manifest while reusing the shared blob facts.
+      const handleWt2 = await openOk(manager, { root: wt2.root });
+      assert.notEqual(handleWt2.workspaceKey, handleMain.workspaceKey, "linked worktrees keep distinct manifest keys");
+      assert.equal(manager.status(handleWt2).workspaces[0]?.manifestRevision, null, "registration alone loads nothing");
+      const refreshedWt2 = await refreshOk(manager, handleWt2);
+      assert.equal(refreshedWt2.stats.parsed, 0, "identical blobs reuse main-worktree facts");
+      assert.equal(backend.parses, parsesAfterMain);
+
+      const raw = openManifestStore({ path: storePath });
+      assert.equal(raw.status, "opened");
+      if (raw.status === "opened") {
+        try {
+          assert.equal(raw.store.countManifests(), 2, "one manifest per worktree root");
+        } finally {
+          raw.store.close();
+        }
+      }
+
+      // Removed worktree root: refresh must answer invalid-root honestly,
+      // never a fabricated refreshed/fresh snapshot from the stale manifest.
+      wt2.cleanup();
+      const gone = await manager.refreshWorkspace(handleWt2);
+      assert.equal(gone.status, "invalid-root", JSON.stringify(gone));
+    } finally {
+      await manager.close().catch(() => undefined);
+      main.cleanup();
+      wt2.cleanup();
+      storeTree.cleanup();
+    }
+  });
+});
+
+describe("CieIndexManager: T4 concurrent managers over one store", () => {
+  test("two managers refresh the same root and a second worktree concurrently without corruption; the stale side reuses stored facts", async () => {
+    const { tree, storePath, manager: m1, backend } = await fixture();
+    const storeDir = join(storePath, "..");
+    const wt2 = makeTempTree("pi-cie-indexer-wt2-");
+    wt2.write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    wt2.write("src/a.ts", A_V1);
+    wt2.write("src/b.ts", B_V1);
+    const backend2 = await countingBackend();
+    const m2 = createCieIndexManager({ storePath, backend: backend2, debounceMs: 10 });
+    try {
+      const ws1 = await openOk(m1, { root: tree.root, workspaceKey: "wt-concurrent" });
+      const ws2same = await openOk(m2, { root: tree.root, workspaceKey: "wt-concurrent" });
+      const ws2other = await openOk(m2, { root: wt2.root, workspaceKey: "wt-concurrent-2" });
+
+      const [r1, r2, rOther] = await Promise.all([
+        m1.refreshWorkspace(ws1),
+        m2.refreshWorkspace(ws2same),
+        m2.refreshWorkspace(ws2other),
+      ]);
+      for (const [label, r] of [["m1 same root", r1], ["m2 same root", r2], ["m2 other worktree", rOther]] as const) {
+        assert.equal(r.status, "refreshed", `${label}: ${JSON.stringify(r.status === "refreshed" ? "" : r)}`);
+      }
+
+      // Both manifests are readable and consistent afterwards.
+      const raw = openManifestStore({ path: storePath });
+      assert.equal(raw.status, "opened");
+      if (raw.status === "opened") {
+        try {
+          assert.equal(raw.store.countManifests(), 2);
+          const hashes = new Set(raw.store.listFacts().map((f) => f.contentHash));
+          assert.equal(hashes.size, raw.store.listFacts().length, "no duplicate fact rows after concurrent writes");
+          for (const key of ["wt-concurrent", "wt-concurrent-2"]) {
+            const manifest = raw.store.readManifest(key);
+            assert.equal(manifest.status, "found", key);
+            if (manifest.status === "found") assert.ok(manifest.manifest.entries.length >= 3, key);
+          }
+        } finally {
+          raw.store.close();
+        }
+      }
+
+      // m1 edits and refreshes; m2 sees the store revision move as stale,
+      // then its refresh reuses the stored facts (no reparse of known blobs).
+      tree.write("src/a.ts", A_V2);
+      await refreshOk(m1, ws1);
+      const stale2 = await m2.getWorkspaceSnapshot(ws2same);
+      assert.equal(stale2.status, "stale", JSON.stringify(stale2.status));
+      const parsesBefore = backend2.parses;
+      const refreshed2 = await refreshOk(m2, ws2same);
+      assert.equal(refreshed2.snapshot.files.get("src/a.ts"), A_V2);
+      assert.equal(backend2.parses, parsesBefore, "new blob facts were stored by m1 and are reused, not reparsed");
+      assert.equal((await m2.getWorkspaceSnapshot(ws2same)).status, "fresh");
+      assert.ok(backend.parses >= 2);
+    } finally {
+      await m1.close().catch(() => undefined);
+      await m2.close().catch(() => undefined);
+      tree.cleanup();
+      wt2.cleanup();
+      rmSync(storeDir, { recursive: true, force: true });
     }
   });
 });
