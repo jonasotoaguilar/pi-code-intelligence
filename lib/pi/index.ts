@@ -52,7 +52,12 @@ import {
   registerAutoTestGuidanceHook,
   registerWriteAutoTestHook,
 } from "./hooks/auto-test.ts";
-import { createMutationTracker, registerMutationResultHook } from "./hooks/mutation-result.ts";
+import {
+  createMutationTracker,
+  noteCiePathChanged,
+  noteCieWorkspaceChanged,
+  registerMutationResultHook,
+} from "./hooks/mutation-result.ts";
 import { createRetryNudgeState, registerRetryNudgeHook } from "./hooks/retry-nudge.ts";
 import { createVerificationNudgeState, registerVerificationNudgeHook } from "./hooks/verification-nudge.ts";
 import { registerVisibilityHook } from "./hooks/visibility.ts";
@@ -415,7 +420,10 @@ export function structuralProviders(
  */
 function cieIndexManagerFor(state: SessionState): CieIndexManager {
   if (state.cieIndexManager === undefined || state.cieIndexManager.status().closed) {
-    state.cieIndexManager = createCieIndexManager();
+    // `watch: true` starts an `fs.watch` per workspace when the manager first
+    // refreshes it (still lazy: nothing at construction); the manager's
+    // close (session release / provider close) tears the watchers down.
+    state.cieIndexManager = createCieIndexManager({ watch: true });
   }
   return state.cieIndexManager;
 }
@@ -1462,7 +1470,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   );
 
   // An observer, not a rewriter: it records the pending invalidation and never changes a result.
-  registerMutationResultHook(pi, mutations, { snapshots: readSnapshots });
+  // Proven edit/write/rewrite facts also note the changed path on this session's CIE manager
+  // (a safe no-op until a workspace has been refreshed once, so a mutation never forces a
+  // build); possible-mutation successful bash results note their resolved target workspace below.
+  registerMutationResultHook(pi, mutations, {
+    snapshots: readSnapshots,
+    onMutation: (facts, cwd) => {
+      noteCiePathChanged(box.state.cieIndexManager, cwd ?? box.state.cwd, facts.path);
+    },
+  });
   bashResult = registerBashResultHook(pi, {
     features: () => ({
       outputShaping: box.state.config.features.outputShaping,
@@ -1487,5 +1503,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       branchId: box.state.store?.scope.branchId ?? "main",
     }),
     telemetry: () => box.state.telemetry,
+    onSuccessfulBash: (cwd) => {
+      noteCieWorkspaceChanged(box.state.cieIndexManager, cwd ?? box.state.cwd);
+    },
   });
 }

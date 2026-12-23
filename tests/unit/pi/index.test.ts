@@ -808,6 +808,7 @@ describe("extension wiring", () => {
       assert.match(JSON.stringify(found), /refreshSession/);
       assert.equal(await exists(storePath), true, "the first search opened the isolated store");
       assert.equal(manager.status().storeOpened, true);
+      assert.equal(manager.status().workspaces[0]?.watching, true, "production composition enables manager filesystem watching (T2)");
 
       // A second workspace shares the one store (distinct manifest keys) through the same manager.
       const other = await second.search(contextFor(ws2), { term: "otherWorkspaceSymbol" });
@@ -904,6 +905,46 @@ describe("extension wiring", () => {
       const third = await tool.execute("call-3", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
       assert.notEqual(third["isError"], true, resultText(third).slice(0, 400));
       assert.match(resultText(third), /ciePersistedSymbol/);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("T2: a successful edit result invalidates the CIE manager so the next search serves new bytes without synchronize", async () => {
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-mutation-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function cieBeforeEdit(): string { return \"before\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const first = await tool.execute("call-1", { query: "cieBeforeEdit" }, undefined, undefined, ctx);
+      assert.match(resultText(first), /cieBeforeEdit/);
+
+      await writeFile(join(cwd, "src", "display.ts"), "export function cieAfterEdit(): string { return \"after\"; }\n", "utf8");
+      const mutation = {
+        type: "tool_result",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        input: { path: join(cwd, "src", "display.ts") },
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+        details: { path: join(cwd, "src", "display.ts"), patch: "@@\n-cieBeforeEdit\n+cieAfterEdit\n" },
+      };
+      assert.equal(await emit(host, "tool_result", mutation, ctx), undefined, "mutation observer leaves the result untouched");
+
+      const second = await tool.execute("call-2", { query: "cieAfterEdit" }, undefined, undefined, ctx);
+      assert.notEqual(second["isError"], true, resultText(second).slice(0, 400));
+      assert.match(resultText(second), /cieAfterEdit/, "the search after the edit result sees the new bytes");
       await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
     } finally {
       if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
