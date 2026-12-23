@@ -28,25 +28,42 @@ absolute: the path is configurable per `PI_CIE_INDEX_STORE` (or a manager
   only when that hidden directory is non-empty *without* a
   `pi-code-intelligence` entry, or is unreadable. The file is created
   lazily on first use.
-- Tables (`lib/code-intelligence/manifest.ts`): `blob_facts` — parsed JS/TS
-  syntax facts keyed by `(content_hash, parser, parser_version, kind)`, shared
-  by every workspace; `manifests` — one row per workspace key with a monotonic
-  `revision`; `manifest_entries` — that workspace's `path → content_hash`
-  mapping. Whole source files are not stored as such, but the store is not
-  source-free: alongside content hashes it persists the extracted JS/TS
-  syntax facts (`payload_json`), and those facts embed source-derived text —
-  full statement/declaration/call text slices, signatures,
-  identifiers, specifiers and paths. Treat the database as holding
-  source-derived text with the same sensitivity as the indexed sources.
+- Tables (`lib/code-intelligence/manifest.ts`): `blob_facts` — parsed syntax
+  facts (JS/TS and, since slice 4, multi-language) keyed by
+  `(content_hash, parser, parser_version, kind)`, shared by every workspace;
+  JS/TS facts keep parser `cie-syntax`/`v1`, kind `syntax`; multi-language
+  facts use parser `cie-multilang-syntax`/`v1` and kind
+  `multilang:<grammar>:<tier>` (tier = the grammar's static honesty tier:
+  `verified-syntax`, `delegated-ast` or `textual-partial`); `manifests` — one
+  row per workspace key with a monotonic `revision`; `manifest_entries` —
+  that workspace's `path → content_hash` mapping. Whole source files are not
+  stored as such, but the store is not source-free: alongside content hashes
+  it persists the extracted syntax facts (`payload_json`), and those facts
+  embed source-derived text — full statement/declaration/call text slices,
+  signatures, identifiers, specifiers and paths. Treat the database as
+  holding source-derived text with the same sensitivity as the indexed
+  sources.
 - **Schema refusal:** a database whose `PRAGMA user_version` is newer than the
   supported schema version (1), or that claims the CIE schema but lacks the
   tables, is refused (`unsupported-schema-version` / `invalid-schema`) instead
   of being downgraded or half-migrated. The manager then answers typed
   `unavailable` outcomes; searches surface that honestly.
-- **Not persisted:** multi-language facts are *not* written to the store. They
-  are parsed per snapshot build in the provider (with a per-process,
-  per-root WASM parse cache), so cross-session reuse applies to the JS/TS
-  syntax tier only.
+- **Multi-language facts persisted (slice 4):** the provider's
+  `attachMultilang` reuses stored facts without reparse when an index manager
+  is supplied (`getStoredMultilangFacts`/`storeMultilangFacts`): a validated
+  store hit is served without loading the backend at all, and a fully warm
+  build never touches the backend loader. Only content-determined outcomes
+  persist — `ok` facts (verified confidence, tier validated on restore) and
+  `parser-failure` facts (persisted honestly as parser failures, never as
+  `ok`) — while `grammar-unavailable` and textual-candidate fallbacks are
+  never persisted and are re-derived per build, so an earlier missing backend
+  cannot poison later builds. Corrupt or tier-mismatched payloads
+  (`corrupt-payload`/`unusable-payload`) and bounded-payload refusals
+  (`payload-too-large`, 8 MiB default cap) are named gaps
+  (`multilang-fact-unusable:<path>` / `multilang-fact-not-cached:<path>:<reason>`)
+  with an honest reparse fallback; the caller keeps using its in-memory facts.
+  Without a manager, behavior is the previous in-memory-only parse (plus the
+  per-process, per-root WASM parse cache).
 - **Garbage collection:** superseded blob facts stay in `blob_facts` until an
   explicit `pruneUnreferencedFacts()` store call. Nothing in production runs
   it automatically, so the store can grow with churned blobs.
@@ -195,8 +212,12 @@ cancels the pending debounce timer so the change is not scanned twice.
   failures, not proven under spawned-process stress.
 - Superseded blob facts accumulate until an explicit prune (no automatic
   garbage collection).
-- Multi-language facts are reparsed per build (per-process cache only);
-  only the JS/TS tier benefits from the shared fact store.
+- Multi-language facts persist and are reused across sessions/worktrees
+  (slice 4, above); what remains per-build is only the never-persisted
+  environment-dependent outcomes (`grammar-unavailable`, textual-candidate
+  fallbacks) and any fact the bounded/corrupt payload path refused to cache
+  (named gap + reparse). Without an index manager, multi-language parsing is
+  in-memory-only per process.
 - Manifest revision movement now means "entries changed": an identical
   `replaceManifest` (same path→contentHash/sizeBytes) is a no-op that keeps
   the stored revision and rewrites nothing, so unchanged refreshes and

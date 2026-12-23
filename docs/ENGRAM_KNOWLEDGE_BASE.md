@@ -113,7 +113,8 @@ When the knowledge front is wired (Context Plan / Knowledge provider phase):
   `mem_search` (project/scope/type/query), then `mem_get_observation` to read full observations
   before relying on them. Never rely on search snippets alone; MCP/CLI equivalents are available
   for other hosts (`engram mcp --tools=core`/`engram search ...` per upstream docs).
-- **Writes:** only explicit/curated saves, respecting the canonical Engram workflow: search first,
+- **Writes (this package):** never. The Context Engine memory boundary (slice 6) is read-only: `features.memoryContext` (default off) gates advisory reads through a client the host injects at registration (`RegisterOptions.memoryClient`); no Engram client is shipped or loaded by this package, gate-off or no-client reads answer honestly `off`/`unavailable`, and writes stay off unconditionally (`allowWrites:false` is forced at the boundary even if a caller asks). Curated writes remain the host plugin's `mem_*` tools.
+- **Writes (host/plugin workflow):** only explicit/curated saves, respecting the canonical Engram workflow: search first,
   read candidates, update the same topic via `mem_update` preserving still-valid facts, save new
   topics with deliberate project/topic_key, and never duplicate across projects. Do not write
   automatic noisy tool dumps or secrets/private data.
@@ -167,9 +168,9 @@ There is **one Engram core/store/server**, with layered ownership:
 
 **Flujo cuando están los tres activos:** Gentle Shell lanza Pi con el server Engram verificado/guardado; `gentle-engram` conecta por HTTP y expone `mem_*` + instrucciones; Gentle Shell adapta compatibilidad/quiet-tools y no registra memoria; `pi-code-intelligence` sigue siendo sólo code-intelligence (el `EngramKnowledgeProvider` queda inerte hasta wiring opt-in). Todos comparten el mismo store/DB (`~/.engram/engram.db` o `ENGRAM_DATA_DIR`), no hay tres bases distintas.
 
-**Diseño de wiring futuro (aún no implementado):**
+**Wiring implementado (slice 6, detrás de `features.memoryContext`, default off):**
 
-- Cliente **read-only** inyectado en `lib/pi/index.ts`/Context Engine, detrás de feature gate, consumiendo el contrato HTTP del plugin (`GET /search`, `/context`, `/observations/:id` con `ENGRAM_URL`/headers de sesión si el core los requiere) o un bridge de host compartido si upstream lo expone; nunca spawn ni `ENGRAM_BIN` propio.
+- Cliente **read-only** inyectado en `lib/pi/index.ts`/Context Engine (`RegisterOptions.memoryClient`, vía `lib/intelligence/context/memory-boundary.ts`), detrás del gate `features.memoryContext`: con el gate apagado no se consulta ningún cliente y el prompt no cambia; sin cliente inyectado toda lectura responde `unavailable` honestamente. **No se envía ningún cliente**: el host inyecta el suyo al registrar; este paquete nunca hace spawn ni usa `ENGRAM_BIN` propio ni abre la DB. Las lecturas son **advisory** (etiquetadas `advisory`/nunca verdad de código) y el contenido se redacta (secret-like) en el borde antes de renderizar, con techo de bytes. Escrituras: **off incondicionalmente** — el boundary fuerza `allowWrites:false` aunque un caller lo pida; las escrituras curadas siguen siendo responsabilidad del plugin (`mem_*`).
 - Resolver `project` server-side (`GET /project/current?cwd=...`) en vez de inventar basename; respetar `ENGRAM_STARTUP_POLICY` (ausente/`allow` según contrato del plugin) y devolver `unavailable` si está deshabilitado, en guard, o en modo session-owned con token interno inaccesible; nunca fallar ni abrir el DB directamente.
 - Mantener `allowWrites:false` en runtime: las escrituras curadas siguen siendo responsabilidad de las tools `mem_*` del plugin (con su classifier/provenance/session registration), no de nuestro adapter.
 - No duplicar `MEMORY_INSTRUCTIONS` ni un `engram` MCP entry; el plugin y Gentle Shell ya son dueños de esas superficies.

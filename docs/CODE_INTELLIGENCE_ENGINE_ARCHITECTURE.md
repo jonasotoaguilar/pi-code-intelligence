@@ -164,7 +164,16 @@ under the isolated CIE store path, keyed by repo identity/worktree root:
   source-derived text and must be treated with the same sensitivity as the indexed
   sources — it is not a hashes-only store. Sharing means *committed* facts are reused
   on later loads/refreshes; concurrent cold worktrees may both parse the same blob
-  once before either commits, then dedupe to one fact row at commit.
+  once before either commits, then dedupe to one fact row at commit. Multi-language
+  facts persist in this same store (slice 4): parser `cie-multilang-syntax`/`v1`,
+  kind `multilang:<grammar>:<tier>` carrying the grammar's static honesty tier
+  (`verified-syntax`/`delegated-ast`/`textual-partial`); the provider's
+  `attachMultilang` serves a validated hit without loading the backend or
+  reparsing, persists `ok` facts and `parser-failure` facts honestly as failures,
+  never persists `grammar-unavailable`/textual-candidate fallbacks (re-derived per
+  build), and names corrupt/tier-mismatched or over-large (`payload-too-large`,
+  8 MiB default) payloads as gaps with an honest reparse fallback. JS/TS facts
+  keep their existing `cie-syntax`/`v1`/`syntax` key shape, untouched.
 - Manifests per workspace/worktree mapping visible path → blob hash + mtime/size fast path;
   changed dirty/untracked files tracked by stat/hash checks. Worktrees/branches share
   `blob_facts`; a new manifest is cheap.
@@ -369,9 +378,15 @@ not current claims.
 ## 10. Roadmap and acceptance criteria
 
 1. **Done:** syntax/statement extraction, JS/TS + multilang resolvers, content-addressed
-   store/manifests, provider + composition wiring, Context Engine modules (plan, project/
+   store/manifests (including persisted multi-language facts, slice 4 — see §5),
+   provider + composition wiring, Context Engine modules (plan, project/
    change context, static-analysis normalizer, verification gate, Engram adapter,
-   orchestrator) with the production structural adapter described in §6.6.
+   orchestrator) with the production structural adapter described in §6.6. Context
+   Engine slices 0–7 are implemented behind their default-off gates
+   (`plannerBudgets`, `projectContext`, `staticAnalysis`, `memoryContext`,
+   `handoffContext`); slice 8 remains deferred. Multi-language benefits are no
+   longer JS/TS-only: persisted multilang facts are reused across sessions/worktrees
+   subject to the honesty/cap/corrupt rules in §5.
 2. **Language coverage:** expand grammars/resolvers until coverage matches the supported
    set above per language with gold benchmarks per language; unsupported stays typed.
 3. **Measured adoption:** per-language gold + real-repo benchmarks (tracked under

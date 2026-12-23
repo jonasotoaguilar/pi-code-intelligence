@@ -1,8 +1,12 @@
 # Context Engine evolution plan
 
-Status: normative proposal (research/design first; incremental implementation after owner
-approval). Evidence dossier: `docs/research/CONTEXT_ENGINE_EVOLUTION_RESEARCH.md` (the only
-place third-party names may appear). This plan names no third-party tools or products.
+Status: **slices 0–7 implemented** (each behind its own default-off gate where a gate
+applies), **slice 8 deferred** pending measured need. The body below remains the
+historical proposal/design record and is not rewritten; where it says a module is
+"lib-only" or a slice is future work, read it through this status note and §10's
+implementation-status paragraph appended after the table. Evidence dossier:
+`docs/research/CONTEXT_ENGINE_EVOLUTION_RESEARCH.md` (the only place third-party
+names may appear). This plan names no third-party tools or products.
 
 Scope: evolve the package from a code-intelligence/search engine (CIE) into a modular
 Context Engine that assembles the smallest high-signal context per task. CIE remains one
@@ -352,6 +356,26 @@ the numbers every later slice is judged by. Slices 2–4 (language-neutral proje
 test producers and multi-language fact persistence) follow immediately as the
 multilingual core: measured per language from slice 0, they are prerequisites for any
 general claim, not a later phase.
+
+**Implementation status.** Slice 0 (offline `buildContext` benchmark arm) is implemented.
+Slice 1 shipped behind `features.plannerBudgets`; slices 2–3 behind
+`features.projectContext` / `features.staticAnalysis` (`project-wiring.ts` +
+`static-wiring.ts`, stable-prefix delivery, `widenedClaimGate`); slice 4 persists
+multi-language facts in the existing `blob_facts` store (JS/TS untouched, §3.9's
+reparse gap closed subject to the honesty/cap rules in
+[CIE_WORKSPACE_SCENARIOS](CIE_WORKSPACE_SCENARIOS.md)); slice 5 ships as additive
+telemetry-only `tokenLedger` entries with `aggregate.ledger` + `doctor` lines and
+the stable-prefix audit (`lib/intelligence/context/stable-prefix.ts`); slice 6
+ships behind `features.memoryContext` with an injected-only client
+(`RegisterOptions.memoryClient`), advisory reads and writes off unconditionally;
+slice 7 ships behind `features.handoffContext` via `RegisterOptions.handoffBundle`,
+keyed by worktree identity + HEAD/dirty fingerprint, receiver re-verifying and
+re-retrieving on mismatch, cross-worktree bundles rejected. Slice 8 (partial-overlap
+delta, dense NL-query experiment, external fetch) remains deferred, each item still
+requiring its own measured-need proposal. All five gates default off and are
+tighten-only in project layers. Decisions applied from §12: Q2 — the host injects
+the memory client; no client is shipped. Q5 — the token ledger remains
+telemetry-only (reported, never a cutoff).
 
 ## 11. Do-not-duplicate list
 
