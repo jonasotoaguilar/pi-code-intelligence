@@ -405,7 +405,7 @@ export const SEARCH_PROMPT_SNIPPET =
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
   "search task-first: task -> needed evidence -> exact search call(s) (definition/callers/importers/re-export origin/tests/impact/related/statements/paths/counts); same-anchor = ONE combined query, distinct anchors = parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
-  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; add read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. Follow the result Stop line (last): complete-within-scope = stop; partial = its named limit once, never re-grep; empty/partial is not proof of absence.",
+  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. On structural results, follow the Stop line when shown (last): complete-within-scope = stop; partial = its named limit once, never re-grep; empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */

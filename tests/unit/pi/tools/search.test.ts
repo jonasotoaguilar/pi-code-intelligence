@@ -293,6 +293,23 @@ describe("search complete-response pricing and Stop tails (T8 blockers)", () => 
     }
   });
 
+  test("a positive offset over zero structural matches ends partial, not empty", async () => {
+    const tool = createSearchTool(deps({ structural: fakeStructural(), textual: fakeTextual() })) as unknown as Registered;
+    const result = await tool.execute("empty-offset", { query: "missingWidget", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(result);
+    const structured = result["structuredContent"] as ExploreResult;
+    assert.equal(structured.coverage.completeness, "partial");
+    assert.ok(structured.coverage.limits.includes("search-pagination:offset-past-end offset=1 is past the end (0 entries)"));
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: partial \u2014 /);
+  });
+
+  test("the workflow guideline scopes Stop and retains the focused-read bridge", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const workflow = tool.promptGuidelines?.find((line) => line.includes("Stop")) ?? "";
+    assert.match(workflow, /(?:structural results|Stop line (?:when|if) (?:shown|present))/i);
+    assert.match(workflow, /text\/path\/count\/files\/context.*outline:true\/reads/);
+  });
+
   test("offset-only structural suffixes do not claim complete-within-scope", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const result = await tool.execute("offset-suffix", { query: "who calls refreshSession?", offset: 1 }, undefined, undefined, toolContext(fixture.root));
@@ -504,14 +521,14 @@ describe("search tool routing", () => {
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
     // Exact arithmetic after the T8 trim (the result tail carries the decisive Stop line, so
     // description/guidelines no longer repeat the full stop rule twice): description 1857 +
-    // snippet 80 + guidelines 769 + parameters 982 = 3688 <= 4300 (caps 2300/160/900/1200/4300;
+    // snippet 80 + guidelines 848 + parameters 982 = 3767 <= 4300 (caps 2300/160/900/1200/4300;
     // per-variable Bash equivalents stay in schema descriptions, description/guidelines teach
     // task-first combinations and structural extras, with no why-it-is-better prose).
     assert.equal(bytes(tool.description), 1857);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 769);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 848);
     assert.equal(bytes(parameterBytes), 982);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3688);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3767);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {

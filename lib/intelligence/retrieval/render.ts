@@ -167,14 +167,11 @@ function stopLine(result: ExploreResult): string {
       return "Stop: timed out — narrow the scope or query; incomplete coverage is not proof of absence.";
     case "error":
       return "Stop: error — do not claim evidence from this call.";
-    case "empty":
-      return "Stop: empty — no matching evidence within scope/coverage; empty is not proof of absence.";
     default:
       break;
   }
-  if (result.coverage.completeness === "complete-within-scope") {
-    return "Stop: complete-within-scope — stop; no limits or unresolved gaps.";
-  }
+  // Pagination partiality outranks empty/complete: an offset past the end over zero entries
+  // (or any search-pagination limit) is a partial page, never an empty or complete stop.
   if (result.coverage.limits.some((limit) => limit.startsWith("search-pagination:offset-past-end"))) {
     return "Stop: partial — this offset is past the end (see the notice above); no entries are shown on this page, so do not claim complete-within-scope from it.";
   }
@@ -183,6 +180,12 @@ function stopLine(result: ExploreResult): string {
   }
   if (result.coverage.limits.some((limit) => limit.startsWith("search-pagination:"))) {
     return "Stop: partial — page the remaining entries by offset (see the search-pagination limit above); do not claim completeness from this page.";
+  }
+  if (result.outcome === "empty") {
+    return "Stop: empty — no matching evidence within scope/coverage; empty is not proof of absence.";
+  }
+  if (result.coverage.completeness === "complete-within-scope") {
+    return "Stop: complete-within-scope — stop; no limits or unresolved gaps.";
   }
   return "Stop: partial — act on the named limit/unresolved above once (narrow scope or query the gap); do not claim completeness, and partial is not proof of absence.";
 }
