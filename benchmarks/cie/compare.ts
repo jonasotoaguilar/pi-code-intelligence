@@ -16,7 +16,9 @@
  *
  * Run: `node benchmarks/cie/compare.ts [--help]`
  * Outputs: `benchmarks/reports/cie-offline-compare.md` +
- *          `benchmarks/cie/cie-offline-compare.json` (paths configurable).
+ *          `benchmarks/cie/cie-offline-compare.json` by default `--out-md`/
+ *          `--out-json` override both; the rendered report names the actual
+ *          JSON twin path used for the run.
  */
 
 import { execFile } from "node:child_process";
@@ -333,8 +335,8 @@ export const HELP_TEXT = [
   "  --no-serena          skip the upstream Serena multi-language fixtures",
   "  --real-repos-root=PATH  base root for real repos (default benchmarks/.real-repos, clamped inside the project)",
   "  --no-real-repos      skip the real-repo gold matrix (benchmarks/.real-repos)",
-  "  --out-md=PATH        markdown report path",
-  "  --out-json=PATH      JSON report path",
+  "  --out-md=PATH        markdown report path (default benchmarks/reports/cie-offline-compare.md)",
+  "  --out-json=PATH      JSON report path (default benchmarks/cie/cie-offline-compare.json); the markdown twin line names the path actually used",
   "",
   "Safety: read-only on caches/fixtures; CodeGraph indexes only temp copies;",
   "no network, no installs, no model runs, argv-only child processes (no shell).",
@@ -479,6 +481,8 @@ export interface CompareReport {
     readonly includeSerena: boolean;
     readonly realReposRoot?: string;
     readonly includeRealRepos?: boolean;
+    /** Actual JSON twin path for this run (`--out-json` override or the default); rendered verbatim in the report footer. */
+    readonly outJson?: string;
   };
   /** Real-repo languages with no source-derived gold (honest gaps, never silent skips). */
   readonly realRepoGaps?: readonly RealRepoGap[];
@@ -2441,7 +2445,7 @@ export function renderMarkdown(report: CompareReport): string {
   lines.push("- CodeGraph was not indexed on large caches in place; temp-copy/skip reasons are recorded per case.");
   lines.push("- Real-repo rows without gold measure CIE-vs-Bash agreement and absolute bytes/latency, not correctness recall.");
   lines.push("- Per-language gold rows (gold-multilang-*) measure exact definition/caller/importer/test files on bounded Serena scopes; JSON/YAML rows are structural top-level keys (relationships are fallback-only in CIE).");
-  lines.push("- Coverage is now 41/41 by registry, with tiers: verified-syntax (33 = JS/TS/tsx/jsx + 11 @ast-grep-backed CodeGraph languages + 18 tree-sitter WASM grammars), delegated-ast (vue/svelte/astro/razor blocks, 4), textual-partial (xml/properties/liquid/twig custom scans, 4). Delegated/textual rows are NOT parity evidence at verified-syntax strength. The default switch has LANDED (T22): `providers.structural` now defaults to `cie`, with explicit `codegraph` retained as the fallback/opt-in provider.");
+  lines.push("- Coverage is now 41/41 by registry, with tiers: verified-syntax (33 = JS/TS/tsx/jsx + 11 @ast-grep-backed CodeGraph languages + 18 tree-sitter WASM grammars), delegated-ast (vue/svelte/astro/razor blocks, 4), textual-partial (xml/properties/liquid/twig custom scans, 4). Delegated/textual rows are NOT parity evidence at verified-syntax strength. Config contract (`contracts/config.ts`): `providers.structural` accepts only `cie` or `none` and defaults to `cie`; there is no `codegraph` config value — the CodeGraph arm here is the external CodeGraph CLI used as a benchmark-only probe on temp copies (skip it with `--no-codegraph`), never a provider setting.");
   if (report.wasmRuntime !== undefined) {
     const scope = Object.entries(report.wasmRuntime.scopes).map(([k, v]) => `${k || "(default)"}: parses=${String(v.parses)} cacheHits=${String(v.cacheHits)} parseMs=${String(v.parseMs)} entries=${String(v.entries)}`).join("; ") || "none";
     lines.push(`- WASM runtime (measured this run): loaded grammars=${report.wasmRuntime.loadedGrammars.join(", ") || "none"}; RSS=${String(Math.round(report.wasmRuntime.rssBytes / 1024))} KiB; scopes: ${scope}. Grammars lazy-load once per process and parse results are cached per worktree scope (max scopes=${String(report.wasmRuntime.maxCacheScopes ?? "?")}, oldest-first eviction).`);
@@ -2450,7 +2454,7 @@ export function renderMarkdown(report: CompareReport): string {
     }
   }
   lines.push("");
-  lines.push("Machine-readable twin: `benchmarks/cie/cie-offline-compare.json` (same run).");
+  lines.push(`Machine-readable twin: \`${report.options.outJson ?? join(REPO_ROOT, "benchmarks", "cie", "cie-offline-compare.json")}\` (same run).`);
   lines.push("");
   return lines.join("\n");
 }
@@ -2567,6 +2571,7 @@ export async function runCompare(opts: CompareOptions): Promise<CompareReport> {
       includeSerena: opts.includeSerena,
       realReposRoot: opts.realReposRoot,
       includeRealRepos: opts.includeRealRepos,
+      outJson: opts.outJson,
     },
     tools,
     reposPresent,

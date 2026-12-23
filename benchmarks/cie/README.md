@@ -25,10 +25,14 @@ node benchmarks/cie/compare.ts --help       # options
 node benchmarks/cie/compare.ts --repos=vitest,nest --no-codegraph
 ```
 
-Outputs:
+Outputs (defaults; override with `--out-md` / `--out-json`):
 
 - `benchmarks/reports/cie-offline-compare.md` — human-readable report
 - `benchmarks/cie/cie-offline-compare.json` — machine-readable twin (same run)
+
+The markdown report's machine-readable-twin line names the JSON path
+actually used for the run, so an `--out-json=PATH` override is honored and
+visible in the report footer, not just in the console summary.
 
 ## Options (all bounded/clamped)
 
@@ -43,7 +47,7 @@ Outputs:
 | `--max-buffer-bytes=N` | 4194304 | Output cap per child command (truncation is recorded) |
 | `--no-codegraph` | off | Skip CodeGraph probes entirely |
 | `--no-serena` | off | Skip `/home/sv-home/dev/upstream/serena/test/resources/repos/*` fixtures |
-| `--out-md=PATH` / `--out-json=PATH` | defaults above | Report destinations |
+| `--out-md=PATH` / `--out-json=PATH` | defaults above | Report destinations (the JSON path actually used is named in the markdown footer) |
 
 ## What is measured
 
@@ -93,6 +97,11 @@ as calls, not as measured model turns.
   consumes committed CIE APIs.
 
 ## Caveats
+
+Config contract: `contracts/config.ts` accepts only `providers.structural`
+values `cie` or `none` (default `cie`). `codegraph` is **not** a config
+value — in this harness it is an external CLI benchmark probe run on
+temp copies, controlled only by `--no-codegraph`.
 
 n=1 per latency (non-statistical); bytes/4 is a token proxy, not a tokenizer;
 CIE cold build is amortizable by a background indexer; one Bash search is not a

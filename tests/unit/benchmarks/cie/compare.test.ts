@@ -22,6 +22,7 @@ import {
   goldDefinitionActuals,
   goldDefinitionHits,
   goldImpactActualFiles,
+  HELP_TEXT,
   isSafeExecArgv,
   languageForPath,
   MULTILANG_GOLD_CASES,
@@ -586,5 +587,41 @@ describe("T22 verifier parity gold extension (D)", () => {
     });
     assert.ok(md.includes("CodeGraph parity attempts: 0/1"));
     assert.ok(md.includes("CodeGraph parity not attempted"), "the skipped parity attempt is rendered, not hidden");
+  });
+});
+
+describe("benchmark-integrity: config contract + out-json path (no compare run)", () => {
+  const minimalReport = (outJson?: string): CompareReport => ({
+    generatedAt: "2026-01-01T00:00:00.000Z",
+    nodeVersion: "v22.0.0",
+    options: { maxFiles: 6000, maxBytes: 1000, langMaxFiles: 60, codegraph: "auto", includeSerena: true, ...(outJson !== undefined ? { outJson } : {}) },
+    tools: { rg: { available: false, version: null }, grep: { available: false, version: null }, codegraph: { available: false, version: null } },
+    reposPresent: {},
+    serenaPresent: false,
+    cases: [],
+    summary: { totalCases: 0, goldCases: 0, cieWinsBytes: 0, bashWinsBytes: 0, defects: [] },
+  });
+
+  test("rendered caveats state the real config contract, never `codegraph` as a config value", () => {
+    const md = renderMarkdown(minimalReport());
+    assert.ok(md.includes("`providers.structural`"), "names the real config key");
+    assert.ok(md.includes("only `cie` or `none`"), md.slice(md.indexOf("Coverage is now")));
+    assert.ok(!md.includes("explicit `codegraph` retained"), "must not advertise codegraph as a providers.structural value");
+    assert.ok(/CodeGraph CLI/.test(md) && /benchmark/.test(md), "CodeGraph CLI described as an external benchmark probe, not a config provider");
+  });
+
+  test("--out-json override flows to parse, help text, and the rendered twin line", () => {
+    const custom = "/tmp/cie-custom-twin.json";
+    assert.equal(parseCompareArgs([`--out-json=${custom}`]).outJson, custom);
+    assert.ok(HELP_TEXT.includes("--out-json=PATH"));
+    assert.ok(HELP_TEXT.includes("benchmarks/cie/cie-offline-compare.json"), "help names the default explicitly");
+    const md = renderMarkdown(minimalReport(custom));
+    assert.ok(md.includes(`Machine-readable twin: \`${custom}\``), md.slice(md.indexOf("Machine-readable twin")));
+    assert.ok(!md.includes("benchmarks/cie/cie-offline-compare.json"), "hardcoded default must not appear when an override was provided");
+  });
+
+  test("without an override the rendered twin line falls back to the documented default", () => {
+    const md = renderMarkdown(minimalReport());
+    assert.ok(md.includes("benchmarks/cie/cie-offline-compare.json"), md.slice(md.indexOf("Machine-readable twin")));
   });
 });
