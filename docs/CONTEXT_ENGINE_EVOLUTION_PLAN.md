@@ -369,8 +369,11 @@ the stable-prefix audit (`lib/intelligence/context/stable-prefix.ts`); slice 6
 ships behind `features.memoryContext` with an injected-only client
 (`RegisterOptions.memoryClient`), advisory reads and writes off unconditionally;
 slice 7 ships behind `features.handoffContext` via `RegisterOptions.handoffBundle`,
-keyed by worktree identity + HEAD/dirty fingerprint, receiver re-verifying and
-re-retrieving on mismatch, cross-worktree bundles rejected. Production-boundary
+keyed by worktree identity + HEAD/dirty fingerprint, receiver re-verifying
+per-span content hashes (a hashless span is never accepted as verified —
+withheld into `partial` beside verified spans or full re-retrieve via the
+injected/built-in retriever) and re-retrieving on mismatch, cross-worktree
+bundles rejected. Production-boundary
 corrections after independent verification: the slice-2 fingerprint hashes actual
 dirty/untracked file content (bounded; truncated/over-cap probes are incomplete
 and uncacheable) and includes the workspace root; untracked directories are
@@ -392,10 +395,15 @@ over an ancestor/root lockfile; an unrelated sibling lockfile never leaks
 into another manifest's command). Gradle `./gradlew` binds only when the
 wrapper is in the same directory as its `build.gradle` (root wrapper ⇒ root
 build; a nested build without its own wrapper keeps system `gradle` in its
-directory). Production script reads are capped at 8 `package.json`
+directory; the clean-checkout walk returns a nested `gradlew` beside its
+build manifest, so `a/build.gradle` + `a/gradlew` detects `./gradlew`
+bound to `a`, while a root wrapper alone never binds to `a`). Production script reads are capped at 8 `package.json`
 manifests (`max-package-script-manifests:8`): uninspected manifests make
 package-script discovery incomplete in the prompt and are never reported
-as script-absent; the root listing cap (500, `max-root-entries:500`) is
+as script-absent; likewise an incomplete nested-manifest walk (named
+depth/scan/count caps) makes a missing script unknown-incomplete with
+those limits — never `no <kind> script in package.json`, because an
+incomplete walk cannot establish absence; the root listing cap (500, `max-root-entries:500`) is
 likewise named when exceeded; committed nested manifests are discovered even when clean by a
 bounded deterministic walk (`discoverNestedManifestPaths`: sorted entries,
 default depth 6 / 2,000 scan entries / 64 manifest-or-lockfile paths, hard caps
@@ -409,8 +417,10 @@ walk (shared scan budget, default depth cap 4 named
 bounded-discovery limits are surfaced in the production prompt whenever
 discovery is `partial`, and an empty bounded walk is `partial` with empty
 items and its named limits, never a limit-dropping no-matches),
-porcelain XY shapes are validated (`ZZ`-style records count as
-`malformed-records:<n>` and stay uncacheable), the native Bash truncation
+porcelain XY shapes are validated and `-z` framing enforced (every record
+NUL-terminated unless output is empty; an unterminated trailing record
+counts `malformed-records:1`, as do `ZZ`-style records, and stays
+uncacheable), the native Bash truncation
 flag (`structuredContent.truncated` / `details.truncation.truncated`) reaches
 the captured producer, and truncated recognized captures are
 `partial` with a named truncation limit and incomplete counts, never a clean

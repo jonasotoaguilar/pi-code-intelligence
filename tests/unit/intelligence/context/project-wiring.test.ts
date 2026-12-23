@@ -460,6 +460,70 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
     }
   });
 
+  it("incomplete manifest discovery never claims a lint script is absent (blocker 1)", () => {
+    const discovery = discoverEcosystems(["package.json", "package-lock.json"], {
+      packageJsonScripts: { "package.json": [] },
+      manifestDiscoveryLimits: ["max-nested-manifest-depth:6"],
+    });
+    const lint = detectedCommand(discovery, "lint");
+    assert.equal(lint.status, "unknown");
+    assert.equal(lint.argv, null);
+    assert.doesNotMatch(lint.reason ?? "", /no lint script in package\.json/);
+    assert.match(lint.reason ?? "", /incomplete/);
+    assert.match(lint.reason ?? "", /max-nested-manifest-depth:6/);
+  });
+
+  it("complete manifest discovery still reports a genuinely absent lint script (preserve)", () => {
+    const discovery = discoverEcosystems(["package.json", "package-lock.json"], {
+      packageJsonScripts: { "package.json": [] },
+    });
+    assert.match(detectedCommand(discovery, "lint").reason ?? "", /no lint script in package\.json/);
+  });
+
+  it("clean nested Gradle wrapper is discovered and binds ./gradlew in its own directory (blocker 2)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-nested-gradle-"));
+    try {
+      await mkdir(join(root, "a"), { recursive: true });
+      await writeFile(join(root, "a", "build.gradle"), "plugins {}\n", "utf8");
+      await writeFile(join(root, "a", "gradlew"), "#!/bin/sh\n", "utf8");
+      const found = await discoverNestedManifestPaths(root);
+      assert.ok(found.paths.includes("a/build.gradle"), found.paths.join(","));
+      assert.ok(found.paths.includes("a/gradlew"), `nested wrapper must be in the bounded walk: ${found.paths.join(",")}`);
+      const discovery = discoverEcosystems(found.paths);
+      for (const kind of ["build", "test"] as const) {
+        const command = detectedCommand(discovery, kind);
+        assert.equal(command.status, "detected", `${kind}: ${command.reason}`);
+        assert.deepEqual(command.argv, ["./gradlew", kind]);
+        assert.equal(command.cwd, "a");
+        assert.equal(command.provenance, "a/gradlew");
+      }
+      // A root wrapper alone is never bound to a nested build with no wrapper.
+      const rootOnly = discoverEcosystems(["a/build.gradle", "gradlew"]);
+      assert.deepEqual(detectedCommand(rootOnly, "build").argv, ["gradle", "build"]);
+      assert.equal(detectedCommand(rootOnly, "build").cwd, "a");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("unterminated porcelain -z record is malformed and uncacheable (blocker 3)", async () => {
+    const parsed = parseGitStatusPorcelainZ(" M example.txt");
+    assert.equal(parsed.malformed, 1);
+    assert.equal(parsed.entries.length, 0);
+    // Unterminated rename source path is likewise one malformed record.
+    const rename = parseGitStatusPorcelainZ("R  new.py\u0000old.py");
+    assert.equal(rename.malformed, 1);
+    assert.equal(rename.entries.length, 0);
+    const runner = fakeRunner((_cmd, args) =>
+      args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: " M example.txt" },
+    );
+    const detailed = await gitFingerprintDetailed(runner, { workspaceRoot: "/repo" });
+    assert.equal(detailed.fingerprint, undefined);
+    assert.deepEqual(detailed.limits, ["malformed-records:1"]);
+    // Empty output stays well-framed (preserve).
+    assert.equal(parseGitStatusPorcelainZ("").malformed, 0);
+  });
+
   it("parses porcelain -z status including renames and malformed records", () => {
     const parsed = parseGitStatusPorcelainZ(" M src/a.ts\u0000R  new.py\u0000old.py\u0000?? notes.txt\u0000");
     assert.equal(parsed.entries.length, 3);

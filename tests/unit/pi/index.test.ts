@@ -2609,6 +2609,39 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     }
   });
 
+  test("projectContext: incomplete nested-manifest walk never claims no lint script (blocker 1 production)", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    const deep = join(cwd, "a/b/c/d/e/f/g");
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, "package.json"), JSON.stringify({ scripts: { lint: "eslint ." } }), "utf8");
+    await writeFile(join(deep, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /max-nested-manifest-depth:6/, text);
+    assert.doesNotMatch(text, /no lint script in package\.json/, `incomplete walk must not claim lint absence: ${text}`);
+    assert.match(text, /lint command: unknown[^\n]*incomplete/, text);
+    assert.ok(!runner.calls.some((c) => c.command === "npm"), "undiscovered lint script must never run");
+  });
+
+  test("projectContext clean checkout: nested a/gradlew binds ./gradlew for a/build.gradle (blocker 2 production)", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "a"), { recursive: true });
+    await writeFile(join(cwd, "a", "build.gradle"), "plugins {}\n", "utf8");
+    await writeFile(join(cwd, "a", "gradlew"), "#!/bin/sh\n", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /\.\/gradlew build/, text);
+    assert.match(text, /\.\/gradlew test/, text);
+    assert.match(text, /a\/gradlew/, `wrapper provenance named: ${text}`);
+    assert.doesNotMatch(text, /Detected build command \(gradle[^)]*\): gradle build/, text);
+  });
+
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
     const secretClient = {
       context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],

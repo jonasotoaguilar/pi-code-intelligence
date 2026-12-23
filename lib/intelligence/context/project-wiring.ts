@@ -167,6 +167,12 @@ export function discoverEcosystems(
      * package manager — a lockfile alone never implies a runnable command.
      */
     readonly packageJsonScripts?: Readonly<Record<string, readonly string[]>>;
+    /**
+     * Named limits from an incomplete manifest discovery walk (depth/scan/
+     * count caps). When non-empty, a missing script/manifest is reported as
+     * unknown-incomplete — an incomplete walk cannot establish absence.
+     */
+    readonly manifestDiscoveryLimits?: readonly string[];
   } = {},
 ): EcosystemDiscovery {
   const maxPaths = options.maxPaths ?? 5000;
@@ -240,17 +246,20 @@ export function discoverEcosystems(
       ];
       // A lockfile names only the package manager; it never implies a
       // runnable command. Each kind needs its own script in package.json.
+      const incompleteLimits = options.manifestDiscoveryLimits ?? [];
       for (const kind of ["build", "test", "lint"] as const) {
         const scriptManifest = scriptCandidates.find((m) => (options.packageJsonScripts?.[m] ?? []).includes(kind));
         if (scriptManifest === undefined) {
           put(
             kind,
             undefined,
-            options.packageJsonScripts === undefined
-              ? `${kind} script undetected: package.json scripts were not read; a lockfile alone never implies a runnable command`
-              : uninspectedManifests.length > 0
-                ? `no ${kind} script found in inspected package.json manifests; package script discovery incomplete: ${inspectedManifests.length} of ${foundManifests.length} package manifest(s) inspected, ${uninspectedManifests.length} uninspected (a cap/limit may leave a ${kind} script undiscovered in an uninspected manifest)`
-                : `no ${kind} script in package.json; a lockfile alone never implies a runnable command`,
+            incompleteLimits.length > 0
+              ? `no ${kind} script found in inspected package.json manifests; manifest discovery incomplete: ${incompleteLimits.join("; ")} (a ${kind} script in an undiscovered manifest cannot be ruled out)`
+              : options.packageJsonScripts === undefined
+                ? `${kind} script undetected: package.json scripts were not read; a lockfile alone never implies a runnable command`
+                : uninspectedManifests.length > 0
+                  ? `no ${kind} script found in inspected package.json manifests; package script discovery incomplete: ${inspectedManifests.length} of ${foundManifests.length} package manifest(s) inspected, ${uninspectedManifests.length} uninspected (a cap/limit may leave a ${kind} script undiscovered in an uninspected manifest)`
+                  : `no ${kind} script in package.json; a lockfile alone never implies a runnable command`,
           );
         } else {
           const manager = managerForManifest(scriptManifest);
@@ -342,7 +351,14 @@ export function discoverEcosystems(
   for (const kind of ["build", "test", "lint"] as const) configs[kind].sort(compareString);
 
   const status = ecosystems.length > 0 ? "detected" : "unknown";
-  if (status === "unknown") unresolved.push("ecosystem:unknown:no known manifest detected");
+  if (status === "unknown") {
+    const incompleteLimits = options.manifestDiscoveryLimits ?? [];
+    unresolved.push(
+      incompleteLimits.length > 0
+        ? `ecosystem:unknown:manifest discovery incomplete (${incompleteLimits.join("; ")}); absence of a known manifest cannot be established`
+        : "ecosystem:unknown:no known manifest detected",
+    );
+  }
   const discovery: EcosystemDiscovery = Object.freeze({
     status,
     ecosystems: Object.freeze(ecosystems),
@@ -401,7 +417,11 @@ export interface NestedManifestDiscoveryOptions {
 }
 
 export interface NestedManifestDiscovery {
-  /** Sorted repo-relative manifest and lockfile paths, root included. */
+  /**
+   * Sorted repo-relative manifest and lockfile paths, root included, plus a
+   * `gradlew` wrapper found beside its `build.gradle`/`build.gradle.kts`
+   * (so nested-wrapper binding works in clean checkouts).
+   */
   readonly paths: readonly string[];
   /** Named limits/skips explaining any incompleteness; empty when complete. */
   readonly limits: readonly string[];
@@ -442,6 +462,7 @@ export async function discoverNestedManifestPaths(
     if (!limits.includes(limit)) limits.push(limit);
   };
   const paths: string[] = [];
+  const wrapperPaths: string[] = [];
   let scanned = 0;
   let stopped = false;
   const walk = async (absoluteDir: string, relativeDir: string, depth: number): Promise<void> => {
@@ -481,6 +502,13 @@ export async function discoverNestedManifestPaths(
         continue;
       }
       if (!entry.isFile()) continue;
+      // A Gradle wrapper is not a manifest, but nested-wrapper binding needs
+      // it (only beside its build manifest, filtered after the walk).
+      if (entry.name === "gradlew") {
+        if (isSensitiveFile(entry.name)) pushLimitOnce(`sensitive-skipped:${relativePath}`);
+        else wrapperPaths.push(relativePath);
+        continue;
+      }
       if (!isManifestOrLockfileName(entry.name)) continue;
       if (isSensitiveFile(entry.name)) {
         pushLimitOnce(`sensitive-skipped:${relativePath}`);
@@ -497,6 +525,11 @@ export async function discoverNestedManifestPaths(
   };
   await walk(workspaceRoot, "", 0);
   if (options.signal?.aborted) pushLimitOnce("cancelled:nested-manifest-discovery");
+  for (const wrapper of wrapperPaths) {
+    const dir = dirOfPath(wrapper);
+    const hasBuildManifest = paths.some((p) => dirOfPath(p) === dir && (baseName(p) === "build.gradle" || baseName(p) === "build.gradle.kts"));
+    if (hasBuildManifest) paths.push(wrapper);
+  }
   paths.sort(compareString);
   return { paths, limits };
 }
@@ -650,13 +683,22 @@ const PORCELAIN_V1_CODES: ReadonlySet<string> = new Set([" ", "M", "T", "A", "D"
  */
 export function parseGitStatusPorcelainZ(text: string): { readonly entries: readonly GitStatusEntry[]; readonly malformed: number } {
   const tokens = text.split("\u0000");
+  // `-z` framing: every record is NUL-terminated. Non-empty output without a
+  // trailing NUL ends in an unterminated (truncated) record — malformed,
+  // never a complete entry (the fingerprint caller stays uncacheable).
+  const unterminated = text.length > 0 && !text.endsWith("\u0000");
   const entries: GitStatusEntry[] = [];
   let malformed = 0;
   let index = 0;
   while (index < tokens.length) {
+    const tokenIndex = index;
     const token = tokens[index] ?? "";
     index += 1;
     if (token === "") continue;
+    if (unterminated && tokenIndex === tokens.length - 1) {
+      malformed += 1;
+      continue;
+    }
     if (token.length < 4 || token[2] !== " ") {
       malformed += 1;
       continue;
@@ -677,9 +719,10 @@ export function parseGitStatusPorcelainZ(text: string): { readonly entries: read
       continue;
     }
     if (indexCode === "R" || indexCode === "C") {
+      const previousIndex = index;
       const previousRaw = tokens[index];
       index += 1;
-      if (previousRaw === undefined || previousRaw === "") {
+      if (previousRaw === undefined || previousRaw === "" || (unterminated && previousIndex === tokens.length - 1)) {
         malformed += 1;
         continue;
       }

@@ -1247,7 +1247,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               // Unreadable/unparseable manifest: no scripts are claimed for it.
             }
           }
-          const discovery = discoverEcosystems([...pathSet], { packageJsonScripts });
+          const discovery = discoverEcosystems([...pathSet], { packageJsonScripts, manifestDiscoveryLimits: nestedManifests.limits });
           const diff = changedSymbolDiff(changedFiles, { tierForPath: () => "unknown" });
           extra = renderEcosystemAndChangedFiles(discovery, diff);
           if (nestedManifests.limits.length > 0) {

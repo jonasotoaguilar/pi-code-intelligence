@@ -94,6 +94,40 @@ describe("handoff bundle (slice 7)", () => {
     assert.equal(outcome.spans[0]?.tier, "textual-partial");
   });
 
+  it("hashless span is never accepted as verified: withheld and re-retrieved (blocker 4)", async () => {
+    const hashless: HandoffSpan = { relativePath: "src/main.go", language: "go", tier: "textual-partial", startLine: 1, endLine: 10 };
+    const hashlessBundle = bundle({ spans: [hashless] });
+    // With a content reader available, a hashless span still cannot verify.
+    const noRetriever = await verifyHandoffBundle(hashlessBundle, current, {
+      readContentHash: async () => "a".repeat(64),
+    });
+    assert.equal(noRetriever.status, "re-retrieve");
+    assert.deepEqual(noRetriever.spans, []);
+    assert.equal(noRetriever.stale[0]?.relativePath, "src/main.go");
+    assert.equal(noRetriever.stale[0]?.tier, "textual-partial", "label preserved on the withheld span");
+    // With a retriever, fresh spans replace it; sender span never reused as verified.
+    const fresh: HandoffSpan = { ...hashless, contentHash: "f".repeat(64) };
+    const withRetriever = await verifyHandoffBundle(hashlessBundle, current, {
+      readContentHash: async () => "a".repeat(64),
+      retrieve: async () => [fresh],
+    });
+    assert.equal(withRetriever.status, "re-retrieve");
+    assert.deepEqual(withRetriever.spans.map((s) => s.contentHash), ["f".repeat(64)]);
+    assert.equal(withRetriever.spans[0]?.tier, "textual-partial", "labels never upgraded");
+    // No reader at all: matching revision alone must not accept a hashless span.
+    const noReader = await verifyHandoffBundle(hashlessBundle, current);
+    assert.notEqual(noReader.status, "accepted");
+    assert.equal(noReader.status, "re-retrieve");
+    assert.deepEqual(noReader.spans, []);
+    // Mixed: verified hashed span is reused (partial), hashless withheld.
+    const mixed = await verifyHandoffBundle(bundle({ spans: [span, hashless] }), current, {
+      readContentHash: async () => "a".repeat(64),
+    });
+    assert.equal(mixed.status, "partial");
+    assert.deepEqual(mixed.spans.map((s) => s.contentHash), ["a".repeat(64)]);
+    assert.equal(mixed.stale[0]?.contentHash, undefined);
+  });
+
   it("cross-worktree bundle is rejected outright: retriever is never consulted and no span is delivered", async () => {
     let retrieverCalls = 0;
     const outcome = await verifyHandoffBundle(bundle(), {

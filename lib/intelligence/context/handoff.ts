@@ -287,19 +287,48 @@ export async function verifyHandoffBundle(
     };
   }
   if (options.readContentHash === undefined) {
+    // Revision alone never verifies a hashless span: without a content hash
+    // there is nothing to re-verify against, so it is withheld (partial when
+    // hashed spans remain, re-retrieve when none do).
+    const hashless = bundle.spans.filter((s) => s.contentHash === undefined);
+    if (hashless.length === 0) {
+      return {
+        status: "accepted",
+        action: "reuse",
+        spans: bundle.spans,
+        stale: [],
+        detail: "worktree identity and revision re-verified",
+      };
+    }
+    if (hashless.length === bundle.spans.length) {
+      return {
+        status: "re-retrieve",
+        action: "re-retrieve",
+        reason: "content-mismatch",
+        spans: await freshSpans(bundle, current, options.retrieve),
+        stale: bundle.spans,
+        detail: `${hashless.length} handoff span(s) lack a content hash and cannot be verified; re-retrieve`,
+      };
+    }
+    const hashed = bundle.spans.filter((s) => s.contentHash !== undefined);
     return {
-      status: "accepted",
+      status: "partial",
       action: "reuse",
-      spans: bundle.spans,
-      stale: [],
-      detail: "worktree identity and revision re-verified",
+      reason: "content-mismatch",
+      spans: hashed,
+      stale: hashless,
+      detail: `${hashless.length} handoff span(s) lack a content hash and cannot be verified; withheld, ${hashed.length} revision-verified`,
     };
   }
   const accepted: HandoffSpan[] = [];
   const stale: HandoffSpan[] = [];
+  let hashlessCount = 0;
   for (const span of bundle.spans) {
     if (span.contentHash === undefined) {
-      accepted.push(span);
+      // Per-span verification contract: a hashless span can never be
+      // accepted as verified — withhold it exactly like a mismatch.
+      hashlessCount += 1;
+      stale.push(span);
       continue;
     }
     let currentHash: string | undefined;
@@ -314,6 +343,10 @@ export async function verifyHandoffBundle(
       stale.push(span);
     }
   }
+  const staleDetail =
+    hashlessCount > 0
+      ? `${stale.length} handoff span(s) withheld (${hashlessCount} without a content hash, cannot be verified)`
+      : `${stale.length} handoff span(s) no longer match current content`;
   if (stale.length === 0) {
     return { status: "accepted", action: "reuse", spans: accepted, stale, detail: "identity, revision and content hashes re-verified" };
   }
@@ -324,7 +357,7 @@ export async function verifyHandoffBundle(
       reason: "content-mismatch",
       spans: await freshSpans(bundle, current, options.retrieve),
       stale,
-      detail: `${stale.length} handoff span(s) no longer match current content; re-retrieve`,
+      detail: `${staleDetail}; re-retrieve`,
     };
   }
   return {
@@ -333,7 +366,7 @@ export async function verifyHandoffBundle(
     reason: "content-mismatch",
     spans: accepted,
     stale,
-    detail: `${stale.length} handoff span(s) stale and withheld; ${accepted.length} re-verified`,
+    detail: `${staleDetail}; ${accepted.length} re-verified`,
   };
 }
 
