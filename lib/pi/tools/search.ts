@@ -1472,6 +1472,9 @@ export function createSearchTool(
     const retrieveDeps = {
       ...plan.providers,
       budgets,
+      // Slice 1 planner gate, inherited from the shared explore deps and set at registration
+      // by the composition; absent/false keeps the shipped search budgets and expansion.
+      ...(deps.plannerBudgets === true ? { plannerBudgets: true } : {}),
       ...(deps.now === undefined ? {} : { now: deps.now }),
     };
     try {

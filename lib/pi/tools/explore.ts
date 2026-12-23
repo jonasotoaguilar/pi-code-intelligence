@@ -71,6 +71,11 @@ export interface ExploreToolDeps {
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { role: string; modelProfile: string };
   budgets?: Partial<ExploreBudgets>;
+  /**
+   * Slice 1 planner gate (`features.plannerBudgets`), set at registration like
+   * `knowledgeRetrieval`. Absent/false: the shipped budgets and expansion, byte for byte.
+   */
+  plannerBudgets?: boolean;
   now?: () => number;
   /** Injected by the composition root; absent, nothing is measured. */
   telemetry?: () => TelemetryRecorder | undefined;
@@ -365,7 +370,12 @@ export function createExploreTool(
           ...(content === undefined ? {} : { content }),
           ctx: requestContext,
         },
-        { ...providers, budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
+        {
+          ...providers,
+          budgets,
+          ...(deps.plannerBudgets === true ? { plannerBudgets: true } : {}),
+          ...(deps.now === undefined ? {} : { now: deps.now }),
+        },
       );
     } finally {
       signal?.removeEventListener("abort", abort);

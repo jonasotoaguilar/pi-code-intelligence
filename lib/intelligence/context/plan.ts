@@ -887,6 +887,21 @@ export function planToExploreBudgets(plan: ContextPlan): ExploreBudgets {
   });
 }
 
+/**
+ * The plan's explore budgets narrowed field-by-field against `ceilings`: every value is the
+ * smaller of the plan budget and the ceiling, so a plan factor above a ceiling (an explorer or
+ * explain-flow profile) can never widen a call past what the ceilings already allow. Pure.
+ */
+export function narrowExploreBudgets(plan: ContextPlan, ceilings: ExploreBudgets): ExploreBudgets {
+  const planned = planToExploreBudgets(plan);
+  const keys = Object.keys(ceilings) as Array<keyof ExploreBudgets>;
+  const narrowed = { ...ceilings } as Record<keyof ExploreBudgets, number>;
+  for (const key of keys) {
+    narrowed[key] = Math.min(planned[key], ceilings[key]);
+  }
+  return Object.freeze(narrowed as ExploreBudgets);
+}
+
 export interface EvidenceOptions {
   readonly requestedEvidence: readonly EvidenceIntent[];
   /** Surrounding lines for non-primary items, inside the shipped 0–5 bound. */

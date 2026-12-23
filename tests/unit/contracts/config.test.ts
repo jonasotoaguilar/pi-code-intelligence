@@ -29,6 +29,7 @@ describe("DEFAULT_CONFIG", () => {
         knowledgeRetrieval: false,
         autoTest: false,
         rewrite: true,
+        plannerBudgets: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -69,6 +70,18 @@ describe("DEFAULT_CONFIG", () => {
     const disabled = resolve({ projectTrusted: true, global: { features: { rewrite: false } } });
     assert.equal(disabled.config.features.rewrite, false);
     assert.equal(disabled.sources["features.rewrite"], "global");
+  });
+
+  it("keeps the planner budgets flag off until it is turned on explicitly", () => {
+    assert.equal(DEFAULT_CONFIG.features.plannerBudgets, false);
+    const resolved = resolve();
+    assert.equal(resolved.config.features.plannerBudgets, false);
+    assert.equal(resolved.sources["features.plannerBudgets"], "default");
+    const enabled = resolve({ projectTrusted: true, session: { features: { plannerBudgets: true } } });
+    assert.equal(enabled.config.features.plannerBudgets, true);
+    assert.equal(enabled.sources["features.plannerBudgets"], "session");
+    assert.deepEqual(enabled.diagnostics, []);
+    assert.deepEqual(restartRequired(resolved.config, enabled.config), []);
   });
 
   it("ships cie as the structural provider by default; the removed value is invalid", () => {
@@ -243,6 +256,16 @@ describe("validateConfigLayer", () => {
       assert.equal(result.ok, false, String(value));
       if (result.ok) continue;
       assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.autoTest"));
+    }
+  });
+
+  it("accepts the planner budgets flag as a boolean only", () => {
+    assert.equal(validateConfigLayer({ features: { plannerBudgets: true } }).ok, true);
+    for (const value of ["yes", 1, null]) {
+      const result = validateConfigLayer({ features: { plannerBudgets: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.plannerBudgets"));
     }
   });
 
@@ -429,6 +452,27 @@ describe("resolveConfig project layer safety", () => {
     });
     assert.equal(tighten.config.features.knowledgeRetrieval, false);
     assert.equal(tighten.sources["features.knowledgeRetrieval"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+  });
+
+  it("lets a project tighten the planner budgets flag but never widen it", () => {
+    const widen = resolve({
+      projectTrusted: true,
+      project: { features: { plannerBudgets: true } },
+    });
+    assert.equal(widen.config.features.plannerBudgets, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.plannerBudgets"],
+    );
+
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { features: { plannerBudgets: true } },
+      project: { features: { plannerBudgets: false } },
+    });
+    assert.equal(tighten.config.features.plannerBudgets, false);
+    assert.equal(tighten.sources["features.plannerBudgets"], "project");
     assert.deepEqual(tighten.diagnostics, []);
   });
 

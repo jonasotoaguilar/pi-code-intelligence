@@ -161,6 +161,13 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "policy, tighten-only for project layers, trusted workspaces only; ships off until T4/T6 measure selection " +
       "recall and loop savings",
   },
+  "features.plannerBudgets": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Engine evolution slice 1: `lib/pi/index.ts` reads it at search/explore registration and passes it to retrieval as the `plannerBudgets` dep; with it on, the `plan.ts` task-kind + role/model profiles narrow budgets inside the shipped hard ceilings and expansion is tier-aware (no AST-unit expansion for textual-partial/unsupported-tier primaries). It ships off because no slice-0 arm has measured the narrowing per task kind and language yet, and with it off the shipped budgets and expansion are byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.plannerBudgets" }],
+  },
   "features.rewrite": {
     value: true,
     status: "alive",
@@ -374,6 +381,7 @@ describe("shipped defaults (B04 audit)", () => {
     assert.deepEqual(alive.sort(), [
       "features.incrementalResults",
       "features.outputShaping",
+      "features.plannerBudgets",
       "features.rewrite",
       "features.search",
     ]);

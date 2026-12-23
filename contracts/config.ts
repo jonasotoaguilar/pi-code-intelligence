@@ -51,6 +51,13 @@ const features = Type.Object(
     autoTest: Type.Boolean(),
     /** Scoped multifile literal rewrite tool; default on, tighten-only in project layers. */
     rewrite: Type.Boolean(),
+    /**
+     * Planner-driven budgets for search/explore (Context Engine evolution slice 1): when on, the
+     * `plan.ts` task-kind + role/model narrowing applies inside the shipped hard ceilings and
+     * AST-unit expansion is tier-aware. Default off: the shipped budgets and expansion are
+     * unchanged byte for byte. Tighten-only in project layers, like the other gate arms.
+     */
+    plannerBudgets: Type.Boolean(),
   },
   strict,
 );
@@ -169,6 +176,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     knowledgeRetrieval: false,
     autoTest: false,
     rewrite: true,
+    plannerBudgets: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -218,6 +226,7 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.knowledgeRetrieval",
   "features.autoTest",
   "features.rewrite",
+  "features.plannerBudgets",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

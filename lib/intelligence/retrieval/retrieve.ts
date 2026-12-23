@@ -27,7 +27,8 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { DEFAULT_EXPLORE_BUDGETS, LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { deriveContextPlan, narrowExploreBudgets, type ContextPlan } from "../context/plan.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -148,6 +149,12 @@ export interface ExploreRetrievalDeps {
   /** Bound of that lazy creation, for the limitation text. */
   readonly lazyIndexMs?: number;
   readonly budgets?: Partial<ExploreBudgets>;
+  /**
+   * Slice 1 planner gate (`features.plannerBudgets` at the composition). Absent/false is the
+   * shipped call unchanged; true narrows budgets by the derived ContextPlan inside the shipped
+   * hard ceilings and makes expansion tier-aware. Read once per call, never widened here.
+   */
+  readonly plannerBudgets?: boolean;
   readonly now?: () => number;
 }
 
@@ -446,7 +453,36 @@ export async function retrieveExploration(
   // A question that asks for a set must not be cut by the caps that bound a lookup's relevance answer.
   const baseBudgets = widenForEnumeration(request.query, mergeBudgets(deps.budgets));
   // Explicit file names outrank the default two-term lookup window.
-  const budgets = widenForExplicitPaths(explicitPathTerms(intent), baseBudgets);
+  const widenedBudgets = widenForExplicitPaths(explicitPathTerms(intent), baseBudgets);
+  // Slice 1: only behind the gate, the plan narrows. Ceilings are the smaller of what this call
+  // would otherwise have run with and the shipped hard ceilings, so the plan can never widen a
+  // call (enumeration/explicit-path widening included) past either bound. Off: `widenedBudgets`
+  // passes through untouched and no plan is derived.
+  let plannerPlan: ContextPlan | undefined;
+  let budgets = widenedBudgets;
+  if (deps.plannerBudgets === true) {
+    plannerPlan = deriveContextPlan({
+      query: request.query,
+      request: { role: request.ctx.role, modelProfile: request.ctx.modelProfile, deadlineMs: request.ctx.deadlineMs },
+    });
+    const ceilings: ExploreBudgets = {
+      initialCandidates: Math.min(widenedBudgets.initialCandidates, DEFAULT_EXPLORE_BUDGETS.initialCandidates),
+      maxModelTokens: Math.min(widenedBudgets.maxModelTokens, DEFAULT_EXPLORE_BUDGETS.maxModelTokens),
+      maxItems: Math.min(widenedBudgets.maxItems, DEFAULT_EXPLORE_BUDGETS.maxItems),
+      snippetMaxLines: Math.min(widenedBudgets.snippetMaxLines, DEFAULT_EXPLORE_BUDGETS.snippetMaxLines),
+      snippetMaxItems: Math.min(widenedBudgets.snippetMaxItems, DEFAULT_EXPLORE_BUDGETS.snippetMaxItems),
+      primarySlots: Math.min(widenedBudgets.primarySlots, DEFAULT_EXPLORE_BUDGETS.primarySlots),
+      perGroupLimit: Math.min(widenedBudgets.perGroupLimit, DEFAULT_EXPLORE_BUDGETS.perGroupLimit),
+      expansionTargets: Math.min(widenedBudgets.expansionTargets, DEFAULT_EXPLORE_BUDGETS.expansionTargets),
+      expansionLimit: Math.min(widenedBudgets.expansionLimit, DEFAULT_EXPLORE_BUDGETS.expansionLimit),
+      deadlineMs: Math.min(widenedBudgets.deadlineMs, DEFAULT_EXPLORE_BUDGETS.deadlineMs),
+      lazyInitMs: Math.min(widenedBudgets.lazyInitMs, DEFAULT_EXPLORE_BUDGETS.lazyInitMs),
+      maxTerms: Math.min(widenedBudgets.maxTerms, DEFAULT_EXPLORE_BUDGETS.maxTerms),
+      knowledgeCandidates: Math.min(widenedBudgets.knowledgeCandidates, DEFAULT_EXPLORE_BUDGETS.knowledgeCandidates),
+      knowledgeSlots: Math.min(widenedBudgets.knowledgeSlots, DEFAULT_EXPLORE_BUDGETS.knowledgeSlots),
+    };
+    budgets = narrowExploreBudgets(plannerPlan, ceilings);
+  }
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
   let routing = routeContent(intent, request.content, budgets.maxTerms);
@@ -1052,6 +1088,7 @@ export async function retrieveExploration(
       budgets,
       remaining,
       request.requestedEvidence,
+      plannerPlan,
     );
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
@@ -1416,6 +1453,7 @@ async function expand(
   budgets: ExploreBudgets,
   remaining: () => number,
   requestedEvidence?: readonly EvidenceIntent[],
+  plannerPlan?: ContextPlan,
 ): Promise<"ok" | "cancelled"> {
   const structural = deps.structural;
   if (structural === undefined || remaining() <= 0) {
@@ -1434,7 +1472,7 @@ async function expand(
     const candidate = state.candidates.get(entry.id);
     return candidate === undefined ? [] : [{ ...candidate, order: index }];
   });
-  const targets =
+  const selectedTargets =
     selectGroups(ranked, {
       terms: intent.terms,
       primarySlots: budgets.primarySlots,
@@ -1442,6 +1480,23 @@ async function expand(
     })
       .groups.find((group) => group.group === "primary")
       ?.items.slice(0, budgets.expansionTargets) ?? [];
+  // Tier-aware expansion (slice 1, gate on only): AST-unit expansion follows only targets whose
+  // evidence is `verified` (verified-syntax or delegated-AST facts). An `inferred`/`ambiguous`
+  // primary is textual-partial or unsupported-tier evidence: it stays in the answer as labelled
+  // text, but no relationship round is spent pretending it names an AST unit, and the skip is a
+  // named limit so coverage stays honestly partial. Gate off: targets are exactly as shipped.
+  let targets = selectedTargets;
+  if (plannerPlan !== undefined) {
+    targets = selectedTargets.filter((target) => target.confidence === "verified");
+    for (const skipped of selectedTargets) {
+      if (skipped.confidence === "verified") continue;
+      const name = bareSymbolName(skipped.symbol) ?? skipped.symbol ?? skipped.relativePath;
+      state.limits.push(`expansion-skipped:textual-tier:${name}`);
+    }
+    if (targets.length === 0) {
+      return "ok";
+    }
+  }
   if (targets.length === 0) {
     return "ok";
   }
@@ -1580,6 +1635,12 @@ async function expand(
   const depthTwo =
     gapSymbol ?? (ambiguous === undefined ? undefined : bareSymbolName(ambiguous.symbol));
   if (depthTwo === undefined) {
+    return "ok";
+  }
+  // Gate on, the plan's depth/rounds stop depth two the same way `decideExpansion` would; the
+  // gap is named instead of silently dropped, so completeness cannot overclaim.
+  if (plannerPlan !== undefined && (plannerPlan.depth < 2 || plannerPlan.expansion.maxRounds === 0)) {
+    state.limits.push(`expansion-skipped:planner-depth:${depthTwo}`);
     return "ok";
   }
   if (remaining() <= 0) {
