@@ -206,7 +206,7 @@ describe("explore on the installed host", () => {
     const rendered = text(record);
     assert.match(rendered, /src\/session\.ts:10/);
     assert.doesNotMatch(rendered, /codegraph/i);
-    assert.match(rendered, /^Budget: ~\d+ model-visible tokens \(estimate, bytes\/4\)$/m);
+    assert.match(rendered, /Budget: ~\d+ model-visible tokens \(estimate, bytes\/4\)$/m);
   });
 
   test("a protocol literal that is not a symbol is found by the text path", async (t) => {
@@ -272,7 +272,7 @@ describe("explore on the installed host", () => {
     assert.ok(structural, JSON.stringify(result.coverage.providers));
     assert.equal(structural.status, "answered", "CIE segment fallback answers the natural-language query structurally");
     const rendered = text(record);
-    assert.match(rendered, /^providers: cie \(structural\) answered/m);
+    assert.match(rendered, /providers: cie \(structural\) answered/m);
     assert.doesNotMatch(rendered, /codegraph/i);
     assert.match(rendered, /src\/session\.ts:10/, "the implementation is located natively");
   });

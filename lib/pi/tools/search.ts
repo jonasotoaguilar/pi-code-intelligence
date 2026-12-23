@@ -47,7 +47,7 @@ import {
   detectEvidenceIntents,
   type EvidenceIntent,
 } from "../../intelligence/intent/requested.ts";
-import { asksForTests, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { asksForTests, estimateRenderedTokens, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
@@ -105,20 +105,16 @@ export const SEARCH_TOOL_DESCRIPTION =
   "explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text/paths/counts. " +
   "Bash stays for builds, tests, git, scripts, running. " +
   "Query shape routes automatically; ask the whole question: " +
-  'search({query:"application/json"}) literal; ' +
-  'search({query:"src/**/*.ts"}) files; ' +
-  'search({query:"refreshSession"}) definition; ' +
-  'search({query:"who calls refreshSession?"}) verified callers; ' +
-  'search({query:"which tests cover refreshSession?"}) tests (static, not proof of coverage). ' +
-  "Quotes = literal. Ask who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
+  'literal search({query:"application/json"}); files search({query:"src/**/*.ts"}); definition search({query:"refreshSession"}); verified callers search({query:"who calls refreshSession?"}); tests (static, not proof of coverage) search({query:"which tests cover refreshSession?"}). ' +
+  "Quotes = literal. Ask whole questions: who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
   "Same anchor: ONE search query \u2014 " +
   'search({query:"who calls X, which tests cover X, what breaks if I change X, related context?"})' +
-  " \u2014 callers+importers+tests+impact+related/flow (per-type coverage). " +
+  " \u2014 callers+importers+tests+impact+related/flow, per-type coverage. " +
   "Distinct anchors: parallel independent search calls in one turn (Codemode too); split if anchors differ/budget truncates. " +
-  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; combine plain text/path/count/files/context/read-outline (outline:true/reads) in focus, read only missing bodies. " +
-  "Beyond Bash grep search also gives: re-export origin, importers direct vs via re-export, verified labels vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. " +
+  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; add read-outline (outline:true/reads) only for missing bodies. " +
+  "Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. " +
   'scope/workdir: search({query:"refreshSession",scope:"src"}); search({query:"refreshSession",workdir:"../wt",scope:"src"}). ' +
-  "Stop: complete-within-scope, no limits/unresolved = stop. Partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges not shown.";
+  "Results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges not shown.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -409,7 +405,7 @@ export const SEARCH_PROMPT_SNIPPET =
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
   "search task-first: task -> needed evidence -> exact search call(s) (definition/callers/importers/re-export origin/tests/impact/related/statements/paths/counts); same-anchor = ONE combined query, distinct anchors = parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
-  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; combine plain text/path/count/files/context with read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, direct vs via re-export importers, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. Stop on complete-within-scope, no limits/unresolved; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence.",
+  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; add read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. Follow the result Stop line (last): complete-within-scope = stop; partial = its named limit once, never re-grep; empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -1596,6 +1592,12 @@ export function createSearchTool(
               : {}),
             ...(omitted > 0 && result.coverage.completeness === "complete-within-scope" ? { completeness: "partial" as const } : {}),
           },
+        };
+        // The estimate prices the page actually shown (sliced groups, Stop line included),
+        // not the unpaginated answer behind it.
+        shown = {
+          ...shown,
+          coverage: { ...shown.coverage, estimatedTokens: estimateRenderedTokens(formatExploreResult(shown)) },
         };
       }
       recordDelivered(shown, workspace.root, ctx, toolCallId);

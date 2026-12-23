@@ -332,6 +332,8 @@ describe("search tool routing", () => {
     const structured = outcome["structuredContent"] as ExploreResult;
     assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
     assert.equal(structured.outcome, "found");
+    // T8: the decisive Stop line is the last line of a structural search result.
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: /, text);
   });
 
   test("bare identifiers that are also routing words still request their definitions", async () => {
@@ -444,12 +446,16 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the mini-training rewrite: description 1932 + snippet 80 + guidelines 864 + parameters 982 = 3858 <= 4300 (caps 2300/160/900/1200/4300; per-variable Bash equivalents move to schema descriptions, description/guidelines teach task-first combinations and structural extras, with no why-it-is-better prose).
-    assert.equal(bytes(tool.description), 1932);
+    // Exact arithmetic after the T8 trim (the result tail carries the decisive Stop line, so
+    // description/guidelines no longer repeat the full stop rule twice): description 1857 +
+    // snippet 80 + guidelines 769 + parameters 982 = 3688 <= 4300 (caps 2300/160/900/1200/4300;
+    // per-variable Bash equivalents stay in schema descriptions, description/guidelines teach
+    // task-first combinations and structural extras, with no why-it-is-better prose).
+    assert.equal(bytes(tool.description), 1857);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 864);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 769);
     assert.equal(bytes(parameterBytes), 982);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3858);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3688);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {

@@ -11,7 +11,7 @@ import { TEST_DEMAND_PATTERN } from "../intent/requested.ts";
 export interface ExploreBudgets {
   /** Candidate bound per provider call. */
   readonly initialCandidates: number;
-  /** Model-visible tokens allowed in the answer, estimated as bytes/4. */
+  /** Model-visible tokens allowed in the rendered answer, estimated as rendered bytes/4. */
   readonly maxModelTokens: number;
   /** Locations the answer may contain in total. */
   readonly maxItems: number;
@@ -59,8 +59,17 @@ export const DEFAULT_EXPLORE_BUDGETS: ExploreBudgets = Object.freeze({
   knowledgeSlots: 2,
 });
 
-/** Estimated model-visible tokens of one location line, when no source text is shown. */
+/**
+ * Estimated model-visible tokens of one location line, when no source text is shown. Retained
+ * only as the per-slot reserve allowance while shaping; the reported estimate itself is priced
+ * from the fully rendered text (labels, gutters, headers and footers included).
+ */
 export const LOCATION_TOKEN_COST = 8;
+
+/** Honest rendered-text token estimate: UTF-8 bytes of the exact model-visible text, divided by 4. */
+export function estimateRenderedTokens(text: string): number {
+  return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+}
 
 export function mergeBudgets(overrides: Partial<ExploreBudgets> | undefined): ExploreBudgets {
   return { ...DEFAULT_EXPLORE_BUDGETS, ...(overrides ?? {}) };

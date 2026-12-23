@@ -9,6 +9,7 @@ import {
   type EvidenceIntent,
 } from "../../../../lib/intelligence/intent/requested.ts";
 import { retrieveExploration } from "../../../../lib/intelligence/retrieval/retrieve.ts";
+import { formatExploreResult } from "../../../../lib/intelligence/retrieval/render.ts";
 import {
   contextFor,
   createFixture,
@@ -533,7 +534,15 @@ describe("multi-intent retrieval", () => {
       },
     );
     assert.deepEqual(groupsOf(result), ["primary", "test", "caller"]);
-    assert.equal(result.coverage.estimatedTokens, 32);
+    // Honest rendered-byte accounting: the 32-token bound prices labels/gutters/footer too,
+    // so the reserved slots overshoot it — named numerically, never silent.
+    const rendered = formatExploreResult(result);
+    assert.equal(result.coverage.estimatedTokens, Math.ceil(Buffer.byteLength(rendered, "utf8") / 4), rendered);
+    assert.ok(result.coverage.estimatedTokens > 32, String(result.coverage.estimatedTokens));
+    assert.ok(
+      result.coverage.limits.some((limit) => /^token-budget:32 exceeded-by:\d+$/.test(limit)),
+      result.coverage.limits.join(" | "),
+    );
     assert.equal(result.coverage.truncated, true);
     assert.equal(result.groups.find((group) => group.group === "test")?.items.length, 2);
     assert.equal(result.groups.find((group) => group.group === "caller")?.items.length, 1);

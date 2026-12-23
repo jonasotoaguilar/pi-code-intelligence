@@ -852,8 +852,17 @@ describe("explore retrieval", () => {
     );
 
     assert.equal(result.coverage.truncated, true);
-    assert.ok(result.coverage.estimatedTokens <= 20, String(result.coverage.estimatedTokens));
-    assert.ok(result.coverage.limits.some((limit) => limit.startsWith("token-budget:")), result.coverage.limits.join(" | "));
+    // Honest accounting: the estimate prices the whole rendered text (labels, gutters,
+    // footer, Stop line), so with a 20-token bound the first shown item plus footer already
+    // overshoots — and the overage is named numerically instead of silently absorbed.
+    const rendered = formatExploreResult(result);
+    assert.equal(result.coverage.estimatedTokens, Math.ceil(Buffer.byteLength(rendered, "utf8") / 4), rendered);
+    assert.ok(result.coverage.estimatedTokens > 20, String(result.coverage.estimatedTokens));
+    assert.ok(
+      result.coverage.limits.some((limit) => /^token-budget:20 exceeded-by:\d+$/.test(limit)),
+      result.coverage.limits.join(" | "),
+    );
+    assert.match(rendered.split("\n").at(-1) ?? "", /^Stop: partial \u2014/, rendered);
   });
 
   test("nothing matched is an empty answer with the coverage caveat, not a claimed absence", async () => {

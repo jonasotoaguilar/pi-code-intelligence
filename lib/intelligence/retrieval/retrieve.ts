@@ -27,7 +27,8 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { DEFAULT_EXPLORE_BUDGETS, LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { DEFAULT_EXPLORE_BUDGETS, LOCATION_TOKEN_COST, asksForTests, estimateRenderedTokens, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { TEST_GROUP_NOTE, formatExploreResult, renderItemLines, snippetLineKeys } from "./render.ts";
 import { deriveContextPlan, narrowExploreBudgets, type ContextPlan } from "../context/plan.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
@@ -1220,12 +1221,16 @@ export async function retrieveExploration(
     let estimated = 0;
     let shown = 0;
     let snippets = 0;
+    // Source lines already delivered by earlier items (path + gutter + text), so overlapping
+    // excerpts are priced — and later rendered — once, never per item.
+    const deliveredLines = new Set<string>();
     // Dual-purpose `context` (search): surrounding lines for non-primary items only. Absent/0
     // keeps the shipped shaping byte-for-byte; primary snippets below are untouched either way.
     const contextLines = Math.max(0, Math.min(5, Math.floor(request.context ?? 0) || 0));
     const groups: ExploreGroup[] = [];
     for (const [groupIndex, group] of selection.groups.entries()) {
       const items: ExploreItem[] = [];
+      let testNoteCharged = false;
       const laterReserve = laterRequestedReserve(groupIndex);
       const isRequestedGroup = reserveByGroupIndex.has(groupIndex);
       const itemLimit =
@@ -1315,22 +1320,7 @@ export async function retrieveExploration(
             continue;
           }
         }
-        const cost = snippet === undefined ? LOCATION_TOKEN_COST : Math.ceil(Buffer.byteLength(snippet, "utf8") / 4);
-        const tokenLimit = budgets.maxModelTokens - laterReserve * LOCATION_TOKEN_COST;
-        if (estimated + cost > tokenLimit && shown > 0) {
-          state.truncated = true;
-          state.limits.push(`token-budget:${String(budgets.maxModelTokens)}`);
-          if (!isReservedItem) {
-            // Skip the rest of this group, not the whole answer: later requested groups
-            // still hold reserved slots within the tokens that remain.
-            break;
-          }
-          // A reserved slot is shown even past the token bound the earlier groups already
-          // spent; the limit above keeps the overage reported instead of silent.
-        }
-        estimated += cost;
-        shown += 1;
-        items.push({
+        const item: ExploreItem = {
           group: group.group,
           kind: candidate.kind,
           relativePath: candidate.relativePath,
@@ -1346,7 +1336,38 @@ export async function retrieveExploration(
           confidence: candidate.confidence,
           // The item is only shown when its own range verified, so its freshness is its own.
           freshness: candidate.freshness,
-        });
+        };
+        // Honest per-item pricing: the exact rendered lines of this item (label, location,
+        // signature, guttered snippet lines not already delivered, truncation note), plus the
+        // once-per-test-group caveat line when this is the group's first shown item. The final
+        // recount below then prices headers/footers too, so nothing model-visible is unpriced.
+        const renderedLines = renderItemLines({ group: group.group, label: group.label, items: [] }, item, deliveredLines);
+        let itemBytes = renderedLines.reduce((total, line) => total + Buffer.byteLength(line, "utf8") + 1, 0);
+        if (group.group === "test" && !testNoteCharged) {
+          itemBytes += Buffer.byteLength(TEST_GROUP_NOTE, "utf8") + 1;
+        }
+        const cost = Math.ceil(itemBytes / 4);
+        const tokenLimit = budgets.maxModelTokens - laterReserve * LOCATION_TOKEN_COST;
+        if (estimated + cost > tokenLimit && shown > 0) {
+          state.truncated = true;
+          state.limits.push(`token-budget:${String(budgets.maxModelTokens)}`);
+          if (!isReservedItem) {
+            // Skip the rest of this group, not the whole answer: later requested groups
+            // still hold reserved slots within the tokens that remain.
+            break;
+          }
+          // A reserved slot is shown even past the token bound the earlier groups already
+          // spent; the limit above keeps the overage reported instead of silent.
+        }
+        estimated += cost;
+        shown += 1;
+        if (group.group === "test") {
+          testNoteCharged = true;
+        }
+        for (const key of snippetLineKeys(item)) {
+          deliveredLines.add(key);
+        }
+        items.push(item);
       }
       if (items.length > 0) {
         groups.push({ group: group.group, label: group.label, items });
@@ -1409,16 +1430,57 @@ export async function retrieveExploration(
       }
     }
 
-    const result = baseResult(
-      request,
-      evidenceSelection.intent,
-      budgets,
-      state,
-      groups.length > 0 ? "found" : "empty",
-      estimated,
-      groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage",
-    );
-    return { ...result, groups };
+    // Final honest recount: `estimatedTokens` prices the exact rendered text (item labels,
+    // gutters, headers, footers and the Stop line included), not a per-item shortcut. When the
+    // rendered text exceeds the token bound — reserved slots are shown past it by design —
+    // the overage is named numerically as a limit (which keeps coverage partial) instead of
+    // being silently absorbed. The limit line itself is part of the rendered bytes, so the
+    // recount iterates until the named overage and the priced text agree.
+    const outcome: ExploreResult["outcome"] = groups.length > 0 ? "found" : "empty";
+    const emptyMessage =
+      groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage";
+    let overLimit: string | undefined;
+    let finalResult: ExploreResult | undefined;
+    for (let attempt = 0; attempt < 6 && finalResult === undefined; attempt += 1) {
+      const candidateResult: ExploreResult = {
+        ...baseResult(request, evidenceSelection.intent, budgets, state, outcome, estimated, emptyMessage),
+        groups,
+      };
+      const tokens = estimateRenderedTokens(formatExploreResult(candidateResult));
+      const over = tokens - budgets.maxModelTokens;
+      if (over <= 0) {
+        if (overLimit !== undefined) {
+          const at = state.limits.indexOf(overLimit);
+          if (at >= 0) state.limits.splice(at, 1);
+          overLimit = undefined;
+          continue;
+        }
+        finalResult = { ...candidateResult, coverage: { ...candidateResult.coverage, estimatedTokens: tokens } };
+        break;
+      }
+      const desired = `token-budget:${String(budgets.maxModelTokens)} exceeded-by:${String(over)}`;
+      if (desired === overLimit) {
+        finalResult = { ...candidateResult, coverage: { ...candidateResult.coverage, estimatedTokens: tokens } };
+        break;
+      }
+      if (overLimit !== undefined) {
+        const at = state.limits.indexOf(overLimit);
+        if (at >= 0) state.limits.splice(at, 1);
+      }
+      state.limits.push(desired);
+      overLimit = desired;
+    }
+    if (finalResult === undefined) {
+      const last: ExploreResult = {
+        ...baseResult(request, evidenceSelection.intent, budgets, state, outcome, estimated, emptyMessage),
+        groups,
+      };
+      finalResult = {
+        ...last,
+        coverage: { ...last.coverage, estimatedTokens: estimateRenderedTokens(formatExploreResult(last)) },
+      };
+    }
+    return finalResult;
   } catch (error) {
     state.limits.push(`internal-error:${error instanceof Error ? error.message : String(error)}`);
     return finish("error", "the retrieval pipeline failed; no evidence is claimed");
