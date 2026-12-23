@@ -1,6 +1,7 @@
 # ADR-0013: Native Code Intelligence Engine (CIE) evidence provider alongside CodeGraph fallback
 
 - Status: **proposed** (requires owner approval; does not change language/implementation rules by itself)
+  — *annotated after implementation; see “Current status” at the end, which supersedes the proposed-state claims below where they conflict. The original text is preserved as history.*
 - Date: 2026-12-20
 - Related: ADR-0001 (TypeScript/all-TS constraint), ADR-0005 (CodeGraph transport),
   `docs/CODE_INTELLIGENCE_ENGINE_ARCHITECTURE.md`, `docs/BASH_EXPLORATION_PATTERNS.md`,
@@ -95,3 +96,67 @@ TS origin resolution on gold facts, worktree sharing/freshness/multi-session beh
 latency/RSS/packaging budgets before promotion or changing defaults. Storage alternatives and
 vector/native options remain evaluated candidates, not adopted dependencies. Web research for
 some DB queries was provider-rate-limited; facts were verified by direct fetch of official pages.
+
+## Current status (annotation, added after implementation)
+
+What **shipped** (and is the default):
+
+- CIE is implemented in TypeScript per the proposed decision and is the only
+  active structural provider (`providers.structural: "cie"` is the default;
+  `"none"` composes no structural provider). There is no fallback structural
+  provider in production composition.
+- Statement/origin resolution shipped beyond the TS-first MVP: a pure JS/TS
+  resolver plus a multilang resolver graph and syntax tier for the languages
+  listed in `docs/CODE_INTELLIGENCE_ENGINE_ARCHITECTURE.md` §6; JSON/YAML
+  relationship queries remain honest typed `unsupported`.
+- Storage shipped as designed: one default global SQLite store (`node:sqlite`,
+  path configurable via `PI_CIE_INDEX_STORE` or a manager `storePath`) with
+  content-addressed `blob_facts` shared across worktrees (committed facts are
+  reused on later loads; concurrent cold worktrees may both parse the same blob
+  once before dedupe to one fact row at commit — and the persisted facts embed
+  source-derived statement/declaration/call text slices, signatures, identifiers
+  and paths, so the store is not hashes-only and must be treated as holding
+  source-derived text) and per-workspace
+  manifests with monotonic revisions; an identical-entry manifest replace is a
+  no-op that keeps the stored revision. Multi-language facts are **not**
+  persisted in the store (reparsed per build, per-process cache).
+- Freshness shipped further than proposed: production composition enables
+  manager `fs.watch` watching (an explicit `start()` watches all
+  then-registered workspaces, and a workspace newly registered after the
+  manager has started is watched on registration; but an implicit start
+  via a first refresh watches only the refreshed workspace — a previously
+  registered other workspace stays unwatched until its own successful
+  refresh, an explicit `watch()`, or a later explicit `start()`;
+  recursive preferred with non-recursive fallback; the watcher ignores
+  the manager's own store DB/sidecars even inside the watched root),
+  proven edit/write/rewrite results and possible-mutation successful
+  bash results (resolved target workdir; provably read-only single
+  commands skipped — for Git the allowlist is deliberately minimal: only `git status` in recognised forms and the exact `git branch --show-current` are provably read-only, and every other git command (`git diff`/`git show`/`git log` in every form, with or without `--no-ext-diff`/`--no-textconv`, `--check`, pickaxe `-S`/`-G`, line-history `-L`, `--binary`, `--output` tricks, …) counts as a possible mutation, since repo config (`diff.external`, `diff.<driver>.textconv`) or gitattributes can make the diff machinery execute a configured external diff/textconv driver and Git's option surface is too large to prove safe forms soundly; a debounced false-positive freshness note is accepted by design — never a missed write) note the primed workspace,
+  and the provider warm cache is gated by the on-disk HEAD token **and**
+  by manager pending/refreshing/stale state plus store manifest revision
+  — a manager-driven miss reuses the manager's held fresh snapshot
+  instead of a second scan only on an exact-key hit whose recorded disk
+  HEAD token still equals the token read at build attempt 1 (plus a
+  fresh held snapshot at the current store revision), while a cold/key/
+  HEAD-token miss, any HEAD-change retry, and `synchronize` always force
+  a scan. See `docs/CIE_WORKSPACE_SCENARIOS.md` for the scenario matrix.
+
+What remains **not implemented** (proposed-decision items that did not ship):
+
+- **SQLite WAL + leases/epochs for multi-session** (decision 4): no leases,
+  epochs, lock files, or shared daemon exist. Coordination is WAL requested
+  at open + `busy_timeout` + `BEGIN IMMEDIATE` transactions + manifest
+  revision detection. Cross-process contention beyond the busy timeout is
+  bounded by typed failures and is not spawned-process stress-proven.
+- **Poll backstop in production:** the manager supports `pollIntervalMs`, but
+  production composition does not configure it; watcher + mutation notes +
+  per-ref byte verification carry freshness, with the documented gap that a
+  watcher-missed external edit may delay discovery of brand-new symbols.
+- **Rust/native core** (decision 6): not implemented under this ADR; it
+  remains gated by ADR-0014's measured benchmark/security criteria.
+- **Automatic fact garbage collection:** superseded blob facts are removed
+  only by an explicit prune store call, which production never runs.
+
+The “Not verified / open” section above is retained verbatim as the record of
+what was unproven at proposal time; the shipped behavior and its tests are
+documented in the architecture doc and the scenario matrix instead.

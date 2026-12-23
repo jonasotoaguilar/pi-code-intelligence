@@ -78,9 +78,13 @@ Companion documents: [`BASH_EXPLORATION_PATTERNS.md`](BASH_EXPLORATION_PATTERNS.
    honest tiers; relationship resolution is native where a resolver graph exists and a typed
    `unsupported` elsewhere.
 4. **Worktrees/multi-session/cross-cwd:** multiple Pi sessions may share a cwd, use different
-   linked worktrees of one repo, or reach other approved repositories via `workdir`/Bash/edits.
-   Indexes stay fresh, isolated, and reused safely (content-hash manifests shared per repo
-   identity; a changed on-disk HEAD invalidates a cached snapshot even when ctx tokens are stale).
+   linked worktrees of one repo, or reach other approved repositories via `workdir`/scope.
+   Bash and edits do not register roots; a workspace enters the index manager lazily on its
+   first structural call, and proven mutations afterwards note that primed workspace only.
+   Indexes stay fresh, isolated, and reused safely (per-worktree manifests in one shared
+   store keyed by repo identity, content-addressed facts shared by blob hash; a changed
+   on-disk HEAD invalidates a cached snapshot even when ctx tokens are stale). The full
+   scenario matrix lives in [`CIE_WORKSPACE_SCENARIOS.md`](CIE_WORKSPACE_SCENARIOS.md).
 5. **Output contract:** workspace-relative paths, byte-verified ranges, explicit
    `verified-origin` vs `textual-candidate`, total/nextOffset/limit honesty, decisive
    `complete-within-scope` stop signal; never silent stale or false complete.
@@ -155,6 +159,12 @@ under the isolated CIE store path, keyed by repo identity/worktree root:
 
 - `blob_facts` keyed by `blob_hash` (content hash + parser version + language): symbols/
   declarations, complete import/export statements, references/calls, diagnostics/limits.
+  These facts embed source-derived text (full statement/declaration/call slices,
+  plus signatures/identifiers/paths), so the store holds
+  source-derived text and must be treated with the same sensitivity as the indexed
+  sources — it is not a hashes-only store. Sharing means *committed* facts are reused
+  on later loads/refreshes; concurrent cold worktrees may both parse the same blob
+  once before either commits, then dedupe to one fact row at commit.
 - Manifests per workspace/worktree mapping visible path → blob hash + mtime/size fast path;
   changed dirty/untracked files tracked by stat/hash checks. Worktrees/branches share
   `blob_facts`; a new manifest is cheap.
@@ -181,7 +191,7 @@ Pi sessions / tools (search, explore, read, edit, bash hooks)
             │  wraps, production-composed in lib/pi/index.ts
             ▼
   Workspace & Root Manager  ── identity(root + gitCommonDir), worktree discovery, scopes,
-            │                  touched-root registration, per-root leases/epochs
+            │                  lazy root registration on first structural call
             ▼
   CIE index manager (lazy, session-scoped) ── scheduling, debounce, cancellation,
             │    manifest refresh reusing stored facts, own children only
@@ -210,12 +220,17 @@ Pi sessions / tools (search, explore, read, edit, bash hooks)
 1. **Workspace/root manager**
    - Canonical root + `gitCommonDir` identity (`lib/workspace/identity.ts`), HEAD/branch
      provenance, worktree parsing (`.git` file/gitdir/common dir), scope/read-root validation.
-   - Roots register lazily on session/tool execution: `workdir`, Bash cwd, edits/reads in
-     another project/worktree. No scanning outside authorized roots/trust gates.
-   - Per-root lease/epoch and cache root under the CIE store convention with
-     `PI_CIE_INDEX_STORE` override; fail-closed on foreign/invalid slots. A cached snapshot
-     is additionally gated by the on-disk HEAD token, so a branch switch/commit between
-     calls rebuilds instead of serving the previous branch's facts.
+   - Roots register **lazily on first structural use only**: the manager opens a workspace
+     when a search/open/synchronize names its root. Bash cwd, edits, and reads do **not**
+     register roots (mutation notes after T2 reach only workspaces already primed by a
+     refresh). No scanning outside authorized roots/trust gates.
+   - One default shared store under the CIE store convention (path configurable via
+     `PI_CIE_INDEX_STORE` override or a manager `storePath`), not a fixed whole-machine path;
+     fail-closed on foreign/invalid slots. There are **no per-root leases or epochs**:
+     cross-session coordination is SQLite WAL + `busy_timeout` + `BEGIN IMMEDIATE`
+     transactions plus the per-manifest revision counter in the store. A cached snapshot
+     is gated by the on-disk HEAD token (branch switch/commit rebuilds) and, when
+     manager-backed, by the manager's pending/refreshing/stale state and store revision.
 
 2. **Syntax fact extractor (fast tier)**
    - Multi-language grammar registry: `@ast-grep/napi` JS/TS + multilang grammars, plus
@@ -243,13 +258,37 @@ Pi sessions / tools (search, explore, read, edit, bash hooks)
 
 4. **Index coordinator / freshness engine**
    - **Startup:** no import-time processes/watchers; the session index manager opens lazily
-     on first structural use and manifest-refreshes (reusing stored facts) per query.
-   - **Freshness:** manifest fast path (size/mtime) with real-byte hash checks; HEAD-token
-     cache gating; edit/write results invalidate dependent facts through the existing
-     mutation observer. Stale/unknown ranges are labelled or refused, never served verified.
-   - **Multi-session:** WAL + busy_timeout; content-addressed blob facts dedupe work across
-     worktrees/sessions; session release closes the manager (timers/store connection);
-     facts committed to the persisted store are reused by the next session.
+     on first structural use. Production composition enables `fs.watch` watching
+     (`watch: true`): an explicit `start()` watches every workspace registered at that
+     moment, and a workspace newly registered after the manager has started is watched
+     on registration (before its first refresh); but an implicit start via a first
+     refresh watches only the workspace that refresh completed — another workspace
+     registered before that refresh stays unwatched until its own successful refresh,
+     an explicit `watch()` call, or a later explicit `start()`. Recursive watching is
+     preferred with a non-recursive fallback when the recursive call throws; watcher
+     failures are recorded as `cie-watcher-error:` status limits, never thrown. No poll
+     interval is configured in production (the option exists as a backstop).
+   - **Freshness:** manifest refreshes reuse stored facts for unchanged blobs and an
+     identical-entry manifest replace is a no-op (no revision bump, no rewrite); a
+     manager-driven provider miss reuses the manager's held fresh snapshot instead of a
+     second scan only when an existing entry for that exact cache key hit, passed the
+     warm HEAD-token check, its recorded disk HEAD token still equals the token read at
+     build attempt 1, and the held snapshot is fresh at the manager's current store
+     revision with nothing pending/refreshing/dirty (`synchronize`, a cold/key/HEAD-token
+     miss, and any retry after a HEAD change always force a scan), and starting a refresh
+     cancels any pending debounce. The provider warm cache is gated by the on-disk HEAD token and
+     by manager state (pending/refreshing/stale/store-revision); proven
+     edit/write/rewrite results note the changed path on the manager and possible-mutation
+     successful bash results note their resolved target workspace (`input.workdir`
+     resolved against the call cwd; provably read-only single commands are skipped — for Git the allowlist is deliberately minimal: only `git status` in recognised forms and the exact `git branch --show-current` are provably read-only, and every other git command (`git diff`/`git show`/`git log` in every form, with or without `--no-ext-diff`/`--no-textconv`, `--check`, pickaxe `-S`/`-G`, line-history `-L`, `--binary`, `--output` tricks, …) counts as a possible mutation, because repo config (`diff.external`, `diff.<driver>.textconv`) or gitattributes can make the diff machinery execute a configured external diff/textconv driver and Git's option surface is too large to prove safe forms soundly; a debounced false-positive freshness note is accepted by design — never a missed write),
+     so the next search rebuilds without requiring `synchronize`. The watcher ignores the
+     manager's own store DB/sidecars even inside the watched root. Stale/unknown ranges
+     are labelled or refused, never served verified.
+   - **Multi-session:** WAL (requested) + busy_timeout + `BEGIN IMMEDIATE` + manifest
+     revision detection — no leases/epochs/daemon (see §6.1 and
+     `CIE_WORKSPACE_SCENARIOS.md`); content-addressed blob facts dedupe work across
+     worktrees/sessions; session release closes the manager (watchers/timers/store
+     connection); facts committed to the persisted store are reused by the next session.
 
 5. **Evidence operations / query API (inside the single `search` surface)**
    - Routes by query shape: literal text, path/glob, identifier definition, callers,
@@ -351,8 +390,12 @@ not current claims.
   limited; always label confidence.
 - **Performance/RSS:** cold index, grammar first-load (including WASM), watcher limits and
   large monorepos need measured budgets; avoid in-process worker RSS blowups.
-- **Multi-session:** SQLite WAL/lock coordination and duplicate per-session jobs need
-  stress tests; a shared daemon is deferred until proven necessary.
+- **Multi-session:** shipped coordination is SQLite WAL (requested at open) +
+  `busy_timeout` + `BEGIN IMMEDIATE` transactions + manifest-revision detection in the
+  provider gate; there is **no lease/epoch mechanism and no shared daemon**. Duplicate
+  per-session work is bounded by content-addressed fact reuse. Remaining risk is
+  cross-process contention beyond the busy timeout (typed failures, not corruption) and
+  the absence of spawned-process stress proof; see `CIE_WORKSPACE_SCENARIOS.md`.
 - **Model adoption:** tool improvements only help if selected/used; keep the strict rule,
   measure thinking/loops; avoid prompt bloat and mode proliferation.
 - **Security/trust:** untrusted repos, symlinks, generated/minified files, huge files,
