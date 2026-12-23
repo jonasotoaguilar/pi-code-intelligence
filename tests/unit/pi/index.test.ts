@@ -2587,6 +2587,28 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.match(text, /TS9999/);
   });
 
+  test("does not silently report an uninspected ninth package script as absent", async () => {
+    const runner = fakeRunner({ status: "", lintStderr: "a.ts(1,1): error TS9997: lint\n" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package-lock.json"), "{}");
+    for (let i = 1; i <= 9; i++) {
+      const dir = join(cwd, `pkg${i}`);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "package.json"), JSON.stringify({ scripts: i === 9 ? { lint: "lint-fixture" } : {} }));
+    }
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    const npm = runner.calls.filter(call => call.command === "npm");
+    if (npm.length === 0) {
+      assert.match(text, /(?:package|manifest)[^\n]*(?:incomplete|cap|limit)/i);
+      assert.doesNotMatch(text, /no lint script in package\.json/);
+    } else {
+      assert.deepEqual(npm.map(call => call.args), [["run", "lint"]]);
+      assert.match(text, /TS9997/);
+    }
+  });
+
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
     const secretClient = {
       context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],

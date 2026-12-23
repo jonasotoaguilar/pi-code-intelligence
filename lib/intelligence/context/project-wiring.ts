@@ -124,6 +124,12 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+/** Repo-relative directory of a path ("" for a root-level path). */
+function dirOfPath(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash === -1 ? "" : path.slice(0, slash);
+}
+
 function compareString(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -167,7 +173,7 @@ export function discoverEcosystems(
   const unresolved: string[] = [];
   const paths = relativePaths.slice(0, Math.max(0, maxPaths));
   if (relativePaths.length > paths.length) unresolved.push(`path list capped at ${maxPaths}; ${relativePaths.length - paths.length} omitted`);
-  const present = new Set(paths.map(baseName));
+  const presentPaths = new Set(paths.map((p) => (p.startsWith("./") ? p.slice(2) : p)));
   const manifests: string[] = [];
   const lockfiles = paths.filter((p) => LOCKFILE_NAMES.has(baseName(p))).sort(compareString);
 
@@ -188,9 +194,11 @@ export function discoverEcosystems(
       manifests: foundManifests,
       lockfiles: lockfiles.filter((l) => foundManifests.some((m) => l.startsWith(m.split("/").slice(0, -1).join("/")) || m.split("/").length === 1)),
     });
-    const provenance = foundManifests[0] as string;
+    // A root manifest, when present, is the ecosystem's default binding;
+    // a nested manifest binds only to commands actually tied to it below.
+    const provenance = (foundManifests.find((m) => dirOfPath(m) === "") ?? foundManifests[0]) as string;
     const commands: Partial<Record<EcosystemCommandKind, DetectedCommand>> = {};
-    const provenanceDir = provenance.includes("/") ? provenance.split("/").slice(0, -1).join("/") : "";
+    const provenanceDir = dirOfPath(provenance);
     const put = (kind: EcosystemCommandKind, argv: readonly string[] | undefined, reason?: string) => {
       commands[kind] = argv !== undefined
         ? {
@@ -201,36 +209,74 @@ export function discoverEcosystems(
         : { kind, ecosystem: rule.id, status: "unknown", argv: null, command: "", provenance, ...(reason === undefined ? {} : { reason }) };
     };
     if (rule.packageManagerFromLockfile === true) {
-      const lock = PACKAGE_MANAGERS.find((entry) => present.has(entry.lockfile));
+      // Per-manifest manager: the nearest lockfile at or above the script
+      // manifest's own directory names its manager (its own directory wins
+      // over an ancestor/root lockfile). A lockfile in an unrelated sibling
+      // directory never leaks into another manifest's command.
+      const managerForManifest = (manifest: string): string | undefined => {
+        let dir = dirOfPath(manifest);
+        for (;;) {
+          const lock = PACKAGE_MANAGERS.find((entry) => presentPaths.has(dir === "" ? entry.lockfile : `${dir}/${entry.lockfile}`));
+          if (lock !== undefined) return lock.manager;
+          if (dir === "") return undefined;
+          dir = dirOfPath(dir);
+        }
+      };
+      // Manifests the caller actually inspected (a record entry exists, even
+      // an empty script list). Anything else was left uninspected — e.g. by
+      // the production script-read cap — and must not be reported as absent.
+      const inspectedManifests =
+        options.packageJsonScripts === undefined
+          ? []
+          : foundManifests.filter((m) => Object.prototype.hasOwnProperty.call(options.packageJsonScripts, m));
+      const uninspectedManifests =
+        options.packageJsonScripts === undefined ? foundManifests : foundManifests.filter((m) => !inspectedManifests.includes(m));
+      // Root manifest preferred when it carries the script; otherwise the
+      // first (sorted) manifest carrying it. Either way the chosen script
+      // binds to *its own* manifest directory — never another manifest's.
+      const scriptCandidates = [
+        ...(foundManifests.includes("package.json") ? ["package.json"] : []),
+        ...foundManifests.filter((m) => m !== "package.json"),
+      ];
       // A lockfile names only the package manager; it never implies a
       // runnable command. Each kind needs its own script in package.json.
       for (const kind of ["build", "test", "lint"] as const) {
-        const scriptManifest = foundManifests.find((m) => (options.packageJsonScripts?.[m] ?? []).includes(kind));
+        const scriptManifest = scriptCandidates.find((m) => (options.packageJsonScripts?.[m] ?? []).includes(kind));
         if (scriptManifest === undefined) {
           put(
             kind,
             undefined,
             options.packageJsonScripts === undefined
               ? `${kind} script undetected: package.json scripts were not read; a lockfile alone never implies a runnable command`
-              : `no ${kind} script in package.json; a lockfile alone never implies a runnable command`,
+              : uninspectedManifests.length > 0
+                ? `no ${kind} script found in inspected package.json manifests; package script discovery incomplete: ${inspectedManifests.length} of ${foundManifests.length} package manifest(s) inspected, ${uninspectedManifests.length} uninspected (a cap/limit may leave a ${kind} script undiscovered in an uninspected manifest)`
+                : `no ${kind} script in package.json; a lockfile alone never implies a runnable command`,
           );
-        } else if (lock === undefined) {
-          put(kind, undefined, "package manager undetected: no known lockfile present");
         } else {
-          // The script belongs to *its* manifest's directory: a nested
-          // `packages/ui/package.json` script runs bounded in `packages/ui`,
-          // never as a bare root invocation whose script does not exist.
-          const scriptDir = scriptManifest.includes("/") ? scriptManifest.split("/").slice(0, -1).join("/") : "";
-          if (scriptDir.split("/").includes("..")) {
-            put(kind, undefined, `${kind} script manifest path escapes the workspace: ${scriptManifest}`);
+          const manager = managerForManifest(scriptManifest);
+          if (manager === undefined) {
+            put(kind, undefined, "package manager undetected: no known lockfile in the script manifest's directory or an ancestor directory");
           } else {
-            const argv = kind === "test" ? [lock.manager, "test"] : [lock.manager, "run", kind];
-            put(kind, argv);
-            commands[kind] = {
-              ...commands[kind]!,
-              provenance: scriptManifest,
-              ...(scriptDir === "" ? {} : { cwd: scriptDir }),
-            };
+            // The script belongs to *its* manifest's directory: a nested
+            // `packages/ui/package.json` script runs bounded in `packages/ui`,
+            // never as a bare root invocation whose script does not exist;
+            // a root script runs at the root (no cwd), never inheriting
+            // another manifest's directory.
+            const scriptDir = dirOfPath(scriptManifest);
+            if (scriptDir.split("/").includes("..")) {
+              put(kind, undefined, `${kind} script manifest path escapes the workspace: ${scriptManifest}`);
+            } else {
+              const argv = kind === "test" ? [manager, "test"] : [manager, "run", kind];
+              commands[kind] = {
+                kind,
+                ecosystem: rule.id,
+                status: "detected",
+                argv,
+                command: argv.join(" "),
+                provenance: scriptManifest,
+                ...(scriptDir === "" ? {} : { cwd: scriptDir }),
+              };
+            }
           }
         }
       }
@@ -250,15 +296,34 @@ export function discoverEcosystems(
         ...(phpunitDir === "" || phpunitDir.split("/").includes("..") ? {} : { cwd: phpunitDir }),
       };
     }
-    // Gradle wrapper: prefer the checked-in wrapper when present at the root
-    // manifest it would serve; a root wrapper never rebinds a nested build.
-    if (rule.id === "gradle" && present.has("gradlew") && foundManifests.some((m) => !m.includes("/"))) {
-      for (const kind of ["build", "test"] as const) {
-        const current = commands[kind];
-        if (current?.argv !== undefined && current.argv !== null) {
-          const argv = ["./gradlew", ...current.argv.slice(1)];
-          commands[kind] = { ...current, argv, command: argv.join(" "), provenance: "gradlew" };
+    // Gradle wrapper: bind only a wrapper checked in in the *same*
+    // directory as the build manifest it serves (root wrapper => root
+    // build, cwd undefined; nested wrapper => that nested build). A root
+    // wrapper is never bound to a nested build.gradle that has none.
+    if (rule.id === "gradle") {
+      const wrapperCandidates = [
+        ...foundManifests.filter((m) => dirOfPath(m) === ""),
+        ...foundManifests.filter((m) => dirOfPath(m) !== ""),
+      ];
+      for (const manifest of wrapperCandidates) {
+        const dir = dirOfPath(manifest);
+        const wrapper = dir === "" ? "gradlew" : `${dir}/gradlew`;
+        if (!presentPaths.has(wrapper)) continue;
+        for (const kind of ["build", "test"] as const) {
+          const ruleArgv = kind === "build" ? rule.build : rule.test;
+          if (ruleArgv === undefined) continue;
+          const argv = ["./gradlew", ...ruleArgv.slice(1)];
+          commands[kind] = {
+            kind,
+            ecosystem: rule.id,
+            status: "detected",
+            argv,
+            command: argv.join(" "),
+            provenance: wrapper,
+            ...(dir === "" ? {} : { cwd: dir }),
+          };
         }
+        break;
       }
     }
     commandsByEcosystem.set(rule.id, commands);

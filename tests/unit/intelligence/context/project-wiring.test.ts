@@ -94,6 +94,25 @@ describe("language-neutral ecosystem discovery (slice 2)", () => {
     assert.ok(found.unresolved.some((u) => u.includes("unknown")));
   });
 
+  it("does not inherit another package's cwd or package manager", () => {
+    const scripts = { "package.json": ["lint"], "a/package.json": ["test"] };
+    const roots = ["package.json", "package-lock.json", "a/package.json"];
+    for (const paths of [roots, [...roots, "z/package.json", "z/pnpm-lock.yaml"]]) {
+      const lint = detectedCommand(discoverEcosystems(paths, { packageJsonScripts: scripts }), "lint");
+      assert.equal(lint.provenance, "package.json");
+      assert.equal(lint.cwd, undefined);
+      assert.deepEqual(lint.argv, ["npm", "run", "lint"]);
+    }
+  });
+
+  it("does not bind a root Gradle wrapper to a nested directory", () => {
+    const discovery = discoverEcosystems(["a/build.gradle", "build.gradle", "gradlew"]);
+    for (const kind of ["build", "test"] as const) {
+      const command = detectedCommand(discovery, kind);
+      assert.notDeepEqual([command.argv, command.cwd], [["./gradlew", kind], "a"]);
+    }
+  });
+
   it("classifies lockfiles and build/test/lint configs across ecosystems", () => {
     const found = discoverEcosystems([
       "Gemfile",

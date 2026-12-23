@@ -383,9 +383,20 @@ production execution is the detected lint command only (bounded injected runner,
 no shell) when both slice gates are on — build/test are never auto-run; a JS
 lint command is detected only when a `lint` script is present in
 `package.json` and a lockfile names the package manager (a lockfile alone
-never implies a runnable command), a script in a nested `package.json` runs
-in that package directory (relative `cwd` on the detected command) never at
-the root; committed nested manifests are discovered even when clean by a
+never implies a runnable command). JS binding is per-manifest: a script
+runs in its own manifest's directory (relative `cwd` on the detected
+command; a root script has no `cwd` and never inherits another manifest's
+directory, a nested script never runs at the root), and its manager is the
+nearest lockfile at or above that manifest's directory (own directory wins
+over an ancestor/root lockfile; an unrelated sibling lockfile never leaks
+into another manifest's command). Gradle `./gradlew` binds only when the
+wrapper is in the same directory as its `build.gradle` (root wrapper ⇒ root
+build; a nested build without its own wrapper keeps system `gradle` in its
+directory). Production script reads are capped at 8 `package.json`
+manifests (`max-package-script-manifests:8`): uninspected manifests make
+package-script discovery incomplete in the prompt and are never reported
+as script-absent; the root listing cap (500, `max-root-entries:500`) is
+likewise named when exceeded; committed nested manifests are discovered even when clean by a
 bounded deterministic walk (`discoverNestedManifestPaths`: sorted entries,
 default depth 6 / 2,000 scan entries / 64 manifest-or-lockfile paths, hard caps
 8 / 10,000 / 256, ignored/hidden/sensitive/symlink-skipping, violated caps

@@ -1221,7 +1221,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // package.json (bounded) and hand discovery its script names.
           // A lockfile alone names only the package manager.
           const packageJsonScripts: Record<string, readonly string[]> = {};
-          const pkgManifests = [...pathSet].filter((p) => p === "package.json" || p.endsWith("/package.json")).sort().slice(0, 8);
+          // Script reads are capped: manifests past the cap stay uninspected
+          // and are named as a limit below (never reported as script-absent).
+          const MAX_PACKAGE_SCRIPT_MANIFESTS = 8;
+          const allPkgManifests = [...pathSet].filter((p) => p === "package.json" || p.endsWith("/package.json")).sort();
+          const pkgManifests = allPkgManifests.slice(0, MAX_PACKAGE_SCRIPT_MANIFESTS);
           for (const rel of pkgManifests) {
             try {
               const target = resolve(workspace.root, rel);
@@ -1235,6 +1239,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               const scripts = (parsed as { scripts?: Record<string, unknown> } | null)?.scripts;
               if (scripts !== null && typeof scripts === "object") {
                 packageJsonScripts[rel] = Object.keys(scripts).filter((k) => typeof scripts[k] === "string");
+              } else if (parsed !== null && typeof parsed === "object") {
+                // Readable manifest with no `scripts` object: inspected, empty.
+                packageJsonScripts[rel] = [];
               }
             } catch {
               // Unreadable/unparseable manifest: no scripts are claimed for it.
@@ -1245,6 +1252,12 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           extra = renderEcosystemAndChangedFiles(discovery, diff);
           if (nestedManifests.limits.length > 0) {
             extra += `\nProject manifest discovery: incomplete (${nestedManifests.limits.join("; ")}); nested manifest limits applied.`;
+          }
+          if (allPkgManifests.length > pkgManifests.length) {
+            extra += `\nPackage manifest script discovery: incomplete (limit max-package-script-manifests:${MAX_PACKAGE_SCRIPT_MANIFESTS}; ${allPkgManifests.length - pkgManifests.length} package.json manifest(s) uninspected); a script in an uninspected package manifest cannot be ruled out.`;
+          }
+          if (rootEntries.length > 500) {
+            extra += `\nProject root scan: incomplete (limit max-root-entries:500; ${rootEntries.length - 500} root entr${rootEntries.length - 500 === 1 ? "y" : "ies"} omitted from the root listing); nested manifest discovery limits above still apply.`;
           }
           if (box.state.config.features.staticAnalysis === true) {
             const lint = detectedCommand(discovery, "lint");
