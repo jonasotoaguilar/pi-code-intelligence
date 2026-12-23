@@ -70,6 +70,7 @@ import {
   dedupeClaims,
   verifyClaims,
   type SourceRangeVerifier,
+  type StaticDiagnosticInput,
   type TestOutcomeInput,
   type VerificationClaimInput,
   type VerificationModelClient,
@@ -1171,6 +1172,17 @@ export interface ContextEngineStructuralOptions {
   readonly onContextEngineCall?: (info: ContextEngineCallInfo) => void;
   /** Injected engine whose plan governs each call; defaults to a plan-only engine. */
   readonly engine?: ContextEngine;
+  /**
+   * Slice 3 (gate `features.staticAnalysis`, default absent = shipped behavior): widen the
+   * gate from hash-bearing claims only to every labelled claim (file + range + origin label),
+   * feeding captured static diagnostics and executed-test outcomes into `verifyClaims` with
+   * caps. Unlabelled claims still abstain, and without a verifier nothing changes.
+   */
+  readonly widenedClaimGate?: {
+    readonly diagnostics?: readonly StaticDiagnosticInput[] | (() => readonly StaticDiagnosticInput[]);
+    readonly testOutcomes?: readonly TestOutcomeInput[] | (() => readonly TestOutcomeInput[]);
+    readonly maxClaims?: number;
+  };
 }
 
 /**
@@ -1210,14 +1222,34 @@ export function withContextEngineStructuralProvider(
       outcome.status === "ok" || outcome.status === "no-matches" || outcome.status === "partial" || outcome.status === "stale";
     const verifier = options.verifySourceRangeFor?.(ctx);
     if (valued && verifier !== undefined) {
+      const widened = options.widenedClaimGate;
+      // Legacy (default): only hash-bearing claims are gated. Widened: every labelled claim
+      // (file + range + an origin label from `claimFromEvidence`) joins the gate; unlabelled
+      // claims abstain. Evidence text stays stripped in both modes (range bytes are re-read).
       const claims = outcome.value.items
         .map((item) => claimFromEvidence(item))
-        .filter((claim) => claim.file !== undefined && claim.range !== undefined && claim.expectedHash !== undefined)
+        .filter((claim) =>
+          widened !== undefined
+            ? claim.file !== undefined && claim.range !== undefined && claim.originLabel !== undefined
+            : claim.file !== undefined && claim.range !== undefined && claim.expectedHash !== undefined,
+        )
         .map((claim) => ({ ...claim, evidenceText: undefined, expectedText: undefined }));
       if (claims.length > 0) {
+        const resolveList = <T,>(value: readonly T[] | (() => readonly T[]) | undefined): readonly T[] =>
+          typeof value === "function" ? (value as () => readonly T[])() : (value ?? []);
+        const maxClaims = widened === undefined
+          ? undefined
+          : Math.max(1, Math.min(1000, Math.floor(widened.maxClaims ?? 200) || 200));
         const report = await verifyClaims(dedupeClaims(claims), {
           verifySourceRange: verifier,
           signal: ctx.signal,
+          ...(widened === undefined
+            ? {}
+            : {
+                diagnostics: resolveList(widened.diagnostics),
+                testOutcomes: resolveList(widened.testOutcomes),
+                ...(maxClaims === undefined ? {} : { maxClaims }),
+              }),
         });
         verification = {
           supported: report.summary.supported,
@@ -1228,6 +1260,7 @@ export function withContextEngineStructuralProvider(
         const bad: string[] = [];
         if (verification.contradicted > 0) bad.push(`context-engine:verification-contradicted:${verification.contradicted}`);
         if (verification.unresolved > 0) bad.push(`context-engine:verification-unresolved:${verification.unresolved}`);
+        if (widened !== undefined && verification.partial > 0) bad.push(`context-engine:verification-partial:${verification.partial}`);
         if (bad.length > 0) {
           const limits = unique([...outcome.value.limits, ...bad]);
           const value = { ...outcome.value, limits, completeness: "partial" as const };

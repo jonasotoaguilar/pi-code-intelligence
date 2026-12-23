@@ -14,6 +14,17 @@ import {
   withContextEngineStructuralProvider,
   type ContextEngineCallInfo,
 } from "../intelligence/context/engine.ts";
+import { createProjectContextProvider } from "../intelligence/context/project.ts";
+import {
+  createProjectContextCache,
+  gitFingerprint,
+  renderStablePrefixRules,
+  withProjectContextCache,
+} from "../intelligence/context/project-wiring.ts";
+import {
+  createCapturedDiagnosticsStore,
+  type CapturedDiagnosticsStore,
+} from "../intelligence/context/static-wiring.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { openAutotestStore, type AutotestStore } from "../autotest/store.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
@@ -161,6 +172,14 @@ interface SessionState {
    * see `cieIndexManagerFor` for the provider-close/recreate rule.
    */
   cieIndexManager?: CieIndexManager;
+  /** Slice 3 captured static/test evidence for the widened claim gate; created lazily, gate-on only. */
+  capturedDiagnostics?: CapturedDiagnosticsStore;
+}
+
+/** This session's captured-evidence store, created on first gate-on use. */
+function capturedStoreFor(state: SessionState): CapturedDiagnosticsStore {
+  state.capturedDiagnostics ??= createCapturedDiagnosticsStore();
+  return state.capturedDiagnostics;
 }
 
 /** The session the handlers and the registered tool read; one box per registration. */
@@ -405,6 +424,26 @@ export function structuralProviders(
           ...(req.symbol === undefined ? {} : { symbol: req.symbol }),
         }),
       ...(onContextEngineCall === undefined ? {} : { onContextEngineCall }),
+      // Slice 3: with `features.staticAnalysis` on, the gate widens to labelled claims fed
+      // by captured diagnostics/test outcomes. Gate off: the option is absent and the
+      // shipped structural wrapper (hash-bearing claims only) is byte-identical.
+      ...(state.config.features.staticAnalysis === true
+        ? {
+            widenedClaimGate: {
+              diagnostics: () =>
+                capturedStoreFor(state).diagnostics().map((d) => ({
+                  ...(d.file === undefined ? {} : { file: d.file }),
+                  ...(d.range === undefined ? {} : { range: { startLine: d.range.startLine, endLine: d.range.endLine } }),
+                  severity: d.severity,
+                  code: d.code,
+                  message: d.message,
+                  source: d.source,
+                })),
+              testOutcomes: () => capturedStoreFor(state).testOutcomes(),
+              maxClaims: 200,
+            },
+          }
+        : {}),
     },
   );
 }
@@ -705,6 +744,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Evidence a native mutation invalidates: the resolution cache `explore` reads on every call.
   // Nothing here re-indexes or starts a process; the next `explore` re-checks its provider.
   const mutations = createMutationTracker();
+  // Slice 2: in-memory fingerprint-keyed project-context cache for this registration;
+  // cleared at session boundaries below. No storage is added.
+  const projectContextCache = createProjectContextCache();
   // T2: the bounded verification nudge's episode state. Pure data until the augmentation
   // arm enables its handlers at session start; resetting it registers nothing.
   const verificationNudge = createVerificationNudgeState();
@@ -1066,6 +1108,50 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    * workspace that cannot be resolved is a reported failure, not an empty result: the operator has
    * to be able to tell "nothing to prefetch" from "prefetch failed".
    */
+  /**
+   * Slice 2 prompt delivery: bounded stable-prefix project rules for this turn, gathered
+   * through the existing project provider (injected runner) behind the fingerprint cache.
+   * Only called while `features.projectContext` is on; any failure renders one honest
+   * unavailable line (or `undefined` when the workspace cannot be resolved).
+   */
+  async function gatherProjectRulesForPrompt(input: {
+    readonly cwd: string;
+    readonly role: string;
+    readonly modelProfile: string;
+    readonly sessionId?: string;
+    readonly branchId?: string;
+    readonly tools: readonly string[];
+    readonly signal: AbortSignal;
+    readonly deadlineMs: number;
+  }): Promise<string | undefined> {
+    try {
+      const resolution = await workspaceCache.resolve(input.cwd);
+      if (resolution.status !== "resolved") return undefined;
+      const workspace = resolution.workspace;
+      const runner = createCommandRunner();
+      const ctx: RequestContext = {
+        workspace,
+        sessionId: input.sessionId ?? "session-unknown",
+        branchId: input.branchId ?? "main",
+        callId: "project-context",
+        role: input.role,
+        modelProfile: input.modelProfile,
+        authorizedScope: { readRoots: [workspace.root], allowedTools: [...input.tools], policyVersion: "project-context:slice2" },
+        deadlineMs: input.deadlineMs,
+        signal: input.signal,
+      };
+      const fingerprint = await gitFingerprint(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      const provider = withProjectContextCache(createProjectContextProvider(runner), projectContextCache, async () => fingerprint);
+      const outcome = await provider.discoverProjectRules(ctx, { maxFiles: 12 });
+      if (outcome.status === "ok" || outcome.status === "partial" || outcome.status === "truncated" || outcome.status === "no-matches") {
+        return renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
+      }
+      return `Project rules (stable prefix; durable before volatile)\nProject rules: unavailable (${outcome.status}).`;
+    } catch {
+      return undefined;
+    }
+  }
+
   async function gatherTaskPrefetch(request: PrefetchTaskRequest): Promise<PrefetchGatherResult> {
     const textual = textualProviders(box.state.config);
     try {
@@ -1319,6 +1405,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       retryNudge.reset();
       deliveredFunctions.clearAll();
       readSnapshots.clearAll();
+      projectContextCache.clear();
       rewriteTool.clearPendingPlan();
       await releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
@@ -1444,12 +1531,18 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           enabled: () => box.state.config.features.augmentation,
         }).registered;
       }
-      if (box.state.config.prompts.enabled && !promptHookRegistered) {
+      if ((box.state.config.prompts.enabled || box.state.config.features.projectContext === true) && !promptHookRegistered) {
         promptHookRegistered = registerPromptHook(pi, {
-          enabled: () => box.state.config.prompts.enabled,
+          // Slice 2: with prompts off, the hook still delivers stable-prefix project rules
+          // while `features.projectContext` is on (guidance assets stay unread in that mode).
+          enabled: () => box.state.config.prompts.enabled || box.state.config.features.projectContext === true,
           config: () => box.state.config,
           features: () => box.state.config.features,
           activeTools: () => pi.getActiveTools(),
+          projectContext: {
+            enabled: () => box.state.config.features.projectContext === true,
+            gather: gatherProjectRulesForPrompt,
+          },
           // E03: the arm exists for this registration; its flag and role gate decide per turn.
           prefetch: { gather: gatherTaskPrefetch },
           onDiagnostics: (value) => {
@@ -1465,6 +1558,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     serialized(async () => {
       resetResponseProbe();
       readSnapshots.clearAll();
+      projectContextCache.clear();
       rewriteTool.clearPendingPlan();
       retryNudge.reset();
       await releaseSession(box);
@@ -1488,7 +1582,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       incrementalResults: box.state.config.features.incrementalResults,
       augmentation: box.state.config.features.augmentation,
       failureRetrieval: box.state.config.features.failureRetrieval,
+      staticAnalysis: box.state.config.features.staticAnalysis,
     }),
+    // Slice 3: recognized captures feed the claim gate's evidence store; the hook never
+    // calls this while `features.staticAnalysis` is off.
+    onStaticEvidence: (evidence) => {
+      if (box.state.config.features.staticAnalysis === true) capturedStoreFor(box.state).record(evidence);
+    },
     // The workspace root and the call's cwd are the fingerprint's path base; the output profile is
     // what decides which increment is allowed. Both are read live, so a reloaded config is obeyed.
     workspace: () => ({ root: box.state.cwd, cwd: box.state.cwd }),

@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import type { CommandResult } from "../../../../contracts/ports.ts";
+import {
+  changedSymbolDiff,
+  createProjectContextCache,
+  discoverEcosystems,
+  detectedCommand,
+  gitFingerprint,
+  orderStablePrefixDocs,
+  parseGitStatusPorcelainZ,
+  projectFingerprint,
+  renderStablePrefixRules,
+  withProjectContextCache,
+} from "../../../../lib/intelligence/context/project-wiring.ts";
+import type { ProjectContextProvider } from "../../../../lib/intelligence/context/project.ts";
+
+function fakeRunner(handler: (command: string, args: readonly string[]) => Partial<CommandResult>): {
+  calls: Array<{ command: string; args: readonly string[] }>;
+  run(command: string, request: { args: readonly string[] }): Promise<CommandResult>;
+} {
+  const calls: Array<{ command: string; args: readonly string[] }> = [];
+  return {
+    calls,
+    async run(command, request) {
+      calls.push({ command, args: request.args });
+      const partial = handler(command, request.args);
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 1,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        ...partial,
+      };
+    },
+  };
+}
+
+describe("language-neutral ecosystem discovery (slice 2)", () => {
+  it("detects Rust, Go, Python, JVM, .NET, Elixir and JS manifests without assuming one toolchain", () => {
+    const rust = discoverEcosystems(["crates/app/Cargo.toml", "Cargo.lock", "src/main.rs"]);
+    assert.equal(rust.status, "detected");
+    assert.ok(rust.ecosystems.some((e) => e.id === "rust"));
+    assert.deepEqual(detectedCommand(rust, "test").argv, ["cargo", "test"]);
+
+    const go = discoverEcosystems(["go.mod", "go.sum", "cmd/main.go"]);
+    assert.deepEqual(detectedCommand(go, "build").argv, ["go", "build", "./..."]);
+    assert.deepEqual(detectedCommand(go, "test").argv, ["go", "test", "./..."]);
+
+    const python = discoverEcosystems(["pyproject.toml", "src/app.py", "tests/test_app.py"]);
+    assert.equal(python.status, "detected");
+    assert.ok(python.ecosystems.some((e) => e.id === "python"));
+    // A Python manifest alone does not name a test runner: honest unknown, never assumed pytest.
+    assert.equal(detectedCommand(python, "test").status, "unknown");
+    assert.equal(detectedCommand(python, "test").argv, null);
+
+    const maven = discoverEcosystems(["pom.xml", "src/main/java/App.java"]);
+    assert.deepEqual(detectedCommand(maven, "test").argv, ["mvn", "-B", "test"]);
+
+    const dotnet = discoverEcosystems(["app/App.csproj", "Program.cs"]);
+    assert.deepEqual(detectedCommand(dotnet, "test").argv, ["dotnet", "test"]);
+
+    const elixir = discoverEcosystems(["mix.exs", "lib/app.ex"]);
+    assert.deepEqual(detectedCommand(elixir, "test").argv, ["mix", "test"]);
+
+    const jsPnpm = discoverEcosystems(["package.json", "pnpm-lock.yaml", "tsconfig.json"]);
+    assert.equal(detectedCommand(jsPnpm, "build").argv?.[0], "pnpm");
+    const jsBare = discoverEcosystems(["package.json"]);
+    // No lockfile: the package manager is undetected, not assumed to be npm.
+    assert.equal(detectedCommand(jsBare, "build").status, "unknown");
+  });
+
+  it("reports unknown (never an assumed toolchain) when no known manifest is present", () => {
+    const found = discoverEcosystems(["README.md", "notes/todo.txt", "src/main.unknownlang"]);
+    assert.equal(found.status, "unknown");
+    assert.deepEqual(found.ecosystems, []);
+    for (const kind of ["build", "test", "lint"] as const) {
+      assert.equal(detectedCommand(found, kind).status, "unknown");
+      assert.equal(detectedCommand(found, kind).argv, null);
+    }
+    assert.ok(found.unresolved.some((u) => u.includes("unknown")));
+  });
+
+  it("classifies lockfiles and build/test/lint configs across ecosystems", () => {
+    const found = discoverEcosystems([
+      "Gemfile",
+      "Gemfile.lock",
+      "composer.json",
+      "composer.lock",
+      "phpunit.xml",
+      "eslint.config.js",
+      "CMakeLists.txt",
+      "Makefile",
+    ]);
+    assert.ok(found.lockfiles.includes("Gemfile.lock"));
+    assert.ok(found.lockfiles.includes("composer.lock"));
+    assert.ok(found.configs.test.includes("phpunit.xml"));
+    assert.ok(found.configs.lint.includes("eslint.config.js"));
+    assert.ok(found.configs.build.includes("CMakeLists.txt"));
+    assert.ok(found.configs.build.includes("Makefile"));
+    const phpOnly = discoverEcosystems(["composer.json", "composer.lock", "phpunit.xml"]);
+    assert.equal(detectedCommand(phpOnly, "test").argv?.[0], "vendor/bin/phpunit");
+  });
+});
+
+describe("project fingerprint + in-memory session cache (slice 2)", () => {
+  it("fingerprints are deterministic, key-order independent and change with any part", () => {
+    const a = projectFingerprint({ head: "abc", indexFingerprint: "i1", workspaceFingerprint: "w1", manifestFingerprint: "m1" });
+    const b = projectFingerprint({ manifestFingerprint: "m1", workspaceFingerprint: "w1", indexFingerprint: "i1", head: "abc" });
+    assert.equal(a, b);
+    assert.notEqual(a, projectFingerprint({ head: "def", indexFingerprint: "i1", workspaceFingerprint: "w1", manifestFingerprint: "m1" }));
+    assert.notEqual(a, projectFingerprint({ head: "abc", indexFingerprint: "i1", workspaceFingerprint: "w2", manifestFingerprint: "m1" }));
+  });
+
+  it("cache serves only under the same fingerprint and evicts oldest-first at the bound", async () => {
+    const cache = createProjectContextCache(2);
+    let loads = 0;
+    const load = async () => ({ n: ++loads });
+    assert.deepEqual(await cache.getOrLoad("k", "fp1", load), { n: 1 });
+    assert.deepEqual(await cache.getOrLoad("k", "fp1", load), { n: 1 }, "same fingerprint hits");
+    assert.deepEqual(await cache.getOrLoad("k", "fp2", load), { n: 2 }, "changed fingerprint reloads");
+    await cache.getOrLoad("k2", "fp1", load);
+    await cache.getOrLoad("k3", "fp1", load);
+    assert.equal(cache.size, 2, "bounded");
+    assert.equal(cache.get("k", "fp1"), undefined, "oldest evicted");
+    assert.deepEqual(cache.get("k3", "fp1"), { n: 4 });
+  });
+
+  it("cached provider never caches without a fingerprint and reloads when it changes", async () => {
+    let rulesCalls = 0;
+    let fingerprint: string | undefined = "fp1";
+    const base: ProjectContextProvider = {
+      async recentCommits() { throw new Error("unused"); },
+      async diffSummary() { throw new Error("unused"); },
+      async blame() { throw new Error("unused"); },
+      async coChange() { throw new Error("unused"); },
+      async discoverProjectRules() {
+        rulesCalls += 1;
+        return { status: "ok", value: { items: [], unresolved: [] } };
+      },
+    };
+    const cached = withProjectContextCache(base, createProjectContextCache(), async () => fingerprint);
+    const ctx = {} as never;
+    await cached.discoverProjectRules(ctx);
+    await cached.discoverProjectRules(ctx);
+    assert.equal(rulesCalls, 1);
+    fingerprint = "fp2";
+    await cached.discoverProjectRules(ctx);
+    assert.equal(rulesCalls, 2);
+    fingerprint = undefined;
+    await cached.discoverProjectRules(ctx);
+    await cached.discoverProjectRules(ctx);
+    assert.equal(rulesCalls, 4, "no fingerprint means no caching (never stale)");
+  });
+
+  it("gitFingerprint hashes HEAD + status via the injected runner only", async () => {
+    const runner = fakeRunner((_cmd, args) => {
+      if (args.includes("rev-parse")) return { stdout: "abc123\n" };
+      return { stdout: " M src/a.ts\u0000?? new.py\u0000" };
+    });
+    const fp = await gitFingerprint(runner, { workspaceRoot: "/repo" });
+    assert.ok(fp && fp.length >= 32);
+    assert.ok(runner.calls.every((c) => c.command === "git"));
+    assert.ok(runner.calls.some((c) => c.args.includes("status")));
+
+    const failing = fakeRunner(() => ({ exitCode: 128, stderr: "fatal: not a git repository" }));
+    assert.equal(await gitFingerprint(failing, { workspaceRoot: "/repo" }), undefined);
+  });
+
+  it("parses porcelain -z status including renames and malformed records", () => {
+    const parsed = parseGitStatusPorcelainZ(" M src/a.ts\u0000R  new.py\u0000old.py\u0000?? notes.txt\u0000");
+    assert.equal(parsed.entries.length, 3);
+    assert.equal(parsed.entries[0]?.path, "src/a.ts");
+    assert.equal(parsed.entries[1]?.path, "new.py");
+    assert.equal(parsed.entries[1]?.previousPath, "old.py");
+    assert.equal(parsed.entries[2]?.untracked, true);
+  });
+});
+
+describe("stable-prefix rules ordering and rendering (slice 2)", () => {
+  const docs = [
+    { relativePath: "docs/guide.md", kind: "docs" as const, sizeBytes: 10, contentHash: "f".repeat(64), excerpt: "# Guide", excerptTruncated: false },
+    { relativePath: "README.md", kind: "readme" as const, sizeBytes: 10, contentHash: "e".repeat(64), excerpt: "# Readme", excerptTruncated: false },
+    { relativePath: "AGENTS.md", kind: "project-rules" as const, sizeBytes: 10, contentHash: "a".repeat(64), excerpt: "# Agents", excerptTruncated: false },
+    { relativePath: "docs/adrs/0001-x.md", kind: "adr" as const, sizeBytes: 10, contentHash: "d".repeat(64), excerpt: "# ADR", excerptTruncated: false },
+    { relativePath: "CLAUDE.md", kind: "project-rules" as const, sizeBytes: 10, contentHash: "b".repeat(64), excerpt: "# Claude", excerptTruncated: false },
+  ];
+
+  it("orders durable rules first deterministically regardless of input order", () => {
+    const ordered = orderStablePrefixDocs(docs).map((d) => d.relativePath);
+    assert.deepEqual(ordered, ["AGENTS.md", "CLAUDE.md", "README.md", "docs/adrs/0001-x.md", "docs/guide.md"]);
+    const reversed = orderStablePrefixDocs([...docs].reverse()).map((d) => d.relativePath);
+    assert.deepEqual(reversed, ordered);
+  });
+
+  it("renders provenance (path, kind, hash, bytes, freshness) with a byte cap", () => {
+    const text = renderStablePrefixRules(docs, { maxBytes: 200 });
+    assert.ok(Buffer.byteLength(text, "utf8") <= 200);
+    assert.match(text, /AGENTS\.md/);
+    assert.match(text, /sha256:/);
+    assert.match(text, /stable prefix/i);
+    const empty = renderStablePrefixRules([]);
+    assert.match(empty, /unknown/);
+  });
+});
+
+describe("semantic changed-symbol diff with honest textual fallback (slice 2)", () => {
+  it("textual-partial and fact-less files never claim symbol identity", () => {
+    const result = changedSymbolDiff(
+      [
+        { path: "src/app.py", status: "modified", rawStatus: "M" },
+        { path: "src/main.go", status: "modified", rawStatus: "M" },
+      ],
+      { tierForPath: (p) => (p.endsWith(".py") ? "textual-partial" : "unknown") },
+    );
+    for (const file of result.files) {
+      assert.equal(file.mode, "textual-fallback");
+      assert.deepEqual(file.addedDeclarations, []);
+      assert.deepEqual(file.removedDeclarations, []);
+      assert.deepEqual(file.keptDeclarations, []);
+    }
+    assert.equal(result.files[0]?.languageTier, "textual-partial");
+    assert.ok(result.files[0]?.limits.some((l) => l.includes("textual")));
+  });
+
+  it("verified facts produce a semantic diff with language/tier labels", () => {
+    const decl = (name: string) => ({ name, kind: "function" }) as never;
+    const facts = (names: string[]) => ({
+      declarations: names.map(decl),
+      imports: [],
+    }) as never;
+    const result = changedSymbolDiff(
+      [{ path: "src/main.go", status: "modified", rawStatus: "M" }],
+      {
+        tierForPath: () => "verified-syntax",
+        beforeByPath: new Map([["src/main.go", facts(["oldFn", "keptFn"])]]),
+        afterByPath: new Map([["src/main.go", facts(["keptFn", "newFn"])]]),
+      },
+    );
+    const file = result.files[0];
+    assert.equal(file?.mode, "semantic");
+    assert.equal(file?.languageTier, "verified-syntax");
+    assert.equal(file?.language, "go");
+    assert.deepEqual(file?.addedDeclarations, ["function:newFn"]);
+    assert.deepEqual(file?.removedDeclarations, ["function:oldFn"]);
+    assert.deepEqual(file?.keptDeclarations, ["function:keptFn"]);
+  });
+
+  it("a textual-partial tier label overrides supplied facts (no upgraded identity)", () => {
+    const facts = { declarations: [{ name: "x", kind: "function" }], imports: [] } as never;
+    const result = changedSymbolDiff([{ path: "src/a.py", status: "modified", rawStatus: "M" }], {
+      tierForPath: () => "textual-partial",
+      afterByPath: new Map([["src/a.py", facts]]),
+    });
+    assert.equal(result.files[0]?.mode, "textual-fallback");
+    assert.deepEqual(result.files[0]?.addedDeclarations, []);
+  });
+});

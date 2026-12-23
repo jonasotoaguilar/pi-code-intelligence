@@ -54,6 +54,11 @@ import {
   type IncrementalResults,
 } from "./incremental-results.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
+import {
+  produceFromCaptured,
+  renderStaticEvidenceLines,
+  type StaticProducerResult,
+} from "../../intelligence/context/static-wiring.ts";
 
 /**
  * Bash result hook: the native tool executed the command; this observer stores what it captured
@@ -125,7 +130,11 @@ export interface BashResultDeps {
     augmentation?: boolean;
     /** E04: retrieve the exact current source of the new and modified failures of a capture. */
     failureRetrieval?: boolean;
+    /** Slice 3: produce normalized static/test evidence from this capture. Absent/false: no parse, no record, result untouched. */
+    staticAnalysis?: boolean;
   };
+  /** Slice 3: receives each recognized producer result (composition records it for the claim gate). Never called while the gate is off. */
+  onStaticEvidence?: (evidence: StaticProducerResult, facts: BashFacts) => void;
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
   scope(): { workspaceId: string; sessionId: string; branchId: string };
@@ -947,7 +956,8 @@ async function observeBashResult(
     const features = deps.features();
     const augment = features.augmentation === true;
     const failureRetrieval = features.failureRetrieval === true;
-    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !recording) {
+    const staticAnalysis = features.staticAnalysis === true;
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !staticAnalysis && !recording) {
       // With every arm off and nothing recording, the result is not even read.
       return {};
     }
@@ -955,7 +965,7 @@ async function observeBashResult(
     if (facts === undefined) {
       return {};
     }
-    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval) {
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !staticAnalysis) {
       // Nothing to store, shape or annotate; the call is still counted.
       return { facts };
     }
@@ -1139,6 +1149,36 @@ async function observeBashResult(
         } catch {
           // A failed annotation never costs the result the rest of this hook already produced.
         }
+      }
+    }
+
+    // Slice 3: static/test evidence from this capture, only while its gate is on. The
+    // producer parses already-captured bytes (never executes); unrecognized output
+    // appends nothing and records nothing, and a producer failure never costs the result.
+    if (staticAnalysis) {
+      try {
+        const evidence = produceFromCaptured({
+          text: facts.capturedText,
+          ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
+          ...(deps.workspace?.() === undefined ? {} : { workspaceRoot: deps.workspace?.()?.root }),
+        });
+        if (evidence.recognized) {
+          try {
+            deps.onStaticEvidence?.(evidence, facts);
+          } catch {
+            // Recording never changes the delivered result.
+          }
+          const block = boundedAnnotationBlock([...renderStaticEvidenceLines(evidence)]);
+          if (block !== undefined) {
+            const appended = appendAnnotation(text, block);
+            if (appended !== text) {
+              text = appended;
+              changed = true;
+            }
+          }
+        }
+      } catch {
+        // A producer failure never costs the result the rest of this hook produced.
       }
     }
 

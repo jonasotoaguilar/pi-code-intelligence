@@ -1,0 +1,636 @@
+/**
+ * Project/Git context wiring (Context Engine evolution slice 2, T2).
+ *
+ * Consumes the existing `project.ts` provider behind an in-memory, session-scoped,
+ * fingerprint-keyed cache; performs language-neutral ecosystem discovery over an
+ * already-enumerated path list (detected, never assumed — `unknown` when no known
+ * manifest is present); orders project rules into the stable prompt prefix
+ * deterministically; and classifies changed files into a semantic changed-symbol
+ * diff only where CIE facts + a non-textual tier support symbol identity, falling
+ * back honestly to labelled textual hunks otherwise. This module executes nothing
+ * itself except the bounded, fixed-argv `git rev-parse`/`git status` fingerprint
+ * probe through the injected `CommandRunner` port, and adds no storage, tool or
+ * LLM surface.
+ */
+
+import type { CommandRunner } from "../../../contracts/ports.ts";
+import { sha256Hex } from "../../storage/hash.ts";
+import type {
+  ChangedFile,
+  ProjectContextOutcome,
+  ProjectContextProvider,
+  ProjectDoc,
+} from "./project.ts";
+import { semanticChangeSummary } from "./project.ts";
+import type { SyntaxFileFacts } from "../../code-intelligence/syntax.ts";
+
+/* -------------------------------------------------------------------------- */
+/* Language-neutral ecosystem discovery                                       */
+/* -------------------------------------------------------------------------- */
+
+export type EcosystemCommandKind = "build" | "test" | "lint";
+
+export interface DetectedEcosystem {
+  readonly id: string;
+  readonly languages: readonly string[];
+  readonly manifests: readonly string[];
+  readonly lockfiles: readonly string[];
+}
+
+export interface DetectedCommand {
+  readonly kind: EcosystemCommandKind;
+  readonly ecosystem: string;
+  readonly status: "detected" | "unknown";
+  readonly argv: readonly string[] | null;
+  readonly command: string;
+  /** Manifest or lockfile the detection came from; `unknown` when undetected. */
+  readonly provenance: string;
+  readonly reason?: string;
+}
+
+export interface EcosystemDiscovery {
+  readonly status: "detected" | "unknown";
+  readonly ecosystems: readonly DetectedEcosystem[];
+  readonly manifests: readonly string[];
+  readonly lockfiles: readonly string[];
+  readonly configs: Readonly<Record<EcosystemCommandKind, readonly string[]>>;
+  readonly unresolved: readonly string[];
+}
+
+interface EcosystemRule {
+  readonly id: string;
+  readonly languages: readonly string[];
+  readonly manifestNames: readonly string[];
+  readonly manifestSuffixes?: readonly string[];
+  readonly build?: readonly string[];
+  readonly test?: readonly string[];
+  readonly lint?: readonly string[];
+  /** npm-family: argv is decided by the lockfile actually present. */
+  readonly packageManagerFromLockfile?: boolean;
+}
+
+const ECOSYSTEM_RULES: readonly EcosystemRule[] = [
+  { id: "rust", languages: ["rust"], manifestNames: ["Cargo.toml"], build: ["cargo", "build"], test: ["cargo", "test"], lint: ["cargo", "clippy"] },
+  { id: "go", languages: ["go"], manifestNames: ["go.mod"], build: ["go", "build", "./..."], test: ["go", "test", "./..."], lint: ["go", "vet", "./..."] },
+  {
+    id: "python", languages: ["python"], manifestNames: ["pyproject.toml", "setup.cfg", "setup.py", "requirements.txt"],
+    // No canonical build/test/lint runner is implied by a manifest alone.
+  },
+  { id: "maven", languages: ["java", "kotlin", "scala"], manifestNames: ["pom.xml"], build: ["mvn", "-B", "package"], test: ["mvn", "-B", "test"] },
+  { id: "gradle", languages: ["java", "kotlin", "scala"], manifestNames: ["build.gradle", "build.gradle.kts"], build: ["gradle", "build"], test: ["gradle", "test"] },
+  { id: "cmake", languages: ["c", "cpp"], manifestNames: ["CMakeLists.txt"] },
+  { id: "make", languages: [], manifestNames: ["Makefile", "GNUmakefile"], build: ["make"], test: ["make", "test"] },
+  { id: "ruby", languages: ["ruby"], manifestNames: ["Gemfile"] },
+  { id: "php", languages: ["php"], manifestNames: ["composer.json"] },
+  { id: "dotnet", languages: ["csharp", "fsharp"], manifestNames: [], manifestSuffixes: [".csproj", ".fsproj", ".sln"], build: ["dotnet", "build"], test: ["dotnet", "test"] },
+  { id: "elixir", languages: ["elixir"], manifestNames: ["mix.exs"], build: ["mix", "compile"], test: ["mix", "test"] },
+  { id: "js-ts", languages: ["javascript", "typescript"], manifestNames: ["package.json"], packageManagerFromLockfile: true },
+  { id: "dart", languages: ["dart"], manifestNames: ["pubspec.yaml"], build: ["dart", "compile"], test: ["dart", "test"] },
+  { id: "swift", languages: ["swift"], manifestNames: ["Package.swift"], build: ["swift", "build"], test: ["swift", "test"] },
+  { id: "haskell", languages: ["haskell"], manifestNames: ["cabal.project"], build: ["cabal", "build"], test: ["cabal", "test"] },
+  { id: "julia", languages: ["julia"], manifestNames: ["Project.toml"], build: ["julia", "--project=.", "-e", "using Pkg; Pkg.build()"], test: ["julia", "--project=.", "-e", "using Pkg; Pkg.test()"] },
+];
+
+const LOCKFILE_NAMES: ReadonlySet<string> = new Set([
+  "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+  "Cargo.lock", "go.sum", "poetry.lock", "uv.lock", "Pipfile.lock",
+  "Gemfile.lock", "composer.lock", "flake.lock", "Podfile.lock",
+]);
+
+const PACKAGE_MANAGERS: readonly { lockfile: string; manager: string }[] = [
+  { lockfile: "pnpm-lock.yaml", manager: "pnpm" },
+  { lockfile: "yarn.lock", manager: "yarn" },
+  { lockfile: "bun.lockb", manager: "bun" },
+  { lockfile: "bun.lock", manager: "bun" },
+  { lockfile: "package-lock.json", manager: "npm" },
+];
+
+function baseName(path: string): string {
+  const parts = path.split("/");
+  return parts[parts.length - 1] ?? path;
+}
+
+function compareString(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const TEST_CONFIG_PATTERNS: readonly RegExp[] = [
+  /^jest\.config\./, /^vitest\.config\./, /^karma\.conf\./, /^phpunit\.xml(\.dist)?$/,
+  /^pytest\.ini$/, /^tox\.ini$/, /^\.rspec$/, /^test_.*\.py$/, /.*\.test\.(ts|js|tsx|jsx|py|rb|go|rs)$/,
+];
+const LINT_CONFIG_NAMES: ReadonlySet<string> = new Set([
+  ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml",
+  "eslint.config.js", "eslint.config.mjs", "eslint.config.ts", ".flake8",
+  "ruff.toml", "clippy.toml", ".golangci.yml", ".golangci.yaml", ".shellcheckrc",
+  ".rubocop.yml", ".phpcs.xml", "phpstan.neon", "psalm.xml",
+]);
+const BUILD_CONFIG_NAMES: ReadonlySet<string> = new Set([
+  "CMakeLists.txt", "Makefile", "GNUmakefile", "tsconfig.json", "Dockerfile",
+]);
+
+/**
+ * Detects ecosystems, manifests, lockfiles, build/test/lint configs and
+ * build/test/lint commands from an already-enumerated repo-relative path list.
+ * Detection is by the files actually present (basename manifest names and
+ * `.csproj`/`.sln`-style suffixes); nothing toolchain-specific is assumed when
+ * the deciding file (e.g. a lockfile naming the package manager) is absent —
+ * those commands stay `unknown` with `argv: null`.
+ */
+export function discoverEcosystems(
+  relativePaths: readonly string[],
+  options: { readonly maxPaths?: number } = {},
+): EcosystemDiscovery {
+  const maxPaths = options.maxPaths ?? 5000;
+  const unresolved: string[] = [];
+  const paths = relativePaths.slice(0, Math.max(0, maxPaths));
+  if (relativePaths.length > paths.length) unresolved.push(`path list capped at ${maxPaths}; ${relativePaths.length - paths.length} omitted`);
+  const present = new Set(paths.map(baseName));
+  const manifests: string[] = [];
+  const lockfiles = paths.filter((p) => LOCKFILE_NAMES.has(baseName(p))).sort(compareString);
+
+  const ecosystems: DetectedEcosystem[] = [];
+  const commandsByEcosystem = new Map<string, Partial<Record<EcosystemCommandKind, DetectedCommand>>>();
+
+  for (const rule of ECOSYSTEM_RULES) {
+    const foundManifests = paths.filter((p) => {
+      const name = baseName(p);
+      return rule.manifestNames.includes(name) || (rule.manifestSuffixes ?? []).some((s) => name.toLowerCase().endsWith(s));
+    });
+    if (foundManifests.length === 0) continue;
+    foundManifests.sort(compareString);
+    manifests.push(...foundManifests);
+    ecosystems.push({
+      id: rule.id,
+      languages: rule.languages,
+      manifests: foundManifests,
+      lockfiles: lockfiles.filter((l) => foundManifests.some((m) => l.startsWith(m.split("/").slice(0, -1).join("/")) || m.split("/").length === 1)),
+    });
+    const provenance = foundManifests[0] as string;
+    const commands: Partial<Record<EcosystemCommandKind, DetectedCommand>> = {};
+    const put = (kind: EcosystemCommandKind, argv: readonly string[] | undefined, reason?: string) => {
+      commands[kind] = argv !== undefined
+        ? { kind, ecosystem: rule.id, status: "detected", argv, command: argv.join(" "), provenance }
+        : { kind, ecosystem: rule.id, status: "unknown", argv: null, command: "", provenance, ...(reason === undefined ? {} : { reason }) };
+    };
+    if (rule.packageManagerFromLockfile === true) {
+      const lock = PACKAGE_MANAGERS.find((entry) => present.has(entry.lockfile));
+      if (lock !== undefined) {
+        put("build", [lock.manager, "run", "build"]);
+        put("test", [lock.manager, "test"]);
+        put("lint", [lock.manager, "run", "lint"]);
+        commands.build = { ...commands.build!, provenance: lock.lockfile };
+        commands.test = { ...commands.test!, provenance: lock.lockfile };
+        commands.lint = { ...commands.lint!, provenance: lock.lockfile };
+      } else {
+        const reason = "package manager undetected: no known lockfile present";
+        put("build", undefined, reason);
+        put("test", undefined, reason);
+        put("lint", undefined, reason);
+      }
+    } else {
+      put("build", rule.build, rule.build === undefined ? "no canonical build command for this ecosystem" : undefined);
+      put("test", rule.test, rule.test === undefined ? "test runner undetected for this ecosystem" : undefined);
+      put("lint", rule.lint, rule.lint === undefined ? "lint command undetected for this ecosystem" : undefined);
+    }
+    // PHPUnit is only a detected test command when its config is present.
+    if (rule.id === "php" && (present.has("phpunit.xml") || present.has("phpunit.xml.dist"))) {
+      commands.test = {
+        kind: "test", ecosystem: "php", status: "detected",
+        argv: ["vendor/bin/phpunit"], command: "vendor/bin/phpunit",
+        provenance: present.has("phpunit.xml") ? "phpunit.xml" : "phpunit.xml.dist",
+      };
+    }
+    // Gradle wrapper: prefer the checked-in wrapper when present.
+    if (rule.id === "gradle" && present.has("gradlew")) {
+      for (const kind of ["build", "test"] as const) {
+        const current = commands[kind];
+        if (current?.argv !== undefined && current.argv !== null) {
+          const argv = ["./gradlew", ...current.argv.slice(1)];
+          commands[kind] = { ...current, argv, command: argv.join(" "), provenance: "gradlew" };
+        }
+      }
+    }
+    commandsByEcosystem.set(rule.id, commands);
+  }
+
+  manifests.sort(compareString);
+  ecosystems.sort((a, b) => compareString(a.id, b.id));
+
+  const configs: Record<EcosystemCommandKind, string[]> = { build: [], test: [], lint: [] };
+  for (const path of paths) {
+    const name = baseName(path);
+    if (BUILD_CONFIG_NAMES.has(name)) configs.build.push(path);
+    if (TEST_CONFIG_PATTERNS.some((re) => re.test(name))) configs.test.push(path);
+    if (LINT_CONFIG_NAMES.has(name) || /^eslint\.config\./.test(name) || /^\.eslintrc/.test(name)) configs.lint.push(path);
+  }
+  for (const kind of ["build", "test", "lint"] as const) configs[kind].sort(compareString);
+
+  const status = ecosystems.length > 0 ? "detected" : "unknown";
+  if (status === "unknown") unresolved.push("ecosystem:unknown:no known manifest detected");
+  const discovery: EcosystemDiscovery = Object.freeze({
+    status,
+    ecosystems: Object.freeze(ecosystems),
+    manifests: Object.freeze(manifests),
+    lockfiles: Object.freeze(lockfiles),
+    configs: Object.freeze({
+      build: Object.freeze(configs.build),
+      test: Object.freeze(configs.test),
+      lint: Object.freeze(configs.lint),
+    }),
+    unresolved: Object.freeze(unresolved),
+  });
+  COMMANDS_BY_DISCOVERY.set(discovery, commandsByEcosystem);
+  return discovery;
+}
+
+const COMMANDS_BY_DISCOVERY = new WeakMap<EcosystemDiscovery, Map<string, Partial<Record<EcosystemCommandKind, DetectedCommand>>>>();
+
+/** The detected command for a kind, or an honest `unknown` entry when none was detected. */
+export function detectedCommand(discovery: EcosystemDiscovery, kind: EcosystemCommandKind): DetectedCommand {
+  const byEcosystem = COMMANDS_BY_DISCOVERY.get(discovery);
+  if (byEcosystem !== undefined) {
+    // Deterministic: first ecosystem (sorted by id at discovery) with a detected argv wins;
+    // otherwise the first ecosystem's unknown entry explains why.
+    let fallback: DetectedCommand | undefined;
+    for (const ecosystem of discovery.ecosystems) {
+      const entry = byEcosystem.get(ecosystem.id)?.[kind];
+      if (entry?.status === "detected") return entry;
+      fallback ??= entry;
+    }
+    if (fallback !== undefined) return fallback;
+  }
+  return {
+    kind,
+    ecosystem: "unknown",
+    status: "unknown",
+    argv: null,
+    command: "",
+    provenance: "unknown",
+    reason: "no known manifest detected for this ecosystem",
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fingerprints + in-memory session cache                                     */
+/* -------------------------------------------------------------------------- */
+
+export interface ProjectFingerprintParts {
+  readonly head?: string | null;
+  readonly indexFingerprint?: string;
+  readonly workspaceFingerprint?: string;
+  readonly manifestFingerprint?: string;
+}
+
+/** Canonical fingerprint over git HEAD / index / workspace / manifest parts. Missing parts hash as `unknown`. */
+export function projectFingerprint(parts: ProjectFingerprintParts): string {
+  const canonical = [
+    `head=${parts.head ?? "unknown"}`,
+    `index=${parts.indexFingerprint ?? "unknown"}`,
+    `workspace=${parts.workspaceFingerprint ?? "unknown"}`,
+    `manifest=${parts.manifestFingerprint ?? "unknown"}`,
+  ].join("\u0000");
+  return sha256Hex(new TextEncoder().encode(canonical));
+}
+
+export interface ProjectContextCache {
+  readonly size: number;
+  get(key: string, fingerprint: string): unknown;
+  set(key: string, fingerprint: string, value: unknown): void;
+  getOrLoad<T>(key: string, fingerprint: string, loader: () => Promise<T>): Promise<T>;
+  clear(): void;
+}
+
+/** Bounded in-memory session cache keyed by (operation key, fingerprint); oldest entry evicts first. */
+export function createProjectContextCache(maxEntries = 32): ProjectContextCache {
+  const bound = Math.max(1, Math.min(256, Math.floor(maxEntries) || 32));
+  const entries = new Map<string, { fingerprint: string; value: unknown }>();
+  const idOf = (key: string, fingerprint: string) => `${fingerprint}\u0000${key}`;
+  const cache: ProjectContextCache = {
+    get size() { return entries.size; },
+    get(key, fingerprint) {
+      return entries.get(idOf(key, fingerprint))?.value;
+    },
+    set(key, fingerprint, value) {
+      const id = idOf(key, fingerprint);
+      if (entries.has(id)) entries.delete(id);
+      entries.set(id, { fingerprint, value });
+      while (entries.size > bound) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    },
+    async getOrLoad(key, fingerprint, loader) {
+      const hit = cache.get(key, fingerprint);
+      if (hit !== undefined) return hit as Awaited<ReturnType<typeof loader>>;
+      const value = await loader();
+      cache.set(key, fingerprint, value);
+      return value;
+    },
+    clear() { entries.clear(); },
+  };
+  return cache;
+}
+
+function stableKeyOf(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableKeyOf).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter((k) => k !== "signal").sort(compareString);
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableKeyOf(record[k])}`).join(",")}}`;
+}
+
+const CACHEABLE_STATUSES: ReadonlySet<string> = new Set(["ok", "partial", "no-matches"]);
+
+/**
+ * Wraps the existing project provider with the fingerprint cache. The fingerprint
+ * comes from the injected `fingerprintFor` (typically {@link gitFingerprint}); when
+ * it is absent/`unknown` the call passes through uncached, so stale context is
+ * never served silently. Failure outcomes are never cached.
+ */
+export function withProjectContextCache(
+  base: ProjectContextProvider,
+  cache: ProjectContextCache,
+  fingerprintFor: (ctx: unknown, operation: string) => Promise<string | undefined> | string | undefined,
+): ProjectContextProvider {
+  const wrap = <T,>(
+    operation: string,
+    ctx: unknown,
+    call: () => Promise<ProjectContextOutcome<T>>,
+    keyOf: (args: unknown) => string,
+    fingerprintArgs: unknown,
+  ): Promise<ProjectContextOutcome<T>> => {
+    return (async () => {
+      let fingerprint: string | undefined;
+      try {
+        fingerprint = await fingerprintFor(ctx, operation);
+      } catch {
+        fingerprint = undefined;
+      }
+      if (fingerprint === undefined || fingerprint === "" || fingerprint === "unknown") {
+        return call();
+      }
+      const key = `${operation}:${keyOf(fingerprintArgs)}`;
+      const hit = cache.get(key, fingerprint) as ProjectContextOutcome<T> | undefined;
+      if (hit !== undefined) return hit;
+      const outcome = await call();
+      if (CACHEABLE_STATUSES.has(outcome.status)) cache.set(key, fingerprint, outcome);
+      return outcome;
+    })();
+  };
+  return {
+    recentCommits: (ctx, options) => wrap("recentCommits", ctx, () => base.recentCommits(ctx, options), (a) => stableKeyOf(a), options ?? {}),
+    diffSummary: (ctx, options) => wrap("diffSummary", ctx, () => base.diffSummary(ctx, options), (a) => stableKeyOf(a), options ?? {}),
+    blame: (ctx, options) => wrap("blame", ctx, () => base.blame(ctx, options), (a) => stableKeyOf(a), options),
+    coChange: (ctx, options) => wrap("coChange", ctx, () => base.coChange(ctx, options), (a) => stableKeyOf(a), options ?? {}),
+    discoverProjectRules: (ctx, options) => wrap("discoverProjectRules", ctx, () => base.discoverProjectRules(ctx, options), (a) => stableKeyOf(a), options ?? {}),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Git fingerprint probe + porcelain status parsing                           */
+/* -------------------------------------------------------------------------- */
+
+export interface GitStatusEntry {
+  readonly path: string;
+  readonly indexCode: string;
+  readonly worktreeCode: string;
+  readonly untracked: boolean;
+  readonly previousPath?: string;
+}
+
+/** Parse `git status --porcelain=v1 -z` output; malformed records are counted, never guessed. */
+export function parseGitStatusPorcelainZ(text: string): { readonly entries: readonly GitStatusEntry[]; readonly malformed: number } {
+  const tokens = text.split("\u0000");
+  const entries: GitStatusEntry[] = [];
+  let malformed = 0;
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index] ?? "";
+    index += 1;
+    if (token === "") continue;
+    if (token.length < 3 || token[2] !== " ") {
+      malformed += 1;
+      continue;
+    }
+    const indexCode = token[0] as string;
+    const worktreeCode = token[1] as string;
+    const path = token.slice(3);
+    if (indexCode === "R" || indexCode === "C") {
+      const previousRaw = tokens[index];
+      index += 1;
+      if (previousRaw === undefined || previousRaw === "") {
+        malformed += 1;
+        continue;
+      }
+      entries.push({ path, indexCode, worktreeCode, untracked: false, previousPath: previousRaw });
+      continue;
+    }
+    entries.push({ path, indexCode, worktreeCode, untracked: indexCode === "?" && worktreeCode === "?" });
+  }
+  return { entries, malformed };
+}
+
+const FINGERPRINT_TIMEOUT_MS = 5_000;
+const FINGERPRINT_MAX_BYTES = 1_048_576;
+
+/**
+ * Fingerprint of HEAD + working-tree status through the injected runner:
+ * fixed argv (no shell), explicit cwd, bounded time/output, optional-locks off.
+ * Any failure (not a repo, runner down, timeout) yields `undefined` — the caller
+ * then treats the context as uncacheable rather than guessing a fingerprint.
+ */
+export async function gitFingerprint(
+  runner: CommandRunner,
+  input: { readonly workspaceRoot: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
+): Promise<string | undefined> {
+  const timeoutMs = Math.max(1, Math.min(60_000, Math.floor(input.timeoutMs ?? FINGERPRINT_TIMEOUT_MS) || FINGERPRINT_TIMEOUT_MS));
+  const env = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1" };
+  try {
+    const head = await runner.run("git", {
+      args: ["rev-parse", "HEAD"],
+      cwd: input.workspaceRoot,
+      timeoutMs,
+      maxOutputBytes: 4096,
+      env,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (head.timedOut || head.cancelled || head.spawnErrorCode !== undefined || head.exitCode !== 0) return undefined;
+    const status = await runner.run("git", {
+      args: ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+      cwd: input.workspaceRoot,
+      timeoutMs,
+      maxOutputBytes: FINGERPRINT_MAX_BYTES,
+      env,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (status.timedOut || status.cancelled || status.spawnErrorCode !== undefined || status.exitCode !== 0) return undefined;
+    return projectFingerprint({
+      head: head.stdout.trim() || "unknown",
+      indexFingerprint: sha256Hex(new TextEncoder().encode(status.stdout)),
+      workspaceFingerprint: sha256Hex(new TextEncoder().encode(status.stdout)),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stable-prefix ordering + rendering                                         */
+/* -------------------------------------------------------------------------- */
+
+export type ProjectDocLike = Pick<ProjectDoc, "relativePath" | "kind" | "sizeBytes" | "contentHash" | "excerpt" | "excerptTruncated">;
+
+function docPriority(doc: { readonly relativePath: string; readonly kind?: string }): number {
+  const path = doc.relativePath;
+  const depth = path.split("/").length;
+  if (path === "AGENTS.md" || path.endsWith("/AGENTS.md")) return 0;
+  if (path === "CLAUDE.md" || path.endsWith("/CLAUDE.md")) return 1;
+  if (doc.kind === "readme" && depth === 1) return 2;
+  if (doc.kind === "adr") return 3;
+  if (doc.kind === "project-rules") return 4;
+  if (doc.kind === "skill") return 5;
+  if (doc.kind === "readme") return 6;
+  return 7;
+}
+
+/** Deterministic stable-prefix order: durable root rules first, then ADRs/rules/skills/docs, path-sorted within a rank. */
+export function orderStablePrefixDocs<T extends { readonly relativePath: string; readonly kind?: string }>(docs: readonly T[]): readonly T[] {
+  return [...docs].sort((a, b) => docPriority(a) - docPriority(b) || compareString(a.relativePath, b.relativePath));
+}
+
+const DEFAULT_MAX_PREFIX_BYTES = 4096;
+
+/**
+ * Renders discovered docs as one bounded stable-prefix block: header naming the
+ * freshness/provenance contract, then per doc its path, kind, byte size, short
+ * content hash and excerpt (capped in document order). An empty discovery renders
+ * an honest `unknown` line, never silence that reads as "no rules exist".
+ */
+export function renderStablePrefixRules(
+  docs: readonly ProjectDocLike[],
+  options: { readonly maxBytes?: number; readonly fingerprint?: string } = {},
+): string {
+  const requested = options.maxBytes !== undefined && Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes) : DEFAULT_MAX_PREFIX_BYTES;
+  const maxBytes = requested >= 64 ? requested : DEFAULT_MAX_PREFIX_BYTES;
+  const header = "Project rules (stable prefix; durable before volatile)";
+  if (docs.length === 0) {
+    return `${header}\nProject rules: unknown — no project rules/docs were discovered in this workspace.`;
+  }
+  const lines = [header];
+  if (options.fingerprint !== undefined) lines.push(`Fingerprint: ${options.fingerprint.slice(0, 16)}`);
+  let used = Buffer.byteLength(lines.join("\n"), "utf8");
+  for (const doc of orderStablePrefixDocs(docs)) {
+    const meta = `## ${doc.relativePath} (${doc.kind}, ${doc.sizeBytes} bytes, sha256:${doc.contentHash.slice(0, 12)}${doc.excerptTruncated ? ", excerpt truncated" : ""})`;
+    const block = `${meta}\n${doc.excerpt}`;
+    const blockBytes = Buffer.byteLength(block, "utf8") + 1;
+    if (used + blockBytes > maxBytes) break;
+    lines.push(block);
+    used += blockBytes;
+  }
+  const text = lines.join("\n");
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "…[truncated]";
+  return `${text.slice(0, Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8") - 16))}${suffix}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Semantic changed-symbol diff with honest textual fallback                  */
+/* -------------------------------------------------------------------------- */
+
+export type DiffLanguageTier = "verified-syntax" | "delegated-AST" | "textual-partial" | "unknown";
+
+const EXTENSION_LANGUAGES: Readonly<Record<string, string>> = {
+  ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript",
+  js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript",
+  py: "python", rb: "ruby", go: "go", rs: "rust", java: "java", kt: "kotlin", kts: "kotlin",
+  scala: "scala", cs: "csharp", fs: "fsharp", php: "php", c: "c", h: "c", cpp: "cpp", cc: "cpp",
+  hpp: "cpp", ex: "elixir", exs: "elixir", swift: "swift", dart: "dart", lua: "lua", pl: "perl",
+  sh: "shell", bash: "shell", hs: "haskell", jl: "julia", vue: "vue", svelte: "svelte",
+};
+
+/** Best-effort language label from the file extension; the tier claim always comes from the caller. */
+export function languageForPath(path: string): string {
+  const name = baseName(path);
+  if (name === "Makefile" || name === "GNUmakefile") return "make";
+  if (name === "Dockerfile") return "dockerfile";
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return "unknown";
+  return EXTENSION_LANGUAGES[name.slice(dot + 1).toLowerCase()] ?? "unknown";
+}
+
+export interface ChangedSymbolDiff {
+  readonly path: string;
+  readonly language: string;
+  readonly languageTier: DiffLanguageTier;
+  readonly mode: "semantic" | "textual-fallback";
+  readonly category: string;
+  readonly isTest: boolean;
+  readonly coverage: "before+after" | "after-only" | "before-only" | "metadata-only";
+  readonly addedDeclarations: readonly string[];
+  readonly removedDeclarations: readonly string[];
+  readonly keptDeclarations: readonly string[];
+  readonly addedImports: readonly string[];
+  readonly removedImports: readonly string[];
+  readonly limits: readonly string[];
+  readonly provenance: string;
+}
+
+/**
+ * Classifies changed files: semantic symbol diffs only when CIE facts were
+ * supplied for a side AND the caller's tier for the path is not textual-partial;
+ * otherwise an honest textual fallback with empty symbol lists — changed-symbol
+ * mentions never claim symbol identity for textual-partial or fact-less files.
+ */
+export function changedSymbolDiff(
+  changed: readonly ChangedFile[],
+  options: {
+    readonly beforeByPath?: ReadonlyMap<string, SyntaxFileFacts>;
+    readonly afterByPath?: ReadonlyMap<string, SyntaxFileFacts>;
+    readonly tierForPath?: (path: string) => DiffLanguageTier;
+    readonly maxNamesPerFile?: number;
+  } = {},
+): { readonly files: readonly ChangedSymbolDiff[]; readonly limits: readonly string[] } {
+  const semantic = semanticChangeSummary(
+    changed.map((file) => ({
+      path: file.path,
+      status: file.status,
+      ...(file.previousPath === undefined ? {} : { previousPath: file.previousPath }),
+      after: options.afterByPath?.get(file.path) ?? null,
+      before: options.beforeByPath?.get(file.previousPath ?? file.path) ?? null,
+    })),
+    options.maxNamesPerFile === undefined ? {} : { maxNamesPerFile: options.maxNamesPerFile },
+  );
+  const limits: string[] = [...semantic.limits];
+  const files = changed.map((file, index) => {
+    const base = semantic.files[index]!;
+    const tier = options.tierForPath?.(file.path) ?? "unknown";
+    const hasFacts = base.coverage !== "metadata-only";
+    const useSemantic = hasFacts && tier !== "textual-partial" && tier !== "unknown";
+    const fileLimits: string[] = [];
+    if (!useSemantic) {
+      fileLimits.push(
+        hasFacts && tier === "textual-partial"
+          ? "textual-partial:no-symbol-identity:textual hunks only"
+          : "textual-fallback:no CIE facts for this file:textual hunks only, no symbol identity claimed",
+      );
+    }
+    return {
+      path: file.path,
+      language: languageForPath(file.path),
+      languageTier: tier,
+      mode: useSemantic ? ("semantic" as const) : ("textual-fallback" as const),
+      category: base.category,
+      isTest: base.isTest,
+      coverage: base.coverage,
+      addedDeclarations: useSemantic ? base.addedDeclarations : [],
+      removedDeclarations: useSemantic ? base.removedDeclarations : [],
+      keptDeclarations: useSemantic ? base.keptDeclarations : [],
+      addedImports: useSemantic ? base.addedImports : [],
+      removedImports: useSemantic ? base.removedImports : [],
+      limits: fileLimits,
+      provenance: useSemantic ? `cie-syntax-facts:${tier}` : `textual-diff:${tier}`,
+    };
+  });
+  return { files, limits };
+}

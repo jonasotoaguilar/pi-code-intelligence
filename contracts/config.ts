@@ -58,6 +58,23 @@ const features = Type.Object(
      * unchanged byte for byte. Tighten-only in project layers, like the other gate arms.
      */
     plannerBudgets: Type.Boolean(),
+    /**
+     * Project/git context provider wiring (Context Engine evolution slice 2): when on, project
+     * rules/docs are discovered language-neutrally and delivered in the stable prompt prefix,
+     * and git status/diff/log/blame/co-change + semantic changed-symbol diff (honest textual
+     * fallback) are available through the in-memory fingerprint-keyed session cache. Default
+     * off: no discovery, no git calls and no prompt change. Tighten-only in project layers.
+     */
+    projectContext: Type.Boolean(),
+    /**
+     * Static-analysis producer + widened claim gate (Context Engine evolution slice 3): when
+     * on, captured bash output and repo-configured commands produce generic normalized
+     * diagnostics (static vs executed-test labelled honestly) and the structural verification
+     * gate widens to labelled claims with those diagnostics/test outcomes. Default off: no
+     * producer runs, no capture is parsed for diagnostics and verification is the shipped
+     * structural wrapper exactly. Tighten-only in project layers.
+     */
+    staticAnalysis: Type.Boolean(),
   },
   strict,
 );
@@ -177,6 +194,8 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     autoTest: false,
     rewrite: true,
     plannerBudgets: false,
+    projectContext: false,
+    staticAnalysis: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -227,6 +246,8 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.autoTest",
   "features.rewrite",
   "features.plannerBudgets",
+  "features.projectContext",
+  "features.staticAnalysis",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

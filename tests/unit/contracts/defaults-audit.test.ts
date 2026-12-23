@@ -168,6 +168,20 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "Context Engine evolution slice 1: `lib/pi/index.ts` reads it at search/explore registration and passes it to retrieval as the `plannerBudgets` dep; with it on, the `plan.ts` task-kind + role/model profiles narrow budgets inside the shipped hard ceilings and expansion is tier-aware (no AST-unit expansion for textual-partial/unsupported-tier primaries). It ships off because no slice-0 arm has measured the narrowing per task kind and language yet, and with it off the shipped budgets and expansion are byte-identical",
     readers: [{ path: "lib/pi/index.ts", symbol: "features.plannerBudgets" }],
   },
+  "features.projectContext": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Engine evolution slice 2: `lib/pi/index.ts` reads it at prompt-hook registration and per turn; with it on, project rules/docs are discovered language-neutrally (unknown when no manifest is detected) through the existing project provider behind an in-memory fingerprint-keyed session cache and delivered in the stable prompt prefix, with git status/diff/log/blame/co-change and semantic changed-symbol diff (honest textual fallback). It ships off because no slice-0 arm has measured the delivery per language yet, and with it off no discovery or git call runs and the prompt is byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.projectContext" }],
+  },
+  "features.staticAnalysis": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Engine evolution slice 3: `lib/pi/index.ts` reads it in the bash-result hook features and the structural composition; with it on, captured output / repo-configured commands produce generic normalized diagnostics (static vs executed-test labelled, unavailable/unknown honest) and the claim gate widens to labelled claims with that evidence. It ships off because false-contradiction risk needs measured evidence first, and with it off no capture is parsed for diagnostics and verification is the shipped wrapper exactly",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.staticAnalysis" }],
+  },
   "features.rewrite": {
     value: true,
     status: "alive",
@@ -382,8 +396,10 @@ describe("shipped defaults (B04 audit)", () => {
       "features.incrementalResults",
       "features.outputShaping",
       "features.plannerBudgets",
+      "features.projectContext",
       "features.rewrite",
       "features.search",
+      "features.staticAnalysis",
     ]);
 
     for (const path of alive) {

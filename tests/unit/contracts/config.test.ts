@@ -30,6 +30,8 @@ describe("DEFAULT_CONFIG", () => {
         autoTest: false,
         rewrite: true,
         plannerBudgets: false,
+        projectContext: false,
+        staticAnalysis: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -82,6 +84,24 @@ describe("DEFAULT_CONFIG", () => {
     assert.equal(enabled.sources["features.plannerBudgets"], "session");
     assert.deepEqual(enabled.diagnostics, []);
     assert.deepEqual(restartRequired(resolved.config, enabled.config), []);
+  });
+
+  it("keeps the slice 2/3 context gates off until turned on explicitly, tighten-only in project layers", () => {
+    for (const key of ["projectContext", "staticAnalysis"] as const) {
+      assert.equal(DEFAULT_CONFIG.features[key], false);
+      assert.equal(resolve().sources[`features.${key}`], "default");
+      const enabled = resolve({ projectTrusted: true, session: { features: { [key]: true } } });
+      assert.equal(enabled.config.features[key], true);
+      assert.equal(enabled.sources[`features.${key}`], "session");
+      assert.deepEqual(enabled.diagnostics, []);
+      const widen = resolve({ projectTrusted: true, project: { features: { [key]: true } } });
+      assert.equal(widen.config.features[key], false);
+      assert.deepEqual(
+        widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+        [`features.${key}`],
+      );
+      assert.equal(validateConfigLayer({ features: { [key]: "yes" } }).ok, false);
+    }
   });
 
   it("ships cie as the structural provider by default; the removed value is invalid", () => {
