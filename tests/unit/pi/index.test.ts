@@ -2556,6 +2556,37 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.match(text, /packages\/ui\/package\.json/, `provenance names the nested manifest: ${text}`);
   });
 
+  test("discovers lint in a clean nested package and runs it only there", async () => {
+    const calls: Array<{ args: readonly string[]; cwd?: string }> = [];
+    const clean = fakeRunner({ status: "" });
+    const runner: CommandRunner = {
+      async run(command, request) {
+        if (command === "git") {
+          if (request.args.includes("diff")) {
+            return { ...(await clean.run(command, request)), stdout: "" };
+          }
+          return clean.run(command, request);
+        }
+        calls.push({ args: request.args, cwd: request.cwd });
+        return {
+          exitCode: 1, signal: null, stdout: "lint startup\n",
+          stderr: "src/bad.ts(4,2): error TS9999: nested lint\n",
+          durationMs: 1, timedOut: false, cancelled: false, truncated: false,
+        };
+      },
+    };
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    const packageDir = join(cwd, "packages", "ui");
+    await mkdir(packageDir, { recursive: true });
+    await writeFile(join(packageDir, "package.json"), '{"scripts":{"lint":"check"}}');
+    await writeFile(join(cwd, "package-lock.json"), "{}");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.deepEqual(calls, [{ args: ["run", "lint"], cwd: packageDir }]);
+    assert.match(text, /TS9999/);
+  });
+
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
     const secretClient = {
       context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],

@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -23,6 +23,7 @@ import {
   createProjectContextCache,
   detectedCommand,
   discoverEcosystems,
+  discoverNestedManifestPaths,
   gitFingerprint,
   gitFingerprintDetailed,
   renderEcosystemAndChangedFiles,
@@ -1211,6 +1212,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           for (const entry of rootEntries.slice(0, 500)) if (entry.isFile()) pathSet.add(entry.name);
           for (const doc of outcome.value.items) pathSet.add(doc.relativePath);
           for (const file of changedFiles) pathSet.add(file.path);
+          // Clean checkouts report no changed files, so committed nested
+          // manifests are found by a bounded deterministic walk (never only
+          // via the diff); caps are named in the prompt when hit.
+          const nestedManifests = await discoverNestedManifestPaths(workspace.root, { signal: input.signal });
+          for (const rel of nestedManifests.paths) pathSet.add(rel);
           // JS commands require an actual script: read each present
           // package.json (bounded) and hand discovery its script names.
           // A lockfile alone names only the package manager.
@@ -1221,6 +1227,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               const target = resolve(workspace.root, rel);
               const relCheck = relative(workspace.root, target);
               if (relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
+              const info = await lstat(target);
+              if (info.isSymbolicLink() || !info.isFile()) continue;
               const buf = await readFile(target);
               if (buf.byteLength > 262_144) continue;
               const parsed: unknown = JSON.parse(buf.toString("utf8"));
@@ -1235,6 +1243,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           const discovery = discoverEcosystems([...pathSet], { packageJsonScripts });
           const diff = changedSymbolDiff(changedFiles, { tierForPath: () => "unknown" });
           extra = renderEcosystemAndChangedFiles(discovery, diff);
+          if (nestedManifests.limits.length > 0) {
+            extra += `\nProject manifest discovery: incomplete (${nestedManifests.limits.join("; ")}); nested manifest limits applied.`;
+          }
           if (box.state.config.features.staticAnalysis === true) {
             const lint = detectedCommand(discovery, "lint");
             if (lint.status === "detected" && lint.argv !== null && lint.argv.length > 0) {

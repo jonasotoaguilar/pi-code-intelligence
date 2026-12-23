@@ -385,7 +385,14 @@ lint command is detected only when a `lint` script is present in
 `package.json` and a lockfile names the package manager (a lockfile alone
 never implies a runnable command), a script in a nested `package.json` runs
 in that package directory (relative `cwd` on the detected command) never at
-the root, nested `AGENTS.md`/`CLAUDE.md` rules are discovered by a bounded
+the root; committed nested manifests are discovered even when clean by a
+bounded deterministic walk (`discoverNestedManifestPaths`: sorted entries,
+default depth 6 / 2,000 scan entries / 64 manifest-or-lockfile paths, hard caps
+8 / 10,000 / 256, ignored/hidden/sensitive/symlink-skipping, violated caps
+named `max-nested-manifest-depth:<n>` / `max-manifest-scan-entries:<n>` /
+`max-nested-manifests:<n>` and surfaced in the prompt as incomplete discovery),
+generically across ecosystems with detected commands bound to their manifest
+directory, nested `AGENTS.md`/`CLAUDE.md` rules are discovered by a bounded
 walk (shared scan budget, default depth cap 4 named
 `max-nested-rule-depth:<n>`, ignored/dot/sensitive/symlink-skipping;
 bounded-discovery limits are surfaced in the production prompt whenever

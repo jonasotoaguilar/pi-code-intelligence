@@ -19,7 +19,9 @@ import { lstat, readdir, readFile, readlink } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import type { CommandRunner } from "../../../contracts/ports.ts";
+import { isIgnoredDirectory } from "../../providers/knowledge/policy.ts";
 import { sha256Hex } from "../../storage/hash.ts";
+import { isSensitiveFile } from "../../workspace/sensitive.ts";
 import type {
   ChangedFile,
   ProjectContextOutcome,
@@ -188,9 +190,14 @@ export function discoverEcosystems(
     });
     const provenance = foundManifests[0] as string;
     const commands: Partial<Record<EcosystemCommandKind, DetectedCommand>> = {};
+    const provenanceDir = provenance.includes("/") ? provenance.split("/").slice(0, -1).join("/") : "";
     const put = (kind: EcosystemCommandKind, argv: readonly string[] | undefined, reason?: string) => {
       commands[kind] = argv !== undefined
-        ? { kind, ecosystem: rule.id, status: "detected", argv, command: argv.join(" "), provenance }
+        ? {
+            kind, ecosystem: rule.id, status: "detected", argv, command: argv.join(" "), provenance,
+            // A nested manifest's command belongs to its own directory, never the root.
+            ...(provenanceDir === "" || provenanceDir.split("/").includes("..") ? {} : { cwd: provenanceDir }),
+          }
         : { kind, ecosystem: rule.id, status: "unknown", argv: null, command: "", provenance, ...(reason === undefined ? {} : { reason }) };
     };
     if (rule.packageManagerFromLockfile === true) {
@@ -233,15 +240,19 @@ export function discoverEcosystems(
       put("lint", rule.lint, rule.lint === undefined ? "lint command undetected for this ecosystem" : undefined);
     }
     // PHPUnit is only a detected test command when its config is present.
-    if (rule.id === "php" && (present.has("phpunit.xml") || present.has("phpunit.xml.dist"))) {
+    const phpunitPath = [...paths].sort(compareString).find((p) => baseName(p) === "phpunit.xml" || baseName(p) === "phpunit.xml.dist");
+    if (rule.id === "php" && phpunitPath !== undefined) {
+      const phpunitDir = phpunitPath.includes("/") ? phpunitPath.split("/").slice(0, -1).join("/") : "";
       commands.test = {
         kind: "test", ecosystem: "php", status: "detected",
         argv: ["vendor/bin/phpunit"], command: "vendor/bin/phpunit",
-        provenance: present.has("phpunit.xml") ? "phpunit.xml" : "phpunit.xml.dist",
+        provenance: phpunitPath,
+        ...(phpunitDir === "" || phpunitDir.split("/").includes("..") ? {} : { cwd: phpunitDir }),
       };
     }
-    // Gradle wrapper: prefer the checked-in wrapper when present.
-    if (rule.id === "gradle" && present.has("gradlew")) {
+    // Gradle wrapper: prefer the checked-in wrapper when present at the root
+    // manifest it would serve; a root wrapper never rebinds a nested build.
+    if (rule.id === "gradle" && present.has("gradlew") && foundManifests.some((m) => !m.includes("/"))) {
       for (const kind of ["build", "test"] as const) {
         const current = commands[kind];
         if (current?.argv !== undefined && current.argv !== null) {
@@ -308,6 +319,121 @@ export function detectedCommand(discovery: EcosystemDiscovery, kind: EcosystemCo
     provenance: "unknown",
     reason: "no known manifest detected for this ecosystem",
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bounded nested manifest discovery (clean checkouts)                        */
+/* -------------------------------------------------------------------------- */
+
+export interface NestedManifestDiscoveryOptions {
+  /** Directory levels below the root to descend. Default 6, hard cap 8. */
+  readonly maxDepth?: number;
+  /** Total directory entries examined. Default 2000, hard cap 10000. */
+  readonly maxScanEntries?: number;
+  /** Manifest/lockfile paths returned. Default 64, hard cap 256. */
+  readonly maxManifests?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface NestedManifestDiscovery {
+  /** Sorted repo-relative manifest and lockfile paths, root included. */
+  readonly paths: readonly string[];
+  /** Named limits/skips explaining any incompleteness; empty when complete. */
+  readonly limits: readonly string[];
+}
+
+const MANIFEST_FILE_NAMES: ReadonlySet<string> = new Set(ECOSYSTEM_RULES.flatMap((rule) => rule.manifestNames));
+const MANIFEST_SUFFIXES: readonly string[] = [...new Set(ECOSYSTEM_RULES.flatMap((rule) => rule.manifestSuffixes ?? []))];
+
+function isManifestOrLockfileName(name: string): boolean {
+  return MANIFEST_FILE_NAMES.has(name) || LOCKFILE_NAMES.has(name) || MANIFEST_SUFFIXES.some((s) => name.toLowerCase().endsWith(s));
+}
+
+function boundedManifestOption(requested: number | undefined, fallback: number, hardMax: number): number {
+  if (requested === undefined || !Number.isFinite(requested)) return fallback;
+  const value = Math.floor(requested);
+  return value < 1 ? fallback : Math.min(hardMax, value);
+}
+
+/**
+ * Bounded, deterministic walk for known manifest/lockfile paths anywhere in
+ * the workspace, root included — so a committed nested manifest
+ * (`packages/ui/package.json`, `crates/app/Cargo.toml`) is discovered in a
+ * clean checkout, not only when it appears among changed files. Entries are
+ * visited in sorted order; hidden/ignored and sensitive directories and
+ * symlinks are never descended (skips are named), and exceeding the depth,
+ * scan-entry or manifest caps stops collection with the violated cap named
+ * in `limits` instead of an unbounded or approximate result.
+ */
+export async function discoverNestedManifestPaths(
+  workspaceRoot: string,
+  options: NestedManifestDiscoveryOptions = {},
+): Promise<NestedManifestDiscovery> {
+  const maxDepth = boundedManifestOption(options.maxDepth, 6, 8);
+  const maxScanEntries = boundedManifestOption(options.maxScanEntries, 2000, 10_000);
+  const maxManifests = boundedManifestOption(options.maxManifests, 64, 256);
+  const limits: string[] = [];
+  const pushLimitOnce = (limit: string): void => {
+    if (!limits.includes(limit)) limits.push(limit);
+  };
+  const paths: string[] = [];
+  let scanned = 0;
+  let stopped = false;
+  const walk = async (absoluteDir: string, relativeDir: string, depth: number): Promise<void> => {
+    if (stopped || options.signal?.aborted) return;
+    let entries;
+    try {
+      entries = await readdir(absoluteDir, { withFileTypes: true });
+    } catch {
+      pushLimitOnce(`unreadable-dir:${relativeDir === "" ? "." : relativeDir}`);
+      return;
+    }
+    entries.sort((a, b) => compareString(a.name, b.name));
+    for (const entry of entries) {
+      if (stopped || options.signal?.aborted) return;
+      scanned += 1;
+      if (scanned > maxScanEntries) {
+        pushLimitOnce(`max-manifest-scan-entries:${maxScanEntries}`);
+        stopped = true;
+        return;
+      }
+      const relativePath = relativeDir === "" ? entry.name : `${relativeDir}/${entry.name}`;
+      if (entry.isSymbolicLink()) {
+        pushLimitOnce(`symlink-skipped:${relativePath}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (isSensitiveFile(entry.name)) {
+          pushLimitOnce(`sensitive-skipped:${relativePath}`);
+          continue;
+        }
+        if (isIgnoredDirectory(entry.name)) continue;
+        if (depth >= maxDepth) {
+          pushLimitOnce(`max-nested-manifest-depth:${maxDepth}`);
+          continue;
+        }
+        await walk(`${absoluteDir}/${entry.name}`, relativePath, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!isManifestOrLockfileName(entry.name)) continue;
+      if (isSensitiveFile(entry.name)) {
+        pushLimitOnce(`sensitive-skipped:${relativePath}`);
+        continue;
+      }
+      paths.push(relativePath);
+      if (paths.length > maxManifests) {
+        paths.length = maxManifests;
+        pushLimitOnce(`max-nested-manifests:${maxManifests}`);
+        stopped = true;
+        return;
+      }
+    }
+  };
+  await walk(workspaceRoot, "", 0);
+  if (options.signal?.aborted) pushLimitOnce("cancelled:nested-manifest-discovery");
+  paths.sort(compareString);
+  return { paths, limits };
 }
 
 /* -------------------------------------------------------------------------- */

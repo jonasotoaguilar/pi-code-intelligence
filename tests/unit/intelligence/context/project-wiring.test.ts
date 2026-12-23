@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -9,6 +9,7 @@ import {
   changedSymbolDiff,
   createProjectContextCache,
   discoverEcosystems,
+  discoverNestedManifestPaths,
   detectedCommand,
   gitFingerprint,
   gitFingerprintDetailed,
@@ -375,6 +376,69 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
     });
     assert.equal(detectedCommand(root, "lint").status, "detected");
     assert.equal(detectedCommand(root, "lint").cwd, undefined);
+  });
+
+  it("discovers clean nested manifests (JS and generic) without descending ignored, hidden, sensitive or symlinked dirs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-nested-manifests-"));
+    try {
+      await mkdir(join(root, "packages", "ui"), { recursive: true });
+      await writeFile(join(root, "packages", "ui", "package.json"), '{"scripts":{"lint":"check"}}', "utf8");
+      await writeFile(join(root, "package-lock.json"), "{}", "utf8");
+      await mkdir(join(root, "crates", "app"), { recursive: true });
+      await writeFile(join(root, "crates", "app", "Cargo.toml"), "[package]\n", "utf8");
+      await mkdir(join(root, "node_modules", "evil"), { recursive: true });
+      await writeFile(join(root, "node_modules", "evil", "package.json"), "{}", "utf8");
+      await mkdir(join(root, ".hidden"), { recursive: true });
+      await writeFile(join(root, ".hidden", "package.json"), "{}", "utf8");
+      await mkdir(join(root, "secrets.key"), { recursive: true });
+      await writeFile(join(root, "secrets.key", "package.json"), "{}", "utf8");
+      await symlink(join(root, "packages"), join(root, "link"));
+      const found = await discoverNestedManifestPaths(root);
+      assert.ok(found.paths.includes("packages/ui/package.json"), found.paths.join(","));
+      assert.ok(found.paths.includes("package-lock.json"), found.paths.join(","));
+      assert.ok(found.paths.includes("crates/app/Cargo.toml"), found.paths.join(","));
+      assert.ok(!found.paths.some((p) => p.startsWith("node_modules/")), "ignored dirs are never descended");
+      assert.ok(!found.paths.some((p) => p.startsWith(".hidden/")), "hidden dirs are never descended");
+      assert.ok(!found.paths.some((p) => p.startsWith("secrets.key/")), "sensitive dirs are never descended");
+      assert.ok(!found.paths.some((p) => p.startsWith("link/")), "symlinked dirs are never followed");
+      assert.ok(found.limits.some((l) => l === "symlink-skipped:link"), found.limits.join("; "));
+      // Feed the walked paths to ecosystem discovery exactly as production does.
+      const js = discoverEcosystems(found.paths, { packageJsonScripts: { "packages/ui/package.json": ["lint"] } });
+      const lint = detectedCommand(js, "lint");
+      assert.equal(lint.status, "detected");
+      assert.deepEqual(lint.argv, ["npm", "run", "lint"]);
+      assert.equal(lint.provenance, "packages/ui/package.json");
+      assert.equal(lint.cwd, "packages/ui", "nested JS lint stays bound to its package dir");
+      const rust = detectedCommand(js, "lint");
+      assert.ok(rust.cwd !== undefined || rust.provenance !== "packages/ui/package.json");
+      const rustOnly = discoverEcosystems(found.paths);
+      assert.equal(detectedCommand(rustOnly, "lint").argv?.join(" "), "cargo clippy");
+      assert.equal(detectedCommand(rustOnly, "lint").cwd, "crates/app", "generic nested lint is bound to its manifest dir");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("names the violated cap when nested manifest discovery is bounded", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-nested-manifest-caps-"));
+    try {
+      for (const name of ["a-pkg", "b-pkg", "c-pkg"]) {
+        await mkdir(join(root, "packages", name), { recursive: true });
+        await writeFile(join(root, "packages", name, "package.json"), "{}", "utf8");
+      }
+      const capped = await discoverNestedManifestPaths(root, { maxManifests: 2 });
+      assert.equal(capped.paths.length, 2, capped.paths.join(","));
+      assert.ok(capped.limits.some((l) => l === "max-nested-manifests:2"), capped.limits.join("; "));
+      const scanned = await discoverNestedManifestPaths(root, { maxScanEntries: 3 });
+      assert.ok(scanned.limits.some((l) => l === "max-manifest-scan-entries:3"), scanned.limits.join("; "));
+      await mkdir(join(root, "deep", "a", "b"), { recursive: true });
+      await writeFile(join(root, "deep", "a", "b", "package.json"), "{}", "utf8");
+      const shallow = await discoverNestedManifestPaths(root, { maxDepth: 1 });
+      assert.ok(!shallow.paths.includes("deep/a/b/package.json"), shallow.paths.join(","));
+      assert.ok(shallow.limits.some((l) => l === "max-nested-manifest-depth:1"), shallow.limits.join("; "));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("parses porcelain -z status including renames and malformed records", () => {
