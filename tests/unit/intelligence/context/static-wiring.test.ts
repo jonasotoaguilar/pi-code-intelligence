@@ -96,6 +96,32 @@ describe("static producer from captured output (slice 3)", () => {
     assert.equal(noExit.status, "unknown", "empty without exit 0 is never clean");
   });
 
+  it("a truncated recognized capture is partial with a named limit, never a clean complete zero", () => {
+    // Full whitespace capture + truncated flag, known format, exit 0: previously
+    // this returned `complete` and rendered `0 error(s), 0 warning(s)` clean.
+    const out = produceFromCaptured({ text: "  \n\t \n", exitCode: 0, format: "tsc", truncated: true });
+    assert.equal(out.recognized, true);
+    assert.equal(out.status, "partial");
+    assert.equal(out.mode, "static", "static label preserved");
+    assert.equal(out.diagnostics.status, "partial");
+    assert.equal(out.diagnostics.truncated, true);
+    assert.ok(out.limits.some((l) => l.includes("truncated")), out.limits.join("; "));
+    const lines = renderStaticEvidenceLines(out);
+    const joined = lines.join("\n");
+    assert.match(joined, /truncated|incomplete/i, joined);
+    assert.doesNotMatch(joined.split("\n")[0] ?? "", /\bcomplete\b(?!-)/i);
+    // Truncated executed-test evidence keeps its executed label, still partial.
+    const executed = produceFromCaptured({ text: "FAIL src/widget.test.ts\n  boom\n", exitCode: 1, truncated: true });
+    assert.equal(executed.mode, "executed-test");
+    assert.equal(executed.status, "partial");
+    assert.match(renderStaticEvidenceLines(executed).join("\n"), /executed/i);
+    assert.match(renderStaticEvidenceLines(executed).join("\n"), /truncated|incomplete/i);
+    // Untruncated known-format empty stays a clean complete zero (preserved).
+    const clean = produceFromCaptured({ text: "", exitCode: 0, format: "tsc" });
+    assert.equal(clean.status, "complete");
+    assert.equal(clean.diagnostics.truncated, false);
+  });
+
   it("unavailable producer is honest, never clean", () => {
     const out = unavailableProducer("no configured command and no captured output");
     assert.equal(out.status, "unavailable");
@@ -148,6 +174,20 @@ describe("static producer from configured commands (slice 3)", () => {
     assert.equal(unknown.status, "unknown");
     assert.equal(unknown.diagnostics.diagnostics.length, 0);
     assert.equal(unknown.recognized, false);
+  });
+
+  it("a truncated configured-command capture is partial, never clean complete zero", async () => {
+    const runner = fakeRunner({ exitCode: 0, stdout: "   \n\t\n", stderr: "", truncated: true });
+    const out = await produceFromConfiguredCommand({ argv: ["npm", "run", "lint"], cwd: "/repo", runner, format: "tsc" });
+    assert.equal(out.status, "partial");
+    assert.equal(out.diagnostics.truncated, true);
+    assert.ok(out.limits.some((l) => l.includes("truncated")), out.limits.join("; "));
+    assert.match(renderStaticEvidenceLines(out).join("\n"), /truncated|incomplete/i);
+    const withDiag = fakeRunner({ exitCode: 1, stdout: "src/a.ts(1,1): error TS1000: broken\n", truncated: true });
+    const diag = await produceFromConfiguredCommand({ argv: ["tool"], cwd: "/repo", runner: withDiag, format: "tsc" });
+    assert.equal(diag.status, "partial");
+    assert.equal(diag.mode, "static");
+    assert.equal(diag.diagnostics.diagnostics.length, 1);
   });
 
   it("spawn failure / timeout / shell-shaped argv are unavailable, never clean", async () => {

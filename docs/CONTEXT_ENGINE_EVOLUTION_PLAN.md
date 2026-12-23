@@ -373,14 +373,24 @@ keyed by worktree identity + HEAD/dirty fingerprint, receiver re-verifying and
 re-retrieving on mismatch, cross-worktree bundles rejected. Production-boundary
 corrections after independent verification: the slice-2 fingerprint hashes actual
 dirty/untracked file content (bounded; truncated/over-cap probes are incomplete
-and uncacheable) and includes the workspace root; the prompt path delivers
+and uncacheable) and includes the workspace root; untracked directories are
+expanded to individual files (`--untracked-files=all`, with a bounded
+collapsed-directory expansion as fallback) so edits under a collapsed
+`?? dir/` entry move the fingerprint and invalidate cached rules; the prompt path delivers
 ecosystem detection and changed files as labelled `textual-fallback` (semantic
 symbol identity only via the API with CIE facts + non-textual tier); slice 3
 production execution is the detected lint command only (bounded injected runner,
-no shell) when both slice gates are on — build/test are never auto-run; slice 7
-same-worktree mismatch re-retrieves fresh spans (injected retriever or files
-re-read in this worktree) with sender spans withheld, cross-worktree rejected
-without consulting the retriever. Slice 8 (partial-overlap
+no shell) when both slice gates are on — build/test are never auto-run; a JS
+lint command is detected only when a `lint` script is present in
+`package.json` and a lockfile names the package manager (a lockfile alone
+never implies a runnable command), and truncated recognized captures are
+`partial` with a named truncation limit and incomplete counts, never a clean
+complete zero (static vs executed-test labels preserved); slice 7
+same-worktree mismatch re-retrieves fresh spans (injected retriever, used as
+supplied, or the built-in reread, which verifies range and recorded symbol
+against current bytes and withholds deleted symbols — an honest re-retrieve
+with nothing delivered for them, never re-emitted as verified) with sender
+spans withheld, cross-worktree rejected without consulting the retriever. Slice 8 (partial-overlap
 delta, dense NL-query experiment, external fetch) remains deferred, each item still
 requiring its own measured-need proposal. All five gates default off and are
 tighten-only in project layers. Decisions applied from §12: Q2 — the host injects

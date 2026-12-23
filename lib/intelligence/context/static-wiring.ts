@@ -110,10 +110,15 @@ export function detectCapturedFormat(text: string): StaticAnalysisFormat | "unkn
   return "unknown";
 }
 
+const TRUNCATED_LIMIT = "truncated:captured-output-truncated";
+
 /**
  * Produces normalized diagnostics from captured text. An explicit `format`
  * wins; `auto` (default) sniffs the capture. Unrecognized text is `unknown`,
  * never clean; empty text is a clean zero only for a known format with exit 0.
+ * A truncated capture (`truncated: true`) is never a clean complete zero:
+ * recognized truncated captures are `partial` with a named limit, whatever
+ * the parsed counts say.
  */
 export function produceFromCaptured(input: {
   readonly text: string;
@@ -122,6 +127,7 @@ export function produceFromCaptured(input: {
   readonly workspaceRoot?: string;
   readonly tool?: string;
   readonly maxDiagnostics?: number;
+  readonly truncated?: boolean;
 }): StaticProducerResult {
   const format = input.format === undefined || input.format === "auto" ? detectCapturedFormat(input.text) : input.format;
   const options = {
@@ -136,18 +142,28 @@ export function produceFromCaptured(input: {
         ? "format-unknown:empty capture cannot confirm a clean run"
         : "format-unrecognized:unknown capture format",
     ];
-    const diagnostics = parseStaticAnalysisText("unknown" as StaticAnalysisFormat, input.text, options);
+    const parsed = parseStaticAnalysisText("unknown" as StaticAnalysisFormat, input.text, options);
+    const allLimits = [...new Set([...parsed.limits, ...limits, ...(input.truncated === true ? [TRUNCATED_LIMIT] : [])])];
+    const diagnostics = input.truncated === true ? { ...parsed, truncated: true, limits: allLimits } : { ...parsed, limits: allLimits };
     return {
       status: "unknown",
       mode: "unknown",
       format: "unknown",
       recognized: false,
-      diagnostics: { ...diagnostics, limits: [...new Set([...diagnostics.limits, ...limits])] },
+      diagnostics,
       provenance: "captured-output:format-unknown",
-      limits,
+      limits: allLimits,
     };
   }
-  const diagnostics = parseStaticAnalysisText(format, input.text, options);
+  const parsed = parseStaticAnalysisText(format, input.text, options);
+  const diagnostics = input.truncated === true
+    ? {
+        ...parsed,
+        status: parsed.status === "unknown" ? parsed.status : "partial" as const,
+        truncated: true,
+        limits: [...new Set([...parsed.limits, TRUNCATED_LIMIT])],
+      }
+    : parsed;
   return wrap(format, diagnostics, `captured-output:${format}`);
 }
 
@@ -224,6 +240,7 @@ export async function produceFromConfiguredCommand(input: {
     const candidate = produceFromCaptured({
       text,
       format: input.format,
+      truncated: result.truncated,
       ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
       ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
       ...(input.tool === undefined ? {} : { tool: input.tool }),
@@ -242,17 +259,25 @@ export async function produceFromConfiguredCommand(input: {
   produced ??= produceFromCaptured({
     text: "",
     format: input.format,
+    truncated: result.truncated,
     ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
     ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
     ...(input.tool === undefined ? {} : { tool: input.tool }),
     ...(input.maxDiagnostics === undefined ? {} : { maxDiagnostics: input.maxDiagnostics }),
   });
   const mode: StaticProducerMode = input.kind ?? produced.mode;
+  const limits = [...new Set([...produced.limits, ...(result.truncated ? ["configured-command:output-truncated"] : [])])];
   return {
     ...produced,
+    // A truncated run is partial even if a stream candidate parsed clean:
+    // the missing tail may hold diagnostics the counts never saw.
+    status: result.truncated && produced.status !== "unknown" && produced.status !== "unavailable" ? "partial" : produced.status,
+    diagnostics: result.truncated
+      ? { ...produced.diagnostics, status: produced.diagnostics.status === "unknown" ? produced.diagnostics.status : "partial" as const, truncated: true, limits: [...new Set([...produced.diagnostics.limits, TRUNCATED_LIMIT])] }
+      : produced.diagnostics,
     mode,
     provenance: `configured-command:${input.argv.join(" ")}`,
-    limits: [...new Set([...produced.limits, ...(result.truncated ? ["configured-command:output-truncated"] : [])])],
+    limits,
   };
 }
 
@@ -286,12 +311,21 @@ export function renderStaticEvidenceLines(
     lines.push(`Static analysis unavailable (${result.provenance}): ${result.limits[0] ?? "producer unavailable"}. Not clean — unknown.`);
     return lines;
   }
+  // Producer-level limits (e.g. runner truncation) count for rendering too:
+  // a truncated partial capture must never read as a clean complete zero.
+  const allLimits = [...new Set([...diagnostics.limits, ...result.limits])];
+  const isTruncated = diagnostics.truncated || allLimits.some((l) => l.includes("truncated"));
+  const truncatedNote = isTruncated
+    ? "; partial — capture truncated, counts incomplete (not a clean zero)"
+    : result.status === "partial"
+      ? "; partial — counts incomplete"
+      : "";
   if (result.mode === "executed-test") {
-    lines.push(`Executed test evidence (captured run, format ${result.format}; ${diagnostics.counts.errors} failure(s), provenance ${result.provenance}):`);
+    lines.push(`Executed test evidence (captured run, format ${result.format}; ${diagnostics.counts.errors} failure(s)${truncatedNote}, provenance ${result.provenance}):`);
   } else if (result.mode === "static") {
     lines.push(
       `Static analysis (static diagnostics, not executed tests; format ${result.format}; ` +
-        `${diagnostics.counts.errors} error(s), ${diagnostics.counts.warnings} warning(s), provenance ${result.provenance}):`,
+        `${diagnostics.counts.errors} error(s), ${diagnostics.counts.warnings} warning(s)${truncatedNote}, provenance ${result.provenance}):`,
     );
   } else {
     lines.push(`Evidence unknown (format unrecognized; provenance ${result.provenance}):`);
@@ -303,8 +337,8 @@ export function renderStaticEvidenceLines(
     const message = diagnostic.message.length > maxMessageChars ? `${diagnostic.message.slice(0, maxMessageChars)}…` : diagnostic.message;
     lines.push(`${where}${diagnostic.severity} ${diagnostic.code || diagnostic.kind}: ${message}`);
   }
-  if (diagnostics.limits.length > 0 && lines.length < maxLines) {
-    lines.push(`Limits: ${diagnostics.limits.slice(0, 2).join("; ")}`);
+  if (allLimits.length > 0 && lines.length < maxLines) {
+    lines.push(`Limits: ${allLimits.slice(0, 2).join("; ")}`);
   }
   return lines;
 }

@@ -37,11 +37,11 @@ import {
 } from "../intelligence/context/static-wiring.ts";
 import { createMemoryBoundary, type MemoryBoundaryClient } from "../intelligence/context/memory-boundary.ts";
 import {
+  createBuiltInRereadRetriever,
   renderHandoffBundle,
   verifyHandoffBundle,
   type HandoffBundle,
   type HandoffRetriever,
-  type HandoffSpan,
 } from "../intelligence/context/handoff.ts";
 import { sha256Hex } from "../storage/hash.ts";
 import { createCommandRunner } from "../providers/exec.ts";
@@ -1211,7 +1211,28 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           for (const entry of rootEntries.slice(0, 500)) if (entry.isFile()) pathSet.add(entry.name);
           for (const doc of outcome.value.items) pathSet.add(doc.relativePath);
           for (const file of changedFiles) pathSet.add(file.path);
-          const discovery = discoverEcosystems([...pathSet]);
+          // JS commands require an actual script: read each present
+          // package.json (bounded) and hand discovery its script names.
+          // A lockfile alone names only the package manager.
+          const packageJsonScripts: Record<string, readonly string[]> = {};
+          const pkgManifests = [...pathSet].filter((p) => p === "package.json" || p.endsWith("/package.json")).sort().slice(0, 8);
+          for (const rel of pkgManifests) {
+            try {
+              const target = resolve(workspace.root, rel);
+              const relCheck = relative(workspace.root, target);
+              if (relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
+              const buf = await readFile(target);
+              if (buf.byteLength > 262_144) continue;
+              const parsed: unknown = JSON.parse(buf.toString("utf8"));
+              const scripts = (parsed as { scripts?: Record<string, unknown> } | null)?.scripts;
+              if (scripts !== null && typeof scripts === "object") {
+                packageJsonScripts[rel] = Object.keys(scripts).filter((k) => typeof scripts[k] === "string");
+              }
+            } catch {
+              // Unreadable/unparseable manifest: no scripts are claimed for it.
+            }
+          }
+          const discovery = discoverEcosystems([...pathSet], { packageJsonScripts });
           const diff = changedSymbolDiff(changedFiles, { tierForPath: () => "unknown" });
           extra = renderEcosystemAndChangedFiles(discovery, diff);
           if (box.state.config.features.staticAnalysis === true) {
@@ -1300,20 +1321,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         }
       };
       // Production re-retrieval: a host-injected retriever wins; otherwise the
-      // referenced files are re-read in THIS worktree and fresh spans carry
-      // the current content hash. Producer labels are preserved verbatim
+      // built-in reread re-reads the referenced files in THIS worktree and
+      // verifies each span against current bytes (range in bounds, recorded
+      // symbol still present in range) before emitting a fresh span with the
+      // current content hash. Deleted/moved symbols are withheld, never
+      // re-emitted as verified; producer labels are preserved verbatim
       // (never upgraded) and sender spans are never reused on mismatch.
       // Cross-worktree bundles never reach the retriever (rejected outright).
-      const retrieve: HandoffRetriever = options.handoffRetriever ?? (async (refs) => {
-        const fresh: HandoffSpan[] = [];
-        for (const ref of refs) {
-          const bytes = await readInside(ref.relativePath);
-          if (bytes === undefined) continue;
-          if (ref.startLine !== undefined && ref.startLine > bytes.toString("utf8").split("\n").length) continue;
-          fresh.push({ ...ref, contentHash: sha256Hex(bytes) });
-        }
-        return fresh;
-      });
+      const retrieve: HandoffRetriever = options.handoffRetriever ?? createBuiltInRereadRetriever(readInside);
       const outcome = await verifyHandoffBundle(bundle, {
         identity: { id: workspace.id, root: workspace.root, ...(workspace.head === undefined ? {} : { head: workspace.head }) },
         revision: { dirtyFingerprint: dirty ?? "unknown" },

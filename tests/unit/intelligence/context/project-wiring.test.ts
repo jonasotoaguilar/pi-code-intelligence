@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -11,6 +11,7 @@ import {
   discoverEcosystems,
   detectedCommand,
   gitFingerprint,
+  gitFingerprintDetailed,
   orderStablePrefixDocs,
   parseGitStatusPorcelainZ,
   projectFingerprint,
@@ -71,9 +72,12 @@ describe("language-neutral ecosystem discovery (slice 2)", () => {
     const elixir = discoverEcosystems(["mix.exs", "lib/app.ex"]);
     assert.deepEqual(detectedCommand(elixir, "test").argv, ["mix", "test"]);
 
-    const jsPnpm = discoverEcosystems(["package.json", "pnpm-lock.yaml", "tsconfig.json"]);
+    const jsPnpm = discoverEcosystems(["package.json", "pnpm-lock.yaml", "tsconfig.json"], {
+      packageJsonScripts: { "package.json": ["build", "test", "lint"] },
+    });
     assert.equal(detectedCommand(jsPnpm, "build").argv?.[0], "pnpm");
-    const jsBare = discoverEcosystems(["package.json"]);
+    assert.equal(detectedCommand(jsPnpm, "lint").argv?.join(" "), "pnpm run lint");
+    const jsBare = discoverEcosystems(["package.json"], { packageJsonScripts: { "package.json": ["build"] } });
     // No lockfile: the package manager is undetected, not assumed to be npm.
     assert.equal(detectedCommand(jsBare, "build").status, "unknown");
   });
@@ -194,6 +198,105 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
       await rm(other, { recursive: true, force: true });
+    }
+  });
+
+  it("a lockfile alone never implies a JS command: scripts in package.json are required", () => {
+    // package.json present but with no build/test/lint scripts + a lockfile:
+    // every JS command stays unknown — a lockfile never makes a command runnable.
+    const noScripts = discoverEcosystems(["package.json", "package-lock.json"], {
+      packageJsonScripts: { "package.json": ["dev"] },
+    });
+    for (const kind of ["build", "test", "lint"] as const) {
+      const cmd = detectedCommand(noScripts, kind);
+      assert.equal(cmd.status, "unknown", `${kind} must stay unknown without its script`);
+      assert.equal(cmd.argv, null);
+      assert.match(cmd.reason ?? "", /script/);
+    }
+    // Path-list-only callers supply no script evidence at all: still unknown.
+    const pathOnly = discoverEcosystems(["package.json", "package-lock.json"]);
+    assert.equal(detectedCommand(pathOnly, "lint").status, "unknown");
+    assert.equal(detectedCommand(pathOnly, "lint").argv, null);
+    // A lint script without a lockfile names no package manager: still unknown.
+    const noLock = discoverEcosystems(["package.json"], { packageJsonScripts: { "package.json": ["lint"] } });
+    assert.equal(detectedCommand(noLock, "lint").status, "unknown");
+    // With the script AND the lockfile the command is detected via the script.
+    const withScript = discoverEcosystems(["package.json", "package-lock.json"], {
+      packageJsonScripts: { "package.json": ["lint"] },
+    });
+    const lint = detectedCommand(withScript, "lint");
+    assert.equal(lint.status, "detected");
+    assert.deepEqual(lint.argv, ["npm", "run", "lint"]);
+    assert.equal(lint.provenance, "package.json");
+    assert.equal(detectedCommand(withScript, "build").status, "unknown", "build has no script");
+  });
+
+  it("gitFingerprint expands a collapsed untracked directory: second edit invalidates the cache", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-fp-untracked-"));
+    try {
+      await mkdir(join(root, "new"), { recursive: true });
+      await writeFile(join(root, "new", "AGENTS.md"), "rule v1\n", "utf8");
+      // Git collapses a fully-untracked directory to `?? new/` in normal mode.
+      const runner = fakeRunner((_cmd, args) =>
+        args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: "?? new/\u0000" },
+      );
+      const first = await gitFingerprintDetailed(runner, { workspaceRoot: root });
+      assert.ok(first.fingerprint, `collapsed untracked dir must still fingerprint completely: ${first.limits.join("; ")}`);
+      assert.deepEqual(first.limits, []);
+      assert.ok(runner.calls.some((c) => c.args.includes("status") && c.args.some((a) => a.includes("untracked-files=all"))), "status probe expands untracked dirs");
+      await writeFile(join(root, "new", "AGENTS.md"), "rule v2 different\n", "utf8");
+      const second = await gitFingerprintDetailed(runner, { workspaceRoot: root });
+      assert.ok(second.fingerprint);
+      assert.notEqual(second.fingerprint, first.fingerprint, "second edit under an untracked dir moves the fingerprint");
+      // Cache invalidation end-to-end: fresh fingerprint reloads, same one hits.
+      let calls = 0;
+      const base: ProjectContextProvider = {
+        async recentCommits() { throw new Error("unused"); },
+        async diffSummary() { throw new Error("unused"); },
+        async blame() { throw new Error("unused"); },
+        async coChange() { throw new Error("unused"); },
+        async discoverProjectRules() { calls += 1; return { status: "ok", value: { items: [], unresolved: [] } }; },
+      };
+      const cached = withProjectContextCache(base, createProjectContextCache(), async () => second.fingerprint);
+      const ctx = { workspace: { id: "ws-u", root } } as never;
+      await cached.discoverProjectRules(ctx);
+      await cached.discoverProjectRules(ctx);
+      assert.equal(calls, 1, "same fingerprint hits the cache");
+      const cached2 = withProjectContextCache(base, createProjectContextCache(), async () => first.fingerprint);
+      await cached2.discoverProjectRules(ctx);
+      assert.equal(calls, 2, "the pre-edit fingerprint must not serve stale rules");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("gitFingerprint over an expanded untracked dir is incomplete past the file cap and never cached", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-fp-overcap-"));
+    try {
+      await mkdir(join(root, "new"), { recursive: true });
+      for (let i = 0; i < 257; i += 1) await writeFile(join(root, "new", `f${i}.txt`), "x\n", "utf8");
+      const runner = fakeRunner((_cmd, args) =>
+        args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: "?? new/\u0000" },
+      );
+      const detailed = await gitFingerprintDetailed(runner, { workspaceRoot: root });
+      assert.equal(detailed.fingerprint, undefined, "over-cap expansion must not produce a complete fingerprint");
+      assert.ok(detailed.limits.some((l) => l.includes("max-files")), detailed.limits.join("; "));
+      // Uncacheable: the provider passes through every time (never stale-served).
+      let calls = 0;
+      const base: ProjectContextProvider = {
+        async recentCommits() { throw new Error("unused"); },
+        async diffSummary() { throw new Error("unused"); },
+        async blame() { throw new Error("unused"); },
+        async coChange() { throw new Error("unused"); },
+        async discoverProjectRules() { calls += 1; return { status: "ok", value: { items: [], unresolved: [] } }; },
+      };
+      const cached = withProjectContextCache(base, createProjectContextCache(), async () => detailed.fingerprint);
+      const ctx = { workspace: { id: "ws-u", root } } as never;
+      await cached.discoverProjectRules(ctx);
+      await cached.discoverProjectRules(ctx);
+      assert.equal(calls, 2, "incomplete fingerprint is never cached");
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 

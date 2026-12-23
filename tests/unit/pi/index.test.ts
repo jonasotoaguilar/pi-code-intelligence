@@ -2474,13 +2474,26 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     });
     const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
-    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", scripts: { lint: "eslint ." } }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     assert.ok(runner.calls.some((c) => c.command === "npm" && c.args.includes("lint")), JSON.stringify(runner.calls));
     assert.match(text, /Static analysis/);
     assert.match(text, /TS1000/);
+  });
+
+  test("staticAnalysis: package-lock.json alone (no lint script in package.json) never invokes a lint command", async () => {
+    const runner = fakeRunner({ status: "", lintStdout: "src/a.ts(1,1): error TS1000: broken\n" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.ok(!runner.calls.some((c) => c.command === "npm"), `lockfile alone must not run npm: ${JSON.stringify(runner.calls)}`);
+    assert.doesNotMatch(text, /TS1000/);
+    assert.match(text, /lint command: unknown/, text);
   });
 
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
@@ -2516,20 +2529,20 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
     await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
     await mkdir(join(cwd, "src"), { recursive: true });
-    await writeFile(join(cwd, "src/app.py"), "def sender_v1(): pass\n", "utf8");
+    await writeFile(join(cwd, "src/app.py"), "def kept(): pass\ndef sender_v1(): pass\n", "utf8");
     bundle = createHandoffBundle({
       identity: { id: workspaceIdFor(cwd) },
       revision: { dirtyFingerprint: "sender-dirty-v1" },
-      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", contentHash: sha256Hex(new TextEncoder().encode("def sender_v1(): pass\n")), symbol: "senderSym" }],
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", contentHash: sha256Hex(new TextEncoder().encode("def kept(): pass\ndef sender_v1(): pass\n")), symbol: "kept", startLine: 1, endLine: 1 }],
     });
     await start(host, ctx);
     // Receiver worktree has since moved on: revision mismatch must re-retrieve.
-    await writeFile(join(cwd, "src/app.py"), "def receiver_v2(): pass\n", "utf8");
+    await writeFile(join(cwd, "src/app.py"), "def kept(): pass\ndef receiver_v2(): pass\n", "utf8");
     const text = await emitPrompt(host, ctx);
     assert.match(text, /re-retrieved/i, `mismatch re-retrieves instead of reusing sender spans: ${text}`);
     assert.match(text, /src\/app\.py/);
     assert.match(text, /textual-partial/, "labels preserved, never upgraded");
-    assert.doesNotMatch(text, /verified worktree\+revision; labels preserved, never upgraded\)\n- src\/app\.py.*senderSym/);
+    assert.doesNotMatch(text, /verified worktree\+revision; labels preserved, never upgraded\)\n- src\/app\.py.*kept/);
     // Cross-worktree bundle: rejected outright, nothing delivered.
     bundle = createHandoffBundle({
       identity: { id: "some-other-worktree" },
@@ -2538,6 +2551,35 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     });
     const rejected = await emitPrompt(host, ctx);
     assert.ok(!rejected.includes("senderSym") && !/Handoff/.test(rejected), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+
+  test("handoffContext built-in reread: dirty Python edit deleting oldGo withholds the stale verified span", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "src/app.py"), "def oldGo():\n    return 1\n", "utf8");
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "verified-syntax", contentHash: sha256Hex(new TextEncoder().encode("def oldGo():\n    return 1\n")), symbol: "oldGo", startLine: 1, endLine: 2 }],
+    });
+    await start(host, ctx);
+    // Dirty receiver edit deletes oldGo; the built-in reread must not re-emit
+    // the deleted symbol as verified — honest re-retrieve with nothing delivered.
+    await writeFile(join(cwd, "src/app.py"), "def newGo():\n    return 2\n", "utf8");
+    const text = await emitPrompt(host, ctx);
+    assert.doesNotMatch(text, /oldGo/, `deleted symbol must never be re-emitted: ${text}`);
+    assert.ok(!/Handoff/.test(text), `no handoff span may be delivered for a deleted symbol: ${text}`);
+    // Cross-worktree rejection still holds on the same production path.
+    bundle = createHandoffBundle({
+      identity: { id: "some-other-worktree" },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "verified-syntax", symbol: "oldGo", startLine: 1, endLine: 2 }],
+    });
+    const rejected = await emitPrompt(host, ctx);
+    assert.ok(!/Handoff/.test(rejected) && !rejected.includes("oldGo"), `cross-worktree must deliver nothing: ${rejected}`);
   });
 });
 

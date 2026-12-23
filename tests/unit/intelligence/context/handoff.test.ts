@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { promisify } from "node:util";
 
 import {
+  createBuiltInRereadRetriever,
   createHandoffBundle,
   handoffBundleKey,
   renderHandoffBundle,
@@ -143,6 +144,41 @@ describe("handoff bundle (slice 7)", () => {
     assert.deepEqual(outcome.spans.map((s) => s.relativePath), ["src/b.py"]);
     assert.equal(outcome.stale?.[0]?.relativePath, "src/main.go");
     assert.equal(outcome.stale?.[0]?.tier, "textual-partial");
+  });
+
+  it("built-in reread withholds a deleted symbol (never re-emits it as verified) and re-retrieves present ones fresh", async () => {
+    const pyPath = "src/app.py";
+    const receiverText = "def newGo():\n    return 2\n";
+    const retrieve = createBuiltInRereadRetriever(async (rel) =>
+      rel === pyPath ? new TextEncoder().encode(receiverText) : undefined,
+    );
+    const deleted: HandoffSpan = {
+      relativePath: pyPath, language: "python", tier: "verified-syntax",
+      contentHash: "a".repeat(64), startLine: 1, endLine: 2, symbol: "oldGo",
+    };
+    // Deleted symbol: withheld entirely — no fresh span, nothing stale-as-verified.
+    assert.deepEqual(await retrieve([deleted], current), []);
+    // Symbol still present after a dirty edit elsewhere: fresh span, current
+    // whole-file hash, producer label preserved exactly (never upgraded).
+    const keptText = "def kept():\n    return 99  # dirty edit\n";
+    const retrieveKept = createBuiltInRereadRetriever(async () => new TextEncoder().encode(keptText));
+    const fresh = await retrieveKept([{ ...deleted, symbol: "kept", tier: "textual-partial" }], current);
+    assert.equal(fresh.length, 1);
+    assert.equal(fresh[0]?.symbol, "kept");
+    assert.equal(fresh[0]?.tier, "textual-partial", "label preserved, never upgraded");
+    assert.equal(fresh[0]?.contentHash, sha256Hex(new TextEncoder().encode(keptText)));
+    // Range beyond EOF (file shrank) and a missing file are both withheld.
+    assert.deepEqual(await retrieveKept([{ ...deleted, startLine: 50, endLine: 60 }], current), []);
+    const retrieveMissing = createBuiltInRereadRetriever(async () => undefined);
+    assert.deepEqual(await retrieveMissing([deleted], current), []);
+    // Through verify: revision mismatch + built-in reread of a deleted symbol
+    // resolves to an honest re-retrieve with no spans delivered.
+    const outcome = await verifyHandoffBundle(bundle({ spans: [deleted] }), {
+      identity: current.identity, revision: { dirtyFingerprint: "dirty-2" },
+    }, { retrieve });
+    assert.equal(outcome.status, "re-retrieve");
+    assert.deepEqual(outcome.spans, []);
+    assert.equal(outcome.stale[0]?.symbol, "oldGo");
   });
 
   it("works against a real temp git repo: identity + fingerprint key the bundle", async () => {

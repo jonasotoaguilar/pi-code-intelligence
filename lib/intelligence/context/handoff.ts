@@ -72,6 +72,69 @@ export type HandoffRetriever = (
   current: HandoffCurrent,
 ) => Promise<readonly HandoffSpan[]>;
 
+/** Reads current workspace bytes for a span-relative path; `undefined` when absent/unreadable/outside. */
+export type WorktreeReadInside = (relativePath: string) => Promise<Uint8Array | string | undefined>;
+
+function containsSymbol(line: string, symbol: string): boolean {
+  if (symbol === "") return false;
+  const isIdent = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
+  let from = 0;
+  for (;;) {
+    const at = line.indexOf(symbol, from);
+    if (at < 0) return false;
+    const before = at === 0 ? "" : (line[at - 1] as string);
+    const after = line[at + symbol.length] ?? "";
+    if ((before === "" || !isIdent(before)) && (after === "" || !isIdent(after))) return true;
+    from = at + Math.max(1, symbol.length);
+  }
+}
+
+/**
+ * The built-in (no injected retriever) re-retrieval: re-reads each referenced
+ * file in THIS worktree and verifies the sender span against current bytes
+ * before emitting anything. A span is emitted fresh (current whole-file
+ * content hash, producer language/tier preserved exactly — never upgraded)
+ * only when its range is still in bounds and, when a symbol is recorded, that
+ * symbol still occurs inside the recorded range. A deleted/moved-out symbol,
+ * an out-of-bounds range or a missing file withholds the span entirely: a
+ * stale symbol is never re-emitted as verified. Withholding every span
+ * resolves upstream to an honest re-retrieve with nothing delivered.
+ */
+export function createBuiltInRereadRetriever(readInside: WorktreeReadInside): HandoffRetriever {
+  return async (refs) => {
+    const fresh: HandoffSpan[] = [];
+    for (const ref of refs) {
+      let raw: Uint8Array | string | undefined;
+      try {
+        raw = await readInside(ref.relativePath);
+      } catch {
+        raw = undefined;
+      }
+      if (raw === undefined) continue;
+      const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw;
+      const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
+      const hasRange = ref.startLine !== undefined || ref.endLine !== undefined;
+      if (hasRange) {
+        const start = ref.startLine ?? 1;
+        const end = ref.endLine ?? start;
+        if (start < 1 || end < start || end > lines.length) continue;
+        if (ref.symbol !== undefined) {
+          const inRange = lines.slice(start - 1, end).some((line) => containsSymbol(line, ref.symbol as string));
+          if (!inRange) continue;
+        }
+        fresh.push({ ...ref, contentHash: createHash("sha256").update(bytes).digest("hex") });
+      } else if (ref.symbol !== undefined) {
+        const found = lines.findIndex((line) => containsSymbol(line, ref.symbol as string));
+        if (found < 0) continue;
+        fresh.push({ ...ref, contentHash: createHash("sha256").update(bytes).digest("hex"), startLine: found + 1, endLine: found + 1 });
+      } else {
+        fresh.push({ ...ref, contentHash: createHash("sha256").update(bytes).digest("hex") });
+      }
+    }
+    return fresh;
+  };
+}
+
 function isSafeRelativePath(path: string): boolean {
   if (path.trim() === "" || path.startsWith("/") || path.includes("\\") || path.includes("\u0000")) return false;
   return !path.split("/").some((part) => part === ".." || part === "");

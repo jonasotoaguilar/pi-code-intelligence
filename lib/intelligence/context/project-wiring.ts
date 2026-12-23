@@ -13,7 +13,7 @@
  * LLM surface.
  */
 
-import { lstat, readFile, readlink } from "node:fs/promises";
+import { lstat, readdir, readFile, readlink } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import type { CommandRunner } from "../../../contracts/ports.ts";
@@ -141,7 +141,16 @@ const BUILD_CONFIG_NAMES: ReadonlySet<string> = new Set([
  */
 export function discoverEcosystems(
   relativePaths: readonly string[],
-  options: { readonly maxPaths?: number } = {},
+  options: {
+    readonly maxPaths?: number;
+    /**
+     * Script names actually present in each `package.json` (manifest path ->
+     * `scripts` keys), read by the caller. A JS build/test/lint command is
+     * detected only when its script is present AND a lockfile names the
+     * package manager — a lockfile alone never implies a runnable command.
+     */
+    readonly packageJsonScripts?: Readonly<Record<string, readonly string[]>>;
+  } = {},
 ): EcosystemDiscovery {
   const maxPaths = options.maxPaths ?? 5000;
   const unresolved: string[] = [];
@@ -177,18 +186,25 @@ export function discoverEcosystems(
     };
     if (rule.packageManagerFromLockfile === true) {
       const lock = PACKAGE_MANAGERS.find((entry) => present.has(entry.lockfile));
-      if (lock !== undefined) {
-        put("build", [lock.manager, "run", "build"]);
-        put("test", [lock.manager, "test"]);
-        put("lint", [lock.manager, "run", "lint"]);
-        commands.build = { ...commands.build!, provenance: lock.lockfile };
-        commands.test = { ...commands.test!, provenance: lock.lockfile };
-        commands.lint = { ...commands.lint!, provenance: lock.lockfile };
-      } else {
-        const reason = "package manager undetected: no known lockfile present";
-        put("build", undefined, reason);
-        put("test", undefined, reason);
-        put("lint", undefined, reason);
+      // A lockfile names only the package manager; it never implies a
+      // runnable command. Each kind needs its own script in package.json.
+      for (const kind of ["build", "test", "lint"] as const) {
+        const scriptManifest = foundManifests.find((m) => (options.packageJsonScripts?.[m] ?? []).includes(kind));
+        if (scriptManifest === undefined) {
+          put(
+            kind,
+            undefined,
+            options.packageJsonScripts === undefined
+              ? `${kind} script undetected: package.json scripts were not read; a lockfile alone never implies a runnable command`
+              : `no ${kind} script in package.json; a lockfile alone never implies a runnable command`,
+          );
+        } else if (lock === undefined) {
+          put(kind, undefined, "package manager undetected: no known lockfile present");
+        } else {
+          const argv = kind === "test" ? [lock.manager, "test"] : [lock.manager, "run", kind];
+          put(kind, argv);
+          commands[kind] = { ...commands[kind]!, provenance: scriptManifest };
+        }
       }
     } else {
       put("build", rule.build, rule.build === undefined ? "no canonical build command for this ecosystem" : undefined);
@@ -484,7 +500,9 @@ export async function gitFingerprintDetailed(
     if (head.timedOut || head.cancelled || head.spawnErrorCode !== undefined || head.exitCode !== 0) return incomplete(["git-fingerprint-unavailable:rev-parse"]);
     if (head.truncated) return incomplete(["truncated:git-rev-parse-max-output-bytes"]);
     const status = await runner.run("git", {
-      args: ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+      // `--untracked-files=all` expands untracked directories into individual
+      // files, so a second edit anywhere under one moves the fingerprint.
+      args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
       cwd: input.workspaceRoot,
       timeoutMs,
       maxOutputBytes: FINGERPRINT_MAX_BYTES,
@@ -502,6 +520,9 @@ export async function gitFingerprintDetailed(
     const encoder = new TextEncoder();
     const lines: string[] = [];
     let totalBytes = 0;
+    // The file cap counts expanded files too: a collapsed untracked directory
+    // contributing hundreds of files is over-cap, never approximate.
+    let expandedCount = parsed.entries.length;
     const sorted = [...parsed.entries].sort((a, b) => compareString(a.path, b.path));
     for (const entry of sorted) {
       if (entry.path === "" || isAbsolute(entry.path) || entry.path.split("/").includes("..")) {
@@ -515,8 +536,63 @@ export async function gitFingerprintDetailed(
         const info = await lstat(target);
         if (info.isSymbolicLink()) {
           descriptor = `symlink:${await readlink(target)}`;
+        } else if (info.isDirectory()) {
+          // Defence in depth for a collapsed `?? dir/` entry (e.g. a runner
+          // that reports normal mode): expand it into a bounded, sorted list
+          // of per-file content hashes under the same caps as top-level
+          // entries. Exceeding any cap makes the fingerprint incomplete.
+          const base = entry.path.replace(/\/+$/, "");
+          const dirLines: string[] = [];
+          const walk = async (dirAbs: string, relDir: string, depth: number): Promise<string | undefined> => {
+            if (depth > 32) return `dirty-fingerprint-max-depth:32:${entry.path}`;
+            let names: readonly string[];
+            try {
+              names = (await readdir(dirAbs)).sort(compareString);
+            } catch {
+              return `dirty-fingerprint-unreadable-dir:${entry.path}`;
+            }
+            for (const name of names) {
+              const childAbs = `${dirAbs}/${name}`;
+              const childRel = relDir === "" ? `${base}/${name}` : `${relDir}/${name}`;
+              expandedCount += 1;
+              if (expandedCount > FINGERPRINT_MAX_DIRTY_FILES) return `dirty-fingerprint-max-files:${FINGERPRINT_MAX_DIRTY_FILES}`;
+              let child;
+              try {
+                child = await lstat(childAbs);
+              } catch {
+                dirLines.push(`${childRel}\u0000missing`);
+                continue;
+              }
+              if (child.isSymbolicLink()) {
+                dirLines.push(`${childRel}\u0000symlink:${await readlink(childAbs).catch(() => "unreadable")}`);
+              } else if (child.isDirectory()) {
+                const limit = await walk(childAbs, childRel, depth + 1);
+                if (limit !== undefined) return limit;
+              } else if (!child.isFile()) {
+                dirLines.push(`${childRel}\u0000other`);
+              } else if (child.size > FINGERPRINT_MAX_FILE_BYTES) {
+                return `dirty-fingerprint-max-file-bytes:${FINGERPRINT_MAX_FILE_BYTES}:${childRel}`;
+              } else {
+                let bytes: Buffer;
+                try {
+                  bytes = await readFile(childAbs);
+                } catch {
+                  dirLines.push(`${childRel}\u0000missing`);
+                  continue;
+                }
+                if (bytes.byteLength > FINGERPRINT_MAX_FILE_BYTES) return `dirty-fingerprint-max-file-bytes:${FINGERPRINT_MAX_FILE_BYTES}:${childRel}`;
+                totalBytes += bytes.byteLength;
+                if (totalBytes > FINGERPRINT_MAX_TOTAL_BYTES) return `dirty-fingerprint-max-total-bytes:${FINGERPRINT_MAX_TOTAL_BYTES}`;
+                dirLines.push(`${childRel}\u0000sha256:${sha256Hex(bytes)}:${bytes.byteLength}`);
+              }
+            }
+            return undefined;
+          };
+          const limit = await walk(target, "", 0);
+          if (limit !== undefined) return incomplete([limit]);
+          descriptor = `directory-expanded:${dirLines.length}:${sha256Hex(encoder.encode(dirLines.join("\u0000")))}`;
         } else if (!info.isFile()) {
-          descriptor = info.isDirectory() ? "directory" : "other";
+          descriptor = "other";
         } else if (info.size > FINGERPRINT_MAX_FILE_BYTES) {
           return incomplete([`dirty-fingerprint-max-file-bytes:${FINGERPRINT_MAX_FILE_BYTES}:${entry.path}`]);
         } else {
