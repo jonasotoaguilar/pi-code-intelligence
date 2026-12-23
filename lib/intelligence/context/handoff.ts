@@ -14,6 +14,8 @@
  */
 
 import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import type { DiffLanguageTier } from "./project-wiring.ts";
@@ -123,11 +125,28 @@ function containsSymbol(line: string, symbol: string): boolean {
  * an out-of-bounds range or a missing file withholds the span entirely: a
  * stale symbol is never re-emitted as verified. Withholding every span
  * resolves upstream to an honest re-retrieve with nothing delivered.
+ *
+ * When `workspaceRoot` is supplied, containment is enforced on real paths
+ * before any read: a span whose file resolves (following symlinks) outside
+ * the real workspace root is withheld and never read, while a symlink whose
+ * realpath stays inside the root may be read. Without a root the injected
+ * `readInside` alone decides containment (in-memory/unit callers).
  */
-export function createBuiltInRereadRetriever(readInside: WorktreeReadInside): HandoffRetriever {
+export function createBuiltInRereadRetriever(readInside: WorktreeReadInside, workspaceRoot?: string): HandoffRetriever {
   return async (refs) => {
     const fresh: HandoffSpan[] = [];
+    let realRoot: string | undefined;
     for (const ref of refs) {
+      if (workspaceRoot !== undefined) {
+        try {
+          realRoot ??= await realpath(workspaceRoot);
+          const realTarget = await realpath(resolve(workspaceRoot, ref.relativePath));
+          const rel = relative(realRoot, realTarget);
+          if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+        } catch {
+          continue;
+        }
+      }
       let raw: Uint8Array | string | undefined;
       try {
         raw = await readInside(ref.relativePath);

@@ -2490,6 +2490,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", scripts: { lint: "eslint ." } }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     assert.ok(runner.calls.some((c) => c.command === "npm" && c.args.includes("lint")), JSON.stringify(runner.calls));
@@ -2503,6 +2504,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     assert.ok(!runner.calls.some((c) => c.command === "npm"), `lockfile alone must not run npm: ${JSON.stringify(runner.calls)}`);
@@ -2545,6 +2547,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await mkdir(join(cwd, "packages", "ui"), { recursive: true });
     await writeFile(join(cwd, "packages", "ui", "package.json"), JSON.stringify({ name: "ui", scripts: { lint: "eslint ." } }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     const npmCalls = calls.filter((c) => c.command === "npm");
@@ -2582,6 +2585,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await mkdir(packageDir, { recursive: true });
     await writeFile(join(packageDir, "package.json"), '{"scripts":{"lint":"check"}}');
     await writeFile(join(cwd, "package-lock.json"), "{}");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     assert.deepEqual(calls, [{ args: ["run", "lint"], cwd: packageDir }]);
@@ -2598,6 +2602,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "package.json"), JSON.stringify({ scripts: i === 9 ? { lint: "lint-fixture" } : {} }));
     }
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     const npm = runner.calls.filter(call => call.command === "npm");
@@ -2620,6 +2625,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await mkdir(deep, { recursive: true });
     await writeFile(join(deep, "package.json"), JSON.stringify({ scripts: { lint: "eslint ." } }), "utf8");
     await writeFile(join(deep, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
     await start(host, ctx);
     const text = await emitPrompt(host, ctx);
     assert.match(text, /max-nested-manifest-depth:6/, text);
@@ -2720,6 +2726,40 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.match(text, /app\.py:1-1 kept \(python, textual-partial\)/);
     assert.doesNotMatch(text, /revision mismatch/);
     assert.match(text, /could not be verified/, `hashless re-retrieval names its real reason: ${text}`);
+  });
+
+  test("T3: does not request a lint script from an untrusted workspace", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const dir = join(cwd, "apps", "ui");
+    const manifest = JSON.stringify({ scripts: { lint: "node --version" } });
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "package.json"), manifest);
+    await writeFile(join(dir, "package-lock.json"), "{}");
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await start(host, ctx);
+    await emitPrompt(host, ctx);
+    assert.deepEqual(runner.calls.filter(({ command }) => command !== "git"), []);
+    assert.equal(await readFile(join(dir, "package.json"), "utf8"), manifest);
+  });
+
+  test("T7: built-in reread withholds spans whose file resolves outside the workspace", async () => {
+    const { symlink } = await import("node:fs/promises");
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner({ status: "" }), handoffBundle: () => bundle });
+    const sibling = join(cwd, "..", "sibling.py");
+    const bytes = "def sibling_marker(): pass\n";
+    await writeFile(sibling, bytes);
+    await symlink(sibling, join(cwd, "module.py"));
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-revision" },
+      spans: [{ relativePath: "module.py", symbol: "sibling_marker", language: "python", tier: "textual-partial", startLine: 1, endLine: 1 }],
+    });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await start(host, ctx);
+    assert.doesNotMatch(await emitPrompt(host, ctx), /sibling_marker/);
+    assert.equal(await readFile(sibling, "utf8"), bytes);
   });
 
   test("handoffContext built-in reread: dirty Python edit deleting oldGo withholds the stale verified span", async () => {

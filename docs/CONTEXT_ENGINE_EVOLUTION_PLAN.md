@@ -264,7 +264,9 @@ call an LLM.
   Effective role context is the intersection with host policy, as today.
 - Cross-agent handoff: the bundle is keyed by worktree identity + revision (HEAD plus
   dirty-content fingerprint, matching CIE manifest identity). A receiving agent re-verifies
-  fingerprints before trusting spans; mismatch ⇒ re-retrieve, not reuse. Language and tier
+  fingerprints before trusting spans; mismatch ⇒ re-retrieve, not reuse. Built-in re-retrieval
+  resolves realpaths and withholds/never reads spans resolving via symlink outside the
+  workspace root. Language and tier
   labels travel with the bundle and are never upgraded on receipt (a textual-partial span
   stays textual). The host creates
   and routes delegations; this package only produces/consumes the keyed bundle (session
@@ -383,7 +385,7 @@ collapsed-directory expansion as fallback) so edits under a collapsed
 ecosystem detection and changed files as labelled `textual-fallback` (semantic
 symbol identity only via the API with CIE facts + non-textual tier); slice 3
 production execution is the detected lint command only (bounded injected runner,
-no shell) when both slice gates are on — build/test are never auto-run; a JS
+no shell) when both slice gates are on and the workspace is host-trusted — never in an untrusted workspace, and build/test are never auto-run; a JS
 lint command is detected only when a `lint` script is present in
 `package.json` and a lockfile names the package manager (a lockfile alone
 never implies a runnable command). JS binding is per-manifest: a script

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -283,6 +283,34 @@ describe("handoff bundle (slice 7)", () => {
       identity: { id: "same-worktree", root: "/repo" },
       revision: { dirtyFingerprint: "new" },
     }), []);
+  });
+
+  it("built-in reread withholds a span whose realpath escapes the workspace root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-handoff-symlink-"));
+    try {
+      const ws = join(root, "ws");
+      const sibling = join(root, "sibling.py");
+      const bytes = "def sibling_marker(): pass\n";
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(ws, { recursive: true });
+      await writeFile(sibling, bytes);
+      await symlink(sibling, join(ws, "module.py"));
+      // A naive readInside that follows the symlink must not save the span:
+      // the retriever itself enforces realpath containment under ws.
+      const naiveReadInside = async (rel: string) => readFile(join(ws, rel));
+      const retrieve = createBuiltInRereadRetriever(naiveReadInside, ws);
+      const ref: HandoffSpan = { relativePath: "module.py", symbol: "sibling_marker", language: "python", tier: "textual-partial", startLine: 1, endLine: 1 };
+      assert.deepEqual(await retrieve([ref], current), [], "symlink escaping the workspace root is withheld, never read");
+      assert.equal(await readFile(sibling, "utf8"), bytes);
+      // A symlinked file whose realpath stays inside the root may be read.
+      await writeFile(join(ws, "inside.py"), "def inside_marker(): pass\n");
+      await symlink(join(ws, "inside.py"), join(ws, "alias.py"));
+      const inside = await retrieve([{ ...ref, relativePath: "alias.py", symbol: "inside_marker" }], current);
+      assert.equal(inside.length, 1, "realpath inside the root is allowed");
+      assert.equal(inside[0]?.tier, "textual-partial", "label preserved");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("works against a real temp git repo: identity + fingerprint key the bundle", async () => {

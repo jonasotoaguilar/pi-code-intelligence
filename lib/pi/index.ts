@@ -1,4 +1,4 @@
-import { lstat, readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1259,7 +1259,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           if (rootEntries.length > 500) {
             extra += `\nProject root scan: incomplete (limit max-root-entries:500; ${rootEntries.length - 500} root entr${rootEntries.length - 500 === 1 ? "y" : "ies"} omitted from the root listing); nested manifest discovery limits above still apply.`;
           }
-          if (box.state.config.features.staticAnalysis === true) {
+          // Executing a project-configured/detected command is gated on host
+          // workspace trust (captured at session start via `projectTrusted`):
+          // no project-config command runs in an untrusted workspace.
+          if (box.state.config.features.staticAnalysis === true && box.state.loaded?.projectTrusted === true) {
             const lint = detectedCommand(discovery, "lint");
             if (lint.status === "detected" && lint.argv !== null && lint.argv.length > 0) {
               // A nested package's script runs in its own package directory; a bare
@@ -1342,12 +1345,20 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       const workspace = resolution.workspace;
       const runner = runnerFor();
       const dirty = await gitFingerprint(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      let realRoot: string | undefined;
       const readInside = async (relativePath: string): Promise<Buffer | undefined> => {
         const target = resolve(workspace.root, relativePath);
         const rel = relative(workspace.root, target);
-        if (rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+        if (rel.startsWith(`..${sep}`) || rel === ".." || isAbsolute(rel)) return undefined;
         try {
-          return await readFile(target);
+          // Real-path containment: a workspace-relative symlink whose target
+          // resolves outside the root is never read (lexical checks alone
+          // would follow it out of the worktree).
+          realRoot ??= await realpath(workspace.root);
+          const realTarget = await realpath(target);
+          const relReal = relative(realRoot, realTarget);
+          if (relReal === ".." || relReal.startsWith(`..${sep}`) || isAbsolute(relReal)) return undefined;
+          return await readFile(realTarget);
         } catch {
           return undefined;
         }
@@ -1360,7 +1371,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       // re-emitted as verified; producer labels are preserved verbatim
       // (never upgraded) and sender spans are never reused on mismatch.
       // Cross-worktree bundles never reach the retriever (rejected outright).
-      const retrieve: HandoffRetriever = options.handoffRetriever ?? createBuiltInRereadRetriever(readInside);
+      const retrieve: HandoffRetriever = options.handoffRetriever ?? createBuiltInRereadRetriever(readInside, workspace.root);
       const outcome = await verifyHandoffBundle(bundle, {
         identity: { id: workspace.id, root: workspace.root, ...(workspace.head === undefined ? {} : { head: workspace.head }) },
         revision: { dirtyFingerprint: dirty ?? "unknown" },
