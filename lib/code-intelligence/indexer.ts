@@ -84,12 +84,36 @@ import {
   type SyntaxBackendLoader,
   type SyntaxFileFacts,
 } from "./syntax.ts";
+import {
+  isPersistableMultilangFacts,
+  multilangFactsKind,
+  restoreMultilangSyntaxFacts,
+  type MultilangSyntaxFileFacts,
+} from "./syntax-multilang.ts";
 
 /** Parser identity under which blob facts are keyed in the manifest store. */
 export const CIE_FACTS_PARSER = "cie-syntax";
 /** Default parser version; bump when backend/grammar/extraction semantics change. */
 export const CIE_FACTS_PARSER_VERSION = "v1";
 const FACTS_KIND = "syntax";
+
+/** Parser identity for persisted multi-language syntax facts (slice 4). */
+export const CIE_MULTILANG_FACTS_PARSER = "cie-multilang-syntax";
+/** Parser version for multilang facts; bump with extraction/tier-key semantics. */
+export const CIE_MULTILANG_FACTS_PARSER_VERSION = "v1";
+
+/** Store lookup outcome for persisted multilang facts (content-addressed). */
+export type StoredMultilangFactLookup =
+  | { readonly status: "found"; readonly facts: MultilangSyntaxFileFacts }
+  | { readonly status: "not-found" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | { readonly status: "unavailable"; readonly reason: string };
+
+/** Store write outcome for persisted multilang facts. */
+export type StoredMultilangFactStoreResult =
+  | { readonly status: "stored" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | { readonly status: "unavailable"; readonly reason: string };
 
 const CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", "tsconfig.json", "jsconfig.json"]);
 
@@ -449,6 +473,74 @@ export class CieIndexManager {
   /** Resolved store path this manager will use (opened lazily). */
   get storePath(): string {
     return this.#storePath;
+  }
+
+  /**
+   * Slice 4: looks up persisted multi-language facts for one blob under the
+   * same content-addressed store semantics as JS/TS facts (content hash +
+   * parser/version/kind, kind carrying grammar + tier). A hit is validated
+   * (language/tier/status/evidence-tier/byte length) and restored onto the
+   * caller's current path, so facts reuse across sessions and worktrees.
+   * Corrupt or tier-mismatched payloads report `invalid` — never a stale
+   * or upgraded fact — and callers reparse instead.
+   */
+  getStoredMultilangFacts(input: {
+    readonly contentHash: string;
+    readonly grammar: string;
+    readonly path: string;
+    readonly byteLength: number;
+  }): StoredMultilangFactLookup {
+    if (this.#closed) return { status: "unavailable", reason: "closed" };
+    const store = this.#ensureStore();
+    if (store === null) return { status: "unavailable", reason: this.#storeError ?? "store-unavailable" };
+    try {
+      const got = store.getFact({
+        contentHash: input.contentHash,
+        parser: CIE_MULTILANG_FACTS_PARSER,
+        parserVersion: CIE_MULTILANG_FACTS_PARSER_VERSION,
+        kind: multilangFactsKind(input.grammar),
+      });
+      if (got.status === "not-found") return { status: "not-found" };
+      if (got.status === "invalid") return { status: "invalid", reason: got.reason };
+      const restored = restoreMultilangSyntaxFacts(got.fact.payload, input.grammar, input.path, input.byteLength);
+      if (restored === null) return { status: "invalid", reason: "unusable-payload" };
+      return { status: "found", facts: restored };
+    } catch (error) {
+      return { status: "invalid", reason: `lookup-failed:${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /**
+   * Slice 4: persists freshly extracted multi-language facts for one blob.
+   * Only content-determined outcomes are stored (see
+   * `isPersistableMultilangFacts`): parser failures persist AS parser
+   * failures, never as ok; grammar-unavailable and textual-candidate
+   * fallbacks are refused here so they are re-derived per build. Bounded
+   * payload limits surface as `invalid` (e.g. `payload-too-large`) — the
+   * caller keeps using its in-memory facts and names the gap.
+   */
+  storeMultilangFacts(input: {
+    readonly contentHash: string;
+    readonly grammar: string;
+    readonly facts: MultilangSyntaxFileFacts;
+  }): StoredMultilangFactStoreResult {
+    if (this.#closed) return { status: "unavailable", reason: "closed" };
+    const store = this.#ensureStore();
+    if (store === null) return { status: "unavailable", reason: this.#storeError ?? "store-unavailable" };
+    if (input.facts.grammar !== input.grammar) return { status: "invalid", reason: "grammar-mismatch" };
+    if (!isPersistableMultilangFacts(input.facts)) return { status: "invalid", reason: "not-persistable" };
+    try {
+      const put = store.putFact({
+        contentHash: input.contentHash,
+        parser: CIE_MULTILANG_FACTS_PARSER,
+        parserVersion: CIE_MULTILANG_FACTS_PARSER_VERSION,
+        kind: multilangFactsKind(input.grammar),
+        payload: input.facts,
+      });
+      return put.status === "stored" ? { status: "stored" } : { status: "invalid", reason: put.reason };
+    } catch (error) {
+      return { status: "unavailable", reason: `store-failed:${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   status(workspace?: CieWorkspaceHandle | string): CieIndexStatus {

@@ -433,7 +433,14 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
       if (bad) return { status: "invalid", reason: bad.reason };
       const row = db.prepare("SELECT * FROM blob_facts WHERE content_hash = ? AND parser = ? AND parser_version = ? AND kind = ?")
         .get(key.contentHash, key.parser, key.parserVersion, key.kind ?? DEFAULT_KIND) as Record<string, unknown> | undefined;
-      return row === undefined ? { status: "not-found" } : { status: "found", fact: rowToFact(row) };
+      if (row === undefined) return { status: "not-found" };
+      try {
+        return { status: "found", fact: rowToFact(row) };
+      } catch {
+        // Corrupt payload_json (unparseable JSON): report invalid so callers
+        // fall back to reparsing instead of throwing on a damaged store row.
+        return { status: "invalid", reason: "corrupt-payload" };
+      }
     },
 
     listFacts(filter) {

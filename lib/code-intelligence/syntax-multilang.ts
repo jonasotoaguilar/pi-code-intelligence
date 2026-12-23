@@ -419,6 +419,100 @@ export interface MultilangSyntaxFileFacts {
   readonly topLevelKeys: readonly MultilangTopLevelKey[];
 }
 
+// ---- Slice 4: content-addressed persistence metadata ----------------------
+// Multi-language facts persist in the SAME blob_facts store as JS/TS facts
+// (`./manifest.ts`), keyed by content hash + parser + parser version + kind,
+// where the kind additionally carries the grammar and its honesty tier
+// (`multilang:<grammar>:<tier>`). The tier is a static property of the
+// grammar (never upgraded on restore): verified-syntax (native/WASM AST),
+// delegated-ast (SFC blocks, Razor, ArkTS), textual-partial (custom
+// file-level grammars). Environment-dependent outcomes (grammar unavailable,
+// textual-candidate lexical fallback) are never persisted — they are
+// re-derived per build so a later working backend is never poisoned by an
+// earlier missing one, and a cached fact can never be served as a tier it
+// did not earn.
+
+/** Honesty tier label a persisted multilang fact is keyed/served under. */
+export type MultilangGrammarTier = "verified-syntax" | "delegated-ast" | "textual-partial";
+
+/** Static grammar → tier mapping used for store keys and restore validation. */
+export function multilangGrammarTier(grammar: string): MultilangGrammarTier {
+  if (MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar)) return "textual-partial";
+  if (MULTILANG_SFC_GRAMMARS.has(grammar) || grammar === "razor" || grammar === "arkts") return "delegated-ast";
+  return "verified-syntax";
+}
+
+/** blob_facts kind for one grammar's persisted facts: grammar + tier metadata. */
+export function multilangFactsKind(grammar: string): string {
+  return `multilang:${grammar}:${multilangGrammarTier(grammar)}`;
+}
+
+/** Evidence-tier values a persisted payload may carry for this grammar. */
+function allowedPersistedEvidenceTiers(grammar: string): readonly (string | undefined)[] {
+  if (grammar === "arkts") return ["delegated-ast", "wasm-ast"];
+  if (grammar === "razor") return ["delegated-ast"];
+  if (MULTILANG_WASM_GRAMMARS.has(grammar)) return ["wasm-ast"];
+  return [undefined];
+}
+
+function isFactArrayWithRanges(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) =>
+    typeof item === "object" && item !== null &&
+    typeof (item as { range?: unknown }).range === "object" && (item as { range?: unknown }).range !== null &&
+    typeof ((item as { range: { startUtf16?: unknown } }).range.startUtf16) === "number" &&
+    typeof ((item as { range: { endUtf16?: unknown } }).range.endUtf16) === "number");
+}
+
+/**
+ * Structural + honesty validation of a stored payload before it may be
+ * served: grammar/language must match the requested grammar, the status
+ * must be content-determined (`ok`/`parser-failure` — never a cached
+ * `grammar-unavailable`), an `ok` fact must carry verified confidence,
+ * and the evidence tier must be one this grammar can legitimately persist
+ * (a textual-candidate fallback under a verified grammar is rejected).
+ */
+export function validateMultilangFactsPayload(payload: unknown, grammar: string): MultilangSyntaxFileFacts | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const rec = payload as Record<string, unknown>;
+  if (rec["grammar"] !== grammar || rec["language"] !== grammar) return null;
+  if (rec["parseStatus"] !== "ok" && rec["parseStatus"] !== "parser-failure") return null;
+  if (rec["provenance"] !== "verified-syntax") return null;
+  if (rec["parseStatus"] === "ok" && rec["confidence"] !== "verified-syntax") return null;
+  if (rec["confidence"] !== "verified-syntax" && rec["confidence"] !== "none") return null;
+  if (!allowedPersistedEvidenceTiers(grammar).includes(rec["evidenceTier"] as string | undefined)) return null;
+  if (!Array.isArray(rec["errors"]) || typeof rec["truncated"] !== "boolean") return null;
+  if (!rec["errors"].every((e) => typeof e === "object" && e !== null && typeof (e as { message?: unknown }).message === "string")) return null;
+  if (!isFactArrayWithRanges(rec["statements"]) || !isFactArrayWithRanges(rec["declarations"]) ||
+      !isFactArrayWithRanges(rec["calls"]) || !isFactArrayWithRanges(rec["topLevelKeys"])) return null;
+  const source = rec["source"] as Record<string, unknown> | null;
+  if (typeof source !== "object" || source === null ||
+      typeof source["byteLength"] !== "number" || typeof source["utf16Length"] !== "number" ||
+      typeof source["lineCount"] !== "number") return null;
+  return payload as MultilangSyntaxFileFacts;
+}
+
+/**
+ * Restores stored facts onto the CURRENT path (facts are content-addressed,
+ * so the same bytes in another worktree/path reuse them verbatim) when the
+ * payload validates and matches the current byte length exactly.
+ */
+export function restoreMultilangSyntaxFacts(
+  payload: unknown,
+  grammar: string,
+  path: string,
+  byteLength: number,
+): MultilangSyntaxFileFacts | null {
+  const validated = validateMultilangFactsPayload(payload, grammar);
+  if (validated === null) return null;
+  if (validated.source.byteLength !== byteLength) return null;
+  return { ...validated, path };
+}
+
+/** True when freshly extracted facts may be written to the store. */
+export function isPersistableMultilangFacts(facts: MultilangSyntaxFileFacts): boolean {
+  return facts.grammar !== null && validateMultilangFactsPayload(facts, facts.grammar) !== null;
+}
+
 export interface ExtractMultilangSyntaxFromSourceInput {
   readonly path: string;
   readonly backend: MultilangAstBackend;

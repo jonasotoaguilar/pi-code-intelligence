@@ -653,6 +653,17 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
    * search targets, and tsconfig may be JSONC the strict json grammar would
    * flag. Deadline/signal are checked between files; grammar-unavailable
    * and parser failures become facts/gaps, never throws.
+   *
+   * Slice 4: when an index manager is supplied, facts are persisted in its
+   * existing content-addressed blob store (content hash + parser/version/
+   * kind carrying grammar+tier) and reused across sessions/worktrees —
+   * a validated store hit is served without loading the backend or
+   * reparsing. Newly parsed facts are stored back (parser failures persist
+   * AS parser failures; grammar-unavailable outcomes are never persisted).
+   * Corrupt/tier-mismatched stored payloads and bounded-payload refusals
+   * are named gaps (`multilang-fact-unusable:` / `multilang-fact-not-cached:`)
+   * with an honest reparse fallback. Without a manager, behavior is the
+   * previous in-memory-only parse.
    */
   async function attachMultilang(ctx: RequestContext, entry: CachedWorkspace): Promise<EnsureResult | CachedWorkspace> {
     const targets = entry.snapshot.entries.filter((candidate) =>
@@ -663,12 +674,26 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     if (targets.length === 0) return entry;
     const pre = precheck(ctx);
     if (pre !== null) return pre;
-    let backend: MultilangAstBackend | null;
-    try {
-      backend = await (options.loadMultilangBackend ?? loadDefaultMultilangBackend)();
-    } catch {
-      backend = null;
-    }
+    const manager = indexManager;
+    const canPersist = manager !== undefined &&
+      typeof manager.getStoredMultilangFacts === "function" &&
+      typeof manager.storeMultilangFacts === "function";
+    // Backend loads lazily, only on the first target that is neither a
+    // store hit nor a custom file-level grammar — a fully warm build never
+    // touches the backend loader at all.
+    let backendLoaded = false;
+    let backend: MultilangAstBackend | null = null;
+    const loadBackendOnce = async (): Promise<MultilangAstBackend | null> => {
+      if (!backendLoaded) {
+        backendLoaded = true;
+        try {
+          backend = await (options.loadMultilangBackend ?? loadDefaultMultilangBackend)();
+        } catch {
+          backend = null;
+        }
+      }
+      return backend;
+    };
     const factsByPath = new Map<string, MultilangSyntaxFileFacts>();
     const gaps: string[] = [];
     const grammarAvailable = new Map<string, boolean>();
@@ -676,51 +701,81 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       const blocked = precheck(ctx);
       if (blocked !== null) return blocked;
       const grammar = multilangGrammarForPath(target.path) as string;
-      let facts: MultilangSyntaxFileFacts;
-      const isWasm = MULTILANG_WASM_GRAMMARS.has(grammar);
-      const isCustom = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar) || isWasm;
-      if (backend === null && !isCustom) {
-        facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
-      } else {
-        let available = grammarAvailable.get(grammar);
-        if (available === undefined) {
-          if (isWasm) {
-            // Real tree-sitter WASM grammar (probed by grammar id, lazy-loaded
-            // once per process). Extraction falls back honestly when the
-            // wasm file is unavailable in this worktree.
-            if (!isWasmGrammarLoaded(grammar)) {
-              await ensureWasmGrammar(grammar, { rootHint: ctx.workspace.root }).catch(() => false);
-            }
-            available = true;
-          } else if (isCustom) {
-            available = true; // custom file-level extractors need no AST grammar
-          } else if (backend === null) {
-            available = false;
-          } else {
-            // SFC grammars have no package of their own: probe the delegated TS grammar.
-            const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar === "razor" ? "csharp" : grammar;
-            available = backend.ensureLanguage !== undefined
-              ? await backend.ensureLanguage(probeGrammar).catch(() => false)
-              : true;
-          }
-          grammarAvailable.set(grammar, available);
+      let facts: MultilangSyntaxFileFacts | undefined;
+      if (canPersist) {
+        const hit = manager.getStoredMultilangFacts({
+          contentHash: target.contentHash,
+          grammar,
+          path: target.path,
+          byteLength: target.byteLength,
+        });
+        if (hit.status === "found") {
+          facts = hit.facts;
+        } else if (hit.status === "invalid") {
+          gaps.push(`multilang-fact-unusable:${target.path}`);
         }
-        if (!available) {
-          facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend`);
+      }
+      if (facts === undefined) {
+        const isWasm = MULTILANG_WASM_GRAMMARS.has(grammar);
+        const isCustomFile = MULTILANG_CUSTOM_FILE_GRAMMARS.has(grammar);
+        const isCustom = isCustomFile || isWasm;
+        let extractorProduced = false;
+        const currentBackend = isCustomFile ? null : await loadBackendOnce();
+        if (currentBackend === null && !isCustom) {
+          facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", "grammar-unavailable: optional @ast-grep/napi backend could not be loaded");
         } else {
-          try {
-            facts = extractMultilangSyntaxFactsFromSource(target.content, {
-              path: target.path,
-              backend: backend ?? {
-                parse: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
-                pattern: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
-              },
-              grammar,
-              // Worktree-scoped parse cache: facts/caches never cross roots.
-              cacheScope: ctx.workspace.root,
-            });
-          } catch (error) {
-            facts = emptyMultilangFacts(target.path, grammar, "parser-failure", `parser-failure: ${error instanceof Error ? error.message : String(error)}`);
+          let available = grammarAvailable.get(grammar);
+          if (available === undefined) {
+            if (isWasm) {
+              // Real tree-sitter WASM grammar (probed by grammar id, lazy-loaded
+              // once per process). Extraction falls back honestly when the
+              // wasm file is unavailable in this worktree.
+              if (!isWasmGrammarLoaded(grammar)) {
+                await ensureWasmGrammar(grammar, { rootHint: ctx.workspace.root }).catch(() => false);
+              }
+              available = true;
+            } else if (isCustom) {
+              available = true; // custom file-level extractors need no AST grammar
+            } else if (currentBackend === null) {
+              available = false;
+            } else {
+              // SFC grammars have no package of their own: probe the delegated TS grammar.
+              const probeGrammar = MULTILANG_SFC_GRAMMARS.has(grammar) ? "TypeScript" : grammar === "razor" ? "csharp" : grammar;
+              available = currentBackend.ensureLanguage !== undefined
+                ? await currentBackend.ensureLanguage(probeGrammar).catch(() => false)
+                : true;
+            }
+            grammarAvailable.set(grammar, available);
+          }
+          if (!available) {
+            facts = emptyMultilangFacts(target.path, grammar, "grammar-unavailable", `grammar-unavailable: grammar "${grammar}" is not available in the supplied backend`);
+          } else {
+            try {
+              facts = extractMultilangSyntaxFactsFromSource(target.content, {
+                path: target.path,
+                backend: currentBackend ?? {
+                  parse: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
+                  pattern: () => { throw new Error("custom/WASM file-level grammars do not use an AST backend"); },
+                },
+                grammar,
+                // Worktree-scoped parse cache: in-process WASM parses stay
+                // root-scoped; persisted facts are content-addressed only.
+                cacheScope: ctx.workspace.root,
+              });
+              extractorProduced = true;
+            } catch (error) {
+              facts = emptyMultilangFacts(target.path, grammar, "parser-failure", `parser-failure: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        }
+        if (canPersist && extractorProduced) {
+          const stored = manager.storeMultilangFacts({
+            contentHash: target.contentHash,
+            grammar,
+            facts,
+          });
+          if (stored.status !== "stored") {
+            gaps.push(`multilang-fact-not-cached:${target.path}:${stored.reason}`);
           }
         }
       }
