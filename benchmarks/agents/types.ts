@@ -54,7 +54,9 @@ export type ArmId =
   | "SG"
   | "SX"
   | "SI"
-  | "SC";
+  | "SC"
+  | "S0"
+  | "CE";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -93,6 +95,12 @@ export interface ArmFeatures {
    * configuration layer stays byte-identical to the recorded runs and resolves the shipped `false`.
    */
   readonly autoTest?: boolean;
+  /** Context Engine gates (bench CE arm only); every existing arm leaves them undefined. */
+  readonly plannerBudgets?: boolean;
+  readonly projectContext?: boolean;
+  readonly staticAnalysis?: boolean;
+  readonly memoryContext?: boolean;
+  readonly handoffContext?: boolean;
 }
 
 /**
@@ -173,12 +181,24 @@ export interface ArmDefinition {
    * defaults. Absent for every existing arm so its configuration layer stays byte-identical.
    */
   readonly autotest?: AutoTestArmConfig;
+  /** Present only on the baseline-package arm (S0); absent means the runner's own HEAD tree. */
+  readonly baselinePackage?: BaselinePackageSource;
 }
 
 /** The configuration-layer fragment that asks this package to own the host's tool names. */
 export interface ArmIntegration {
   readonly mode: "replacement";
   readonly replaceTools: readonly Config["integration"]["replaceTools"][number][];
+}
+
+/**
+ * A baseline-package arm: its package extension resolves from an alternate checkout at
+ * `commit` supplied at launch (`--baseline-package-root`), never silently from HEAD. Bench
+ * harness extensions (recorder, bench tools) still resolve from the runner's own tree.
+ */
+export interface BaselinePackageSource {
+  readonly kind: "baseline";
+  readonly commit: string;
 }
 
 /** The `autotest` configuration fragment an arm writes; absent means the shipped defaults. */
@@ -326,6 +346,10 @@ export interface RunPlan {
   readonly repetitions: number;
   /** Seed recorded with the run and used by the paired report's bootstrap PRNG. */
   readonly seed: number;
+  /** Alternate baseline checkout for baseline-package arms; absent when not supplied. */
+  readonly baselinePackageRoot?: string;
+  /** Whether `--approve` workspace trust was aligned across every arm in this plan. */
+  readonly approveWorkspaces?: boolean;
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
@@ -435,6 +459,28 @@ export interface AutoTestMetrics {
   readonly summaries: AutoTestSummarySignals;
 }
 
+/**
+ * Search-adoption counters read from the RPC stream: what the model actually called, and — for
+ * `search` — the explicit mode/command arguments it passed plus the mode/intents the tool
+ * resolved to in its result (`details.mode`/`details.intents`, else the `[search: mode=...]`
+ * header). A search result carrying neither is counted as unreported, never guessed.
+ * `discoveryCalls` counts search/explore/grep/find/ls (and bench `bash_exploring`) starts plus
+ * bash starts whose first command token is a discovery program (`cat`/`grep`/`rg`/`find`/`ls`/
+ * `sed`/`awk`, counted separately in `bashDiscoveryCalls`); `searchShareOfDiscovery` is
+ * `searchCalls / discoveryCalls`, undefined when there were no discovery calls.
+ */
+export interface SearchAdoptionMetrics {
+  readonly searchCalls: number;
+  readonly discoveryCalls: number;
+  readonly bashDiscoveryCalls: number;
+  readonly searchShareOfDiscovery: number | undefined;
+  readonly searchByResolvedMode: Readonly<Record<string, number>>;
+  readonly searchByArgMode: Readonly<Record<string, number>>;
+  readonly searchByCommand: Readonly<Record<string, number>>;
+  readonly searchMultiIntentCalls: number;
+  readonly searchResolvedUnreported: number;
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -480,6 +526,8 @@ export interface CellMetrics {
   readonly autoTest?: AutoTestMetrics;
   /** Pre-first-successful-mutation snapshot; absent when no edit/write/rewrite ever succeeded. */
   readonly preMutation?: PreMutationMetrics;
+  /** Search-adoption counters; absent on records written before this instrumentation. */
+  readonly searchAdoption?: SearchAdoptionMetrics;
 }
 
 /** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
@@ -587,11 +635,35 @@ export interface CellResult {
   /** True once a previous cell in the same run has run (the provider cache is shared). */
   readonly warmCache: boolean;
   readonly errors: readonly string[];
+  /** Which package tree answered: `baseline` (S0 alternate checkout) or `head` (runner tree). */
+  readonly packageSource?: "baseline" | "head";
+  /** Effective package root the cell's package extension resolved from. */
+  readonly packageRoot?: string;
+  /** SHA-256 of the isolated agent config layer written for this cell's arm. */
+  readonly configHash?: string;
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";
+
+/** One planned arm's auditable identity in a run: effective package, config and deviation. */
+export interface ArmManifestEntry {
+  readonly armId: ArmId;
+  readonly label: string;
+  readonly packageSource: "baseline" | "head";
+  readonly packageRoot: string;
+  /** Effective package commit (validated for a git baseline root); `unknown` when unverifiable. */
+  readonly packageCommit: string;
+  /** Pinned commit a baseline arm requires; absent for HEAD arms. */
+  readonly expectedCommit?: string;
+  readonly configLayer: unknown;
+  readonly configHash: string;
+  /** How this arm deviates from shipped defaults, in one auditable line. */
+  readonly deviation: string;
+  /** Effective workspace-trust grant for the arm's cells under this run's flags. */
+  readonly trustedWorkspace: boolean;
+}
 
 export interface PilotAggregate {
   readonly generatedAt: string;
@@ -621,4 +693,6 @@ export interface PilotAggregate {
    * `0` here, so the record always says how many repetitions it holds.
    */
   readonly repetitionRollup?: readonly RepetitionRollup[];
+  /** Per-arm package/config/trust identity for every planned arm; absent on older records. */
+  readonly armManifest?: readonly ArmManifestEntry[];
 }

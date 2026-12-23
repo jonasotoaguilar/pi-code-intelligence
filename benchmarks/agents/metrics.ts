@@ -9,6 +9,7 @@ import type {
   CostSource,
   ObservedRecord,
   PreMutationMetrics,
+  SearchAdoptionMetrics,
   TokenUsage,
   ToolResultSummary,
 } from "./types.ts";
@@ -98,6 +99,27 @@ export const ARGUMENT_SELECTORS: readonly ArgumentSelector[] = [
 /** Every selector at zero, written once so a new selector cannot default differently in two places. */
 function zeroSelectors(): Record<ArgumentSelector, number> {
   return { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 };
+}
+
+/** Tool names that count as a discovery call when the model invokes them by name. */
+export const DISCOVERY_TOOL_NAMES: readonly string[] = ["search", "explore", "grep", "find", "ls", "bash_exploring"];
+
+/** First bash command word that makes a bash call a discovery call (shell habits, not builds/tests/git). */
+export const BASH_DISCOVERY_TOKENS: readonly string[] = ["cat", "grep", "rg", "find", "ls", "sed", "awk"];
+
+/** Adoption counters at zero, so an unsearched cell records zeros instead of a missing object. */
+export function zeroSearchAdoption(): SearchAdoptionMetrics {
+  return {
+    searchCalls: 0,
+    discoveryCalls: 0,
+    bashDiscoveryCalls: 0,
+    searchShareOfDiscovery: undefined,
+    searchByResolvedMode: {},
+    searchByArgMode: {},
+    searchByCommand: {},
+    searchMultiIntentCalls: 0,
+    searchResolvedUnreported: 0,
+  };
 }
 
 /** The state of a cell that exercised none of these options: zeros, never missing fields. */
@@ -441,6 +463,17 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   let toolStarts = 0;
   let sourceExposureBytes = 0;
   let preMutation: PreMutationMetrics | undefined;
+  const adoption = {
+    searchCalls: 0,
+    discoveryCalls: 0,
+    bashDiscoveryCalls: 0,
+    searchByResolvedMode: {} as Record<string, number>,
+    searchByArgMode: {} as Record<string, number>,
+    searchByCommand: {} as Record<string, number>,
+    searchMultiIntentCalls: 0,
+    searchResolvedUnreported: 0,
+  };
+  const pendingSearchMulti = new Map<string, boolean>();
   const pendingMutations: Array<{
     readonly callId: string | undefined;
     readonly toolName: string;
@@ -513,6 +546,36 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           if (token !== undefined) {
             commandTokens[token] = (commandTokens[token] ?? 0) + 1;
           }
+          // Search adoption: a named discovery tool is one discovery call; a bash call whose
+          // first word is a discovery program is too (counted on its own as well).
+          if (DISCOVERY_TOOL_NAMES.includes(toolName)) {
+            adoption.discoveryCalls += 1;
+          }
+          if (toolName === "bash" && token !== undefined && BASH_DISCOVERY_TOKENS.includes(token)) {
+            adoption.discoveryCalls += 1;
+            adoption.bashDiscoveryCalls += 1;
+          }
+          if (toolName === "search") {
+            adoption.searchCalls += 1;
+            const argMode = stringAt(callArguments["mode"]);
+            if (argMode !== undefined && argMode.length > 0) {
+              adoption.searchByArgMode[argMode] = (adoption.searchByArgMode[argMode] ?? 0) + 1;
+            }
+            const commandValue = callArguments["command"];
+            const commands = [
+              ...(typeof commandValue === "string" && commandValue.length > 0 ? [commandValue] : []),
+              ...(Array.isArray(commandValue)
+                ? commandValue.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+                : []),
+            ];
+            for (const command of commands) {
+              adoption.searchByCommand[command] = (adoption.searchByCommand[command] ?? 0) + 1;
+            }
+            const callId = stringAt(record["toolCallId"]);
+            if (callId !== undefined) {
+              pendingSearchMulti.set(callId, commands.length > 1);
+            }
+          }
           const command = stringAt(callArguments["command"]);
           if (command !== undefined && CD_COMMAND.test(command)) {
             commandCd.calls += 1;
@@ -558,6 +621,32 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       }
       case "tool_execution_end": {
         const callId = stringAt(record["toolCallId"]);
+        if (stringAt(record["toolName"]) === "search") {
+          const result = objectAt(record["result"]);
+          const details = objectAt(result?.["details"]);
+          const text = contentText(result?.["content"]);
+          const header = /\[search: mode=([A-Za-z_]+)(?: intents=([A-Za-z_+]+))?\]/.exec(text);
+          const resolvedMode = stringAt(details?.["mode"]) ?? header?.[1];
+          const detailIntents = details?.["intents"];
+          const resolvedIntents = Array.isArray(detailIntents)
+            ? detailIntents.filter((entry): entry is string => typeof entry === "string")
+            : header?.[2] !== undefined
+              ? header[2].split("+")
+              : [];
+          if (resolvedMode !== undefined && resolvedMode.length > 0) {
+            adoption.searchByResolvedMode[resolvedMode] =
+              (adoption.searchByResolvedMode[resolvedMode] ?? 0) + 1;
+          } else {
+            adoption.searchResolvedUnreported += 1;
+          }
+          const argMulti = callId === undefined ? false : (pendingSearchMulti.get(callId) ?? false);
+          if (callId !== undefined) {
+            pendingSearchMulti.delete(callId);
+          }
+          if (resolvedIntents.length > 1 || argMulti) {
+            adoption.searchMultiIntentCalls += 1;
+          }
+        }
         const startedAt = callId === undefined ? undefined : pendingTestStarts.get(callId);
         if (callId !== undefined && startedAt !== undefined) {
           testCommandIntervals.push({ start: startedAt, end: observed.atMs });
@@ -651,6 +740,11 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     repeatedTestCommandGroups: repeatedGroups,
     ...(autoTest === undefined ? {} : { autoTest }),
     ...(preMutation === undefined ? {} : { preMutation }),
+    searchAdoption: {
+      ...adoption,
+      searchShareOfDiscovery:
+        adoption.discoveryCalls > 0 ? adoption.searchCalls / adoption.discoveryCalls : undefined,
+    },
   };
 }
 

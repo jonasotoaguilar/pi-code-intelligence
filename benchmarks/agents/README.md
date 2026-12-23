@@ -320,6 +320,45 @@ That prints `8 tasks x 7 arms = 56 cells, one run per cell` (the earlier six-arm
 `SC` prints 48 cells, the five-arm screen without `SI` prints 40). The live form drops `--dry-run` and
 needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
+### Context Engine comparison (`S0`, `S`, `CE`)
+
+`CONTEXT_ENGINE_ARMS` (`S0`, `CE`) is a separate list, never appended to any recorded arm list;
+`S` is the existing stock arm reused unmodified. All three share arm `S`'s exact tool surface,
+`bash`-replacement integration and quiet-tools `cellEnv`. `S0` writes the same empty layer `{}` as
+`S` but resolves `extensions/index.ts` from an explicit baseline checkout at
+`4f48aec221d2df4c568a6f599248420064c87cd918bdeba81a072d2bf333c39b` passed with
+`--baseline-package-root`: a missing root, a root without `extensions/index.ts`, or a git root at
+any other commit fails closed (a dry run without the flag only warns and names the blocker).
+HEAD is never substituted silently, and no checkout is created or modified by the runner; bench
+harness extensions (the ownership recorder) still resolve from the runner's own tree, and the
+ownership check expects the baseline entry point for `S0`. `CE` writes exactly
+`{features:{plannerBudgets:true,projectContext:true,staticAnalysis:true,memoryContext:false,handoffContext:false}}`
+into its isolated layer: memory stays off because the runner injects no host memory client, and
+handoff stays off because the runner has no seam to inject a host handoff bundle (on without a
+bundle would deliver nothing while claiming the gate). `--approve-workspaces` passes the host's
+`--approve` trust grant to every arm in the plan, aligning trust across the three arms without
+changing any arm definition; CE's configured-lint execution additionally needs a detected `lint`
+script in the fixture (present in the pinned Express/Hono clones, absent in the committed
+`autotest-tdd` fixture, where only captured-bash static diagnostics run). Every cell records
+`packageSource`, `packageRoot` and `configHash`, and the aggregate carries an `armManifest`
+(package path/commit, config layer + hash, deviation note, effective trust) per planned arm.
+The paired report's per-arm `adoption` summary adds search calls (by resolved mode from result
+details/header, by explicit `mode`/`command` argument, multi-intent), search share of discovery
+calls (named discovery tools plus discovery-first-token bash), turns, input/output/cacheRead/
+cacheWrite tokens, cost, verified passes and pre-mutation spend; retries are never invented (the
+runner has no retry). Screening plan (exploratory; a live run needs the owner's approval, a
+baseline checkout and a cap — see `benchmarks/reports/context-live-plan.md`):
+
+```sh
+node benchmarks/agents/runner.ts --dry-run --suite workflow --arms S0,S,CE \
+  --baseline-package-root <checkout at 4f48aec> --approve-workspaces --keep-raw \
+  --model example/model --repetitions 1 --max-attempts 12 --budget-usd 0.25
+```
+
+That prints `4 tasks x 3 arms = 12 cells, one run per cell`. Production defaults are unchanged:
+no arm here alters `lib/` or `contracts/` behaviour, and every default suite plan keeps its
+recorded cell count.
+
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
 
 `SEARCH_WORKFLOW_ARMS` is a separate list, never appended to `ARMS`, `PROMPT_ARMS`,
