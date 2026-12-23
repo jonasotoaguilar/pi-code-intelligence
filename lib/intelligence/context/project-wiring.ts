@@ -678,7 +678,9 @@ const PORCELAIN_V1_CODES: ReadonlySet<string> = new Set([" ", "M", "T", "A", "D"
  * Parse `git status --porcelain=v1 -z` output; malformed records are counted, never guessed.
  * A record is malformed unless it is exactly `XY <path>` with X/Y porcelain v1 codes
  * (` `, M, T, A, D, R, C, U, plus paired `??`/`!!`), a non-empty path, and R/C only in X
- * (the worktree code never carries rename/copy). Anything else — e.g. a v2-shaped or
+ * (the worktree code never carries rename/copy). Equal tracked pairs are valid — `MM` is a
+ * file modified in both the index and the worktree, and unmerged pairs (`UU`, `AA`, `DD`) are
+ * likewise real porcelain output; only `?`/`!` must be paired with themselves. Anything else — e.g. a v2-shaped or
  * invented pair like `ZZ` — is counted malformed so fingerprint callers stay uncacheable.
  */
 export function parseGitStatusPorcelainZ(text: string): { readonly entries: readonly GitStatusEntry[]; readonly malformed: number } {
@@ -710,7 +712,7 @@ export function parseGitStatusPorcelainZ(text: string): { readonly entries: read
       !PORCELAIN_V1_CODES.has(indexCode) ||
       !PORCELAIN_V1_CODES.has(worktreeCode) ||
       path === "" ||
-      ((indexCode === "?" || indexCode === "!") !== (worktreeCode === indexCode)) ||
+      ((indexCode === "?" || indexCode === "!") && worktreeCode !== indexCode) ||
       ((worktreeCode === "?" || worktreeCode === "!") && worktreeCode !== indexCode) ||
       worktreeCode === "R" ||
       worktreeCode === "C"

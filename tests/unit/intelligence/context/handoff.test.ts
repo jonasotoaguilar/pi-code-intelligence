@@ -128,6 +128,37 @@ describe("handoff bundle (slice 7)", () => {
     assert.equal(mixed.stale[0]?.contentHash, undefined);
   });
 
+  it("re-retrieval reasons distinguish revision mismatch, unverified spans, and mixed causes", async () => {
+    const hashless: HandoffSpan = { relativePath: "src/main.go", language: "go", tier: "textual-partial", startLine: 1, endLine: 10 };
+    const fresh: HandoffSpan = { ...hashless, contentHash: "f".repeat(64) };
+    const retrieve = async () => [fresh];
+    // Hashless span under a MATCHING revision: re-retrieved, but no revision-mismatch claim.
+    const hashlessOutcome = await verifyHandoffBundle(bundle({ spans: [hashless] }), current, { retrieve });
+    assert.equal(hashlessOutcome.status, "re-retrieve");
+    assert.deepEqual(hashlessOutcome.reasons, ["content-mismatch"]);
+    const hashlessHeader = renderHandoffBundle({ ...bundle(), spans: hashlessOutcome.spans }, 4096, { retrieved: true, reasons: hashlessOutcome.reasons }).split("\n")[0];
+    assert.match(hashlessHeader ?? "", /re-retrieved in this worktree after sender spans could not be verified; sender spans withheld; labels preserved, never upgraded/);
+    assert.doesNotMatch(hashlessHeader ?? "", /revision mismatch/);
+    // True revision mismatch alone keeps the original wording.
+    const revisionOutcome = await verifyHandoffBundle(bundle(), {
+      identity: current.identity,
+      revision: { head: "head-1", dirtyFingerprint: "dirty-2", manifestRevision: 7 },
+    }, { retrieve });
+    assert.deepEqual(revisionOutcome.reasons, ["revision-mismatch"]);
+    const revisionHeader = renderHandoffBundle(bundle(), 4096, { retrieved: true, reasons: revisionOutcome.reasons }).split("\n")[0];
+    assert.equal(revisionHeader, "Handoff (re-retrieved in this worktree after revision mismatch; sender spans withheld; labels preserved, never upgraded)");
+    // Mixed: revision mismatch AND a hashless (unverifiable) sender span.
+    const mixedOutcome = await verifyHandoffBundle(bundle({ spans: [hashless] }), {
+      identity: current.identity,
+      revision: { head: "head-1", dirtyFingerprint: "dirty-2", manifestRevision: 7 },
+    }, { retrieve });
+    assert.equal(mixedOutcome.status, "re-retrieve");
+    assert.deepEqual(mixedOutcome.reasons, ["revision-mismatch", "content-mismatch"]);
+    const mixedHeader = renderHandoffBundle({ ...bundle(), spans: mixedOutcome.spans }, 4096, { retrieved: true, reasons: mixedOutcome.reasons }).split("\n")[0];
+    assert.match(mixedHeader ?? "", /revision mismatch and unverified sender spans/);
+    assert.match(mixedHeader ?? "", /sender spans withheld; labels preserved, never upgraded/);
+  });
+
   it("cross-worktree bundle is rejected outright: retriever is never consulted and no span is delivered", async () => {
     let retrieverCalls = 0;
     const outcome = await verifyHandoffBundle(bundle(), {

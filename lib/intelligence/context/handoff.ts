@@ -56,10 +56,15 @@ export interface HandoffCurrent {
 
 export type HandoffVerifyStatus = "accepted" | "partial" | "re-retrieve";
 
+/** Why spans were re-retrieved rather than reused; a re-retrieval can have both causes. */
+export type HandoffRereadReason = "revision-mismatch" | "content-mismatch";
+
 export interface HandoffVerifyOutcome {
   readonly status: HandoffVerifyStatus;
   readonly action: "reuse" | "re-retrieve";
   readonly reason?: "cross-worktree" | "revision-mismatch" | "content-mismatch";
+  /** Every re-retrieval cause that applies (revision mismatch, and/or unverified sender spans). */
+  readonly reasons?: readonly HandoffRereadReason[];
   /** Spans trusted for delivery. On re-retrieve these are the retriever's fresh spans, or none. */
   readonly spans: readonly HandoffSpan[];
   /** Spans whose re-verification failed; their labels are preserved for reporting. */
@@ -281,6 +286,9 @@ export async function verifyHandoffBundle(
       status: "re-retrieve",
       action: "re-retrieve",
       reason: "revision-mismatch",
+      reasons: bundle.spans.some((s) => s.contentHash === undefined)
+        ? ["revision-mismatch", "content-mismatch"]
+        : ["revision-mismatch"],
       spans: await freshSpans(bundle, current, options.retrieve),
       stale: bundle.spans,
       detail: "handoff bundle revision does not match this worktree (HEAD/dirty fingerprint); re-retrieve",
@@ -305,6 +313,7 @@ export async function verifyHandoffBundle(
         status: "re-retrieve",
         action: "re-retrieve",
         reason: "content-mismatch",
+        reasons: ["content-mismatch"],
         spans: await freshSpans(bundle, current, options.retrieve),
         stale: bundle.spans,
         detail: `${hashless.length} handoff span(s) lack a content hash and cannot be verified; re-retrieve`,
@@ -315,6 +324,7 @@ export async function verifyHandoffBundle(
       status: "partial",
       action: "reuse",
       reason: "content-mismatch",
+      reasons: ["content-mismatch"],
       spans: hashed,
       stale: hashless,
       detail: `${hashless.length} handoff span(s) lack a content hash and cannot be verified; withheld, ${hashed.length} revision-verified`,
@@ -355,6 +365,7 @@ export async function verifyHandoffBundle(
       status: "re-retrieve",
       action: "re-retrieve",
       reason: "content-mismatch",
+      reasons: ["content-mismatch"],
       spans: await freshSpans(bundle, current, options.retrieve),
       stale,
       detail: `${staleDetail}; re-retrieve`,
@@ -364,6 +375,7 @@ export async function verifyHandoffBundle(
     status: "partial",
     action: "reuse",
     reason: "content-mismatch",
+    reasons: ["content-mismatch"],
     spans: accepted,
     stale,
     detail: `${staleDetail}; ${accepted.length} re-verified`,
@@ -374,12 +386,19 @@ export async function verifyHandoffBundle(
 export function renderHandoffBundle(
   bundle: HandoffBundle,
   maxBytes = 4096,
-  options: { readonly retrieved?: boolean } = {},
+  options: { readonly retrieved?: boolean; readonly reasons?: readonly HandoffRereadReason[] } = {},
 ): string {
   const cap = Math.max(128, Math.floor(maxBytes) || 4096);
   const encoder = new TextEncoder();
-  const header = options.retrieved === true
-    ? "Handoff (re-retrieved in this worktree after revision mismatch; sender spans withheld; labels preserved, never upgraded)"
+  // Name only the re-retrieval cause(s) that actually occurred: a hashless/
+  // unverified span under a matching revision must not claim a revision change.
+  const reasons = options.reasons ?? (options.retrieved === true ? ["revision-mismatch"] : []);
+  const header = options.retrieved === true || reasons.length > 0
+    ? reasons.includes("revision-mismatch") && reasons.includes("content-mismatch")
+      ? "Handoff (re-retrieved in this worktree after revision mismatch and unverified sender spans; sender spans withheld; labels preserved, never upgraded)"
+      : reasons.includes("content-mismatch")
+        ? "Handoff (re-retrieved in this worktree after sender spans could not be verified; sender spans withheld; labels preserved, never upgraded)"
+        : "Handoff (re-retrieved in this worktree after revision mismatch; sender spans withheld; labels preserved, never upgraded)"
     : "Handoff (verified worktree+revision; labels preserved, never upgraded)";
   const lines = [header];
   let used = encoder.encode(header).length;

@@ -374,6 +374,48 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
     assert.equal(parseGitStatusPorcelainZ("?? new/x\u0000!! ignored.log\u0000").malformed, 0);
   });
 
+  it("parses a tracked file modified in both the index and worktree", () => {
+    assert.deepEqual(parseGitStatusPorcelainZ("MM tracked.ts\u0000"), {
+      malformed: 0,
+      entries: [{ path: "tracked.ts", indexCode: "M", worktreeCode: "M", untracked: false }],
+    });
+  });
+
+  it("parses other valid porcelain XY combos (staged/worktree/rename/untracked/unmerged) without regressing malformed rejection", () => {
+    const valid: Array<[string, string, string]> = [
+      ["M  staged.ts\u0000", "M", " "],
+      [" M worktree.ts\u0000", " ", "M"],
+      ["AM added.ts\u0000", "A", "M"],
+      ["MD deleted-after-stage.ts\u0000", "M", "D"],
+      ["D  staged-deleted.ts\u0000", "D", " "],
+      ["UU conflicted.ts\u0000", "U", "U"],
+      ["AA both-added.ts\u0000", "A", "A"],
+    ];
+    for (const [record, indexCode, worktreeCode] of valid) {
+      const parsed = parseGitStatusPorcelainZ(record);
+      assert.equal(parsed.malformed, 0, `valid record must parse: ${JSON.stringify(record)}`);
+      assert.equal(parsed.entries[0]?.indexCode, indexCode, record);
+      assert.equal(parsed.entries[0]?.worktreeCode, worktreeCode, record);
+      assert.equal(parsed.entries[0]?.untracked, false, record);
+    }
+    // Rename/copy keep their NUL-framed source path, including a worktree edit after staging the rename.
+    const rename = parseGitStatusPorcelainZ("RM new.ts\u0000old.ts\u0000");
+    assert.equal(rename.malformed, 0);
+    assert.deepEqual(rename.entries, [{ path: "new.ts", indexCode: "R", worktreeCode: "M", untracked: false, previousPath: "old.ts" }]);
+    const copy = parseGitStatusPorcelainZ("C  copied.ts\u0000source.ts\u0000");
+    assert.equal(copy.malformed, 0);
+    assert.equal(copy.entries[0]?.previousPath, "source.ts");
+    const untracked = parseGitStatusPorcelainZ("?? notes.txt\u0000");
+    assert.equal(untracked.malformed, 0);
+    assert.equal(untracked.entries[0]?.untracked, true);
+    // Invalid shapes stay malformed: R/C never in Y, ?/! only paired, invented codes rejected.
+    assert.equal(parseGitStatusPorcelainZ("MR x.ts\u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ("MC x.ts\u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ("M? x.ts\u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ("?M x.ts\u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ("ZZ x.ts\u0000").malformed, 1);
+  });
+
   it("detects a nested package lint script bound to its package directory (never the root)", () => {
     // Only packages/ui/package.json carries the lint script; the root has just a
     // lockfile (which alone never implies a runnable command).

@@ -1378,7 +1378,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         }
         if (outcome.spans.length > 0) {
           box.state.handoff = { status: "re-retrieved", spans: outcome.spans.length };
-          return renderHandoffBundle({ ...bundle, spans: outcome.spans }, 4096, { retrieved: true });
+          return renderHandoffBundle({ ...bundle, spans: outcome.spans }, 4096, { retrieved: true, reasons: outcome.reasons });
         }
         box.state.handoff = { status: "re-retrieve", spans: 0 };
         return undefined;

@@ -14,6 +14,7 @@ import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
 import type { CieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
 import type { CommandResult, CommandRunner } from "../../../contracts/ports.ts";
 import { createHandoffBundle } from "../../../lib/intelligence/context/handoff.ts";
+import { gitFingerprintDetailed } from "../../../lib/intelligence/context/project-wiring.ts";
 import { sha256Hex } from "../../../lib/storage/hash.ts";
 import { workspaceIdFor } from "../../../lib/workspace/identity.ts";
 import { fixture } from "../output/support.ts";
@@ -2686,6 +2687,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     await writeFile(join(cwd, "src/app.py"), "def kept(): pass\ndef receiver_v2(): pass\n", "utf8");
     const text = await emitPrompt(host, ctx);
     assert.match(text, /re-retrieved/i, `mismatch re-retrieves instead of reusing sender spans: ${text}`);
+    assert.match(text, /revision mismatch/, `a true revision mismatch keeps its wording: ${text}`);
     assert.match(text, /src\/app\.py/);
     assert.match(text, /textual-partial/, "labels preserved, never upgraded");
     assert.doesNotMatch(text, /verified worktree\+revision; labels preserved, never upgraded\)\n- src\/app\.py.*kept/);
@@ -2697,6 +2699,27 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     });
     const rejected = await emitPrompt(host, ctx);
     assert.ok(!rejected.includes("senderSym") && !/Handoff/.test(rejected), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+
+  test("hashless handoff re-retrieval does not claim a matching revision changed", async () => {
+    const runner = fakeRunner({ status: "" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "app.py"), "def kept(): pass\n");
+    const { fingerprint } = await gitFingerprintDetailed(runner, { workspaceRoot: cwd });
+    assert.ok(fingerprint);
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: fingerprint },
+      spans: [{ relativePath: "app.py", symbol: "kept", startLine: 1, endLine: 1, language: "python", tier: "textual-partial" }],
+    });
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /Handoff \(re-retrieved/);
+    assert.match(text, /app\.py:1-1 kept \(python, textual-partial\)/);
+    assert.doesNotMatch(text, /revision mismatch/);
+    assert.match(text, /could not be verified/, `hashless re-retrieval names its real reason: ${text}`);
   });
 
   test("handoffContext built-in reread: dirty Python edit deleting oldGo withholds the stale verified span", async () => {
