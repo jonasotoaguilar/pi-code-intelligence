@@ -455,12 +455,91 @@ function allowedPersistedEvidenceTiers(grammar: string): readonly (string | unde
   return [undefined];
 }
 
-function isFactArrayWithRanges(value: unknown): boolean {
-  return Array.isArray(value) && value.every((item) =>
-    typeof item === "object" && item !== null &&
-    typeof (item as { range?: unknown }).range === "object" && (item as { range?: unknown }).range !== null &&
-    typeof ((item as { range: { startUtf16?: unknown } }).range.startUtf16) === "number" &&
-    typeof ((item as { range: { endUtf16?: unknown } }).range.endUtf16) === "number");
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeInt(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Full range shape: every field present, integral, and consistently ordered. */
+function isValidRange(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { startLine, endLine, startColumnUtf16, endColumnUtf16, startUtf16, endUtf16, startByte, endByte } = value;
+  if (![startLine, endLine, startColumnUtf16, endColumnUtf16, startUtf16, endUtf16, startByte, endByte].every(isNonNegativeInt)) return false;
+  if ((startLine as number) < 1) return false;
+  if ((endLine as number) < (startLine as number)) return false;
+  if ((endUtf16 as number) < (startUtf16 as number) || (endByte as number) < (startByte as number)) return false;
+  if (endLine === startLine && (endColumnUtf16 as number) < (startColumnUtf16 as number)) return false;
+  return true;
+}
+
+const DECLARATION_KINDS: ReadonlySet<string> = new Set([
+  "function", "method", "constructor", "class", "struct", "interface", "enum", "trait",
+  "type-alias", "module", "namespace", "const", "variable", "field", "property", "record", "union",
+]);
+const STATEMENT_KINDS: ReadonlySet<string> = new Set(["import", "export", "include", "require", "use", "package", "source"]);
+const CALL_KINDS: ReadonlySet<string> = new Set(["call", "new", "command", "macro"]);
+const TARGET_KINDS: ReadonlySet<string> = new Set(["module", "package", "file", "namespace", "unknown"]);
+const BINDING_KINDS: ReadonlySet<string> = new Set(["named", "default", "namespace"]);
+
+function isStringOrNull(value: unknown): boolean {
+  return typeof value === "string" || value === null;
+}
+
+function isStringArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+function isValidDeclaration(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  // `name` must be present: a non-empty string, or explicit null only when no
+  // identifier is syntactically present. A missing/empty name is malformed.
+  if (!("name" in value) || !(value["name"] === null || (typeof value["name"] === "string" && value["name"] !== ""))) return false;
+  if (typeof value["kind"] !== "string" || !DECLARATION_KINDS.has(value["kind"])) return false;
+  if (typeof value["exported"] !== "boolean") return false;
+  if (!isStringOrNull(value["visibility"]) || !isStringOrNull(value["enclosingName"])) return false;
+  if (typeof value["signature"] !== "string" || typeof value["text"] !== "string") return false;
+  return isValidRange(value["range"]);
+}
+
+function isValidBinding(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value["kind"] !== "string" || !BINDING_KINDS.has(value["kind"])) return false;
+  if (!isStringOrNull(value["sourceName"]) || !isStringOrNull(value["localName"]) || !isStringOrNull(value["exportedName"])) return false;
+  if (typeof value["isTypeOnly"] !== "boolean" || typeof value["text"] !== "string") return false;
+  return isValidRange(value["range"]);
+}
+
+function isValidStatement(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value["kind"] !== "string" || !STATEMENT_KINDS.has(value["kind"])) return false;
+  if (typeof value["text"] !== "string") return false;
+  if (!isStringOrNull(value["specifier"])) return false;
+  if (!Array.isArray(value["bindings"]) || !value["bindings"].every(isValidBinding)) return false;
+  if (!isStringArray(value["declaredNames"])) return false;
+  if (typeof value["isNamespace"] !== "boolean" || typeof value["isSideEffect"] !== "boolean" || typeof value["partial"] !== "boolean") return false;
+  if (typeof value["targetKind"] !== "string" || !TARGET_KINDS.has(value["targetKind"])) return false;
+  return isValidRange(value["range"]);
+}
+
+function isValidCall(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value["kind"] !== "string" || !CALL_KINDS.has(value["kind"])) return false;
+  if (typeof value["calleeText"] !== "string" || value["calleeText"] === "") return false;
+  if (!isStringOrNull(value["calleeBaseName"]) || !isStringOrNull(value["calleePropertyName"])) return false;
+  if (typeof value["text"] !== "string") return false;
+  if (!isStringOrNull(value["enclosingName"])) return false;
+  return isValidRange(value["range"]);
+}
+
+function isValidTopLevelKey(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value["name"] !== "string" || value["name"] === "") return false;
+  if (typeof value["text"] !== "string") return false;
+  if (typeof value["valueKind"] !== "string" || value["valueKind"] === "") return false;
+  return isValidRange(value["range"]);
 }
 
 /**
@@ -482,12 +561,16 @@ export function validateMultilangFactsPayload(payload: unknown, grammar: string)
   if (!allowedPersistedEvidenceTiers(grammar).includes(rec["evidenceTier"] as string | undefined)) return null;
   if (!Array.isArray(rec["errors"]) || typeof rec["truncated"] !== "boolean") return null;
   if (!rec["errors"].every((e) => typeof e === "object" && e !== null && typeof (e as { message?: unknown }).message === "string")) return null;
-  if (!isFactArrayWithRanges(rec["statements"]) || !isFactArrayWithRanges(rec["declarations"]) ||
-      !isFactArrayWithRanges(rec["calls"]) || !isFactArrayWithRanges(rec["topLevelKeys"])) return null;
+  if (!Array.isArray(rec["statements"]) || !rec["statements"].every(isValidStatement)) return null;
+  if (!Array.isArray(rec["declarations"]) || !rec["declarations"].every(isValidDeclaration)) return null;
+  if (!Array.isArray(rec["calls"]) || !rec["calls"].every(isValidCall)) return null;
+  if (!Array.isArray(rec["topLevelKeys"]) || !rec["topLevelKeys"].every(isValidTopLevelKey)) return null;
+  if (!isStringArray(rec["limitReasons"])) return null;
+  if (!rec["errors"].every((e) => e === null || typeof e !== "object" || !("range" in (e as Record<string, unknown>)) || isValidRange((e as Record<string, unknown>)["range"])) ) return null;
   const source = rec["source"] as Record<string, unknown> | null;
   if (typeof source !== "object" || source === null ||
-      typeof source["byteLength"] !== "number" || typeof source["utf16Length"] !== "number" ||
-      typeof source["lineCount"] !== "number") return null;
+      !isNonNegativeInt(source["byteLength"]) || !isNonNegativeInt(source["utf16Length"]) ||
+      !isNonNegativeInt(source["lineCount"])) return null;
   return payload as MultilangSyntaxFileFacts;
 }
 

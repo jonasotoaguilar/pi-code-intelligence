@@ -811,7 +811,12 @@ describe("CieIndexManager: T4 concurrent managers over one store", () => {
       assert.equal(refreshed2.snapshot.files.get("src/a.ts"), A_V2);
       assert.equal(backend2.parses, parsesBefore, "new blob facts were stored by m1 and are reused, not reparsed");
       assert.equal((await m2.getWorkspaceSnapshot(ws2same)).status, "fresh");
-      assert.ok(backend.parses >= 2);
+      // Cold parses are race-dependent under concurrency: whichever manager
+      // stores a blob first wins and the other reuses it, so only the
+      // combined cold-parse count across both backends is deterministic
+      // (each distinct blob parsed at least once). Data assertions above
+      // stay exact.
+      assert.ok(backend.parses + backend2.parses >= 2, `combined cold parses: ${backend.parses}+${backend2.parses}`);
     } finally {
       await m1.close().catch(() => undefined);
       await m2.close().catch(() => undefined);

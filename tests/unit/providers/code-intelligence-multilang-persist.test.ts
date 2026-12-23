@@ -338,6 +338,106 @@ describe("slice 4: multilang fact persistence across sessions (polyglot)", () =>
     }
   });
 
+  test("stored fact with a range-only declaration is named unusable, reparsed and overwritten (never backend-failure)", async () => {
+    const tree = makeTempTree();
+    const storeTree = makeTempTree();
+    const storePath = join(storeTree.root, "cie.db");
+    try {
+      tree.write("greet.py", PY);
+      tree.write("package.json", JSON.stringify({ name: "malformed-decl" }));
+      const range = {
+        startLine: 1, endLine: 1, startColumnUtf16: 0, endColumnUtf16: 1,
+        startUtf16: 0, endUtf16: 1, startByte: 0, endByte: 1,
+      };
+      const seed = openManifestStore({ path: storePath });
+      assert.equal(seed.status, "opened");
+      if (seed.status !== "opened") return;
+      assert.equal(seed.store.putFact({
+        contentHash: sha256Hex(PY),
+        parser: CIE_MULTILANG_FACTS_PARSER,
+        parserVersion: CIE_MULTILANG_FACTS_PARSER_VERSION,
+        kind: multilangFactsKind("python"),
+        payload: {
+          path: "greet.py", grammar: "python", language: "python", parseStatus: "ok",
+          provenance: "verified-syntax", confidence: "verified-syntax",
+          errors: [], truncated: false, limitReasons: [],
+          source: { byteLength: Buffer.byteLength(PY), utf16Length: PY.length, lineCount: 2 },
+          statements: [], declarations: [{ range }], calls: [], topLevelKeys: [],
+        },
+      }).status, "stored");
+      seed.store.close();
+
+      const cold = await countingMultilangBackend();
+      const manager1 = createCieIndexManager({ storePath });
+      const provider1 = createCodeIntelligenceProvider({ indexManager: manager1, loadMultilangBackend: cold.loadBackend });
+      try {
+        const found = await provider1.search(contextFor(tree.root), { term: "greet_py" });
+        assert.notEqual(found.status, "failed", JSON.stringify(found.status));
+        assert.ok(itemsOf(found).some((i) => i["name"] === "greet_py"), "reparse recovers the symbol despite the bad row");
+        assert.ok(limitsOf(found).some((l) => l.includes("multilang-fact-unusable:greet.py")), JSON.stringify(limitsOf(found)));
+        assert.ok(cold.stats().parses >= 1, "bad row is reparsed, not served");
+      } finally {
+        await provider1.close();
+        await manager1.close();
+      }
+      const warm = await countingMultilangBackend();
+      const manager2 = createCieIndexManager({ storePath });
+      const provider2 = createCodeIntelligenceProvider({ indexManager: manager2, loadMultilangBackend: warm.loadBackend });
+      try {
+        const found = await provider2.search(contextFor(tree.root), { term: "greet_py" });
+        assert.equal(found.status, "ok", "overwritten fact serves cleanly on warm build");
+        assert.deepEqual(warm.stats(), { loaderCalls: 0, parses: 0 });
+      } finally {
+        await provider2.close();
+        await manager2.close();
+      }
+    } finally {
+      tree.cleanup();
+      storeTree.cleanup();
+    }
+  });
+
+  test("per-language cold/warm evidence: verified-syntax, delegated-ast and textual-partial tiers parse once, reuse warm", async () => {
+    const cases = [
+      { file: "greet.py", content: PY, term: "greet_py", kind: "multilang:python:verified-syntax" },
+      { file: "Comp.vue", content: VUE, term: "greetVue", kind: "multilang:vue:delegated-ast" },
+      { file: "data.xml", content: XML, term: "greetXml", kind: "multilang:xml:textual-partial" },
+    ];
+    for (const c of cases) {
+      const tree = makeTempTree();
+      const storeTree = makeTempTree();
+      const storePath = join(storeTree.root, "cie.db");
+      try {
+        tree.write(c.file, c.content);
+        tree.write("package.json", JSON.stringify({ name: "tier-evidence" }));
+        const cold = await countingMultilangBackend();
+        const m1 = createCieIndexManager({ storePath });
+        const p1 = createCodeIntelligenceProvider({ indexManager: m1, loadMultilangBackend: cold.loadBackend });
+        try {
+          const found = await p1.search(contextFor(tree.root), { term: c.term });
+          assert.equal(found.status, "ok", `${c.file} cold: ${JSON.stringify(found.status)}`);
+          assert.ok(itemsOf(found).some((i) => i["name"] === c.term), `${c.file} cold finds ${c.term}`);
+        } finally { await p1.close(); await m1.close(); }
+        const opened = openManifestStore({ path: storePath });
+        assert.equal(opened.status, "opened");
+        if (opened.status !== "opened") return;
+        assert.equal(opened.store.getFact({ contentHash: sha256Hex(c.content), parser: CIE_MULTILANG_FACTS_PARSER, parserVersion: CIE_MULTILANG_FACTS_PARSER_VERSION, kind: c.kind }).status, "found", `${c.file} stored under ${c.kind}`);
+        opened.store.close();
+        const warm = await countingMultilangBackend();
+        const m2 = createCieIndexManager({ storePath });
+        const p2 = createCodeIntelligenceProvider({ indexManager: m2, loadMultilangBackend: warm.loadBackend });
+        try {
+          const found = await p2.search(contextFor(tree.root), { term: c.term });
+          assert.equal(found.status, "ok", `${c.file} warm`);
+          assert.deepEqual(warm.stats(), { loaderCalls: 0, parses: 0 }, `${c.file} warm reuses stored facts without backend load/parse`);
+        } finally { await p2.close(); await m2.close(); }
+      } finally {
+        tree.cleanup();
+        storeTree.cleanup();
+      }
+    }
+  });
+
   test("oversized fact payloads are honestly not cached (named limit, reparse next build, never a crash)", async () => {
     const tree = makeTempTree();
     const storeTree = makeTempTree();

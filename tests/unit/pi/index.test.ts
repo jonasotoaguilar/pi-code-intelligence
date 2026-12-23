@@ -12,6 +12,10 @@ import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
 import type { CieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
+import type { CommandResult, CommandRunner } from "../../../contracts/ports.ts";
+import { createHandoffBundle } from "../../../lib/intelligence/context/handoff.ts";
+import { sha256Hex } from "../../../lib/storage/hash.ts";
+import { workspaceIdFor } from "../../../lib/workspace/identity.ts";
 import { fixture } from "../output/support.ts";
 import { contextFor } from "../workspace/support.ts";
 import { createFakeHost, emit } from "./support.ts";
@@ -2413,6 +2417,129 @@ async function emitCommand(host: Harness["host"], ctx: Record<string, unknown>):
   assert.ok(handler, "doctor command was not registered");
   await handler("doctor", ctx as never);
 }
+
+describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", () => {
+  interface FakeRunner extends CommandRunner { calls: Array<{ command: string; args: readonly string[] }>; }
+  function fakeRunner(opts: { status?: string; lintStdout?: string; lintStderr?: string } = {}): FakeRunner {
+    const calls: FakeRunner["calls"] = [];
+    return {
+      calls,
+      async run(command, request) {
+        calls.push({ command, args: request.args });
+        const base: CommandResult = { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false, cancelled: false, truncated: false };
+        if (command === "git" && request.args.includes("rev-parse")) return { ...base, stdout: "head-fixed\n" };
+        if (command === "git" && request.args.includes("status")) return { ...base, stdout: opts.status ?? "" };
+        if (command === "git" && request.args.includes("diff") && request.args.includes("--name-status")) return { ...base, stdout: "M\u0000src/app.py\u0000" };
+        if (command === "git" && request.args.includes("diff")) return { ...base, stdout: "" };
+        if (command === "git") return { ...base, exitCode: 1, stderr: "unexpected git call" };
+        return { ...base, exitCode: 1, stdout: opts.lintStdout ?? "", stderr: opts.lintStderr ?? "" };
+      },
+    } as FakeRunner;
+  }
+  async function emitPrompt(host: Harness["host"], ctx: Record<string, unknown>): Promise<string> {
+    const event = promptEvent();
+    await emit(host, "before_agent_start", event, ctx);
+    return (event.systemPromptOptions as { sections: Record<string, string> }).sections[PROMPT_SECTION_ID] ?? "";
+  }
+  async function start(host: Harness["host"], ctx: Record<string, unknown>): Promise<void> {
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+  }
+
+  test("projectContext: second dirty AGENTS.md edit delivers fresh rules; ecosystem + textual diff are labelled in production", async () => {
+    const runner = fakeRunner({ status: " M AGENTS.md\u0000 M src/app.py\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "AGENTS.md"), "rule v1\n", "utf8");
+    await writeFile(join(cwd, "src/app.py"), "print(1)\n", "utf8");
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const first = await emitPrompt(host, ctx);
+    assert.match(first, /rule v1/);
+    assert.match(first, /js-ts|npm/, `ecosystem discovery delivered: ${first}`);
+    assert.match(first, /src\/app\.py/, `changed file labelled: ${first}`);
+    assert.match(first, /textual-fallback|textual/, `honest textual diff label: ${first}`);
+    await writeFile(join(cwd, "AGENTS.md"), "rule v2 fresh\n", "utf8");
+    const second = await emitPrompt(host, ctx);
+    assert.match(second, /rule v2 fresh/, `second dirty edit must not serve stale cached rules: ${second}`);
+    assert.doesNotMatch(second, /rule v1/);
+  });
+
+  test("staticAnalysis: detected lint command runs in production through the injected runner (banner stdout + diagnostic stderr)", async () => {
+    const runner = fakeRunner({
+      status: "",
+      lintStdout: "$ npm run lint\nprogress...\n",
+      lintStderr: "src/a.ts(1,1): error TS1000: broken\n",
+    });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.ok(runner.calls.some((c) => c.command === "npm" && c.args.includes("lint")), JSON.stringify(runner.calls));
+    assert.match(text, /Static analysis/);
+    assert.match(text, /TS1000/);
+  });
+
+  test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
+    const secretClient = {
+      context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],
+      search: async () => [],
+      save: async () => ({ id: "w" }),
+      update: async () => ({ id: "w" }),
+      capabilities: () => ({ available: true, writesEnabled: false }),
+    };
+    const h1 = await harness(false, { memoryClient: secretClient as never });
+    await configure(h1.agentDir, { features: { memoryContext: true }, prompts: { enabled: false } });
+    await start(h1.host, h1.ctx);
+    const text1 = await emitPrompt(h1.host, h1.ctx);
+    assert.match(text1, /advisory/i);
+    assert.ok(!text1.includes("supersecretvalue"), text1);
+
+    const blankClient = {
+      ...secretClient,
+      context: async () => [{ id: "1", title: "Note", content: "  \n\t ", project: "demo" }],
+    };
+    const h2 = await harness(false, { memoryClient: blankClient as never });
+    await configure(h2.agentDir, { features: { memoryContext: true }, prompts: { enabled: false } });
+    await start(h2.host, h2.ctx);
+    const text2 = await emitPrompt(h2.host, h2.ctx);
+    assert.ok(!/advisory/i.test(text2), `whitespace-only memory must be omitted: ${text2}`);
+    assert.equal(h2.diagnostics.at(-1)?.memory?.status, "omitted");
+  });
+
+  test("handoffContext: dirty mismatch re-retrieves fresh spans (sender spans withheld); cross-worktree rejected", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "src/app.py"), "def sender_v1(): pass\n", "utf8");
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", contentHash: sha256Hex(new TextEncoder().encode("def sender_v1(): pass\n")), symbol: "senderSym" }],
+    });
+    await start(host, ctx);
+    // Receiver worktree has since moved on: revision mismatch must re-retrieve.
+    await writeFile(join(cwd, "src/app.py"), "def receiver_v2(): pass\n", "utf8");
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /re-retrieved/i, `mismatch re-retrieves instead of reusing sender spans: ${text}`);
+    assert.match(text, /src\/app\.py/);
+    assert.match(text, /textual-partial/, "labels preserved, never upgraded");
+    assert.doesNotMatch(text, /verified worktree\+revision; labels preserved, never upgraded\)\n- src\/app\.py.*senderSym/);
+    // Cross-worktree bundle: rejected outright, nothing delivered.
+    bundle = createHandoffBundle({
+      identity: { id: "some-other-worktree" },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", symbol: "senderSym" }],
+    });
+    const rejected = await emitPrompt(host, ctx);
+    assert.ok(!rejected.includes("senderSym") && !/Handoff/.test(rejected), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+});
 
 async function exists(path: string): Promise<boolean> {
   try {

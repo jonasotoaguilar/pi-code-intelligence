@@ -165,7 +165,7 @@ export async function produceFromConfiguredCommand(input: {
   readonly argv: readonly string[];
   readonly cwd: string;
   readonly runner: CommandRunner;
-  readonly format: StaticAnalysisFormat;
+  readonly format: StaticAnalysisFormat | "auto";
   readonly kind?: "static" | "executed-test";
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
@@ -177,7 +177,7 @@ export async function produceFromConfiguredCommand(input: {
   const unavailable = (reason: string): StaticProducerResult => ({
     status: "unavailable",
     mode: input.kind ?? (input.format === "test-failures" ? "executed-test" : "static"),
-    format: input.format,
+    format: input.format === "auto" ? "unknown" : input.format,
     recognized: false,
     diagnostics: emptyResult(input.tool ?? input.format, "unavailable", [reason]),
     provenance: `configured-command:${input.argv.join(" ")}`,
@@ -211,9 +211,36 @@ export async function produceFromConfiguredCommand(input: {
   if (result.timedOut) return unavailable(`configured-command:timeout:${timeoutMs}ms`);
   if (result.cancelled) return unavailable("configured-command:cancelled");
   if (result.spawnErrorCode !== undefined) return unavailable(`configured-command:spawn:${result.spawnErrorCode}`);
-  const text = result.stdout.trim() !== "" ? result.stdout : result.stderr;
-  const produced = produceFromCaptured({
-    text,
+  // Combined-stream sniffing: producers split progress banners (stdout) from
+  // real diagnostics (stderr) and vice versa. Try combined, stdout-only and
+  // stderr-only captures and keep the best by (diagnostics, recognized,
+  // status) — a banner alone must never force `unknown` over a real
+  // diagnostic, and wholly unrecognized output stays `unknown`, never clean.
+  const combined = [result.stdout, result.stderr].filter((t) => t.trim() !== "").join("\n");
+  const candidates = [...new Set([combined, result.stdout, result.stderr].filter((t) => t.trim() !== ""))];
+  const statusRank = (s: StaticProducerResult["status"]): number => (s === "complete" ? 0 : s === "partial" ? 1 : 2);
+  let produced: StaticProducerResult | undefined;
+  for (const text of candidates) {
+    const candidate = produceFromCaptured({
+      text,
+      format: input.format,
+      ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
+      ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
+      ...(input.tool === undefined ? {} : { tool: input.tool }),
+      ...(input.maxDiagnostics === undefined ? {} : { maxDiagnostics: input.maxDiagnostics }),
+    });
+    if (
+      produced === undefined ||
+      candidate.diagnostics.diagnostics.length > produced.diagnostics.diagnostics.length ||
+      (candidate.diagnostics.diagnostics.length === produced.diagnostics.diagnostics.length &&
+        ((candidate.recognized && !produced.recognized) ||
+          (candidate.recognized === produced.recognized && statusRank(candidate.status) < statusRank(produced.status))))
+    ) {
+      produced = candidate;
+    }
+  }
+  produced ??= produceFromCaptured({
+    text: "",
     format: input.format,
     ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
     ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),

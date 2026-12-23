@@ -13,6 +13,9 @@
  * LLM surface.
  */
 
+import { lstat, readFile, readlink } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
+
 import type { CommandRunner } from "../../../contracts/ports.ts";
 import { sha256Hex } from "../../storage/hash.ts";
 import type {
@@ -332,6 +335,15 @@ export function createProjectContextCache(maxEntries = 32): ProjectContextCache 
   return cache;
 }
 
+/** Workspace identity extracted from a request context, so distinct roots never share cache entries. */
+function workspaceKeyOf(ctx: unknown): string {
+  if (ctx === null || typeof ctx !== "object") return "workspace:unknown";
+  const record = ctx as Record<string, unknown>;
+  const workspace = record["workspace"] as Record<string, unknown> | undefined;
+  const root = workspace?.["root"] ?? record["workspaceRoot"] ?? workspace?.["id"] ?? record["cwd"];
+  return typeof root === "string" && root !== "" ? `workspace:${root}` : "workspace:unknown";
+}
+
 function stableKeyOf(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   if (Array.isArray(value)) return `[${value.map(stableKeyOf).join(",")}]`;
@@ -370,7 +382,7 @@ export function withProjectContextCache(
       if (fingerprint === undefined || fingerprint === "" || fingerprint === "unknown") {
         return call();
       }
-      const key = `${operation}:${keyOf(fingerprintArgs)}`;
+      const key = `${workspaceKeyOf(ctx)}\u0000${operation}:${keyOf(fingerprintArgs)}`;
       const hit = cache.get(key, fingerprint) as ProjectContextOutcome<T> | undefined;
       if (hit !== undefined) return hit;
       const outcome = await call();
@@ -433,19 +445,33 @@ export function parseGitStatusPorcelainZ(text: string): { readonly entries: read
 
 const FINGERPRINT_TIMEOUT_MS = 5_000;
 const FINGERPRINT_MAX_BYTES = 1_048_576;
+/** Bounded dirty-content hashing for the fingerprint: exceeding any cap makes the fingerprint incomplete (uncacheable), never approximate. */
+const FINGERPRINT_MAX_DIRTY_FILES = 256;
+const FINGERPRINT_MAX_FILE_BYTES = 262_144;
+const FINGERPRINT_MAX_TOTAL_BYTES = 4_194_304;
+
+export interface GitFingerprintDetailed {
+  readonly fingerprint?: string;
+  /** Named limits explaining an incomplete fingerprint; empty when complete. */
+  readonly limits: readonly string[];
+}
 
 /**
- * Fingerprint of HEAD + working-tree status through the injected runner:
- * fixed argv (no shell), explicit cwd, bounded time/output, optional-locks off.
- * Any failure (not a repo, runner down, timeout) yields `undefined` — the caller
- * then treats the context as uncacheable rather than guessing a fingerprint.
+ * Fingerprint of HEAD + porcelain status + a hash of the actual working-tree
+ * content of every dirty/untracked file (bounded caps), through the injected
+ * runner: fixed argv (no shell), explicit cwd, bounded time/output,
+ * optional-locks off. The workspace root itself is part of the fingerprint, so
+ * distinct roots never share one. Any failure or cap/truncation yields no
+ * fingerprint plus a named limit — the caller then treats the context as
+ * uncacheable rather than guessing a complete-looking fingerprint.
  */
-export async function gitFingerprint(
+export async function gitFingerprintDetailed(
   runner: CommandRunner,
   input: { readonly workspaceRoot: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
-): Promise<string | undefined> {
+): Promise<GitFingerprintDetailed> {
   const timeoutMs = Math.max(1, Math.min(60_000, Math.floor(input.timeoutMs ?? FINGERPRINT_TIMEOUT_MS) || FINGERPRINT_TIMEOUT_MS));
   const env = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1" };
+  const incomplete = (limits: readonly string[]): GitFingerprintDetailed => ({ limits: [...limits] });
   try {
     const head = await runner.run("git", {
       args: ["rev-parse", "HEAD"],
@@ -455,7 +481,8 @@ export async function gitFingerprint(
       env,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if (head.timedOut || head.cancelled || head.spawnErrorCode !== undefined || head.exitCode !== 0) return undefined;
+    if (head.timedOut || head.cancelled || head.spawnErrorCode !== undefined || head.exitCode !== 0) return incomplete(["git-fingerprint-unavailable:rev-parse"]);
+    if (head.truncated) return incomplete(["truncated:git-rev-parse-max-output-bytes"]);
     const status = await runner.run("git", {
       args: ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
       cwd: input.workspaceRoot,
@@ -464,15 +491,71 @@ export async function gitFingerprint(
       env,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if (status.timedOut || status.cancelled || status.spawnErrorCode !== undefined || status.exitCode !== 0) return undefined;
-    return projectFingerprint({
-      head: head.stdout.trim() || "unknown",
-      indexFingerprint: sha256Hex(new TextEncoder().encode(status.stdout)),
-      workspaceFingerprint: sha256Hex(new TextEncoder().encode(status.stdout)),
-    });
+    if (status.timedOut || status.cancelled || status.spawnErrorCode !== undefined || status.exitCode !== 0) return incomplete(["git-fingerprint-unavailable:status"]);
+    if (status.truncated) return incomplete(["truncated:git-status-max-output-bytes"]);
+    const parsed = parseGitStatusPorcelainZ(status.stdout);
+    if (parsed.malformed > 0) return incomplete([`malformed-records:${parsed.malformed}`]);
+    if (parsed.entries.length > FINGERPRINT_MAX_DIRTY_FILES) {
+      return incomplete([`dirty-fingerprint-max-files:${FINGERPRINT_MAX_DIRTY_FILES}`]);
+    }
+    const root = resolve(input.workspaceRoot);
+    const encoder = new TextEncoder();
+    const lines: string[] = [];
+    let totalBytes = 0;
+    const sorted = [...parsed.entries].sort((a, b) => compareString(a.path, b.path));
+    for (const entry of sorted) {
+      if (entry.path === "" || isAbsolute(entry.path) || entry.path.split("/").includes("..")) {
+        return incomplete([`dirty-fingerprint-unsafe-path:${entry.path}`]);
+      }
+      const target = resolve(root, entry.path);
+      const rel = relative(root, target);
+      if (rel.startsWith("..") || isAbsolute(rel)) return incomplete([`dirty-fingerprint-unsafe-path:${entry.path}`]);
+      let descriptor: string;
+      try {
+        const info = await lstat(target);
+        if (info.isSymbolicLink()) {
+          descriptor = `symlink:${await readlink(target)}`;
+        } else if (!info.isFile()) {
+          descriptor = info.isDirectory() ? "directory" : "other";
+        } else if (info.size > FINGERPRINT_MAX_FILE_BYTES) {
+          return incomplete([`dirty-fingerprint-max-file-bytes:${FINGERPRINT_MAX_FILE_BYTES}:${entry.path}`]);
+        } else {
+          const bytes = await readFile(target);
+          if (bytes.byteLength > FINGERPRINT_MAX_FILE_BYTES) {
+            return incomplete([`dirty-fingerprint-max-file-bytes:${FINGERPRINT_MAX_FILE_BYTES}:${entry.path}`]);
+          }
+          totalBytes += bytes.byteLength;
+          if (totalBytes > FINGERPRINT_MAX_TOTAL_BYTES) {
+            return incomplete([`dirty-fingerprint-max-total-bytes:${FINGERPRINT_MAX_TOTAL_BYTES}`]);
+          }
+          descriptor = `sha256:${sha256Hex(bytes)}:${bytes.byteLength}`;
+        }
+      } catch {
+        descriptor = "missing";
+      }
+      lines.push(`${entry.indexCode}${entry.worktreeCode} ${entry.path}\u0000${entry.previousPath ?? ""}\u0000${descriptor}`);
+    }
+    const statusHash = sha256Hex(encoder.encode(status.stdout));
+    const contentHash = sha256Hex(encoder.encode(lines.join("\u0000")));
+    return {
+      fingerprint: projectFingerprint({
+        head: head.stdout.trim() || "unknown",
+        indexFingerprint: statusHash,
+        workspaceFingerprint: sha256Hex(encoder.encode(`${root}\u0000${statusHash}\u0000${contentHash}`)),
+      }),
+      limits: [],
+    };
   } catch {
-    return undefined;
+    return incomplete(["git-fingerprint-unavailable"]);
   }
+}
+
+/** Complete-only fingerprint (see {@link gitFingerprintDetailed}); incomplete probes yield `undefined`. */
+export async function gitFingerprint(
+  runner: CommandRunner,
+  input: { readonly workspaceRoot: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
+): Promise<string | undefined> {
+  return (await gitFingerprintDetailed(runner, input)).fingerprint;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -633,4 +716,59 @@ export function changedSymbolDiff(
     };
   });
   return { files, limits };
+}
+
+/**
+ * Bounded rendering of ecosystem discovery + changed-file diff labels for
+ * delivery (prompt stable prefix). Detected commands are printed only when
+ * detected (unknown stays unknown with its reason); changed files carry their
+ * exact mode/tier label — semantic symbol names appear only for semantic
+ * files, textual-fallback files claim no symbol identity.
+ */
+export function renderEcosystemAndChangedFiles(
+  discovery: EcosystemDiscovery,
+  diff: { readonly files: readonly ChangedSymbolDiff[]; readonly limits: readonly string[] },
+  options: { readonly maxBytes?: number; readonly maxFiles?: number } = {},
+): string {
+  const maxBytes = Math.max(256, Math.min(8192, Math.floor(options.maxBytes ?? 2048) || 2048));
+  const maxFiles = Math.max(1, Math.min(50, Math.floor(options.maxFiles ?? 20) || 20));
+  const encoder = new TextEncoder();
+  const lines: string[] = [];
+  if (discovery.status === "detected") {
+    const parts = discovery.ecosystems.map(
+      (e) => `${e.id} (${e.languages.join(", ") || "language-neutral"}; manifests: ${e.manifests.join(", ")})`,
+    );
+    lines.push(`Project ecosystem: detected ${parts.join("; ")}`);
+    for (const kind of ["build", "test", "lint"] as const) {
+      const cmd = detectedCommand(discovery, kind);
+      lines.push(
+        cmd.status === "detected"
+          ? `Detected ${kind} command (${cmd.ecosystem}, via ${cmd.provenance}): ${cmd.command}`
+          : `Detected ${kind} command: unknown${cmd.reason === undefined ? "" : ` — ${cmd.reason}`}`,
+      );
+    }
+  } else {
+    lines.push("Project ecosystem: unknown — no known manifest detected; no build/test/lint command assumed.");
+  }
+  const files = diff.files.slice(0, maxFiles);
+  if (diff.files.length > files.length) {
+    lines.push(`Changed files: ${diff.files.length} changed, first ${files.length} shown (limit: max-files:${maxFiles})`);
+  } else {
+    lines.push(`Changed files: ${diff.files.length} changed`);
+  }
+  for (const file of files) {
+    const symbols = file.mode === "semantic"
+      ? [
+          ...(file.addedDeclarations.length > 0 ? [`added: ${file.addedDeclarations.slice(0, 8).join(", ")}`] : []),
+          ...(file.removedDeclarations.length > 0 ? [`removed: ${file.removedDeclarations.slice(0, 8).join(", ")}`] : []),
+        ].join("; ")
+      : "";
+    lines.push(`- ${file.path} (${file.language}, ${file.languageTier}, ${file.mode}${symbols === "" ? "" : `; ${symbols}`})`);
+  }
+  if (diff.limits.length > 0) lines.push(`Change-diff limits: ${diff.limits.slice(0, 3).join("; ")}`);
+  let text = lines.join("\n");
+  if (encoder.encode(text).length > maxBytes) {
+    text = `${text.slice(0, maxBytes - 24)}\n…[truncated]`;
+  }
+  return text;
 }

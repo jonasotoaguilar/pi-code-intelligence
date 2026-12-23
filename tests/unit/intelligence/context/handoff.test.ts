@@ -93,17 +93,34 @@ describe("handoff bundle (slice 7)", () => {
     assert.equal(outcome.spans[0]?.tier, "textual-partial");
   });
 
-  it("cross-worktree bundle is rejected: no span leaks, re-retrieve supplies fresh ones", async () => {
+  it("cross-worktree bundle is rejected outright: retriever is never consulted and no span is delivered", async () => {
+    let retrieverCalls = 0;
     const outcome = await verifyHandoffBundle(bundle(), {
       identity: { id: "ws-other", root: "/other" },
       revision: { dirtyFingerprint: "dirty-9" },
     }, {
-      retrieve: async (refs) => refs.map((r) => ({ relativePath: r.relativePath, language: "go", tier: "textual-partial" as const })),
+      retrieve: async (refs) => { retrieverCalls += 1; return refs.map((r) => ({ relativePath: r.relativePath, language: "go", tier: "textual-partial" as const })); },
     });
     assert.equal(outcome.status, "re-retrieve");
+    assert.equal(outcome.action, "re-retrieve");
     assert.equal(outcome.reason, "cross-worktree");
-    // Fresh spans come from the retriever only; the bundle's content hash never rides along.
-    assert.ok(outcome.spans.every((s) => s.contentHash === undefined));
+    assert.equal(retrieverCalls, 0, "cross-worktree bundles are rejected, never re-retrieved from sender refs");
+    assert.deepEqual(outcome.spans, []);
+  });
+
+  it("revision mismatch re-retrieves in this worktree: only fresh retriever spans deliver, labels never upgraded", async () => {
+    const outcome = await verifyHandoffBundle(bundle(), {
+      identity: current.identity,
+      revision: { head: "head-1", dirtyFingerprint: "dirty-2", manifestRevision: 7 },
+    }, {
+      retrieve: async (refs) => refs.map((r) => ({ ...r, tier: "textual-partial" as const, contentHash: "f".repeat(64) })),
+    });
+    assert.equal(outcome.status, "re-retrieve");
+    assert.equal(outcome.action, "re-retrieve");
+    assert.equal(outcome.spans.length, 1);
+    assert.equal(outcome.spans[0]?.contentHash, "f".repeat(64), "fresh retriever hash, not the sender's");
+    assert.equal(outcome.spans[0]?.tier, "textual-partial", "receiver never upgrades the producer label");
+    assert.equal(outcome.stale[0]?.contentHash, "a".repeat(64), "sender span is reported stale only");
   });
 
   it("stale HEAD/dirty revision re-retrieves instead of reusing", async () => {
@@ -165,7 +182,12 @@ describe("handoff bundle (slice 7)", () => {
 
       // Dirty the tree: the same bundle must now re-retrieve, not reuse.
       await writeFile(join(root, "main.go"), "package main\n// changed\n", "utf8");
+      const dirty1 = await gitFingerprint(runner, { workspaceRoot: resolution.workspace.root });
+      // A second dirty edit under the same porcelain status must still move
+      // the revision (content hash, not status text alone).
+      await writeFile(join(root, "main.go"), "package main\n// changed again\n", "utf8");
       const dirty = (await gitFingerprint(runner, { workspaceRoot: resolution.workspace.root })) ?? "unknown";
+      assert.ok(dirty1 !== undefined && dirty !== dirty1, "second dirty edit changes the dirty fingerprint");
       const stale = await verifyHandoffBundle(created, {
         identity: resolution.workspace,
         revision: { head: resolution.workspace.head, dirtyFingerprint: dirty },

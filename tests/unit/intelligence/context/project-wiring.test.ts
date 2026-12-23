@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import type { CommandResult } from "../../../../contracts/ports.ts";
@@ -170,6 +173,64 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
 
     const failing = fakeRunner(() => ({ exitCode: 128, stderr: "fatal: not a git repository" }));
     assert.equal(await gitFingerprint(failing, { workspaceRoot: "/repo" }), undefined);
+  });
+
+  it("gitFingerprint changes when a dirty file's content changes under identical HEAD/status", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pci-fp-"));
+    const other = await mkdtemp(join(tmpdir(), "pci-fp-other-"));
+    try {
+      await writeFile(join(root, "AGENTS.md"), "rule v1\n", "utf8");
+      await writeFile(join(other, "AGENTS.md"), "rule v1\n", "utf8");
+      const runner = fakeRunner((_cmd, args) =>
+        args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: " M AGENTS.md\u0000" },
+      );
+      const fp1 = await gitFingerprint(runner, { workspaceRoot: root });
+      const fpOther = await gitFingerprint(runner, { workspaceRoot: other });
+      assert.ok(fp1 && fpOther);
+      assert.notEqual(fp1, fpOther, "distinct roots with identical HEAD/status/content never share a fingerprint");
+      await writeFile(join(root, "AGENTS.md"), "rule v2 different\n", "utf8");
+      const fp2 = await gitFingerprint(runner, { workspaceRoot: root });
+      assert.notEqual(fp1, fp2, "second dirty edit changes the fingerprint even though status is unchanged");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(other, { recursive: true, force: true });
+    }
+  });
+
+  it("gitFingerprint refuses to fingerprint a truncated status (uncacheable, never complete)", async () => {
+    const runner = fakeRunner((_cmd, args) =>
+      args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: " M a.ts\u0000", truncated: true },
+    );
+    assert.equal(await gitFingerprint(runner, { workspaceRoot: "/repo" }), undefined);
+  });
+
+  it("cached provider keys entries by workspace root and never caches truncated outcomes", async () => {
+    let calls = 0;
+    const base: ProjectContextProvider = {
+      async recentCommits() { throw new Error("unused"); },
+      async diffSummary() { throw new Error("unused"); },
+      async blame() { throw new Error("unused"); },
+      async coChange() { throw new Error("unused"); },
+      async discoverProjectRules() { calls += 1; return { status: "ok", value: { items: [], unresolved: [] } }; },
+    };
+    const cached = withProjectContextCache(base, createProjectContextCache(), async () => "same-fp");
+    const ctxA = { workspace: { id: "ws-a", root: "/repo-a" } } as never;
+    const ctxB = { workspace: { id: "ws-b", root: "/repo-b" } } as never;
+    await cached.discoverProjectRules(ctxA);
+    await cached.discoverProjectRules(ctxB);
+    assert.equal(calls, 2, "identical fingerprint in distinct roots must not share cached text");
+    await cached.discoverProjectRules(ctxA);
+    assert.equal(calls, 2, "same root + fingerprint hits");
+
+    let truncatedCalls = 0;
+    const truncating: ProjectContextProvider = {
+      ...base,
+      async discoverProjectRules() { truncatedCalls += 1; return { status: "truncated", value: { items: [], unresolved: [] }, limits: ["truncated:x"] }; },
+    };
+    const cached2 = withProjectContextCache(truncating, createProjectContextCache(), async () => "fp-t");
+    await cached2.discoverProjectRules(ctxA);
+    await cached2.discoverProjectRules(ctxA);
+    assert.equal(truncatedCalls, 2, "truncated outcomes are never cached");
   });
 
   it("parses porcelain -z status including renames and malformed records", () => {

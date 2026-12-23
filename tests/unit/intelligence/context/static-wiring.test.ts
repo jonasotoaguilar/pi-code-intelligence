@@ -121,6 +121,35 @@ describe("static producer from configured commands (slice 3)", () => {
     assert.match(out.provenance, /configured-command/);
   });
 
+  it("stdout progress banner does not hide the real stderr diagnostic (combined sniff)", async () => {
+    const runner = fakeRunner({
+      exitCode: 1,
+      stdout: "$ npm run lint\n> progress 42%\n",
+      stderr: "src/a.ts(1,1): error TS1000: broken\n",
+    });
+    const out = await produceFromConfiguredCommand({ argv: ["npm", "run", "lint"], cwd: "/repo", runner, format: "tsc" });
+    assert.equal(out.diagnostics.diagnostics.length, 1, JSON.stringify(out.diagnostics.parseIssues));
+    assert.equal(out.diagnostics.diagnostics[0]?.code, "TS1000");
+    assert.equal(out.recognized, true);
+  });
+
+  it("auto format sniffs the combined streams; wholly unrecognized output stays unknown, never clean", async () => {
+    const runner = fakeRunner({
+      exitCode: 1,
+      stdout: "building...\n",
+      stderr: "src/b.ts(2,3): error TS2000: nope\n",
+    });
+    const out = await produceFromConfiguredCommand({ argv: ["tool"], cwd: "/repo", runner, format: "auto" as never });
+    assert.equal(out.diagnostics.diagnostics.length, 1);
+    assert.equal(out.format, "tsc");
+
+    const prose = fakeRunner({ exitCode: 0, stdout: "all good, trust me\n", stderr: "" });
+    const unknown = await produceFromConfiguredCommand({ argv: ["tool"], cwd: "/repo", runner: prose, format: "auto" as never });
+    assert.equal(unknown.status, "unknown");
+    assert.equal(unknown.diagnostics.diagnostics.length, 0);
+    assert.equal(unknown.recognized, false);
+  });
+
   it("spawn failure / timeout / shell-shaped argv are unavailable, never clean", async () => {
     const spawnFail = fakeRunner({ exitCode: null, spawnErrorCode: "ENOENT" });
     const a = await produceFromConfiguredCommand({ argv: ["missing-tool"], cwd: "/repo", runner: spawnFail, format: "eslint-text" });

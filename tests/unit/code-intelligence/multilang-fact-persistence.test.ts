@@ -88,6 +88,23 @@ describe("multilang fact payload validation (slice 4)", () => {
     assert.equal(restoreMultilangSyntaxFacts(payload(), "python", "app.py", 999), null, "byte-length mismatch");
   });
 
+  test("deep-validates ranges and essential fact shapes: range-only declarations and bad shapes are rejected", () => {
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ range: range() }] }), "python"), null, "declaration with only a range");
+    const goodDecl = { name: "greet_py", kind: "function", exported: false, visibility: null, enclosingName: null, signature: "greet_py", text: "greet_py", range: range() };
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ ...goodDecl, name: "" }] }), "python"), null, "empty declaration name");
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ ...goodDecl, kind: "" }] }), "python"), null, "empty declaration kind");
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ ...goodDecl, range: { startLine: 1, endLine: 1 } }] }), "python"), null, "range missing columns/offsets");
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ ...goodDecl, range: { ...range(), endLine: 0 } }] }), "python"), null, "inverted line ordering");
+    assert.equal(validateMultilangFactsPayload(payload({ declarations: [{ ...goodDecl, range: { ...range(), endUtf16: -1 } }] }), "python"), null, "negative offset");
+    assert.equal(validateMultilangFactsPayload(payload({ calls: [{ range: range() }] }), "python"), null, "call with only a range");
+    assert.equal(validateMultilangFactsPayload(payload({ statements: [{ kind: "import", text: "x", range: range() }] }), "python"), null, "statement missing bindings/specifier shape");
+    assert.equal(validateMultilangFactsPayload(payload({ limitReasons: "nope" }), "python"), null, "limitReasons must be strings");
+    assert.equal(validateMultilangFactsPayload(payload({
+      statements: [{ kind: "import", text: "import os", range: range(), specifier: "os", bindings: [], declaredNames: [], isNamespace: false, isSideEffect: false, partial: false, targetKind: "module" }],
+      calls: [{ kind: "call", calleeText: "f", calleeBaseName: "f", calleePropertyName: null, text: "f()", enclosingName: null, range: range() }],
+    }), "python") !== null, true, "well-formed statement/call shapes still validate");
+  });
+
   test("persistable: ok and extractor parser-failure persist; unavailable/textual-candidate do not", () => {
     const ok = payload() as unknown as MultilangSyntaxFileFacts;
     assert.equal(isPersistableMultilangFacts(ok), true);

@@ -142,7 +142,7 @@ export interface DoctorMemoryState {
 
 /** Slice 7 newest handoff verification decision of this session. */
 export interface DoctorHandoffState {
-  status: "applied" | "omitted" | "unavailable" | "re-retrieve" | "rejected";
+  status: "applied" | "omitted" | "unavailable" | "re-retrieve" | "re-retrieved" | "rejected";
   spans?: number;
 }
 
@@ -204,6 +204,7 @@ function handoffLine(state: DoctorHandoffState): string {
   switch (state.status) {
     case "applied": return `handoff: verified bundle delivered (${state.spans ?? 0} span(s); labels preserved)`;
     case "re-retrieve": return "handoff: re-retrieve (identity/revision mismatch; bundle spans not trusted)";
+    case "re-retrieved": return `handoff: re-retrieved fresh spans in this worktree (${state.spans ?? 0} span(s); sender spans withheld, labels preserved)`;
     case "rejected": return "handoff: rejected (cross-worktree bundle; no spans reused)";
     case "unavailable": return "handoff: unavailable (verification could not complete this session)";
     case "omitted": return "handoff: omitted (no verified bundle this session)";

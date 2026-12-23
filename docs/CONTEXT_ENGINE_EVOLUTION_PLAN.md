@@ -370,7 +370,17 @@ ships behind `features.memoryContext` with an injected-only client
 (`RegisterOptions.memoryClient`), advisory reads and writes off unconditionally;
 slice 7 ships behind `features.handoffContext` via `RegisterOptions.handoffBundle`,
 keyed by worktree identity + HEAD/dirty fingerprint, receiver re-verifying and
-re-retrieving on mismatch, cross-worktree bundles rejected. Slice 8 (partial-overlap
+re-retrieving on mismatch, cross-worktree bundles rejected. Production-boundary
+corrections after independent verification: the slice-2 fingerprint hashes actual
+dirty/untracked file content (bounded; truncated/over-cap probes are incomplete
+and uncacheable) and includes the workspace root; the prompt path delivers
+ecosystem detection and changed files as labelled `textual-fallback` (semantic
+symbol identity only via the API with CIE facts + non-textual tier); slice 3
+production execution is the detected lint command only (bounded injected runner,
+no shell) when both slice gates are on — build/test are never auto-run; slice 7
+same-worktree mismatch re-retrieves fresh spans (injected retriever or files
+re-read in this worktree) with sender spans withheld, cross-worktree rejected
+without consulting the retriever. Slice 8 (partial-overlap
 delta, dense NL-query experiment, external fetch) remains deferred, each item still
 requiring its own measured-need proposal. All five gates default off and are
 tighten-only in project layers. Decisions applied from §12: Q2 — the host injects

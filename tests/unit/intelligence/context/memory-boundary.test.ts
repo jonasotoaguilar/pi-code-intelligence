@@ -92,6 +92,30 @@ describe("memory boundary injection seam (slice 6)", () => {
     assert.ok(!(outcome.detail ?? "").includes("supersecretvalue"));
   });
 
+  it("a secret in the item TITLE is redacted before delivery, exactly like the body", async () => {
+    const client = fakeClient({
+      context: async () => [{ id: "1", title: "creds password=supersecretvalue here", content: "ordinary note", project: "demo" }],
+    });
+    const boundary = createMemoryBoundary(client, { enabled: true });
+    const outcome = await boundary.gather({ query: "x" });
+    assert.equal(outcome.status, "applied");
+    assert.ok(!(outcome.text ?? "").includes("supersecretvalue"), outcome.text);
+    assert.ok(!(outcome.items[0]?.title ?? "").includes("supersecretvalue"), outcome.items[0]?.title);
+  });
+
+  it("whitespace-only client output is omitted honestly, never applied", async () => {
+    for (const items of [
+      [{ id: "1", title: "Note", content: "   \n\t  ", project: "demo" }],
+      [{ id: "1", content: "   ", project: "demo" }],
+    ]) {
+      const client = fakeClient({ context: async () => items as never });
+      const boundary = createMemoryBoundary(client, { enabled: true });
+      const outcome = await boundary.gather({ query: "x" });
+      assert.equal(outcome.status, "omitted", JSON.stringify(items));
+      assert.equal(outcome.text, undefined);
+    }
+  });
+
   it("empty result is omitted, not an empty advisory block", async () => {
     const client = fakeClient({ context: async () => [] });
     const boundary = createMemoryBoundary(client, { enabled: true });

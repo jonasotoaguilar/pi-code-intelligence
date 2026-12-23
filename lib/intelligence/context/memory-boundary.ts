@@ -69,8 +69,10 @@ export function renderAdvisoryMemory(
   const lines = [MEMORY_ADVISORY_HEADER];
   let used = encoder.encode(lines[0]!).length;
   for (const item of items) {
-    const title = item.title !== undefined && item.title.trim() !== "" ? item.title.trim() : item.id;
     const body = redactSecrets(item.content).text.trim();
+    if (body === "") continue;
+    const rawTitle = item.title !== undefined && item.title.trim() !== "" ? item.title.trim() : item.id;
+    const title = redactSecrets(rawTitle).text.trim() || item.id;
     const block = `## ${title}\n${body}`;
     const blockBytes = encoder.encode(block).length + 1;
     if (used + blockBytes > cap) break;
@@ -116,11 +118,21 @@ export function createMemoryBoundary(
     switch (outcome.status) {
       case "available":
       case "partial": {
-        if (outcome.items.length === 0) return { status: "omitted", items: [] };
+        // Redact title AND body at this boundary, and drop whitespace-only
+        // items honestly: a client returning only blank output is omitted,
+        // never an applied advisory block.
+        const meaningful = outcome.items
+          .map((item) => ({
+            ...item,
+            ...(item.title === undefined ? {} : { title: redactSecrets(item.title).text }),
+            content: redactSecrets(item.content).text,
+          }))
+          .filter((item) => item.content.trim() !== "");
+        if (meaningful.length === 0) return { status: "omitted", items: [] };
         return {
           status: "applied",
-          text: renderAdvisoryMemory(outcome.items, input.maxBytes),
-          items: outcome.items,
+          text: renderAdvisoryMemory(meaningful, input.maxBytes),
+          items: meaningful,
           ...(outcome.unresolved.length === 0 ? {} : { detail: outcome.unresolved.join("; ") }),
         };
       }

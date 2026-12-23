@@ -183,13 +183,15 @@ export async function verifyHandoffBundle(
   } = {},
 ): Promise<HandoffVerifyOutcome> {
   if (bundle.workspaceId !== current.identity.id) {
+    // Rejected outright: the retriever is never consulted with sender refs
+    // and no span (sender or fresh) is delivered for another worktree.
     return {
       status: "re-retrieve",
       action: "re-retrieve",
       reason: "cross-worktree",
-      spans: await freshSpans(bundle, current, options.retrieve),
+      spans: [],
       stale: bundle.spans,
-      detail: "handoff bundle belongs to a different worktree; re-retrieve in this worktree",
+      detail: "handoff bundle belongs to a different worktree; rejected, no spans delivered",
     };
   }
   if (!revisionMatches(bundle, current)) {
@@ -254,10 +256,16 @@ export async function verifyHandoffBundle(
 }
 
 /** Bounded rendering for delivery; labels printed exactly as produced. */
-export function renderHandoffBundle(bundle: HandoffBundle, maxBytes = 4096): string {
+export function renderHandoffBundle(
+  bundle: HandoffBundle,
+  maxBytes = 4096,
+  options: { readonly retrieved?: boolean } = {},
+): string {
   const cap = Math.max(128, Math.floor(maxBytes) || 4096);
   const encoder = new TextEncoder();
-  const header = "Handoff (verified worktree+revision; labels preserved, never upgraded)";
+  const header = options.retrieved === true
+    ? "Handoff (re-retrieved in this worktree after revision mismatch; sender spans withheld; labels preserved, never upgraded)"
+    : "Handoff (verified worktree+revision; labels preserved, never upgraded)";
   const lines = [header];
   let used = encoder.encode(header).length;
   for (const span of bundle.spans) {

@@ -1,11 +1,11 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_CONFIG, type Config, type ConfigDiagnostic, type ConfigLayerName } from "../../contracts/config.ts";
-import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
+import type { CommandRunner, StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
 import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
 import { createCieIndexManager, type CieIndexManager } from "../code-intelligence/indexer.ts";
@@ -19,13 +19,20 @@ import {
 } from "../intelligence/context/engine.ts";
 import { createProjectContextProvider } from "../intelligence/context/project.ts";
 import {
+  changedSymbolDiff,
   createProjectContextCache,
+  detectedCommand,
+  discoverEcosystems,
   gitFingerprint,
+  gitFingerprintDetailed,
+  renderEcosystemAndChangedFiles,
   renderStablePrefixRules,
   withProjectContextCache,
 } from "../intelligence/context/project-wiring.ts";
 import {
   createCapturedDiagnosticsStore,
+  produceFromConfiguredCommand,
+  renderStaticEvidenceLines,
   type CapturedDiagnosticsStore,
 } from "../intelligence/context/static-wiring.ts";
 import { createMemoryBoundary, type MemoryBoundaryClient } from "../intelligence/context/memory-boundary.ts";
@@ -33,6 +40,8 @@ import {
   renderHandoffBundle,
   verifyHandoffBundle,
   type HandoffBundle,
+  type HandoffRetriever,
+  type HandoffSpan,
 } from "../intelligence/context/handoff.ts";
 import { sha256Hex } from "../storage/hash.ts";
 import { createCommandRunner } from "../providers/exec.ts";
@@ -152,6 +161,19 @@ export interface RegisterOptions {
    * is re-verified against this session's worktree identity + revision before any span delivers.
    */
   handoffBundle?: () => HandoffBundle | undefined;
+  /**
+   * Slice 7 re-retrieval callback: fresh spans for a same-worktree bundle whose
+   * revision/content no longer verifies. Absent, the production default
+   * re-reads the referenced files in this worktree (sender spans are never
+   * reused; cross-worktree bundles are rejected without consulting either).
+   */
+  handoffRetriever?: HandoffRetriever;
+  /**
+   * Command runner for the gated production paths (project/static/handoff).
+   * Absent, the shipped bounded runner is used. Hosts/tests may inject one;
+   * it is only ever called with explicit argv (no shell) through the ports.
+   */
+  commandRunner?: CommandRunner;
 }
 
 interface SessionState {
@@ -770,6 +792,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Slice 2: in-memory fingerprint-keyed project-context cache for this registration;
   // cleared at session boundaries below. No storage is added.
   const projectContextCache = createProjectContextCache();
+  /** Runner for gated production paths: host-injected when supplied, else the shipped bounded runner. */
+  const runnerFor = (): CommandRunner => options.commandRunner ?? createCommandRunner();
   // T2: the bounded verification nudge's episode state. Pure data until the augmentation
   // arm enables its handlers at session start; resetting it registers nothing.
   const verificationNudge = createVerificationNudgeState();
@@ -1151,7 +1175,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       const resolution = await workspaceCache.resolve(input.cwd);
       if (resolution.status !== "resolved") return undefined;
       const workspace = resolution.workspace;
-      const runner = createCommandRunner();
+      const runner = runnerFor();
       const ctx: RequestContext = {
         workspace,
         sessionId: input.sessionId ?? "session-unknown",
@@ -1163,11 +1187,54 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         deadlineMs: input.deadlineMs,
         signal: input.signal,
       };
-      const fingerprint = await gitFingerprint(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      const detailed = await gitFingerprintDetailed(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      const fingerprint = detailed.fingerprint;
       const provider = withProjectContextCache(createProjectContextProvider(runner), projectContextCache, async () => fingerprint);
       const outcome = await provider.discoverProjectRules(ctx, { maxFiles: 12 });
       if (outcome.status === "ok" || outcome.status === "partial" || outcome.status === "truncated" || outcome.status === "no-matches") {
-        return renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
+        const rulesText = renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
+        // Slice 2 production delivery of ecosystem discovery + changed-file
+        // diff (honest textual fallback in the prompt path: no CIE facts are
+        // built for a prompt turn, so no symbol identity is ever claimed).
+        // Slice 3: with `features.staticAnalysis` also on, the detected lint
+        // command (only lint; build/test are never auto-run) runs bounded
+        // through the same runner and its labelled evidence joins the block.
+        let extra = "";
+        try {
+          const diffOutcome = await provider.diffSummary(ctx, { maxFiles: 20 });
+          const changedFiles =
+            diffOutcome.status === "ok" || diffOutcome.status === "partial" || diffOutcome.status === "truncated" || diffOutcome.status === "no-matches"
+              ? diffOutcome.value.files
+              : [];
+          const rootEntries = await readdir(workspace.root, { withFileTypes: true }).catch(() => []);
+          const pathSet = new Set<string>();
+          for (const entry of rootEntries.slice(0, 500)) if (entry.isFile()) pathSet.add(entry.name);
+          for (const doc of outcome.value.items) pathSet.add(doc.relativePath);
+          for (const file of changedFiles) pathSet.add(file.path);
+          const discovery = discoverEcosystems([...pathSet]);
+          const diff = changedSymbolDiff(changedFiles, { tierForPath: () => "unknown" });
+          extra = renderEcosystemAndChangedFiles(discovery, diff);
+          if (box.state.config.features.staticAnalysis === true) {
+            const lint = detectedCommand(discovery, "lint");
+            if (lint.status === "detected" && lint.argv !== null && lint.argv.length > 0) {
+              const produced = await produceFromConfiguredCommand({
+                argv: lint.argv,
+                cwd: workspace.root,
+                runner,
+                format: "auto",
+                timeoutMs: Math.min(30_000, Math.max(100, Math.floor(input.deadlineMs) || 100)),
+                signal: input.signal,
+                workspaceRoot: workspace.root,
+              });
+              capturedStoreFor(box.state).record(produced);
+              extra += `\n${renderStaticEvidenceLines(produced).join("\n")}`;
+            }
+          }
+        } catch {
+          extra = "Project ecosystem: unavailable (discovery/diff could not complete this turn).";
+        }
+        const fingerprintLine = fingerprint === undefined && detailed.limits.length > 0 ? `\nFingerprint: incomplete (${detailed.limits.join("; ")}); rules gathered uncached this turn.` : "";
+        return `${rulesText}\n${extra}${fingerprintLine}`;
       }
       return `Project rules (stable prefix; durable before volatile)\nProject rules: unavailable (${outcome.status}).`;
     } catch {
@@ -1220,25 +1287,53 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         return undefined;
       }
       const workspace = resolution.workspace;
-      const runner = createCommandRunner();
+      const runner = runnerFor();
       const dirty = await gitFingerprint(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      const readInside = async (relativePath: string): Promise<Buffer | undefined> => {
+        const target = resolve(workspace.root, relativePath);
+        const rel = relative(workspace.root, target);
+        if (rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+        try {
+          return await readFile(target);
+        } catch {
+          return undefined;
+        }
+      };
+      // Production re-retrieval: a host-injected retriever wins; otherwise the
+      // referenced files are re-read in THIS worktree and fresh spans carry
+      // the current content hash. Producer labels are preserved verbatim
+      // (never upgraded) and sender spans are never reused on mismatch.
+      // Cross-worktree bundles never reach the retriever (rejected outright).
+      const retrieve: HandoffRetriever = options.handoffRetriever ?? (async (refs) => {
+        const fresh: HandoffSpan[] = [];
+        for (const ref of refs) {
+          const bytes = await readInside(ref.relativePath);
+          if (bytes === undefined) continue;
+          if (ref.startLine !== undefined && ref.startLine > bytes.toString("utf8").split("\n").length) continue;
+          fresh.push({ ...ref, contentHash: sha256Hex(bytes) });
+        }
+        return fresh;
+      });
       const outcome = await verifyHandoffBundle(bundle, {
         identity: { id: workspace.id, root: workspace.root, ...(workspace.head === undefined ? {} : { head: workspace.head }) },
         revision: { dirtyFingerprint: dirty ?? "unknown" },
       }, {
         readContentHash: async (relativePath) => {
-          const target = resolve(workspace.root, relativePath);
-          const rel = relative(workspace.root, target);
-          if (rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
-          try {
-            return sha256Hex(await readFile(target));
-          } catch {
-            return undefined;
-          }
+          const bytes = await readInside(relativePath);
+          return bytes === undefined ? undefined : sha256Hex(bytes);
         },
+        retrieve,
       });
       if (outcome.status === "re-retrieve") {
-        box.state.handoff = { status: outcome.reason === "cross-worktree" ? "rejected" : "re-retrieve", spans: 0 };
+        if (outcome.reason === "cross-worktree") {
+          box.state.handoff = { status: "rejected", spans: 0 };
+          return undefined;
+        }
+        if (outcome.spans.length > 0) {
+          box.state.handoff = { status: "re-retrieved", spans: outcome.spans.length };
+          return renderHandoffBundle({ ...bundle, spans: outcome.spans }, 4096, { retrieved: true });
+        }
+        box.state.handoff = { status: "re-retrieve", spans: 0 };
         return undefined;
       }
       box.state.handoff = { status: "applied", spans: outcome.spans.length };
