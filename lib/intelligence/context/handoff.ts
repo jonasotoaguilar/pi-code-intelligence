@@ -77,10 +77,11 @@ export type WorktreeReadInside = (relativePath: string) => Promise<Uint8Array | 
 
 function containsSymbol(line: string, symbol: string): boolean {
   if (symbol === "") return false;
-  // Unicode-aware identifier continuation: a letter/digit/mark from any script
-  // (e.g. `é` in `oldGoé`) continues the identifier, so a renamed symbol is
-  // never matched under its old ASCII prefix. `$` is kept for JS-style names.
-  const isIdentChar = (ch: string): boolean => /[\p{L}\p{N}\p{M}_$]/u.test(ch);
+  // ECMAScript identifier-continuation semantics: Unicode ID_Continue (plus
+  // `$`, ZWNJ and ZWJ, per spec) — e.g. `é` in `oldGoé` and U+203F in
+  // `oldGo‿` continue the identifier, so a renamed symbol is never matched
+  // under its old ASCII prefix.
+  const isIdentChar = (ch: string): boolean => /[\p{ID_Continue}$\u200C\u200D]/u.test(ch);
   const charBefore = (index: number): string => {
     if (index <= 0) return "";
     const code = line.codePointAt(index - 1);

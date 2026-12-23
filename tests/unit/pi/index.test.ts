@@ -2466,6 +2466,19 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.doesNotMatch(second, /rule v1/);
   });
 
+  test("projectContext reports the default nested-rule depth limit in the prompt", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner() });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "AGENTS.md"), "root rule");
+    await mkdir(join(cwd, "a/b/c/d/e"), { recursive: true });
+    await writeFile(join(cwd, "a/b/c/d/e/AGENTS.md"), "beyond depth marker");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /root rule/);
+    assert.doesNotMatch(text, /beyond depth marker/);
+    assert.match(text, /max-nested-rule-depth:4/);
+  });
+
   test("staticAnalysis: detected lint command runs in production through the injected runner (banner stdout + diagnostic stderr)", async () => {
     const runner = fakeRunner({
       status: "",

@@ -387,7 +387,10 @@ never implies a runnable command), a script in a nested `package.json` runs
 in that package directory (relative `cwd` on the detected command) never at
 the root, nested `AGENTS.md`/`CLAUDE.md` rules are discovered by a bounded
 walk (shared scan budget, default depth cap 4 named
-`max-nested-rule-depth:<n>`, ignored/dot/sensitive/symlink-skipping),
+`max-nested-rule-depth:<n>`, ignored/dot/sensitive/symlink-skipping;
+bounded-discovery limits are surfaced in the production prompt whenever
+discovery is `partial`, and an empty bounded walk is `partial` with empty
+items and its named limits, never a limit-dropping no-matches),
 porcelain XY shapes are validated (`ZZ`-style records count as
 `malformed-records:<n>` and stay uncacheable), the native Bash truncation
 flag (`structuredContent.truncated` / `details.truncation.truncated`) reaches
@@ -396,8 +399,10 @@ the captured producer, and truncated recognized captures are
 complete zero (static vs executed-test labels preserved); slice 7
 same-worktree mismatch re-retrieves fresh spans (injected retriever, used as
 supplied, or the built-in reread, which verifies range and recorded symbol
-against current bytes at a Unicode-aware identifier boundary (so
-`oldGo` → `oldGoé` renames are withheld under the old name) and withholds
+against current bytes at an ECMAScript identifier boundary — Unicode
+`ID_Continue` plus `$`, ZWNJ and ZWJ (so `oldGo` → `oldGoé` and
+`oldGo` → `oldGo‿` (U+203F) renames are withheld under the old name,
+exact complete symbols still match) — and withholds
 deleted/renamed symbols — an honest re-retrieve
 with nothing delivered for them, never re-emitted as verified) with sender
 spans withheld, cross-worktree rejected without consulting the retriever. Slice 8 (partial-overlap

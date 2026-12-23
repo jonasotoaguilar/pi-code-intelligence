@@ -1261,7 +1261,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           extra = "Project ecosystem: unavailable (discovery/diff could not complete this turn).";
         }
         const fingerprintLine = fingerprint === undefined && detailed.limits.length > 0 ? `\nFingerprint: incomplete (${detailed.limits.join("; ")}); rules gathered uncached this turn.` : "";
-        return `${rulesText}\n${extra}${fingerprintLine}`;
+        const discoveryLimits = outcome.status === "partial" || outcome.status === "truncated" ? outcome.limits : [];
+        const discoveryLimitsLine = discoveryLimits.length > 0 ? `\nProject rules: incomplete (${discoveryLimits.join("; ")}); discovery limits applied.` : "";
+        return `${rulesText}\n${extra}${fingerprintLine}${discoveryLimitsLine}`;
       }
       return `Project rules (stable prefix; durable before volatile)\nProject rules: unavailable (${outcome.status}).`;
     } catch {

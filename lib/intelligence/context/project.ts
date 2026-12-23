@@ -1501,8 +1501,8 @@ async function discoverProjectRulesImpl(
   }
 
   const value: ProjectRulesValue = { items, unresolved };
-  if (items.length === 0) return { status: "no-matches", value };
   if (limits.length > 0) return { status: "partial", value, limits };
+  if (items.length === 0) return { status: "no-matches", value };
   return { status: "ok", value };
 }
 

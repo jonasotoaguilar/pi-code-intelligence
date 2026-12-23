@@ -208,6 +208,18 @@ describe("handoff bundle (slice 7)", () => {
     assert.equal(renamedPresent.length, 1, "the exact Unicode symbol matches at a real boundary");
   });
 
+  it("does not re-hash an old symbol inside a renamed Unicode identifier", async () => {
+    const ref: HandoffSpan = {
+      relativePath: "probe.ts", language: "typescript", tier: "verified-syntax",
+      symbol: "oldGo", startLine: 1, endLine: 1,
+    };
+    const reread = createBuiltInRereadRetriever(async () => "function oldGo\u203f() {}\n");
+    assert.deepEqual(await reread([ref], {
+      identity: { id: "same-worktree", root: "/repo" },
+      revision: { dirtyFingerprint: "new" },
+    }), []);
+  });
+
   it("works against a real temp git repo: identity + fingerprint key the bundle", async () => {
     // Real git is the honest fixture here; without it the test abstains with a clear skip.
     try {

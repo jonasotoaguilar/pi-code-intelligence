@@ -425,6 +425,26 @@ describe("project rules discovery", () => {
     }
   });
 
+  test("names discovery limits even when no rules were found", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("a/first.txt", "filler");
+      tree.write("z/b/AGENTS.md", "beyond");
+      const provider = createProjectContextProvider(scriptedRunner(() => commandResult()));
+      const ctx = ctxFor(tree.root);
+      for (const [options, limit] of [
+        [{ maxScanEntries: 1 }, "max-scan-entries:1"],
+        [{ maxNestedRuleDepth: 1 }, "max-nested-rule-depth:1"],
+      ] as const) {
+        const outcome = await provider.discoverProjectRules(ctx, options);
+        assert.equal(outcome.status, "partial", outcome.status);
+        if (outcome.status !== "partial") assert.fail("expected bounded discovery");
+        assert.deepEqual(outcome.value.items, []);
+        assert.ok(outcome.limits.includes(limit), outcome.limits.join(","));
+      }
+    } finally { tree.cleanup(); }
+  });
+
   test("dotfiles load only with explicit opt-in; empty root is no-matches; no readRoots is denied", async () => {
     const tree = makeTempTree();
     try {
