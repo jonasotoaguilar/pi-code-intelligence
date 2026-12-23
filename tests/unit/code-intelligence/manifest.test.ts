@@ -101,6 +101,15 @@ test("editing one worktree changes only its manifest; delete and rename are refl
   assert.equal(m.status, "found");
   if (m.status === "found") assert.deepEqual(m.manifest.entries, []);
   assert.deepEqual(store.readManifest("wt-missing"), { status: "not-found" });
+
+  // Revision-only read: same revision readManifest reports, without entries.
+  const full = store.readManifest("wt-1");
+  assert.equal(full.status, "found");
+  const rev = store.readManifestRevision("wt-1");
+  assert.equal(rev.status, "found");
+  if (full.status === "found" && rev.status === "found") assert.equal(rev.revision, full.manifest.revision);
+  assert.deepEqual(store.readManifestRevision("wt-missing"), { status: "not-found" });
+  assert.deepEqual(store.readManifestRevision(""), { status: "invalid", reason: "invalid-workspace-key" });
 });
 
 test("facts roundtrip payload, separate by parser version, and delete explicitly", (t) => {

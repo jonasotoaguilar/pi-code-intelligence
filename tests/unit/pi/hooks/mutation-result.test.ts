@@ -726,6 +726,12 @@ describe("read-only bash predicate (independent verify blocker 2): write-capable
       assert.equal(isProvablyReadOnlyBashCommand(command), true, command);
     }
     for (const command of [
+      // Verbose status can emit a patch (`diff --git ...` for a staged file),
+      // so it counts as a possible mutation like the diff-producing forms.
+      "git status -v",
+      "git status --verbose",
+      "git status -sv",
+      "git status --verbose --short",
       "git status --output=local.patch",
       "git status --unknown-option",
       "git branch",

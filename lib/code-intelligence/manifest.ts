@@ -107,6 +107,11 @@ type ManifestRead =
   | { readonly status: "not-found" }
   | { readonly status: "invalid"; readonly reason: string };
 
+type ManifestRevisionRead =
+  | { readonly status: "found"; readonly revision: number }
+  | { readonly status: "not-found" }
+  | { readonly status: "invalid"; readonly reason: string };
+
 export interface ManifestStore {
   close(): void;
   putFact(input: FactKey & { readonly payload: unknown }): FactResult;
@@ -127,6 +132,8 @@ export interface ManifestStore {
     files: ReadonlyMap<string, Uint8Array> | readonly { readonly path: string; readonly bytes: Uint8Array }[],
   ): MutationResult;
   readManifest(workspaceKey: string): ManifestRead;
+  /** Revision only: same found/not-found/invalid conventions as `readManifest`, without enumerating entries. */
+  readManifestRevision(workspaceKey: string): ManifestRevisionRead;
   listFilesByHash(
     contentHash: string,
   ): { readonly status: "found"; readonly files: readonly { readonly workspaceKey: string; readonly path: string; readonly sizeBytes: number | null; readonly mtimeMs: number | null }[] } | { readonly status: "invalid"; readonly reason: string };
@@ -555,6 +562,14 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
           })),
         },
       };
+    },
+
+    readManifestRevision(workspaceKey) {
+      assertOpen();
+      if (!isValidWorkspaceKey(workspaceKey)) return { status: "invalid", reason: "invalid-workspace-key" };
+      const row = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
+      if (row === undefined) return { status: "not-found" };
+      return { status: "found", revision: Number(row.revision) };
     },
 
     listFilesByHash(contentHash) {

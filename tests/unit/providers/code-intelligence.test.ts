@@ -514,6 +514,32 @@ describe("createCodeIntelligenceProvider: index manager integration", () => {
     }
   });
 
+  test("warm CIE search does not enumerate manifest entries to read a revision", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const tree = fixture();
+    const store = makeTempTree();
+    const manager = createCieIndexManager({ storePath: join(store.root, "cie.db") });
+    const provider = createCodeIntelligenceProvider({ indexManager: manager });
+    const original = DatabaseSync.prototype.prepare;
+    let entryQueries = 0;
+    try {
+      const ctx = contextFor(tree.root);
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      DatabaseSync.prototype.prepare = function (this: InstanceType<typeof DatabaseSync>, sql: string) {
+        if (/\bFROM\s+manifest_entries\b/i.test(sql)) entryQueries++;
+        return original.call(this, sql);
+      };
+      assert.equal((await provider.search(ctx, { term: "stringify" })).status, "ok");
+      assert.equal(entryQueries, 0);
+    } finally {
+      DatabaseSync.prototype.prepare = original;
+      await provider.close();
+      await manager.close();
+      tree.cleanup();
+      store.cleanup();
+    }
+  });
+
   test("closeIndexManager opt-in closes the injected manager with the provider", async () => {
     const tree = fixture();
     const storeTree = makeTempTree();

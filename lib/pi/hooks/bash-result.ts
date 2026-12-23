@@ -322,15 +322,19 @@ function findIsReadOnly(args: readonly string[]): boolean {
  * options, diff-producing forms such as `--check`, pickaxe `-S`/`-G`,
  * line history `-L`, `--binary`, …) is too large to prove soundly. A
  * false-positive freshness note is cheap (debounced); a missed write is a
- * stale index, so the allowlist stays tiny on purpose. `git status`
- * generates no patch and runs no diff machinery.
+ * stale index, so the allowlist stays tiny on purpose. Only safe
+ * non-verbose `git status` forms stay read-only: verbose status
+ * (`-v`/`--verbose`, including combined short forms) can emit patch
+ * output (`diff --git ...` for a staged file), so it counts as a
+ * possible mutation.
  *
  * Short letters also cover the attached values of `-u[=<mode>]`
  * (`-uno`, `-uall`, `-unormal`).
  */
 const GIT_STATUS_OPTION_SPEC: OptionSpec = {
-  shortSafe: "sbvznoualrm",
-  longSafe: longSet("short", "branch", "show-stash", "ahead-behind", "no-ahead-behind", "long", "verbose", "no-renames", "no-column"),
+  // No `v`: verbose status (`-v`/`--verbose`) can emit patch output and is a possible mutation.
+  shortSafe: "sbznoualrm",
+  longSafe: longSet("short", "branch", "show-stash", "ahead-behind", "no-ahead-behind", "long", "no-renames", "no-column"),
   longOptional: longSet("porcelain", "ignored", "untracked-files", "find-renames", "renames", "color", "column"),
 };
 
@@ -360,7 +364,7 @@ export function isProvablyReadOnlyBashCommand(command: string): boolean {
   if (commandWord === "find") return findIsReadOnly(args);
   if (commandWord === "git") {
     // Conservative allowlist only (see GIT_STATUS_OPTION_SPEC): `git status`
-    // in recognised forms (= any safe status arguments; the simple-command
+    // in recognised non-verbose forms (= safe non-verbose status arguments; the simple-command
     // shape above already refuses redirections, pipes and other shell
     // constructs) and the exact `git branch --show-current`. Everything else
     // — every `git diff`, `git show` and `git log` form, with or without

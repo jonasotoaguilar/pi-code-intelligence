@@ -472,8 +472,8 @@ export class CieIndexManager {
         storeManifestRevision: (() => {
           if (this.#store === null) return null;
           try {
-            const manifest = this.#store.readManifest(s.handle.workspaceKey);
-            return manifest.status === "found" ? manifest.manifest.revision : null;
+            const manifest = this.#store.readManifestRevision(s.handle.workspaceKey);
+            return manifest.status === "found" ? manifest.revision : null;
           } catch {
             return null;
           }
@@ -679,10 +679,10 @@ export class CieIndexManager {
       return { status: "unavailable", reason: "store-unavailable", detail: this.#storeError ?? undefined };
     }
     const staleReasons: string[] = [];
-    const manifest = store.readManifest(state.handle.workspaceKey);
+    const manifest = store.readManifestRevision(state.handle.workspaceKey);
     if (manifest.status === "found") {
-      if (state.manifestRevision !== null && manifest.manifest.revision !== state.manifestRevision) {
-        staleReasons.push(`manifest-revision-changed: held ${state.manifestRevision}, store ${manifest.manifest.revision}`);
+      if (state.manifestRevision !== null && manifest.revision !== state.manifestRevision) {
+        staleReasons.push(`manifest-revision-changed: held ${state.manifestRevision}, store ${manifest.revision}`);
       }
     } else if (manifest.status === "not-found" && state.manifestRevision !== null) {
       staleReasons.push("manifest-missing-in-store");
@@ -768,8 +768,8 @@ export class CieIndexManager {
     if (state.inFlight !== null || state.pendingRerun || state.debounceTimer !== null || state.dirtyPaths.size > 0) return null;
     if (this.#store === null) return null;
     try {
-      const manifest = this.#store.readManifest(state.handle.workspaceKey);
-      if (manifest.status !== "found" || manifest.manifest.revision !== state.manifestRevision) return null;
+      const manifest = this.#store.readManifestRevision(state.handle.workspaceKey);
+      if (manifest.status !== "found" || manifest.revision !== state.manifestRevision) return null;
     } catch {
       return null;
     }
