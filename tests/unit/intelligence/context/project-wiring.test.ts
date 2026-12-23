@@ -336,6 +336,47 @@ describe("project fingerprint + in-memory session cache (slice 2)", () => {
     assert.equal(truncatedCalls, 2, "truncated outcomes are never cached");
   });
 
+  it("rejects malformed porcelain v1 XY codes: named limit, no cacheable fingerprint", async () => {
+    // `ZZ` is not a porcelain v1 status pair (X/Y ∈ {space,M,T,A,D,R,C,U,?!, paired});
+    // the record must be counted malformed, never guessed into a fingerprint.
+    const parsed = parseGitStatusPorcelainZ("ZZ new/AGENTS.md\u0000");
+    assert.equal(parsed.malformed, 1);
+    assert.equal(parsed.entries.length, 0);
+    const runner = fakeRunner((_cmd, args) =>
+      args.includes("rev-parse") ? { stdout: "abc123\n" } : { stdout: "ZZ new/AGENTS.md\u0000" },
+    );
+    const detailed = await gitFingerprintDetailed(runner, { workspaceRoot: "/repo" });
+    assert.equal(detailed.fingerprint, undefined, "malformed status must not yield a cacheable fingerprint");
+    assert.deepEqual(detailed.limits, ["malformed-records:1"]);
+    // Unpaired ?/! and an empty path are malformed shapes too; valid pairs still parse.
+    assert.equal(parseGitStatusPorcelainZ("?M x\u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ(" M \u0000").malformed, 1);
+    assert.equal(parseGitStatusPorcelainZ("?? new/x\u0000!! ignored.log\u0000").malformed, 0);
+  });
+
+  it("detects a nested package lint script bound to its package directory (never the root)", () => {
+    // Only packages/ui/package.json carries the lint script; the root has just a
+    // lockfile (which alone never implies a runnable command).
+    const nested = discoverEcosystems(["packages/ui/package.json", "package-lock.json"], {
+      packageJsonScripts: { "packages/ui/package.json": ["lint"] },
+    });
+    const lint = detectedCommand(nested, "lint");
+    assert.equal(lint.status, "detected");
+    assert.equal(lint.provenance, "packages/ui/package.json");
+    assert.equal(lint.cwd, "packages/ui", "the nested script must run in its own package directory, not the repo root");
+    assert.deepEqual(lint.argv, ["npm", "run", "lint"]);
+    // Root lockfile-only: no package.json anywhere, so still unknown.
+    const lockOnly = discoverEcosystems(["package-lock.json"]);
+    assert.equal(detectedCommand(lockOnly, "lint").status, "unknown");
+    assert.equal(detectedCommand(lockOnly, "lint").argv, null);
+    // Root package.json script keeps its root-cwd behaviour (no cwd override).
+    const root = discoverEcosystems(["package.json", "package-lock.json"], {
+      packageJsonScripts: { "package.json": ["lint"] },
+    });
+    assert.equal(detectedCommand(root, "lint").status, "detected");
+    assert.equal(detectedCommand(root, "lint").cwd, undefined);
+  });
+
   it("parses porcelain -z status including renames and malformed records", () => {
     const parsed = parseGitStatusPorcelainZ(" M src/a.ts\u0000R  new.py\u0000old.py\u0000?? notes.txt\u0000");
     assert.equal(parsed.entries.length, 3);

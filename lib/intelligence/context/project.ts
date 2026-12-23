@@ -17,10 +17,13 @@
  *    with no ref is `git diff HEAD`; a single ref diffs the worktree against it;
  *    `fromRef`/`toRef` form a two-dot range.
  *
- * 2. Scoped project rules/docs discovery: `AGENTS.md`, `CLAUDE.md`, `README.md`,
+ * 2. Scoped project rules/docs discovery: root `AGENTS.md`, `CLAUDE.md`, `README.md`,
  *    `.github/muse-instructions.md` (dotfile, opt-in only), `docs/adrs/*.md`,
- *    Markdown under `docs/rules/`, `docs/skills/` and top-level `docs/*.md`, and
- *    `SKILL.md` files under `skills/`. Dotfile/dot-directory entries are skipped
+ *    Markdown under `docs/rules/`, `docs/skills/` and top-level `docs/*.md`,
+ *    `SKILL.md` files under `skills/`, plus nested `AGENTS.md`/`CLAUDE.md` rule
+ *    files found by a bounded whole-root walk (`maxNestedRuleDepth`, default 4,
+ *    sharing the scan-entry budget; beyond the cap a named
+ *    `max-nested-rule-depth:<n>` limit is reported). Dotfile/dot-directory entries are skipped
  *    unless `includeDotfiles` is set explicitly. Candidates must pass the shared
  *    `resolveReadablePath` scope guard inside `authorizedScope.readRoots`,
  *    symlinks are refused rather than followed, sensitive file names
@@ -804,6 +807,12 @@ export interface ProjectRulesValue {
 export interface ProjectRulesOptions {
   /** Dotfile entries (e.g. `.github/muse-instructions.md`) load only when true. */
   readonly includeDotfiles?: boolean;
+  /**
+   * Bounded depth (directory levels below a read root) for nested rule-file
+   * discovery (`AGENTS.md`/`CLAUDE.md` outside the root). Beyond the cap the
+   * walk stops with a named `max-nested-rule-depth:<n>` limit. Default 4, hard cap 8.
+   */
+  readonly maxNestedRuleDepth?: number;
   readonly maxFiles?: number;
   readonly maxScanEntries?: number;
   readonly maxFileBytes?: number;
@@ -1127,10 +1136,12 @@ interface RuleCandidate {
   readonly kind: ProjectDocKind;
 }
 
+const NESTED_RULE_NAMES: ReadonlySet<string> = new Set(["AGENTS.md", "CLAUDE.md"]);
+
 function kindForRelativePath(relativePath: string): ProjectDocKind {
   const segments = relativePath.split("/");
   const name = segments[segments.length - 1] ?? "";
-  if (segments.length === 1 && (name === "AGENTS.md" || name === "CLAUDE.md")) return "project-rules";
+  if (name === "AGENTS.md" || name === "CLAUDE.md") return "project-rules";
   if (segments.length === 1 && name === "README.md") return "readme";
   if (segments[0] === "docs" && segments[1] === "adrs") return "adr";
   if (segments[0] === "docs" && segments[1] === "rules") return "project-rules";
@@ -1156,12 +1167,14 @@ async function discoverProjectRulesImpl(
   };
 
   const maxFiles = boundedCount(options.maxFiles, 20, 100, "max-files", limits);
+  const maxNestedRuleDepth = boundedCount(options.maxNestedRuleDepth, 4, 8, "max-nested-rule-depth", limits);
   const maxScanEntries = boundedCount(options.maxScanEntries, 2000, 10000, "max-scan-entries", limits);
   const maxFileBytes = boundedCount(options.maxFileBytes, 262144, 1048576, "max-file-bytes", limits);
   const maxExcerptBytes = boundedCount(options.maxExcerptBytes, 8192, 65536, "max-excerpt-bytes", limits);
   const maxTotalExcerptBytes = boundedCount(options.maxTotalExcerptBytes, 32768, 262144, "max-total-excerpt-bytes", limits);
   if (
     maxFiles === undefined ||
+    maxNestedRuleDepth === undefined ||
     maxScanEntries === undefined ||
     maxFileBytes === undefined ||
     maxExcerptBytes === undefined ||
@@ -1293,6 +1306,63 @@ async function discoverProjectRulesImpl(
     }
   };
 
+  /**
+   * Bounded nested rule discovery: `AGENTS.md`/`CLAUDE.md` anywhere under a read
+   * root, not just the root itself. The walk shares the `maxScanEntries` budget
+   * with the scoped collections above (run after them, so docs/ADRs win the
+   * budget first), never descends ignored/dot/sensitive directories, never
+   * follows symlinks, stops at `maxNestedRuleDepth` with a named limit, and
+   * enumerates entries in deterministic (sorted) order.
+   */
+  const collectNestedRules = async (absoluteDir: string, relativeDir: string, depth: number): Promise<void> => {
+    if (scanCapped || expired()) return;
+    let entries;
+    try {
+      entries = await readdir(absoluteDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => comparePaths(a.name, b.name));
+    for (const entry of entries) {
+      if (scanCapped || expired()) return;
+      scanned += 1;
+      if (scanned > maxScanEntries) {
+        pushLimitOnce(`max-scan-entries:${maxScanEntries}`);
+        scanCapped = true;
+        return;
+      }
+      const relativePath = relativeDir === "" ? entry.name : `${relativeDir}/${entry.name}`;
+      if (entry.isSymbolicLink()) {
+        unresolved.push(`symlink-skipped:${relativePath}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (isIgnoredDirectory(entry.name)) continue;
+        if (!includeDotfiles && entry.name.startsWith(".")) continue;
+        if (isSensitiveFile(entry.name)) {
+          unresolved.push(`sensitive-skipped:${relativePath}`);
+          continue;
+        }
+        if (depth >= maxNestedRuleDepth) {
+          pushLimitOnce(`max-nested-rule-depth:${maxNestedRuleDepth}`);
+          continue;
+        }
+        await collectNestedRules(join(absoluteDir, entry.name), relativePath, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!NESTED_RULE_NAMES.has(entry.name)) continue;
+      if (noteSymlinkOrSensitive(relativePath, entry.name)) continue;
+      if (!candidates.has(relativePath)) {
+        candidates.set(relativePath, {
+          relativePath,
+          absolutePath: join(absoluteDir, entry.name),
+          kind: kindForRelativePath(relativePath),
+        });
+      }
+    }
+  };
+
   const rootFiles = ["AGENTS.md", "CLAUDE.md", "README.md"];
   if (includeDotfiles) rootFiles.push(".github/muse-instructions.md");
 
@@ -1332,6 +1402,11 @@ async function discoverProjectRulesImpl(
     await collectDirect(
       join(readRoot.real, "docs"),
       workspaceRelative(ctx, join(readRoot.real, "docs"), readRoot.real),
+    );
+    await collectNestedRules(
+      readRoot.real,
+      workspaceRelative(ctx, readRoot.real, readRoot.real),
+      0,
     );
   }
 

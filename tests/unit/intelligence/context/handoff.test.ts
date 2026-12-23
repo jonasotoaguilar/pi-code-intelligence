@@ -181,6 +181,33 @@ describe("handoff bundle (slice 7)", () => {
     assert.equal(outcome.stale[0]?.symbol, "oldGo");
   });
 
+  it("Unicode rename: oldGo renamed to oldGoé is withheld under the old name; exact Unicode symbol still matches", async () => {
+    const goPath = "src/main.go";
+    const renamed = createBuiltInRereadRetriever(async () => new TextEncoder().encode("package main\nfunc oldGoé() {}\n"));
+    const oldRef: HandoffSpan = {
+      relativePath: goPath, language: "go", tier: "verified-syntax",
+      contentHash: "a".repeat(64), startLine: 1, endLine: 2, symbol: "oldGo",
+    };
+    // `é` continues the identifier: `oldGo` is only a prefix of `oldGoé`, never a boundary match.
+    assert.deepEqual(await renamed([oldRef], current), [], "renamed-to-Unicode-suffixed symbol must be withheld");
+    // No-range form obeys the same Unicode boundary.
+    const { startLine: _s, endLine: _e, ...noRange } = oldRef;
+    assert.deepEqual(await renamed([noRange], current), []);
+    // A preceding Unicode letter also continues the identifier (`éoldGo` ≠ `oldGo`).
+    const prefixed = createBuiltInRereadRetriever(async () => new TextEncoder().encode("package main\nvar éoldGo = 1\n"));
+    assert.deepEqual(await prefixed([oldRef], current), []);
+    // The exact present symbol still re-emits fresh, label preserved, hash current.
+    const keptText = "package main\nfunc oldGo() {}\n";
+    const kept = createBuiltInRereadRetriever(async () => new TextEncoder().encode(keptText));
+    const fresh = await kept([{ ...oldRef, symbol: "oldGoé", tier: "textual-partial" }], current);
+    assert.equal(fresh.length, 0, "oldGoé is not present in the oldGo file");
+    const freshKept = await kept([oldRef], current);
+    assert.equal(freshKept.length, 1);
+    assert.equal(freshKept[0]?.contentHash, sha256Hex(new TextEncoder().encode(keptText)));
+    const renamedPresent = await renamed([{ ...oldRef, symbol: "oldGoé" }], current);
+    assert.equal(renamedPresent.length, 1, "the exact Unicode symbol matches at a real boundary");
+  });
+
   it("works against a real temp git repo: identity + fingerprint key the bundle", async () => {
     // Real git is the honest fixture here; without it the test abstains with a clear skip.
     try {

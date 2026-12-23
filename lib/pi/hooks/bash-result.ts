@@ -117,6 +117,8 @@ export interface BashFacts {
   completeness: Completeness;
   /** Lines and bytes the display cut, and the totals it cut them from. */
   displayOmitted?: { lines: number; bytes: number; totalLines: number; totalBytes: number };
+  /** True when the host reported the capture itself truncated (`structuredContent.truncated` or `details.truncation.truncated`): counts from it are partial, never clean. */
+  truncated?: boolean;
   /** True when the host moved the complete output to a file instead of the visible text. */
   spilled: boolean;
 }
@@ -436,12 +438,16 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
       captureLevel: visibleText === "" ? "none" : "partial",
       completeness: "partial",
       spilled,
+      ...(details?.truncation?.truncated === true ? { truncated: true } : {}),
       ...(displayOmitted === undefined ? {} : { displayOmitted }),
     };
   }
 
   const spillFailed = structured.full_output_error !== undefined || details?.fullOutputError !== undefined;
   const complete = structured.truncated !== true && !spillFailed;
+  // Native truncation flag: structuredContent wins, details.truncation corroborates.
+  // Display-only omission (details totals with truncated unset) does not set this.
+  const captureTruncated = structured.truncated === true || details?.truncation?.truncated === true;
   const exitCode = typeof structured.exit_code === "number" ? structured.exit_code : undefined;
   return {
     command,
@@ -451,6 +457,7 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
     captureLevel: complete ? "host-received" : "partial",
     completeness: complete ? "complete" : "partial",
     spilled,
+    ...(captureTruncated ? { truncated: true } : {}),
     ...(displayOmitted === undefined ? {} : { displayOmitted }),
   };
 }
@@ -1159,6 +1166,7 @@ async function observeBashResult(
       try {
         const evidence = produceFromCaptured({
           text: facts.capturedText,
+          ...(facts.truncated === true ? { truncated: true } : {}),
           ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
           ...(deps.workspace?.() === undefined ? {} : { workspaceRoot: deps.workspace?.()?.root }),
         });

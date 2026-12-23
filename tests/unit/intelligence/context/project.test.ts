@@ -395,6 +395,36 @@ describe("project rules discovery", () => {
     }
   });
 
+  test("discovers nested AGENTS/CLAUDE rule files bounded by depth, ignore policy and caps", async () => {
+    const tree = makeTempTree();
+    try {
+      tree.write("new/AGENTS.md", "# Nested rule\nScoped to new/.\n");
+      tree.write("packages/ui/CLAUDE.md", "# UI rule\n");
+      tree.write("node_modules/evil/AGENTS.md", "# vendored\n");
+      tree.write(".hidden/AGENTS.md", "# hidden\n");
+      tree.write("a/b/c/d/e/AGENTS.md", "# too deep\n");
+      const runner = scriptedRunner(() => commandResult({ stdout: "" }));
+      const provider = createProjectContextProvider(runner);
+      const outcome = await provider.discoverProjectRules(ctxFor(tree.root));
+      assert.ok("value" in outcome, outcome.status);
+      if (!("value" in outcome)) return;
+      const paths = outcome.value.items.map((item) => item.relativePath);
+      assert.ok(paths.includes("new/AGENTS.md"), paths.join(","));
+      assert.ok(paths.includes("packages/ui/CLAUDE.md"), paths.join(","));
+      assert.equal(outcome.value.items.find((i) => i.relativePath === "new/AGENTS.md")?.kind, "project-rules");
+      assert.ok(!paths.some((p) => p.includes("node_modules")), "ignored directories are never walked");
+      assert.ok(!paths.some((p) => p.includes(".hidden")), "dot directories are skipped without opt-in");
+      assert.ok(!paths.includes("a/b/c/d/e/AGENTS.md"), "beyond the nested depth cap is not discovered");
+      if (outcome.status === "partial") {
+        assert.ok(outcome.limits.some((l) => l.startsWith("max-nested-rule-depth:")), outcome.limits.join(","));
+      } else {
+        assert.fail(`expected partial naming the depth cap, got ${outcome.status}`);
+      }
+    } finally {
+      tree.cleanup();
+    }
+  });
+
   test("dotfiles load only with explicit opt-in; empty root is no-matches; no readRoots is denied", async () => {
     const tree = makeTempTree();
     try {

@@ -1,5 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -1238,9 +1238,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           if (box.state.config.features.staticAnalysis === true) {
             const lint = detectedCommand(discovery, "lint");
             if (lint.status === "detected" && lint.argv !== null && lint.argv.length > 0) {
+              // A nested package's script runs in its own package directory; a bare
+              // root invocation would run a script that does not exist there.
+              const lintCwd =
+                lint.cwd !== undefined && lint.cwd !== "" && !lint.cwd.split("/").includes("..")
+                  ? join(workspace.root, lint.cwd)
+                  : workspace.root;
               const produced = await produceFromConfiguredCommand({
                 argv: lint.argv,
-                cwd: workspace.root,
+                cwd: lintCwd,
                 runner,
                 format: "auto",
                 timeoutMs: Math.min(30_000, Math.max(100, Math.floor(input.deadlineMs) || 100)),

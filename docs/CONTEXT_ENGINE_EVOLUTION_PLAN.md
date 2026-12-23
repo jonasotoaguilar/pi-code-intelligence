@@ -383,12 +383,22 @@ production execution is the detected lint command only (bounded injected runner,
 no shell) when both slice gates are on — build/test are never auto-run; a JS
 lint command is detected only when a `lint` script is present in
 `package.json` and a lockfile names the package manager (a lockfile alone
-never implies a runnable command), and truncated recognized captures are
+never implies a runnable command), a script in a nested `package.json` runs
+in that package directory (relative `cwd` on the detected command) never at
+the root, nested `AGENTS.md`/`CLAUDE.md` rules are discovered by a bounded
+walk (shared scan budget, default depth cap 4 named
+`max-nested-rule-depth:<n>`, ignored/dot/sensitive/symlink-skipping),
+porcelain XY shapes are validated (`ZZ`-style records count as
+`malformed-records:<n>` and stay uncacheable), the native Bash truncation
+flag (`structuredContent.truncated` / `details.truncation.truncated`) reaches
+the captured producer, and truncated recognized captures are
 `partial` with a named truncation limit and incomplete counts, never a clean
 complete zero (static vs executed-test labels preserved); slice 7
 same-worktree mismatch re-retrieves fresh spans (injected retriever, used as
 supplied, or the built-in reread, which verifies range and recorded symbol
-against current bytes and withholds deleted symbols — an honest re-retrieve
+against current bytes at a Unicode-aware identifier boundary (so
+`oldGo` → `oldGoé` renames are withheld under the old name) and withholds
+deleted/renamed symbols — an honest re-retrieve
 with nothing delivered for them, never re-emitted as verified) with sender
 spans withheld, cross-worktree rejected without consulting the retriever. Slice 8 (partial-overlap
 delta, dense NL-query experiment, external fetch) remains deferred, each item still

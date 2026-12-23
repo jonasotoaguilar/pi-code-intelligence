@@ -2496,6 +2496,53 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.match(text, /lint command: unknown/, text);
   });
 
+  test("projectContext: nested new/AGENTS.md edit delivers fresh nested rules in production (prompts disabled)", async () => {
+    const runner = fakeRunner({ status: " M new/AGENTS.md\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "new"), { recursive: true });
+    await writeFile(join(cwd, "new", "AGENTS.md"), "nested rule v1\n", "utf8");
+    await start(host, ctx);
+    const first = await emitPrompt(host, ctx);
+    assert.match(first, /nested rule v1/, `nested rule must reach the production prompt: ${first}`);
+    assert.doesNotMatch(first, /Project rules: unknown/);
+    await writeFile(join(cwd, "new", "AGENTS.md"), "nested rule v2 fresh\n", "utf8");
+    const second = await emitPrompt(host, ctx);
+    assert.match(second, /nested rule v2 fresh/, `second nested edit must not serve stale/unknown rules: ${second}`);
+    assert.doesNotMatch(second, /nested rule v1/);
+  });
+
+  test("staticAnalysis: lint script only in nested packages/ui/package.json runs bounded in that package dir, never at the root", async () => {
+    const calls: Array<{ command: string; args: readonly string[]; cwd?: string }> = [];
+    const runner = {
+      calls,
+      async run(command: string, request: { args: readonly string[]; cwd?: string }) {
+        calls.push({ command, args: request.args, cwd: request.cwd });
+        const base: CommandResult = { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false, cancelled: false, truncated: false };
+        if (command === "git" && request.args.includes("rev-parse")) return { ...base, stdout: "head-fixed\n" };
+        if (command === "git" && request.args.includes("status")) return { ...base, stdout: " M packages/ui/package.json\u0000" };
+        if (command === "git" && request.args.includes("diff") && request.args.includes("--name-status")) return { ...base, stdout: "M\u0000packages/ui/package.json\u0000" };
+        if (command === "git") return { ...base, stdout: "" };
+        return { ...base, exitCode: 1, stdout: "", stderr: "src/bad.ts(1,1): error TS9999: nested lint diag\n" };
+      },
+    } as never;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "packages", "ui"), { recursive: true });
+    await writeFile(join(cwd, "packages", "ui", "package.json"), JSON.stringify({ name: "ui", scripts: { lint: "eslint ." } }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    const npmCalls = calls.filter((c) => c.command === "npm");
+    assert.ok(npmCalls.length >= 1, `nested lint must run: ${JSON.stringify(calls)}`);
+    for (const call of npmCalls) {
+      assert.ok(call.args.includes("lint"), JSON.stringify(call));
+      assert.ok((call.cwd ?? "").endsWith(join("packages", "ui")), `lint must run in the package dir, not the root: ${JSON.stringify(call)} (workspace ${cwd})`);
+    }
+    assert.match(text, /TS9999/, text);
+    assert.match(text, /packages\/ui\/package\.json/, `provenance names the nested manifest: ${text}`);
+  });
+
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
     const secretClient = {
       context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],

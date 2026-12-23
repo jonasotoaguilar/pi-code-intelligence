@@ -4,7 +4,9 @@
  * Consumes the existing `project.ts` provider behind an in-memory, session-scoped,
  * fingerprint-keyed cache; performs language-neutral ecosystem discovery over an
  * already-enumerated path list (detected, never assumed — `unknown` when no known
- * manifest is present); orders project rules into the stable prompt prefix
+ * manifest is present; a JS script is bound to its own manifest's directory via
+ * the detected command's relative `cwd`, so a nested package script never runs
+ * at the root); orders project rules into the stable prompt prefix
  * deterministically; and classifies changed files into a semantic changed-symbol
  * diff only where CIE facts + a non-textual tier support symbol identity, falling
  * back honestly to labelled textual hunks otherwise. This module executes nothing
@@ -48,6 +50,13 @@ export interface DetectedCommand {
   readonly command: string;
   /** Manifest or lockfile the detection came from; `unknown` when undetected. */
   readonly provenance: string;
+  /**
+   * Repo-relative package directory the command must run in when its script
+   * lives in a nested manifest (e.g. `packages/ui` for `packages/ui/package.json`).
+   * Absent for root-manifest commands, which run at the workspace root. A nested
+   * script is never run at the root, where that script does not exist.
+   */
+  readonly cwd?: string;
   readonly reason?: string;
 }
 
@@ -201,9 +210,21 @@ export function discoverEcosystems(
         } else if (lock === undefined) {
           put(kind, undefined, "package manager undetected: no known lockfile present");
         } else {
-          const argv = kind === "test" ? [lock.manager, "test"] : [lock.manager, "run", kind];
-          put(kind, argv);
-          commands[kind] = { ...commands[kind]!, provenance: scriptManifest };
+          // The script belongs to *its* manifest's directory: a nested
+          // `packages/ui/package.json` script runs bounded in `packages/ui`,
+          // never as a bare root invocation whose script does not exist.
+          const scriptDir = scriptManifest.includes("/") ? scriptManifest.split("/").slice(0, -1).join("/") : "";
+          if (scriptDir.split("/").includes("..")) {
+            put(kind, undefined, `${kind} script manifest path escapes the workspace: ${scriptManifest}`);
+          } else {
+            const argv = kind === "test" ? [lock.manager, "test"] : [lock.manager, "run", kind];
+            put(kind, argv);
+            commands[kind] = {
+              ...commands[kind]!,
+              provenance: scriptManifest,
+              ...(scriptDir === "" ? {} : { cwd: scriptDir }),
+            };
+          }
         }
       }
     } else {
@@ -427,7 +448,15 @@ export interface GitStatusEntry {
   readonly previousPath?: string;
 }
 
-/** Parse `git status --porcelain=v1 -z` output; malformed records are counted, never guessed. */
+const PORCELAIN_V1_CODES: ReadonlySet<string> = new Set([" ", "M", "T", "A", "D", "R", "C", "U", "?", "!"]);
+
+/**
+ * Parse `git status --porcelain=v1 -z` output; malformed records are counted, never guessed.
+ * A record is malformed unless it is exactly `XY <path>` with X/Y porcelain v1 codes
+ * (` `, M, T, A, D, R, C, U, plus paired `??`/`!!`), a non-empty path, and R/C only in X
+ * (the worktree code never carries rename/copy). Anything else — e.g. a v2-shaped or
+ * invented pair like `ZZ` — is counted malformed so fingerprint callers stay uncacheable.
+ */
 export function parseGitStatusPorcelainZ(text: string): { readonly entries: readonly GitStatusEntry[]; readonly malformed: number } {
   const tokens = text.split("\u0000");
   const entries: GitStatusEntry[] = [];
@@ -437,13 +466,25 @@ export function parseGitStatusPorcelainZ(text: string): { readonly entries: read
     const token = tokens[index] ?? "";
     index += 1;
     if (token === "") continue;
-    if (token.length < 3 || token[2] !== " ") {
+    if (token.length < 4 || token[2] !== " ") {
       malformed += 1;
       continue;
     }
     const indexCode = token[0] as string;
     const worktreeCode = token[1] as string;
     const path = token.slice(3);
+    if (
+      !PORCELAIN_V1_CODES.has(indexCode) ||
+      !PORCELAIN_V1_CODES.has(worktreeCode) ||
+      path === "" ||
+      ((indexCode === "?" || indexCode === "!") !== (worktreeCode === indexCode)) ||
+      ((worktreeCode === "?" || worktreeCode === "!") && worktreeCode !== indexCode) ||
+      worktreeCode === "R" ||
+      worktreeCode === "C"
+    ) {
+      malformed += 1;
+      continue;
+    }
     if (indexCode === "R" || indexCode === "C") {
       const previousRaw = tokens[index];
       index += 1;

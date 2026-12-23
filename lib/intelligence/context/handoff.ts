@@ -77,14 +77,32 @@ export type WorktreeReadInside = (relativePath: string) => Promise<Uint8Array | 
 
 function containsSymbol(line: string, symbol: string): boolean {
   if (symbol === "") return false;
-  const isIdent = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
+  // Unicode-aware identifier continuation: a letter/digit/mark from any script
+  // (e.g. `é` in `oldGoé`) continues the identifier, so a renamed symbol is
+  // never matched under its old ASCII prefix. `$` is kept for JS-style names.
+  const isIdentChar = (ch: string): boolean => /[\p{L}\p{N}\p{M}_$]/u.test(ch);
+  const charBefore = (index: number): string => {
+    if (index <= 0) return "";
+    const code = line.codePointAt(index - 1);
+    if (code !== undefined && code > 0xffff) return String.fromCodePoint(code);
+    if (index >= 2) {
+      const pair = line.codePointAt(index - 2);
+      if (pair !== undefined && pair > 0xffff) return String.fromCodePoint(pair);
+    }
+    return line[index - 1] ?? "";
+  };
+  const charAfter = (index: number): string => {
+    if (index >= line.length) return "";
+    const code = line.codePointAt(index);
+    return code === undefined ? "" : String.fromCodePoint(code);
+  };
   let from = 0;
   for (;;) {
     const at = line.indexOf(symbol, from);
     if (at < 0) return false;
-    const before = at === 0 ? "" : (line[at - 1] as string);
-    const after = line[at + symbol.length] ?? "";
-    if ((before === "" || !isIdent(before)) && (after === "" || !isIdent(after))) return true;
+    const before = charBefore(at);
+    const after = charAfter(at + symbol.length);
+    if ((before === "" || !isIdentChar(before)) && (after === "" || !isIdentChar(after))) return true;
     from = at + Math.max(1, symbol.length);
   }
 }
