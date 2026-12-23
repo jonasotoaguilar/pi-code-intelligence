@@ -182,6 +182,20 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "Context Engine evolution slice 3: `lib/pi/index.ts` reads it in the bash-result hook features and the structural composition; with it on, captured output / repo-configured commands produce generic normalized diagnostics (static vs executed-test labelled, unavailable/unknown honest) and the claim gate widens to labelled claims with that evidence. It ships off because false-contradiction risk needs measured evidence first, and with it off no capture is parsed for diagnostics and verification is the shipped wrapper exactly",
     readers: [{ path: "lib/pi/index.ts", symbol: "features.staticAnalysis" }],
   },
+  "features.memoryContext": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Engine evolution slice 6: `lib/pi/index.ts` reads it at prompt-hook registration and per turn; with it on, advisory memory is read only through a client the host injects at registration (none shipped, none loaded), secret-redacted and advisory-labelled, and writes stay off at the boundary itself. It ships off because no host client is wired by default, and with it off no client is consulted and the prompt is byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.memoryContext" }],
+  },
+  "features.handoffContext": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Engine evolution slice 7: `lib/pi/index.ts` reads it at prompt-hook registration and per turn; with it on, a host-supplied handoff bundle keyed by worktree identity + revision (HEAD + dirty fingerprint) is re-verified (identity, revision, per-span content hashes) before delivery, mismatch re-retrieves/rejects, and language/tier labels are preserved, never upgraded. It ships off because the host owns bundle routing, and with it off no bundle is consumed and the prompt is byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.handoffContext" }],
+  },
   "features.rewrite": {
     value: true,
     status: "alive",
@@ -393,7 +407,9 @@ describe("shipped defaults (B04 audit)", () => {
       .filter(([, entry]) => entry.status === "alive")
       .map(([path]) => path);
     assert.deepEqual(alive.sort(), [
+      "features.handoffContext",
       "features.incrementalResults",
+      "features.memoryContext",
       "features.outputShaping",
       "features.plannerBudgets",
       "features.projectContext",

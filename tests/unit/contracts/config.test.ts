@@ -32,6 +32,8 @@ describe("DEFAULT_CONFIG", () => {
         plannerBudgets: false,
         projectContext: false,
         staticAnalysis: false,
+        memoryContext: false,
+        handoffContext: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -86,8 +88,8 @@ describe("DEFAULT_CONFIG", () => {
     assert.deepEqual(restartRequired(resolved.config, enabled.config), []);
   });
 
-  it("keeps the slice 2/3 context gates off until turned on explicitly, tighten-only in project layers", () => {
-    for (const key of ["projectContext", "staticAnalysis"] as const) {
+  it("keeps the slice 2/3/6/7 context gates off until turned on explicitly, tighten-only in project layers", () => {
+    for (const key of ["projectContext", "staticAnalysis", "memoryContext", "handoffContext"] as const) {
       assert.equal(DEFAULT_CONFIG.features[key], false);
       assert.equal(resolve().sources[`features.${key}`], "default");
       const enabled = resolve({ projectTrusted: true, session: { features: { [key]: true } } });

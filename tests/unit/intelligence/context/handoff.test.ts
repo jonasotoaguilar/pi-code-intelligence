@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { promisify } from "node:util";
+
+import {
+  createHandoffBundle,
+  handoffBundleKey,
+  renderHandoffBundle,
+  verifyHandoffBundle,
+  type HandoffBundle,
+  type HandoffSpan,
+} from "../../../../lib/intelligence/context/handoff.ts";
+import { gitFingerprint } from "../../../../lib/intelligence/context/project-wiring.ts";
+import { createCommandRunner } from "../../../../lib/providers/exec.ts";
+import { sha256Hex } from "../../../../lib/storage/hash.ts";
+import { resolveWorkspaceIdentity } from "../../../../lib/workspace/identity.ts";
+
+const execFileAsync = promisify(execFile);
+
+const span: HandoffSpan = {
+  relativePath: "src/main.go",
+  language: "go",
+  tier: "textual-partial",
+  contentHash: "a".repeat(64),
+  startLine: 1,
+  endLine: 10,
+};
+
+function bundle(overrides: Partial<HandoffBundle> = {}): HandoffBundle {
+  return {
+    schemaVersion: 1,
+    workspaceId: "ws-1",
+    head: "head-1",
+    dirtyFingerprint: "dirty-1",
+    manifestRevision: 7,
+    spans: [span],
+    ...overrides,
+  };
+}
+
+const current = {
+  identity: { id: "ws-1", root: "/repo", head: "head-1" },
+  revision: { head: "head-1", dirtyFingerprint: "dirty-1", manifestRevision: 7 },
+};
+
+describe("handoff bundle (slice 7)", () => {
+  it("preserves language/tier labels exactly and never upgrades textual-partial", () => {
+    const created = createHandoffBundle({
+      identity: current.identity,
+      revision: current.revision,
+      spans: [span, { relativePath: "src/a.py", language: "python", tier: "verified-syntax" }],
+    });
+    assert.equal(created.spans[0]?.tier, "textual-partial");
+    assert.equal(created.spans[0]?.language, "go");
+    assert.equal(created.spans[1]?.tier, "verified-syntax");
+    const rendered = renderHandoffBundle(created);
+    assert.match(rendered, /textual-partial/);
+    assert.match(rendered, /go/);
+  });
+
+  it("refuses absolute/traversal paths and dedupes identical refs", () => {
+    const created = createHandoffBundle({
+      identity: current.identity,
+      revision: current.revision,
+      spans: [
+        span,
+        span,
+        { relativePath: "../escape.ts", language: "typescript", tier: "verified-syntax" },
+        { relativePath: "/abs.ts", language: "typescript", tier: "verified-syntax" },
+      ],
+    });
+    assert.deepEqual(created.spans.map((s) => s.relativePath), ["src/main.go"]);
+  });
+
+  it("key is bound to worktree identity + HEAD/dirty revision", () => {
+    const base = bundle();
+    assert.notEqual(handoffBundleKey(base), handoffBundleKey(bundle({ dirtyFingerprint: "dirty-2" })));
+    assert.notEqual(handoffBundleKey(base), handoffBundleKey(bundle({ head: "head-2" })));
+    assert.notEqual(handoffBundleKey(base), handoffBundleKey(bundle({ workspaceId: "ws-2" })));
+    assert.equal(handoffBundleKey(base), handoffBundleKey(bundle()));
+  });
+
+  it("accepted when identity, revision and content hash all re-verify", async () => {
+    const outcome = await verifyHandoffBundle(bundle(), current, {
+      readContentHash: async () => "a".repeat(64),
+    });
+    assert.equal(outcome.status, "accepted");
+    assert.equal(outcome.action, "reuse");
+    assert.equal(outcome.spans[0]?.tier, "textual-partial");
+  });
+
+  it("cross-worktree bundle is rejected: no span leaks, re-retrieve supplies fresh ones", async () => {
+    const outcome = await verifyHandoffBundle(bundle(), {
+      identity: { id: "ws-other", root: "/other" },
+      revision: { dirtyFingerprint: "dirty-9" },
+    }, {
+      retrieve: async (refs) => refs.map((r) => ({ relativePath: r.relativePath, language: "go", tier: "textual-partial" as const })),
+    });
+    assert.equal(outcome.status, "re-retrieve");
+    assert.equal(outcome.reason, "cross-worktree");
+    // Fresh spans come from the retriever only; the bundle's content hash never rides along.
+    assert.ok(outcome.spans.every((s) => s.contentHash === undefined));
+  });
+
+  it("stale HEAD/dirty revision re-retrieves instead of reusing", async () => {
+    const outcome = await verifyHandoffBundle(bundle(), {
+      identity: current.identity,
+      revision: { head: "head-2", dirtyFingerprint: "dirty-1", manifestRevision: 7 },
+    });
+    assert.equal(outcome.status, "re-retrieve");
+    assert.deepEqual(outcome.spans, []);
+  });
+
+  it("content-hash mismatch marks only that span stale (partial), labels kept", async () => {
+    const two = bundle({
+      spans: [span, { relativePath: "src/b.py", language: "python", tier: "verified-syntax", contentHash: "b".repeat(64) }],
+    });
+    const outcome = await verifyHandoffBundle(two, current, {
+      readContentHash: async (path) => (path.endsWith(".go") ? "c".repeat(64) : "b".repeat(64)),
+    });
+    assert.equal(outcome.status, "partial");
+    assert.deepEqual(outcome.spans.map((s) => s.relativePath), ["src/b.py"]);
+    assert.equal(outcome.stale?.[0]?.relativePath, "src/main.go");
+    assert.equal(outcome.stale?.[0]?.tier, "textual-partial");
+  });
+
+  it("works against a real temp git repo: identity + fingerprint key the bundle", async () => {
+    // Real git is the honest fixture here; without it the test abstains with a clear skip.
+    try {
+      await execFileAsync("git", ["--version"]);
+    } catch {
+      return;
+    }
+    const root = await mkdtemp(join(tmpdir(), "pci-handoff-"));
+    try {
+      const git = (args: string[]) =>
+        execFileAsync("git", args, { cwd: root, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } });
+      await git(["init", "-q"]);
+      await git(["config", "user.email", "t@example.test"]);
+      await git(["config", "user.name", "t"]);
+      await writeFile(join(root, "main.go"), "package main\n", "utf8");
+      await git(["add", "."]);
+      await git(["commit", "-qm", "one"]);
+      const runner = createCommandRunner();
+      const resolution = await resolveWorkspaceIdentity({ cwd: root, runner });
+      assert.equal(resolution.status, "resolved");
+      if (resolution.status !== "resolved") return;
+      const fingerprint = await gitFingerprint(runner, { workspaceRoot: resolution.workspace.root });
+      assert.ok(fingerprint !== undefined);
+      const hash = sha256Hex(await readFile(join(root, "main.go")));
+      const created = createHandoffBundle({
+        identity: resolution.workspace,
+        revision: { head: resolution.workspace.head, dirtyFingerprint: fingerprint },
+        spans: [{ relativePath: "main.go", language: "go", tier: "textual-partial", contentHash: hash }],
+      });
+      const accepted = await verifyHandoffBundle(created, {
+        identity: resolution.workspace,
+        revision: { head: resolution.workspace.head, dirtyFingerprint: fingerprint },
+      }, { readContentHash: async () => sha256Hex(await readFile(join(root, "main.go"))) });
+      assert.equal(accepted.status, "accepted");
+
+      // Dirty the tree: the same bundle must now re-retrieve, not reuse.
+      await writeFile(join(root, "main.go"), "package main\n// changed\n", "utf8");
+      const dirty = (await gitFingerprint(runner, { workspaceRoot: resolution.workspace.root })) ?? "unknown";
+      const stale = await verifyHandoffBundle(created, {
+        identity: resolution.workspace,
+        revision: { head: resolution.workspace.head, dirtyFingerprint: dirty },
+      });
+      assert.equal(stale.status, "re-retrieve");
+      assert.deepEqual(stale.spans, []);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

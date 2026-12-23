@@ -562,6 +562,10 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "prefetch: off (prompts.enabled is off; no prompt hook is registered)",
       "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
       "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
+      "  token ledger: 500 delivered bytes, 125 estimated tokens (bytes/4, telemetry-only; no cutoff)",
+      "  ledger provider/cie: 1 entry, 0 bytes, 0 tokens",
+      "  ledger tool/explore: 1 entry, 400 bytes, 100 tokens",
+      "  ledger tool/recall: 1 entry, 100 bytes, 25 tokens",
       "  explore: calls: 1, bytes: 400",
       "  recall: calls: 1, bytes: 100",
       "  cie: calls: 1, bytes: 0",
@@ -1284,6 +1288,32 @@ test("doctor reports provider tokens, cost sources and TTFT only for observed re
   assert.match(report, /^  ttft: avg 250 ms over 1 response\(s\), max 250 ms$/m);
   assert.match(report, /^  turn duration: avg 900 ms over 1 response\(s\), max 900 ms$/m);
   assert.match(report, /^  token estimate: 100 \(bytes\/4, not billing\)$/m);
+  // Slice 5: the token ledger rides the same telemetry block, telemetry-only (no cutoff).
+  assert.match(report, /^  token ledger: 400 delivered bytes, 100 estimated tokens/m);
+  assert.match(report, /ledger tool\/explore: 1 entry, 400 bytes, 100 tokens/);
+  assert.match(report, /token ledger cache: read 30 over 1 report\(s\), write 10 over 1 report\(s\)/);
+});
+
+test("doctor reports the slice 6 memory boundary and slice 7 handoff only when wired", () => {
+  const bare = formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT });
+  assert.doesNotMatch(bare, /^memory:/m);
+  assert.doesNotMatch(bare, /^handoff:/m);
+
+  const off = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    memory: { enabled: false, clientInjected: false, writesEnabled: false },
+  });
+  assert.match(off, /^memory: off .*writes off/m);
+
+  const unavailable = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    memory: { enabled: true, clientInjected: false, writesEnabled: false },
+    handoff: { status: "rejected", spans: 0 },
+  });
+  assert.match(unavailable, /^memory: unavailable \(no host-supplied client/m);
+  assert.match(unavailable, /^handoff: rejected/m);
 });
 
 test("doctor keeps estimated catalog cost distinct from provider-reported and bytes/4", () => {

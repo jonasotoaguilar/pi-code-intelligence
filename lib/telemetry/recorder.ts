@@ -8,7 +8,9 @@ import {
   type TelemetryRecallOutcome,
   type TelemetryShapingOutcome,
   type TelemetrySink,
+  type TokenLedgerEntry,
 } from "../../contracts/telemetry.ts";
+import { sanitizeTokenLedger } from "./ledger.ts";
 import {
   boundTelemetryText,
   estimateTokens,
@@ -88,6 +90,8 @@ export interface TelemetryCallEnd {
   /** The raw command line; the recorder keeps only a redacted shape of it. */
   command?: string;
   nonCode?: NonCodeCounters;
+  /** Slice 5 additive token-ledger entries; sanitized/bounded at the edge, never enforced. */
+  tokenLedger?: readonly TokenLedgerEntry[];
   /** Source text supplier; called only when `includeSource` is on. */
   source?: () => string;
   /** Host-reported assistant usage (pinned Pi `Usage`); sanitized to allow-listed numbers only. */
@@ -152,6 +156,7 @@ interface EventFields {
   source?: string;
   command?: string;
   nonCode?: NonCodeCounters;
+  tokenLedger?: readonly TokenLedgerEntry[];
   dropped?: number;
   providerUsage?: ProviderUsage;
   ttftMs?: number;
@@ -251,6 +256,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
       ...(fields.source === undefined || fields.source.length === 0 ? {} : { source: fields.source }),
       ...(fields.dropped === undefined || fields.dropped <= 0 ? {} : { dropped: fields.dropped }),
       ...(fields.nonCode === undefined ? {} : { nonCode: fields.nonCode }),
+      ...(fields.tokenLedger === undefined || fields.tokenLedger.length === 0 ? {} : { tokenLedger: [...fields.tokenLedger] }),
       ...(fields.providerUsage === undefined ? {} : { providerUsage: fields.providerUsage }),
       ...(fields.ttftMs === undefined ? {} : { ttftMs: fields.ttftMs }),
       ...(fields.turnDurationMs === undefined ? {} : { turnDurationMs: fields.turnDurationMs }),
@@ -413,6 +419,7 @@ export function createTelemetryRecorder(options: TelemetryRecorderOptions): Tele
                 ...(source === undefined ? {} : { source }),
                 ...(end.command === undefined ? {} : { command: end.command }),
                 ...(end.nonCode === undefined ? {} : { nonCode: nonCodeCounters(end.nonCode) }),
+                ...(end.tokenLedger === undefined ? {} : { tokenLedger: sanitizeTokenLedger(end.tokenLedger) }),
                 providerUsage: sanitizeProviderUsage(end.providerUsage),
                 ttftMs: sanitizeDurationMs(end.ttftMs),
                 turnDurationMs: sanitizeDurationMs(end.turnDurationMs),

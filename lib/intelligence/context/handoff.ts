@@ -1,0 +1,274 @@
+/**
+ * Cross-agent handoff bundle (Context Engine evolution slice 7, plan §7).
+ *
+ * The bundle is keyed by worktree identity + revision (HEAD plus dirty-content fingerprint,
+ * matching CIE manifest/workspace identity). It carries span references only — never source
+ * text — plus the language/tier label each span was produced under. Labels travel exactly and
+ * are never upgraded on receipt: a textual-partial span stays textual. The receiving side
+ * re-verifies identity, revision and per-span content hashes before trusting anything; any
+ * mismatch means re-retrieve (fresh spans from the receiver's own retrieval), never reuse of
+ * the sender's spans, and a bundle from another worktree is rejected outright so no cross-
+ * worktree content can leak. The host still owns delegation/routing; this module only
+ * produces/consumes the keyed bundle through the existing session-context surface (identity
+ * resolution + fingerprint probes live at the call site).
+ */
+
+import { createHash } from "node:crypto";
+
+import type { WorkspaceIdentity } from "../../../contracts/workspace.ts";
+import type { DiffLanguageTier } from "./project-wiring.ts";
+
+export type HandoffLanguageTier = DiffLanguageTier;
+
+const TIERS: ReadonlySet<string> = new Set(["verified-syntax", "delegated-AST", "textual-partial", "unknown"]);
+
+/** One handed-off span reference. Labels are the producer's, preserved verbatim. */
+export interface HandoffSpan {
+  readonly relativePath: string;
+  readonly language: string;
+  /** Producer tier, never upgraded on receipt (textual-partial stays textual). */
+  readonly tier: HandoffLanguageTier;
+  readonly contentHash?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly symbol?: string;
+}
+
+export interface HandoffRevision {
+  readonly head?: string;
+  readonly dirtyFingerprint: string;
+  readonly manifestRevision?: number;
+}
+
+export interface HandoffBundle {
+  readonly schemaVersion: 1;
+  readonly workspaceId: string;
+  readonly head?: string;
+  readonly dirtyFingerprint: string;
+  readonly manifestRevision?: number;
+  readonly spans: readonly HandoffSpan[];
+}
+
+export interface HandoffCurrent {
+  readonly identity: Pick<WorkspaceIdentity, "id" | "root"> & Partial<Pick<WorkspaceIdentity, "head">>;
+  readonly revision: HandoffRevision;
+}
+
+export type HandoffVerifyStatus = "accepted" | "partial" | "re-retrieve";
+
+export interface HandoffVerifyOutcome {
+  readonly status: HandoffVerifyStatus;
+  readonly action: "reuse" | "re-retrieve";
+  readonly reason?: "cross-worktree" | "revision-mismatch" | "content-mismatch";
+  /** Spans trusted for delivery. On re-retrieve these are the retriever's fresh spans, or none. */
+  readonly spans: readonly HandoffSpan[];
+  /** Spans whose re-verification failed; their labels are preserved for reporting. */
+  readonly stale: readonly HandoffSpan[];
+  readonly detail: string;
+}
+
+export type HandoffRetriever = (
+  refs: readonly HandoffSpan[],
+  current: HandoffCurrent,
+) => Promise<readonly HandoffSpan[]>;
+
+function isSafeRelativePath(path: string): boolean {
+  if (path.trim() === "" || path.startsWith("/") || path.includes("\\") || path.includes("\u0000")) return false;
+  return !path.split("/").some((part) => part === ".." || part === "");
+}
+
+/** Preserve a producer label exactly; an unrecognized tier is a downgrade to `unknown`, never an upgrade. */
+function preserveTier(tier: string | undefined): HandoffLanguageTier {
+  return tier !== undefined && TIERS.has(tier) ? (tier as HandoffLanguageTier) : "unknown";
+}
+
+function normalizeSpan(span: HandoffSpan): HandoffSpan | undefined {
+  if (!isSafeRelativePath(span.relativePath)) return undefined;
+  const language = span.language?.trim() ? span.language.trim().slice(0, 48) : "unknown";
+  return {
+    relativePath: span.relativePath,
+    language,
+    tier: preserveTier(span.tier),
+    ...(span.contentHash !== undefined && span.contentHash.trim() !== "" ? { contentHash: span.contentHash.trim() } : {}),
+    ...(span.startLine !== undefined && Number.isFinite(span.startLine) ? { startLine: Math.floor(span.startLine) } : {}),
+    ...(span.endLine !== undefined && Number.isFinite(span.endLine) ? { endLine: Math.floor(span.endLine) } : {}),
+    ...(span.symbol !== undefined && span.symbol.trim() !== "" ? { symbol: span.symbol.trim().slice(0, 200) } : {}),
+  };
+}
+
+/**
+ * Build a bundle keyed by the producer's worktree identity + revision. Unsafe paths are refused
+ * and duplicate refs collapse to the first (labels of the first producer win — never merged up).
+ */
+export function createHandoffBundle(input: {
+  readonly identity: Pick<WorkspaceIdentity, "id">;
+  readonly revision: HandoffRevision;
+  readonly spans: readonly HandoffSpan[];
+}): HandoffBundle {
+  const seen = new Set<string>();
+  const spans: HandoffSpan[] = [];
+  for (const raw of input.spans) {
+    const span = normalizeSpan(raw);
+    if (span === undefined) continue;
+    const key = `${span.relativePath}\u0000${span.startLine ?? ""}\u0000${span.endLine ?? ""}\u0000${span.symbol ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    spans.push(span);
+  }
+  return {
+    schemaVersion: 1,
+    workspaceId: input.identity.id,
+    ...(input.revision.head !== undefined ? { head: input.revision.head } : {}),
+    dirtyFingerprint: input.revision.dirtyFingerprint,
+    ...(input.revision.manifestRevision !== undefined ? { manifestRevision: input.revision.manifestRevision } : {}),
+    spans,
+  };
+}
+
+/** Stable key over worktree identity + revision; any part changing changes the key. */
+export function handoffBundleKey(bundle: HandoffBundle): string {
+  return createHash("sha256")
+    .update(
+      [
+        bundle.workspaceId,
+        bundle.head ?? "",
+        bundle.dirtyFingerprint,
+        bundle.manifestRevision === undefined ? "" : String(bundle.manifestRevision),
+      ].join("\u0000"),
+    )
+    .digest("hex");
+}
+
+function revisionMatches(bundle: HandoffBundle, current: HandoffCurrent): boolean {
+  if (bundle.dirtyFingerprint !== current.revision.dirtyFingerprint) return false;
+  const bundleHead = bundle.head ?? current.identity.head;
+  const currentHead = current.revision.head ?? current.identity.head;
+  if (bundleHead !== undefined && currentHead !== undefined && bundleHead !== currentHead) return false;
+  if (
+    bundle.manifestRevision !== undefined &&
+    current.revision.manifestRevision !== undefined &&
+    bundle.manifestRevision !== current.revision.manifestRevision
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function freshSpans(
+  bundle: HandoffBundle,
+  current: HandoffCurrent,
+  retrieve: HandoffRetriever | undefined,
+): Promise<readonly HandoffSpan[]> {
+  if (retrieve === undefined) return [];
+  const retrieved = await retrieve(bundle.spans, current);
+  const spans: HandoffSpan[] = [];
+  for (const raw of retrieved) {
+    const span = normalizeSpan(raw);
+    if (span !== undefined) spans.push(span);
+  }
+  return spans;
+}
+
+/**
+ * Receiving side: re-verify before trusting. Cross-worktree bundles are rejected (the sender's
+ * spans are never delivered); revision or content-hash mismatch re-retrieves. When a retriever
+ * is supplied its fresh spans (with their own labels, preserved) are returned instead.
+ */
+export async function verifyHandoffBundle(
+  bundle: HandoffBundle,
+  current: HandoffCurrent,
+  options: {
+    readonly readContentHash?: (relativePath: string) => Promise<string | undefined>;
+    readonly retrieve?: HandoffRetriever;
+  } = {},
+): Promise<HandoffVerifyOutcome> {
+  if (bundle.workspaceId !== current.identity.id) {
+    return {
+      status: "re-retrieve",
+      action: "re-retrieve",
+      reason: "cross-worktree",
+      spans: await freshSpans(bundle, current, options.retrieve),
+      stale: bundle.spans,
+      detail: "handoff bundle belongs to a different worktree; re-retrieve in this worktree",
+    };
+  }
+  if (!revisionMatches(bundle, current)) {
+    return {
+      status: "re-retrieve",
+      action: "re-retrieve",
+      reason: "revision-mismatch",
+      spans: await freshSpans(bundle, current, options.retrieve),
+      stale: bundle.spans,
+      detail: "handoff bundle revision does not match this worktree (HEAD/dirty fingerprint); re-retrieve",
+    };
+  }
+  if (options.readContentHash === undefined) {
+    return {
+      status: "accepted",
+      action: "reuse",
+      spans: bundle.spans,
+      stale: [],
+      detail: "worktree identity and revision re-verified",
+    };
+  }
+  const accepted: HandoffSpan[] = [];
+  const stale: HandoffSpan[] = [];
+  for (const span of bundle.spans) {
+    if (span.contentHash === undefined) {
+      accepted.push(span);
+      continue;
+    }
+    let currentHash: string | undefined;
+    try {
+      currentHash = await options.readContentHash(span.relativePath);
+    } catch {
+      currentHash = undefined;
+    }
+    if (currentHash !== undefined && currentHash === span.contentHash) {
+      accepted.push(span);
+    } else {
+      stale.push(span);
+    }
+  }
+  if (stale.length === 0) {
+    return { status: "accepted", action: "reuse", spans: accepted, stale, detail: "identity, revision and content hashes re-verified" };
+  }
+  if (accepted.length === 0) {
+    return {
+      status: "re-retrieve",
+      action: "re-retrieve",
+      reason: "content-mismatch",
+      spans: await freshSpans(bundle, current, options.retrieve),
+      stale,
+      detail: `${stale.length} handoff span(s) no longer match current content; re-retrieve`,
+    };
+  }
+  return {
+    status: "partial",
+    action: "reuse",
+    reason: "content-mismatch",
+    spans: accepted,
+    stale,
+    detail: `${stale.length} handoff span(s) stale and withheld; ${accepted.length} re-verified`,
+  };
+}
+
+/** Bounded rendering for delivery; labels printed exactly as produced. */
+export function renderHandoffBundle(bundle: HandoffBundle, maxBytes = 4096): string {
+  const cap = Math.max(128, Math.floor(maxBytes) || 4096);
+  const encoder = new TextEncoder();
+  const header = "Handoff (verified worktree+revision; labels preserved, never upgraded)";
+  const lines = [header];
+  let used = encoder.encode(header).length;
+  for (const span of bundle.spans) {
+    const range =
+      span.startLine !== undefined ? `:${span.startLine}${span.endLine !== undefined ? `-${span.endLine}` : ""}` : "";
+    const symbol = span.symbol !== undefined ? ` ${span.symbol}` : "";
+    const line = `- ${span.relativePath}${range}${symbol} (${span.language}, ${span.tier})`;
+    const bytes = encoder.encode(line).length + 1;
+    if (used + bytes > cap) break;
+    lines.push(line);
+    used += bytes;
+  }
+  return lines.join("\n");
+}

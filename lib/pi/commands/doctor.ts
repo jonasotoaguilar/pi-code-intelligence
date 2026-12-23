@@ -133,6 +133,19 @@ export interface DoctorVisibilityState {
 /** Why the prefetch arm did or did not inject, for the operator reading one line. */
 export type DoctorPrefetchState = PrefetchOutcome;
 
+/** Slice 6 memory-boundary state: injected-client-only, advisory reads, writes off. */
+export interface DoctorMemoryState {
+  enabled: boolean;
+  clientInjected: boolean;
+  writesEnabled: boolean;
+}
+
+/** Slice 7 newest handoff verification decision of this session. */
+export interface DoctorHandoffState {
+  status: "applied" | "omitted" | "unavailable" | "re-retrieve" | "rejected";
+  spans?: number;
+}
+
 /**
  * Whether the description seam can reach a request in this session (T4), and what carries it.
  *
@@ -175,6 +188,45 @@ export interface DoctorReport {
   prefetch?: DoctorPrefetchState;
   /** Whether the loadout description seam can reach a request, and what carries it (T4). */
   descriptionLoadout?: DoctorDescriptionLoadoutState;
+  /** Slice 6 memory boundary, when this registration wired one. */
+  memory?: DoctorMemoryState;
+  /** Slice 7 newest handoff verification decision, when one was observed. */
+  handoff?: DoctorHandoffState;
+}
+
+function memoryLine(state: DoctorMemoryState): string {
+  if (!state.enabled) return "memory: off (features.memoryContext is off; no client is consulted, writes off)";
+  if (!state.clientInjected) return "memory: unavailable (no host-supplied client injected; advisory reads only, writes off)";
+  return "memory: on (host-injected client only; advisory reads only, writes off)";
+}
+
+function handoffLine(state: DoctorHandoffState): string {
+  switch (state.status) {
+    case "applied": return `handoff: verified bundle delivered (${state.spans ?? 0} span(s); labels preserved)`;
+    case "re-retrieve": return "handoff: re-retrieve (identity/revision mismatch; bundle spans not trusted)";
+    case "rejected": return "handoff: rejected (cross-worktree bundle; no spans reused)";
+    case "unavailable": return "handoff: unavailable (verification could not complete this session)";
+    case "omitted": return "handoff: omitted (no verified bundle this session)";
+  }
+}
+
+function ledgerLines(summary: ReturnType<typeof summarizeTelemetry>): string[] {
+  const ledger = summary.ledger;
+  if (ledger === undefined || ledger.totals.entries === 0) return [];
+  const lines = [`  token ledger: ${ledger.totals.deliveredBytes} delivered bytes, ${ledger.totals.estimatedTokens} estimated tokens (bytes/4, telemetry-only; no cutoff)`];
+  if (ledger.totals.cacheReadReports > 0 || ledger.totals.cacheWriteReports > 0) {
+    lines.push(`  token ledger cache: read ${ledger.totals.cacheReadTokens} over ${ledger.totals.cacheReadReports} report(s), write ${ledger.totals.cacheWriteTokens} over ${ledger.totals.cacheWriteReports} report(s)`);
+  }
+  for (const kind of ["section", "provider", "tool"] as const) {
+    const bucket = ledger.entries[kind];
+    if (bucket === undefined) continue;
+    for (const name of Object.keys(bucket).sort()) {
+      const t = bucket[name]!;
+      lines.push(`  ledger ${kind}/${name}: ${t.entries} entr${t.entries === 1 ? "y" : "ies"}, ${t.deliveredBytes} bytes, ${t.estimatedTokens} tokens`);
+    }
+  }
+  if (ledger.omittedKeys > 0) lines.push(`  token ledger: ${ledger.omittedKeys} key(s) beyond the bound counted, not shown`);
+  return lines;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -195,6 +247,10 @@ export interface DoctorDeps {
   prefetch?(): DoctorPrefetchState | undefined;
   /** Optional: whether the description seam is reachable in this session, and what carries it. */
   descriptionLoadout?(): DoctorDescriptionLoadoutState | undefined;
+  /** Optional: slice 6 memory-boundary state, when a boundary exists for this registration. */
+  memory?(): DoctorMemoryState | undefined;
+  /** Optional: slice 7 newest handoff decision of this session. */
+  handoff?(): DoctorHandoffState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
 }
@@ -414,6 +470,7 @@ function telemetryLines(
     parts.push(`not retained: ${omitted}`);
   }
   const lines = [`telemetry: on (${parts.join(", ")})`];
+  lines.push(...ledgerLines(summary));
   lines.push(...providerTelemetryLines(summary));
   for (const [name, counters] of sortedEntries(summary.tools)) {
     lines.push(`  ${name}: calls: ${counters.calls}, bytes: ${counters.bytes}`);
@@ -536,6 +593,8 @@ export function formatDoctorReport({
   visibility,
   prefetch,
   descriptionLoadout,
+  memory,
+  handoff,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
@@ -568,6 +627,12 @@ export function formatDoctorReport({
   // and it is the one place an operator can see that the arm is on but unreachable.
   if (descriptionLoadout !== undefined) {
     lines.push(descriptionLoadoutLine(descriptionLoadout));
+  }
+  if (memory !== undefined) {
+    lines.push(memoryLine(memory));
+  }
+  if (handoff !== undefined) {
+    lines.push(handoffLine(handoff));
   }
   // No configuration gate: the observer records whether or not an arm is on, so its line is the
   // only place an operator can see that the claim machinery is live.
@@ -620,6 +685,8 @@ interface SafeReport {
   visibility?: DoctorVisibilityState;
   prefetch?: DoctorPrefetchState;
   descriptionLoadout?: DoctorDescriptionLoadoutState;
+  memory?: DoctorMemoryState;
+  handoff?: DoctorHandoffState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -683,6 +750,10 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     descriptionLoadout = undefined;
   }
+  let memory: DoctorMemoryState | undefined;
+  try { memory = deps.memory?.(); } catch { memory = undefined; }
+  let handoff: DoctorHandoffState | undefined;
+  try { handoff = deps.handoff?.(); } catch { handoff = undefined; }
   return {
     ...(features === undefined ? {} : { features }),
     storage,
@@ -694,6 +765,8 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(visibility === undefined ? {} : { visibility }),
     ...(prefetch === undefined ? {} : { prefetch }),
     ...(descriptionLoadout === undefined ? {} : { descriptionLoadout }),
+    ...(memory === undefined ? {} : { memory }),
+    ...(handoff === undefined ? {} : { handoff }),
   };
 }
 

@@ -36,6 +36,7 @@ import {
 } from "../../policy/compose.ts";
 import { resolveModelProfile, type ModelProfileResolution, type ModelSignal } from "../../policy/models.ts";
 import { resolveRole, type RoleResolution } from "../../policy/roles.ts";
+import { auditStablePrefixOrder, deliveredSectionOrder } from "../../intelligence/context/stable-prefix.ts";
 import { cwdOf, sessionIdsOf } from "../tools/session-context.ts";
 import { createPromptAssetReader, type PromptAssetReader } from "./assets.ts";
 import { createPromptPrefetch, type PromptPrefetch, type PromptPrefetchDeps } from "./prefetch.ts";
@@ -45,7 +46,27 @@ export interface PromptHookDiagnostics extends PromptDiagnostics {
   readonly prefetch?: PrefetchOutcome;
   /** Slice 2 project-rules decision; present only when the project-context dep exists. */
   readonly projectContext?: { readonly status: "applied" | "omitted" | "unavailable"; readonly bytes: number };
+  /** Slice 6 advisory-memory decision; present only when the memory dep exists. */
+  readonly memory?: { readonly status: "applied" | "omitted" | "unavailable"; readonly bytes: number };
+  /** Slice 7 verified-handoff decision; present only when the handoff dep exists. */
+  readonly handoff?: { readonly status: "applied" | "omitted" | "unavailable"; readonly bytes: number };
+  /** Slice 5 stable-prefix ordering audit for this pass; present when any gated dep exists. */
+  readonly stablePrefix?: { readonly ok: boolean; readonly order: readonly string[]; readonly violations: readonly string[] };
 }
+
+/** Input handed to the slice-6 memory gather (bounded, fail-soft). */
+export interface MemoryGatherInput {
+  readonly taskText?: string;
+  readonly cwd: string;
+  readonly sessionId?: string;
+  readonly branchId?: string;
+  readonly signal: AbortSignal;
+  readonly deadlineMs: number;
+}
+
+export const MEMORY_DEADLINE_MS = 5_000;
+export const MEMORY_MAX_BYTES = 4096;
+export const HANDOFF_MAX_BYTES = 4096;
 
 /** Input handed to the slice-2 project-rules gather (bounded, fail-soft). */
 export interface ProjectRulesGatherInput {
@@ -89,6 +110,23 @@ export interface PromptHookOptions {
   projectContext?: {
     enabled(): boolean;
     gather(input: ProjectRulesGatherInput): Promise<string | undefined>;
+  };
+  /**
+   * Slice 6 (gate `features.memoryContext`): absent or disabled means no gather runs and no
+   * advisory text is appended. When enabled, its bounded advisory text trails the stable prefix.
+   */
+  memory?: {
+    enabled(): boolean;
+    gather(input: MemoryGatherInput): Promise<string | undefined>;
+  };
+  /**
+   * Slice 7 (gate `features.handoffContext`): absent or disabled means no bundle is consumed.
+   * When enabled, only re-verified handoff text (identity + revision re-checked by the gather)
+   * trails the stable prefix after memory.
+   */
+  handoff?: {
+    enabled(): boolean;
+    gather(input: MemoryGatherInput): Promise<string | undefined>;
   };
   /** Receives effective-prompt diagnostics; never receives prompt text. */
   onDiagnostics?(diagnostics: PromptHookDiagnostics): void;
@@ -151,6 +189,7 @@ function diagnosticsOf(
   prefetch: PrefetchOutcome | undefined,
   skipped?: "forced-prompt",
   projectContext?: PromptHookDiagnostics["projectContext"],
+  extra?: Pick<PromptHookDiagnostics, "memory" | "handoff" | "stablePrefix">,
 ): PromptHookDiagnostics {
   return {
     ...buildPromptDiagnostics({
@@ -162,7 +201,37 @@ function diagnosticsOf(
     }),
     ...(prefetch === undefined ? {} : { prefetch }),
     ...(projectContext === undefined ? {} : { projectContext }),
+    ...(extra?.memory === undefined ? {} : { memory: extra.memory }),
+    ...(extra?.handoff === undefined ? {} : { handoff: extra.handoff }),
+    ...(extra?.stablePrefix === undefined ? {} : { stablePrefix: extra.stablePrefix }),
   };
+}
+
+/** Bounded gather for a volatile arm: failure degrades to an honest unavailable report. */
+async function gatherVolatile(
+  dep: PromptHookOptions["memory"],
+  input: MemoryGatherInput,
+  maxBytes: number,
+): Promise<{ text?: string; report: { status: "applied" | "omitted" | "unavailable"; bytes: number } }> {
+  if (dep === undefined) return { report: { status: "omitted", bytes: 0 } };
+  try {
+    const gathered = await dep.gather(input);
+    const bounded = gathered === undefined ? undefined : gathered.slice(0, maxBytes);
+    if (bounded !== undefined && bounded.trim() !== "") {
+      return { text: bounded, report: { status: "applied", bytes: Buffer.byteLength(bounded, "utf8") } };
+    }
+    return { report: { status: "omitted", bytes: 0 } };
+  } catch {
+    return { report: { status: "unavailable", bytes: 0 } };
+  }
+}
+
+function depEnabled(dep: PromptHookOptions["memory"]): boolean {
+  try {
+    return dep?.enabled() === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -236,15 +305,15 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
     ctx: ExtensionContext,
   ): Promise<BeforeAgentStartEventResult | undefined> => {
     const promptsEnabled = options.enabled();
-    let projectEnabled = false;
-    try {
-      projectEnabled = options.projectContext?.enabled() === true;
-    } catch {
-      projectEnabled = false;
-    }
-    if (!promptsEnabled && !projectEnabled) {
+    const projectEnabled = depEnabled(options.projectContext);
+    const memoryEnabled = depEnabled(options.memory);
+    const handoffEnabled = depEnabled(options.handoff);
+    if (!promptsEnabled && !projectEnabled && !memoryEnabled && !handoffEnabled) {
       return undefined;
     }
+    // Guidance assets follow the prompts config itself, not the registration-level enabled()
+    // (which also fires for gated arms delivering with prompts off).
+    const guidanceEnabled = (() => { try { return options.config().prompts.enabled === true; } catch { return promptsEnabled; } })();
     try {
       const config = options.config();
       const role = resolveRole(roleSignal(options), config.roles);
@@ -272,7 +341,7 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
 
       const reader = options.readAsset ?? createPromptAssetReader();
       // Prompts off + project-context on: guidance assets are never read; only rules deliver.
-      const sections: Record<"global" | "role" | "model", SectionAsset> = !promptsEnabled
+      const sections: Record<"global" | "role" | "model", SectionAsset> = !guidanceEnabled
         ? {
             global: { status: "skipped", reason: SKIPPED_GLOBAL },
             role: { status: "skipped", reason: SKIPPED_ROLE },
@@ -324,7 +393,37 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
         }
       }
 
-      const prefetchOutcome = await decidePrefetch(event, ctx, role, profile, features, promptsEnabled);
+      // Slices 6-7: bounded volatile arms trailing the stable prefix (memory, then handoff),
+      // gathered only while their gates are on; failures degrade to diagnostics, never the turn.
+      const volatileInput: MemoryGatherInput = {
+        ...(userTaskText(event) === undefined ? {} : { taskText: userTaskText(event) }),
+        cwd: cwdOf(ctx) ?? "",
+        ...sessionIdsOf(ctx),
+        signal: AbortSignal.timeout(MEMORY_DEADLINE_MS),
+        deadlineMs: MEMORY_DEADLINE_MS,
+      };
+      let memoryText: string | undefined;
+      let memoryReport: PromptHookDiagnostics["memory"];
+      if (options.memory !== undefined) {
+        if (!memoryEnabled) memoryReport = { status: "omitted", bytes: 0 };
+        else {
+          const gathered = await gatherVolatile(options.memory, volatileInput, MEMORY_MAX_BYTES);
+          memoryText = gathered.text;
+          memoryReport = gathered.report;
+        }
+      }
+      let handoffText: string | undefined;
+      let handoffReport: PromptHookDiagnostics["handoff"];
+      if (options.handoff !== undefined) {
+        if (!handoffEnabled) handoffReport = { status: "omitted", bytes: 0 };
+        else {
+          const gathered = await gatherVolatile(options.handoff, volatileInput, HANDOFF_MAX_BYTES);
+          handoffText = gathered.text;
+          handoffReport = gathered.report;
+        }
+      }
+
+      const prefetchOutcome = await decidePrefetch(event, ctx, role, profile, features, guidanceEnabled);
       const composition = composePromptSections({
         sections,
         ...(prefetchOutcome?.decision.status === "injected"
@@ -335,32 +434,51 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
       const reported = reconcilePrefetch(prefetchOutcome, composition);
 
       // Rules slot into the stable prefix ahead of every other section in this same key;
-      // with no rules text the composed bytes are exactly the shipped composition.
-      const finalContent =
+      // volatile memory/handoff blocks trail it in one fixed order. With none of the gated
+      // arms producing text the composed bytes are exactly the shipped composition.
+      const stableContent =
         projectText === undefined
           ? composition.content
           : composition.applied
             ? `${projectText}\n\n${composition.content}`
             : projectText;
-      const applied = composition.applied || projectText !== undefined;
+      const volatileBlocks = [memoryText, handoffText].filter((t): t is string => t !== undefined);
+      const finalContent =
+        volatileBlocks.length === 0 ? stableContent : [stableContent, ...volatileBlocks].filter((t) => t !== "").join("\n\n");
+      const applied = composition.applied || projectText !== undefined || volatileBlocks.length > 0;
+      // Slice 5 audit: the delivered order must keep the stable prefix first and never reorder
+      // it mid-session; the audit is reported, the composition itself is never reordered.
+      const audited = (options.projectContext !== undefined || options.memory !== undefined || options.handoff !== undefined)
+        ? auditStablePrefixOrder(deliveredSectionOrder({
+            projectRules: projectText !== undefined,
+            sections: composition.sections,
+            memory: memoryText !== undefined,
+            handoff: handoffText !== undefined,
+          }))
+        : undefined;
+      const extra: Pick<PromptHookDiagnostics, "memory" | "handoff" | "stablePrefix"> = {
+        ...(memoryReport === undefined ? {} : { memory: memoryReport }),
+        ...(handoffReport === undefined ? {} : { handoff: handoffReport }),
+        ...(audited === undefined ? {} : { stablePrefix: audited }),
+      };
       const finalComposition: PromptComposition = applied && finalContent !== composition.content
         ? { ...composition, content: finalContent, totalBytes: Buffer.byteLength(finalContent, "utf8"), applied: true }
         : composition;
 
       if (!applied) {
-        options.onDiagnostics?.(diagnosticsOf(finalComposition, false, role, profile, reported, undefined, projectReport));
+        options.onDiagnostics?.(diagnosticsOf(finalComposition, false, role, profile, reported, undefined, projectReport, extra));
         return undefined;
       }
 
       const promptSections = event.systemPromptOptions.sections;
       if (promptSections[PROMPT_SECTION_ID] === finalContent) {
-        options.onDiagnostics?.(diagnosticsOf(finalComposition, false, role, profile, reported, undefined, projectReport));
+        options.onDiagnostics?.(diagnosticsOf(finalComposition, false, role, profile, reported, undefined, projectReport, extra));
         return undefined;
       }
 
       // Mutate in place so a handler that already read the section map still observes the change.
       promptSections[PROMPT_SECTION_ID] = finalContent;
-      options.onDiagnostics?.(diagnosticsOf(finalComposition, true, role, profile, reported, undefined, projectReport));
+      options.onDiagnostics?.(diagnosticsOf(finalComposition, true, role, profile, reported, undefined, projectReport, extra));
       return undefined;
     } catch {
       // Prompt guidance is optional: a failure before the section is set leaves the event untouched.

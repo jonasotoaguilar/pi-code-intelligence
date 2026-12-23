@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
@@ -25,6 +28,13 @@ import {
   createCapturedDiagnosticsStore,
   type CapturedDiagnosticsStore,
 } from "../intelligence/context/static-wiring.ts";
+import { createMemoryBoundary, type MemoryBoundaryClient } from "../intelligence/context/memory-boundary.ts";
+import {
+  renderHandoffBundle,
+  verifyHandoffBundle,
+  type HandoffBundle,
+} from "../intelligence/context/handoff.ts";
+import { sha256Hex } from "../storage/hash.ts";
 import { createCommandRunner } from "../providers/exec.ts";
 import { openAutotestStore, type AutotestStore } from "../autotest/store.ts";
 import { DEFAULT_EXPLORE_BUDGETS } from "../intelligence/retrieval/budgets.ts";
@@ -42,6 +52,7 @@ import {
   registerDoctorCommand,
   type DoctorConfigState,
   type DoctorExploreState,
+  type DoctorHandoffState,
   type DoctorStorageState,
   type DoctorTelemetryState,
 } from "./commands/doctor.ts";
@@ -131,6 +142,16 @@ export interface RegisterOptions {
   now?: () => number;
   /** Observes each structural call the Context Engine governs over CIE; never alters outcomes. */
   onContextEngineCall?: (info: ContextEngineCallInfo) => void;
+  /**
+   * Slice 6 memory client, injected by the host only. This package ships none and loads none;
+   * absent means advisory memory is unavailable (gate on) and never fabricated. Writes stay off.
+   */
+  memoryClient?: MemoryBoundaryClient | null;
+  /**
+   * Slice 7 handoff bundle source supplied by the host (it owns delegation/routing). The bundle
+   * is re-verified against this session's worktree identity + revision before any span delivers.
+   */
+  handoffBundle?: () => HandoffBundle | undefined;
 }
 
 interface SessionState {
@@ -174,6 +195,8 @@ interface SessionState {
   cieIndexManager?: CieIndexManager;
   /** Slice 3 captured static/test evidence for the widened claim gate; created lazily, gate-on only. */
   capturedDiagnostics?: CapturedDiagnosticsStore;
+  /** Slice 7 newest handoff verification decision of this session, for doctor. */
+  handoff?: DoctorHandoffState;
 }
 
 /** This session's captured-evidence store, created on first gate-on use. */
@@ -1152,6 +1175,81 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }
   }
 
+  /**
+   * Slice 6 prompt delivery: advisory memory reads through the host-injected client only,
+   * behind `features.memoryContext`. Gate off ⇒ the boundary never consults a client; no
+   * client ⇒ no text (doctor names it unavailable). Writes are off at the boundary itself.
+   */
+  async function gatherMemoryForPrompt(input: {
+    readonly taskText?: string;
+    readonly cwd: string;
+    readonly signal: AbortSignal;
+    readonly deadlineMs: number;
+  }): Promise<string | undefined> {
+    const boundary = createMemoryBoundary(options.memoryClient ?? null, {
+      enabled: box.state.config.features.memoryContext === true,
+    });
+    if (!boundary.enabled || !boundary.clientInjected) return undefined;
+    const outcome = await boundary.gather({
+      ...(input.taskText === undefined ? {} : { query: input.taskText }),
+      signal: input.signal,
+      timeoutMs: input.deadlineMs,
+    });
+    return outcome.status === "applied" ? outcome.text : undefined;
+  }
+
+  /**
+   * Slice 7 prompt delivery: consume the host-supplied handoff bundle only after re-verifying
+   * worktree identity + revision (HEAD/dirty fingerprint) and per-span content hashes against
+   * this session. Mismatch records re-retrieve/rejected for doctor and delivers nothing.
+   */
+  async function gatherHandoffForPrompt(input: {
+    readonly cwd: string;
+    readonly signal: AbortSignal;
+    readonly deadlineMs: number;
+  }): Promise<string | undefined> {
+    const bundle = options.handoffBundle?.();
+    if (bundle === undefined) {
+      box.state.handoff = { status: "omitted" };
+      return undefined;
+    }
+    try {
+      const resolution = await workspaceCache.resolve(input.cwd);
+      if (resolution.status !== "resolved") {
+        box.state.handoff = { status: "unavailable" };
+        return undefined;
+      }
+      const workspace = resolution.workspace;
+      const runner = createCommandRunner();
+      const dirty = await gitFingerprint(runner, { workspaceRoot: workspace.root, signal: input.signal });
+      const outcome = await verifyHandoffBundle(bundle, {
+        identity: { id: workspace.id, root: workspace.root, ...(workspace.head === undefined ? {} : { head: workspace.head }) },
+        revision: { dirtyFingerprint: dirty ?? "unknown" },
+      }, {
+        readContentHash: async (relativePath) => {
+          const target = resolve(workspace.root, relativePath);
+          const rel = relative(workspace.root, target);
+          if (rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+          try {
+            return sha256Hex(await readFile(target));
+          } catch {
+            return undefined;
+          }
+        },
+      });
+      if (outcome.status === "re-retrieve") {
+        box.state.handoff = { status: outcome.reason === "cross-worktree" ? "rejected" : "re-retrieve", spans: 0 };
+        return undefined;
+      }
+      box.state.handoff = { status: "applied", spans: outcome.spans.length };
+      if (outcome.spans.length === 0) return undefined;
+      return renderHandoffBundle({ ...bundle, spans: outcome.spans });
+    } catch {
+      box.state.handoff = { status: "unavailable" };
+      return undefined;
+    }
+  }
+
   async function gatherTaskPrefetch(request: PrefetchTaskRequest): Promise<PrefetchGatherResult> {
     const textual = textualProviders(box.state.config);
     try {
@@ -1347,6 +1445,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         ...(held.latest === undefined ? {} : { latest: held.latest }),
       };
     },
+    // Slice 6: reported only when this registration could consult memory (a client was injected
+    // or the gate is on), so a plain session's doctor output is unchanged. Writes always off.
+    memory: () => {
+      const enabled = box.state.config.features.memoryContext === true;
+      if (!enabled && options.memoryClient === undefined) return undefined;
+      return { enabled, clientInjected: options.memoryClient != null, writesEnabled: false };
+    },
+    // Slice 7: the newest verified/rejected handoff decision of this session, if one was made.
+    handoff: () => box.state.handoff,
     // The newest prefetch decision of this session; the flag and prompt state `doctor` reports
     // come from the effective configuration, so a hook that never ran still explains itself.
     prefetch: () => box.state.prefetch,
@@ -1531,17 +1638,27 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           enabled: () => box.state.config.features.augmentation,
         }).registered;
       }
-      if ((box.state.config.prompts.enabled || box.state.config.features.projectContext === true) && !promptHookRegistered) {
+      if ((box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true) && !promptHookRegistered) {
         promptHookRegistered = registerPromptHook(pi, {
           // Slice 2: with prompts off, the hook still delivers stable-prefix project rules
           // while `features.projectContext` is on (guidance assets stay unread in that mode).
-          enabled: () => box.state.config.prompts.enabled || box.state.config.features.projectContext === true,
+          enabled: () => box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true,
           config: () => box.state.config,
           features: () => box.state.config.features,
           activeTools: () => pi.getActiveTools(),
           projectContext: {
             enabled: () => box.state.config.features.projectContext === true,
             gather: gatherProjectRulesForPrompt,
+          },
+          // Slice 6: advisory memory, gate-read live; the boundary itself refuses writes.
+          memory: {
+            enabled: () => box.state.config.features.memoryContext === true,
+            gather: gatherMemoryForPrompt,
+          },
+          // Slice 7: host-supplied handoff bundle, re-verified per turn before delivery.
+          handoff: {
+            enabled: () => box.state.config.features.handoffContext === true,
+            gather: gatherHandoffForPrompt,
           },
           // E03: the arm exists for this registration; its flag and role gate decide per turn.
           prefetch: { gather: gatherTaskPrefetch },

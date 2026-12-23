@@ -75,6 +75,20 @@ const features = Type.Object(
      * structural wrapper exactly. Tighten-only in project layers.
      */
     staticAnalysis: Type.Boolean(),
+    /**
+     * Memory boundary (Context Engine evolution slice 6): when on, advisory memory is read only
+     * through a client the host injects at registration; no client is shipped and none is loaded.
+     * Writes stay off unconditionally. Default off: no client is consulted and no prompt changes.
+     * Tighten-only in project layers.
+     */
+    memoryContext: Type.Boolean(),
+    /**
+     * Cross-agent handoff consumption (Context Engine evolution slice 7): when on, a handoff
+     * bundle the host supplies is re-verified against this worktree identity + revision (HEAD +
+     * dirty fingerprint) before any span is delivered; mismatch re-retrieves/rejects and language/
+     * tier labels are preserved, never upgraded. Default off: no bundle is consumed. Tighten-only.
+     */
+    handoffContext: Type.Boolean(),
   },
   strict,
 );
@@ -196,6 +210,8 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     plannerBudgets: false,
     projectContext: false,
     staticAnalysis: false,
+    memoryContext: false,
+    handoffContext: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -248,6 +264,8 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.plannerBudgets",
   "features.projectContext",
   "features.staticAnalysis",
+  "features.memoryContext",
+  "features.handoffContext",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
