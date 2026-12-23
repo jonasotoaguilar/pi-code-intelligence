@@ -1436,14 +1436,28 @@ export async function retrieveExploration(
     // named unresolved (merged by group, so redundant caller intents state it once), which
     // keeps completeness partial instead of claiming the combined answer was complete. A
     // test-path relation stays in the test group, so it never satisfies caller coverage.
-    if (request.requestedEvidence !== undefined && requestedGroups !== undefined) {
+    // The requested set is the caller's explicit one when given, else the intents the query
+    // itself explicitly asks for — so a single-intent tests ask (`which tests cover X?`)
+    // answered only by a definition/caller is partial too, never a complete stop. A lone
+    // non-tests intent keeps its shipped completeness (a direct-caller ask answered through
+    // the flow-shaped expansion is pinned complete by the existing contract); several
+    // detected intents keep the full per-group honesty above. With no evidence at all the
+    // result stays the shipped honest empty, unnamed here.
+    const detectedIntents = detectEvidenceIntents(request.query, intent);
+    const honestyIntents =
+      request.requestedEvidence ??
+      (detectedIntents.length > 1
+        ? detectedIntents
+        : detectedIntents.filter((detected) => detected === "tests"));
+    const honestyGroups = evidenceGroupsForIntents(honestyIntents);
+    if (honestyIntents.length > 0 && groups.length > 0) {
       const present = new Set(groups.map((group) => group.group));
-      for (const group of requestedGroups) {
+      for (const group of honestyGroups) {
         if (present.has(group)) {
           continue;
         }
-        const needing = request.requestedEvidence.filter((intent) =>
-          evidenceGroupsForIntents([intent]).includes(group),
+        const needing = honestyIntents.filter((honestyIntent) =>
+          evidenceGroupsForIntents([honestyIntent]).includes(group),
         );
         state.unresolved.push(
           `requested ${needing.join("+")} evidence unresolved: no ${group} evidence found within scope/coverage`,

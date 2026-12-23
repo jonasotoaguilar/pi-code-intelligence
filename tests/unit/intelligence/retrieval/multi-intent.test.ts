@@ -366,6 +366,71 @@ describe("multi-intent retrieval", () => {
     );
   });
 
+  test("single tests intent with definition/caller evidence but no test candidate is partial, never complete", async () => {
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [definition()] : []),
+      relationships: (query) =>
+        evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+    });
+    // No explicit `requestedEvidence`: the single-intent query itself requests tests evidence.
+    const result = await retrieveExploration(
+      { query: "which tests cover refreshSession?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(() => evidenceResult([])), now: () => 0 },
+    );
+    assert.ok(groupsOf(result).includes("primary"), groupsOf(result).join(","));
+    assert.ok(groupsOf(result).includes("caller"), groupsOf(result).join(","));
+    assert.ok(!groupsOf(result).includes("test"), groupsOf(result).join(","));
+    assert.equal(result.coverage.completeness, "partial", JSON.stringify(result.coverage));
+    assert.ok(
+      result.coverage.unresolved.some(
+        (entry) =>
+          entry === "requested tests evidence unresolved: no test evidence found within scope/coverage",
+      ),
+      result.coverage.unresolved.join(";"),
+    );
+    const rendered = formatExploreResult(result);
+    assert.match(rendered, /Coverage: partial/, rendered);
+    assert.match(rendered.split("\n").at(-1) ?? "", /^Stop: partial/, rendered);
+    assert.doesNotMatch(rendered.split("\n").at(-1) ?? "", /complete-within-scope/, rendered);
+  });
+
+  test("single-intent honesty preserves complete for satisfied asks and empty for no evidence", async () => {
+    // Ordinary caller query with its requested caller evidence present: still complete.
+    const callerRun = await retrieveExploration(
+      { query: "who calls refreshSession?", ctx: contextFor(fixture.root) },
+      {
+        structural: fakeStructural({
+          search: (query) => evidenceResult(query.term === "refreshSession" ? [definition()] : []),
+          relationships: (query) =>
+            evidenceResult(query.direction === "callers" && query.symbol === "refreshSession" ? [callerRelation()] : []),
+        }),
+        textual: fakeTextual(() => evidenceResult([])),
+        now: () => 0,
+      },
+    );
+    assert.equal(callerRun.coverage.completeness, "complete-within-scope", JSON.stringify(callerRun.coverage));
+    assert.match(formatExploreResult(callerRun).split("\n").at(-1) ?? "", /^Stop: complete-within-scope/, formatExploreResult(callerRun));
+    // Tests+callers with every requested group present: still complete.
+    const completeRun = await run("which tests and calls cover refreshSession?", ["tests", "callers"]);
+    assert.equal(completeRun.result.coverage.completeness, "complete-within-scope", JSON.stringify(completeRun.result.coverage));
+    assert.match(
+      formatExploreResult(completeRun.result).split("\n").at(-1) ?? "",
+      /^Stop: complete-within-scope/,
+      formatExploreResult(completeRun.result),
+    );
+    // Tests query with zero evidence at all: honest empty, never a complete stop.
+    const emptyRun = await retrieveExploration(
+      { query: "which tests cover refreshSession?", ctx: contextFor(fixture.root) },
+      {
+        structural: fakeStructural({ search: () => evidenceResult([]), relationships: () => evidenceResult([]) }),
+        textual: fakeTextual(() => evidenceResult([])),
+        now: () => 0,
+      },
+    );
+    assert.equal(emptyRun.outcome, "empty", JSON.stringify(emptyRun));
+    assert.match(formatExploreResult(emptyRun).split("\n").at(-1) ?? "", /^Stop: empty/, formatExploreResult(emptyRun));
+  });
+
   test("redundant caller intents state the missing caller coverage once", async () => {
     const structural = fakeStructural({
       search: (query) => evidenceResult(query.term === "refreshSession" ? [definition()] : []),

@@ -488,6 +488,43 @@ describe("search tool routing", () => {
     assert.doesNotMatch(textOf(control), /distinct anchors/, "bare+qualified control stays one anchor");
   });
 
+  test("a single tests ask with definition/caller evidence but no test candidate is partial, never a complete stop", async () => {
+    // Default deps: structural answers the definition and its caller, but no test candidate.
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-tests-missing-evidence",
+      { query: "which tests cover refreshSession?" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(text.split("\n")[0], "[search: mode=tests]", text);
+    assert.equal((outcome["details"] as Details).intents, undefined, "single-intent details stay shipped");
+    assert.ok(structured.groups.some((group) => group.group === "primary"), text);
+    assert.ok(structured.groups.some((group) => group.group === "caller"), text);
+    assert.ok(!structured.groups.some((group) => group.group === "test"), text);
+    assert.equal(structured.coverage.completeness, "partial", text);
+    assert.match(text, /Unresolved: requested tests evidence unresolved: no test evidence found within scope\/coverage/, text);
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: partial/, text);
+    assert.doesNotMatch(text.split("\n").at(-1) ?? "", /complete-within-scope/, text);
+    assert.doesNotMatch(text, /Coverage: complete-within-scope/, text);
+    // Budget still prices the exact complete visible response.
+    assert.equal(Number(text.match(/Budget: ~(\d+)/)?.[1]), Math.ceil(Buffer.byteLength(text, "utf8") / 4), text);
+    // Control: the ordinary caller ask whose requested evidence is present still stops complete.
+    const callers = await tool.execute(
+      "call-callers-complete",
+      { query: "who calls refreshSession?" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const callerText = textOf(callers);
+    assert.equal((callers["structuredContent"] as ExploreResult).coverage.completeness, "complete-within-scope", callerText);
+    assert.match(callerText.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/, callerText);
+  });
+
   test("a single-intent query keeps the shipped header and details byte-identical", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(
