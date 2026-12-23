@@ -198,6 +198,69 @@ describe("tier-aware expansion under the planner gate", () => {
     );
     assert.ok(structural.relations.length >= 1, JSON.stringify(structural.relations));
   });
+
+  // Tier is a property of the file's grammar, not of the evidence confidence: CIE reports
+  // custom file-level grammars (xml/properties) as verified confidence on the textual-partial
+  // tier, and those must never drive relationship expansion. Native/delegated AST tiers
+  // (python verified-syntax, vue delegated-ast) expand exactly as before.
+  async function providersForPath(relativePath: string, lines: number): Promise<{ structural: RecordingStructural; textual: RecordingTextual }> {
+    const source = Array.from({ length: lines }, (_, i) => `line ${String(i + 1)} refreshSession`).join("\n") + "\n";
+    await fixture.write(relativePath, source);
+    hashes[relativePath] = await fixture.hash(relativePath);
+    const structural = fakeStructural({
+      search: (query) =>
+        query.term === "refreshSession"
+          ? evidenceResult([symbol(relativePath, 1, 1, "refreshSession", "verified")])
+          : evidenceResult([]),
+      relationships: (query) =>
+        evidenceResult(query.symbol === "refreshSession" ? [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")] : []),
+    });
+    return { structural, textual: fakeTextual(() => evidenceResult([])) };
+  }
+
+  for (const relativePath of ["src/config.xml", "src/app.properties"]) {
+    test(`gate on does not expand from a verified-confidence textual-partial-tier primary (${relativePath})`, async () => {
+      const { structural, textual } = await providersForPath(relativePath, 3);
+      const result = await retrieveExploration(
+        { query: CALLERS_QUERY, ctx: contextFor(fixture.root) },
+        { structural, textual, plannerBudgets: true, now: () => 0 },
+      );
+      assert.deepEqual(structural.relations, [], "textual-partial tier never spends a relationship round");
+      assert.ok(
+        result.coverage.limits.some((l) => l.startsWith("expansion-skipped:textual-tier")),
+        JSON.stringify(result.coverage.limits),
+      );
+      assert.equal(result.coverage.completeness, "partial");
+    });
+  }
+
+  for (const relativePath of ["src/session.py", "src/Session.vue"]) {
+    test(`gate on still expands from a verified AST-tier primary (${relativePath})`, async () => {
+      const { structural, textual } = await providersForPath(relativePath, 3);
+      await retrieveExploration(
+        { query: CALLERS_QUERY, ctx: contextFor(fixture.root) },
+        { structural, textual, plannerBudgets: true, now: () => 0 },
+      );
+      assert.ok(structural.relations.length >= 1, JSON.stringify(structural.relations));
+    });
+  }
+});
+
+describe("planner gate preserves explicitly named files", () => {
+  test("planner names the limit when it drops an explicitly requested file", async () => {
+    const textual = fakeTextual();
+    const result = await retrieveExploration(
+      {
+        query: "compare src/session.ts, src/middleware.ts and src/types.ts",
+        ctx: contextFor(fixture.root),
+      },
+      { structural: fakeStructural(), textual, plannerBudgets: true, now: () => 0 },
+    );
+    if (!textual.searches.some((q) => q.pattern === "types.ts" || q.pattern === "src/types.ts")) {
+      assert.equal(result.coverage.completeness, "partial");
+      assert.match(result.coverage.limits.join("\n"), /types\.ts/);
+    }
+  });
 });
 
 describe("narrowExploreBudgets (plan -> ceilings, fieldwise min)", () => {

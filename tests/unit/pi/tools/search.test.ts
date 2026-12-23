@@ -231,6 +231,9 @@ describe("search tool surface", () => {
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
     assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
     assert.match(description, /start from the task/i, "the description teaches task-first evidence planning");
+    assert.match(description, /combine[^.]*text\/path\/count\/files\/context[^.]*read/i, "description teaches combining plain text/path/count/files/context with focused reads");
+    assert.match(description, /Structural results end with a Stop line/, "the Stop promise is scoped to structural results");
+    assert.doesNotMatch(description, /(^| )Results end with a Stop line:/, "no unqualified Stop promise the text/path routes do not keep");
     assert.match(description, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor evidence is asked together in one query");
     assert.match(description, /parallel independent search calls/, "distinct anchors use parallel independent search calls");
 
@@ -261,6 +264,59 @@ describe("search tool surface", () => {
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
     assert.ok(total <= 4300, `total model-facing text is ${String(total)} bytes`);
+  });
+});
+
+describe("search complete-response pricing and Stop tails (T8 blockers)", () => {
+  test("structural search prices the complete response and does not stop on a past-end page", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const params of [
+      { query: "who calls refreshSession?" },
+      { query: "who calls refreshSession?", offset: 500 },
+    ]) {
+      const text = textOf(await tool.execute("budget-tail", params, undefined, undefined, toolContext(fixture.root)));
+      assert.equal(Number(text.match(/Budget: ~(\d+)/)?.[1]), Math.ceil(Buffer.byteLength(text, "utf8") / 4), text);
+      if ("offset" in params) assert.doesNotMatch(text.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/);
+    }
+  });
+
+  test("structural search authorization and scope denials end with a denied Stop", async () => {
+    const cases: Array<[DepsOptions, { query: string; scope?: string }]> = [
+      [{ authorization: () => ({ status: "denied" as const, denial: { code: "tool-inactive", reason: "search inactive" } }) }, { query: "refreshSession" }],
+      [{}, { query: "refreshSession", scope: "../outside" }],
+    ];
+    for (const [options, params] of cases) {
+      const tool = createSearchTool(deps(options)) as unknown as Registered;
+      const result = await tool.execute("denied-tail", params, undefined, undefined, toolContext(fixture.root));
+      assert.equal(result["isError"], true);
+      assert.match(textOf(result).split("\n").at(-1) ?? "", /^Stop: denied/, textOf(result));
+    }
+  });
+
+  test("offset-only structural suffixes do not claim complete-within-scope", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const result = await tool.execute("offset-suffix", { query: "who calls refreshSession?", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(result);
+    assert.doesNotMatch(text.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/, text);
+    const structured = result["structuredContent"] as ExploreResult;
+    assert.equal(structured.coverage.completeness, "partial", text);
+    assert.match(structured.coverage.limits.join("\n"), /offset=1/);
+  });
+
+  test("paged structural results price token overage from the shown page only", async () => {
+    const tool = createSearchTool({ ...deps(), budgets: { maxModelTokens: 60 } }) as unknown as Registered;
+    const budgetOf = (text: string): number => Number(text.match(/Budget: ~(\d+)/)?.[1]);
+    const overageOf = (text: string): number | undefined =>
+      text.match(/token-budget:60 exceeded-by:(\d+)/)?.[1] === undefined ? undefined : Number(text.match(/token-budget:60 exceeded-by:(\d+)/)?.[1]);
+    const full = textOf(await tool.execute("overage-full", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root)));
+    assert.equal(overageOf(full), budgetOf(full) - 60, full);
+    const page = textOf(await tool.execute("overage-page", { query: "who calls refreshSession?", limit: 1 }, undefined, undefined, toolContext(fixture.root)));
+    assert.equal(budgetOf(page), Math.ceil(Buffer.byteLength(page, "utf8") / 4), page);
+    if (budgetOf(page) > 60) {
+      assert.equal(overageOf(page), budgetOf(page) - 60, page);
+    } else {
+      assert.equal(overageOf(page), undefined, page);
+    }
   });
 });
 
@@ -521,7 +577,7 @@ describe("search tool routing", () => {
     assert.match(description, /related context/, "related context phrasing is taught");
     assert.match(description, /direct edges only/, "direct-edges-only callers stated");
     // Bash stays for execution; search owns source discovery.
-    assert.match(description, /Bash stays for builds, tests, git/, "bash is reserved for builds/tests/git/scripts/running");
+    assert.match(description, /Bash stays for builds\/tests\/git\/scripts\/running/, "bash is reserved for builds/tests/git/scripts/running");
     assert.match(guidelines, /builds, tests, git/, "guidelines reserve bash for execution");
     // Stop / coverage discipline.
     assert.match(promptText, /complete-within-scope/, "the stop condition is named");
@@ -1647,7 +1703,8 @@ describe("search granularity options (T1 S1-S4)", () => {
       assert.ok(textOf(first).split("\n").includes(`${scope}/${file}:1: ${source}`), textOf(first));
       const past = await tool.execute(`${scope}-past`, { ...args, offset: 1 }, undefined, undefined, toolContext(fixture.root));
       assert.equal(past["isError"], undefined, textOf(past));
-      assert.equal(textOf(past).split("\n").at(-1), "[search: offset=1 is past the end (1 match); no entries at this offset]");
+      assert.equal(textOf(past).split("\n").at(-2), "[search: offset=1 is past the end (1 match); no entries at this offset]");
+      assert.match(textOf(past).split("\n").at(-1) ?? "", /^Stop: partial \u2014 fallback/, textOf(past));
     }
   });
 

@@ -175,6 +175,12 @@ function stopLine(result: ExploreResult): string {
   if (result.coverage.completeness === "complete-within-scope") {
     return "Stop: complete-within-scope — stop; no limits or unresolved gaps.";
   }
+  if (result.coverage.limits.some((limit) => limit.startsWith("search-pagination:offset-past-end"))) {
+    return "Stop: partial — this offset is past the end (see the notice above); no entries are shown on this page, so do not claim complete-within-scope from it.";
+  }
+  if (result.coverage.limits.some((limit) => limit.startsWith("search-pagination:offset-skipped"))) {
+    return "Stop: partial — leading entries were skipped by offset (see the search-pagination limit above); this page alone is not complete-within-scope.";
+  }
   if (result.coverage.limits.some((limit) => limit.startsWith("search-pagination:"))) {
     return "Stop: partial — page the remaining entries by offset (see the search-pagination limit above); do not claim completeness from this page.";
   }
@@ -233,13 +239,15 @@ function renderWithEstimate(result: ExploreResult, estimatedTokens: number): str
   return lines.join("\n");
 }
 
-export function formatExploreResult(result: ExploreResult): string {
+export function formatExploreResult(result: ExploreResult, pricedPrefix = ""): string {
   // The Budget number prices the exact rendered text, footer included; iterate to a fixed point
-  // because the number's own digits are part of the priced bytes.
+  // because the number's own digits are part of the priced bytes. A caller that prepends its
+  // own route header passes that prefix here, so the Budget prices the COMPLETE visible
+  // response (header + body), while the returned text stays the body the caller appends it to.
   let estimated = result.coverage.estimatedTokens;
   let text = renderWithEstimate(result, estimated);
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    const priced = estimateRenderedTokens(text);
+    const priced = estimateRenderedTokens(pricedPrefix + text);
     if (priced === estimated) {
       break;
     }

@@ -103,18 +103,18 @@ export const SEARCH_TOOL_LABEL = "Search";
 export const SEARCH_TOOL_DESCRIPTION =
   "Start from the task: name evidence, pick best call(s). " +
   "explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text/paths/counts. " +
-  "Bash stays for builds, tests, git, scripts, running. " +
-  "Query shape routes automatically; ask the whole question: " +
+  "Bash stays for builds/tests/git/scripts/running. " +
+  "Query shape routes automatically: " +
   'literal search({query:"application/json"}); files search({query:"src/**/*.ts"}); definition search({query:"refreshSession"}); verified callers search({query:"who calls refreshSession?"}); tests (static, not proof of coverage) search({query:"which tests cover refreshSession?"}). ' +
   "Quotes = literal. Ask whole questions: who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
   "Same anchor: ONE search query \u2014 " +
   'search({query:"who calls X, which tests cover X, what breaks if I change X, related context?"})' +
   " \u2014 callers+importers+tests+impact+related/flow, per-type coverage. " +
-  "Distinct anchors: parallel independent search calls in one turn (Codemode too); split if anchors differ/budget truncates. " +
-  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; add read-outline (outline:true/reads) only for missing bodies. " +
+  "Distinct anchors: parallel independent search calls in one turn; split if anchors differ/budget truncates. " +
+  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. " +
   "Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. " +
   'scope/workdir: search({query:"refreshSession",scope:"src"}); search({query:"refreshSession",workdir:"../wt",scope:"src"}). ' +
-  "Results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual-candidate; read only ranges not shown.";
+  "Structural results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual; read only ranges not shown.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -756,6 +756,74 @@ export function deniedStructured(query: string, scope: string | undefined, denia
   };
 }
 
+/** Decisive tail lines, worded exactly as the explore renderer words them. */
+const STOP_DENIED_LINE = "Stop: denied \u2014 fix the denied scope above; this is not an empty result.";
+const STOP_ERROR_LINE = "Stop: error \u2014 do not claim evidence from this call.";
+const STOP_CANCELLED_LINE = "Stop: cancelled \u2014 retry only with a narrower or explicit request; this is not an empty result.";
+const STOP_TIMEOUT_LINE = "Stop: timed out \u2014 narrow the scope or query; incomplete coverage is not proof of absence.";
+const STOP_FALLBACK_LINE = "Stop: partial \u2014 fallback evidence above is lexical/path matching only; do not claim verified structural completeness from it.";
+
+/** Appends the decisive tail line unless the text already ends with it (renderer-shaped bodies). */
+function appendStop(text: string, stop: string): string {
+  return text.endsWith(stop) ? text : `${text}\n${stop}`;
+}
+
+/** The structured estimate of a custom-text branch prices its exact rendered bytes. */
+function pricedStructured(structured: ExploreResult, text: string): ExploreResult {
+  return { ...structured, coverage: { ...structured.coverage, estimatedTokens: estimateRenderedTokens(text) } };
+}
+
+const TOKEN_BUDGET_LIMIT = /^token-budget:(\d+)(?: exceeded-by:\d+)?$/;
+
+/**
+ * Prices one structural response as the COMPLETE visible text (route header and past-end
+ * notice included) and recomputes its token-budget overage from the page actually shown:
+ * a full-result `token-budget:<max> exceeded-by:<n>` limit is stripped and re-derived
+ * against the shown page, so a paged answer never carries stale full-result overage.
+ * The Budget number inside the body prices header+body to a fixed point, and the
+ * structured estimate is set to that same rendered value.
+ */
+function priceStructuralResponse(prefix: string, result: ExploreResult, ceilingTokens: number): { text: string; structured: ExploreResult } {
+  let effectiveMax = ceilingTokens;
+  for (const limit of result.coverage.limits) {
+    const match = TOKEN_BUDGET_LIMIT.exec(limit);
+    if (match !== null) {
+      effectiveMax = Number(match[1]);
+      break;
+    }
+  }
+  let limits = result.coverage.limits.filter((limit) => !TOKEN_BUDGET_LIMIT.test(limit));
+  let estimated = result.coverage.estimatedTokens;
+  let text = "";
+  let structured = result;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const completeness =
+      result.outcome === "found" || result.outcome === "empty"
+        ? limits.length === 0 && result.coverage.unresolved.length === 0 && !result.coverage.truncated
+          ? ("complete-within-scope" as const)
+          : ("partial" as const)
+        : result.coverage.completeness;
+    structured = { ...result, coverage: { ...result.coverage, limits, completeness, estimatedTokens: estimated } };
+    text = prefix + formatExploreResult(structured, prefix);
+    const tokens = estimateRenderedTokens(text);
+    const over = tokens - effectiveMax;
+    const desired = over > 0 && (result.outcome === "found" || result.outcome === "empty")
+      ? `token-budget:${String(effectiveMax)} exceeded-by:${String(over)}`
+      : undefined;
+    const current = limits.find((limit) => TOKEN_BUDGET_LIMIT.test(limit));
+    if (desired === current && tokens === estimated) {
+      break;
+    }
+    limits = limits.filter((limit) => !TOKEN_BUDGET_LIMIT.test(limit));
+    if (desired !== undefined) {
+      limits = [...limits, desired];
+    }
+    estimated = tokens;
+  }
+  structured = { ...structured, coverage: { ...structured.coverage, estimatedTokens: estimateRenderedTokens(text) } };
+  return { text, structured };
+}
+
 function resultText(value: { readonly content?: unknown }): string {
   const content = value.content;
   if (!Array.isArray(content)) {
@@ -844,18 +912,20 @@ export function createSearchTool(
         code: "tool-inactive",
         reason: "search is not active in the host's tool selection",
       };
+      const structured = deniedStructured(params.query, params.scope, denial, budgets.deadlineMs);
+      const priced = priceStructuralResponse(`${header}\n`, structured, budgets.maxModelTokens);
       return {
-        text: `${header}\nDenied: ${denial.reason}`,
+        text: priced.text,
         details: { mode },
         isError: true,
-        structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+        structured: priced.structured,
       };
     }
     const toolContext = ctx as ToolSessionContext | undefined;
     const cwd = toolContext?.cwd;
     if (cwd === undefined || cwd.length === 0) {
       return {
-        text: `${header}\nError: the host did not provide a working directory`,
+        text: appendStop(`${header}\nError: the host did not provide a working directory`, STOP_ERROR_LINE),
         details: { mode },
         isError: true,
       };
@@ -868,7 +938,7 @@ export function createSearchTool(
     const resolution = await resolveTarget(searchDirectory);
     if (resolution.status !== "resolved") {
       return {
-        text: `${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        text: appendStop(`${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`, STOP_ERROR_LINE),
         details: { mode },
         isError: true,
       };
@@ -891,11 +961,13 @@ export function createSearchTool(
           code: guarded.reason,
           reason: `scope "${params.scope}" is not readable (${guarded.detail})`,
         };
+        const structured = deniedStructured(params.query, params.scope, denial, budgets.deadlineMs);
+        const priced = priceStructuralResponse(`${header}\n`, structured, budgets.maxModelTokens);
         return {
-          text: `${header}\nDenied: ${denial.reason}`,
+          text: priced.text,
           details: { mode },
           isError: true,
-          structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+          structured: priced.structured,
         };
       }
       scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
@@ -911,7 +983,7 @@ export function createSearchTool(
       const filterError = await validateGranularityPathFilters(authorizedScope, workspace, params);
       if (filterError !== undefined) {
         return {
-          text: `${header}\nDenied: ${filterError}`,
+          text: appendStop(`${header}\nDenied: ${filterError}`, STOP_DENIED_LINE),
           details: { mode },
           isError: true,
         };
@@ -974,7 +1046,7 @@ export function createSearchTool(
     };
 
     const deniedPath = (reason: string): SearchOutcome => ({
-      text: `${header}\nDenied: ${reason}`,
+      text: appendStop(`${header}\nDenied: ${reason}`, STOP_DENIED_LINE),
       details: { mode: "path" },
       isError: true,
     });
@@ -1185,7 +1257,7 @@ export function createSearchTool(
     const providerTextOutcome = async (): Promise<SearchOutcome> => {
       const textual = plan.providers.textual;
       const unavailable = (detail: string): SearchOutcome => ({
-        text: `${scopedHeader} literal\nError: textual provider unavailable (${detail}); retry without text options to use the host literal search`,
+        text: appendStop(`${scopedHeader} literal\nError: textual provider unavailable (${detail}); retry without text options to use the host literal search`, STOP_ERROR_LINE),
         details: { mode },
         isError: true,
       });
@@ -1194,7 +1266,7 @@ export function createSearchTool(
       if (params.regex === true) {
         try { new RegExp(pattern); } catch (error) {
           return {
-            text: `${scopedHeader} literal\nError: regex ${JSON.stringify(pattern)} is invalid: ${error instanceof Error ? error.message : String(error)}`,
+            text: appendStop(`${scopedHeader} literal\nError: regex ${JSON.stringify(pattern)} is invalid: ${error instanceof Error ? error.message : String(error)}`, STOP_ERROR_LINE),
             details: { mode },
             isError: true,
           };
@@ -1220,7 +1292,7 @@ export function createSearchTool(
           ...(scopePath === undefined ? {} : { paths: [scopePath] }),
         });
         if (controller.signal.aborted) {
-          return { text: `${scopedHeader} literal\nError: textual search cancelled`, details: { mode }, isError: true };
+          return { text: appendStop(`${scopedHeader} literal\nError: textual search cancelled`, STOP_CANCELLED_LINE), details: { mode }, isError: true };
         }
         const emptyBody = outputMode === "count" ? "count: 0" : "No matches found";
         const pastEndOutcome = (total: number, unit: string): SearchOutcome => ({
@@ -1318,11 +1390,11 @@ export function createSearchTool(
           case "no-matches":
             return offset > 0 ? pastEndOutcome(0, "matches") : emptyOutcome("");
           case "denied":
-            return { text: `${scopedHeader} literal\nDenied: textual provider refused this search (${outcome.detail})`, details: { mode }, isError: true };
+            return { text: appendStop(`${scopedHeader} literal\nDenied: textual provider refused this search (${outcome.detail})`, STOP_DENIED_LINE), details: { mode }, isError: true };
           case "timeout":
-            return { text: `${scopedHeader} literal\nError: textual search timed out after ${String(outcome.deadlineMs)} ms`, details: { mode }, isError: true };
+            return { text: appendStop(`${scopedHeader} literal\nError: textual search timed out after ${String(outcome.deadlineMs)} ms`, STOP_TIMEOUT_LINE), details: { mode }, isError: true };
           case "cancelled":
-            return { text: `${scopedHeader} literal\nError: textual search cancelled`, details: { mode }, isError: true };
+            return { text: appendStop(`${scopedHeader} literal\nError: textual search cancelled`, STOP_CANCELLED_LINE), details: { mode }, isError: true };
           case "unsupported":
             return unavailable(`unsupported capability ${outcome.capability}: ${outcome.detail}`);
           case "backend-failure":
@@ -1491,11 +1563,12 @@ export function createSearchTool(
       );
 
       if (result.outcome === "denied") {
+        const priced = priceStructuralResponse(`${header}\n`, result, budgets.maxModelTokens);
         return {
-          text: `${header}\n${formatExploreResult(result)}`,
+          text: priced.text,
           details: { mode },
           isError: true,
-          structured: result,
+          structured: priced.structured,
         };
       }
       if (
@@ -1509,56 +1582,51 @@ export function createSearchTool(
             const text = await hostFind(checked.pattern);
             const paged = paginateFallbackBody(text, "files");
             if (paged.pastEndTotal !== undefined) {
-              return {
-                text:
-                  `${scopedHeader} fallback=path\n` +
-                  `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n` +
-                  `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "file" : "files"}); no entries at this offset]`,
-                details: { mode, fallback: "path" },
-                structured: result,
-              };
-            }
-            return {
-              text:
+              const text = appendStop(
                 `${scopedHeader} fallback=path\n` +
-                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${fallbackNote(paged)}`,
-              details: { mode, fallback: "path" },
-              structured: result,
-            };
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n` +
+                `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "file" : "files"}); no entries at this offset]`,
+                STOP_FALLBACK_LINE,
+              );
+              return { text, details: { mode, fallback: "path" }, structured: pricedStructured(result, text) };
+            }
+            const fallbackText = appendStop(
+              `${scopedHeader} fallback=path\n` +
+              `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${fallbackNote(paged)}`,
+              STOP_FALLBACK_LINE,
+            );
+            return { text: fallbackText, details: { mode, fallback: "path" }, structured: pricedStructured(result, fallbackText) };
           }
           return deniedPath(checked.denied);
         }
         if (term === undefined) {
           // No usable code anchor: say so and name the next action instead of grepping a
           // filename or the whole sentence and presenting generic hits as an answer.
-          return {
-            text:
-              `${scopedHeader}\n` +
-              `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
-              `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
-            details: { mode },
-            structured: result,
-          };
+          const text = appendStop(
+            `${scopedHeader}\n` +
+            `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
+            `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
+            STOP_FALLBACK_LINE,
+          );
+          return { text, details: { mode }, structured: pricedStructured(result, text) };
         }
         const text = await hostText(term);
         const paged = paginateFallbackBody(text, "matches");
         if (paged.pastEndTotal !== undefined) {
-          return {
-            text:
-              `${scopedHeader} fallback=text\n` +
-              `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n` +
-              `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "match" : "matches"}); no entries at this offset]`,
-            details: { mode, fallback: "text" },
-            structured: result,
-          };
-        }
-        return {
-          text:
+          const text = appendStop(
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${fallbackNote(paged)}`,
-          details: { mode, fallback: "text" },
-          structured: result,
-        };
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n` +
+            `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "match" : "matches"}); no entries at this offset]`,
+            STOP_FALLBACK_LINE,
+          );
+          return { text, details: { mode, fallback: "text" }, structured: pricedStructured(result, text) };
+        }
+        const fallbackText = appendStop(
+          `${scopedHeader} fallback=text\n` +
+          `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${fallbackNote(paged)}`,
+          STOP_FALLBACK_LINE,
+        );
+        return { text: fallbackText, details: { mode, fallback: "text" }, structured: pricedStructured(result, fallbackText) };
       }
       // Generic pagination (T3): slice the presentation-ordered groups/items; coverage stays
       // attached, so a paginated structural answer never loses its completeness statement.
@@ -1581,31 +1649,41 @@ export function createSearchTool(
         if (offset > 0 && offset >= totalEntries) {
           pastEndNotice = `[search: offset=${String(offset)} is past the end (${String(totalEntries)} ${totalEntries === 1 ? "entry" : "entries"}); no entries at this offset]`;
         }
+        // An offset page never claims complete-within-scope: leading entries were skipped
+        // (or the offset is past the end), so the page is partial behind a named limit.
+        const paginationLimits: string[] = [];
+        if (offset > 0 && offset >= totalEntries) {
+          paginationLimits.push(`search-pagination:offset-past-end offset=${String(offset)} is past the end (${String(totalEntries)} ${totalEntries === 1 ? "entry" : "entries"})`);
+        } else if (offset > 0) {
+          paginationLimits.push(`search-pagination:offset-skipped offset=${String(offset)} skipped ${String(offset)} leading entries`);
+        }
+        if (omitted > 0) {
+          paginationLimits.push(`search-pagination: ${String(omitted)} entries omitted (offset=${String(offset)}, limit=${String(params.limit ?? "all")})`);
+        }
         shown = {
           ...result,
           groups,
           coverage: {
             ...result.coverage,
             truncated: result.coverage.truncated || omitted > 0,
-            ...(omitted > 0
-              ? { limits: [...result.coverage.limits, `search-pagination: ${String(omitted)} entries omitted (offset=${String(offset)}, limit=${String(params.limit ?? "all")})`] }
-              : {}),
-            ...(omitted > 0 && result.coverage.completeness === "complete-within-scope" ? { completeness: "partial" as const } : {}),
+            limits: [...new Set([...result.coverage.limits, ...paginationLimits])],
+            ...(omitted > 0 || offset > 0 ? { completeness: "partial" as const } : {}),
           },
-        };
-        // The estimate prices the page actually shown (sliced groups, Stop line included),
-        // not the unpaginated answer behind it.
-        shown = {
-          ...shown,
-          coverage: { ...shown.coverage, estimatedTokens: estimateRenderedTokens(formatExploreResult(shown)) },
         };
       }
       recordDelivered(shown, workspace.root, ctx, toolCallId);
+      // Price the COMPLETE visible response (route header and past-end notice included) and
+      // recompute any token-budget overage from this shown page only.
+      const priced = priceStructuralResponse(
+        pastEndNotice === undefined ? `${header}\n` : `${header}\n${pastEndNotice}\n`,
+        shown,
+        budgets.maxModelTokens,
+      );
       return {
-        text: pastEndNotice === undefined ? `${header}\n${formatExploreResult(shown)}` : `${header}\n${pastEndNotice}\n${formatExploreResult(shown)}`,
+        text: priced.text,
         details: { mode },
         ...(result.outcome === "error" ? { isError: true } : {}),
-        structured: shown,
+        structured: priced.structured,
       };
     } finally {
       signal?.removeEventListener("abort", abort);
@@ -1627,7 +1705,7 @@ export function createSearchTool(
           : resolveAutoMode(params.query);
       if (params.query === undefined || params.query.trim().length === 0) {
         return {
-          content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required` }],
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required\n${STOP_ERROR_LINE}` }],
           details: { mode },
           isError: true,
         };
@@ -1635,7 +1713,7 @@ export function createSearchTool(
       const granularityError = validateSearchGranularity(params as Record<string, unknown>);
       if (granularityError !== undefined) {
         return {
-          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${granularityError}` }],
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${granularityError}\n${STOP_ERROR_LINE}` }],
           details: { mode },
           isError: true,
         };
@@ -1645,7 +1723,7 @@ export function createSearchTool(
       const refusal = granularityRefusalForMode(effectiveMode, params as Record<string, unknown>);
       if (refusal !== undefined) {
         return {
-          content: [{ type: "text", text: `[search: mode=${effectiveMode}]\nError: ${refusal}` }],
+          content: [{ type: "text", text: `[search: mode=${effectiveMode}]\nError: ${refusal}\n${STOP_ERROR_LINE}` }],
           details: { mode: effectiveMode },
           isError: true,
         };
@@ -1669,7 +1747,7 @@ export function createSearchTool(
         const header =
           intents.length > 1 ? `[search: mode=${effectiveMode} intents=${intents.join("+")}]` : `[search: mode=${effectiveMode}]`;
         return {
-          content: [{ type: "text", text: `${header}\nError: ${detail}` }],
+          content: [{ type: "text", text: `${header}\nError: ${detail}\n${STOP_ERROR_LINE}` }],
           details: withIntents({ mode: effectiveMode }),
           isError: true,
         };

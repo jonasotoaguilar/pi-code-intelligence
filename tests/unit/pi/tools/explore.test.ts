@@ -330,6 +330,12 @@ describe("explore tool", () => {
     assert.deepEqual(structured.coverage.providers, []);
     assert.deepEqual(structured.coverage.limits, ["policy-guard:authorization-unknown"]);
     assert.match(text, /^Denied: the host reported no authorization for this call$/m);
+    assert.equal(
+      structured.coverage.estimatedTokens,
+      Number(text.match(/Budget: ~(\d+)/)?.[1]),
+      "structured estimatedTokens prices the rendered denial, not 0",
+    );
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: denied/, text);
     assert.equal(decisions, 1, "the authorization is decided once per call");
     assert.equal(resolved, 0, "the authorization runs before the workspace is resolved");
     assert.deepEqual(calls, [], "the authorization runs before any provider is opened");

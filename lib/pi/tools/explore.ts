@@ -14,7 +14,7 @@ import {
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { TelemetryOutcome } from "../../../contracts/telemetry.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
-import { mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { estimateRenderedTokens, mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
@@ -286,6 +286,12 @@ export function createExploreTool(
         result = errorResult(params, detail, budgets.deadlineMs);
       }
       const text = formatExploreResult(result);
+      // The structured estimate prices the exact rendered text for every outcome branch
+      // (denied/error included), matching the Budget number printed in that text.
+      const renderedTokens = estimateRenderedTokens(text);
+      if (renderedTokens !== result.coverage.estimatedTokens) {
+        result = { ...result, coverage: { ...result.coverage, estimatedTokens: renderedTokens } };
+      }
       endExploreSpan(span, result, text);
       const details: ExploreToolDetails = {
         outcome: result.outcome,

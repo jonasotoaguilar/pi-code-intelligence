@@ -30,6 +30,7 @@ import { resolveReadablePath } from "../../workspace/scope.ts";
 import { DEFAULT_EXPLORE_BUDGETS, LOCATION_TOKEN_COST, asksForTests, estimateRenderedTokens, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
 import { TEST_GROUP_NOTE, formatExploreResult, renderItemLines, snippetLineKeys } from "./render.ts";
 import { deriveContextPlan, narrowExploreBudgets, type ContextPlan } from "../context/plan.ts";
+import { multilangGrammarForPath, multilangGrammarTier } from "../../code-intelligence/syntax-multilang.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -57,6 +58,9 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
  * observable gap exists, and every returned range is verified against current bytes. Nothing here
  * throws: a provider failure is a limitation reported next to whatever evidence exists.
  */
+
+/** Native JS/TS extensions served by the builtin AST extractor (verified-syntax tier). */
+const JS_TS_EXTENSIONS: ReadonlySet<string> = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
 /** Default structural report label, kept for providers that declare none. */
 export const STRUCTURAL_PROVIDER_NAME = "cie";
@@ -483,6 +487,26 @@ export async function retrieveExploration(
       knowledgeSlots: Math.min(widenedBudgets.knowledgeSlots, DEFAULT_EXPLORE_BUDGETS.knowledgeSlots),
     };
     budgets = narrowExploreBudgets(plannerPlan, ceilings);
+    // Explicitly named files are the caller's own terms, not planner discretion: narrowing may
+    // shrink every other budget inside the ceilings, but it never drops a named path silently.
+    // Preserve the shipped explicit-path allowance (up to five named paths, within the plan's
+    // hard maxTerms cap of five) and name any path still cut past it as a limit instead.
+    const explicitPaths = explicitPathTerms(intent);
+    const preservedTerms = Math.min(5, explicitPaths.length);
+    if (budgets.maxTerms < preservedTerms) {
+      budgets = { ...budgets, maxTerms: preservedTerms };
+    }
+    const basenameOf = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+    const plannedText = textPatterns(intent, request.query, budgets);
+    const plannedStructural = structuralLookupTerms(intent).slice(0, budgets.maxTerms);
+    for (const dropped of explicitPaths) {
+      const searched =
+        plannedText.some((pattern) => pattern.pattern === dropped || basenameOf(pattern.pattern) === basenameOf(dropped)) ||
+        plannedStructural.some((term) => term === dropped || basenameOf(term) === basenameOf(dropped));
+      if (!searched) {
+        state.limits.push(`planner-budget-dropped-explicit-path:${basenameOf(dropped)}`);
+      }
+    }
   }
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
@@ -499,8 +523,20 @@ export async function retrieveExploration(
   const deadlineAt = startedAt + Math.min(request.ctx.deadlineMs, budgets.deadlineMs);
   const remaining = (): number => deadlineAt - now();
 
-  const finish = (outcome: ExploreResult["outcome"], message?: string): ExploreResult =>
-    baseResult(request, intent, budgets, state, outcome, 0, message);
+  const finish = (outcome: ExploreResult["outcome"], message?: string): ExploreResult => {
+    // Terminal branches (denied/cancelled/timeout/error) carry no shaped items to price during
+    // shaping, so price the exact rendered text here: the structured estimate must equal the
+    // Budget number the renderer prints for these branches too, never a stale 0.
+    let result = baseResult(request, intent, budgets, state, outcome, 0, message);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const priced = estimateRenderedTokens(formatExploreResult(result));
+      if (priced === result.coverage.estimatedTokens) {
+        break;
+      }
+      result = { ...result, coverage: { ...result.coverage, estimatedTokens: priced } };
+    }
+    return result;
+  };
 
   try {
     if (request.ctx.signal.aborted) {
@@ -1543,15 +1579,32 @@ async function expand(
       .groups.find((group) => group.group === "primary")
       ?.items.slice(0, budgets.expansionTargets) ?? [];
   // Tier-aware expansion (slice 1, gate on only): AST-unit expansion follows only targets whose
-  // evidence is `verified` (verified-syntax or delegated-AST facts). An `inferred`/`ambiguous`
-  // primary is textual-partial or unsupported-tier evidence: it stays in the answer as labelled
-  // text, but no relationship round is spent pretending it names an AST unit, and the skip is a
-  // named limit so coverage stays honestly partial. Gate off: targets are exactly as shipped.
+  // evidence is `verified` AND whose file grammar tier is an AST tier. Tier is a property of
+  // the grammar, never of the confidence label: CIE reports custom file-level grammars
+  // (xml/properties/liquid/twig, the textual-partial tier) with verified confidence, and an
+  // unknown extension is an unsupported tier — neither names an AST unit, so no relationship
+  // round is spent on them. Native JS/TS and every non-textual-partial multilang grammar
+  // (verified-syntax, wasm-ast and delegated-ast such as python/vue) expand as shipped. A
+  // skipped target stays in the answer as labelled evidence behind a named limit, keeping
+  // coverage honestly partial. Gate off: targets are exactly as shipped.
   let targets = selectedTargets;
   if (plannerPlan !== undefined) {
-    targets = selectedTargets.filter((target) => target.confidence === "verified");
+    const expandable = (target: (typeof selectedTargets)[number]): boolean => {
+      if (target.confidence !== "verified") {
+        return false;
+      }
+      const grammar = multilangGrammarForPath(target.relativePath);
+      if (grammar !== null) {
+        return multilangGrammarTier(grammar) !== "textual-partial";
+      }
+      const basename = target.relativePath.slice(target.relativePath.lastIndexOf("/") + 1);
+      const dot = basename.lastIndexOf(".");
+      const extension = dot > 0 ? basename.slice(dot).toLowerCase() : "";
+      return JS_TS_EXTENSIONS.has(extension);
+    };
+    targets = selectedTargets.filter(expandable);
     for (const skipped of selectedTargets) {
-      if (skipped.confidence === "verified") continue;
+      if (expandable(skipped)) continue;
       const name = bareSymbolName(skipped.symbol) ?? skipped.symbol ?? skipped.relativePath;
       state.limits.push(`expansion-skipped:textual-tier:${name}`);
     }
