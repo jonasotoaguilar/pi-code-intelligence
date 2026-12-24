@@ -581,6 +581,206 @@ export function commentDeclarationsKey(declarations: readonly CommentDeclaration
     .join(",");
 }
 
+// ---------------------------------------------------------------------------
+// Persistence (existing content-addressed blob_facts store, ADR-0018 T3)
+// ---------------------------------------------------------------------------
+
+/** Parser identity under which comment facts are keyed in `blob_facts`. */
+export const COMMENT_FACTS_PARSER = "cie-comments";
+export const CIE_COMMENT_FACTS_PARSER = COMMENT_FACTS_PARSER;
+/** Parser version for comment facts; bump when extraction/tier semantics change. */
+export const COMMENT_FACTS_PARSER_VERSION = "v1";
+export const CIE_COMMENT_FACTS_PARSER_VERSION = COMMENT_FACTS_PARSER_VERSION;
+
+/** True for textual languages (xml/properties/yaml/…) whose facts are `textual-partial` text units. */
+export function isTextualCommentLanguage(language: string): boolean {
+  return BY_GRAMMAR[language]?.textual === true;
+}
+
+/**
+ * `blob_facts` kind for one language's comment facts: language plus the tier
+ * class every fact in the payload must carry (textual languages are never
+ * lexer-associated; code languages are never textual-partial).
+ */
+export function commentFactsKind(language: string): string {
+  return `comments:${language}:${isTextualCommentLanguage(language) ? "textual-partial" : "lexer"}`;
+}
+
+/** Persisted payload shape: the full extraction result plus the metadata it depends on. */
+export interface StoredCommentFactsPayload {
+  readonly language: string;
+  readonly parserVersion: string;
+  readonly byteLength: number;
+  readonly utf16Length: number;
+  readonly declarationsKey: string;
+  readonly facts: readonly CommentFact[];
+  readonly limits: readonly string[];
+  readonly truncated: boolean;
+}
+
+/** Expectation a stored payload is validated/restored against for one current file. */
+export interface CommentFactsRestoreExpectation {
+  readonly language: string;
+  readonly path: string;
+  readonly byteLength: number;
+  readonly utf16Length?: number;
+  readonly declarationsKey?: string;
+}
+
+export function buildStoredCommentFactsPayload(input: {
+  readonly language: string;
+  readonly byteLength: number;
+  readonly utf16Length: number;
+  readonly declarationsKey: string;
+  readonly result: ExtractCommentFactsResult;
+}): StoredCommentFactsPayload {
+  return {
+    language: input.language,
+    parserVersion: COMMENT_FACTS_PARSER_VERSION,
+    byteLength: input.byteLength,
+    utf16Length: input.utf16Length,
+    declarationsKey: input.declarationsKey,
+    facts: input.result.facts,
+    limits: input.result.limits,
+    truncated: input.result.truncated,
+  };
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeIntValue(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isValidStoredRange(value: unknown): value is SyntaxRange {
+  if (!isRecordValue(value)) return false;
+  const { startLine, endLine, startColumnUtf16, endColumnUtf16, startUtf16, endUtf16, startByte, endByte } = value;
+  if (![startLine, endLine, startColumnUtf16, endColumnUtf16, startUtf16, endUtf16, startByte, endByte].every(isNonNegativeIntValue)) return false;
+  if ((startLine as number) < 1 || (endLine as number) < (startLine as number)) return false;
+  if ((endUtf16 as number) < (startUtf16 as number) || (endByte as number) < (startByte as number)) return false;
+  if (endLine === startLine && (endColumnUtf16 as number) < (startColumnUtf16 as number)) return false;
+  return true;
+}
+
+const COMMENT_FACT_KINDS: ReadonlySet<string> = new Set(["documentation", "comment", "file-header", "text-unit"]);
+const COMMENT_TIERS: ReadonlySet<string> = new Set(["lexer-associated", "lexer-unattached", "textual-partial"]);
+const COMMENT_ASSOCIATIONS: ReadonlySet<string> = new Set(["declaration", "enclosing-declaration", "file", "unattached", "text-unit"]);
+const TRUNCATION_LIMIT_MARKERS = ["comment-extraction-failure", "comment-source-too-large", "comment-unterminated-block", "comment-facts-truncated"] as const;
+
+function isValidStoredCommentFact(value: unknown, language: string, textual: boolean, byteLength: number, utf16Length: number | undefined): value is CommentFact {
+  if (!isRecordValue(value)) return false;
+  if (typeof value["path"] !== "string" || value["path"] === "") return false;
+  if (value["language"] !== language) return false;
+  if (typeof value["kind"] !== "string" || !COMMENT_FACT_KINDS.has(value["kind"])) return false;
+  if (typeof value["style"] !== "string" || value["style"] === "") return false;
+  if (typeof value["text"] !== "string" || value["text"].length > COMMENT_MAX_TEXT_CHARS) return false;
+  if (!isValidStoredRange(value["range"])) return false;
+  const range = value["range"] as SyntaxRange;
+  if (range.endByte > byteLength) return false;
+  if (utf16Length !== undefined && range.endUtf16 > utf16Length) return false;
+  if (typeof value["tier"] !== "string" || !COMMENT_TIERS.has(value["tier"])) return false;
+  if (typeof value["association"] !== "string" || !COMMENT_ASSOCIATIONS.has(value["association"])) return false;
+  if (value["satisfiesStructuralCoverage"] !== false) return false;
+  if (value["provenance"] !== "comment-lexical") return false;
+  if (typeof value["truncated"] !== "boolean") return false;
+  if (!(value["associatedSymbol"] === null || (typeof value["associatedSymbol"] === "string" && value["associatedSymbol"] !== ""))) return false;
+  if (!(value["associatedKind"] === null || (typeof value["associatedKind"] === "string" && value["associatedKind"] !== ""))) return false;
+  if (!(value["associatedRange"] === null || isValidStoredRange(value["associatedRange"]))) return false;
+  const associatedRange = value["associatedRange"] as SyntaxRange | null;
+  if (associatedRange !== null) {
+    if (associatedRange.endByte > byteLength) return false;
+    if (utf16Length !== undefined && associatedRange.endUtf16 > utf16Length) return false;
+  }
+  if (!Array.isArray(value["tags"])) return false;
+  for (const tag of value["tags"] as unknown[]) {
+    if (!isRecordValue(tag)) return false;
+    if (typeof tag["label"] !== "string" || tag["label"] === "") return false;
+    if (tag["value"] !== undefined && (typeof tag["value"] !== "string" || (tag["value"] as string).length > 120)) return false;
+  }
+  // Tier/association/kind honesty: the three fields must agree, and textual
+  // languages never carry lexer tiers (or fabricated associations).
+  const tier = value["tier"] as string;
+  const association = value["association"] as string;
+  const kind = value["kind"] as string;
+  if (textual) {
+    if (tier !== "textual-partial" || association !== "text-unit" || kind !== "text-unit") return false;
+    if (value["associatedSymbol"] !== null || value["associatedKind"] !== null || value["associatedRange"] !== null) return false;
+  } else {
+    if (tier === "textual-partial" || association === "text-unit" || kind === "text-unit") return false;
+    if (association === "unattached") {
+      if (tier !== "lexer-unattached" || value["associatedSymbol"] !== null || value["associatedKind"] !== null || value["associatedRange"] !== null) return false;
+    } else if (association === "file") {
+      if (tier !== "lexer-associated" || value["associatedSymbol"] !== null || associatedRange === null) return false;
+    } else {
+      if (tier !== "lexer-associated" || typeof value["associatedSymbol"] !== "string" || associatedRange === null) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Structural + honesty validation of a stored comment-facts payload before
+ * it may be served: language, tier class, byte/UTF-16 length, declarations
+ * key, per-fact shape/bounds/tier-association consistency, fact/text caps
+ * and truncation honesty. Parser-failure / truncated results are valid
+ * (they persist AS failures); fabricated or mismatched facts are not.
+ */
+export function validateCommentFactsPayload(payload: unknown, expected: Omit<CommentFactsRestoreExpectation, "path">): StoredCommentFactsPayload | null {
+  if (!isRecordValue(payload)) return null;
+  if (payload["language"] !== expected.language) return null;
+  if (payload["parserVersion"] !== undefined && payload["parserVersion"] !== COMMENT_FACTS_PARSER_VERSION) return null;
+  if (!isNonNegativeIntValue(payload["byteLength"]) || payload["byteLength"] !== expected.byteLength) return null;
+  if (!isNonNegativeIntValue(payload["utf16Length"])) return null;
+  const utf16Length = payload["utf16Length"] as number;
+  if (expected.utf16Length !== undefined && utf16Length !== expected.utf16Length) return null;
+  if (typeof payload["declarationsKey"] !== "string") {
+    if (expected.declarationsKey !== undefined) return null;
+  } else if (expected.declarationsKey !== undefined && payload["declarationsKey"] !== expected.declarationsKey) {
+    return null;
+  }
+  if (typeof payload["truncated"] !== "boolean") return null;
+  if (!Array.isArray(payload["limits"]) || !payload["limits"].every((l) => typeof l === "string")) return null;
+  if (!Array.isArray(payload["facts"]) || payload["facts"].length > COMMENT_MAX_FACTS) return null;
+  const textual = isTextualCommentLanguage(expected.language);
+  const facts = payload["facts"] as unknown[];
+  let previousStart = -1;
+  for (const fact of facts) {
+    if (!isValidStoredCommentFact(fact, expected.language, textual, expected.byteLength, expected.utf16Length ?? utf16Length)) return null;
+    const start = (fact as CommentFact).range.startUtf16;
+    if (start < previousStart) return null;
+    previousStart = start;
+  }
+  const anyFactTruncated = facts.some((f) => (f as CommentFact).truncated);
+  if (anyFactTruncated && payload["truncated"] !== true) return null;
+  if (payload["truncated"] !== true && (payload["limits"] as string[]).some((l) => TRUNCATION_LIMIT_MARKERS.some((m) => l.includes(m)))) return null;
+  return payload as unknown as StoredCommentFactsPayload;
+}
+
+/**
+ * Restores stored facts onto the CURRENT path (facts are content-addressed,
+ * so the same bytes in another worktree/path reuse them verbatim) when the
+ * payload validates against the requested language/length/declarations.
+ */
+export function restoreCommentFacts(payload: unknown, expected: CommentFactsRestoreExpectation): ExtractCommentFactsResult | null {
+  const validated = validateCommentFactsPayload(payload, expected);
+  if (validated === null) return null;
+  return {
+    facts: validated.facts.map((f) => ({ ...f, path: expected.path })),
+    limits: validated.limits,
+    truncated: validated.truncated,
+  };
+}
+
+/** True when a freshly extracted result may be written to the store under this metadata. */
+export function isPersistableCommentFacts(
+  result: ExtractCommentFactsResult,
+  meta: { readonly language: string; readonly byteLength: number; readonly utf16Length: number; readonly declarationsKey: string },
+): boolean {
+  return validateCommentFactsPayload(buildStoredCommentFactsPayload({ ...meta, result }), meta) !== null;
+}
+
 /**
  * Bounded in-memory cache keyed by (contentHash, declarationsKey): the same
  * bytes with different supplied declarations are different association

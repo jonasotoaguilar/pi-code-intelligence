@@ -743,24 +743,75 @@ const CONTEXT_ENGINE: ArmDefinition = {
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
 
+/** Experimental activity tools the package registers only while `features.repositoryActivity` is on (ADR-0019). */
+export const ACTIVITY_TOOLS = ["activity_search", "activity_get"] as const;
+
+/**
+ * Arm CF ("Context Engine full"): arm CE's exact S surface on HEAD plus the three newer
+ * default-off gates — `contextReuse`, `fieldedLexical` and `repositoryActivity` — in its
+ * isolated global layer only, so the promotion screen measures every gate that shipped after
+ * CE. `memoryContext`/`handoffContext` stay explicitly off for CE's reasons: the runner
+ * injects no host memory client and no handoff bundle, so on would deliver nothing while
+ * claiming the gate. The experimental `activity_search`/`activity_get` names join `tools` (the
+ * `--tools` allowlist; Pi drops a name no extension registers, and the package registers these
+ * at `session_start` only while the gate is on, so listing them is what makes them selectable
+ * — the runner's declared-tools guard then fails the cell closed if the host does not declare
+ * them) and `backendTools` (their calls reach the local commit index). No structured
+ * issue/PR provider is injected, so activity stays local-history only with no network.
+ */
+const CONTEXT_ENGINE_FULL: ArmDefinition = {
+  id: "CF",
+  label: "product-search-context-engine-full",
+  summary:
+    "Arm CE on HEAD plus contextReuse, fieldedLexical and repositoryActivity in its bench " +
+    "layer, with activity_search/activity_get selected; memoryContext and handoffContext " +
+    "explicitly off (no host client/bundle seam in the runner), activity local-history only.",
+  features: {
+    explore: false,
+    recall: false,
+    outputShaping: false,
+    plannerBudgets: true,
+    projectContext: true,
+    staticAnalysis: true,
+    contextReuse: true,
+    fieldedLexical: true,
+    repositoryActivity: true,
+    memoryContext: false,
+    handoffContext: false,
+  },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search", ...ACTIVITY_TOOLS],
+  backendTools: ["search", ...ACTIVITY_TOOLS],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
 /**
  * The Context Engine arms beyond the reused stock S, in their own list and out of every
- * recorded list, so default suite plans and cell counts keep their meaning. S0 and CE are
- * selectable on `workflow` (the paired live comparison) only.
+ * recorded list, so default suite plans and cell counts keep their meaning. S0, CE and CF are
+ * selectable on `workflow` (the paired live comparison) only; CF is never in a default list.
  */
-export const CONTEXT_ENGINE_ARMS: readonly ArmDefinition[] = [BASELINE_PRODUCT_SEARCH, CONTEXT_ENGINE];
+export const CONTEXT_ENGINE_ARMS: readonly ArmDefinition[] = [
+  BASELINE_PRODUCT_SEARCH,
+  CONTEXT_ENGINE,
+  CONTEXT_ENGINE_FULL,
+];
 
-/** The paired comparison trio: baseline package, HEAD defaults (stock S), HEAD with gates (CE). */
+/** The paired comparison set: baseline package, HEAD defaults (stock S), CE gates, CF full. */
 export const CONTEXT_COMPARISON_ARMS: readonly ArmDefinition[] = [
   BASELINE_PRODUCT_SEARCH,
   PRODUCT_SEARCH,
   CONTEXT_ENGINE,
+  CONTEXT_ENGINE_FULL,
 ];
 
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
   if (arm.baselinePackage !== undefined) {
     return `baseline package ${arm.baselinePackage.commit} via --baseline-package-root (never HEAD); shipped defaults of that checkout`;
+  }
+  if (arm.id === CONTEXT_ENGINE_FULL.id) {
+    return "HEAD plus plannerBudgets/projectContext/staticAnalysis/contextReuse/fieldedLexical/repositoryActivity on with activity_search/activity_get selected; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner); activity local-history only (no structured provider injected)";
   }
   if (arm.id === CONTEXT_ENGINE.id) {
     return "HEAD plus plannerBudgets/projectContext/staticAnalysis on; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner)";
@@ -850,6 +901,22 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // structural provider is a global/user choice — the project-layer tighten-only restriction on
   // providers.structural does not apply to this isolated global layer.
   if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
+  // CF opts into the full post-CE gate set through the global bench layer; only these eight
+  // keys are written, so search/integration keep their shipped S defaults exactly.
+  if (arm.id === CONTEXT_ENGINE_FULL.id) {
+    return {
+      features: {
+        plannerBudgets: true,
+        projectContext: true,
+        staticAnalysis: true,
+        contextReuse: true,
+        fieldedLexical: true,
+        repositoryActivity: true,
+        memoryContext: false,
+        handoffContext: false,
+      },
+    };
+  }
   // CE opts into the Context Engine gates through the global bench layer; only these five keys
   // are written, so search/integration keep their shipped S defaults exactly.
   if (arm.id === CONTEXT_ENGINE.id) {

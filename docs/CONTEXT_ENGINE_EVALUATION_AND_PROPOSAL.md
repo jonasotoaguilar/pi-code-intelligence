@@ -576,7 +576,7 @@ measured win.
 |---|---|---|---|
 | P1 Search contract | `limit` maximum 500 → 1000 with per-route units published; `workdir` → `scope` → `include`/`exclude` precedence and both `context` roles published (commit `7b28bf5`; `contracts/TOOL_CONTRACTS.md` §2 `search`, [ADR-0017](adrs/0017-search-contract-and-evaluation-surface.md)) | Unconditional contract correction; `mode`/`content` selectors remain bench-only/unimplemented | Live adoption arms (C/D) under an approved cap |
 | P1b Reuse & sufficiency (+ P2b registry) | Session evidence registry (≤512 entries, freshness classes), conservative hash-verified cross-tool whole-block `read` reuse, constant sufficiency prompt clause, deterministic sufficiency feedback, `session_tree` registry clearing (commits `006fa60`, `c596bb3`; [ADR-0016](adrs/0016-context-reuse-and-sufficiency.md)) | `features.contextReuse` (off; shipped search→read reuse unchanged while off) | Per-model over-use vs necessary-call measurement before any promotion/wider omission; sufficiency counters are implemented, live arms are not run |
-| P2 Lexical + comment prototype | Tier-honest comment index and in-memory fielded lexical index over name/signature/path/docs/comments/code, consulted for explanatory queries only (commit `28bbe23`; [ADR-0018](adrs/0018-comment-and-fielded-lexical-index.md)) | `features.fieldedLexical` (off) → CIE provider `fieldedLexical` option (explanatory search branch / `searchLexical` seam) | Persistence (no schema bump, no SQLite/FTS table), Node-floor gate, per-language strata measurement |
+| P2 Lexical + comment prototype | Tier-honest comment index and in-memory fielded lexical index over name/signature/path/docs/comments/code, consulted for explanatory queries only (commit `28bbe23`; [ADR-0018](adrs/0018-comment-and-fielded-lexical-index.md)); comment-fact persistence in the existing `blob_facts` store landed separately (commit `2b6ed4e`, see below) | `features.fieldedLexical` (off) → CIE provider `fieldedLexical` option (explanatory search branch / `searchLexical` seam) | Full-text/FTS persistence (still no schema bump and no FTS table; comment facts ride existing `blob_facts`), Node-floor gate, per-language strata measurement |
 | P3 Project Context | Project documentation index searched with the turn's task text (no fabricated query), deterministic nearest-scope-first Rules Resolver, delivered in prompt additions (commit `a86e594`, wired `c596bb3`) | `features.projectContext` (off) | `search` reach test (D7) and docs/config strata measurement |
 | P4 Change Context | Structural change-context APIs over the git-authoritative textual diff (structural-vs-textual labelled, textual fallback where facts/tier do not support symbols); prompt delivery wires it as textual-fallback only via `renderProjectAndChangeAdditions` (no CIE facts built per prompt turn) | `features.projectContext` (off) | Prompt-turn structural delivery with facts; review/refactor strata measurement |
 | P5 Repository Activity | Local commit index, optional host-injected structured issue/PR adapter seam with pre-task cutoff, service, and experimental `activity_search`/`activity_get` tools registered at `session_start` only gate-on (commits `ca8dc0f`, `c596bb3`; [ADR-0019](adrs/0019-repository-activity-and-project-change-context.md)) | `features.repositoryActivity` (off); `RegisterOptions.activityStructuredProvider` / `activityCutoff` | Repeated-unserved-intent evidence, leaks = 0 in live arms, cost in cap — tools stay experimental/unpromoted |
@@ -587,3 +587,44 @@ gaps (unchanged by implementation): the prepared live arms have not run under
 an approved budget; memory/handoff injection in the live runner and the
 CIE-facts-per-prompt-turn harness gap are still open; and no result here
 supports a default change, a tier upgrade, or an efficiency claim.
+
+**Comment-fact persistence (landed, commit `2b6ed4e`).** Behind
+`features.fieldedLexical`, comment/documentation facts now persist in the
+existing content-addressed `blob_facts` store — parser `cie-comments`,
+version `v1`, kind `comments:<language>:<lexer|textual-partial>` — validated
+against language, byte/UTF-16 length and declarations key and restored
+onto the current path, so warm builds reuse them without re-extraction
+across sessions/worktrees; corrupt, wrong-language/tier, mismatched or
+oversize payloads surface as named `comment-fact-unusable:<path>` /
+`comment-fact-not-cached:<path>:<reason>` gaps with honest re-extraction
+fallback. The fielded lexical index itself remains in-memory, rebuilt from
+persisted comment facts + declarations; there is no schema bump, no
+FTS5/full-text table and no embeddings/models, and gate-off performs no
+comment-fact lookup or write (byte-identical). This partially fulfils
+decision 3 of ADR-0018 (comments persisted without a schema bump); the
+full-text virtual table and Node-floor gate remain open.
+
+**Benchmark harness for the promotion screen (prepared, not run; commit
+`727549a`).** A
+benchmark-only `CF` arm ("Context Engine full") now sits beside `CE` in
+`CONTEXT_ENGINE_ARMS`/`CONTEXT_COMPARISON_ARMS`: arm `S`'s surface on HEAD
+with `plannerBudgets`, `projectContext`, `staticAnalysis`, `contextReuse`,
+`fieldedLexical` and `repositoryActivity` on in its isolated layer and
+`memoryContext`/`handoffContext` explicitly off (no runner injection seam
+for either), plus the experimental `activity_search`/`activity_get` in its
+`--tools` allowlist (registered gate-on at `session_start`; no structured
+issue/PR provider is injected, so activity is local-history only with no
+network). `CF` is workflow-selectable only and in no default/recorded list;
+existing arm definitions, layers and default suite plans are unchanged.
+Metrics status: activity calls are counted from the transcript in
+`toolCallsByName`/`backendCalls` and summed as `activitySearchCalls`/
+`activityGetCalls` in the report's per-arm adoption summary, deliberately
+outside the search-discovery denominator; turns/tokens/cache/cost,
+verified pass, `searchAdoption` and read counts cover the screen
+indirectly, while dedicated reuse-counter/sufficiency-bucket metrics
+remain unimplemented (no read-reuse marker is invented). The dry-run
+screen (`--arms S0,S,CE,CF --suite workflow`, 16 cells) is unit-tested with
+a fake host and runs clean without launching anything; a live run still
+needs owner approval and cap, model credentials, and a real baseline
+checkout at `4f48aec` (`benchmarks/reports/context-live-plan.md`). No
+gate is promoted by this preparation.

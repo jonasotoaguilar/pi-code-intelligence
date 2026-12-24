@@ -56,7 +56,8 @@ export type ArmId =
   | "SI"
   | "SC"
   | "S0"
-  | "CE";
+  | "CE"
+  | "CF";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -95,12 +96,19 @@ export interface ArmFeatures {
    * configuration layer stays byte-identical to the recorded runs and resolves the shipped `false`.
    */
   readonly autoTest?: boolean;
-  /** Context Engine gates (bench CE arm only); every existing arm leaves them undefined. */
+  /** Context Engine gates (bench CE/CF arms only); every existing arm leaves them undefined. */
   readonly plannerBudgets?: boolean;
   readonly projectContext?: boolean;
   readonly staticAnalysis?: boolean;
   readonly memoryContext?: boolean;
   readonly handoffContext?: boolean;
+  /**
+   * Reuse/lexical/activity gates (bench CF arm only); every existing arm leaves them
+   * undefined so its configuration layer stays byte-identical.
+   */
+  readonly contextReuse?: boolean;
+  readonly fieldedLexical?: boolean;
+  readonly repositoryActivity?: boolean;
 }
 
 /**

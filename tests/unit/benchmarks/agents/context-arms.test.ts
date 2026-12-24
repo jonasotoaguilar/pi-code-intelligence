@@ -65,13 +65,13 @@ function gitCommit(directory: string): string {
 }
 
 test("S0/S/CE are a separate comparison list on the exact S surface; existing arms and defaults are unchanged", () => {
-  assert.deepEqual(CONTEXT_ENGINE_ARMS.map((a) => a.id), ["S0", "CE"]);
-  assert.deepEqual(CONTEXT_COMPARISON_ARMS.map((a) => a.id), ["S0", "S", "CE"]);
+  assert.deepEqual(CONTEXT_ENGINE_ARMS.map((a) => a.id), ["S0", "CE", "CF"]);
+  assert.deepEqual(CONTEXT_COMPARISON_ARMS.map((a) => a.id), ["S0", "S", "CE", "CF"]);
   assert.equal(armById("S"), PRODUCT_SEARCH, "S is the existing shipped-defaults arm, reused identically");
   assert.equal(CONTEXT_COMPARISON_ARMS[1], PRODUCT_SEARCH);
   assert.deepEqual(ARMS.map((a) => a.id), ["A", "B", "C", "D"], "gate screen unchanged");
   for (const list of [SEARCH_ADOPTION_ARMS, SEARCH_CIE_ARMS, SEARCH_WORKFLOW_ARMS]) {
-    assert.equal(list.some((a) => a.id === "S0" || a.id === "CE"), false, "context arms live in their own list");
+    assert.equal(list.some((a) => a.id === "S0" || a.id === "CE" || a.id === "CF"), false, "context arms live in their own list");
   }
   const s = armById("S");
   for (const id of ["S0", "CE"] as const) {
@@ -100,6 +100,26 @@ test("S0/S/CE are a separate comparison list on the exact S surface; existing ar
   for (const arm of [s0, ce]) {
     assert.deepEqual(arm.extensions, ["extensions/index.ts"], `${arm.id} loads only the package entry`);
   }
+  const cf = armById("CF");
+  assert.deepEqual(cf.features, {
+    explore: false,
+    recall: false,
+    outputShaping: false,
+    plannerBudgets: true,
+    projectContext: true,
+    staticAnalysis: true,
+    contextReuse: true,
+    fieldedLexical: true,
+    repositoryActivity: true,
+    memoryContext: false,
+    handoffContext: false,
+  });
+  assert.deepEqual(cf.tools, [...s.tools, "activity_search", "activity_get"], "CF adds only the experimental activity tools to the S surface");
+  assert.deepEqual(cf.backendTools, ["search", "activity_search", "activity_get"], "activity calls reach the local commit-index backend");
+  assert.deepEqual(cf.integration, s.integration, "CF keeps S replacement of bash");
+  assert.deepEqual(cf.cellEnv, s.cellEnv, "CF keeps the quiet-tools cellEnv");
+  assert.equal(cf.baselinePackage, undefined, "CF runs on HEAD like CE, never the baseline package");
+  assert.deepEqual(cf.extensions, ["extensions/index.ts"], "CF loads only the package entry; activity tools register from the package itself gate-on");
   // Default plans keep their recorded numbers; workflow defaults stay A,S.
   assert.deepEqual(SUITES.workflow.arms.map((a) => a.id), ["A", "S"]);
   const expected: Readonly<Record<string, number>> = {
@@ -111,11 +131,11 @@ test("S0/S/CE are a separate comparison list on the exact S surface; existing ar
     assert.equal(buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: suite.name }).cells.length, cells, `${name} default cells`);
   }
   const selectable = SUITES.workflow.selectableArms ?? [];
-  assert.ok(selectable.some((a) => a.id === "S0") && selectable.some((a) => a.id === "CE"), "workflow selects S0 and CE");
+  assert.ok(selectable.some((a) => a.id === "S0") && selectable.some((a) => a.id === "CE") && selectable.some((a) => a.id === "CF"), "workflow selects S0, CE and CF");
   assert.ok(!selectable.some((a) => a.id === "S" && selectable.filter((b) => b.id === "S").length > 1), "no duplicated S selectable entry");
 });
 
-test("CE writes exactly the intended gates with memory off; S0 and S write the shipped-default layer {}", () => {
+test("CE writes exactly the intended gates with memory off; CF extends them with reuse/lexical/activity; S0 and S write the shipped-default layer {}", () => {
   assert.deepEqual(featureLayerForArm(armById("S0")), {}, "S0 layer is {} so the baseline package's own defaults apply");
   assert.deepEqual(featureLayerForArm(armById("S")), {}, "S layer unchanged");
   const ceLayer = featureLayerForArm(armById("CE"));
@@ -137,6 +157,28 @@ test("CE writes exactly the intended gates with memory off; S0 and S write the s
   assert.equal(resolved.config.features.handoffContext, false, "no host bundle seam in the runner, so handoff stays off honestly");
   assert.equal(resolved.config.features.search, true, "search stays the shipped default");
   assert.equal(resolved.diagnostics.length, 0, JSON.stringify(resolved.diagnostics));
+  const cfLayer = featureLayerForArm(armById("CF"));
+  assert.deepEqual(cfLayer, {
+    features: {
+      plannerBudgets: true,
+      projectContext: true,
+      staticAnalysis: true,
+      contextReuse: true,
+      fieldedLexical: true,
+      repositoryActivity: true,
+      memoryContext: false,
+      handoffContext: false,
+    },
+  });
+  assert.deepEqual(validateConfigLayer(cfLayer), { ok: true, layer: cfLayer });
+  const cfResolved = resolveConfig({ global: cfLayer, projectTrusted: true });
+  assert.equal(cfResolved.config.features.contextReuse, true);
+  assert.equal(cfResolved.config.features.fieldedLexical, true);
+  assert.equal(cfResolved.config.features.repositoryActivity, true, "gate on: the package registers activity_search/activity_get at session_start");
+  assert.equal(cfResolved.config.features.memoryContext, false, "no host memory client seam in the runner, so memory stays off honestly");
+  assert.equal(cfResolved.config.features.handoffContext, false, "no host bundle seam in the runner, so handoff stays off honestly");
+  assert.equal(cfResolved.config.features.search, true, "search stays the shipped default");
+  assert.equal(cfResolved.diagnostics.length, 0, JSON.stringify(cfResolved.diagnostics));
   // Prior arms keep byte-identical layers.
   assert.deepEqual(featureLayerForArm(armById("A")), {
     features: { search: false, explore: false, recall: false, outputShaping: false },
@@ -147,6 +189,8 @@ test("CE writes exactly the intended gates with memory off; S0 and S write the s
 test("agent config hashes are deterministic, and S0 hashes exactly like S (same {} layer)", () => {
   assert.equal(agentConfigHashForArm(armById("S0")), agentConfigHashForArm(armById("S")));
   assert.notEqual(agentConfigHashForArm(armById("CE")), agentConfigHashForArm(armById("S")));
+  assert.notEqual(agentConfigHashForArm(armById("CF")), agentConfigHashForArm(armById("CE")), "CF's wider layer hashes differently from CE");
+  assert.notEqual(agentConfigHashForArm(armById("CF")), agentConfigHashForArm(armById("S")));
   assert.match(agentConfigHashForArm(armById("CE")), /^[0-9a-f]{64}$/);
   assert.equal(agentConfigHashForArm(armById("CE")), agentConfigHashForArm(armById("CE")));
 });
@@ -162,6 +206,7 @@ test("S0 extension paths resolve the package entry from the baseline root, the r
   // HEAD arms keep their recorded resolution.
   assert.ok(armExtensionPaths(armById("S"), PACKAGE_ROOT, {}).includes(HEAD_PACKAGE_EXTENSION));
   assert.ok(armExtensionPaths(armById("CE"), PACKAGE_ROOT, {}).includes(HEAD_PACKAGE_EXTENSION));
+  assert.ok(armExtensionPaths(armById("CF"), PACKAGE_ROOT, {}).includes(HEAD_PACKAGE_EXTENSION), "CF resolves the package entry from HEAD like CE");
 });
 
 test("validateBaselinePackageRoot fails closed on missing/invalid roots and on a wrong git commit", (t) => {
@@ -304,6 +349,39 @@ test("runPilot: S0 without a baseline root is an error cell and launches nothing
   assert.match(summary.cells[0]?.errors.join("\n") ?? "", /baseline package root/i);
 });
 
+test("runPilot: CF launches from HEAD with the activity tools in --tools and the full gate layer recorded", async (t) => {
+  const { deps, launches } = harness();
+  const outDir = tempDir(t, "pi-bench-context-cf-out-");
+  const plan = buildPlan({ tasks: [task()], arms: [armById("CF")], model: MODEL, suite: "workflow" });
+  const summary = await runPilot({ plan, maxAttempts: 1, outDir, env: {}, approveWorkspaces: true }, deps);
+  assert.equal(summary.cells.length, 1, JSON.stringify(summary.cells.map((c) => c.errors)));
+  assert.equal(launches.length, 1, "CF launched through the fake host");
+  const launched = launches[0];
+  assert.ok(launched);
+  const toolsArg = launched.launch.args[launched.launch.args.indexOf("--tools") + 1] ?? "";
+  assert.ok(toolsArg.split(",").includes("activity_search") && toolsArg.split(",").includes("activity_get"), "--tools allowlists the experimental activity tools so the host does not drop them");
+  assert.ok(toolsArg.split(",").includes("search"), "CF keeps search selected");
+  assert.ok(launched.launch.args.includes("--approve"), "trust aligned via --approve-workspaces");
+  assert.deepEqual((launched.agentConfig as { features?: Record<string, boolean> }).features, {
+    plannerBudgets: true, projectContext: true, staticAnalysis: true,
+    contextReuse: true, fieldedLexical: true, repositoryActivity: true,
+    memoryContext: false, handoffContext: false,
+  });
+  const cfCell = summary.cells[0];
+  assert.equal(cfCell?.packageSource, "head");
+  assert.equal(cfCell?.configHash, agentConfigHashForArm(armById("CF")));
+  assert.equal(cfCell?.outcome, "verified-pass", JSON.stringify(cfCell?.errors));
+  const aggregate = JSON.parse(readFileSync(join(outDir, "aggregate.json"), "utf8")) as {
+    armManifest?: Array<Record<string, unknown>>;
+  };
+  const manifest = new Map((aggregate.armManifest ?? []).map((m) => [m["armId"], m]));
+  assert.equal(manifest.get("CF")?.["packageSource"], "head");
+  assert.equal(manifest.get("CF")?.["configHash"], agentConfigHashForArm(armById("CF")));
+  assert.match(String(manifest.get("CF")?.["deviation"] ?? ""), /contextReuse/);
+  assert.match(String(manifest.get("CF")?.["deviation"] ?? ""), /repositoryActivity/);
+  assert.match(String(manifest.get("CF")?.["deviation"] ?? ""), /handoffContext off/);
+});
+
 function dryDeps() {
   const { launch, launches } = createFakeLauncher({ prompt: () => promptRecords(), stats: () => undefined });
   const deps: PilotDependencies = {
@@ -335,6 +413,29 @@ test("dry-run workflow S0,S,CE with a baseline root prints 12 cells, trust align
   assert.ok(printed.includes(resolve(fake)), `baseline root printed: ${printed}`);
   assert.ok(printed.includes("plannerBudgets"), printed);
   assert.ok(/trust|approve/i.test(printed), printed);
+  assert.ok(printed.includes("dry run: no process was started"), printed);
+});
+
+test("dry-run workflow S0,S,CE,CF with a baseline root prints 16 cells and the CF gate/activity lines, launching nothing", async (t) => {
+  const fake = fakeBaselineRoot(t);
+  const { deps, launches } = dryDeps();
+  const lines: string[] = [];
+  const exit = await main(
+    ["--dry-run", "--suite", "workflow", "--arms", "S0,S,CE,CF", "--baseline-package-root", fake, "--approve-workspaces",
+     "--model", MODEL, "--provider", "example-provider", "--thinking", "high", "--repetitions", "1",
+     "--max-attempts", "16", "--budget-usd", "0.25"],
+    { env: {}, deps, write: (l) => lines.push(l), writeError: (l) => lines.push(l) },
+  );
+  const printed = lines.join("\n");
+  assert.equal(exit, 0, printed);
+  assert.equal(launches.length, 0, "dry run launches nothing");
+  assert.ok(printed.includes("4 tasks x 4 arms = 16 cells"), printed);
+  assert.ok(printed.includes("estimated attempts: 16"), printed);
+  assert.ok(printed.includes("arm CF"), printed);
+  assert.ok(printed.includes("contextReuse on"), printed);
+  assert.ok(printed.includes("fieldedLexical on"), printed);
+  assert.ok(printed.includes("repositoryActivity on"), printed);
+  assert.ok(printed.includes("activity_search"), printed);
   assert.ok(printed.includes("dry run: no process was started"), printed);
 });
 
@@ -422,6 +523,25 @@ test("extractMetrics records search adoption: resolved/arg/command modes, multi-
   assert.equal(adoption.searchShareOfDiscovery, 4 / 7);
 });
 
+test("extractMetrics counts activity_search/activity_get in toolCallsByName and backendCalls without inflating search discovery", () => {
+  const records = [
+    { type: "turn_start", atMs: 1000 },
+    { type: "tool_execution_start", toolCallId: "a1", toolName: "activity_search", args: { query: "token rotation", types: ["commit"] }, atMs: 1010 },
+    { type: "tool_execution_end", toolCallId: "a1", toolName: "activity_search", atMs: 1020, isError: false, result: { content: [{ type: "text", text: "Activity search: complete" }] } },
+    { type: "tool_execution_start", toolCallId: "a2", toolName: "activity_get", args: { ref: "commit:abc123", view: "summary" }, atMs: 1030 },
+    { type: "tool_execution_start", toolCallId: "s1", toolName: "search", args: { query: "X" }, atMs: 1040 },
+  ].map((r) => ({ record: r as never, atMs: r.atMs }));
+  const metrics = extractMetrics({ records, startedAtMs: 1000, finishedAtMs: 2000, backendTools: ["search", "activity_search", "activity_get"] });
+  assert.equal(metrics.toolCallsByName["activity_search"], 1);
+  assert.equal(metrics.toolCallsByName["activity_get"], 1);
+  assert.equal(metrics.backendCalls, 3, "search plus both activity calls reach a backend");
+  assert.deepEqual(metrics.toolSequence, ["activity_search", "activity_get", "search"]);
+  const adoption = metrics.searchAdoption;
+  assert.ok(adoption);
+  assert.equal(adoption.searchCalls, 1);
+  assert.equal(adoption.discoveryCalls, 1, "activity calls are counted by name, not folded into the search-discovery denominator");
+});
+
 test("buildReport adoption summary aggregates tokens, cost, passes, share and pre-mutation per arm", () => {
   const base = buildReport([
     cellFixture("S", "verified-pass", {
@@ -435,6 +555,10 @@ test("buildReport adoption summary aggregates tokens, cost, passes, share and pr
     cellFixture("CE", "verified-fail", {
       searchCalls: 1, discoveryCalls: 4, bashDiscoveryCalls: 2,
       byResolvedMode: {}, multi: 0, unreported: 1,
+    }),
+    cellFixture("CF", "verified-pass", {
+      searchCalls: 2, discoveryCalls: 3, bashDiscoveryCalls: 0,
+      byResolvedMode: { text: 2 }, multi: 0, unreported: 0, activitySearchCalls: 2, activityGetCalls: 1,
     }),
   ]);
   const ce = base.arms.find((a) => a.armId === "CE");
@@ -452,12 +576,18 @@ test("buildReport adoption summary aggregates tokens, cost, passes, share and pr
   assert.equal(ce.adoption.preMutationCells, 2);
   assert.equal(ce.adoption.preMutationTokens, 30);
   assert.deepEqual(ce.adoption.searchByResolvedMode, { related: 2 });
+  const cf = base.arms.find((a) => a.armId === "CF");
+  assert.ok(cf?.adoption);
+  assert.equal(cf.adoption.activitySearchCalls, 2, "activity_search summed from toolCallsByName");
+  assert.equal(cf.adoption.activityGetCalls, 1);
+  assert.equal(s.adoption.activitySearchCalls, 0, "arms without activity tools record zero, never a missing key");
+  assert.equal(s.adoption.activityGetCalls, 0);
 });
 
 function cellFixture(
-  armId: "S" | "CE",
+  armId: "S" | "CE" | "CF",
   outcome: CellResult["outcome"],
-  adoption: { searchCalls: number; discoveryCalls: number; bashDiscoveryCalls: number; byResolvedMode: Record<string, number>; multi: number; unreported: number },
+  adoption: { searchCalls: number; discoveryCalls: number; bashDiscoveryCalls: number; byResolvedMode: Record<string, number>; multi: number; unreported: number; activitySearchCalls?: number; activityGetCalls?: number },
 ): CellResult {
   return {
     runId: `${armId}-fixture`,
@@ -487,7 +617,11 @@ function cellFixture(
       timeToFirstToolMs: undefined,
       wallTimeMs: 1,
       indexPrepMs: 0,
-      toolCallsByName: { search: adoption.searchCalls },
+      toolCallsByName: {
+        search: adoption.searchCalls,
+        ...((adoption.activitySearchCalls ?? 0) > 0 ? { activity_search: adoption.activitySearchCalls ?? 0 } : {}),
+        ...((adoption.activityGetCalls ?? 0) > 0 ? { activity_get: adoption.activityGetCalls ?? 0 } : {}),
+      },
       toolSequence: [],
       filesRead: [],
       argumentCounts: { reads: { calls: 0, ranges: 0 }, files: { calls: 0, files: 0 }, selectors: { section: 0, key: 0, symbol: 0, pattern: 0, glob: 0 }, commandTokens: {}, commandCd: { calls: 0, first: 0 } },

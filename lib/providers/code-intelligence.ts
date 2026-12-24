@@ -117,6 +117,7 @@ import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/i
 import { MULTILANG_RESOLVER_LIMITS } from "../code-intelligence/resolver-multilang.ts";
 import {
   CommentFactCache,
+  commentDeclarationsKey,
   commentLanguageForPath,
   type CommentDeclarationInput,
   type CommentFact,
@@ -185,8 +186,11 @@ export interface CodeIntelligenceProviderOptions {
    * a per-entry fielded BM25-like index over declarations + comment/doc
    * facts and lets explanatory/prose/tag queries reach inferred lexical
    * candidates. Off (or unset): provider output is byte-identical to the
-   * pre-prototype behavior. No SQLite schema change, no new store. The
-   * parent wires `features.fieldedLexical` config to this option.
+   * pre-prototype behavior. No SQLite schema change, no new store: when an
+   * `indexManager` is present, comment facts persist in its existing
+   * content-addressed `blob_facts` store and are reused without
+   * re-extraction (gate-off performs no lookup or write). The parent
+   * wires `features.fieldedLexical` config to this option.
    */
   readonly fieldedLexical?: boolean;
   /** Optional per-field weight overrides for the fielded lexical index (ablation seam). */
@@ -238,6 +242,8 @@ type LexicalOrigin =
 interface CachedLexical {
   readonly index: FieldedLexicalIndex;
   readonly originsById: ReadonlyMap<string, LexicalOrigin>;
+  /** Named comment-persistence gaps from this build (unusable/not-cached stored facts). */
+  readonly gaps: readonly string[];
 }
 
 interface SearchCandidate {
@@ -1175,20 +1181,52 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
    * plus one document per comment fact, so comment hits surface at the
    * comment's own range and never masquerade as the declaration. Comment
    * extraction is cached by (contentHash, declarations) in `commentCache`.
-   * Only called when the gate is on; never persists anything.
+   * Only called when the gate is on. ADR-0018 T3 persistence: when the
+   * gate is on and an index manager is present, stored comment facts are
+   * looked up (content hash + language/tier kind + declarations key)
+   * before extraction — a validated hit is reused without extraction
+   * across sessions/worktrees, freshly extracted facts are stored back,
+   * and corrupt/wrong-tier or oversize payloads become named gaps with
+   * an honest re-extraction fallback. Gate off never reaches this path,
+   * so it performs no comment-fact lookup or write.
    */
   function ensureLexical(entry: CachedWorkspace): CachedLexical {
     if (entry.lexical !== undefined) return entry.lexical;
     const documents: LexicalDocumentInput[] = [];
     const originsById = new Map<string, LexicalOrigin>();
+    const commentGaps: string[] = [];
     const addDoc = (doc: LexicalDocumentInput, origin: LexicalOrigin): void => {
       if (originsById.has(doc.id)) return;
       originsById.set(doc.id, origin);
       documents.push(doc);
     };
-    const commentFactsFor = (file: string, content: string, decls: readonly CommentDeclarationInput[]): readonly CommentFact[] => {
-      if (commentLanguageForPath(file) === null) return [];
+    const commentFactsFor = (file: string, content: string, byteLength: number, decls: readonly CommentDeclarationInput[]): readonly CommentFact[] => {
+      const language = commentLanguageForPath(file);
+      if (language === null) return [];
       const contentHash = entry.hashByPath.get(file) ?? `${file}:${content.length}`;
+      const manager = fieldedLexicalEnabled ? indexManager : undefined;
+      const canPersist = manager !== undefined &&
+        entry.hashByPath.has(file) &&
+        typeof manager.getStoredCommentFacts === "function" &&
+        typeof manager.storeCommentFacts === "function";
+      if (canPersist) {
+        const declarationsKey = commentDeclarationsKey(decls);
+        const hit = manager.getStoredCommentFacts({
+          contentHash, language, path: file, byteLength,
+          utf16Length: content.length, declarationsKey,
+        });
+        if (hit.status === "found") return hit.facts.facts;
+        if (hit.status === "invalid") commentGaps.push(`comment-fact-unusable:${file}`);
+        const result = commentCache.getOrExtract({ path: file, content, contentHash, declarations: decls });
+        const stored = manager.storeCommentFacts({
+          contentHash, language, path: file, byteLength,
+          utf16Length: content.length, declarationsKey, result,
+        });
+        if (stored.status !== "stored") {
+          commentGaps.push(`comment-fact-not-cached:${file}:${stored.reason}`);
+        }
+        return result.facts;
+      }
       const result = commentCache.getOrExtract({ path: file, content, contentHash, declarations: decls });
       return result.facts;
     };
@@ -1214,7 +1252,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           declDocs.push({ name: d.name, kind: d.kind, signature: d.signature, text: d.text, range: d.range });
         }
       }
-      const comments = commentFactsFor(file, snapshotEntry.content, declInputs);
+      const comments = commentFactsFor(file, snapshotEntry.content, snapshotEntry.byteLength, declInputs);
       for (const declDoc of declDocs) {
         const associated = comments.filter(
           (f) => f.associatedSymbol === declDoc.name && f.associatedRange !== null &&
@@ -1264,7 +1302,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       ...(options.fieldedLexicalLimits?.maxTotalTerms !== undefined ? { maxTotalTerms: options.fieldedLexicalLimits.maxTotalTerms } : {}),
       ...(options.fieldedLexicalWeights !== undefined ? { weights: options.fieldedLexicalWeights } : {}),
     });
-    const cached: CachedLexical = { index, originsById };
+    const cached: CachedLexical = { index, originsById, gaps: dedupe(commentGaps) };
     entry.lexical = cached;
     return cached;
   }
@@ -1331,7 +1369,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     if (items.length > 0) {
       gaps.push("fielded-lexical: inferred textual candidates only; comment/documentation facts never satisfy structural coverage");
     }
-    gaps.push(...cached.index.limits);
+    gaps.push(...cached.gaps, ...cached.index.limits);
     return { items, gaps, stale };
   }
 

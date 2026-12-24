@@ -5,7 +5,7 @@ sources:
   - docs/CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md
   - lib/code-intelligence/**
   - lib/intelligence/retrieval/budgets.ts
-verified: c596bb3
+verified: 727549a
 status: current
 ---
 
@@ -99,8 +99,21 @@ benchmarks (comment/NL strata, per-language reporting).
 ## Implementation notes (2026-12-24)
 
 The in-memory prototype (decision 3 step 1) landed behind the default-off,
-tighten-only gate `features.fieldedLexical`; persistence did not. Commit
-`28bbe23`: tier-honest comment extraction (`lib/code-intelligence/comment-index.ts`:
+tighten-only gate `features.fieldedLexical`. Commit `2b6ed4e` then landed
+decision 3's comment-fact persistence into the **existing** `blob_facts` store
+(no schema bump): parser `cie-comments`, version `v1`, kind
+`comments:<language>:<lexer|textual-partial>`; payloads validate against
+language, byte/UTF-16 length and declarations key and restore onto the
+current path, so warm builds reuse them without re-extraction across
+sessions/worktrees (gate-off performs no lookup or write). Corrupt,
+wrong-language/tier, mismatched-declaration or oversize payloads surface as
+named `comment-fact-unusable:<path>` / `comment-fact-not-cached:<path>:<reason>`
+gaps with honest re-extraction fallback, never fabricated facts. This is a
+**partial** fulfilment of decision 3: comment facts persist without the
+schema v1→v2 bump, but the full-text virtual table and the decision 4
+Node-floor gate remain open, and the fielded lexical index itself still
+remains in-memory, rebuilt from persisted comment facts + declarations.
+Commit `28bbe23` (prototype): tier-honest comment extraction (`lib/code-intelligence/comment-index.ts`:
 doc-comments/docstrings, leading/inline comments, file headers and TODO-class
 tags, associated only where the grammar tier supports it, never satisfying
 structural coverage) and the in-memory fielded lexical index
@@ -109,18 +122,23 @@ comments/code fields, frozen default weights with per-field ablation, named
 caps), wired into the CIE provider as the `fieldedLexical` option and the
 provider explanatory search branch (with the `searchLexical` seam for callers) consulted only for explanatory queries (commit `c596bb3`
 wires `features.fieldedLexical` to that option). No CIE schema bump, no
-SQLite/FTS persistence, no new dependency and no embeddings/model calls.
+FTS5/full-text persistence, no new dependency and no embeddings/model calls.
 Tests: `tests/unit/code-intelligence/comment-index.test.ts`,
 `tests/unit/intelligence/retrieval/fielded-lexical.test.ts`,
-`tests/unit/providers/code-intelligence-fielded-lexical.test.ts`. Still open,
-unchanged: decision 3 step 2 (schema v1 → v2 persistence) and the decision 4
-floor gate — the Node-floor question blocks persistence, not this prototype —
-plus per-language parity order and comment payload caps under the P2 strata.
+`tests/unit/providers/code-intelligence-fielded-lexical.test.ts`, plus
+`tests/unit/code-intelligence/comment-facts-persist.test.ts` and
+`tests/unit/providers/code-intelligence-comment-persist.test.ts` for the
+`2b6ed4e` persistence. Still open: decision 3 step 2's full-text virtual
+table (and any schema v1 → v2 migration it would need) and the decision 4
+Node-floor gate — the Node-floor question blocks full-text persistence, not
+comment-fact persistence (landed above) or this prototype — plus
+per-language parity order and comment payload caps under the P2 strata.
 
 ## Open questions
 
 - Node floor: observe the declared floor for the full-text engine, or raise the floor?
-  Owner decision (proposal §16.2); blocks persistence, not the prototype.
+  Owner decision (proposal §16.2); blocks full-text persistence, not comment-fact
+  persistence in `blob_facts` (commit `2b6ed4e`) or the prototype.
 - Per-language parity order for comment conventions and tokenisation (which languages'
   doc-comment styles first), judged by P0 strata (proposal §16.8).
 - Comment payload caps inside existing byte budgets: how much comment text may ride along
