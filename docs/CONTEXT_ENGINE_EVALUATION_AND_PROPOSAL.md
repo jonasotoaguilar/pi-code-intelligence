@@ -6,6 +6,7 @@ keep, what to optimise, and what to add last — each candidate gated on measure
 §15). It builds on the six-module map in [CONTEXT_ENGINE_EVOLUTION_PLAN.md](CONTEXT_ENGINE_EVOLUTION_PLAN.md)
 §5.1. Third-party product names and external references live only in the research dossier
 (`docs/research/`); this document refers to that dossier and to repository paths generically.
+The Context Reuse & Sufficiency front is integrated in §17 (decision: ADR-0016, proposed).
 
 ## Deliverables map
 
@@ -27,6 +28,7 @@ keep, what to optimise, and what to add last — each candidate gated on measure
 | 14 | Risks, limitations, trade-offs | 14 |
 | 15 | Incremental plan P0–P7, stop/rollback | 15 |
 | 16 | Open questions, owner decisions, do-not-do list | 16 |
+| 17 | Context Reuse & Sufficiency front (A–D, policy, evaluation, phasing) | 17 |
 
 ## 1. Diagnosis: current CIE, search, and Context Engine
 
@@ -101,6 +103,7 @@ every retrieval feature: a better index that is never called changes nothing.
 | Pri | Opportunity | Addresses | Impact / effort / risk | Decision |
 |---|---|---|---|---|
 | P1 | Adoption/presentation optimisation of `search` (guidance, Stop discipline, duplicate-read elimination) measured live | G8, G9 | High / low / low | **First** (§12 arms C/F, §15 P1) |
+| P1b | Reuse & sufficiency prompt + instrumentation: candidate awareness clause (§17) in bench arms, delivery/reuse counters, sufficiency-bucket labelling — before/during P2 | G8 + §17 audit | Medium / low / medium (under-use trade-off) | **With P1, gated** (§17, §15 P1b) |
 | P2 | Fix `limit` contradiction; one published precedence for `workdir`→`scope`→`include`/`exclude`; document `context` roles + per-route units | G3 | Medium / low / low | **With P1** (§4, §9) |
 | P3 | Comment/documentation index + fielded lexical index (BM25/FTS5 prototype; code-aware tokenisation; prose term budget >2 only inside the arm) | G1, G2 | High for NL/comment queries, unproven for code-shaped / medium / medium | **Gated prototype, per-stratum** (§7.1, §8, §15 P2) |
 | P4 | Project Context index + deterministic Rules Resolver (docs/ADR/config searchable from `search`; precedence resolved deterministically, not BM25-only) | G4 | Medium / medium / medium | After P3 evidence (§7.2, §15 P3) |
@@ -181,7 +184,9 @@ shell = adoption miss); repeated queries; argument/routing errors per parameter 
 `workdir`/`include`, §4); fallback causes; trajectory from first evidence to first correct edit;
 cold/warm and per-language live strata; memory/handoff effects (needs the P0 seam, G7); Code Mode
 nested-call attribution. Until these exist no adoption policy can be chosen honestly — P1 (§15)
-exists to produce them.
+exists to produce them. The reuse/sufficiency half of this gap set (duplicate fetch of
+already-visible current evidence; no sufficiency policy across tools) is specified as a
+front in §17 / ADR-0016, with its own audit and metrics.
 
 ## 7. Final architecture: modules and submodules
 
@@ -304,7 +309,8 @@ result unchanged.
 - `session_start` (fork/resume): re-resolve workspace + freshness keys, drop caches wholesale at
   boundaries as today; never serve pre-fork delivered-block assumptions.
 - Code Mode nested calls respect the same `runToolCall`/hook semantics as direct calls (nested
-  attribution is a §12 harness requirement, not a bypass). Issue/PR context injected only on
+  attribution is a §12 harness requirement, not a bypass). Reuse/sufficiency hooks (delivery
+  recording, counters, append-only annotation) follow §17: feasible set vs rejected set there. Issue/PR context injected only on
   explicit reference in task text, never polled. Role priorities (explorer wider, worker narrower,
   verify abstention-preferring) stay intersection-only with host policy; handoff-compiled sections
   stay keyed/verified per slice 7.
@@ -339,7 +345,8 @@ A–F winner: CIE-only → +lexical/comment (P2) → +Project (P3) → +Change (
 regression spine/pre-wiring screen. P0 bench-only harness gaps to close: arm E; cold/warm live
 strata; memory/handoff injection seam (G7); activity stub with cutoff guard; ≥1k-file and
 multilingual live suites; multi-agent attribution; Code Mode nested attribution; sufficiency
-labelling (§12.3).
+labelling (§12.3); reuse/sufficiency variants (§17.4: prompt-policy arms on the A–F winner,
+per-model necessity reporting, duplicate-fetch counters).
 
 **12.2 Tasks/corpora.** Literal/file/symbol location; callers/callees/importers; flow; impact;
 architecture Q&A; implementation; debugging; refactor; verification; review; historical ("why/when
@@ -414,6 +421,7 @@ or rolls back to the previous surface; gates stay off, behaviour byte-identical.
 |---|---|---|---|
 | P0 Freeze & harness | Freeze arm-B baselines; D3/D4 contract tests; comment/doc gold; bench arms C/D/E + injection seam + sufficiency labelling | Reproduces §13 numbers; dry-runs clean | Cannot reproduce → fix harness only |
 | P1 Search contract & adoption | `limit`→1000 + units; precedence/`context` wording; duplicate-read elimination; arms C/D live under approved cap | Adoption/sufficiency improve; no stratum regression | No movement → wording reverts; hooks decision deferred to data |
+| P1b Reuse & sufficiency (prompt + instrumentation) | Candidate awareness clause (§17.3) as bench arms only; delivery/reuse counters; sufficiency labelling; `session_tree` registry-clearing fix scoped with the evidence-registry design (§17.2) | Duplicate-fetch ↓ with necessary-call rate held, per model; no stratum regression; cache-split reporting | Prompt clause suppresses necessary calls or moves nothing → clause dropped, counters retained; no default changes |
 | P2 Lexical + comment prototype | In-memory fielded BM25 + comment index; term budget raised inside arm only; per-field ablation | Comment/NL strata ↑ at bounded size/latency; code-shaped strata unchanged | Loses/bloats → discard (no schema was touched) |
 | P3 Project Context | Docs/ADR/Config index + Rules Resolver; `search` reach test (D7) | Docs/config strata ↑; precedence correct; stale-rate named | Unsafe → keep slice-2 prompt delivery only |
 | P4 Change Context | Structural diff + change-impact delivery; comparison views | Review/refactor strata ↑; textual/structural disagreement labelled correctly | Label discipline fails → stays library-only |
@@ -434,7 +442,8 @@ FTS5, or raise the floor (§8.1)? (3) Bench-only exposure of `mode` (D2) and `co
 only? (5) Which task kinds/roles earn planner narrowing first (P0/P1 data)? (6) Explicit-delta
 delivery acceptable under no-silent-omission, and what marker/handle shape? (7) Token ledger
 telemetry-only forever, or a future hard session budget? (8) Per-language parity order for P2
-tokenisation/comment conventions, judged by P0 strata.
+tokenisation/comment conventions, judged by P0 strata. (9) Reuse/sufficiency (§17): candidate
+clause wording/placement inside the pinned prompt budget, and per-model promotion ownership.
 
 **Explicit do-not-do list:**
 
@@ -457,3 +466,98 @@ gated phases above — contract clarifications (D3–D5), an in-memory-then-mayb
 lexical/comment index in the existing store (P2), project/change delivery over existing parsers
 and CIE facts (P3–P4), a local commit index with optional structured adapter (P5), and fail-open
 counters/enrichment (P6) — each justified by its §12.4 gate before any default changes.
+The reuse/sufficiency additions (P1b, then evidence registry/dedup after measurement) are
+specified in §17 below; nothing there ships by default.
+
+## 17. Context Reuse & Sufficiency front
+
+Decision record: [ADR-0016](adrs/0016-context-reuse-and-sufficiency.md) (proposed). Evidence
+base, sources, and numbers live in the local research dossier
+(`docs/research/CONTEXT_REUSE_SUFFICIENCY_RESEARCH.md`), referenced by path only per the
+header rule. Module placement (ADR-0015): execution-context stores in module 2, render-side
+annotation in module 5, verification interaction in module 6; feature-level detail under the
+planned `docs/features/context-engine/` documents (other worker). Terms used here (evidence
+registry, reuse, sufficiency buckets) are defined in this section and proposed for the
+glossary by the docs worker — not edited here.
+
+**Audit summary (HEAD evidence, §1/§6).** Shipped: delivered-block registry and read
+snapshots (hash-checked whole-block elision, search→read single-file path only),
+visibility registry (bounded ADR-0010 claims, never omits), recall (recover without
+re-running), incremental results, CIE manifest/handoff/ledger. Gaps: no cross-tool evidence
+registry (four stores, different keys/invalidation); elision covers one narrow path; no
+reuse/sufficiency metrics or live arms; prompt policy is one reuse sentence with no
+sufficiency or shell-discovery clause inside the pinned budget; `session_tree` branch
+navigation does **not** clear delivered/read/visibility registries (composition clears only
+rewrite-plan + probe there) — byte-hash safety holds, visibility claims can be wrong.
+
+### 17.1 Capabilities A–D
+
+- **A Awareness** — constant, cache-stable prompt clause (§17.3), experimental, measured
+  per model/role/task with necessary-call rate co-reported.
+- **B Evidence tracking** — one session-scoped evidence registry extending the existing
+  delivered/read/visibility/recall keys (workspace/session/branch/worktree/revision/range/
+  hash); no parallel store, no persistence, dies with the session.
+- **C Cross-tool dedup** — conservative deterministic whole-range only, via the shipped
+  append-only/hash-verified path during the measured phase; shell/dynamic output is never
+  rewritten (guidance + counters only).
+- **D Sufficiency/retrieval policy** — deterministic rules over B's claims: reuse when
+  complete + byte-current + transcript-observed + stable class; otherwise retrieve
+  selectively (missing ranges/delta/re-verify). Required verification still runs; reuse
+  never satisfies a verification claim.
+
+### 17.2 Evidence availability / freshness (summary of ADR-0016)
+
+| Source | Reusable when | Invalidated by |
+|---|---|---|
+| Verified complete file range | Re-hash equal; transcript-observed; branch/session current | File change, compaction, branch navigation, restart |
+| Cropped/partial result | Shown sub-range only, same checks | Same; remainder never implied |
+| Textual/lexical match | Locator only until re-verified as fact | Same + tier rules |
+| Recall-restored output | Carries original keys + freshness class | Original class; not proof of freshness |
+| Shell/dynamic output | Same-turn narration only | Possible mutation, time, turn boundary — stale by default |
+| Handoff evidence | Same-worktree, revision-matched, re-verified | Worktree/revision mismatch |
+
+`unknown` is first-class and never upgraded. B must close the `session_tree` clearing hole
+before any C behaviour ships.
+
+### 17.3 Candidate prompt policy (experimental)
+
+Candidate clause (bench arms only; placement in a stable section or tool descriptions,
+inside the pinned prompt budget, byte-identical when its gate is off):
+
+> Tools are optional: answer from evidence already visible in this conversation when it is
+> current and sufficient; call a tool only for a specific missing, stale, or unverified
+> fact. Prefer one scoped `search` over shell discovery (grep/find/cat chains) for locating
+> code; use `bash` to execute, build, test, and inspect dynamic state — not to re-derive
+> facts already returned. If a needed fact is already shown in full and unchanged,
+> reuse it instead of re-reading or re-searching.
+
+Caveats: constant text only (per-turn-varying sections break prompt-cache prefix stability
+and drift); a later host handler can erase injected sections — detect, never fight;
+constant clauses trade over-use for under-use in some models (dossier §1), so promotion
+needs per-model paired reporting (duplicate-fetch ↓ **and** necessary-call rate held).
+Existing one-line reuse guidance in global prompt assets is the starting point, not a
+precedent for growth.
+
+### 17.4 Hooks: feasible vs rejected; evaluation additions
+
+Feasible (fail-open, original preserved, counters first): `before_agent_start` stable
+section (A); `tool_result` delivery recording into B + append-only annotation (C);
+`tool_execution_end`/`turn_end` adoption/reuse counters; `session_compact`/`session_start`/
+`session_tree` invalidation of B. Rejected: blocking `tool_call` guards by default
+(suggestion-only, P6-evidence-triggered, §10), per-turn dynamic evidence sections,
+history rewriting/masking by this package (ADR-0010), hidden-state probes (no host API),
+Code Mode nested-call assumptions (verify attribution in P0, §10). Evaluation additions to
+§12: prompt-policy variants on the A–F winner (clause on/off × guidance-only vs
+counters+annotation), scenarios dominated by duplicate fetch (shown-range re-reads,
+shell re-derivation, compaction/branch-navigation invalidation, multi-turn follow-ups with
+full prior evidence shown), metrics: duplicate read/search/shell-re-derivation rates,
+sufficiency buckets by rule classifier first, counterfactual necessity labels on a gold
+subsample, cache-read/write split per arm, per-model reporting (§12.3/§12.4 unchanged).
+
+### 17.5 Phasing additions (into §15)
+
+**P1b** (with P1, before/during P2): prompt + instrumentation only — bench-arm clause,
+counters, sufficiency labelling, `session_tree` fix design. **Evidence registry + dedup
+(P2b candidate):** after P1b measurement, B then C inside modules 2/5 behind gates.
+**Activity (P5)** stays last; reuse counters are part of its unserved-intent evidence, not
+a shortcut around it. Stop/rollback per §15 table row P1b; no default changes in P1b.
