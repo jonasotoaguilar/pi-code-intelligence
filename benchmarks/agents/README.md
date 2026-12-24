@@ -341,8 +341,13 @@ ownership check expects the baseline entry point for `S0`. `CE` writes exactly
 into its isolated layer: memory stays off because the runner injects no host memory client, and
 handoff stays off because the runner has no seam to inject a host handoff bundle (on without a
 bundle would deliver nothing while claiming the gate). `CF` writes CE's layer plus
-`contextReuse:true`, `fieldedLexical:true` and `repositoryActivity:true` (eight keys) for the
-post-CE promotion screen, with memory/handoff off for the same reasons. `--approve-workspaces` passes the host's
+`contextReuse:true`, `fieldedLexical:true`, `repositoryActivity:true`,
+`testIntelligence:true`, `verificationContext:true` and `semanticIntelligence:true`
+(eleven keys) for the post-CE promotion screen, with memory/handoff off for the same
+reasons. The three newest gates are bench-layer-only here: they add bounded labels/
+hints to search results and capture existing Bash results in-session — no test or
+verification execution, no new tool, no server — and every other arm's layer is
+byte-identical to its recorded form. `--approve-workspaces` passes the host's
 `--approve` trust grant to every arm in the plan, aligning trust across the four arms without
 changing any arm definition; CE's configured-lint execution additionally needs a detected `lint`
 script in the fixture (present in the pinned Express/Hono clones, absent in the committed

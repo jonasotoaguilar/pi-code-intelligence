@@ -48,6 +48,8 @@ import {
   type ExpansionSignal,
 } from "./routing.ts";
 import { selectEvidence } from "./selection.ts";
+import { enrichTestCandidates } from "./test-intelligence.ts";
+import { analyzeSemantics, type SemanticFileInput } from "../../code-intelligence/semantic-intelligence.ts";
 import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } from "./units.ts";
 
 /**
@@ -160,7 +162,88 @@ export interface ExploreRetrievalDeps {
    * hard ceilings and makes expansion tier-aware. Read once per call, never widened here.
    */
   readonly plannerBudgets?: boolean;
+  /**
+   * Test Intelligence gate (ADR-0020, `features.testIntelligence` at the composition).
+   * Absent/false keeps the shipped call unchanged; true appends bounded signal-based
+   * test-role labels for the shown items to the provider report detail. No execution,
+   * no evidence, selection or completeness change.
+   */
+  readonly testIntelligence?: boolean;
+  /**
+   * Semantic Intelligence gate (ADR-0022, `features.semanticIntelligence` at the
+   * composition). Absent/false keeps the shipped call unchanged; true appends bounded
+   * syntactic-inferred contract hints for shown symbol signatures to the provider
+   * report detail. Never a verified type; no LSP, process or dependency.
+   */
+  readonly semanticIntelligence?: boolean;
   readonly now?: () => number;
+}
+
+/** Gate seam carried on the structural provider object by the composition (`lib/pi/index.ts`). */
+interface GatedStructuralProvider {
+  readonly testIntelligence?: boolean;
+  readonly semanticIntelligence?: boolean;
+}
+
+function gateOn(deps: ExploreRetrievalDeps, key: "testIntelligence" | "semanticIntelligence"): boolean {
+  if (deps[key] === true) return true;
+  return (deps.structural as GatedStructuralProvider | undefined)?.[key] === true;
+}
+
+/**
+ * Bounded gate-on annotations for the provider report detail (ADR-0020/0022): derived
+ * only from the items already shown, capped, and never touching evidence, selection or
+ * completeness. Gate off: this never runs and the result is byte-identical.
+ */
+function intelligenceDetailSuffix(request: ExploreRequest, deps: ExploreRetrievalDeps, groups: readonly ExploreGroup[]): string[] {
+  void request;
+  const suffixes: string[] = [];
+  const items = groups.flatMap((g) => g.items);
+  if (gateOn(deps, "testIntelligence") && items.length > 0) {
+    const labels = enrichTestCandidates(items.map((item, i) => ({
+      id: `shown-${String(i)}`,
+      provider: "shown",
+      operation: "shown",
+      kind: item.kind,
+      relativePath: item.relativePath,
+      startLine: item.startLine,
+      endLine: item.endLine,
+      confidence: item.confidence,
+      freshness: item.freshness,
+      contentHash: "",
+      rank: i,
+      depth: 0,
+      ...(item.symbol !== undefined ? { symbol: item.symbol } : {}),
+      ...(item.signature !== undefined ? { signature: item.signature } : {}),
+    })));
+
+    const testish = labels.filter((l) => l.role !== "production" && l.role !== "unknown").slice(0, 5);
+    suffixes.push(testish.length === 0
+      ? "test-intelligence: no test roles among shown items (path/name signals only; nothing executed)"
+      : `test-intelligence labels (signals only; nothing executed): ${testish.map((l) => `${l.role}/${l.framework}/${l.confidence} ${l.path}${l.symbol !== undefined ? `#${l.symbol}` : ""}`).join("; ")}`);
+  }
+  if (gateOn(deps, "semanticIntelligence")) {
+    const symbolItems = items.filter((i) => i.kind === "symbol" && i.symbol !== undefined && i.signature !== undefined).slice(0, 10);
+    if (symbolItems.length === 0) {
+      suffixes.push("semantic-intelligence: no shown symbol signatures to summarize");
+    } else {
+      const byFile = new Map<string, SemanticFileInput["declarations"]>();
+      for (const item of symbolItems) {
+        const decl = { name: item.symbol as string, kind: (item.signature as string).includes("(") ? "function" : "variable", signature: item.signature as string };
+        const list = [...(byFile.get(item.relativePath) ?? []), decl];
+        byFile.set(item.relativePath, list);
+      }
+      const analysis = analyzeSemantics(
+        { files: [...byFile.entries()].map(([path, declarations]) => ({ path, declarations })) },
+        { maxContracts: 10, maxTypeAnnotations: 10, maxSymbolHints: 0 },
+      );
+      const hinted = analysis.contracts.filter((c) => c.returnType !== undefined || c.typeText !== undefined || c.generics.length > 0).slice(0, 5);
+      suffixes.push(hinted.length === 0
+        ? "semantic-intelligence: no parsed type annotations among shown signatures (syntactic only)"
+        : `semantic-intelligence hints (syntactic-inferred, not verified): ${hinted.map((c) => `${c.file}#${c.name} ${c.confidence}${c.returnType !== undefined ? ` -> ${c.returnType.text}` : c.typeText !== undefined ? `: ${c.typeText}` : ""}`).join("; ")}`);
+    }
+  }
+  return suffixes.map((s) => s.slice(0, 600));
 }
 
 export interface ExploreRequest {
@@ -1486,6 +1569,17 @@ export async function retrieveExploration(
     // the overage is named numerically as a limit (which keeps coverage partial) instead of
     // being silently absorbed. The limit line itself is part of the rendered bytes, so the
     // recount iterates until the named overage and the priced text agree.
+    // ADR-0020/0022 gate-on annotations ride the provider report detail only: they are
+    // computed from the shown items, bounded, and cannot change evidence, selection,
+    // completeness or limits. Gate off both deps are absent and nothing below runs.
+    const intelligenceSuffixes = intelligenceDetailSuffix(request, deps, groups);
+    if (intelligenceSuffixes.length > 0 && state.providers.length > 0) {
+      const at = state.providers.findIndex((p) => p.role === "structural");
+      const idx = at === -1 ? 0 : at;
+      const report = state.providers[idx] as ExploreProviderReport;
+      const suffix = intelligenceSuffixes.join("; ");
+      state.providers[idx] = { ...report, detail: report.detail === undefined ? suffix : `${report.detail}; ${suffix}` };
+    }
     const outcome: ExploreResult["outcome"] = groups.length > 0 ? "found" : "empty";
     const emptyMessage =
       groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage";

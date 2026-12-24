@@ -229,6 +229,10 @@ function clampInt(v: number | undefined, fallback: number, min: number, max: num
 function dedupeSorted(values: readonly string[]): readonly string[] {
   return [...new Set(values.filter(Boolean))].sort();
 }
+/** Evidence confidences never claim `unresolved`; that label is only for symbol hints. */
+function evidenceConfidence(c: SemanticConfidence): Exclude<SemanticConfidence, "unresolved"> {
+  return c === "unresolved" ? "unknown" : c;
+}
 function cmpStr(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
 
 /** Split on a separator at bracket depth 0 (respecting <>( ){ }[] and quotes). */
@@ -329,7 +333,7 @@ function parseReturnType(sig: string, kind: string): string | undefined {
   return colon ? (colon[1] as string).trim() : undefined;
 }
 
-function parseHeritage(sig: string): { extends: string[]; implements: string[] } {
+function parseHeritage(sig: string): { extends: readonly string[]; implements: readonly string[] } {
   const ext: string[] = []; const impl: string[] = [];
   const head = sig.split("{")[0] ?? sig;
   // Ignore `extends` inside the leading type-parameter list (`<T extends X>`):
@@ -553,11 +557,11 @@ export function analyzeSemantics(input: SemanticAnalysisInput, options: Semantic
       for (const p of params) {
         const sup = suppliedTypeFor(supplied, file.path, decl.name, "parameter");
         const text = sup?.typeText ?? p.typeText;
-        if (text) annotationsAll.push({ file: file.path, symbol: decl.name, role: "parameter", parameterName: p.name, typeText: text, confidence: sup?.confidence ?? p.confidence });
+        if (text) annotationsAll.push({ file: file.path, symbol: decl.name, role: "parameter", parameterName: p.name, typeText: text, confidence: evidenceConfidence(sup?.confidence ?? p.confidence) });
       }
-      if (contract.returnType) annotationsAll.push({ file: file.path, symbol: decl.name, role: "return", typeText: contract.returnType.text, confidence: contract.returnType.confidence });
-      if (contract.typeText) annotationsAll.push({ file: file.path, symbol: decl.name, role: kind === "type-alias" ? "type-alias" : "variable", typeText: contract.typeText, confidence: suppliedVar?.confidence ?? "parsed-annotation" });
-      for (const m of uniqMembers) if (m.typeText) annotationsAll.push({ file: file.path, symbol: decl.name, role: m.kind === "method" ? "return" : "member", typeText: m.typeText, confidence: m.confidence });
+      if (contract.returnType) annotationsAll.push({ file: file.path, symbol: decl.name, role: "return", typeText: contract.returnType.text, confidence: evidenceConfidence(contract.returnType.confidence) });
+      if (contract.typeText) annotationsAll.push({ file: file.path, symbol: decl.name, role: kind === "type-alias" ? "type-alias" : "variable", typeText: contract.typeText, confidence: evidenceConfidence(suppliedVar?.confidence ?? "parsed-annotation") });
+      for (const m of uniqMembers) if (m.typeText) annotationsAll.push({ file: file.path, symbol: decl.name, role: m.kind === "method" ? "return" : "member", typeText: m.typeText, confidence: evidenceConfidence(m.confidence) });
       for (const g of generics) if (g.constraint) annotationsAll.push({ file: file.path, symbol: decl.name, role: "generic-constraint", parameterName: g.name, typeText: g.constraint, confidence: "parsed-annotation" });
     }
   }
@@ -911,7 +915,7 @@ export function summarizeFlow(input: FlowInput): FlowSummary {
   for (const p of params) if ((parameterUses[p] ?? 0) > 0) pushEdge(p, p, "use");
   edgesAll.sort((a, b) => cmpStr(a.from, b.from) || cmpStr(a.to, b.to) || cmpStr(a.via, b.via));
   const truncated = edgesAll.length > maxEdges;
-  const limits = [...FLOW_LIMITS];
+  const limits: string[] = [...FLOW_LIMITS];
   if (truncated) limits.push(`data-flow edge cap reached (max ${maxEdges}); ${edgesAll.length - maxEdges} omitted`);
   return {
     file: input.file, symbol: input.symbol, status: "partial", abstain: false,

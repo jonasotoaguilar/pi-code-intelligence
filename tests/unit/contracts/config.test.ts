@@ -37,6 +37,9 @@ describe("DEFAULT_CONFIG", () => {
         contextReuse: false,
         fieldedLexical: false,
         repositoryActivity: false,
+        testIntelligence: false,
+        verificationContext: false,
+        semanticIntelligence: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -111,6 +114,24 @@ describe("DEFAULT_CONFIG", () => {
 
   it("keeps the reuse, fielded lexical and repository activity gates off until turned on explicitly, tighten-only in project layers", () => {
     for (const key of ["contextReuse", "fieldedLexical", "repositoryActivity"] as const) {
+      assert.equal(DEFAULT_CONFIG.features[key], false);
+      assert.equal(resolve().sources[`features.${key}`], "default");
+      const enabled = resolve({ projectTrusted: true, session: { features: { [key]: true } } });
+      assert.equal(enabled.config.features[key], true);
+      assert.equal(enabled.sources[`features.${key}`], "session");
+      assert.deepEqual(enabled.diagnostics, []);
+      const widen = resolve({ projectTrusted: true, project: { features: { [key]: true } } });
+      assert.equal(widen.config.features[key], false);
+      assert.deepEqual(
+        widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+        [`features.${key}`],
+      );
+      assert.equal(validateConfigLayer({ features: { [key]: "yes" } }).ok, false);
+    }
+  });
+
+  it("keeps the test intelligence, verification context and semantic intelligence gates off until turned on explicitly, tighten-only in project layers", () => {
+    for (const key of ["testIntelligence", "verificationContext", "semanticIntelligence"] as const) {
       assert.equal(DEFAULT_CONFIG.features[key], false);
       assert.equal(resolve().sources[`features.${key}`], "default");
       const enabled = resolve({ projectTrusted: true, session: { features: { [key]: true } } });

@@ -142,6 +142,28 @@ Gate-off there is no fielded index build/consult, no comment-fact lookup or writ
 
 Comment-fact persistence sub-state (gate on, index manager present): a stored payload keyed by content hash + parser `cie-comments`/`v1` + kind `comments:<language>:<lexer|textual-partial>` is `reused` only after validation against current language, byte/UTF-16 length and declarations key, rebound to the current path — changed bytes hash to a different key, and a parser-version, wrong-language/tier, or declarations/length mismatch makes the payload unusable. Unusable payloads are named `comment-fact-unusable:<path>` and oversize/unpersistable fresh extractions `comment-fact-not-cached:<path>:<reason>`; both fall back to honest re-extraction (in-memory facts still serve the build), never to fabricated or stale-trusted facts. The fielded index built over the resulting facts remains in-memory session state.
 
+## Verification records and test/semantic annotations (implemented behind `features.verificationContext` / `features.testIntelligence` / `features.semanticIntelligence`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> absent: verificationContext gate off (no store constructed)
+    absent --> captured: gate on + an existing Bash result observed
+    captured --> completed: exit 0 observed
+    captured --> failed: non-zero exit observed
+    captured --> partial: truncated capture
+    captured --> timeout: host reported timeout
+    captured --> cancelled: host reported cancellation
+    captured --> omitted: output omitted/spilled (availability named, summary only)
+    completed --> stale: freshness inputs (deps/config/fixtures/lockfiles/tool/env/external/other-agent) changed or force-rerun marked
+    failed --> stale: freshness inputs changed or force-rerun marked
+    completed --> unknown: freshness cannot be evaluated from supplied inputs
+    completed --> cleared: compaction, session start/shutdown, or session_tree
+    stale --> cleared: compaction, session start/shutdown, or session_tree
+    absent --> [*]: gate-off sessions record and retain nothing
+```
+
+Record states are closed (`completed/failed/pending/omitted/partial/timeout/cancelled/stale/unknown`) with `observed` provenance for live Bash captures; freshness evaluates fresh/stale/unknown and required-coverage answers proven/not-proven/unknown — an unrelated completed record never proves a distinct required check. Test-role and semantic annotations have only two states, `absent` (gate off: not computed, result byte-identical) and `annotated` (gate on: bounded lines in the provider detail; evidence, selection, completeness and limits unchanged). Semantic confidences are `parsed-annotation`/`inferred`/`verified-type`/`unknown` for contracts (verified-type only from injected verified facts) and annotation evidence never claims `unresolved` (mapped to `unknown`).
+
 ## Delivered-block reuse / full-read state
 
 ```mermaid

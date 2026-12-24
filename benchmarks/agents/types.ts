@@ -109,6 +109,13 @@ export interface ArmFeatures {
   readonly contextReuse?: boolean;
   readonly fieldedLexical?: boolean;
   readonly repositoryActivity?: boolean;
+  /**
+   * Test/verification/semantic gates (bench CF arm only, ADR-0020/0021/0022); every other
+   * arm leaves them undefined so its configuration layer stays byte-identical.
+   */
+  readonly testIntelligence?: boolean;
+  readonly verificationContext?: boolean;
+  readonly semanticIntelligence?: boolean;
 }
 
 /**

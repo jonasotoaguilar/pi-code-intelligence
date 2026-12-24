@@ -580,6 +580,7 @@ measured win.
 | P3 Project Context | Project documentation index searched with the turn's task text (no fabricated query), deterministic nearest-scope-first Rules Resolver, delivered in prompt additions (commit `a86e594`, wired `c596bb3`) | `features.projectContext` (off) | `search` reach test (D7) and docs/config strata measurement |
 | P4 Change Context | Structural change-context APIs over the git-authoritative textual diff (structural-vs-textual labelled, textual fallback where facts/tier do not support symbols); prompt delivery wires it as textual-fallback only via `renderProjectAndChangeAdditions` (no CIE facts built per prompt turn) | `features.projectContext` (off) | Prompt-turn structural delivery with facts; review/refactor strata measurement |
 | P5 Repository Activity | Local commit index, optional host-injected structured issue/PR adapter seam with pre-task cutoff, service, and experimental `activity_search`/`activity_get` tools registered at `session_start` only gate-on (commits `ca8dc0f`, `c596bb3`; [ADR-0019](adrs/0019-repository-activity-and-project-change-context.md)) | `features.repositoryActivity` (off); `RegisterOptions.activityStructuredProvider` / `activityCutoff` | Repeated-unserved-intent evidence, leaks = 0 in live arms, cost in cap — tools stay experimental/unpromoted |
+| P8 Test / verification / semantic fronts | Test Intelligence model + retrieval adapter (roles/frameworks/relations/impact as static labelled metadata, commit `f5d4e9b`; [ADR-0020](adrs/0020-test-intelligence.md)); Verification Context record model, Bash-result normalization, conservative freshness/coverage and bounded session store (commit `8387890`; [ADR-0021](adrs/0021-verification-context.md)); Semantic Intelligence contract/resolution/flow analysis over CIE fact adapters plus provider registry seam (commit `4e95439`; [ADR-0022](adrs/0022-semantic-intelligence.md)); T4 composition wiring (provider-seam flags in `lib/pi/index.ts`, bash-result observer capture, provider-detail-only annotations) | `features.testIntelligence` / `features.verificationContext` / `features.semanticIntelligence` (all off, tighten-only, no new tool) | Live CF-arm measurement (label accuracy, capture/freshness rates, hint usefulness, token cost) before any promotion; facts-fed test model, injected semantic providers and model-facing verification consumers remain seams |
 
 P0 (harness/baselines), P6 (selective hooks/prewarm) and P7 (productionise
 winners) gained no new shipped surface in this branch. Remaining evaluation
@@ -609,7 +610,8 @@ full-text virtual table and Node-floor gate remain open.
 benchmark-only `CF` arm ("Context Engine full") now sits beside `CE` in
 `CONTEXT_ENGINE_ARMS`/`CONTEXT_COMPARISON_ARMS`: arm `S`'s surface on HEAD
 with `plannerBudgets`, `projectContext`, `staticAnalysis`, `contextReuse`,
-`fieldedLexical` and `repositoryActivity` on in its isolated layer and
+`fieldedLexical`, `repositoryActivity`, `testIntelligence`,
+`verificationContext` and `semanticIntelligence` on in its isolated layer and
 `memoryContext`/`handoffContext` explicitly off (no runner injection seam
 for either), plus the experimental `activity_search`/`activity_get` in its
 `--tools` allowlist (registered gate-on at `session_start`; no structured

@@ -13,7 +13,7 @@ while preparing it** (dry runs only; see below).
 | `S0` | Baseline checkout at `4f48aec221d2df4c568a6f599248420064c87cd918bdeba81a072d2bf333c39b`, via `--baseline-package-root` | `{}` (that checkout's shipped defaults; its schema knows none of the new gate keys) | Baseline-vs-HEAD package evolution only; never falls back to HEAD |
 | `S` | HEAD | `{}` (stock arm, unmodified) | HEAD shipped defaults |
 | `CE` | HEAD | `{features:{plannerBudgets:true,projectContext:true,staticAnalysis:true,memoryContext:false,handoffContext:false}}` | Gates on; memory/handoff explicitly off (see blockers) |
-| `CF` | HEAD | `{features:{plannerBudgets:true,projectContext:true,staticAnalysis:true,contextReuse:true,fieldedLexical:true,repositoryActivity:true,memoryContext:false,handoffContext:false}}` | CE plus the post-CE gates; memory/handoff explicitly off (same blockers); `activity_search`/`activity_get` added to its tool surface (below) |
+| `CF` | HEAD | `{features:{plannerBudgets:true,projectContext:true,staticAnalysis:true,contextReuse:true,fieldedLexical:true,repositoryActivity:true,testIntelligence:true,verificationContext:true,semanticIntelligence:true,memoryContext:false,handoffContext:false}}` | CE plus the post-CE gates (including testIntelligence/verificationContext/semanticIntelligence, bench-layer only: labels/capture/hints, no execution, no new tool); memory/handoff explicitly off (same blockers); `activity_search`/`activity_get` added to its tool surface (below) |
 
 `S0`, `S` and `CE` share arm `S`'s exact tool surface (`search` selected), `bash` replacement
 integration and quiet-tools environment. `CF` keeps that surface and adds the experimental
@@ -65,7 +65,8 @@ containing only `extensions/index.ts`, outside the worktree; the unit tests use 
 and clean up after themselves): `Workflow pilot plan: 4 tasks x 4 arms = 16 cells`, caps
 `attempts 16, budget $0.25`, 16 rotated cells (each task × `S0,S,CE,CF`, counterbalanced
 order), `workspace trust: --approve-workspaces on`, context-gate lines for CE and CF (CF's
-gate line names `contextReuse`/`fieldedLexical`/`repositoryActivity on` and the selected
+gate line names `contextReuse`/`fieldedLexical`/`repositoryActivity`/`testIntelligence`/
+`verificationContext`/`semanticIntelligence on` and the selected
 activity tools), baseline root printed, ends `dry run: no process was started`, exit 0.
 Warnings name CE/CF's memory/handoff-off reasons and CF's local-history-only activity.
 

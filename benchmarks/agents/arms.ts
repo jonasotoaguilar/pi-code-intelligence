@@ -747,8 +747,9 @@ const CONTEXT_ENGINE: ArmDefinition = {
 export const ACTIVITY_TOOLS = ["activity_search", "activity_get"] as const;
 
 /**
- * Arm CF ("Context Engine full"): arm CE's exact S surface on HEAD plus the three newer
- * default-off gates — `contextReuse`, `fieldedLexical` and `repositoryActivity` — in its
+ * Arm CF ("Context Engine full"): arm CE's exact S surface on HEAD plus the newer
+ * default-off gates — `contextReuse`, `fieldedLexical`, `repositoryActivity`,
+ * `testIntelligence`, `verificationContext` and `semanticIntelligence` — in its
  * isolated global layer only, so the promotion screen measures every gate that shipped after
  * CE. `memoryContext`/`handoffContext` stay explicitly off for CE's reasons: the runner
  * injects no host memory client and no handoff bundle, so on would deliver nothing while
@@ -763,8 +764,9 @@ const CONTEXT_ENGINE_FULL: ArmDefinition = {
   id: "CF",
   label: "product-search-context-engine-full",
   summary:
-    "Arm CE on HEAD plus contextReuse, fieldedLexical and repositoryActivity in its bench " +
-    "layer, with activity_search/activity_get selected; memoryContext and handoffContext " +
+    "Arm CE on HEAD plus contextReuse, fieldedLexical, repositoryActivity, testIntelligence, " +
+    "verificationContext and semanticIntelligence in its bench layer, with " +
+    "activity_search/activity_get selected; memoryContext and handoffContext " +
     "explicitly off (no host client/bundle seam in the runner), activity local-history only.",
   features: {
     explore: false,
@@ -776,6 +778,9 @@ const CONTEXT_ENGINE_FULL: ArmDefinition = {
     contextReuse: true,
     fieldedLexical: true,
     repositoryActivity: true,
+    testIntelligence: true,
+    verificationContext: true,
+    semanticIntelligence: true,
     memoryContext: false,
     handoffContext: false,
   },
@@ -811,7 +816,7 @@ export function armDeviationNote(arm: ArmDefinition): string {
     return `baseline package ${arm.baselinePackage.commit} via --baseline-package-root (never HEAD); shipped defaults of that checkout`;
   }
   if (arm.id === CONTEXT_ENGINE_FULL.id) {
-    return "HEAD plus plannerBudgets/projectContext/staticAnalysis/contextReuse/fieldedLexical/repositoryActivity on with activity_search/activity_get selected; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner); activity local-history only (no structured provider injected)";
+    return "HEAD plus plannerBudgets/projectContext/staticAnalysis/contextReuse/fieldedLexical/repositoryActivity/testIntelligence/verificationContext/semanticIntelligence on with activity_search/activity_get selected; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner); activity local-history only (no structured provider injected)";
   }
   if (arm.id === CONTEXT_ENGINE.id) {
     return "HEAD plus plannerBudgets/projectContext/staticAnalysis on; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner)";
@@ -901,7 +906,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // structural provider is a global/user choice — the project-layer tighten-only restriction on
   // providers.structural does not apply to this isolated global layer.
   if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
-  // CF opts into the full post-CE gate set through the global bench layer; only these eight
+  // CF opts into the full post-CE gate set through the global bench layer; only these eleven
   // keys are written, so search/integration keep their shipped S defaults exactly.
   if (arm.id === CONTEXT_ENGINE_FULL.id) {
     return {
@@ -912,6 +917,9 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
         contextReuse: true,
         fieldedLexical: true,
         repositoryActivity: true,
+        testIntelligence: true,
+        verificationContext: true,
+        semanticIntelligence: true,
         memoryContext: false,
         handoffContext: false,
       },
