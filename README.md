@@ -16,6 +16,7 @@ Not sure which one to open? [docs/README.md](docs/README.md) maps each question 
 | [docs/SHELL_EXECUTION.md](docs/SHELL_EXECUTION.md) | Compound scripts, pipelines, mixed batches, attribution, native execution and safety tests. |
 | [contracts/DATA_CONTRACTS.md](contracts/DATA_CONTRACTS.md) | Internal evidence, execution, context and persistence contracts. |
 | [docs/TECHNICAL_SPEC.md](docs/TECHNICAL_SPEC.md) | Architecture, Pi integration, providers, algorithms, storage, lifecycle and failure semantics. |
+| [docs/CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md](docs/CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md) | Evaluation and prioritised, evidence-gated proposal for the Context Engine's next steps (keep / optimise / add). |
 | [contracts/TOOL_CONTRACTS.md](contracts/TOOL_CONTRACTS.md) | Model-facing schemas, descriptions, result examples, prompt profiles and configuration contracts. |
 | [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | Dependency-ordered work items, technical spikes, verification and release gates. |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Reproducible evaluation methodology, experiment matrix, fixtures and decision rules. |
