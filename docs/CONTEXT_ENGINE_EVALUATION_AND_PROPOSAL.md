@@ -561,3 +561,29 @@ counters, sufficiency labelling, `session_tree` fix design. **Evidence registry 
 (P2b candidate):** after P1b measurement, B then C inside modules 2/5 behind gates.
 **Activity (P5)** stays last; reuse counters are part of its unserved-intent evidence, not
 a shortcut around it. Stop/rollback per §15 table row P1b; no default changes in P1b.
+
+## Implementation status (2026-12-24)
+
+Append-only status record at `c596bb3` on branch `feat/context-reuse-and-indexes`.
+The proposal above is unchanged; this section maps its phases to what actually
+landed. Every item below shipped behind a default-off, tighten-only gate (or,
+for P1's contract fix, unconditionally as a published correction) with
+gate-off behaviour byte-identical, and none was promoted by measurement —
+live evaluation remains blocked/pending, so no phase below may be read as a
+measured win.
+
+| Phase | Landed | Gate / surface | Still missing |
+|---|---|---|---|
+| P1 Search contract | `limit` maximum 500 → 1000 with per-route units published; `workdir` → `scope` → `include`/`exclude` precedence and both `context` roles published (commit `7b28bf5`; `contracts/TOOL_CONTRACTS.md` §2 `search`, [ADR-0017](adrs/0017-search-contract-and-evaluation-surface.md)) | Unconditional contract correction; `mode`/`content` selectors remain bench-only/unimplemented | Live adoption arms (C/D) under an approved cap |
+| P1b Reuse & sufficiency (+ P2b registry) | Session evidence registry (≤512 entries, freshness classes), conservative hash-verified cross-tool whole-block `read` reuse, constant sufficiency prompt clause, deterministic sufficiency feedback, `session_tree` registry clearing (commits `006fa60`, `c596bb3`; [ADR-0016](adrs/0016-context-reuse-and-sufficiency.md)) | `features.contextReuse` (off; shipped search→read reuse unchanged while off) | Per-model over-use vs necessary-call measurement before any promotion/wider omission; sufficiency counters are implemented, live arms are not run |
+| P2 Lexical + comment prototype | Tier-honest comment index and in-memory fielded lexical index over name/signature/path/docs/comments/code, consulted for explanatory queries only (commit `28bbe23`; [ADR-0018](adrs/0018-comment-and-fielded-lexical-index.md)) | `features.fieldedLexical` (off) → CIE provider `fieldedLexical` option / `searchLexical` seam | Persistence (no schema bump, no SQLite/FTS table), Node-floor gate, per-language strata measurement |
+| P3 Project Context | Project documentation index searched with the turn's task text (no fabricated query), deterministic nearest-scope-first Rules Resolver, delivered in prompt additions (commit `a86e594`, wired `c596bb3`) | `features.projectContext` (off) | `search` reach test (D7) and docs/config strata measurement |
+| P4 Change Context | Structural change-context APIs over the git-authoritative textual diff (structural-vs-textual labelled, textual fallback where facts/tier do not support symbols); prompt delivery wires it as textual-fallback only via `renderProjectAndChangeAdditions` (no CIE facts built per prompt turn) | `features.projectContext` (off) | Prompt-turn structural delivery with facts; review/refactor strata measurement |
+| P5 Repository Activity | Local commit index, optional host-injected structured issue/PR adapter seam with pre-task cutoff, service, and experimental `activity_search`/`activity_get` tools registered at `session_start` only gate-on (commits `ca8dc0f`, `c596bb3`; [ADR-0019](adrs/0019-repository-activity-and-project-change-context.md)) | `features.repositoryActivity` (off); `RegisterOptions.activityStructuredProvider` / `activityCutoff` | Repeated-unserved-intent evidence, leaks = 0 in live arms, cost in cap — tools stay experimental/unpromoted |
+
+P0 (harness/baselines), P6 (selective hooks/prewarm) and P7 (productionise
+winners) gained no new shipped surface in this branch. Remaining evaluation
+gaps (unchanged by implementation): the prepared live arms have not run under
+an approved budget; memory/handoff injection in the live runner and the
+CIE-facts-per-prompt-turn harness gap are still open; and no result here
+supports a default change, a tier upgrade, or an efficiency claim.

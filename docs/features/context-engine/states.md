@@ -11,8 +11,11 @@ sources:
   - lib/context/visibility/registry.ts
   - lib/context/delivered-functions.ts
   - lib/context/read-snapshots.ts
+  - lib/context/evidence/registry.ts
+  - lib/intelligence/activity/service.ts
+  - lib/pi/tools/activity.ts
   - lib/pi/index.ts
-verified: 1e67133
+verified: c596bb3
 status: current
 ---
 
@@ -100,20 +103,42 @@ stateDiagram-v2
 | any claim | invalidated | `invalidated()` with `compaction` / `branch-switch` / `session-restart` (whole record) or `pruning` (one result) | claim becomes unusable, note names the event | `INVALIDATION_NOTES` |
 | any | unknown | delivery dropped past 512-result bound, or only other-branch/parallel evidence | reason `not-recorded` / `other-branch` / `parallel-unattributed` | `MAX_TRACKED_RESULTS` |
 
-## Proposed evidence availability (not shipped)
+## Evidence registry freshness (implemented behind `features.contextReuse`)
 
-Proposed complement for Context Reuse & Sufficiency ([ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md)): `visible → masked / compact → expired`, with `reusable` when fresh + visible + covering. No code implements these states yet; owner `TBD`.
+Closed freshness classes on each `EvidenceRecord`: `verified-range`, `partial-cropped`, `textual-locator`, `recall`, `shell-dynamic`, `handoff`, `unknown`. Reuse as fact is licensed only for a complete, byte-current (content-hash-equal at use time), transcript-observed range in a stable class (`verified-range` or `handoff`); everything else retrieves selectively. `unknown` is first-class and never upgraded; shell/dynamic output is never durable evidence.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> reusable: fresh, visible, covers question
-    reusable --> masked: later tool supersedes same range
-    reusable --> compact: renderer compacts with a reference
-    masked --> expired: revision or hash no longer matches
-    compact --> expired: revision or hash no longer matches
-    expired --> [*]
-    reusable --> expired: workspace revision moves
+    [*] --> recorded: delivery recorded with keys, hash, freshness class
+    recorded --> reusable: complete + hash-current + observed + stable class
+    recorded --> locator_only: textual-locator / recall class
+    recorded --> not_reusable: shell-dynamic / unknown / unobserved
+    reusable --> stale: bytes re-hash differs at use time
+    reusable --> cleared: compaction, restart, or session_tree navigation
+    locator_only --> cleared: compaction, restart, or session_tree navigation
+    not_reusable --> cleared: compaction, restart, or session_tree navigation
+    stale --> [*]: retrieve selectively, never reuse
 ```
+
+| From | To | Trigger | Guard | Code |
+|---|---|---|---|---|
+| (delivery) | recorded | a tool result is recorded with workspace/session/branch/path/range/hash keys | `bash` source is never a reusable record | `EvidenceRegistry.record` (`lib/context/evidence/registry.ts`) |
+| recorded | reusable | complete range, hash-current, `observedInTranscript`, stable class | re-verified against current lines at query/use time | registry reuse check + gated `read` (`lib/pi/tools/read.ts`) |
+| recorded | cleared | `clearAll()` on compaction, session start/shutdown, `session_tree` | branch navigation voids claims even where hashes still match | `lib/pi/index.ts` handlers |
+
+## Gated fronts: fielded lexical and repository activity (implemented, default-off)
+
+```mermaid
+stateDiagram-v2
+    [*] --> absent: fieldedLexical / repositoryActivity gate off
+    absent --> active: gate on (provider option / service constructed at session_start)
+    active --> unavailable: provider off, no service, adapter absent, or reload turned gate off
+    active --> refused: cutoff violation, denied workdir, malformed ref/view
+    unavailable --> [*]: honest named outcome, no fabricated items
+    refused --> [*]
+```
+
+Gate-off there is no fielded index build/consult and no activity registration; a reload that turns `features.repositoryActivity` off leaves registered activity tools answering `unavailable`. Activity outcomes (`unknown/unavailable/invalid/denied/cutoff-violation/not-found`) and low-history degradation are named states, never upgraded.
 
 ## Delivered-block reuse / full-read state
 
@@ -135,12 +160,12 @@ stateDiagram-v2
 | delivered | elided | `read` asks for exactly that range and current bytes still hash to the fingerprint | only that whole block; partial overlaps are never elided | `lib/pi/tools/read.ts` (delivered dep) |
 | delivered | stale (falls back to fresh bytes) | bytes changed since delivery | fingerprint check keeps elision safe even before clearing | `lib/context/delivered-functions.ts` header |
 | read_full | stale_edit_refused | `edit` about to mutate a snapshotted file whose bytes differ | refused before writing; message names path, carries no digest | `ReadSnapshots.isStale`, `readSnapshotStaleMessage` |
-| delivered / read_full | unknown | `clearAll()` on `session_compact` / `session_start` | — | `lib/pi/index.ts` handlers |
+| delivered / read_full | unknown | `clearAll()` on `session_compact` / `session_start` / `session_tree` | evidence registry clears with them | `lib/pi/index.ts` handlers |
 
 ## Findings
 
-1. **Registry never omits.** Per [ADR-0010](../../adrs/0010-context-visibility.md) the visibility registry is a bounded claim only; nothing uses `present` to omit, shorten or rewrite a delivered result. Any sufficiency design must keep that boundary until measured otherwise.
-2. **`session_tree` does not clear delivered caches.** `session_compact` and `session_start` call `deliveredFunctions.clearAll()` / `readSnapshots.clearAll()`; the `session_tree` handler (branch navigation) only clears pending rewrite plans and the response probe (`lib/pi/index.ts`). The fingerprint guard prevents serving changed bytes, but after navigating to a branch whose transcript never contained the block, a still-matching block could be elided from `read` even though the model on this branch may not have it. Flagged as fracture F11 in [README](README.md).
+1. **Visibility registry never omits; evidence registry reuses narrowly.** Per [ADR-0010](../../adrs/0010-context-visibility.md) the visibility registry is a bounded claim only; nothing uses `present` to omit, shorten or rewrite a delivered result. Any sufficiency design must keep that boundary until measured otherwise.
+2. **`session_tree` clearing fixed (F11).** `session_compact`, `session_start` and `session_tree` now all clear delivered blocks, read snapshots and the evidence registry, and branch navigation invalidates visibility claims (`invalidated({kind:"branch-switch"})`) in `lib/pi/index.ts`. The earlier hole — still-matching blocks elidable on a branch whose transcript never contained them — is closed for the gated registry path; the shipped delivered-block guard remains hash-based as before.
 3. **Freshness is labelled, not hidden.** A held snapshot that no longer matches is returned `stale` with reasons, never `fresh` — intent and code agree here.
 
 ## See also

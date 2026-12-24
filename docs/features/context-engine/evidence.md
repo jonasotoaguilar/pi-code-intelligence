@@ -7,7 +7,20 @@ sources:
   - docs/CIE_WORKSPACE_SCENARIOS.md
   - lib/intelligence/retrieval/budgets.ts
   - contracts/config.ts
-verified: 1e67133
+  - lib/context/evidence/registry.ts
+  - lib/pi/tools/read.ts
+  - lib/code-intelligence/comment-index.ts
+  - lib/intelligence/retrieval/fielded-lexical.ts
+  - lib/intelligence/context/project-index.ts
+  - lib/intelligence/context/change-context.ts
+  - lib/intelligence/activity/service.ts
+  - lib/pi/tools/activity.ts
+  - tests/unit/context/evidence/registry.test.ts
+  - tests/unit/pi/tools/read-reuse.test.ts
+  - tests/unit/providers/code-intelligence-fielded-lexical.test.ts
+  - tests/unit/intelligence/activity/service.test.ts
+  - tests/unit/pi/tools/activity.test.ts
+verified: c596bb3
 status: draft
 ---
 
@@ -25,6 +38,11 @@ Tracked, reusable evidence for Context Engine and Context Reuse & Sufficiency de
 | Full gates | 4302 unit / 301 integration tests passing at the recorded gate | Test counts prove behaviour, not retrieval quality |
 | Search adoption (live architecture suite) | `search` called **4 times in 3/24 cells vs 172 `bash`**; verified ranges where called; A 24/24 vs S 23/24 (ordering failure), differences inside CIs crossing zero | Ceiling-saturated tasks, one model; adoption, not retrieval, is the measured bottleneck |
 | Per-result bytes (efficiency shaping, T8) | Per-item prefixes raised per-result bytes while improving skim efficiency offline | Allocation metrics must decide keep/trim; byte caps are pinned |
+| Evidence registry + gated read reuse (ADR-0016, commits `006fa60`/`c596bb3`) | Unit behaviour pinned in `tests/unit/context/evidence/registry.test.ts` and `tests/unit/pi/tools/read-reuse.test.ts` (whole-block/hash/observed/stable-class reuse; `session_tree` clearing); prompt clause pinned in `tests/unit/pi/prompts/context-reuse.test.ts` | Behaviour tests prove the rule, not adoption or necessary-call rates; live P1b arms have not run and no default is promoted |
+| Comment index + in-memory fielded lexical prototype (ADR-0018, commit `28bbe23`) | Unit behaviour pinned in `tests/unit/code-intelligence/comment-index.test.ts`, `tests/unit/intelligence/retrieval/fielded-lexical.test.ts`, `tests/unit/providers/code-intelligence-fielded-lexical.test.ts` | Prototype only: no persistence/schema change; retrieval-quality strata and live effect unmeasured |
+| Project doc index / Rules Resolver / structural change context (ADR-0019 P3/P4, commit `a86e594`) | Unit behaviour pinned in `tests/unit/intelligence/context/project-index.test.ts` and `change-context.test.ts`; prompt wiring in `tests/unit/pi/index.test.ts` | Prompt path is textual-fallback only (no CIE facts per prompt turn); docs/config strata and D7 reach unmeasured |
+| Repository activity service + experimental tools (ADR-0019 P5, commits `ca8dc0f`/`c596bb3`) | Unit behaviour pinned in `tests/unit/intelligence/activity/*.test.ts` (incl. real-git), `tests/unit/pi/tools/activity.test.ts`, gate-off absence in `tests/unit/pi/context-engine-wiring.test.ts` | Tools gated, default-off and unmeasured; repeated-unserved-intent evidence and leaks = 0 live proof still pending before promotion |
+| Search limit/precedence fix (ADR-0017, commit `7b28bf5`) | Limit 1000 with per-route units and published filter precedence pinned in `tests/unit/pi/tools/search.test.ts` and `tests/unit/contracts/tool-descriptions.test.ts` | Contract correction only; no adoption/effect claim follows |
 
 Prepared live arms (`S0`/`S`/`CE`) dry-ran clean but have not run; memory/handoff gates remain unmeasurable in the live runner until an injection seam exists (see [CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md](../../CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md) §13).
 
@@ -47,12 +65,12 @@ Prepared live arms (`S0`/`S`/`CE`) dry-ran clean but have not run; memory/handof
 
 | Idea | Shape | Alternative rejected / deferred |
 |---|---|---|
-| Evidence registry | Keyed by workspace/branch/revision/range/content hash; unifies delivered blocks, visibility claims, recall handles, diagnostics | Scattered per-tool caches only (status quo) |
-| Cross-tool dedup | `search`/`read`/`recall`/prompt arms consult one registry before delivering bytes again | Per-tool novelty demotion only (current) |
+| Evidence registry | Implemented behind `features.contextReuse`: keyed by workspace/session/branch/worktree/revision/path/range/content hash, ≤512 session-scoped entries; unifies delivered-block keys with visibility claims | Scattered per-tool caches only (status quo ante) |
+| Cross-tool dedup | Implemented narrowly: gated `read` consults the registry for hash-verified whole-block reuse across tools | Wider dedup/omission beyond the whole-block path (still rejected/deferred pending measurement) |
 | Masking + reference | Superseded evidence is masked with a recoverable handle (recall id / registry key), not summarized away | Model-written summaries (cost + silent-loss risk, above) |
 | Context renderer | One rendering path decides full / masked / compact per item from availability state | Each tool formats independently (current, drifting) |
-| Sufficiency policy | Question → needs new evidence? → fresh visible reuse → selective retrieve → sufficiency/feedback, with counters | Prompt guidance only (current Stop line) |
-| Fielded lexical + comment index | Separate weighted comment/doc field; per-language gated prototype | Schema-first production index before measurement ([ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md)) |
+| Sufficiency policy | Implemented behind `features.contextReuse`: constant clause + deterministic reuse/selective-retrieve rule + feedback in gated `read` | Enforced skipping or wider omission (blocked on live over-use vs necessary-call measurement) |
+| Fielded lexical + comment index | Implemented as gated in-memory prototype (`features.fieldedLexical`): weighted comment/doc field, explanatory queries only | Schema-first/persistent production index before measurement and the Node-floor gate ([ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md)) |
 
 ## Fractures and risks carried forward
 
@@ -60,7 +78,7 @@ See the fracture table in [README](README.md) (F1–F12). Evidence-specific risk
 
 ## Open questions
 
-- What sufficiency accuracy is required before reuse may skip a call: zero wrong-skips, or a bounded rate with feedback? `TBD (owner: TBD)`.
+- What sufficiency accuracy is required before reuse may skip a call beyond the shipped hash-verified whole-block path: zero wrong-skips, or a bounded rate with feedback? Gated implementation exists; the live threshold measurement does not. `TBD (owner: TBD)`.
 - Which signals (observed reuse, recency, lexical cost) predict a redundant call in *our* traces? Needs the adoption instrumentation first.
 - Does masking need host cooperation (transcript editing) or is guidance + registry enough? Host contract question; see [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md).
 

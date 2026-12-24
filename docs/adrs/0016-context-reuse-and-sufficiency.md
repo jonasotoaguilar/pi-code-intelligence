@@ -9,13 +9,13 @@ sources:
   - lib/pi/index.ts
   - lib/pi/tools/read.ts
   - lib/pi/tools/search.ts
-verified: 1e67133
-status: draft
+verified: c596bb3
+status: current
 ---
 
 # 0016. Context reuse and sufficiency as a cross-cutting capability
 
-- **Status:** proposed
+- **Status:** accepted — implemented behind default-off gates
 - **Date:** 2026-12-24
 - **Deciders:** TBD (owner approval required before any default changes)
 - **Affects:** Execution context (module 2), Selection & Routing (module 5), Verification &
@@ -137,6 +137,31 @@ Module 2 execution context (delivered blocks, read snapshots, recall, visibility
 module 5 render/assembly (append-only reuse annotation); module 6 verification (reuse
 never substitutes for verification); prompt assets under a pinned budget; benchmarks
 (adoption/sufficiency records).
+
+## Implementation notes (2026-12-24)
+
+Implemented behind the default-off, tighten-only gate `features.contextReuse`
+(config default in `contracts/config.ts`; gate-off behaviour is byte-identical to
+the shipped surface). Commits: `006fa60` (evidence registry, gated `read` reuse,
+constant prompt clause, `session_tree` clearing) and `c596bb3` (composition-root
+wiring). What landed: A — the constant cache-stable clause
+(`CONTEXT_REUSE_PROMPT_CLAUSE` in `lib/pi/prompts/index.ts`), present only while
+the gate is on; B — the session evidence registry
+(`lib/context/evidence/registry.ts`, ≤512 entries FIFO, keyed by
+workspace/session/branch/worktree/revision/path/range/content hash, with the
+freshness classes below); C — conservative hash-verified whole-block cross-tool
+`read` reuse only (complete, byte-current, transcript-observed, stable class);
+D — deterministic sufficiency feedback over those claims. The `session_tree`
+hole is closed: branch navigation clears the evidence registry together with
+delivered blocks, read snapshots and visibility claims. Shipped search→read
+delivered-block reuse is unchanged and does not depend on this gate. Tests:
+`tests/unit/context/evidence/registry.test.ts`,
+`tests/unit/pi/tools/read-reuse.test.ts`,
+`tests/unit/pi/prompts/context-reuse.test.ts`, wiring cases in
+`tests/unit/pi/index.test.ts` and `tests/unit/pi/context-engine-wiring.test.ts`.
+Still open: live per-model measurement of over-use vs necessary-call rate
+(P1b arms) before any promotion or wider omission; expiry/TTL beyond byte-hash
+and handoff-evidence class questions above remain open. No default changed.
 
 ## Open questions
 

@@ -12,7 +12,7 @@ sources:
   - lib/pi/index.ts
   - contracts/config.ts
   - contracts/evidence.ts
-verified: 1e67133
+verified: c596bb3
 status: current
 ---
 
@@ -20,7 +20,7 @@ status: current
 
 The Context Engine turns one repository into bounded, verified, honestly-labelled evidence for the agent: it indexes structure, retrieves by query shape, verifies every returned range against current bytes, and reports coverage, limits and a Stop line instead of claiming completeness it cannot prove. It serves the agent user through the single `search` discovery tool (plus `read`/`recall` and gated prompt delivery). Slices 0–7 are implemented behind default-off, tighten-only gates; slice 8 (partial-overlap delta, dense retrieval, external fetch) is deferred.
 
-Cross-cutting it is **Context Reuse & Sufficiency**: today that means the delivered-block reuse in `read`, the bounded visibility claim, and prompt guidance to stop. Proposed — not shipped — are evidence awareness, an evidence registry, cross-tool deduplication, and a sufficiency policy that answers "do I already have fresh visible evidence for this question?" before spending a new tool call. See [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md).
+Cross-cutting it is **Context Reuse & Sufficiency**: the shipped delivered-block reuse in `read`, the bounded visibility claim, and prompt guidance to stop, plus — behind the default-off gate `features.contextReuse` — the session evidence registry, hash-verified cross-tool whole-block `read` reuse, one constant sufficiency prompt clause and deterministic sufficiency feedback answering "do I already have fresh visible evidence for this question?" before spending a new tool call ([ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md), accepted — implemented behind default-off gates; live measurement/promotion pending).
 
 ```mermaid
 flowchart TB
@@ -31,7 +31,7 @@ flowchart TB
         mod4["4 Project and Change Context<br/>rules, git, ecosystem, handoff"]
         mod5["5 Selection and Routing<br/>intent, planner budgets, ranking"]
         mod6["6 Verification and Agents<br/>byte verification, coverage, Stop"]
-        reuse["Cross-cutting: Context Reuse and Sufficiency<br/>current delivered-block reuse; proposed registry and policy"]
+        reuse["Cross-cutting: Context Reuse and Sufficiency<br/>delivered-block reuse; gated evidence registry and policy"]
     end
     user["Agent via search/read/recall"] --> mod5
     mod5 --> mod1
@@ -42,7 +42,7 @@ flowchart TB
     mod2 --> mod6
     mod3 --> mod6
     mod4 --> mod6
-    reuse -.->|"proposed: reuse before retrieve"| mod5
+    reuse -.->|"gated: reuse before retrieve"| mod5
     mod6 -->|"verified ranges, coverage, Stop"| user
 ```
 
@@ -51,20 +51,20 @@ flowchart TB
 | 1 Code Intelligence / CIE | Content-addressed facts, per-workspace manifests, freshness, structural queries | `lib/code-intelligence/manifest.ts`, `indexer.ts`, `query.ts` |
 | 2 Knowledge, Memory & Execution | Non-code document/config extraction; injected-only advisory memory; bounded command execution | `lib/providers/knowledge/**`, `lib/intelligence/context/memory-boundary.ts`, `lib/providers/exec.ts` |
 | 3 Static Analysis | Parse captured diagnostics (type/lint/test/SARIF-shaped), dedupe, range filtering; detected lint only when gated + trusted | `lib/intelligence/context/static-analysis.ts`, `static-wiring.ts` |
-| 4 Project & Change Context | Rules/ecosystem discovery, git probes, stable-prefix prompt delivery, keyed handoff verification | `lib/intelligence/context/project.ts`, `project-wiring.ts`, `handoff.ts` |
+| 4 Project & Change Context | Rules/ecosystem discovery, git probes, stable-prefix prompt delivery, keyed handoff verification; in-memory project doc index + deterministic Rules Resolver and structural change context (textual fallback in prompt) behind `features.projectContext`; local commit activity behind `features.repositoryActivity` | `lib/intelligence/context/project.ts`, `project-wiring.ts`, `project-index.ts`, `change-context.ts`, `handoff.ts`, `lib/intelligence/activity/**`, `lib/pi/tools/activity.ts` |
 | 5 Selection & Routing | Query-shape intent, planner budgets, provider pools, fusion, reserved slots | `lib/intelligence/intent/resolve.ts`, `lib/intelligence/context/plan.ts`, `lib/intelligence/retrieval/**` |
 | 6 Verification & Agents | Per-range byte/hash verification, coverage, limits, unresolved, Stop line; `buildContext` offline arm | `lib/intelligence/context/verification.ts`, `engine.ts`, `lib/intelligence/retrieval/render.ts` |
-| Cross-cutting: Reuse & Sufficiency | Delivered-block elision in `read`; visibility claim; proposed evidence registry + sufficiency policy | `lib/context/delivered-functions.ts`, `lib/context/visibility/**`; proposed |
+| Cross-cutting: Reuse & Sufficiency | Delivered-block elision in `read` (shipped); visibility claim; evidence registry + sufficiency policy behind `features.contextReuse` | `lib/context/delivered-functions.ts`, `lib/context/evidence/registry.ts`, `lib/context/visibility/**`, `lib/pi/tools/read.ts` |
 
 ## Existing vs proposed
 
-| Aspect | Existing (shipped, mostly gated) | Proposed (not shipped) |
+| Aspect | Implemented (shipped, mostly gated) | Still proposed / open |
 |---|---|---|
-| Reuse | `read` skips re-delivering a whole block `search` already showed in full, only when current bytes still hash to the recorded fingerprint (`lib/context/delivered-functions.ts`) | Evidence registry + cross-tool dedup across `search`/`read`/`recall`/prompt arms |
-| Visibility | Registry proves presence in the pre-request transcript at one request; never used to omit ([ADR-0010](../../adrs/0010-context-visibility.md)) | Visibility-aware sufficiency: fresh + visible + covering evidence satisfies a question |
-| Sufficiency | Stop line + prompt guidance ("complete = stop; partial = obey named limit once") | Sufficiency policy with feedback counters; measured before any default |
-| Lexical retrieval | Literal backend; no fielded index; indirect prose term budget capped at 2 | Comment/doc field + fielded lexical prototype, gated per language ([ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md)) |
-| Activity | Git parsers exist; blame/co-change/log have no model-facing consumer | Local commit index, then optional hosted items, experimental tools only ([ADR-0019](../../adrs/0019-repository-activity-and-project-change-context.md)) |
+| Reuse | `read` skips re-delivering a whole block `search` already showed in full, only when current bytes still hash to the recorded fingerprint (`lib/context/delivered-functions.ts`). Behind `features.contextReuse`: session evidence registry + conservative hash-verified cross-tool whole-block `read` reuse (`lib/context/evidence/registry.ts`) | Wider omission/dedup beyond the hash-verified whole-block path; live measurement before promotion |
+| Visibility | Registry proves presence in the pre-request transcript at one request; never used to omit ([ADR-0010](../../adrs/0010-context-visibility.md)); the evidence registry records the same bounded claim and clears it on `session_tree` | Visibility-aware sufficiency at scale (fresh + visible + covering) beyond the gated whole-block rule |
+| Sufficiency | Stop line + prompt guidance ("complete = stop; partial = obey named limit once"); behind `features.contextReuse`, one constant sufficiency clause + deterministic sufficiency feedback | Per-model over-use vs necessary-call measurement before any default (P1b live arms not run) |
+| Lexical retrieval | Behind `features.fieldedLexical`: in-memory fielded lexical index (name/signature/path/docs/comments/code) + tier-honest comment extraction for explanatory queries ([ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md)); shipped literal backend unchanged while off | Persistence (SQLite/FTS schema bump + Node-floor gate), per-language parity strata |
+| Activity | Behind `features.repositoryActivity`: local commit index + optional host structured adapter, experimental `activity_search`/`activity_get` registered only gate-on ([ADR-0019](../../adrs/0019-repository-activity-and-project-change-context.md)) | Repeated-unserved-intent evidence and leaks = 0 in live arms before promotion; tools stay experimental/unmeasured |
 
 ## Depends on / used by
 
@@ -75,24 +75,25 @@ flowchart TB
 
 | # | Fracture | Evidence |
 |---|---|---|
-| F1 | Comments/docstrings are not structurally indexed: no comment/doc field, no symbol↔comment association; comment text surfaces only as unassociated lexical lines | `lib/code-intelligence/*` comment handling is masking; [ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md) |
-| F2 | No fielded lexical index (no weighted BM25/FTS in production); indirect prose term budget capped at 2 | `DEFAULT_EXPLORE_BUDGETS.maxTerms: 2` (`lib/intelligence/retrieval/budgets.ts`); [ADR-0011](../../adrs/0011-knowledge-retrieval-feasibility.md) |
-| F3 | Search limit contradiction: schema max 500 vs path default 1000; per-route units differ | `lib/pi/tools/search.ts` (`SEARCH_MAX_LIMIT`, path default text) |
-| F4 | `scope`/`workdir`/`include`/`exclude` overlapping filters with unpublished precedence; `context` is dual-purpose (text lines vs structural excerpts) | `lib/pi/tools/search.ts` route precedence notes |
+| F1 | Comments/docstrings now have a tier-honest in-memory comment index behind `features.fieldedLexical` (associated only where the grammar tier supports it; never satisfies structural coverage); persistence and the Node-floor/production gate remain open | `lib/code-intelligence/comment-index.ts` (`CommentTier`); [ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md) |
+| F2 | Fielded lexical prototype implemented in-memory behind `features.fieldedLexical` (weighted fields, frozen defaults, named caps); no SQLite/FTS persistence or schema bump; indirect prose term budget unchanged in the shipped path | `lib/intelligence/retrieval/fielded-lexical.ts`, `lib/providers/code-intelligence.ts` (`searchLexical`); [ADR-0011](../../adrs/0011-knowledge-retrieval-feasibility.md), [ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md) |
+| F3 | **Fixed:** `search` limit maximum is 1000 with per-route units published (text matches default 100, path files/entries default 1000, structural presentation items); hard byte/item ceilings unchanged | `lib/pi/tools/search.ts` (`SEARCH_MAX_LIMIT`), `contracts/TOOL_CONTRACTS.md` §2; [ADR-0017](../../adrs/0017-search-contract-and-evaluation-surface.md) |
+| F4 | Filter precedence now published (`workdir` → `scope` → `include`/`exclude` intersect, never widening `scope`); `context` remains dual-purpose by documented design (text lines vs structural excerpts) | `contracts/TOOL_CONTRACTS.md` §2 (`search`); [ADR-0017](../../adrs/0017-search-contract-and-evaluation-surface.md) |
 | F5 | Knowledge provider is reachable via `explore.content`/text route but not structured from `search` unless gate/content selection applies | `lib/providers/knowledge/*`, `lib/intelligence/retrieval/knowledge.ts` |
-| F6 | Repository activity absent: no commit/issue/change-item search anywhere in `lib/`, `contracts/`, benchmarks | repository-wide search; [ADR-0019](../../adrs/0019-repository-activity-and-project-change-context.md) |
-| F7 | Semantic diff is library-only; prompt path labels changed files `textual-fallback` | `lib/intelligence/context/project.ts` (`semanticChangeSummary`) |
+| F6 | Repository activity implemented behind `features.repositoryActivity`: local commit index + optional host structured adapter + experimental gated `activity_search`/`activity_get`; promotion pending repeated-unserved-intent evidence and live measurement | `lib/intelligence/activity/**`, `lib/pi/tools/activity.ts`; [ADR-0019](../../adrs/0019-repository-activity-and-project-change-context.md) |
+| F7 | Semantic diff is library-only for symbol claims (CIE facts + non-textual tier required); under `features.projectContext` the prompt path now renders structural change context as honest `textual-fallback` (no CIE facts built per prompt turn, no symbol identity claimed there) | `lib/intelligence/context/change-context.ts`, `lib/pi/index.ts` (`renderProjectAndChangeAdditions` via task text) |
 | F8 | Adoption bottleneck: measured live run called `search` 4 times in 3/24 cells vs 172 `bash` calls | [BENCHMARKS.md](../../BENCHMARKS.md) (unified-search run); see [evidence.md](evidence.md) |
 | F9 | Memory/handoff gates unmeasurable in the live runner: no injection seam for a host memory client or handoff bundle | [CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md](../../CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md) §13 |
-| F10 | No reuse/sufficiency policy beyond read delivered-block elision + prompt guidance; visibility registry never used to omit | `lib/context/visibility/registry.ts`; [ADR-0010](../../adrs/0010-context-visibility.md), [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md) |
-| F11 | `session_tree` navigation clears pending rewrite plans but does **not** clear delivered-function/read-snapshot caches (compaction and session start do) | `lib/pi/index.ts` (`session_compact` vs `session_tree` handlers) |
+| F10 | Reuse/sufficiency policy implemented behind `features.contextReuse` (evidence registry + hash-verified whole-block cross-tool `read` reuse + constant clause + deterministic feedback); existing shipped reuse unchanged, visibility registry still never omits, and live measurement/promotion pending | `lib/context/evidence/registry.ts`, `lib/pi/tools/read.ts`; [ADR-0010](../../adrs/0010-context-visibility.md), [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md) |
+| F11 | **Fixed:** `session_tree` navigation now clears delivered-function/read-snapshot caches and the evidence registry, and invalidates visibility claims (`branch-switch`), matching compaction/session-start clearing | `lib/pi/index.ts` (`session_tree` handler); [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md) |
 | F12 | New worktree first search is a full walk+hash: facts are reused by content hash, but there is no manifest clone or prewarm | [CIE_WORKSPACE_SCENARIOS.md](../../CIE_WORKSPACE_SCENARIOS.md) |
+| F13 | Remaining gaps after the gated implementations: live evaluation evidence for the new gates is missing (prepared arms not run); memory/handoff injection harness in the live runner still absent; CIE facts are not built per prompt turn (prompt change context is textual fallback); no persistent FTS5/schema-v2 lexical store; activity tools gated and unmeasured | [evidence.md](evidence.md), [ADR-0018](../../adrs/0018-comment-and-fielded-lexical-index.md), [ADR-0019](../../adrs/0019-repository-activity-and-project-change-context.md) |
 
 ## Open questions
 
-- Publish one `workdir → scope → include/exclude` precedence and fix the `limit` contradiction (500 vs 1000) in contract tests? Proposed in [ADR-0017](../../adrs/0017-search-contract-and-evaluation-surface.md); owner: TBD.
-- Is sufficiency advisory (guidance + counters) or enforced (skip the call)? Must be measured first — [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md); owner: TBD.
-- Does the evidence registry live in the CIE store or a session store, and who owns expiry/masking? `TBD (owner: TBD)`.
+- ~~Publish one `workdir → scope → include/exclude` precedence and fix the `limit` contradiction (500 vs 1000)~~ — implemented and published ([ADR-0017](../../adrs/0017-search-contract-and-evaluation-surface.md) implementation notes); owner: TBD for live-arm follow-up.
+- Sufficiency shipped advisory-deterministic behind `features.contextReuse` (guidance + feedback; reuse only via the hash-verified whole-block path). Enforced skipping/wider omission must be measured first — [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md); owner: TBD.
+- Evidence registry lives in a session-scoped in-memory store (dies with the session; clears on compaction/session start/`session_tree`). Expiry beyond byte-hash/TTL and masking ownership remain `TBD (owner: TBD)`.
 - Which live arms run next, at what cap, to measure adoption and reuse before any index spend? [Evidence](evidence.md).
 
 ## See also

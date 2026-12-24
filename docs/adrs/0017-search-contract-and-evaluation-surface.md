@@ -5,13 +5,13 @@ sources:
   - docs/CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md
   - lib/pi/tools/search.ts
   - lib/intelligence/retrieval/**
-verified: 1e67133
-status: draft
+verified: c596bb3
+status: current
 ---
 
 # 0017. Search contract and evaluation surface
 
-- **Status:** proposed
+- **Status:** accepted — implemented behind default-off gates
 - **Date:** 2026-12-24
 - **Deciders:** TBD (owner approval required for bench-only exposures and any default change)
 - **Affects:** `search` tool contract; module 5 (Selection & Routing); evaluation harness arms
@@ -89,6 +89,25 @@ not be confounded with backend changes.
 `search` contract and descriptions; module 5 routing/rendering (unchanged internals);
 benchmarks (arms A–F, sufficiency/adoption records). No change to `explore`/`recall` gated
 status under this ADR.
+
+## Implementation notes (2026-12-24)
+
+Implemented in part behind default-off gates; the search-contract fix itself is
+unconditional. Commit `7b28bf5`: decision 3 landed — `search` limit maximum
+raised 500 → 1000 with per-route units published (text matches default 100,
+path files/entries default 1000, structural presentation items), decision 4
+landed — filter precedence published as `workdir` → `scope` →
+`include`/`exclude` intersect (never widening `scope`) and `context`'s two
+roles documented (text lines vs structural bounded excerpts; omitted/`0`
+byte-identical). Contract text: `contracts/TOOL_CONTRACTS.md` §2 (`search`);
+tests: `tests/unit/pi/tools/search.test.ts` and
+`tests/unit/contracts/tool-descriptions.test.ts`. Decisions 2 and 6 remain
+bench-only/unimplemented: no production `mode` or docs/config `content`
+parameter was added to `search`, and the A–F interface arms stay an evaluation
+plan, not shipped surface. Decision 1 holds for `search`; activity tools exist
+only as the separately gated experimental surface of ADR-0019 (default off,
+measurement/promotion pending), not as a split of discovery. No default changed
+beyond the limit/precedence publication above.
 
 ## Open questions
 

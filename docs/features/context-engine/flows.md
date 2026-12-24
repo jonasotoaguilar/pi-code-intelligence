@@ -12,7 +12,11 @@ sources:
   - lib/intelligence/context/project-wiring.ts
   - lib/pi/prompts/index.ts
   - lib/pi/index.ts
-verified: 1e67133
+  - lib/context/evidence/registry.ts
+  - lib/intelligence/retrieval/fielded-lexical.ts
+  - lib/intelligence/activity/service.ts
+  - lib/pi/tools/activity.ts
+verified: c596bb3
 status: current
 ---
 
@@ -84,10 +88,10 @@ sequenceDiagram
     else changed bytes, partial overlap, or nothing recorded
         R-->>A: fresh bytes from disk
     end
-    Note over D: cleared on compaction and session start, not on session_tree navigation
+    Note over D: cleared on compaction, session start and session_tree navigation
 ```
 
-Only the exact whole block is ever elided; the fingerprint check runs against current bytes on every read, so a stale entry cannot serve changed content (see [states.md](states.md) finding 2).
+Only the exact whole block is ever elided; the fingerprint check runs against current bytes on every read, so a stale entry cannot serve changed content (see [states.md](states.md) finding 2). Behind `features.contextReuse`, the same hash-verified whole-block rule consults the session evidence registry across tools (`search`/`read` deliveries key identically by content hash); partial overlaps, cropped ranges, shell output and `unknown` freshness never reuse.
 
 ## Static capture and prompt lint
 
@@ -135,14 +139,14 @@ sequenceDiagram
 
 All three arms are default-off and byte-identical when off. Cross-worktree handoff bundles are rejected outright; same-worktree mismatches re-retrieve in this worktree and never trust sender spans (`lib/intelligence/context/handoff.ts`). Memory gathering failures degrade to an honest status, never to invented text.
 
-## Proposed: Context Reuse & Sufficiency (not shipped)
+## Context Reuse & Sufficiency (implemented behind `features.contextReuse`)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor A as Agent
-    participant Q as Sufficiency check (proposed)
-    participant E as Evidence registry (proposed)
+    participant Q as Sufficiency check (gated)
+    participant E as Evidence registry (gated)
     participant T as Tools
     A->>Q: question or next step needed
     Q->>E: lookup by workspace, branch, revision, range, hash
@@ -154,10 +158,49 @@ sequenceDiagram
         T-->>E: new evidence recorded with provenance and tier
         E-->>A: delivered with coverage and limits
     end
-    Note over Q,E: failure paths: stale hash means retrieve; unknown visibility means retrieve;<br/>cross-worktree means never reuse; partial coverage names the gap
+    Note over Q,E: failure paths: stale hash means retrieve; unknown visibility means retrieve;<br/>shell-dynamic means guidance only; partial coverage names the gap; session_tree clears the registry
 ```
 
-No code implements this flow today; the current equivalents are read delivered-block elision and the Stop line. Proposal: [ADR-0016](../../adrs/0016-context-reuse-and-sufficiency.md). Measurement gate before any enforcement: adoption and redundant-call rates in [evidence.md](evidence.md).
+Implemented behind `features.contextReuse` (ADR-0016): the constant sufficiency clause rides the stable prompt section only while the gate is on, `read` reuse consults the registry under the whole-block/hash/observed/stable-class rule, and anything else retrieves selectively. The shipped equivalents (delivered-block elision, Stop line) are unchanged while the gate is off. Still gated on measurement before any enforcement/promotion: adoption and redundant-call (over-use vs necessary-call) rates in [evidence.md](evidence.md).
+
+
+## Repository activity search/get (implemented behind `features.repositoryActivity`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Agent
+    participant T as activity_search/activity_get
+    participant S as Activity service
+    participant G as Local git (injected runner)
+    participant H as Host structured adapter (optional)
+    A->>T: query/types/state/include/exclude/limit/offset or ref+view
+    alt gate off
+        T-->>A: tool absent (never registered while off)
+    else service unavailable or workdir denied
+        T-->>A: unavailable/invalid/denied, isError, named limits
+    else search runs
+        T->>S: search (local commit index)
+        opt structured provider injected
+            S->>H: structured items (no default network adapter)
+        end
+        S->>S: cutoff filter, state/provenance/freshness labelling
+        S-->>A: compact grouped refs, total, nextOffset, limits
+        A->>T: activity_get(ref, summary|patch|compare|worktree)
+        T->>S: get by recoverable ref (malformed ref/view refused pre-command)
+        S-->>A: bounded view; post-cutoff items refused, never leaked
+    end
+```
+
+Registration happens at `session_start` only while the gate is on; a reload-off leaves registered tools answering `unavailable` with no service construction. Co-change is labelled inferred-only and an open structured item is a proposal, never an approved decision (`lib/intelligence/activity/service.ts`, `lib/pi/tools/activity.ts`).
+
+## Fielded lexical / comment retrieval (implemented prototype behind `features.fieldedLexical`)
+
+For an explanatory query with the gate on, the CIE provider consults the in-memory fielded index (name/signature/path/docs/comments/code) built from comment facts plus current snapshot fields, and returns `searchLexical` outcomes labelled by field/tier; comment/documentation hits never satisfy structural coverage. Gate-off (or a code-shaped query) the provider never builds/consults the index and the shipped routes answer byte-identically (`lib/intelligence/retrieval/fielded-lexical.ts`, `lib/code-intelligence/comment-index.ts`, provider `searchLexical` in `lib/providers/code-intelligence.ts`).
+
+## Project docs / Rules Resolver / change context prompt delivery (`features.projectContext`)
+
+With the gate on, the prompt gather discovers project docs once per fingerprint, serves doc hits searched with the turn's task text (skipped honestly when no task text exists — no query is fabricated), resolves rules nearest-scope-first, and renders change context as textual fallback under a named byte cap (`gatherProjectChangeAdditions` → `renderProjectAndChangeAdditions` in `lib/pi/index.ts`; `project-index.ts`, `change-context.ts`).
 
 ## See also
 
