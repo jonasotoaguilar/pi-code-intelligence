@@ -94,7 +94,13 @@ import {
 import { readCompatibilityReport, type CompatibilityReport } from "./compat/session.ts";
 import { loadConfig, type LoadedConfig } from "./config/load.ts";
 import { readActiveTools } from "./host/capabilities.ts";
-import { registerBashResultHook, type BashResultRegistration } from "./hooks/bash-result.ts";
+import { registerBashResultHook, type BashFacts, type BashResultRegistration } from "./hooks/bash-result.ts";
+import {
+  createVerificationContextStore,
+  verificationRecordFromBashResult,
+  type VerificationContextStore,
+  type VerificationRecord,
+} from "../context/evidence/verification-context.ts";
 import {
   createAutoTestController,
   registerAutoTestGuidanceHook,
@@ -256,6 +262,13 @@ interface SessionState {
   activityService?: ActivityService;
   /** Slice 7 newest handoff verification decision of this session, for doctor. */
   handoff?: DoctorHandoffState;
+  /**
+   * Verification Context store (ADR-0021, `features.verificationContext` only), created
+   * lazily on the first gate-on capture. Session-scoped and in-memory; cleared on
+   * compaction, tree navigation, session start and shutdown. Absent while the gate is
+   * off, so gate-off sessions record and retain nothing.
+   */
+  verificationContext?: VerificationContextStore;
 }
 
 /** This session's captured-evidence store, created on first gate-on use. */
@@ -516,7 +529,7 @@ export function structuralProviders(
   // the plan for each structural call from the call's role/profile/deadline and runs the
   // returned CIE evidence through the verification gate against current bytes. Supported
   // evidence is delegated byte-identical; contradicted evidence is downgraded honestly.
-  return withContextEngineStructuralProvider(
+  const composed = withContextEngineStructuralProvider(
     createCodeIntelligenceProvider({
       // ADR-0018: the fielded lexical/comment prototype rides the same gate-off byte
       // parity as the provider default; only an explicit `true` reaches explanatory queries.
@@ -561,6 +574,51 @@ export function structuralProviders(
         : {}),
     },
   );
+  // ADR-0020/0022 seam: the provider bundle type the tools spread into retrieval
+  // (`ExploreProviderBundle`) has no field for these gates yet, so the flags ride
+  // the structural provider object itself; retrieval reads them only when the
+  // matching `features.testIntelligence` / `features.semanticIntelligence` gate is
+  // on. Gate off: no properties are added and the composed provider is untouched.
+  if (state.config.features.testIntelligence === true || state.config.features.semanticIntelligence === true) {
+    Object.assign(composed, {
+      ...(state.config.features.testIntelligence === true ? { testIntelligence: true } : {}),
+      ...(state.config.features.semanticIntelligence === true ? { semanticIntelligence: true } : {}),
+    });
+  }
+  return composed;
+}
+
+/**
+ * This session's Verification Context store (ADR-0021), created on first gate-on
+ * use. Returns `undefined` while `features.verificationContext` is off, so no
+ * store is ever constructed for a gate-off session.
+ */
+export function verificationStoreFor(state: SessionState): VerificationContextStore | undefined {
+  if (state.config.features.verificationContext !== true) return undefined;
+  state.verificationContext ??= createVerificationContextStore();
+  return state.verificationContext;
+}
+
+/**
+ * Captures one already-produced Bash result into the session Verification Context
+ * store (ADR-0021). Gate off (or released session): records nothing and returns
+ * `undefined`. This executes nothing, skips nothing and rewrites nothing; raw
+ * output is never retained by the store, only its availability and exit summary.
+ */
+export function recordBashVerification(state: SessionState, facts: BashFacts): VerificationRecord | undefined {
+  if (state.config.features.verificationContext !== true || state.released === true) return undefined;
+  const store = verificationStoreFor(state);
+  if (store === undefined) return undefined;
+  const input = verificationRecordFromBashResult(
+    {
+      command: facts.command,
+      ...(facts.exitCode !== undefined ? { exitCode: facts.exitCode } : {}),
+      ...(facts.spilled ? { outputOmitted: true } : { output: facts.capturedText }),
+      ...(facts.truncated === true ? { truncated: true } : {}),
+    },
+    { workspace: state.cwd, provider: "bash" },
+  );
+  return input !== undefined ? store.record(input) : undefined;
 }
 
 /**
@@ -1856,6 +1914,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     deliveredFunctions.clearAll();
     readSnapshots.clearAll();
     evidenceRegistry.clearAll();
+    // ADR-0021: a compacted transcript no longer supports the captured claims.
+    box.state.verificationContext?.clearAll();
     retryNudge.reset();
     resetResponseProbe();
   });
@@ -1869,6 +1929,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     deliveredFunctions.clearAll();
     readSnapshots.clearAll();
     evidenceRegistry.clearAll();
+    // ADR-0021: branch navigation voids captured verification evidence alike.
+    box.state.verificationContext?.clearAll();
     visibility.invalidated({ kind: "branch-switch" });
     rewriteTool.clearPendingPlan();
     resetResponseProbe();
@@ -1883,6 +1945,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       deliveredFunctions.clearAll();
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
+      // ADR-0021: a new session starts from no captured verification evidence.
+      box.state.verificationContext?.clearAll();
       projectContextCache.clear();
       projectDocIndexCache.clear();
       rewriteTool.clearPendingPlan();
@@ -2062,6 +2126,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       resetResponseProbe();
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
+      // ADR-0021: shutdown drops the session-scoped verification store contents.
+      box.state.verificationContext?.clearAll();
       projectContextCache.clear();
       projectDocIndexCache.clear();
       rewriteTool.clearPendingPlan();
@@ -2112,6 +2178,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     telemetry: () => box.state.telemetry,
     onSuccessfulBash: (cwd) => {
       noteCieWorkspaceChanged(box.state.cieIndexManager, cwd ?? box.state.cwd);
+    },
+    // ADR-0021: the Verification Context observer. The hook calls it for every
+    // reported bash result; `recordBashVerification` records only while
+    // `features.verificationContext` is on, so gate-off sessions retain nothing
+    // and every result still passes through the hook untouched.
+    onBashResult: (facts) => {
+      recordBashVerification(box.state, facts);
     },
   });
 }

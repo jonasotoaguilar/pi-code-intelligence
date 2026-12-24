@@ -202,6 +202,33 @@ For an explanatory query with the gate on, the CIE provider consults the in-memo
 
 With the gate on, the prompt gather discovers project docs once per fingerprint, serves doc hits searched with the turn's task text (skipped honestly when no task text exists — no query is fabricated), resolves rules nearest-scope-first, and renders change context as textual fallback under a named byte cap (`gatherProjectChangeAdditions` → `renderProjectAndChangeAdditions` in `lib/pi/index.ts`; `project-index.ts`, `change-context.ts`).
 
+## Verification capture (implemented behind `features.verificationContext`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Agent
+    participant H as Host bash execution
+    participant K as Bash-result hook (observer)
+    participant C as Composition (lib/pi/index.ts)
+    participant S as Session verification store
+    A->>H: bash command (host runs it; package never does)
+    H-->>K: tool_result with command/exit/output facts
+    K->>K: existing shaping/recall/annotation pipeline (unchanged)
+    K->>C: onBashResult(facts) — infallible observer
+    alt gate off or session released
+        C-->>C: record nothing; no store constructed
+    else gate on
+        C->>S: verificationRecordFromBashResult(facts) → store.record
+        Note over S: raw output not retained; availability + exit summary only<br/>cleared on compact/tree/start/shutdown
+    end
+    K-->>A: result exactly as the shipped pipeline produced it
+```
+
+## Test/semantic annotations in retrieval (implemented behind `features.testIntelligence` / `features.semanticIntelligence`)
+
+The composition carries both flags on the structural provider object (the seam the tool provider bundle spreads into retrieval); retrieval reads them (or the explicit deps) after groups are selected and appends bounded lines — signal-based test-role labels and syntactic-inferred contract hints over shown symbol signatures — to the provider report detail. Evidence items, selection, completeness, limits and provider calls are unchanged; gate-off neither flag is set and nothing is computed. No test or verification command is executed by either gate, and no language-server process is started (`lib/pi/index.ts` structural seam, `lib/intelligence/retrieval/retrieve.ts` `intelligenceDetailSuffix`).
+
 ## See also
 
 [README](README.md) · [States](states.md) · [Data](data.md) · [Evidence](evidence.md)

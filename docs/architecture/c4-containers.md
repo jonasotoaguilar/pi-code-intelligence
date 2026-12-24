@@ -63,6 +63,7 @@ flowchart LR
 - **Evidence registry** keyed by workspace/branch/revision/range/content hash, unifying delivered blocks, visibility claims and recall handles — see [data.md](../features/context-engine/data.md). Owner: `TBD`.
 - **Sufficiency policy** deciding when fresh visible evidence makes a new tool call unnecessary — see [flows.md](../features/context-engine/flows.md). Owner: `TBD`.
 - **Repository activity index** (local commits first) behind an experiment gate — [ADR-0019](../adrs/0019-repository-activity-and-project-change-context.md).
+- **Test intelligence, verification context and semantic intelligence** behind default-off gates (`features.testIntelligence`, `features.verificationContext`, `features.semanticIntelligence`): labels/hints in the existing provider detail channel, session-scoped capture of already-produced results; no execution, no new tool, no resident server — [ADR-0020](../adrs/0020-test-intelligence.md), [ADR-0021](../adrs/0021-verification-context.md), [ADR-0022](../adrs/0022-semantic-intelligence.md).
 
 ## Open questions
 

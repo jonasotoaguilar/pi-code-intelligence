@@ -360,6 +360,9 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
         arm.features.contextReuse === true ? "contextReuse" : undefined,
         arm.features.fieldedLexical === true ? "fieldedLexical" : undefined,
         arm.features.repositoryActivity === true ? "repositoryActivity" : undefined,
+        arm.features.testIntelligence === true ? "testIntelligence" : undefined,
+        arm.features.verificationContext === true ? "verificationContext" : undefined,
+        arm.features.semanticIntelligence === true ? "semanticIntelligence" : undefined,
       ]
         .filter((name) => name !== undefined)
         .join("/")
@@ -470,11 +473,18 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
     const fullGates =
       arm.features.contextReuse !== undefined ||
       arm.features.fieldedLexical !== undefined ||
-      arm.features.repositoryActivity !== undefined
+      arm.features.repositoryActivity !== undefined ||
+      arm.features.testIntelligence !== undefined ||
+      arm.features.verificationContext !== undefined ||
+      arm.features.semanticIntelligence !== undefined
         ? `contextReuse ${arm.features.contextReuse ? "on" : "off"}, ` +
           `fieldedLexical ${arm.features.fieldedLexical ? "on" : "off"}, ` +
           `repositoryActivity ${arm.features.repositoryActivity ? "on" : "off"} ` +
-          `(experimental activity_search/activity_get selected in --tools; registered gate-on at session_start, local git history only, no structured provider/network), `
+          `(experimental activity_search/activity_get selected in --tools; registered gate-on at session_start, local git history only, no structured provider/network), ` +
+          `testIntelligence ${arm.features.testIntelligence ? "on" : "off"}, ` +
+          `verificationContext ${arm.features.verificationContext ? "on" : "off"}, ` +
+          `semanticIntelligence ${arm.features.semanticIntelligence ? "on" : "off"} ` +
+          `(label/capture/hint gates only; nothing executes tests or verification, no LSP), `
         : "";
     lines.push(
       `context gates (arm ${arm.id}): plannerBudgets ${arm.features.plannerBudgets ? "on" : "off"}, ` +

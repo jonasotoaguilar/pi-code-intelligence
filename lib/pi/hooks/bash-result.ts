@@ -179,6 +179,14 @@ export interface BashResultDeps {
    * A throwing callback is swallowed and never changes the result.
    */
   onSuccessfulBash?: (cwd: string | undefined) => void;
+  /**
+   * Verification Context observer (ADR-0021): receives the facts of every bash
+   * result the host reports, before any shaping. The composition decides
+   * whether the `features.verificationContext` gate records anything; this
+   * hook never records, executes or rewrites on its own. A throwing callback
+   * is swallowed and never changes the result.
+   */
+  onBashResult?: (facts: BashFacts) => void;
 }
 
 function bashCwdOf(value: unknown): string | undefined {
@@ -1331,6 +1339,11 @@ export function registerBashResultHook(
         if (!isProvablyReadOnlyBashCommand(facts.command)) {
           deps.onSuccessfulBash?.(bashTargetWorkdirOf(event, ctx));
         }
+      }
+      try {
+        if (facts !== undefined) deps.onBashResult?.(facts);
+      } catch {
+        // A verification-capture failure never changes the result the host already has.
       }
     } catch {
       // A CIE invalidation failure never changes the result the host already has.

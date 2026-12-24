@@ -108,6 +108,22 @@ const features = Type.Object(
      * Off: no activity index, no tools, no external calls. Tighten-only in project layers.
      */
     repositoryActivity: Type.Boolean(),
+    /**
+     * Test Intelligence (ADR-0020, default off): semantic test roles/relations/impact over
+     * existing CIE facts in the retrieval evidence path. No test execution. Tighten-only.
+     */
+    testIntelligence: Type.Boolean(),
+    /**
+     * Verification Context (ADR-0021, default off): session-scoped capture of existing
+     * verification evidence (Bash results) with conservative freshness. No execution.
+     * Tighten-only in project layers.
+     */
+    verificationContext: Type.Boolean(),
+    /**
+     * Semantic Intelligence (ADR-0022, default off): bounded internal semantic hints from
+     * existing CIE facts for symbol results. No LSP/process/deps. Tighten-only.
+     */
+    semanticIntelligence: Type.Boolean(),
   },
   strict,
 );
@@ -234,6 +250,9 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     contextReuse: false,
     fieldedLexical: false,
     repositoryActivity: false,
+    testIntelligence: false,
+    verificationContext: false,
+    semanticIntelligence: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -291,6 +310,9 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.contextReuse",
   "features.fieldedLexical",
   "features.repositoryActivity",
+  "features.testIntelligence",
+  "features.verificationContext",
+  "features.semanticIntelligence",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 

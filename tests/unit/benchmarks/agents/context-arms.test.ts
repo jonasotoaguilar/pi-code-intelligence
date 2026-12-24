@@ -111,6 +111,9 @@ test("S0/S/CE are a separate comparison list on the exact S surface; existing ar
     contextReuse: true,
     fieldedLexical: true,
     repositoryActivity: true,
+    testIntelligence: true,
+    verificationContext: true,
+    semanticIntelligence: true,
     memoryContext: false,
     handoffContext: false,
   });
@@ -166,6 +169,9 @@ test("CE writes exactly the intended gates with memory off; CF extends them with
       contextReuse: true,
       fieldedLexical: true,
       repositoryActivity: true,
+      testIntelligence: true,
+      verificationContext: true,
+      semanticIntelligence: true,
       memoryContext: false,
       handoffContext: false,
     },
@@ -175,6 +181,9 @@ test("CE writes exactly the intended gates with memory off; CF extends them with
   assert.equal(cfResolved.config.features.contextReuse, true);
   assert.equal(cfResolved.config.features.fieldedLexical, true);
   assert.equal(cfResolved.config.features.repositoryActivity, true, "gate on: the package registers activity_search/activity_get at session_start");
+  assert.equal(cfResolved.config.features.testIntelligence, true, "CF only: bench layer turns the ADR-0020 gate on; shipped default stays off");
+  assert.equal(cfResolved.config.features.verificationContext, true, "CF only: bench layer turns the ADR-0021 gate on; shipped default stays off");
+  assert.equal(cfResolved.config.features.semanticIntelligence, true, "CF only: bench layer turns the ADR-0022 gate on; shipped default stays off");
   assert.equal(cfResolved.config.features.memoryContext, false, "no host memory client seam in the runner, so memory stays off honestly");
   assert.equal(cfResolved.config.features.handoffContext, false, "no host bundle seam in the runner, so handoff stays off honestly");
   assert.equal(cfResolved.config.features.search, true, "search stays the shipped default");
@@ -365,6 +374,7 @@ test("runPilot: CF launches from HEAD with the activity tools in --tools and the
   assert.deepEqual((launched.agentConfig as { features?: Record<string, boolean> }).features, {
     plannerBudgets: true, projectContext: true, staticAnalysis: true,
     contextReuse: true, fieldedLexical: true, repositoryActivity: true,
+    testIntelligence: true, verificationContext: true, semanticIntelligence: true,
     memoryContext: false, handoffContext: false,
   });
   const cfCell = summary.cells[0];

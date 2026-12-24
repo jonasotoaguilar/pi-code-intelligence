@@ -217,6 +217,27 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "Repository Activity (ADR-0019): `lib/pi/index.ts` gates the local commit index, optional structured issue/PR adapter and experimental activity_search/activity_get tools; off performs no activity work, registers no tools and makes no external calls until measured",
     readers: [{ path: "lib/pi/index.ts", symbol: "features.repositoryActivity" }],
   },
+  "features.testIntelligence": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Test Intelligence (ADR-0020): `lib/pi/index.ts` reads it in the structural composition and its provider seam carries it to retrieval; with it on, shown evidence items get bounded signal-based test-role labels in the provider detail (no execution, no evidence/request change). It ships off because no bench arm has measured the labels yet; off keeps retrieval byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.testIntelligence" }],
+  },
+  "features.verificationContext": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Verification Context (ADR-0021): `lib/pi/index.ts` reads it in the bash-result observer dependency; with it on, existing Bash results are normalized into a session-scoped in-memory store (cleared on compact/tree/start/shutdown) without executing, skipping or rewriting anything. It ships off because no arm has measured freshness/coverage claims yet; off records zero entries",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.verificationContext" }],
+  },
+  "features.semanticIntelligence": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Semantic Intelligence (ADR-0022): `lib/pi/index.ts` reads it in the structural composition and its provider seam carries it to retrieval; with it on, shown symbol signatures get bounded syntactic-inferred contract hints in the provider detail (never verified types, no LSP/process/deps). It ships off because no arm has measured the hints yet; off keeps retrieval byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.semanticIntelligence" }],
+  },
   "features.rewrite": {
     value: true,
     status: "alive",
@@ -439,7 +460,10 @@ describe("shipped defaults (B04 audit)", () => {
       "features.repositoryActivity",
       "features.rewrite",
       "features.search",
+      "features.semanticIntelligence",
       "features.staticAnalysis",
+      "features.testIntelligence",
+      "features.verificationContext",
     ]);
 
     for (const path of alive) {
