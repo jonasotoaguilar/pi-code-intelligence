@@ -655,3 +655,19 @@ describe("semantic changed-symbol diff with honest textual fallback (slice 2)", 
     assert.deepEqual(result.files[0]?.addedDeclarations, []);
   });
 });
+
+// T4: prompt-addition rendering composes rules + structural change under one budget.
+import {
+  compareStructuralChanges,
+  renderProjectAndChangeAdditions,
+} from "../../../../lib/intelligence/context/project-wiring.ts";
+describe("T4 project/change prompt additions", () => {
+  it("renders bounded labelled additions and honest empty state", () => {
+    const value = compareStructuralChanges([{ path: "src/a.ts", status: "modified", rawStatus: "M" }], {});
+    const text = renderProjectAndChangeAdditions({ change: value }, { maxBytes: 1024 });
+    assert.ok(text.includes("textual-fallback"));
+    assert.ok(Buffer.byteLength(text, "utf8") <= 1024 + 40);
+    const empty = renderProjectAndChangeAdditions({}, { maxBytes: 512 });
+    assert.ok(empty.includes("unknown"));
+  });
+});
