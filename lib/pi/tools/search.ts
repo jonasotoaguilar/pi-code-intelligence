@@ -129,7 +129,7 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'In-workspace file/dir base like cd path before grep, e.g. "src"; omit = all. Escapes refused.',
+          'In-workspace base like cd path, e.g. "src"; omit = all. workdir resolves workspace (default call cwd) > scope inside it > include/exclude intersect. Escapes refused.',
       }),
     ),
     workdir: Type.Optional(
@@ -156,15 +156,15 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 5,
         description:
-          "grep -C/-A/-B: 0-5 excerpt lines at matches/refs (default 0)."
+          "grep -C/-A/-B: 0-5; text lines around matches; structural excerpts around non-primary items (default 0; omitted/0 unchanged)."
       }),
     ),
     limit: Type.Optional(
       Type.Integer({
         minimum: 1,
-        maximum: 500,
+        maximum: 1000,
         description:
-          "grep head/-m on any route: cap items (text 100/path 1000, 1-500); obey stated limit once."
+          "grep head/-m any route: matches (text default 100), files/entries (path default 1000), presentation items (structural); 1-1000, lower provider cap named; obey once."
       }),
     ),
     offset: Type.Optional(
@@ -212,7 +212,7 @@ export const SEARCH_OUTPUT_MODES = ["content", "files_with_matches", "count"] as
 export const SEARCH_MAX_OFFSET = 10000;
 export const SEARCH_MAX_INCLUDE_FILTERS = 8;
 export const SEARCH_MAX_CONTEXT = 5;
-export const SEARCH_MAX_LIMIT = 500;
+export const SEARCH_MAX_LIMIT = 1000;
 
 /** The granularity options present (not `undefined`) on an input, in canonical order. */
 export function presentGranularityFields(input: Readonly<Record<string, unknown>>): SearchGranularityField[] {

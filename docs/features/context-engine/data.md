@@ -9,10 +9,17 @@ sources:
   - lib/context/visibility/registry.ts
   - lib/context/recall/service.ts
   - lib/intelligence/context/handoff.ts
+  - lib/context/evidence/registry.ts
+  - lib/code-intelligence/comment-index.ts
+  - lib/intelligence/retrieval/fielded-lexical.ts
+  - lib/intelligence/context/project-index.ts
+  - lib/intelligence/context/change-context.ts
+  - lib/intelligence/activity/types.ts
+  - lib/intelligence/activity/service.ts
   - lib/intelligence/context/static-analysis.ts
   - contracts/telemetry.ts
   - contracts/evidence.ts
-verified: 1e67133
+verified: c596bb3
 status: current
 ---
 
@@ -67,13 +74,19 @@ Facts are garbage-collected only by explicit `pruneUnreferencedFacts()`. A store
 
 | Store.field | Type | Meaning | Valid values / bounds | Written by |
 |---|---|---|---|---|
-| `deliveredFunctions` block (`DeliveredBlock`) | `{startLine, endLine, symbol?, fingerprint}` | A whole block `search` already delivered uncropped; `read` may elide re-delivery only when current bytes hash to `fingerprint` | keyed by resolved root + relative path; cleared on compaction/session start | `createDeliveredFunctions().record` (`lib/context/delivered-functions.ts`) |
+| `deliveredFunctions` block (`DeliveredBlock`) | `{startLine, endLine, symbol?, fingerprint}` | A whole block `search` already delivered uncropped; `read` may elide re-delivery only when current bytes hash to `fingerprint` | keyed by resolved root + relative path; cleared on compaction/session start and `session_tree` | `createDeliveredFunctions().record` (`lib/context/delivered-functions.ts`) |
 | `readSnapshots` entry | sha256 hex of raw bytes | Internal stale-edit guard hash; never emitted to a model | ≤256 entries FIFO, ≤2 MiB/entry; over-cap forgets prior | `createReadSnapshots().record` (`lib/context/read-snapshots.ts`) |
 | Visibility delivery | `{recordId?, callId, toolName, branchId, leafId?, batchId?}` | One captured result as delivered; repeated identity ignored | ≤512 deliveries, ≤256 observations (oldest dropped → reads `unknown/not-recorded`) | `VisibilityRegistry.delivered` (`lib/context/visibility/registry.ts`) |
 | Visibility observation / invalidation | `{request, branchId, toolCallIds, contextToolCallIds?}` / `{kind, request?}` | Pre-request transcript evidence; invalidation reasons `compaction`, `pruning`, `branch-switch`, `session-restart` | claim boundary always `pre-request-transcript` | `.observed` / `.invalidated` |
 | Recall capture (`CaptureRequest`) | `{branchId, callId, toolName, command, outputText, exitCode?, captureLevel, completeness, levels?}` | Bounded captured tool result, scoped to one (workspace, session); stored bytes only, never re-run | replay on same call id returns existing row; byte-capped reads (`DEFAULT_RECALL_LIMITS`) | `RecallService.capture` (`lib/context/recall/service.ts`) |
 | Recall snapshot levels | `raw` / `normalized` / `rendered` | Which stored snapshot answered a recall page | levels only where produced; none invented | capture `levels()` callback |
 | Captured diagnostics (`StaticDiagnostic`) | `{severity, kind, message, range?, source?, code?, related?}` | Parsed type/lint/test diagnostics, deduped and range-filterable | kinds `type/lint/test/build/parser/security/unknown`; default cap 1000, hard 10 000 | `lib/intelligence/context/static-analysis.ts`, fed by captured output (`static-wiring.ts`) |
+| Evidence registry entry (`EvidenceRecord`) — implemented, gated `features.contextReuse` | `{workspace, path, startLine, endLine, contentHash, sourceTool, symbol?, complete, freshnessClass, sessionId?, branchId?, worktree?, revision?, observedInTranscript?}` | One delivered range keyed like the stores it extends; reuse licensed only for complete, byte-current (re-hash on use), transcript-observed ranges in a stable class (`verified-range`/`handoff`); `shell-dynamic`/`unknown` never reusable; `bash` never durable | ≤512 entries FIFO (`EVIDENCE_MAX_ENTRIES`); session-scoped in-memory; cleared on compaction/session start/shutdown and `session_tree` | `lib/context/evidence/registry.ts` |
+| Comment fact — implemented, gated `features.fieldedLexical` | `{tier, …}` with association to a following/enclosing symbol, file (unattached), or tag item | Tier-honest comment/documentation fact (`lexer-associated`/`lexer-unattached`/`textual-partial`); never satisfies structural coverage; sensitive/ignored exclusions inherited | Bounded extraction caps (`COMMENT_MAX_FACTS`, `COMMENT_MAX_TEXT_CHARS`); in-memory prototype, not persisted | `lib/code-intelligence/comment-index.ts` |
+| Fielded lexical document/term — implemented prototype, gated `features.fieldedLexical` | `{terms, lengths, df/avgLen}` per field `name/signature/path/docs/comments/code` | Weighted lexical statistics over the loaded snapshot for explanatory queries; frozen default weights, named truncation limits | In-memory only; caps via limits (`maxDocuments`, `maxTermsPerDocument`, `maxTotalTerms`); no SQLite/FTS table, no schema bump | `lib/intelligence/retrieval/fielded-lexical.ts` |
+| Project documentation index — implemented, gated `features.projectContext` | Discovered doc/rule files + fingerprint-cached lexical index; Rules Resolver output `{path, authority, scopeDir, excerpt}` nearest-scope-first | Prompt-time doc hits (searched with the turn's task text only) and deterministic rule resolution; index keyed by workspace root + fingerprint, ≤64 files in prompt discovery | In-memory session cache; dies with the session/fingerprint change | `lib/intelligence/context/project-index.ts`, `lib/pi/index.ts` (`gatherProjectChangeAdditions`) |
+| Structural change view — implemented, gated `features.projectContext` | Changed files vs HEAD with structural-vs-textual labelling from CIE facts where available | Prompt delivery is textual-fallback only (no CIE facts built per prompt turn); symbol claims only with CIE facts + non-textual tier | Bounded (`maxFiles` in prompt compare); rendered via `renderProjectAndChangeAdditions` under a named byte cap | `lib/intelligence/context/change-context.ts` |
+| Activity item/outcome — implemented, gated `features.repositoryActivity` | `{ref, id, type, title, summary, paths, timestamp?, state, provenance, …}`; search outcome `{status, total, groups, sources, offset, limit, nextOffset?, limits}` | Local commits (`local-history`) plus optional structured items (`host-adapter`, injected only); recoverable `ref` for `activity_get`; post-cutoff items filtered/refused | Bounded paging (limit 1–50 default 10, offset 0–10000); commit-index cache lives in the service closure, nothing persisted | `lib/intelligence/activity/types.ts`, `service.ts`, `commit-index.ts`, `structured.ts` |
 | Token ledger entry (`TokenLedgerEntry`) | `{kind, name, deliveredBytes, estimatedTokens, cacheReadTokens?, cacheWriteTokens?}` | Additive per-section/provider/tool usage accounting; reported, never enforced | kinds `section/provider/tool`; ≤8 entries/event (`TOKEN_LEDGER_MAX_ENTRIES`); estimate basis `bytes/4`, billing `not-billing` | `lib/telemetry/ledger.ts`, `contracts/telemetry.ts` |
 
 ## Handoff bundle keys (`lib/intelligence/context/handoff.ts`)
@@ -86,22 +99,22 @@ Facts are garbage-collected only by explicit `pruneUnreferencedFacts()`. A store
 
 Verification outcomes: `accepted` (reuse), `partial` (stale spans withheld beside verified), `re-retrieve` (fresh spans retrieved in this worktree; sender spans never reused unverified).
 
-## Proposed: evidence registry and sufficiency state (not shipped)
+## Evidence registry and sufficiency state (implemented behind `features.contextReuse`)
 
-| Proposed field | Meaning | Owner |
+| Field | Meaning | Status |
 |---|---|---|
-| `evidence_id` (workspace, branch, revision, path, range, content_hash) | One registry key unifying delivered blocks, visibility claims and recall handles | TBD |
-| `availability` | `visible / masked / compact / expired / reusable` (see [states.md](states.md)) | TBD |
-| `provenance`, `tier`, `coverage` | Producer, honesty tier and completeness carried with the item; never upgraded | TBD |
-| `sufficiency.{question_key, satisfied, gaps}` | Whether existing evidence covers a question, and what is still missing | TBD |
-| `last_used_at`, `use_count` | Observed-reuse signal; recency/lexical cost inputs | TBD |
+| `evidence_id` keys (workspace, session, branch/worktree, revision, path, range, content_hash) | One registry key unifying delivered blocks, visibility claims and recall handles | Implemented: `EvidenceRecord` in `lib/context/evidence/registry.ts` (session-scoped, ≤512 FIFO) |
+| `freshnessClass` (`verified-range/partial-cropped/textual-locator/recall/shell-dynamic/handoff/unknown`) | Whether/how a delivered range may be reused; `unknown` first-class, never upgraded | Implemented; only `verified-range`/`handoff` complete+observed+hash-current ranges are reusable as fact (see [states.md](states.md)) |
+| `provenance`, `tier`, `coverage` | Producer, honesty tier and completeness carried with the item; never upgraded | Implemented for provenance/tier on records; coverage stays with the delivering result |
+| `sufficiency.{question_key, satisfied, gaps}` | Whether existing evidence covers a question, and what is still missing | Partially implemented: deterministic sufficiency rule/feedback in gated `read` reuse; question-keyed sufficiency state and live measurement remain open (owner TBD) |
+| `last_used_at`, `use_count` | Observed-reuse signal; recency/lexical cost inputs | Not implemented as registry fields; no TTL numbers stated — `TBD (owner: TBD)` until measured |
 
-> Inferred: `TBD (owner: TBD)` until a decision records where the registry lives (CIE store vs session store) and what expires it.
+> Implemented note: the registry lives in the session store (in-memory), not the CIE store, and dies with the session; expiry beyond byte-hash remains open above.
 
 ## Retention
 
 - CIE facts/manifests persist until explicit prune; they are derived and rebuildable by reparse.
-- Session stores die with the session: delivered blocks and read snapshots clear on compaction/session start; visibility claims are void after invalidation events; recall rows live in the bounded per-session store ([ADR-0006](../../adrs/0006-session-recall-store.md)).
+- Session stores die with the session: delivered blocks, read snapshots and the evidence registry clear on compaction/session start and on `session_tree` branch navigation (activity/fielded/project indexes are likewise in-memory session state; nothing new persists); visibility claims are void after invalidation events; recall rows live in the bounded per-session store ([ADR-0006](../../adrs/0006-session-recall-store.md)).
 - No retention/SLO numbers are stated in code for these stores beyond the bounds above; anything else is `TBD (owner: TBD)`.
 
 ## See also

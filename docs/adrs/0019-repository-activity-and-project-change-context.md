@@ -6,13 +6,13 @@ sources:
   - lib/intelligence/context/project.ts
   - lib/intelligence/context/project-wiring.ts
   - lib/code-intelligence/**
-verified: 1e67133
-status: draft
+verified: c596bb3
+status: current
 ---
 
 # 0019. Repository activity and project/change context
 
-- **Status:** proposed
+- **Status:** accepted — implemented behind default-off gates
 - **Date:** 2026-12-24
 - **Deciders:** TBD (owner approval required for any host-adapter scope; proposal §16.4)
 - **Affects:** Project & Change Context (module 4 categories 4a/4b and proposed Repository
@@ -95,6 +95,36 @@ as categories/submodules of module 4 behind existing ports, not as new modules o
 Module 4 (all three categories); CIE fact reuse for structural diff; module 5 only via the
 gated `search` reach test; benchmarks (historical strata, contamination guard, activity
 stub with cutoff).
+
+## Implementation notes (2026-12-24)
+
+Landed behind the default-off, tighten-only gate `features.repositoryActivity`
+(activity) and the existing `features.projectContext` gate (project/change);
+no default changed and gate-off behaviour is byte-identical. Commits:
+`a86e594` — project documentation index + deterministic Rules Resolver
+(nearest-scope-first, never lexical ranking) and structural change context
+(git-authoritative textual diff enriched only, structural-vs-textual labelled,
+no behaviour-equivalence claim) in `lib/intelligence/context/project-index.ts`
+and `change-context.ts`; `ca8dc0f` — local commit index, optional structured
+issue/PR adapter seam (host-injected only; the shipped default constructs no
+network/credentialed adapter) and service (`lib/intelligence/activity/**`)
+plus the experimental `activity_search`/`activity_get` tool factories
+(`lib/pi/tools/activity.ts`); `c596bb3` — composition wiring: tools register
+at `session_start` only while the gate is on, `RegisterOptions.activityStructuredProvider`
+and `activityCutoff` (pre-task cutoff enforced by the service; post-cutoff or
+unprovable items filtered/refused, never leaked) are consulted only gate-on,
+and project/change prompt additions are delivered under `features.projectContext`
+via the turn's task text through `renderProjectAndChangeAdditions` as
+textual-fallback only (no CIE facts are built per prompt turn; symbol-claiming
+diff APIs remain available with CIE facts plus a non-textual tier). Tests:
+`tests/unit/intelligence/context/project-index.test.ts`,
+`change-context.test.ts`, `tests/unit/intelligence/activity/*.test.ts`
+(including a real-git case), `tests/unit/pi/tools/activity.test.ts`, and
+wiring cases in `tests/unit/pi/index.test.ts` /
+`context-engine-wiring.test.ts`. Still open: decision 7 promotion — repeated
+unserved-intent measurement and leaks = 0 in live arms before the tools earn
+anything beyond experimental; commit-index retention/GC and temporal symbol
+index questions below remain open.
 
 ## Open questions
 

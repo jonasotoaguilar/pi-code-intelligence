@@ -5,13 +5,13 @@ sources:
   - docs/CONTEXT_ENGINE_EVALUATION_AND_PROPOSAL.md
   - lib/code-intelligence/**
   - lib/intelligence/retrieval/budgets.ts
-verified: 1e67133
-status: draft
+verified: c596bb3
+status: current
 ---
 
 # 0018. Comment and fielded lexical index
 
-- **Status:** proposed
+- **Status:** accepted — implemented behind default-off gates
 - **Date:** 2026-12-24
 - **Deciders:** TBD (owner decision needed on the Node floor question, Open questions)
 - **Affects:** CIE (module 1) indexing/storage; module 5 retrieval/ranking; CIE store schema
@@ -95,6 +95,27 @@ privacy, and drift costs with no local evidence of need.
 
 CIE fact extraction and store (module 1); retrieval fields/ranking (module 5), gated;
 benchmarks (comment/NL strata, per-language reporting).
+
+## Implementation notes (2026-12-24)
+
+The in-memory prototype (decision 3 step 1) landed behind the default-off,
+tighten-only gate `features.fieldedLexical`; persistence did not. Commit
+`28bbe23`: tier-honest comment extraction (`lib/code-intelligence/comment-index.ts`:
+doc-comments/docstrings, leading/inline comments, file headers and TODO-class
+tags, associated only where the grammar tier supports it, never satisfying
+structural coverage) and the in-memory fielded lexical index
+(`lib/intelligence/retrieval/fielded-lexical.ts`: name/signature/path/docs/
+comments/code fields, frozen default weights with per-field ablation, named
+caps), wired into the CIE provider as the `fieldedLexical` option and the
+provider explanatory search branch (with the `searchLexical` seam for callers) consulted only for explanatory queries (commit `c596bb3`
+wires `features.fieldedLexical` to that option). No CIE schema bump, no
+SQLite/FTS persistence, no new dependency and no embeddings/model calls.
+Tests: `tests/unit/code-intelligence/comment-index.test.ts`,
+`tests/unit/intelligence/retrieval/fielded-lexical.test.ts`,
+`tests/unit/providers/code-intelligence-fielded-lexical.test.ts`. Still open,
+unchanged: decision 3 step 2 (schema v1 → v2 persistence) and the decision 4
+floor gate — the Node-floor question blocks persistence, not this prototype —
+plus per-language parity order and comment payload caps under the P2 strata.
 
 ## Open questions
 

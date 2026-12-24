@@ -316,7 +316,7 @@ class GitRunner {
 }
 
 /** Ref whitelist: the characters git revision syntax needs, nothing shell-shaped. */
-function isSafeRef(ref: string): boolean {
+export function isSafeRef(ref: string): boolean {
   if (ref.length === 0 || ref.length > 200) return false;
   if (ref.startsWith("-") || ref.includes("..") || ref.includes("//")) return false;
   if (ref.endsWith("/") || ref.endsWith(".")) return false;
@@ -324,7 +324,7 @@ function isSafeRef(ref: string): boolean {
 }
 
 /** Repo-relative literal path: no escape, no absolute/drive form, no leading dash or pathspec magic. */
-function validateRepoPath(path: string): string | undefined {
+export function validateRepoPath(path: string): string | undefined {
   if (path.length === 0 || path.length > 4096) return undefined;
   if (/[\u0000-\u001f\u007f]/.test(path)) return undefined;
   if (isAbsolute(path) || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) return undefined;
@@ -333,6 +333,10 @@ function validateRepoPath(path: string): string | undefined {
   if (normalized === "" || normalized.split("/").includes("..")) return undefined;
   return normalized;
 }
+
+/** Aliases for the change-context comparison engine (T4); same validators, no second copy. */
+export const isSafeRefForChangeContext = isSafeRef;
+export const validateRepoPathForChangeContext = validateRepoPath;
 
 function invalid(detail: string): ProjectFailureOutcome {
   return { status: "invalid", detail };

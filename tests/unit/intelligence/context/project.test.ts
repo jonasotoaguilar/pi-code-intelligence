@@ -654,3 +654,19 @@ describe("real git smoke (temp repo)", () => {
     }
   });
 });
+
+// T4: ref/path validators are exported for the change-context comparison engine.
+import { isSafeRefForChangeContext, validateRepoPathForChangeContext } from "../../../../lib/intelligence/context/project.ts";
+describe("exported ref/path validators (T4 change context)", () => {
+  test("accepts ordinary refs/paths and rejects shell-shaped input", () => {
+    assert.equal(isSafeRefForChangeContext("main"), true);
+    assert.equal(isSafeRefForChangeContext("v1.2.3"), true);
+    assert.equal(isSafeRefForChangeContext("--upload-pack=x"), false);
+    assert.equal(isSafeRefForChangeContext("a..b"), false);
+    assert.equal(isSafeRefForChangeContext(""), false);
+    assert.equal(validateRepoPathForChangeContext("src/a.ts"), "src/a.ts");
+    assert.equal(validateRepoPathForChangeContext("./src/a.ts"), "src/a.ts");
+    assert.equal(validateRepoPathForChangeContext("../escape.ts"), undefined);
+    assert.equal(validateRepoPathForChangeContext("-rf"), undefined);
+  });
+});

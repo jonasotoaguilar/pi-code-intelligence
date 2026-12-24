@@ -57,6 +57,11 @@ import {
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
 import { READ_SNAPSHOT_MAX_BYTES, type ReadSnapshots } from "../../context/read-snapshots.ts";
+import {
+  classifySufficiency,
+  type EvidenceRecord,
+  type EvidenceRegistry,
+} from "../../context/evidence/registry.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { createKnowledgeProvider } from "../../providers/knowledge/index.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
@@ -432,6 +437,20 @@ export interface ReadReplacementDeps {
    * emitted anywhere. Absent, reads behave exactly as before.
    */
   snapshots?: ReadSnapshots;
+  /**
+   * Whether `features.contextReuse` is on for this session (ADR-0016). Absent means off:
+   * the shipped search→read elision through `delivered` is unchanged either way, and only
+   * the read→read/evidence arms below wake when it reads true. Read live per call.
+   */
+  contextReuse?(): boolean;
+  /**
+   * The session evidence registry (ADR-0016 B). Wired together with `contextReuse`: a
+   * gate-on plain read records its delivered window here (bounded, session-scoped), and a
+   * later read may elide a whole recorded block only when it is complete, byte-current,
+   * transcript-observed and in a stable freshness class. Absent, no evidence is recorded
+   * or consulted. The composition clears it on compaction/session start/tree navigation.
+   */
+  evidence?: EvidenceRegistry;
 }
 
 type Rejected = { readonly status: "rejected"; readonly message: string };
@@ -1183,10 +1202,32 @@ async function resolveSymbol(deps: ReadReplacementDeps, call: SymbolCall): Promi
 const HOST_READ_NOTICE_SUFFIX =
   /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^)]* limit\))?\. Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\]$/;
 
-/** One marker line standing in for a whole block the agent already has (S10). */
-function deliveredBlockMarker(block: DeliveredBlock): string {
+/**
+ * One marker line standing in for a whole block the agent already has (S10). Blocks the
+ * shipped `delivered` registry holds were delivered by `search`; evidence-registry blocks
+ * name their own source tool (a gate-on read delivery says so). Anything else keeps the
+ * shipped `search` wording byte for byte.
+ */
+function deliveredBlockMarker(block: DeliveredBlock, sourceTool?: string): string {
   const name = block.symbol === undefined ? "" : `${block.symbol} `;
-  return `[lines ${String(block.startLine)}-${String(block.endLine)}: ${name}unchanged since delivered by search]`;
+  const by = sourceTool === "read" ? "read" : "search";
+  return `[lines ${String(block.startLine)}-${String(block.endLine)}: ${name}unchanged since delivered by ${by}]`;
+}
+
+/** The contextReuse gate, fail-open: a throwing accessor reads as off (shipped behavior). */
+function contextReuseOn(deps: ReadReplacementDeps): boolean {
+  try {
+    return deps.contextReuse?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** One elision candidate: a delivered block, optionally backed by an evidence entry. */
+interface ElisionCandidate {
+  readonly block: DeliveredBlock;
+  readonly sourceTool?: string;
+  readonly evidence?: EvidenceRecord;
 }
 
 /**
@@ -1204,7 +1245,8 @@ async function elidedDeliveredText(
   text: string,
 ): Promise<string | undefined> {
   const delivered = deps.delivered;
-  if (delivered === undefined) {
+  const reuseGateOn = contextReuseOn(deps);
+  if (delivered === undefined && !(reuseGateOn && deps.evidence !== undefined)) {
     return undefined;
   }
   const parent = (call.ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
@@ -1234,8 +1276,31 @@ async function elidedDeliveredText(
   if (relativePath.length === 0 || relativePath.startsWith("..") || isAbsolute(relativePath)) {
     return undefined;
   }
-  const recorded = delivered.lookup(workspaceRoot, relativePath);
-  if (recorded.length === 0) {
+  // The shipped candidates are the search-delivered blocks (`delivered`); the gate-on
+  // evidence arm adds registry entries (read-delivered windows and cross-tool records),
+  // scope-matched to this call's session/branch and classified below before any elision.
+  const candidates: ElisionCandidate[] = (delivered?.lookup(workspaceRoot, relativePath) ?? []).map((block) => ({ block }));
+  if (reuseGateOn && deps.evidence !== undefined) {
+    const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
+    for (const entry of deps.evidence.candidates({
+      workspace: workspaceRoot,
+      path: relativePath,
+      sessionId,
+      branchId,
+    })) {
+      candidates.push({
+        block: {
+          startLine: entry.startLine,
+          endLine: entry.endLine,
+          fingerprint: entry.contentHash,
+          ...(entry.symbol === undefined ? {} : { symbol: entry.symbol }),
+        },
+        sourceTool: entry.sourceTool,
+        evidence: entry,
+      });
+    }
+  }
+  if (candidates.length === 0) {
     return undefined;
   }
   let currentText: string;
@@ -1255,39 +1320,118 @@ async function elidedDeliveredText(
   }
   const windowStart = Math.max(1, Math.floor(call.offset ?? 1));
   const windowEnd = windowStart + bodyLines.length - 1;
-  const eligible = recorded
-    .filter(
-      (block) =>
-        block.startLine >= windowStart &&
-        block.endLine <= windowEnd &&
-        block.endLine <= fileLines.length &&
-        fingerprintDeliveredLines(fileLines.slice(block.startLine - 1, block.endLine)) === block.fingerprint &&
-        fingerprintDeliveredLines(bodyLines.slice(block.startLine - windowStart, block.endLine - windowStart + 1)) ===
-          block.fingerprint,
-    )
-    .sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const eligible = candidates
+    .filter((candidate) => {
+      const block = candidate.block;
+      if (!(block.startLine >= windowStart && block.endLine <= windowEnd && block.endLine <= fileLines.length)) {
+        return false;
+      }
+      const currentHash = fingerprintDeliveredLines(fileLines.slice(block.startLine - 1, block.endLine));
+      if (currentHash !== block.fingerprint) {
+        return false;
+      }
+      if (
+        fingerprintDeliveredLines(bodyLines.slice(block.startLine - windowStart, block.endLine - windowStart + 1)) !==
+        block.fingerprint
+      ) {
+        return false;
+      }
+      // Evidence-backed candidates must also pass the ADR-0016 sufficiency rule
+      // (complete, transcript-observed, stable class, non-dynamic source); the shipped
+      // search candidates keep their existing hash-verified rule exactly.
+      return candidate.evidence === undefined || classifySufficiency(candidate.evidence, currentHash).reusable;
+    })
+    .sort((a, b) => a.block.startLine - b.block.startLine || b.block.endLine - a.block.endLine);
   if (eligible.length === 0) {
     return undefined;
   }
-  const kept: DeliveredBlock[] = [];
-  for (const block of eligible) {
+  const kept: ElisionCandidate[] = [];
+  for (const candidate of eligible) {
     const last = kept[kept.length - 1];
-    if (last !== undefined && block.startLine <= last.endLine) {
+    if (last !== undefined && candidate.block.startLine <= last.block.endLine) {
       continue;
     }
-    kept.push(block);
+    kept.push(candidate);
   }
   const output: string[] = [];
   let cursor = 0;
-  for (const block of kept) {
+  for (const candidate of kept) {
+    const block = candidate.block;
     const from = block.startLine - windowStart;
     const to = block.endLine - windowStart;
-    output.push(...bodyLines.slice(cursor, from), deliveredBlockMarker(block));
+    output.push(...bodyLines.slice(cursor, from), deliveredBlockMarker(block, candidate.sourceTool));
     cursor = to + 1;
   }
   output.push(...bodyLines.slice(cursor));
   const elided = `${output.join("\n")}${trailingNewline ? "\n" : ""}${suffix}`;
   return elided === text ? undefined : elided;
+}
+
+/**
+ * Records one gate-on plain read's delivered window as session evidence (ADR-0016 B/C),
+ * so a later read may elide that whole window — and only that window — when its bytes
+ * still hash to the recorded fingerprint. The recorded range is exactly the lines the
+ * host delivered (a truncation notice is not a file line, so a cropped read records
+ * only its shown sub-range). Every failure — no workspace, a path outside it, a nested
+ * script call — records nothing and never changes the read result (fail-open).
+ */
+async function recordReadEvidence(
+  deps: ReadReplacementDeps,
+  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown },
+  text: string,
+): Promise<void> {
+  const evidence = deps.evidence;
+  if (evidence === undefined) {
+    return;
+  }
+  try {
+    const parent = (call.ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+    if (typeof parent === "string" && parent.length > 0) {
+      return;
+    }
+    if (/^\[Line \d+ is /.test(text)) {
+      return;
+    }
+    const cwd = cwdOf(call.ctx);
+    if (cwd === undefined) {
+      return;
+    }
+    const resolution = await deps.resolveWorkspace(cwd);
+    if (resolution.status !== "resolved") {
+      return;
+    }
+    const workspaceRoot = resolution.workspace.root;
+    const absolute = isAbsolute(call.path) ? resolvePath(call.path) : resolvePath(cwd, call.path);
+    const relativePath = relative(workspaceRoot, absolute);
+    if (relativePath.length === 0 || relativePath.startsWith("..") || isAbsolute(relativePath)) {
+      return;
+    }
+    const notice = HOST_READ_NOTICE_SUFFIX.exec(text);
+    const body = notice === null ? text : text.slice(0, text.length - notice[0].length);
+    const bodyLines = splitDeliveredLines(body);
+    if (bodyLines.length === 0) {
+      return;
+    }
+    const startLine = Math.max(1, Math.floor(call.offset ?? 1));
+    const { sessionId, branchId } = sessionIdsOf(call.ctx as ToolSessionContext | undefined);
+    evidence.record({
+      workspace: workspaceRoot,
+      path: relativePath,
+      startLine,
+      endLine: startLine + bodyLines.length - 1,
+      contentHash: fingerprintDeliveredLines(bodyLines),
+      sourceTool: "read",
+      complete: true,
+      freshnessClass: "verified-range",
+      sessionId,
+      branchId,
+      // This result is being delivered to the session now; the claim is the bounded
+      // ADR-0010 one (provable in a transcript), never proof the model retained it.
+      observedInTranscript: true,
+    });
+  } catch {
+    // Evidence recording is additive: a failure never changes the read result.
+  }
 }
 
 /** The text of a native result, or `undefined` when it is not exactly one text block. */
@@ -1702,6 +1846,18 @@ export function createReadReplacementTool(
         annotate === true
           ? await elidedDeliveredText(deps, { path: params.path, offset: params.offset, ctx }, text)
           : undefined;
+      // ADR-0016 C (gate on only): record this read's delivered window as evidence for a
+      // later read-to-read whole-block reuse. Recorded after elision is computed, from
+      // the host's own text, so this call never elides against itself. Gate off (or no
+      // registry wired) records nothing and every byte above stays as shipped.
+      if (
+        annotate === true &&
+        contextReuseOn(deps) &&
+        deps.evidence !== undefined &&
+        (native as { isError?: unknown }).isError !== true
+      ) {
+        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx }, text);
+      }
       const visibleText = elided ?? text;
       const composedText = outlineFooter === undefined ? visibleText : `${visibleText}\n\n${outlineFooter}`;
       if (!annotate || deps.augmentation?.() !== true) {

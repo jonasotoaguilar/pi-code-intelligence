@@ -30,6 +30,14 @@ import type {
 } from "./project.ts";
 import { semanticChangeSummary } from "./project.ts";
 import type { SyntaxFileFacts } from "../../code-intelligence/syntax.ts";
+import { queryImporters, queryTests } from "../../code-intelligence/query.ts";
+import type { CieQueryWorkspace } from "../../code-intelligence/query.ts";
+import type { DependentRef as _DependentRef, StructuralFactsProvider as _StructuralFactsProvider } from "./change-context.ts";
+import { renderChangeContext as _renderChangeContext } from "./change-context.ts";
+import { renderDocSearchHits as _renderDocSearchHits, renderResolvedRules as _renderResolvedRules } from "./project-index.ts";
+import type { DocSearchHit as _DocSearchHit } from "./project-index.ts";
+import type { ResolvedRules as _ResolvedRules } from "./project-index.ts";
+import type { ChangeContextValue as _ChangeContextValue } from "./change-context.ts";
 
 /* -------------------------------------------------------------------------- */
 /* Language-neutral ecosystem discovery                                       */
@@ -1122,6 +1130,138 @@ export function renderEcosystemAndChangedFiles(
   let text = lines.join("\n");
   if (encoder.encode(text).length > maxBytes) {
     text = `${text.slice(0, maxBytes - 24)}\n…[truncated]`;
+  }
+  return text;
+}
+
+/* -------------------------------------------------------------------------- */
+/* T4: Project/Change context additions (ADR-0019 P3/P4)                      */
+/* -------------------------------------------------------------------------- */
+
+export {
+  buildProjectDocIndex,
+  buildProjectDocIndexFromWorkspace,
+  chunkDocumentation,
+  createProjectDocIndexCache,
+  detectDocFormat,
+  discoverProjectDocFiles,
+  isDocPath,
+  isProjectDocIndexFresh,
+  kindForDocPath,
+  renderDocSearchHits,
+  renderResolvedRules,
+  resolveProjectRules,
+  resolveProjectRulesFromDocs,
+  ruleRankForPath,
+  searchProjectDocIndex,
+  tokenizeLexical,
+} from "./project-index.ts";
+export type {
+  DocChunk,
+  DocChunkKind,
+  DocFileInput,
+  DocFormat,
+  DocSearchHit,
+  IndexedDocFile,
+  ProjectDocIndex,
+  ProjectDocIndexCache,
+  ResolvedRule,
+  ResolvedRules,
+  RuleAuthority,
+} from "./project-index.ts";
+
+export {
+  compareStructuralChanges,
+  createChangeContextProvider,
+  renderChangeContext,
+} from "./change-context.ts";
+export type {
+  ChangeCompareOptions,
+  ChangeContextOutcome,
+  ChangeContextProvider,
+  ChangeContextValue,
+  DependentRef,
+  DependentRelation,
+  StructuralFactsProvider,
+  StructuralFileChange,
+  SymbolRef,
+} from "./change-context.ts";
+
+
+/**
+ * CIE relation adapter for structural change context: resolved importers and
+ * test candidates from the existing CIE query workspace, labelled candidates
+ * (never coverage). Facts stay with the caller's CIE workspace — this
+ * adapter only supplies `dependentsOf`.
+ */
+export function cieDependentsProvider(
+  ws: CieQueryWorkspace,
+  options: { readonly limit?: number } = {},
+): Pick<_StructuralFactsProvider, "dependentsOf"> {
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50) || 50));
+  return {
+    dependentsOf(input): readonly _DependentRef[] {
+      const base = { targetFile: input.path, limit, ...(input.exportedName === undefined ? {} : { exportedName: input.exportedName }) };
+      const importers = queryImporters(ws, base);
+      const tests = queryTests(ws, base);
+      const out: _DependentRef[] = [];
+      for (const page of [importers.direct.items, importers.viaReexport.items]) {
+        for (const item of page) {
+          out.push({
+            file: item.file,
+            relation: item.isTest ? "test-candidate" : "importer",
+            ...(item.sourceName === null ? {} : { exportedName: item.sourceName }),
+            provenance: `cie:${item.provenance}`,
+          });
+        }
+      }
+      for (const page of [tests.direct.items, tests.viaReexport.items]) {
+        for (const item of page) {
+          out.push({
+            file: item.file,
+            relation: "test-candidate",
+            ...(item.sourceName === null ? {} : { exportedName: item.sourceName }),
+            provenance: `cie:${item.provenance}`,
+          });
+        }
+      }
+      const seen = new Set<string>();
+      return out.filter((d) => {
+        const key = `${d.file}\u0000${d.relation}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).sort((a, b) => compareString(a.file, b.file) || compareString(a.relation, b.relation));
+    },
+  };
+}
+
+/**
+ * Compose T4 additions (resolved rules, doc search hits, structural change)
+ * into one bounded prompt block for the parent wiring to splice only while
+ * `features.projectContext` is on. Deterministic section order: rules,
+ * docs search, change context. Empty input renders an honest unknown line.
+ */
+export function renderProjectAndChangeAdditions(
+  additions: {
+    readonly rules?: _ResolvedRules;
+    readonly docHits?: readonly _DocSearchHit[];
+    readonly change?: _ChangeContextValue;
+  },
+  options: { readonly maxBytes?: number } = {},
+): string {
+  const maxBytes = Math.max(512, Math.min(16384, Math.floor(options.maxBytes ?? 4096) || 4096));
+  const sections: string[] = [];
+  if (additions.rules !== undefined) sections.push(_renderResolvedRules(additions.rules, { maxBytes: Math.floor(maxBytes / 2) }));
+  if (additions.docHits !== undefined && additions.docHits.length > 0) sections.push(_renderDocSearchHits(additions.docHits, { maxBytes: Math.floor(maxBytes / 3) }));
+  if (additions.change !== undefined) sections.push(_renderChangeContext(additions.change, { maxBytes: Math.floor(maxBytes / 2) }));
+  const header = "Project/Change context additions (ADR-0019; additional context only)";
+  if (sections.length === 0) {
+    return `${header}\nProject/Change context: unknown \u2014 no rules, documentation hits, or change context were resolved.`;
+  }
+  let text = `${header}\n${sections.join("\n")}`;
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    text = `${Buffer.from(text, "utf8").subarray(0, maxBytes - 24).toString("utf8")}\n\u2026[truncated]`;
   }
   return text;
 }

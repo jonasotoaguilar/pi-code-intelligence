@@ -8,11 +8,13 @@ import { Value } from "typebox/value";
 
 import { ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
 import {
+  SEARCH_MAX_LIMIT,
   SEARCH_TOOL_NAME,
   SearchInputSchema,
   createSearchTool,
   registerSearchTool,
   structuralUnavailable,
+  validateSearchGranularity,
   type SearchToolDeps,
 } from "../../../../lib/pi/tools/search.ts";
 import {
@@ -557,15 +559,16 @@ describe("search tool routing", () => {
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
     // Exact arithmetic after the T8 trim (the result tail carries the decisive Stop line, so
-    // description/guidelines no longer repeat the full stop rule twice): description 1857 +
-    // snippet 80 + guidelines 848 + parameters 982 = 3767 <= 4300 (caps 2300/160/900/1200/4300;
-    // per-variable Bash equivalents stay in schema descriptions, description/guidelines teach
-    // task-first combinations and structural extras, with no why-it-is-better prose).
+    // description/guidelines no longer repeat the full stop rule twice) and the ADR-0017
+    // wording (per-route limit units 1-1000, filter precedence, context dual role):
+    // description 1857 + snippet 80 + guidelines 848 + parameters 1193 = 3978 <= 4300
+    // (caps 2300/160/900/1200/4300; per-variable Bash equivalents stay in schema descriptions,
+    // description/guidelines teach task-first combinations and structural extras).
     assert.equal(bytes(tool.description), 1857);
     assert.equal(bytes(snippet), 80);
     assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 848);
-    assert.equal(bytes(parameterBytes), 982);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3767);
+    assert.equal(bytes(parameterBytes), 1193);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3978);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
@@ -1304,7 +1307,9 @@ describe("search granularity options (T1 S1-S4)", () => {
   test("schema accepts bounded granularity fields and rejects out-of-range values", () => {
     assert.equal(Value.Check(SearchInputSchema, { query: "x", regex: true, ignoreCase: true, context: 5, limit: 500, offset: 3, output_mode: "count", include: ["src/**"], exclude: ["docs/**"] }), true);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 0 }), false);
-    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 501 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 501 }), true, "ADR-0017: 501 is reachable");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 1000 }), true, "ADR-0017: the path default 1000 is reachable");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 1001 }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", context: 6 }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", context: -1 }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", output_mode: "json" }), false);
@@ -1315,6 +1320,95 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.equal(Value.Check(SearchInputSchema, { query: "x", include: Array.from({ length: 9 }, (_, i) => `f${String(i)}`) }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", include: [""] }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode knob still not published");
+  });
+
+  test("ADR-0017: limit units per route, 500/501/1000 accepted, >1000 rejected, path default 1000, lower provider cap named", async () => {
+    assert.equal(SEARCH_MAX_LIMIT, 1000);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", content: "docs" }), false, "no content selector in production schema");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "no mode knob in production schema");
+    // Schema accepts/rejects identically for every route shape; the route decides the unit.
+    for (const query of ['"application/json"', "src/**/*.ts", "refreshSession", "who calls refreshSession?"]) {
+      for (const limit of [500, 501, 1000]) {
+        assert.equal(Value.Check(SearchInputSchema, { query, limit }), true, `${query} limit=${String(limit)} accepted`);
+      }
+      assert.equal(Value.Check(SearchInputSchema, { query, limit: 1001 }), false, `${query} limit=1001 rejected`);
+      assert.equal(Value.Check(SearchInputSchema, { query, limit: 0 }), false, `${query} limit=0 rejected`);
+    }
+    assert.equal(validateSearchGranularity({ limit: 500 }), undefined);
+    assert.equal(validateSearchGranularity({ limit: 1000 }), undefined);
+    assert.match(validateSearchGranularity({ limit: 1001 }) ?? "", /"limit" must be an integer between 1 and 1000/);
+    // Text route: >1000 is a named error before any provider runs; 1000 reaches the provider as maxMatches.
+    const hit = (line: number): Evidence => ({
+      id: `text:${String(line)}`, kind: "text-match",
+      provenance: { provider: "ripgrep", operation: "rg --json", revision: hashes["src/http.ts"] ?? "" },
+      confidence: "verified", freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/http.ts"] ?? "", "src/http.ts", line, line)],
+      mode: "literal", line, preview: "application/json",
+    });
+    const textual = fakeTextual(() => evidenceResult([hit(1)], ["match-limit:1 (provider cap)"]));
+    const textTool = createSearchTool(deps({ textual })) as unknown as Registered;
+    const rejected = await textTool.execute("adr17-text-reject", { query: '"application/json"', limit: 1001 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(rejected["isError"], true, textOf(rejected));
+    assert.match(textOf(rejected), /"limit" must be an integer between 1 and 1000/, textOf(rejected));
+    assert.equal(textual.searches.length, 0, "rejected text limit reaches no provider");
+    const accepted = await textTool.execute("adr17-text-accept", { query: '"application/json"', ignoreCase: true, limit: 1000 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(accepted["isError"], undefined, textOf(accepted));
+    assert.equal(textual.searches[0]?.maxMatches, 1000, "text units are matches, plumbed as maxMatches");
+    assert.match(textOf(accepted), /\[search: match-limit:1 \(provider cap\)\]/, "a lower provider cap is named, not hidden behind the caller limit");
+    // Path route: default 1000 and explicit 501/1000 all truncate by file/entry with a named footer.
+    const manyDir = join(fixture.root, "adr17-many");
+    await mkdir(manyDir, { recursive: true });
+    for (let i = 0; i < 1001; i += 1) {
+      await writeFile(join(manyDir, `f${String(i).padStart(4, "0")}.txt`), "x\n", "utf8");
+    }
+    const pathTool = createSearchTool(deps()) as unknown as Registered;
+    const defaulted = await pathTool.execute("adr17-path-default", { query: "*.txt", scope: "adr17-many", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(defaulted["isError"], undefined, textOf(defaulted));
+    assert.match(textOf(defaulted), /count: 1001/, textOf(defaulted));
+    assert.match(textOf(defaulted), /\[search: limit=1000 reached; 1 more paths omitted\]/, "path default is 1000 files/entries and its truncation is named");
+    for (const limit of [501, 1000]) {
+      const paged = await pathTool.execute(`adr17-path-${String(limit)}`, { query: "*.txt", scope: "adr17-many", limit }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(paged["isError"], undefined, textOf(paged));
+      const listed = textOf(paged).split("\n").filter((l) => l.endsWith(".txt"));
+      assert.equal(listed.length, limit, `path limit=${String(limit)} lists that many files`);
+      assert.match(textOf(paged), new RegExp(`\\[search: limit=${String(limit)} reached;`));
+    }
+    // Structural route: 501/1000 slice presentation items and keep the route/coverage.
+    const structuralTool = createSearchTool(deps()) as unknown as Registered;
+    for (const limit of [501, 1000]) {
+      const out = await structuralTool.execute(`adr17-structural-${String(limit)}`, { query: "refreshSession", limit }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], undefined, textOf(out));
+      assert.equal((out["details"] as Details).mode, "symbol");
+      assert.match(textOf(out), /src\/session\.ts:10-12/, "structural presentation item returned under a raised limit");
+    }
+  });
+
+  test("ADR-0017: filter precedence workdir > scope > include/exclude and context dual role are published and honoured", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
+    assert.match(properties["scope"]?.description ?? "", /workdir resolves workspace.*scope.*include\/exclude intersect/i, "scope description publishes the precedence chain");
+    assert.match(properties["limit"]?.description ?? "", /matches \(text.*files\/entries \(path.*presentation items \(structural/i, "limit description states per-route units");
+    assert.match(properties["context"]?.description ?? "", /text.*lines around matches.*structural.*excerpts around non-primary items.*omitted\/0 unchanged/i, "context description states both roles and the omitted/0 identity");
+    assert.equal("mode" in properties, false, "no production mode param");
+    assert.equal("content" in properties, false, "no production content param");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const ripTool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    // include intersects scope: it cannot widen a scope to docs, and it narrows within scope.
+    const widened = await ripTool.execute("adr17-prec-widen", { query: '"application/json"', scope: "src", include: ["docs/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(widened["isError"], undefined, textOf(widened));
+    assert.doesNotMatch(textOf(widened), /http\.ts:|http\.md/, "include outside scope does not widen scope");
+    assert.match(textOf(widened), /not proof of absence/i);
+    const narrowed = await ripTool.execute("adr17-prec-narrow", { query: '"application/json"', scope: "src", include: ["src/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(narrowed), /src\/http\.ts:/, "include inside scope keeps the in-scope hit");
+    const excluded = await ripTool.execute("adr17-prec-exclude", { query: '"application/json"', scope: "src", exclude: ["src/http.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(excluded), /http\.ts:/, "exclude intersects inside scope");
+    // workdir resolves first: scope is validated inside that workspace, never the call cwd.
+    await fixture.write("worktrees/wt/only.txt", "WORKDIR_MARKER only here\n");
+    const inWorkdir = await ripTool.execute("adr17-prec-workdir", { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt", scope: "only.txt", ignoreCase: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(inWorkdir["isError"], undefined, textOf(inWorkdir));
+    assert.match(textOf(inWorkdir), /only\.txt:1:.*WORKDIR_MARKER/, "scope applies inside the workdir workspace");
+    const escaped = await ripTool.execute("adr17-prec-escape", { query: '"WORKDIR_MARKER"', workdir: "worktrees/wt", scope: "../.." }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(escaped["isError"], true, "scope cannot escape the workdir workspace");
   });
 
   test("regex is opt-in: literal default matches metachars, regex:true interprets them", async () => {
@@ -1507,7 +1601,7 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(contradiction), /"context" cannot be combined with output_mode "count"/);
     const invalidLimit = await tool.execute("t3-c2", { query: "refreshSession", limit: 0 }, undefined, undefined, toolContext(fixture.root));
     assert.equal(invalidLimit["isError"], true);
-    assert.match(textOf(invalidLimit), /"limit" must be an integer between 1 and 500/);
+    assert.match(textOf(invalidLimit), /"limit" must be an integer between 1 and 1000/);
     const invalidGlob = await tool.execute("t3-c3", { query: "refreshSession", regex: true, include: ["../outside/**"] }, undefined, undefined, toolContext(fixture.root));
     assert.equal(invalidGlob["isError"], true);
     assert.match(textOf(invalidGlob), /include/);
