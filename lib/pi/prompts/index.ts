@@ -224,6 +224,16 @@ function diagnosticsOf(
   };
 }
 
+/** UTF-8 byte cap without splitting a multi-byte code point (character `.slice` can exceed the cap). */
+export function truncateToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(maxBytes, buf.length);
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString("utf8");
+}
+
 /** Bounded gather for a volatile arm: failure degrades to an honest unavailable report. */
 async function gatherVolatile(
   dep: PromptHookOptions["memory"],
@@ -233,7 +243,7 @@ async function gatherVolatile(
   if (dep === undefined) return { report: { status: "omitted", bytes: 0 } };
   try {
     const gathered = await dep.gather(input);
-    const bounded = gathered === undefined ? undefined : gathered.slice(0, maxBytes);
+    const bounded = gathered === undefined ? undefined : truncateToUtf8Bytes(gathered, maxBytes);
     if (bounded !== undefined && bounded.trim() !== "") {
       return { text: bounded, report: { status: "applied", bytes: Buffer.byteLength(bounded, "utf8") } };
     }
@@ -398,7 +408,7 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
               signal: AbortSignal.timeout(PROJECT_RULES_DEADLINE_MS),
               deadlineMs: PROJECT_RULES_DEADLINE_MS,
             });
-            const bounded = gathered === undefined ? undefined : gathered.slice(0, PROJECT_RULES_MAX_BYTES);
+            const bounded = gathered === undefined ? undefined : truncateToUtf8Bytes(gathered, PROJECT_RULES_MAX_BYTES);
             if (bounded !== undefined && bounded.trim() !== "") {
               projectText = bounded;
               projectReport = { status: "applied", bytes: Buffer.byteLength(bounded, "utf8") };

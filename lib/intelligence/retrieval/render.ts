@@ -184,10 +184,20 @@ function stopLine(result: ExploreResult): string {
   if (result.outcome === "empty") {
     return "Stop: empty — no matching evidence within scope/coverage; empty is not proof of absence.";
   }
-  if (result.coverage.completeness === "complete-within-scope") {
+  if (isCompleteResult(result)) {
     return "Stop: complete-within-scope — stop; no limits or unresolved gaps.";
   }
   return "Stop: partial — act on the named limit/unresolved above once (narrow scope or query the gap); do not claim completeness, and partial is not proof of absence.";
+}
+
+/** One completeness predicate for both Stop and footer: a complete coverage label alone never hides gaps. */
+function isCompleteResult(result: ExploreResult): boolean {
+  return (
+    result.coverage.completeness === "complete-within-scope" &&
+    result.coverage.unresolved.length === 0 &&
+    result.coverage.limits.length === 0 &&
+    !result.coverage.truncated
+  );
 }
 
 function renderWithEstimate(result: ExploreResult, estimatedTokens: number): string {
@@ -212,11 +222,7 @@ function renderWithEstimate(result: ExploreResult, estimatedTokens: number): str
     }
   }
   const budgetText = `Budget: ~${String(estimatedTokens)} model-visible tokens (estimate, bytes/4)`;
-  const complete =
-    result.coverage.completeness === "complete-within-scope" &&
-    result.coverage.unresolved.length === 0 &&
-    result.coverage.limits.length === 0 &&
-    !result.coverage.truncated;
+  const complete = isCompleteResult(result);
   if (complete) {
     // Compact complete footer: one Coverage line carries completeness, shown counts, providers
     // and the budget; there are no gaps to list, so no Unresolved/Limitations lines exist.

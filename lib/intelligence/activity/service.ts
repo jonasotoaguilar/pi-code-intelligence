@@ -236,11 +236,11 @@ function commitToItem(commit: CommitRecord, nowMs: number): ActivityItem {
     title: commit.subject,
     summary: summarize(commit.body || commit.subject),
     paths: [...commit.files],
-    timestamp: commit.authorDate,
+    timestamp: Number.isFinite(commit.timestampMs) ? new Date(commit.timestampMs).toISOString() : undefined,
     state: "committed",
     provenance: "local-history",
     linkProvenance: commit.explicitRefs.length > 0 ? "explicit" : "none",
-    freshness: freshnessFor(commit.authorDate, nowMs),
+    freshness: freshnessFor(Number.isFinite(commit.timestampMs) ? new Date(commit.timestampMs).toISOString() : undefined, nowMs),
     changedSymbols: [...commit.changedSymbols],
     explicitRefs: [...commit.explicitRefs],
     author: commit.authorName,
@@ -307,6 +307,9 @@ export function createActivityService(options: ActivityServiceOptions): Activity
 
   async function search(query: ActivitySearchQuery): Promise<ActivitySearchOutcome> {
     const limits: string[] = [];
+    if (options.cutoff !== undefined && cutoffAt === undefined) {
+      return { status: "cutoff-violation", detail: "invalid pre-task cutoff; refusing activity search", limits };
+    }
     // Validation first: refused input never touches a runner or adapter.
     const types = query.types ?? ACTIVITY_ITEM_TYPES;
     for (const type of types) {
@@ -429,7 +432,8 @@ export function createActivityService(options: ActivityServiceOptions): Activity
       const keptCommits: ActivityItem[] = [];
       const keptCommitFields: ScoredFields[] = [];
       commitItems.forEach((item, index) => {
-        if (item.timestamp !== undefined && Date.parse(item.timestamp) > cutoffAt) {
+        const at = item.timestamp === undefined ? Number.NaN : Date.parse(item.timestamp);
+        if (!Number.isFinite(at) || at > cutoffAt) {
           cutoffFiltered += 1;
         } else {
           keptCommits.push(item);
@@ -459,7 +463,10 @@ export function createActivityService(options: ActivityServiceOptions): Activity
 
       // Verification pass: a survivor violating the cutoff refuses the answer.
       const leaked =
-        commitItems.some((i) => i.timestamp !== undefined && Date.parse(i.timestamp) > cutoffAt) ||
+        commitItems.some((i) => {
+          const at = i.timestamp === undefined ? Number.NaN : Date.parse(i.timestamp);
+          return !Number.isFinite(at) || at > cutoffAt;
+        }) ||
         structuredRaw.some((raw) => violatesCutoff(raw, cutoffAt, false));
       if (leaked) {
         return {
@@ -572,6 +579,9 @@ export function createActivityService(options: ActivityServiceOptions): Activity
     getOptions: { readonly workdir?: string; readonly limit?: number; readonly signal?: AbortSignal } = {},
   ): Promise<ActivityGetOutcome> {
     const limits: string[] = [];
+    if (options.cutoff !== undefined && cutoffAt === undefined) {
+      return failure(ref, view, "cutoff-violation", "invalid pre-task cutoff; refusing activity access", limits);
+    }
     if (!ACTIVITY_VIEWS.includes(view)) {
       return failure(ref, view, "invalid", `unknown activity view: ${JSON.stringify(view)}`, limits);
     }

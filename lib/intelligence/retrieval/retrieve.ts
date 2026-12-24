@@ -179,15 +179,9 @@ export interface ExploreRetrievalDeps {
   readonly now?: () => number;
 }
 
-/** Gate seam carried on the structural provider object by the composition (`lib/pi/index.ts`). */
-interface GatedStructuralProvider {
-  readonly testIntelligence?: boolean;
-  readonly semanticIntelligence?: boolean;
-}
-
 function gateOn(deps: ExploreRetrievalDeps, key: "testIntelligence" | "semanticIntelligence"): boolean {
   if (deps[key] === true) return true;
-  return (deps.structural as GatedStructuralProvider | undefined)?.[key] === true;
+  return deps.structural?.[key] === true;
 }
 
 /**

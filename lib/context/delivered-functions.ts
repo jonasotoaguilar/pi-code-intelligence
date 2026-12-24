@@ -74,6 +74,10 @@ function fileKey(workspaceRoot: string, relativePath: string): string {
   return `${root}\n${path}`;
 }
 
+/** Session caps mirror the sibling evidence/snapshot caches so long sessions cannot grow without bound. */
+const MAX_DELIVERED_FILES = 512;
+const MAX_BLOCKS_PER_FILE = 512;
+
 export function createDeliveredFunctions(): DeliveredFunctions {
   const byFile = new Map<string, DeliveredBlock[]>();
 
@@ -88,7 +92,14 @@ export function createDeliveredFunctions(): DeliveredFunctions {
       );
       kept.push({ ...block });
       kept.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
-      byFile.set(key, kept);
+      // FIFO eviction: refresh the touched file's insertion order, then bound the file map and per-file blocks.
+      byFile.delete(key);
+      byFile.set(key, kept.length > MAX_BLOCKS_PER_FILE ? kept.slice(-MAX_BLOCKS_PER_FILE) : kept);
+      while (byFile.size > MAX_DELIVERED_FILES) {
+        const oldest = byFile.keys().next().value;
+        if (oldest === undefined) break;
+        byFile.delete(oldest);
+      }
     },
 
     lookup(workspaceRoot, relativePath) {

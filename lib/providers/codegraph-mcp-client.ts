@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { inheritedEnv } from "./exec.ts";
 
 /**
  * Minimal MCP stdio client for the official CodeGraph daemon proxy.
@@ -36,6 +37,7 @@ export type CodegraphProxySpawner = (request: CodegraphProxySpawnRequest) => Cod
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_CLOSE_GRACE_MS = 500;
 const PROTOCOL_VERSION = "2024-11-05";
+const MAX_STDOUT_BUFFER_CHARS = 1_048_576;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
@@ -50,13 +52,22 @@ class RealProxyTransport implements CodegraphProxyTransport {
   constructor(request: CodegraphProxySpawnRequest) {
     this.#child = spawn(request.binary, ["serve", "--mcp", "-p", request.root], {
       cwd: request.root,
-      env: { ...process.env, CODEGRAPH_TELEMETRY: "0" },
+      env: { ...inheritedEnv(), CODEGRAPH_TELEMETRY: "0" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let buffered = "";
     this.#child.stdout?.setEncoding("utf8");
     this.#child.stdout?.on("data", (chunk: string) => {
       buffered += chunk;
+      if (buffered.length > MAX_STDOUT_BUFFER_CHARS) {
+        buffered = "";
+        try {
+          this.#child.kill("SIGKILL");
+        } catch {
+          // Child already exited; the exit callback reports it.
+        }
+        return;
+      }
       let newline = buffered.indexOf("\n");
       while (newline >= 0) {
         const line = buffered.slice(0, newline).trim();

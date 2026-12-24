@@ -73,13 +73,30 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
         let escalation: NodeJS.Timeout | undefined;
         let child: ReturnType<typeof spawn> | undefined;
 
+        const killTree = (signal: NodeJS.Signals): void => {
+          if (child === undefined || child.exitCode !== null) return;
+          // POSIX: signal the whole process group so grandchildren (npm test → workers) stop too.
+          if (process.platform !== "win32" && child.pid !== undefined) {
+            try {
+              process.kill(-child.pid, signal);
+              return;
+            } catch {
+              // Group may already be gone or unavailable; fall back to the direct child.
+            }
+          }
+          try {
+            child.kill(signal);
+          } catch {
+            // Already exited between the check and the signal.
+          }
+        };
         const kill = (): void => {
           if (child === undefined || child.exitCode !== null) {
             return;
           }
-          child.kill("SIGTERM");
+          killTree("SIGTERM");
           escalation = setTimeout(() => {
-            child?.kill("SIGKILL");
+            killTree("SIGKILL");
           }, KILL_ESCALATION_MS);
           escalation.unref();
         };
@@ -133,6 +150,7 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
             // Closed stdin: a tool with no path argument would otherwise read it.
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
+            detached: process.platform !== "win32",
           });
         } catch (error) {
           spawnErrorCode = (error as { code?: string }).code ?? "spawn-failure";

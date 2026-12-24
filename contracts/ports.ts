@@ -426,6 +426,10 @@ export interface StructuralProvider {
    */
   fallbackProviderName?: string;
   capabilities(): ProviderCapabilities;
+  /** ADR-0020 gate seam attached by the composition; absent/false keeps the shipped path unchanged. */
+  readonly testIntelligence?: boolean;
+  /** ADR-0022 gate seam attached by the composition; absent/false keeps the shipped path unchanged. */
+  readonly semanticIntelligence?: boolean;
   /** Classifies the index state; never initializes a project on its own. */
   open(ctx: RequestContext): Promise<ProviderOpenResult>;
   search(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome>;
