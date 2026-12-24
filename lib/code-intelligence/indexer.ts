@@ -90,6 +90,20 @@ import {
   restoreMultilangSyntaxFacts,
   type MultilangSyntaxFileFacts,
 } from "./syntax-multilang.ts";
+import {
+  buildStoredCommentFactsPayload,
+  commentDeclarationsKey,
+  commentFactsKind,
+  COMMENT_FACTS_PARSER,
+  COMMENT_FACTS_PARSER_VERSION,
+  validateCommentFactsPayload,
+  restoreCommentFacts,
+  type CommentDeclarationInput,
+  type CommentFact,
+  type ExtractCommentFactsResult,
+} from "./comment-index.ts";
+
+export { COMMENT_FACTS_PARSER, COMMENT_FACTS_PARSER_VERSION } from "./comment-index.ts";
 
 /** Parser identity under which blob facts are keyed in the manifest store. */
 export const CIE_FACTS_PARSER = "cie-syntax";
@@ -111,6 +125,24 @@ export type StoredMultilangFactLookup =
 
 /** Store write outcome for persisted multilang facts. */
 export type StoredMultilangFactStoreResult =
+  | { readonly status: "stored" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | { readonly status: "unavailable"; readonly reason: string };
+
+/** Parser identity for persisted comment/documentation facts (ADR-0018 T3). */
+export const CIE_COMMENT_FACTS_PARSER = COMMENT_FACTS_PARSER;
+/** Parser version for comment facts; bump with extraction/tier semantics. */
+export const CIE_COMMENT_FACTS_PARSER_VERSION = COMMENT_FACTS_PARSER_VERSION;
+
+/** Store lookup outcome for persisted comment facts (content-addressed). */
+export type StoredCommentFactLookup =
+  | { readonly status: "found"; readonly facts: ExtractCommentFactsResult; readonly result: ExtractCommentFactsResult }
+  | { readonly status: "not-found" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | { readonly status: "unavailable"; readonly reason: string };
+
+/** Store write outcome for persisted comment facts. */
+export type StoredCommentFactStoreResult =
   | { readonly status: "stored" }
   | { readonly status: "invalid"; readonly reason: string }
   | { readonly status: "unavailable"; readonly reason: string };
@@ -536,6 +568,110 @@ export class CieIndexManager {
         parserVersion: CIE_MULTILANG_FACTS_PARSER_VERSION,
         kind: multilangFactsKind(input.grammar),
         payload: input.facts,
+      });
+      return put.status === "stored" ? { status: "stored" } : { status: "invalid", reason: put.reason };
+    } catch (error) {
+      return { status: "unavailable", reason: `store-failed:${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /**
+   * ADR-0018 T3: looks up persisted comment/documentation facts for one
+   * blob under the existing content-addressed store (content hash +
+   * `cie-comments` parser/version + kind carrying language and tier
+   * class). A hit is validated against the requested language, byte
+   * length, UTF-16 length and declarations key (associations depend on
+   * the supplied declaration ranges) and restored onto the caller's
+   * current path, so facts reuse across sessions and worktrees without
+   * re-extraction. Corrupt, wrong-language/tier or otherwise unusable
+   * payloads report `invalid` — never a fabricated fact — and callers
+   * re-extract instead.
+   */
+  getStoredCommentFacts(input: {
+    readonly contentHash: string;
+    readonly language: string;
+    readonly path: string;
+    readonly byteLength: number;
+    readonly utf16Length?: number;
+    readonly declarationsKey?: string;
+    readonly declarations?: readonly CommentDeclarationInput[];
+  }): StoredCommentFactLookup {
+    if (this.#closed) return { status: "unavailable", reason: "closed" };
+    const store = this.#ensureStore();
+    if (store === null) return { status: "unavailable", reason: this.#storeError ?? "store-unavailable" };
+    const declarationsKey = input.declarationsKey ?? (input.declarations !== undefined ? commentDeclarationsKey(input.declarations) : undefined);
+    try {
+      const got = store.getFact({
+        contentHash: input.contentHash,
+        parser: CIE_COMMENT_FACTS_PARSER,
+        parserVersion: CIE_COMMENT_FACTS_PARSER_VERSION,
+        kind: commentFactsKind(input.language),
+      });
+      if (got.status === "not-found") return { status: "not-found" };
+      if (got.status === "invalid") return { status: "invalid", reason: got.reason };
+      const restored = restoreCommentFacts(got.fact.payload, {
+        language: input.language,
+        path: input.path,
+        byteLength: input.byteLength,
+        ...(input.utf16Length !== undefined ? { utf16Length: input.utf16Length } : {}),
+        ...(declarationsKey !== undefined ? { declarationsKey } : {}),
+      });
+      if (restored === null) return { status: "invalid", reason: "unusable-payload" };
+      return { status: "found", facts: restored, result: restored };
+    } catch (error) {
+      return { status: "invalid", reason: `lookup-failed:${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /**
+   * ADR-0018 T3: persists freshly extracted comment facts for one blob.
+   * The full extraction result (facts with associations, limits,
+   * truncation) is stored honestly — parser failures and truncated
+   * results persist AS failures, never as clean facts — after the same
+   * validation a later restore applies. Bounded payload limits surface
+   * as `invalid` (e.g. `payload-too-large`); the caller keeps using its
+   * in-memory facts and names the gap.
+   */
+  storeCommentFacts(input: {
+    readonly contentHash: string;
+    readonly language: string;
+    readonly path?: string;
+    readonly byteLength: number;
+    readonly utf16Length?: number;
+    readonly declarationsKey?: string;
+    readonly declarations?: readonly CommentDeclarationInput[];
+    readonly result?: ExtractCommentFactsResult;
+    readonly facts?: ExtractCommentFactsResult | readonly CommentFact[];
+  }): StoredCommentFactStoreResult {
+    if (this.#closed) return { status: "unavailable", reason: "closed" };
+    const store = this.#ensureStore();
+    if (store === null) return { status: "unavailable", reason: this.#storeError ?? "store-unavailable" };
+    let rawResult: ExtractCommentFactsResult | undefined = input.result;
+    if (rawResult === undefined && input.facts !== undefined) {
+      rawResult = Array.isArray(input.facts)
+        ? { facts: input.facts as readonly CommentFact[], limits: [], truncated: (input.facts as readonly CommentFact[]).some((f) => f.truncated) }
+        : (input.facts as ExtractCommentFactsResult);
+    }
+    if (rawResult === undefined) return { status: "invalid", reason: "not-persistable" };
+    const declarationsKey = input.declarationsKey ?? (input.declarations !== undefined ? commentDeclarationsKey(input.declarations) : "");
+    const utf16Length = input.utf16Length ?? Math.max(0, ...rawResult.facts.map((f) => f.range.endUtf16), ...rawResult.facts.flatMap((f) => f.associatedRange !== null ? [f.associatedRange.endUtf16] : []));
+    const payload = buildStoredCommentFactsPayload({
+      language: input.language,
+      byteLength: input.byteLength,
+      utf16Length,
+      declarationsKey,
+      result: rawResult,
+    });
+    if (validateCommentFactsPayload(payload, { language: input.language, byteLength: input.byteLength, utf16Length, declarationsKey }) === null) {
+      return { status: "invalid", reason: "not-persistable" };
+    }
+    try {
+      const put = store.putFact({
+        contentHash: input.contentHash,
+        parser: CIE_COMMENT_FACTS_PARSER,
+        parserVersion: CIE_COMMENT_FACTS_PARSER_VERSION,
+        kind: commentFactsKind(input.language),
+        payload,
       });
       return put.status === "stored" ? { status: "stored" } : { status: "invalid", reason: put.reason };
     } catch (error) {
