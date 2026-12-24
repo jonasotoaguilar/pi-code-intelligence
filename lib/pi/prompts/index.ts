@@ -70,6 +70,8 @@ export const HANDOFF_MAX_BYTES = 4096;
 
 /** Input handed to the slice-2 project-rules gather (bounded, fail-soft). */
 export interface ProjectRulesGatherInput {
+  /** The user prompt that started this run, when the event carries one; absent for custom-message runs. */
+  readonly taskText?: string;
   readonly cwd: string;
   readonly role: string;
   readonly modelProfile: string;
@@ -386,6 +388,7 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
           try {
             const ids = sessionIdsOf(ctx);
             const gathered = await options.projectContext.gather({
+              ...(userTaskText(event) === undefined ? {} : { taskText: userTaskText(event) }),
               cwd: cwdOf(ctx) ?? "",
               role: role.role,
               modelProfile: profile.profile,

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -19,17 +20,31 @@ import {
 } from "../intelligence/context/engine.ts";
 import { createProjectContextProvider } from "../intelligence/context/project.ts";
 import {
+  buildProjectDocIndex,
   changedSymbolDiff,
+  compareStructuralChanges,
   createProjectContextCache,
+  createProjectDocIndexCache,
   detectedCommand,
   discoverEcosystems,
   discoverNestedManifestPaths,
+  discoverProjectDocFiles,
   gitFingerprint,
   gitFingerprintDetailed,
   renderEcosystemAndChangedFiles,
+  renderProjectAndChangeAdditions,
   renderStablePrefixRules,
+  resolveProjectRulesFromDocs,
+  searchProjectDocIndex,
   withProjectContextCache,
 } from "../intelligence/context/project-wiring.ts";
+import type { ChangedFile } from "../intelligence/context/project.ts";
+import {
+  createActivityService,
+  type ActivityCutoff,
+  type ActivityService,
+  type StructuredActivityProvider,
+} from "../intelligence/activity/index.ts";
 import {
   createCapturedDiagnosticsStore,
   produceFromConfiguredCommand,
@@ -110,6 +125,7 @@ import { registerRecallTool } from "./tools/recall.ts";
 import { createRewriteTool } from "./tools/rewrite-tool.ts";
 import { REWRITE_TOOL_NAME } from "./tools/rewrite.ts";
 import { registerTestEvidenceTool } from "./tools/test-evidence.ts";
+import { registerActivityTools } from "./tools/activity.ts";
 import {
   createTelemetryRecorder,
   type TelemetryRecorder,
@@ -176,6 +192,19 @@ export interface RegisterOptions {
    * it is only ever called with explicit argv (no shell) through the ports.
    */
   commandRunner?: CommandRunner;
+  /**
+   * Repository-activity structured seam (ADR-0019), injected by the host only. Absent means
+   * local commits only and structured kinds answer `unavailable`; the shipped default never
+   * constructs a `gh`/network adapter on its own. Consulted only while
+   * `features.repositoryActivity` is on.
+   */
+  activityStructuredProvider?: StructuredActivityProvider;
+  /**
+   * Repository-activity pre-task cutoff (ADR-0019), injected by the host only. Absent means
+   * no temporal restriction; anything created/updated after it is filtered/refused by the
+   * service. Consulted only while `features.repositoryActivity` is on.
+   */
+  activityCutoff?: ActivityCutoff;
 }
 
 interface SessionState {
@@ -219,6 +248,12 @@ interface SessionState {
   cieIndexManager?: CieIndexManager;
   /** Slice 3 captured static/test evidence for the widened claim gate; created lazily, gate-on only. */
   capturedDiagnostics?: CapturedDiagnosticsStore;
+  /**
+   * Repository-activity service for this session (`features.repositoryActivity` only),
+   * created lazily on first gate-on registration and dropped with the state at release
+   * (its commit-index cache lives in its closure; nothing opens at construction).
+   */
+  activityService?: ActivityService;
   /** Slice 7 newest handoff verification decision of this session, for doctor. */
   handoff?: DoctorHandoffState;
 }
@@ -227,6 +262,36 @@ interface SessionState {
 function capturedStoreFor(state: SessionState): CapturedDiagnosticsStore {
   state.capturedDiagnostics ??= createCapturedDiagnosticsStore();
   return state.capturedDiagnostics;
+}
+
+/**
+ * Repository-activity scope guard (fail-closed): a workdir is allowed only when the session
+ * is live, has a cwd, and the target resolves inside that session cwd. Lexical containment
+ * is checked first; when both paths exist, real-path containment is checked too, so a
+ * symlink inside the workspace cannot smuggle git outside the authorized root. A target
+ * that does not exist yet cannot be real-path checked — lexical containment already passed
+ * and git answers honestly unavailable for it. Relative workdirs resolve against the
+ * session cwd, never `process.cwd()`.
+ */
+function activityWorkdirAllowed(state: SessionState, workdir: string): boolean {
+  if (state.released === true || state.cwd === "") return false;
+  const root = resolve(state.cwd);
+  const target = isAbsolute(workdir) ? resolve(workdir) : resolve(root, workdir);
+  const rel = relative(root, target);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return false;
+  }
+  try {
+    const realTarget = realpathSync(target);
+    const relReal = relative(realRoot, realTarget);
+    return !(relReal === ".." || relReal.startsWith(`..${sep}`) || isAbsolute(relReal));
+  } catch {
+    return true;
+  }
 }
 
 /** The session the handlers and the registered tool read; one box per registration. */
@@ -453,6 +518,9 @@ export function structuralProviders(
   // evidence is delegated byte-identical; contradicted evidence is downgraded honestly.
   return withContextEngineStructuralProvider(
     createCodeIntelligenceProvider({
+      // ADR-0018: the fielded lexical/comment prototype rides the same gate-off byte
+      // parity as the provider default; only an explicit `true` reaches explanatory queries.
+      fieldedLexical: state.config.features.fieldedLexical === true,
       indexManager: cieIndexManagerFor(state),
       // The composition seam's providers are normally discarded per call without `close()`,
       // so the session release below is the authoritative cleanup. An explicit provider
@@ -794,8 +862,29 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // Slice 2: in-memory fingerprint-keyed project-context cache for this registration;
   // cleared at session boundaries below. No storage is added.
   const projectContextCache = createProjectContextCache();
+  // T4: bounded in-memory project-doc index cache for this registration, keyed by
+  // (workspace root, git fingerprint); cleared with the project-context cache above.
+  const projectDocIndexCache = createProjectDocIndexCache();
   /** Runner for gated production paths: host-injected when supplied, else the shipped bounded runner. */
   const runnerFor = (): CommandRunner => options.commandRunner ?? createCommandRunner();
+  /**
+   * This session's repository-activity service, created lazily on first gate-on use.
+   * Construction runs no git and opens no store (the commit index builds on first
+   * search/get); the runner is the same gated-production runner, the default workdir
+   * is the session cwd, and the scope guard fails closed outside it. Structured/cutoff
+   * seams exist only when the host injected them — never auto-`gh`, never network.
+   * Changed symbols stay omitted: no CIE facts are built for an activity call.
+   */
+  const activityServiceFor = (state: SessionState): ActivityService => {
+    state.activityService ??= createActivityService({
+      runner: runnerFor(),
+      defaultWorkdir: state.cwd,
+      isWorkdirAllowed: (workdir) => activityWorkdirAllowed(state, workdir),
+      ...(options.activityStructuredProvider === undefined ? {} : { structured: options.activityStructuredProvider }),
+      ...(options.activityCutoff === undefined ? {} : { cutoff: options.activityCutoff }),
+    });
+    return state.activityService;
+  };
   // T2: the bounded verification nudge's episode state. Pure data until the augmentation
   // arm enables its handlers at session start; resetting it registers nothing.
   const verificationNudge = createVerificationNudgeState();
@@ -1155,12 +1244,101 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   });
 
   /**
-   * The prefetch arm's one gather (E03): the session's workspace, the textual provider, and a
-   * request context built from what the hook resolved. Nothing here writes, creates an index or
-   * reaches the structural provider, so the arm can never spend `explore`'s automatic write. A
-   * workspace that cannot be resolved is a reported failure, not an empty result: the operator has
-   * to be able to tell "nothing to prefetch" from "prefetch failed".
+   * T4 prompt delivery (ADR-0019 P3/P4), called only while `features.projectContext` is on
+   * (the gather itself never runs gate-off, so shipped prompt bytes are untouched there):
+   * one bounded workspace doc discovery feeds the fingerprint-cached in-memory doc index
+   * (lexical search over the user task text when the prompt event carries one — no query is
+   * ever fabricated), the deterministic nearest-scope-first rules hierarchy (paths only;
+   * full rule text already rides the stable prefix above, so excerpts are delivered only
+   * for resolver paths the stable prefix did not already render), and the structural
+   * change view over the git changed files this turn already fetched — honest textual
+   * fallback, because no CIE facts are built per prompt turn. Rendered through
+   * `renderProjectAndChangeAdditions` under a named byte cap.
    */
+  async function gatherProjectChangeAdditions(input: {
+    readonly ctx: RequestContext;
+    readonly fingerprint?: string;
+    readonly changedFiles: readonly ChangedFile[];
+    readonly stableRulePaths: ReadonlySet<string>;
+    readonly taskText?: string;
+  }): Promise<string> {
+    const change = compareStructuralChanges(input.changedFiles, { maxFiles: 20 });
+    const discovered = await discoverProjectDocFiles(input.ctx, {
+      includeDotfiles: true,
+      maxFiles: 64,
+      maxScanEntries: 1000,
+      // Same nesting depth the rules provider enforces (max-nested-rule-depth:4):
+      // T4 discovery must never deliver a rule the stable prefix deliberately excludes.
+      maxDepth: 4,
+    });
+    if (
+      discovered.status === "denied" ||
+      discovered.status === "invalid" ||
+      discovered.status === "cancelled" ||
+      discovered.status === "timeout" ||
+      discovered.status === "command-failure" ||
+      discovered.status === "not-a-git-repo"
+    ) {
+      return `Project docs/rules: unavailable (${discovered.status}).\n${renderProjectAndChangeAdditions({ change }, { maxBytes: 1024 })}`;
+    }
+    const files = discovered.value.files;
+    const rootKey = input.ctx.workspace.root;
+    let index =
+      input.fingerprint === undefined ? undefined : projectDocIndexCache.get(rootKey, input.fingerprint);
+    if (index === undefined) {
+      index = buildProjectDocIndex(files, {
+        maxFiles: 64,
+        ...(input.fingerprint === undefined ? {} : { fingerprint: input.fingerprint }),
+      });
+      if (input.fingerprint !== undefined) projectDocIndexCache.set(rootKey, input.fingerprint, index);
+    }
+    const resolved = resolveProjectRulesFromDocs(files, { maxRules: 12 });
+    const taskText = input.taskText?.trim();
+    // Hits on explicit instruction files are dropped: their full text already rides the
+    // stable prefix, so a search excerpt of the same file would only duplicate it.
+    const resolvedRulePaths = new Set(resolved.rules.map((r) => r.path));
+    const docHits = (
+      taskText === undefined || taskText === "" ? [] : searchProjectDocIndex(index, taskText, { limit: 5 })
+    ).filter((hit) => !resolvedRulePaths.has(hit.path));
+    const body = renderProjectAndChangeAdditions(
+      { ...(docHits.length > 0 ? { docHits } : {}), change },
+      { maxBytes: 1536 },
+    );
+    const hierarchy =
+      resolved.rules.length === 0
+        ? "Resolved project rules: unknown \u2014 no explicit project instruction files resolved for this scope."
+        : `Resolved project rules (nearest-scope-first precedence; full rule text in the stable prefix above; does not override host/system instructions): ${resolved.rules
+            .slice(0, 6)
+            .map((r) => `${r.path} [${r.authority}; scope:${r.scopeDir === "" ? "." : r.scopeDir}]`)
+            .join("; ")}${resolved.rules.length > 6 ? `; +${resolved.rules.length - 6} more (limit max-rules:12)` : ""}`;
+    // Resolver paths the stable prefix did not render (e.g. dotfile instruction files)
+    // still deliver their first excerpt, bounded — never a second copy of rendered text.
+    const novelLines: string[] = [];
+    const novelPaths = new Set<string>();
+    for (const rule of resolved.rules) {
+      if (input.stableRulePaths.has(rule.path) || novelPaths.has(rule.path)) continue;
+      novelPaths.add(rule.path);
+      novelLines.push(`Resolved rule not in stable prefix: ${rule.path}\n${rule.excerpt.slice(0, 300)}`);
+      if (novelLines.length >= 2) break;
+    }
+    const limits = [
+      ...new Set([
+        ...(discovered.status === "partial" || discovered.status === "truncated" ? discovered.limits : []),
+        ...index.limits,
+      ]),
+    ].slice(0, 4);
+    const limitsLine = limits.length > 0 ? `\nProject docs discovery limits: ${limits.join("; ")}` : "";
+    const noQueryLine =
+      taskText === undefined || taskText === ""
+        ? "\nProject docs search: skipped \u2014 no user task text was available this turn (no query was fabricated)."
+        : "";
+    let text = `${body}\n${hierarchy}${novelLines.length > 0 ? `\n${novelLines.join("\n")}` : ""}${limitsLine}${noQueryLine}`;
+    if (Buffer.byteLength(text, "utf8") > 2048) {
+      text = `${Buffer.from(text, "utf8").subarray(0, 2024).toString("utf8")}\n\u2026[truncated]`;
+    }
+    return text;
+  }
+
   /**
    * Slice 2 prompt delivery: bounded stable-prefix project rules for this turn, gathered
    * through the existing project provider (injected runner) behind the fingerprint cache.
@@ -1168,6 +1346,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    * unavailable line (or `undefined` when the workspace cannot be resolved).
    */
   async function gatherProjectRulesForPrompt(input: {
+    readonly taskText?: string;
     readonly cwd: string;
     readonly role: string;
     readonly modelProfile: string;
@@ -1289,6 +1468,21 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               extra += `\n${renderStaticEvidenceLines(produced).join("\n")}`;
             }
           }
+          // T4: bounded doc-index/rules/change additions over the changed files this
+          // turn already fetched; its own failure degrades to one honest line and
+          // never costs the ecosystem/rules text above.
+          try {
+            const additions = await gatherProjectChangeAdditions({
+              ctx,
+              ...(fingerprint === undefined ? {} : { fingerprint }),
+              changedFiles,
+              stableRulePaths: new Set(outcome.value.items.map((d) => d.relativePath)),
+              ...(input.taskText === undefined ? {} : { taskText: input.taskText }),
+            });
+            extra += `\n${additions}`;
+          } catch {
+            extra += "\nProject/Change context additions (ADR-0019; additional context only)\nProject/Change context: unavailable (documentation/rule/change discovery could not complete this turn).";
+          }
         } catch {
           extra = "Project ecosystem: unavailable (discovery/diff could not complete this turn).";
         }
@@ -1408,6 +1602,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     }
   }
 
+  /**
+   * The prefetch arm's one gather (E03): the session's workspace, the textual provider, and a
+   * request context built from what the hook resolved. Nothing here writes, creates an index or
+   * reaches the structural provider, so the arm can never spend `explore`'s automatic write. A
+   * workspace that cannot be resolved is a reported failure, not an empty result: the operator has
+   * to be able to tell "nothing to prefetch" from "prefetch failed".
+   */
   async function gatherTaskPrefetch(request: PrefetchTaskRequest): Promise<PrefetchGatherResult> {
     const textual = textualProviders(box.state.config);
     try {
@@ -1548,6 +1749,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   let exploreToolRegistered = false;
   let searchToolRegistered = false;
   let testEvidenceToolRegistered = false;
+  let activityToolRegistered = false;
   let rewriteToolRegistered = false;
   let autoTestHookRegistered = false;
   let autoTestGuidanceRegistered = false;
@@ -1682,6 +1884,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
       projectContextCache.clear();
+      projectDocIndexCache.clear();
       rewriteTool.clearPendingPlan();
       await releaseSession(box);
       // A new session starts from no cached evidence, exactly as a fresh cache would.
@@ -1766,6 +1969,20 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }
+      if (box.state.config.features.repositoryActivity === true && !activityToolRegistered) {
+        // ADR-0019 (T5): experimental activity tools register only while the gate is on,
+        // at session start like every other tool here, and never unregister (the host has
+        // no unregister); the service accessor below re-reads the gate live, so a reload
+        // that turns it off leaves the registered tools answering `unavailable` with no
+        // service construction and no runner call. Gate off: this block never runs.
+        activityToolRegistered = registerActivityTools(pi, {
+          enabled: box.state.config.features.repositoryActivity === true,
+          service: () =>
+            box.state.config.features.repositoryActivity === true && box.state.released !== true
+              ? activityServiceFor(box.state)
+              : undefined,
+        }).registered;
+      }
       if (
         box.state.config.features.rewrite === true &&
         readActiveTools(pi).status === "known" &&
@@ -1846,6 +2063,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
       projectContextCache.clear();
+      projectDocIndexCache.clear();
       rewriteTool.clearPendingPlan();
       retryNudge.reset();
       await releaseSession(box);

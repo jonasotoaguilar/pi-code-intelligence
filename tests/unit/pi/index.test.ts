@@ -14,6 +14,9 @@ import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
 import type { CieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
 import type { CommandResult, CommandRunner } from "../../../contracts/ports.ts";
 import { createHandoffBundle } from "../../../lib/intelligence/context/handoff.ts";
+import { createCodeIntelligenceProvider } from "../../../lib/providers/code-intelligence.ts";
+import type { StructuredActivityProvider } from "../../../lib/intelligence/activity/index.ts";
+import { createSampleGitRunner } from "../intelligence/activity/support.ts";
 import { gitFingerprintDetailed } from "../../../lib/intelligence/context/project-wiring.ts";
 import { sha256Hex } from "../../../lib/storage/hash.ts";
 import { workspaceIdFor } from "../../../lib/workspace/identity.ts";
@@ -744,6 +747,63 @@ describe("extension wiring", () => {
     const indexSource = await readFile(new URL("../../../lib/pi/index.ts", import.meta.url), "utf8");
     assert.doesNotMatch(indexSource, /codegraph/i, "lib/pi/index.ts must not reference the dormant provider");
     assert.doesNotMatch(indexSource, /keeper/i, "lib/pi/index.ts must not wire a keeper");
+  });
+
+  test("fieldedLexical gate: composition passes the flag to the CIE provider (off byte-identical to absent, on routes explanatory prose to inferred candidates)", async () => {
+    const tree = await mkdtemp(join(tmpdir(), "pi-ci-fielded-"));
+    roots.push(tree);
+    const storeDir = await mkdtemp(join(tmpdir(), "pi-ci-fielded-store-"));
+    roots.push(storeDir);
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = join(storeDir, "cie-index.db");
+    try {
+      await mkdir(join(tree, "src"), { recursive: true });
+      await writeFile(join(tree, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(
+        join(tree, "src", "auth.ts"),
+        [
+          "/**",
+          " * Validates session tokens before refresh and checks expiry.",
+          " */",
+          "export function validateSessionToken(token: string): boolean {",
+          "  return token.length > 0;",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const stateFor = (fieldedLexical: boolean) =>
+        ({
+          config: resolveConfig({ projectTrusted: true, session: { features: { fieldedLexical } } }).config,
+        }) as unknown as Parameters<typeof structuralProviders>[0];
+      const ctx = contextFor(tree);
+      const off = structuralProviders(stateFor(false));
+      assert.ok(off);
+      const on = structuralProviders(stateFor(true));
+      assert.ok(on);
+      const direct = createCodeIntelligenceProvider();
+      try {
+        // Gate off in composition is byte-identical to the provider with no option at all.
+        const composedOff = await off.search(ctx, { term: "validateSessionToken" });
+        const absent = await direct.search(ctx, { term: "validateSessionToken" });
+        assert.equal(JSON.stringify(composedOff), JSON.stringify(absent));
+        assert.equal(JSON.stringify(await off.search(ctx, { term: "session token expiry before refresh" })), JSON.stringify(await direct.search(ctx, { term: "session token expiry before refresh" })));
+        // Gate on: code-shaped answers unchanged, explanatory prose reaches inferred fielded candidates.
+        assert.equal(JSON.stringify(await on.search(ctx, { term: "validateSessionToken" })), JSON.stringify(absent));
+        const prose = await on.search(ctx, { term: "validates session tokens before refresh expiry" });
+        assert.ok("value" in prose, JSON.stringify(prose).slice(0, 400));
+        const hit = prose.value.items.find((i) => "name" in i && i.name === "validateSessionToken");
+        assert.ok(hit, `expected inferred validateSessionToken hit, got ${JSON.stringify(prose.value.items).slice(0, 600)}`);
+        assert.equal(hit.confidence, "inferred");
+      } finally {
+        await off.close();
+        await on.close();
+        await direct.close();
+      }
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
   });
 
   test("search with providers.structural=cie answers from the CIE provider without creating a .codegraph index", async () => {
@@ -2870,6 +2930,148 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     });
     const rejected = await emitPrompt(host, ctx);
     assert.ok(!/Handoff/.test(rejected) && !rejected.includes("oldGo"), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+
+  test("projectContext T4: doc-search hits, resolved-rules hierarchy and textual change context join the bounded prompt", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "AGENTS.md"), "root rule for implement the task\n", "utf8");
+    await mkdir(join(cwd, "docs"), { recursive: true });
+    await writeFile(join(cwd, "docs", "guide.md"), "# Refresh tokens\n\nimplement the task: rotate refresh tokens before expiry so resumed sessions stay valid.\n", "utf8");
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "src", "app.py"), "print(1)\n", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /Project\/Change context additions/, text);
+    assert.match(text, /Project docs search/, text);
+    assert.match(text, /docs\/guide\.md/, text);
+    assert.match(text, /Change context/, text);
+    assert.match(text, /src\/app\.py/, text);
+    assert.match(text, /Resolved project rules[^\n]*AGENTS\.md/, text);
+    assert.equal(text.split("root rule for implement the task").length - 1, 1, `rule text must not be duplicated by the additions: ${text}`);
+    assert.ok(text.length <= 8192, `prompt block stays within the project-rules cap: ${text.length}`);
+    assert.equal(await emitPrompt(host, ctx), text, "second turn over the same fingerprint is deterministic");
+  });
+
+  test("projectContext off: prompts-on text carries no T4 additions, no discovered rules and no git calls", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { prompts: { enabled: true } });
+    await writeFile(join(cwd, "AGENTS.md"), "root rule for implement the task\n", "utf8");
+    await mkdir(join(cwd, "docs"), { recursive: true });
+    await writeFile(join(cwd, "docs", "guide.md"), "# Refresh tokens\n\nimplement the task: rotate refresh tokens before expiry.\n", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.doesNotMatch(text, /Project\/Change context additions|Project docs search/, text);
+    assert.doesNotMatch(text, /root rule for implement the task/, text);
+    assert.equal(runner.calls.filter((c) => c.command === "git").length, 0, JSON.stringify(runner.calls));
+  });
+});
+
+describe("repositoryActivity production wiring", () => {
+  async function startSession(host: Harness["host"], ctx: Record<string, unknown>): Promise<void> {
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+  }
+  function activityTools(host: Harness["host"]) {
+    return tools(host).filter((t) => t.name === "activity_search" || t.name === "activity_get");
+  }
+
+  test("gate off: no activity tools register and no runner/git call happens at session start or on the prompt path", async () => {
+    const fake = createSampleGitRunner({});
+    const { agentDir, host, ctx } = await harness(false, { commandRunner: fake.runner });
+    await configure(agentDir, {});
+    await startSession(host, ctx);
+    assert.deepEqual(activityTools(host), []);
+    assert.equal(fake.calls.length, 0, JSON.stringify(fake.calls));
+  });
+
+  test("gate on: both tools register and execute through the injected runner; a workdir outside the session root is denied without a runner call", async () => {
+    const fake = createSampleGitRunner({});
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fake.runner });
+    await configure(agentDir, { features: { repositoryActivity: true } });
+    await startSession(host, ctx);
+    assert.deepEqual(activityTools(host).map((t) => t.name), ["activity_search", "activity_get"]);
+    assert.equal(fake.calls.length, 0, "registration constructs no index and runs no git");
+    const search = activityTools(host)[0];
+    assert.ok(search);
+    const outcome = await search.execute("call-1", { query: "refresh token", types: ["commit"], limit: 2 }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], undefined, resultText(outcome).slice(0, 400));
+    assert.match(resultText(outcome), /commit:/);
+    assert.ok(fake.calls.length > 0 && fake.calls.every((c) => c.command === "git"), JSON.stringify(fake.calls));
+    const callsAfterSearch = fake.calls.length;
+    const denied = await search.execute(
+      "call-2",
+      { query: "refresh token", workdir: join(cwd, "..", "outside-activity") },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(denied["isError"], true);
+    assert.match(resultText(denied), /denied|outside the authorized scope/);
+    assert.equal(fake.calls.length, callsAfterSearch, "a denied workdir never reaches the runner");
+    // A reload that turns the gate off leaves the registered tools honest-unavailable, with no new runner calls.
+    await configure(agentDir, {});
+    await startSession(host, ctx);
+    const afterOff = fake.calls.length;
+    const unavailable = await search.execute("call-3", { query: "refresh token" }, undefined, undefined, ctx);
+    assert.equal(unavailable["isError"], true);
+    assert.match(resultText(unavailable), /unavailable/);
+    assert.equal(fake.calls.length, afterOff);
+  });
+
+  test("host-injected structured provider and cutoff seams flow into the registered tools", async () => {
+    const fake = createSampleGitRunner({});
+    const structured: StructuredActivityProvider = {
+      async search() {
+        return {
+          status: "ok" as const,
+          items: [
+            {
+              id: "42",
+              type: "issue" as const,
+              title: "Refresh token rotation follow-up",
+              body: "Rotate refresh tokens on use.",
+              state: "open" as const,
+              createdAt: "2024-06-01T00:00:00.000Z",
+              updatedAt: "2024-06-02T00:00:00.000Z",
+              labels: [],
+              paths: [],
+            },
+          ],
+        };
+      },
+      async get() {
+        return {
+          status: "ok" as const,
+          item: {
+            id: "42",
+            type: "issue" as const,
+            title: "Refresh token rotation follow-up",
+            body: "Rotate refresh tokens on use.",
+            state: "open" as const,
+            createdAt: "2024-06-01T00:00:00.000Z",
+            updatedAt: "2024-06-02T00:00:00.000Z",
+            labels: [],
+            paths: [],
+          },
+        };
+      },
+    };
+    const { agentDir, host, ctx } = await harness(false, {
+      commandRunner: fake.runner,
+      activityStructuredProvider: structured,
+      activityCutoff: { before: "2025-01-01T00:00:00.000Z" },
+    });
+    await configure(agentDir, { features: { repositoryActivity: true } });
+    await startSession(host, ctx);
+    const search = activityTools(host).find((t) => t.name === "activity_search");
+    assert.ok(search);
+    const outcome = await search.execute("call-1", { query: "refresh token" }, undefined, undefined, ctx);
+    const text = resultText(outcome);
+    assert.match(text, /issue:42/, text);
+    assert.match(text, /host-adapter/, text);
+    assert.match(text, /pre-task-cutoff-filtered/, text);
   });
 });
 

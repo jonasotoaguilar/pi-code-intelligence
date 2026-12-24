@@ -196,6 +196,27 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "Context Engine evolution slice 7: `lib/pi/index.ts` reads it at prompt-hook registration and per turn; with it on, a host-supplied handoff bundle keyed by worktree identity + revision (HEAD + dirty fingerprint) is re-verified (identity, revision, per-span content hashes) before delivery, mismatch re-retrieves/rejects, and language/tier labels are preserved, never upgraded. It ships off because the host owns bundle routing, and with it off no bundle is consumed and the prompt is byte-identical",
     readers: [{ path: "lib/pi/index.ts", symbol: "features.handoffContext" }],
   },
+  "features.contextReuse": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Context Reuse & Sufficiency (ADR-0016): `lib/pi/index.ts` wires the session evidence registry, conservative hash-verified cross-tool reuse and deterministic sufficiency guidance/feedback; off keeps shipped reuse, prompts and result text byte-identical until measured",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.contextReuse" }],
+  },
+  "features.fieldedLexical": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Fielded lexical/comment prototype (ADR-0018): `lib/pi/index.ts` passes the gate to retrieval; in-memory fielded index over names/signatures/paths/comments/docs/code for explanatory queries, no schema bump or model calls; off keeps structural/textual retrieval byte-identical",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.fieldedLexical" }],
+  },
+  "features.repositoryActivity": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Repository Activity (ADR-0019): `lib/pi/index.ts` gates the local commit index, optional structured issue/PR adapter and experimental activity_search/activity_get tools; off performs no activity work, registers no tools and makes no external calls until measured",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.repositoryActivity" }],
+  },
   "features.rewrite": {
     value: true,
     status: "alive",
@@ -407,12 +428,15 @@ describe("shipped defaults (B04 audit)", () => {
       .filter(([, entry]) => entry.status === "alive")
       .map(([path]) => path);
     assert.deepEqual(alive.sort(), [
+      "features.contextReuse",
+      "features.fieldedLexical",
       "features.handoffContext",
       "features.incrementalResults",
       "features.memoryContext",
       "features.outputShaping",
       "features.plannerBudgets",
       "features.projectContext",
+      "features.repositoryActivity",
       "features.rewrite",
       "features.search",
       "features.staticAnalysis",

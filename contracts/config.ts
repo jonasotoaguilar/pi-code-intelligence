@@ -89,6 +89,25 @@ const features = Type.Object(
      * tier labels are preserved, never upgraded. Default off: no bundle is consumed. Tighten-only.
      */
     handoffContext: Type.Boolean(),
+    /**
+     * Context reuse & sufficiency front (ADR-0016, default off): session evidence registry,
+     * conservative hash-verified cross-tool whole-block reuse, constant sufficiency guidance and
+     * deterministic sufficiency feedback. Off: shipped reuse/prompt/result behavior is byte-identical.
+     * Tighten-only in project layers.
+     */
+    contextReuse: Type.Boolean(),
+    /**
+     * Fielded lexical/comment index prototype (ADR-0018, default off): in-memory fielded index
+     * over names, signatures, paths, documentation/comments and code for explanatory queries.
+     * No schema bump, model calls or new store. Tighten-only in project layers.
+     */
+    fieldedLexical: Type.Boolean(),
+    /**
+     * Repository activity (ADR-0019, default off): local commit index and optional structured
+     * issue/PR adapter through the injected runner, plus experimental activity_search/activity_get.
+     * Off: no activity index, no tools, no external calls. Tighten-only in project layers.
+     */
+    repositoryActivity: Type.Boolean(),
   },
   strict,
 );
@@ -212,6 +231,9 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     staticAnalysis: false,
     memoryContext: false,
     handoffContext: false,
+    contextReuse: false,
+    fieldedLexical: false,
+    repositoryActivity: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -266,6 +288,9 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.staticAnalysis",
   "features.memoryContext",
   "features.handoffContext",
+  "features.contextReuse",
+  "features.fieldedLexical",
+  "features.repositoryActivity",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
