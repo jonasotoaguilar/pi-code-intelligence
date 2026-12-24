@@ -16,7 +16,7 @@ describe("DEFAULT_CONFIG", () => {
     assert.deepEqual(DEFAULT_CONFIG, {
       schemaVersion: 1,
       integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
-      providers: { structural: "codegraph", textual: "ripgrep" },
+      providers: { structural: "cie", textual: "ripgrep" },
       features: {
         augmentation: false,
         prefetch: false,
@@ -29,6 +29,11 @@ describe("DEFAULT_CONFIG", () => {
         knowledgeRetrieval: false,
         autoTest: false,
         rewrite: true,
+        plannerBudgets: false,
+        projectContext: false,
+        staticAnalysis: false,
+        memoryContext: false,
+        handoffContext: false,
       },
       output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
       // What an omitted `content` argument already resolved to before the key existed.
@@ -69,6 +74,54 @@ describe("DEFAULT_CONFIG", () => {
     const disabled = resolve({ projectTrusted: true, global: { features: { rewrite: false } } });
     assert.equal(disabled.config.features.rewrite, false);
     assert.equal(disabled.sources["features.rewrite"], "global");
+  });
+
+  it("keeps the planner budgets flag off until it is turned on explicitly", () => {
+    assert.equal(DEFAULT_CONFIG.features.plannerBudgets, false);
+    const resolved = resolve();
+    assert.equal(resolved.config.features.plannerBudgets, false);
+    assert.equal(resolved.sources["features.plannerBudgets"], "default");
+    const enabled = resolve({ projectTrusted: true, session: { features: { plannerBudgets: true } } });
+    assert.equal(enabled.config.features.plannerBudgets, true);
+    assert.equal(enabled.sources["features.plannerBudgets"], "session");
+    assert.deepEqual(enabled.diagnostics, []);
+    assert.deepEqual(restartRequired(resolved.config, enabled.config), []);
+  });
+
+  it("keeps the slice 2/3/6/7 context gates off until turned on explicitly, tighten-only in project layers", () => {
+    for (const key of ["projectContext", "staticAnalysis", "memoryContext", "handoffContext"] as const) {
+      assert.equal(DEFAULT_CONFIG.features[key], false);
+      assert.equal(resolve().sources[`features.${key}`], "default");
+      const enabled = resolve({ projectTrusted: true, session: { features: { [key]: true } } });
+      assert.equal(enabled.config.features[key], true);
+      assert.equal(enabled.sources[`features.${key}`], "session");
+      assert.deepEqual(enabled.diagnostics, []);
+      const widen = resolve({ projectTrusted: true, project: { features: { [key]: true } } });
+      assert.equal(widen.config.features[key], false);
+      assert.deepEqual(
+        widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+        [`features.${key}`],
+      );
+      assert.equal(validateConfigLayer({ features: { [key]: "yes" } }).ok, false);
+    }
+  });
+
+  it("ships cie as the structural provider by default; the removed value is invalid", () => {
+    assert.equal(DEFAULT_CONFIG.providers.structural, "cie");
+    assert.equal(resolve().config.providers.structural, "cie");
+    assert.equal(resolve().sources["providers.structural"], "default");
+    for (const layer of ["global", "session"] as const) {
+      const resolved = resolve({ projectTrusted: true, [layer]: { providers: { structural: "cie" } } });
+      assert.equal(resolved.config.providers.structural, "cie", `${layer}:cie`);
+      assert.equal(resolved.sources["providers.structural"], layer);
+      assert.deepEqual(resolved.diagnostics, [], `${layer}:cie`);
+    }
+    const none = resolve({ projectTrusted: true, global: { providers: { structural: "none" } } });
+    assert.equal(none.config.providers.structural, "none");
+    // The removed structural value is unsupported: the layer is discarded whole, default stays.
+    const removed = resolve({ projectTrusted: true, global: { providers: { structural: "legacy-provider" } } });
+    assert.equal(removed.config.providers.structural, "cie");
+    assert.ok(removed.diagnostics.some((d) => d.path === "providers.structural" && d.layer === "global"));
   });
 
   it("ships search on by default, with an explicit layer able to pin it off", () => {
@@ -228,6 +281,16 @@ describe("validateConfigLayer", () => {
     }
   });
 
+  it("accepts the planner budgets flag as a boolean only", () => {
+    assert.equal(validateConfigLayer({ features: { plannerBudgets: true } }).ok, true);
+    for (const value of ["yes", 1, null]) {
+      const result = validateConfigLayer({ features: { plannerBudgets: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.code === "invalid" && d.path === "features.plannerBudgets"));
+    }
+  });
+
   it("rejects schema versions it cannot read", () => {
     const result = validateConfigLayer({ schemaVersion: 2 });
     assert.equal(result.ok, false);
@@ -238,6 +301,18 @@ describe("validateConfigLayer", () => {
   it("rejects non-object input", () => {
     for (const raw of [null, undefined, 3, "x", []]) {
       assert.equal(validateConfigLayer(raw).ok, false, String(raw));
+    }
+  });
+
+  it("accepts cie as a structural provider value and rejects other names", () => {
+    assert.equal(validateConfigLayer({ providers: { structural: "cie" } }).ok, true);
+    assert.equal(validateConfigLayer({ providers: { structural: "legacy-provider" } }).ok, false);
+    assert.equal(validateConfigLayer({ providers: { structural: "none" } }).ok, true);
+    for (const value of ["code-intelligence", "CIE", "auto", 1, null]) {
+      const result = validateConfigLayer({ providers: { structural: value } });
+      assert.equal(result.ok, false, String(value));
+      if (result.ok) continue;
+      assert.ok(result.diagnostics.some((d) => d.path === "providers.structural" && d.code === "invalid"), String(value));
     }
   });
 
@@ -402,6 +477,27 @@ describe("resolveConfig project layer safety", () => {
     assert.deepEqual(tighten.diagnostics, []);
   });
 
+  it("lets a project tighten the planner budgets flag but never widen it", () => {
+    const widen = resolve({
+      projectTrusted: true,
+      project: { features: { plannerBudgets: true } },
+    });
+    assert.equal(widen.config.features.plannerBudgets, false);
+    assert.deepEqual(
+      widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
+      ["features.plannerBudgets"],
+    );
+
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { features: { plannerBudgets: true } },
+      project: { features: { plannerBudgets: false } },
+    });
+    assert.equal(tighten.config.features.plannerBudgets, false);
+    assert.equal(tighten.sources["features.plannerBudgets"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+  });
+
   it("lets a project tighten the auto-test flag but never widen it", () => {
     const widen = resolve({
       projectTrusted: true,
@@ -463,6 +559,51 @@ describe("resolveConfig project layer safety", () => {
       widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path).sort(),
       ["features.search"],
     );
+  });
+
+  it("lets a project layer only tighten providers.structural to none, never select cie or switch providers", () => {
+    // Trusted or not, a project layer may not switch providers: selecting a provider is
+    // user/global/session privilege. Repeating the shipped default (now cie) is a no-op.
+    const repeatDefault = resolve({ projectTrusted: true, project: { providers: { structural: "cie" } } });
+    assert.equal(repeatDefault.config.providers.structural, "cie");
+    assert.deepEqual(repeatDefault.diagnostics, []);
+
+    // Switching providers at all is not tightening: a project layer may not switch away
+    // from an effective `none` back to `cie` either; only tightening to `none` is allowed.
+    const swap = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "none" } },
+      project: { providers: { structural: "cie" } },
+    });
+    assert.equal(swap.config.providers.structural, "none");
+    assert.deepEqual(
+      swap.diagnostics.filter((d) => d.code === "protected").map((d) => d.path),
+      ["providers.structural"],
+    );
+
+    // Tightening to none is allowed, and repeating the effective value is a no-op, not a widening.
+    const tighten = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "cie" } },
+      project: { providers: { structural: "none" } },
+    });
+    assert.equal(tighten.config.providers.structural, "none");
+    assert.equal(tighten.sources["providers.structural"], "project");
+    assert.deepEqual(tighten.diagnostics, []);
+
+    const repeat = resolve({
+      projectTrusted: true,
+      global: { providers: { structural: "cie" } },
+      project: { providers: { structural: "cie" } },
+    });
+    assert.equal(repeat.config.providers.structural, "cie");
+    assert.deepEqual(repeat.diagnostics, []);
+  });
+
+  it("ignores a cie selection from an untrusted project layer entirely", () => {
+    const result = resolve({ projectTrusted: false, project: { providers: { structural: "cie" } } });
+    assert.equal(result.config.providers.structural, "cie", "the shipped default, not the ignored project layer");
+    assert.ok(result.diagnostics.some((d) => d.layer === "project" && d.code === "untrusted"));
   });
 
   it("lets a project layer only tighten auto-test policy settings", () => {

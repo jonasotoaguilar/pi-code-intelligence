@@ -86,6 +86,11 @@ export const ExploreItemSchema = Type.Object(
     relatedSymbol: Type.Optional(nonEmpty),
     /** Exact current source lines, present only for bounded primary items. */
     snippet: Type.Optional(Type.String()),
+    /**
+     * First line of `snippet` when it starts before `startLine` (a context-expanded excerpt
+     * around a non-primary item); absent means the snippet starts at `startLine`.
+     */
+    snippetStartLine: Type.Optional(Type.Integer({ minimum: 1 })),
     snippetTruncated: Type.Optional(Type.Boolean()),
     provenance: ExploreProvenanceSchema,
     confidence: ConfidenceSchema,

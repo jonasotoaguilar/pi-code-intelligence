@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
 import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
@@ -45,6 +47,10 @@ const MODE_EXAMPLES_EXTENSION = "benchmarks/agents/extensions/mode-examples.ts";
 const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
 const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-search-routing.ts";
 const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
+const SEARCH_STRICT_RULE_EXTENSION = "benchmarks/agents/extensions/search-strict-rule.ts";
+const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
+const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
+const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -544,6 +550,257 @@ export const SEARCH_WORKFLOW_ARMS: readonly ArmDefinition[] = [
   ...AUTOTEST_POLICY_ARMS,
 ];
 
+/* -------------------------------------------------------------------------- */
+/* Search-adoption experiments: SB, SG, SX, SI, SC on the S base (bench only) */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Arm SB: arm S (production defaults, `search` selected) plus one strict prohibition-style
+ * prompt section with bash→search/read bridge examples, emitted by a bench extension only while
+ * `search` is selected. No production change.
+ */
+const PRODUCT_SEARCH_STRICT_RULE: ArmDefinition = {
+  id: "SB",
+  label: "product-search-strict-rule",
+  summary:
+    "Arm S plus a benchmark-only strict prompt section: bash discovery commands are prohibited for " +
+    "source exploration, with bash-to-search/read bridge examples; production untouched.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SG: arm S plus a benchmark-only Pi `tool_call` guard that blocks the first discovery-class
+ * bash command per session (builds/tests/git untouched, nested calls skipped), then allows all.
+ */
+const PRODUCT_SEARCH_GUARD: ArmDefinition = {
+  id: "SG",
+  label: "product-search-bash-guard",
+  summary:
+    "Arm S plus a benchmark-only tool_call guard blocking the first discovery-class bash command " +
+    "per session with a search/outline redirect; builds, tests and git untouched.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, BASH_DISCOVERY_GUARD_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SX: arm S with `search` swapped for the benchmark-only `bash_exploring` alias (question-
+ * oriented `query` input over the parameterized bench unified-search factory). Confound: the alias
+ * reuses the older benchmark search implementation, not production search; see the extension.
+ */
+const PRODUCT_BASH_EXPLORING: ArmDefinition = {
+  id: "SX",
+  label: "product-bash-exploring",
+  summary:
+    "Arm S with `search` replaced by the benchmark-only `bash_exploring` alias: an exploring-only, " +
+    "question-first search over the parameterized bench search factory (documented confound vs " +
+    "production search); read/edit/bash replacement surface unchanged.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, BASH_EXPLORING_EXTENSION],
+  tools: [...NATIVE_TOOLS, "bash_exploring"],
+  backendTools: ["bash_exploring"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SI: arm S with production `search` registration suppressed (`features.search: false`) and
+ * this benchmark-only extension registering the real tool name `search` over production
+ * `createSearchTool` plus optional multi-valued `command` (`grep|symbols|tests|callers|impact|
+ * related|flow`, single or deduped array). Omitting `command` returns the production handler's
+ * untouched result; explicit commands combine evidence with per-command coverage over the bench
+ * provider composition (documented confound: bench providers/keeper rather than the product
+ * composition). Production untouched.
+ */
+const PRODUCT_SEARCH_INTENTS: ArmDefinition = {
+  id: "SI",
+  label: "product-search-intents",
+  summary:
+    "Arm S with production search suppressed and the benchmark-only tool named search extended with " +
+    "optional single/array command (grep, symbols, tests, callers, impact, related, flow); omitted " +
+    "command returns production search verbatim, multi commands combine evidence with coverage.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_INTENTS_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The search-adoption experimental arms, kept in their own list and out of `ARMS` and every
+ * recorded list so default suite plans and cell counts keep their meaning. Selectable through
+ * `selectableArms` on `arch` and `workflow`.
+ */
+export const SEARCH_ADOPTION_ARMS: readonly ArmDefinition[] = [
+  PRODUCT_SEARCH_STRICT_RULE,
+  PRODUCT_SEARCH_GUARD,
+  PRODUCT_BASH_EXPLORING,
+  PRODUCT_SEARCH_INTENTS,
+];
+
+/**
+ * Arm SC: arm SB's exact surface (S base plus the benchmark-only strict-rule extension) with the
+ * opt-in first-party CIE structural provider selected instead of the shipped CodeGraph default.
+ * {@link featureLayerForArm} writes `{ providers: { structural: "cie" } }` for this arm alone, so
+ * CIE is the primary structural provider; an injected CodeGraph fallback, when composed, is
+ * consulted only on a terminal CIE outcome. SC therefore has no CodeGraph daemon/index dependency
+ * on its primary path (`requiresCodegraphIndex` stays unset) — unlike arm B and the interception
+ * arm, no index is prepared for its cells. Benchmark only: production defaults stay `codegraph`.
+ * Kept in its own list (never appended to `ARMS` or `SEARCH_ADOPTION_ARMS`) so every recorded
+ * list the existing tests pin keeps its exact members; selectable through `selectableArms` on
+ * `arch` and `workflow`.
+ */
+const PRODUCT_SEARCH_CIE_STRICT: ArmDefinition = {
+  id: "SC",
+  label: "product-search-cie-strict",
+  summary:
+    "Arm SB (S base plus the strict prompt section) with providers.structural=cie in its global " +
+    "bench layer only, so the first-party CIE provider is primary; an injected CodeGraph fallback, " +
+    "when composed, runs only on a terminal CIE outcome, and no CodeGraph daemon or prepared index " +
+    "is a dependency of the arm.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/** The CIE strict-search arm, selectable by `--arms SC`; never merged into a recorded arm list. */
+export const SEARCH_CIE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CIE_STRICT];
+
+/* -------------------------------------------------------------------------- */
+/* Context Engine comparison: S0 (baseline package), S (HEAD defaults), CE    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The pre-evolution package commit S0 pins. At this commit `contracts/config.ts` has no
+ * `plannerBudgets`/`projectContext`/`staticAnalysis`/`memoryContext`/`handoffContext` keys and
+ * the shipped defaults are otherwise the ones S measures, so S0-vs-S isolates the package
+ * evolution itself. The runner validates a supplied git baseline root against this commit.
+ */
+export const BASELINE_PACKAGE_COMMIT = "4f48aec221d2df4c568a6f599248420064c87cd918bdeba81a072d2bf333c39b";
+
+/**
+ * Arm S0: arm S's exact surface and shipped-default layer (`{}`), but the package extension
+ * resolves from a baseline checkout at {@link BASELINE_PACKAGE_COMMIT} supplied with
+ * `--baseline-package-root`. The runner fails the cell closed when that root is missing or
+ * invalid — HEAD is never substituted silently, which would measure the treatment as its own
+ * baseline. No checkout is created or modified by the benchmark.
+ */
+const BASELINE_PRODUCT_SEARCH: ArmDefinition = {
+  id: "S0",
+  label: "product-search-baseline-package",
+  summary:
+    "Arm S's exact surface on the baseline package at 4f48aec: shipped defaults of that checkout, " +
+    "resolved via --baseline-package-root; fails closed without it, never falls back to HEAD.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  baselinePackage: { kind: "baseline", commit: BASELINE_PACKAGE_COMMIT },
+};
+
+/**
+ * Arm CE: arm S's exact surface on HEAD with the Context Engine gates on in its isolated
+ * global layer only — `plannerBudgets`, `projectContext` and `staticAnalysis`. `memoryContext`
+ * stays off: the runner injects no host memory client, so turning it on would measure a stub.
+ * `handoffContext` stays off: the shipped entry registers no host handoff bundle and the runner
+ * has no seam to inject one, so on-without-a-bundle would deliver nothing while claiming the
+ * gate. Both offs are written explicitly in the layer, so the record cannot be misread.
+ */
+const CONTEXT_ENGINE: ArmDefinition = {
+  id: "CE",
+  label: "product-search-context-engine",
+  summary:
+    "Arm S on HEAD plus plannerBudgets, projectContext and staticAnalysis in its bench layer; " +
+    "memoryContext and handoffContext explicitly off (no host client/bundle seam in the runner).",
+  features: {
+    explore: false,
+    recall: false,
+    outputShaping: false,
+    plannerBudgets: true,
+    projectContext: true,
+    staticAnalysis: true,
+    memoryContext: false,
+    handoffContext: false,
+  },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The Context Engine arms beyond the reused stock S, in their own list and out of every
+ * recorded list, so default suite plans and cell counts keep their meaning. S0 and CE are
+ * selectable on `workflow` (the paired live comparison) only.
+ */
+export const CONTEXT_ENGINE_ARMS: readonly ArmDefinition[] = [BASELINE_PRODUCT_SEARCH, CONTEXT_ENGINE];
+
+/** The paired comparison trio: baseline package, HEAD defaults (stock S), HEAD with gates (CE). */
+export const CONTEXT_COMPARISON_ARMS: readonly ArmDefinition[] = [
+  BASELINE_PRODUCT_SEARCH,
+  PRODUCT_SEARCH,
+  CONTEXT_ENGINE,
+];
+
+/** How an arm deviates from shipped defaults, for the run manifest. */
+export function armDeviationNote(arm: ArmDefinition): string {
+  if (arm.baselinePackage !== undefined) {
+    return `baseline package ${arm.baselinePackage.commit} via --baseline-package-root (never HEAD); shipped defaults of that checkout`;
+  }
+  if (arm.id === CONTEXT_ENGINE.id) {
+    return "HEAD plus plannerBudgets/projectContext/staticAnalysis on; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner)";
+  }
+  if (arm.id === PRODUCT_SEARCH.id) {
+    return "HEAD shipped defaults (stock S arm, unmodified)";
+  }
+  return "recorded arm definition";
+}
+
+/**
+ * The package root an arm's own extension resolves from: the baseline root for S0 (required,
+ * or this throws naming the missing flag), otherwise the runner's package root.
+ */
+export function armPackageRoot(
+  arm: ArmDefinition,
+  headPackageRoot: string,
+  baselinePackageRoot?: string,
+): string {
+  if (arm.baselinePackage === undefined) {
+    return headPackageRoot;
+  }
+  if (baselinePackageRoot === undefined || baselinePackageRoot.length === 0) {
+    throw new Error(
+      `arm ${arm.id} needs an explicit baseline package root: pass --baseline-package-root <checkout at ${arm.baselinePackage.commit}>; HEAD is never substituted silently`,
+    );
+  }
+  return baselinePackageRoot;
+}
+
+/** The exact bytes the runner writes as an arm's isolated global config (before the newline). */
+export function agentConfigJsonForArm(arm: ArmDefinition): string {
+  return JSON.stringify({ schemaVersion: 1, ...featureLayerForArm(arm) }, null, 2);
+}
+
+/** SHA-256 of {@link agentConfigJsonForArm}: the config identity recorded per cell and in the manifest. */
+export function agentConfigHashForArm(arm: ArmDefinition): string {
+  return createHash("sha256").update(agentConfigJsonForArm(arm), "utf8").digest("hex");
+}
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -570,6 +827,9 @@ export function armById(id: ArmId): ArmDefinition {
     ...REPLACEMENT_ARMS,
     ...AUTOTEST_ARMS,
     ...SEARCH_WORKFLOW_ARMS,
+    ...SEARCH_ADOPTION_ARMS,
+    ...SEARCH_CIE_ARMS,
+    ...CONTEXT_ENGINE_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -582,7 +842,36 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
-  if (arm.id === PRODUCT_SEARCH.id || arm.id === PRODUCT_SEARCH_ONLY.id) return {};
+  // SI suppresses the package's production search registration so its bench extension can own
+  // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
+  if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // SC opts into the first-party CIE structural provider through the global bench layer; only
+  // this arm writes `providers`, so every other arm's layer stays byte-identical. Selecting a
+  // structural provider is a global/user choice — the project-layer tighten-only restriction on
+  // providers.structural does not apply to this isolated global layer.
+  if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
+  // CE opts into the Context Engine gates through the global bench layer; only these five keys
+  // are written, so search/integration keep their shipped S defaults exactly.
+  if (arm.id === CONTEXT_ENGINE.id) {
+    return {
+      features: {
+        plannerBudgets: true,
+        projectContext: true,
+        staticAnalysis: true,
+        memoryContext: false,
+        handoffContext: false,
+      },
+    };
+  }
+  // S0 writes the same empty layer as S: the baseline package's own shipped defaults apply,
+  // and its older config schema knows none of the new gate keys.
+  if (arm.id === BASELINE_PRODUCT_SEARCH.id) return {};
+  if (
+    arm.id === PRODUCT_SEARCH.id ||
+    arm.id === PRODUCT_SEARCH_ONLY.id ||
+    SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
+  )
+    return {};
 
   return {
     // The shipped layer has prompts off; the arm that measures it writes the layer explicitly.
@@ -625,8 +914,15 @@ export function armExtensionPaths(
   arm: ArmDefinition,
   packageRoot: string,
   env: Readonly<Record<string, string | undefined>>,
+  baselinePackageRoot?: string,
 ): string[] {
-  const paths = arm.extensions.map((extension) => `${packageRoot}/${extension}`);
+  // Package-owned entries (`extensions/...`) resolve from the arm's package root — the baseline
+  // checkout for S0, HEAD for everyone else. Bench harness entries (`benchmarks/agents/...`,
+  // including the ownership recorder) always resolve from the runner's own tree.
+  const ownPackageRoot = armPackageRoot(arm, packageRoot, baselinePackageRoot);
+  const paths = arm.extensions.map((extension) =>
+    extension.startsWith("extensions/") ? `${ownPackageRoot}/${extension}` : `${packageRoot}/${extension}`,
+  );
   if (arm.integration !== undefined) {
     paths.push(`${packageRoot}/${TOOL_OWNER_RECORDER}`);
   }

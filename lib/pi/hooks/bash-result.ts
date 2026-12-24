@@ -1,3 +1,5 @@
+import { isAbsolute, resolve } from "node:path";
+
 import Type from "typebox";
 import Value from "typebox/value";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
@@ -52,6 +54,11 @@ import {
   type IncrementalResults,
 } from "./incremental-results.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
+import {
+  produceFromCaptured,
+  renderStaticEvidenceLines,
+  type StaticProducerResult,
+} from "../../intelligence/context/static-wiring.ts";
 
 /**
  * Bash result hook: the native tool executed the command; this observer stores what it captured
@@ -92,7 +99,7 @@ const BashResultEventSchema = Type.Object({
   toolName: Type.Literal("bash"),
   toolCallId: Type.String({ minLength: 1 }),
   parentToolCallId: Type.Optional(Type.String()),
-  input: Type.Object({ command: Type.Optional(Type.String()) }),
+  input: Type.Object({ command: Type.Optional(Type.String()), workdir: Type.Optional(Type.String()) }),
   content: ContentSchema,
   isError: Type.Boolean(),
 });
@@ -110,6 +117,8 @@ export interface BashFacts {
   completeness: Completeness;
   /** Lines and bytes the display cut, and the totals it cut them from. */
   displayOmitted?: { lines: number; bytes: number; totalLines: number; totalBytes: number };
+  /** True when the host reported the capture itself truncated (`structuredContent.truncated` or `details.truncation.truncated`): counts from it are partial, never clean. */
+  truncated?: boolean;
   /** True when the host moved the complete output to a file instead of the visible text. */
   spilled: boolean;
 }
@@ -123,7 +132,11 @@ export interface BashResultDeps {
     augmentation?: boolean;
     /** E04: retrieve the exact current source of the new and modified failures of a capture. */
     failureRetrieval?: boolean;
+    /** Slice 3: produce normalized static/test evidence from this capture. Absent/false: no parse, no record, result untouched. */
+    staticAnalysis?: boolean;
   };
+  /** Slice 3: receives each recognized producer result (composition records it for the claim gate). Never called while the gate is off. */
+  onStaticEvidence?: (evidence: StaticProducerResult, facts: BashFacts) => void;
   /** Undefined when the recall store is not open: the result then passes through unchanged. */
   recallService(): RecallService | undefined;
   scope(): { workspaceId: string; sessionId: string; branchId: string };
@@ -157,6 +170,237 @@ export interface BashResultDeps {
    * classify a capture the output pipeline already classified, and never classifies one twice.
    */
   classify?: (command: string) => ScriptClassification;
+  /**
+   * Called with the resolved target workdir when a proven successful
+   * possible-mutation `bash` result is observed (exit code 0, or no reported
+   * exit code and no error flag). Provably read-only single commands are
+   * skipped. The composition forwards it to the CIE manager as a
+   * possible-mutation signal for the workspace containing that workdir.
+   * A throwing callback is swallowed and never changes the result.
+   */
+  onSuccessfulBash?: (cwd: string | undefined) => void;
+}
+
+function bashCwdOf(value: unknown): string | undefined {
+  const cwd = (value as { cwd?: unknown } | undefined)?.cwd;
+  return typeof cwd === "string" && cwd.length > 0 ? cwd : undefined;
+}
+
+/**
+ * The bash call's resolved target workdir: `event.input.workdir` when present
+ * (absolute as-is; relative resolved against the call cwd), else the call cwd
+ * (`ctx.cwd`, then `event.cwd`). The result event retains the call args even
+ * though the host passes the workdir into its execution ctx only.
+ */
+function bashTargetWorkdirOf(event: unknown, ctx: unknown): string | undefined {
+  const callCwd = bashCwdOf(ctx) ?? bashCwdOf(event);
+  const input = (event as { input?: unknown } | undefined)?.input;
+  const workdir = (input as { workdir?: unknown } | undefined)?.workdir;
+  if (typeof workdir !== "string" || workdir.trim().length === 0) return callCwd;
+  if (isAbsolute(workdir)) return resolve(workdir);
+  return callCwd !== undefined ? resolve(callCwd, workdir) : resolve(workdir);
+}
+
+/**
+ * Per-command option allowlists for the read-only predicate. Every option
+ * letter/name not listed here counts as a possible mutation: a false-positive
+ * freshness note is cheap, a missed write is a stale index. Options taking a
+ * value may carry it attached (`-n5`, `--lines=5`) or as the next word.
+ */
+interface OptionSpec {
+  readonly shortSafe?: string;
+  readonly shortValue?: string;
+  readonly longSafe?: ReadonlySet<string>;
+  readonly longValue?: ReadonlySet<string>;
+  /** Long options whose value is only accepted attached via `=` (never consume the next word). */
+  readonly longOptional?: ReadonlySet<string>;
+  readonly allowNumericShort?: boolean;
+}
+
+function longSet(...names: string[]): ReadonlySet<string> {
+  return new Set(names);
+}
+
+const READ_ONLY_OPTION_SPECS: Readonly<Record<string, OptionSpec>> = {
+  pwd: { shortSafe: "LP", longSafe: longSet("help", "version", "logical", "physical") },
+  ls: {
+    shortSafe: "1aAbBcCdFfgGhHiklLmnopqrRsStUuvxXZ", shortValue: "ITw",
+    longSafe: longSet("all", "almost-all", "author", "directory", "dired", "escape", "file-type", "full-time", "group-directories-first", "help", "human-readable", "ignore-backups", "inode", "kibibytes", "literal", "numeric-uid-gid", "quote-name", "recursive", "reverse", "size", "version"),
+    longValue: longSet("block-size", "format", "ignore", "indicator-style", "quoting-style", "sort", "time", "time-style", "tabsize", "width"),
+    longOptional: longSet("color", "classify", "hyperlink"),
+  },
+  cat: { shortSafe: "AbenstTuv", longSafe: longSet("show-all", "show-ends", "number", "show-line-numbers", "number-nonblank", "squeeze-blank", "show-nonprinting", "show-tabs", "help", "version") },
+  head: { shortSafe: "qv", shortValue: "nc", allowNumericShort: true, longSafe: longSet("quiet", "silent", "verbose", "help", "version"), longValue: longSet("lines", "bytes") },
+  tail: { shortSafe: "qvFf", shortValue: "nc", allowNumericShort: true, longSafe: longSet("quiet", "silent", "verbose", "follow", "retry", "help", "version"), longValue: longSet("lines", "bytes", "sleep-interval", "pid") },
+  wc: { shortSafe: "clmwL", longSafe: longSet("bytes", "chars", "lines", "words", "max-line-length", "help", "version"), longValue: longSet("files0-from") },
+  grep: {
+    shortSafe: "FGHLhinoqPRrsStUuvwxl", shortValue: "ABCdefmy",
+    longSafe: longSet("help", "version", "extended-regexp", "fixed-strings", "basic-regexp", "perl-regexp", "ignore-case", "no-ignore-case", "invert-match", "line-number", "no-line-number", "with-filename", "no-filename", "no-messages", "quiet", "silent", "count", "only-matching", "files-with-matches", "files-without-match", "byte-offset", "line-buffered", "no-link", "recursive", "text", "binary", "word-regexp", "line-regexp"),
+    longValue: longSet("regexp", "file", "max-count", "context", "after-context", "before-context", "exclude", "exclude-from", "exclude-dir", "include", "directories", "devices", "binary-files", "label", "group-separator"),
+    longOptional: longSet("color"),
+  },
+  rg: {
+    shortSafe: "FHhiIlNnoqsSUuvwxacz", shortValue: "ABCdefgjMmrTt",
+    longSafe: longSet("help", "version", "files", "hidden", "no-hidden", "ignore", "no-ignore", "line-number", "no-line-number", "column", "no-column", "heading", "no-heading", "with-filename", "no-filename", "files-with-matches", "files-without-match", "count", "only-matching", "invert-match", "word-regexp", "line-regexp", "fixed-strings", "case-sensitive", "ignore-case", "smart-case", "text", "multiline", "no-multiline", "search-zip", "no-search-zip", "follow", "no-follow", "unrestricted", "vimgrep", "json", "stats", "no-stats", "pcre2", "no-pcre2", "text"),
+    longValue: longSet("regexp", "file", "max-count", "max-depth", "max-columns", "context", "after-context", "before-context", "glob", "ignore-file", "type", "type-not", "replace", "threads", "sort", "max-filesize", "encoding", "context-separator", "field-context-separator", "field-match-separator", "hyperlink-format", "colors"),
+  },
+  stat: { shortSafe: "lt", shortValue: "cf", longSafe: longSet("dereference", "help", "version", "terse"), longValue: longSet("format", "printf") },
+  file: { shortSafe: "bikLlzZ", shortValue: "fm", longSafe: longSet("brief", "continue", "mime", "mime-type", "mime-encoding", "help", "version", "no-dereference", "dereference"), longValue: longSet("files-from", "magic-file") },
+  du: { shortSafe: "acdHhklLmPSstxX", shortValue: "B", longSafe: longSet("all", "apparent-size", "summarize", "one-file-system", "separate-dirs", "dereference", "human-readable", "si", "help", "version", "total"), longValue: longSet("block-size", "exclude", "threshold", "max-depth") },
+  df: { shortSafe: "ahHikPlmT", longSafe: longSet("all", "human-readable", "si", "inodes", "print-type", "total", "help", "version"), longValue: longSet("block-size", "type", "exclude-type") },
+  ps: { shortSafe: "AdefghHjlLmNorsSTuUvwxXy", shortValue: "op", allowNumericShort: true, longSafe: longSet("help", "version", "no-headers", "headers", "ax", "aux", "ef", "forest") },
+  date: { shortSafe: "IuR", shortValue: "dr", longSafe: longSet("help", "version", "iso-8601", "rfc-2822", "rfc-3339", "universal", "utc"), longValue: longSet("date", "reference", "file") },
+  whoami: { longSafe: longSet("help", "version") },
+  id: { shortSafe: "agnpru", longSafe: longSet("help", "version", "all", "groups", "only", "name", "real", "context") },
+  uname: { shortSafe: "snrmvpaio", longSafe: longSet("help", "version", "kernel-name", "nodename", "kernel-release", "kernel-version", "machine", "processor", "hardware-platform", "operating-system", "all"), longOptional: longSet("iso-8601") },
+  echo: { shortSafe: "neE", longSafe: longSet("help", "version") },
+  printf: { longSafe: longSet("help", "version") },
+  which: { shortSafe: "a", longSafe: longSet("help", "version", "all") },
+  basename: { shortSafe: "a", shortValue: "s", longSafe: longSet("help", "version", "multiple", "suffix"), longValue: longSet("suffix") },
+  dirname: { shortSafe: "z", longSafe: longSet("help", "version", "zero-terminated") },
+  readlink: { shortSafe: "efmnqsv", longSafe: longSet("help", "version", "canonicalize", "canonicalize-existing", "canonicalize-missing", "no-newline", "quiet", "silent", "verbose") },
+  realpath: { shortSafe: "eqs", longSafe: longSet("help", "version", "canonicalize-existing", "canonicalize-missing", "missing", "no-symlinks", "relative-to", "relative-base", "strip", "zero-terminated"), longValue: longSet("relative-to", "relative-base") },
+};
+
+/** True when every option word in `args` is recognised by `spec`; `--` ends option parsing. */
+function optionsAreRecognised(args: readonly string[], spec: OptionSpec): boolean {
+  // A value-taking option written without `=` consumes the next word only
+  // when that word is not itself option-like: otherwise a following write
+  // option (`--output=...`, `--ext-diff`, anything unrecognised) could hide
+  // as the previous option's "value" and escape detection. The rare exotic
+  // value that genuinely starts with `-` then costs one false-positive
+  // freshness note, never a missed write.
+  const nextIsOptionLike = (index: number): boolean => {
+    const next = args[index];
+    return next !== undefined && next.length > 1 && next.startsWith("-");
+  };
+  let optionsEnded = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (optionsEnded || arg === "-" || !arg.startsWith("-") || arg === "") continue;
+    if (arg === "--") { optionsEnded = true; continue; }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      if (spec.longSafe?.has(name) === true || spec.longOptional?.has(name) === true) continue;
+      if (spec.longValue?.has(name) === true) { if (eq < 0 && !nextIsOptionLike(i + 1)) i += 1; continue; }
+      return false;
+    }
+    if (spec.allowNumericShort === true && /^-\d+$/u.test(arg)) continue;
+    const chars = arg.slice(1);
+    for (let j = 0; j < chars.length; j += 1) {
+      const ch = chars[j] ?? "";
+      if (spec.shortValue?.includes(ch) === true) {
+        // The rest of the word is the value; with nothing attached, the next
+        // word is — unless it is option-like (see above).
+        if (j === chars.length - 1 && !nextIsOptionLike(i + 1)) i += 1;
+        break;
+      }
+      if (spec.shortSafe?.includes(ch) !== true) return false;
+    }
+  }
+  return true;
+}
+
+const FIND_VALUE_PREDICATES: ReadonlySet<string> = new Set([
+  "-amin", "-anewer", "-atime", "-cmin", "-cnewer", "-context", "-ctime", "-fstype", "-gid", "-group", "-ilname", "-iname", "-inum", "-ipath", "-iregex", "-iwholename", "-links", "-lname", "-maxdepth", "-mindepth", "-mmin", "-mtime", "-name", "-newer", "-path", "-perm", "-printf", "-regex", "-samefile", "-size", "-type", "-uid", "-used", "-user", "-wholename", "-D",
+]);
+const FIND_BOOL_PREDICATES: ReadonlySet<string> = new Set([
+  "-a", "-and", "-depth", "-empty", "-executable", "-false", "-follow", "-help", "-ignore_readdir_race", "-ls", "-mount", "-nogroup", "-noignore_readdir_race", "-noleaf", "-not", "-nouser", "-o", "-or", "-print", "-print0", "-prune", "-quit", "-readable", "-true", "-version", "-writable", "-xdev",
+]);
+
+/** `find` is read-only only with recognised predicates: write predicates (`-delete`/`-exec*`/`-ok*`/`-fprint*`/`-fprintf`/`-fls`) and any unknown predicate refuse. */
+function findIsReadOnly(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!arg.startsWith("-")) continue;
+    if (FIND_BOOL_PREDICATES.has(arg)) continue;
+    if (FIND_VALUE_PREDICATES.has(arg) || /^-newer[acmy][acmt]$/u.test(arg)) { i += 1; continue; }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The provably read-only Git surface is deliberately minimal. Only
+ * `git status` in recognised forms (below) and the exact
+ * `git branch --show-current` count as read-only; every other git command
+ * counts as a possible mutation. Proving `git diff`/`git show`/`git log`
+ * forms safe is unsound: repo config (`diff.external`,
+ * `diff.<driver>.textconv`) and gitattributes can make the diff machinery
+ * execute configured external diff/textconv drivers that may write files,
+ * and Git's option surface (required-value options hiding following
+ * options, diff-producing forms such as `--check`, pickaxe `-S`/`-G`,
+ * line history `-L`, `--binary`, …) is too large to prove soundly. A
+ * false-positive freshness note is cheap (debounced); a missed write is a
+ * stale index, so the allowlist stays tiny on purpose. Only safe
+ * non-verbose `git status` forms stay read-only: verbose status
+ * (`-v`/`--verbose`, including combined short forms) can emit patch
+ * output (`diff --git ...` for a staged file), so it counts as a
+ * possible mutation.
+ *
+ * Short letters also cover the attached values of `-u[=<mode>]`
+ * (`-uno`, `-uall`, `-unormal`).
+ */
+const GIT_STATUS_OPTION_SPEC: OptionSpec = {
+  // No `v`: verbose status (`-v`/`--verbose`) can emit patch output and is a possible mutation.
+  shortSafe: "sbznoualrm",
+  longSafe: longSet("short", "branch", "show-stash", "ahead-behind", "no-ahead-behind", "long", "no-renames", "no-column"),
+  longOptional: longSet("porcelain", "ignored", "untracked-files", "find-renames", "renames", "color", "column"),
+};
+
+/**
+ * True only for a single simple command that provably cannot mutate files:
+ * the conservative classifier must see one plain command (any pipe, list,
+ * redirection, expansion, glob or unknown wrapper is not simple, hence never
+ * read-only here), its basename must be a known read-only/trivial command,
+ * and every option must be recognised by that command's allowlist (so
+ * write-capable forms such as `git diff --output=patch`, `rg --pre-glob`,
+ * `find -fprint out` and `sed -i` — `sed` is not allowlisted at all — are
+ * refused). `test`/`true` expressions themselves cannot write files.
+ * Everything else counts as a possible mutation; the watcher and mutation
+ * hooks catch actual edits.
+ */
+export function isProvablyReadOnlyBashCommand(command: string): boolean {
+  let classification: ScriptClassification;
+  try {
+    classification = classifyScript(command);
+  } catch {
+    return false;
+  }
+  if (classification.shape !== "simple") return false;
+  const [rawCommand = "", ...args] = classification.words;
+  const commandWord = rawCommand.replace(/^.*\//u, "").toLowerCase();
+  if (commandWord === "true" || commandWord === "test") return true;
+  if (commandWord === "find") return findIsReadOnly(args);
+  if (commandWord === "git") {
+    // Conservative allowlist only (see GIT_STATUS_OPTION_SPEC): `git status`
+    // in recognised non-verbose forms (= safe non-verbose status arguments; the simple-command
+    // shape above already refuses redirections, pipes and other shell
+    // constructs) and the exact `git branch --show-current`. Everything else
+    // — every `git diff`, `git show` and `git log` form, with or without
+    // `--no-ext-diff`/`--no-textconv`, `--check`, `--output` tricks, pickaxe
+    // or line-history options — is a possible mutation.
+    let i = 0;
+    while (i < args.length) {
+      const arg = args[i] ?? "";
+      if (arg === "-C") { i += 2; continue; }
+      if (arg === "--no-pager") { i += 1; continue; }
+      break;
+    }
+    const sub = args[i];
+    const subArgs = args.slice(i + 1);
+    if (sub === "status") return optionsAreRecognised(subArgs, GIT_STATUS_OPTION_SPEC);
+    if (sub === "branch") return subArgs.length === 1 && subArgs[0] === "--show-current";
+    return false;
+  }
+  if (commandWord === "node") {
+    return args.length === 1 && (args[0] === "-v" || args[0] === "--version" || args[0] === "-version");
+  }
+  if (commandWord === "rg") return optionsAreRecognised(args, READ_ONLY_OPTION_SPECS["rg"] as OptionSpec);
+  const spec = READ_ONLY_OPTION_SPECS[commandWord];
+  if (spec === undefined) return false;
+  return optionsAreRecognised(args, spec);
 }
 
 export const RECALL_OMITTED_LABEL = "Recall: ";
@@ -194,12 +438,16 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
       captureLevel: visibleText === "" ? "none" : "partial",
       completeness: "partial",
       spilled,
+      ...(details?.truncation?.truncated === true ? { truncated: true } : {}),
       ...(displayOmitted === undefined ? {} : { displayOmitted }),
     };
   }
 
   const spillFailed = structured.full_output_error !== undefined || details?.fullOutputError !== undefined;
   const complete = structured.truncated !== true && !spillFailed;
+  // Native truncation flag: structuredContent wins, details.truncation corroborates.
+  // Display-only omission (details totals with truncated unset) does not set this.
+  const captureTruncated = structured.truncated === true || details?.truncation?.truncated === true;
   const exitCode = typeof structured.exit_code === "number" ? structured.exit_code : undefined;
   return {
     command,
@@ -209,6 +457,7 @@ export function readBashFacts(event: unknown): BashFacts | undefined {
     captureLevel: complete ? "host-received" : "partial",
     completeness: complete ? "complete" : "partial",
     spilled,
+    ...(captureTruncated ? { truncated: true } : {}),
     ...(displayOmitted === undefined ? {} : { displayOmitted }),
   };
 }
@@ -714,7 +963,8 @@ async function observeBashResult(
     const features = deps.features();
     const augment = features.augmentation === true;
     const failureRetrieval = features.failureRetrieval === true;
-    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !recording) {
+    const staticAnalysis = features.staticAnalysis === true;
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !staticAnalysis && !recording) {
       // With every arm off and nothing recording, the result is not even read.
       return {};
     }
@@ -722,7 +972,7 @@ async function observeBashResult(
     if (facts === undefined) {
       return {};
     }
-    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval) {
+    if (!features.outputShaping && !features.recall && !augment && !failureRetrieval && !staticAnalysis) {
       // Nothing to store, shape or annotate; the call is still counted.
       return { facts };
     }
@@ -909,6 +1159,37 @@ async function observeBashResult(
       }
     }
 
+    // Slice 3: static/test evidence from this capture, only while its gate is on. The
+    // producer parses already-captured bytes (never executes); unrecognized output
+    // appends nothing and records nothing, and a producer failure never costs the result.
+    if (staticAnalysis) {
+      try {
+        const evidence = produceFromCaptured({
+          text: facts.capturedText,
+          ...(facts.truncated === true ? { truncated: true } : {}),
+          ...(facts.exitCode === undefined ? {} : { exitCode: facts.exitCode }),
+          ...(deps.workspace?.() === undefined ? {} : { workspaceRoot: deps.workspace?.()?.root }),
+        });
+        if (evidence.recognized) {
+          try {
+            deps.onStaticEvidence?.(evidence, facts);
+          } catch {
+            // Recording never changes the delivered result.
+          }
+          const block = boundedAnnotationBlock([...renderStaticEvidenceLines(evidence)]);
+          if (block !== undefined) {
+            const appended = appendAnnotation(text, block);
+            if (appended !== text) {
+              text = appended;
+              changed = true;
+            }
+          }
+        }
+      } catch {
+        // A producer failure never costs the result the rest of this hook produced.
+      }
+    }
+
     if (!changed) {
       return { facts, ...(shape === undefined ? {} : { shape }) };
     }
@@ -1042,7 +1323,18 @@ export function registerBashResultHook(
       profile: () => deps.output?.(),
       scope: deps.scope,
     });
-  pi.on("tool_result", (event: unknown) => {
+  pi.on("tool_result", (event: unknown, ctx?: unknown) => {
+    try {
+      const facts = readBashFacts(event);
+      const record = event as Record<string, unknown> | undefined;
+      if (facts !== undefined && (facts.exitCode === 0 || (facts.exitCode === undefined && record?.["isError"] === false))) {
+        if (!isProvablyReadOnlyBashCommand(facts.command)) {
+          deps.onSuccessfulBash?.(bashTargetWorkdirOf(event, ctx));
+        }
+      }
+    } catch {
+      // A CIE invalidation failure never changes the result the host already has.
+    }
     if (processed.size > MAX_TRACKED_CALLS) {
       // The guard only needs to cover calls the host is still reporting; drop the oldest half.
       const keep = [...processed].slice(Math.floor(MAX_TRACKED_CALLS / 2));

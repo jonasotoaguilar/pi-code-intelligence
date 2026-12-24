@@ -5,13 +5,20 @@ import { join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 
-import { registerCodeIntelligence } from "../../../lib/pi/index.ts";
-import { CODEGRAPH_STORE_ENV } from "../../../lib/workspace/codegraph-store.ts";
-import type { CodegraphProxyTransport } from "../../../lib/providers/codegraph-mcp-client.ts";
+import { registerCodeIntelligence, structuralProviders, type RegisterOptions } from "../../../lib/pi/index.ts";
+import type { ContextEngineCallInfo } from "../../../lib/intelligence/context/engine.ts";
+import { resolveConfig } from "../../../contracts/config.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
+import type { CieIndexManager } from "../../../lib/code-intelligence/indexer.ts";
+import type { CommandResult, CommandRunner } from "../../../contracts/ports.ts";
+import { createHandoffBundle } from "../../../lib/intelligence/context/handoff.ts";
+import { gitFingerprintDetailed } from "../../../lib/intelligence/context/project-wiring.ts";
+import { sha256Hex } from "../../../lib/storage/hash.ts";
+import { workspaceIdFor } from "../../../lib/workspace/identity.ts";
 import { fixture } from "../output/support.ts";
+import { contextFor } from "../workspace/support.ts";
 import { createFakeHost, emit } from "./support.ts";
 
 const roots: string[] = [];
@@ -36,7 +43,7 @@ const LEGACY_SURFACE_PIN = {
   features: { search: false, rewrite: false },
 };
 
-async function harness(baseline = false): Promise<Harness> {
+async function harness(baseline = false, extraOptions: Partial<RegisterOptions> = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "pi-ci-wiring-"));
   roots.push(root);
   const agentDir = join(root, "agent");
@@ -82,6 +89,7 @@ async function harness(baseline = false): Promise<Harness> {
     registerCodeIntelligence(host.pi as never, {
       agentDir: () => agentDir,
       onPromptDiagnostics: (value) => diagnostics.push(value),
+      ...extraOptions,
     });
   } finally {
     for (const [name, value] of previousEnv) {
@@ -367,59 +375,24 @@ describe("extension wiring", () => {
     await configure(agentDir, { features: { search: false } });
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0);
   });
 
-  test("search_many registers once beside search with codemode exposure when the host reports exposure", async () => {
+  test("the removed Codemode batch companion is never registered, and search still registers and answers", async () => {
     const { host, ctx } = await harness(true);
     (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
       { name: "search", exposure: "direct" },
     ];
+    const removedName = ["search", "many"].join("_");
     await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    const many = tools(host).filter((candidate) => candidate.name === "search_many");
-    assert.equal(many.length, 1);
-    assert.equal((many[0] as unknown as { exposure?: string }).exposure, "codemode");
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 1, "registered once");
-  });
-
-  test("search_many is not registered when search is absent from the host active tools", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
-      { name: "search", exposure: "direct" },
-    ];
-    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "never advertised when direct search is not active");
-  });
-
-  test("search_many withdraws to hidden when search leaves the active set on reload and returns when it comes back", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
-      { name: "search", exposure: "direct" },
-    ];
-    let active = ["read", "search", "codemode"];
-    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => active;
-    const exposures = () =>
-      tools(host)
-        .filter((candidate) => candidate.name === "search_many")
-        .map((candidate) => (candidate as unknown as { exposure?: string }).exposure);
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-    assert.deepEqual(exposures(), ["codemode"]);
-    active = ["read", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(exposures().at(-1), "hidden", "withdrawn by re-registering hidden (tools cannot unregister)");
-    active = ["read", "search", "codemode"];
-    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
-    assert.equal(exposures().at(-1), "codemode", "re-registering the codemode definition re-enables it");
-  });
-
-  test("search_many fails closed when the host inventory carries no exposure field", async () => {
-    const { host, ctx } = await harness(true);
-    (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [{ name: "search" }];
-    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === removedName).length, 0, "the batch companion no longer exists");
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "direct search still registers");
-    assert.equal(tools(host).filter((candidate) => candidate.name === "search_many").length, 0, "no direct declaration on an exposure-blind host");
+    const search = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(search);
+    const outcome = await search.execute("call-removed-batch", { query: '"BETA_MARKER"' }, undefined, undefined, ctx);
+    assert.equal(outcome["isError"], undefined, JSON.stringify(outcome));
+    await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+    assert.equal(tools(host).filter((candidate) => candidate.name === removedName).length, 0, "still absent after a reload");
+    assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 1, "search registered once");
   });
 
   test("rewrite is registered by default, once, with no configuration and no project trust", async () => {
@@ -599,178 +572,388 @@ describe("extension wiring", () => {
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
   });
 
-  test("search initializes a missing index on the safe session root (bounded) and falls back honestly when init fails", async () => {
-    const { cwd, host, ctx } = await harness(true);
-    const random = await mkdtemp(join(tmpdir(), "pi-ci-search-bin-"));
-    roots.push(random);
-    const calls = join(random, "calls.log");
-    const binary = join(random, "codegraph");
-    await writeFile(
-      binary,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nif [ "$1" = "status" ]; then\n  printf '{"initialized":false,"version":"1.6.7","projectPath":"%s","lastIndexed":null}\\n' "$3"\n  exit 0\nfi\nexit 1\n`,
-      { mode: 0o755 },
-    );
-    const previousPath = process.env["PATH"];
-    const previousStoreEnv = process.env[CODEGRAPH_STORE_ENV];
-    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
-    process.env[CODEGRAPH_STORE_ENV] = join(random, "store");
+  test("a config with the removed structural value warns, stays byte-identical, is discarded whole, and search still answers via cie", async () => {
+    const { agentDir, cwd, host, ctx, notifications } = await harness(true);
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    const configBytes = JSON.stringify({ providers: { structural: "codegraph" } });
+    await writeFile(join(agentDir, "code-intelligence", "config.json"), configBytes, "utf8");
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+    await writeFile(join(cwd, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(tool, "the search tool was registered");
+    const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
+    assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+    assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
+    assert.equal(await exists(join(cwd, ".codegraph")), false, "no external index may be created");
+    const warning = notifications.find((n) => /config/i.test(n) && /providers\.structural/.test(n)) ?? "";
+    assert.match(warning, /providers\.structural/, `expected a config warning naming the field, got: ${notifications.join(" | ")}`);
+    assert.doesNotMatch(warning, /codegraph/i, "the warning must not echo the removed provider name");
+    assert.equal(await readFile(join(agentDir, "code-intelligence", "config.json"), "utf8"), configBytes, "the invalid config file stays byte-identical");
+    await emitCommand(host, ctx);
+    const doctorReport = notifications.at(-1) ?? "";
+    assert.match(doctorReport, /^config source: defaults$/m, doctorReport);
+    assert.match(doctorReport, /^config discarded: global config providers\.structural \(invalid\)$/m, doctorReport);
+    assert.doesNotMatch(doctorReport, /codegraph/i, "doctor must not echo the removed provider value");
+    await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+  });
+
+  test("a config with any other invalid structural value warns the same way, and explicit cie/none stay silent", async () => {
+    const bad = await harness(true);
+    await mkdir(join(bad.agentDir, "code-intelligence"), { recursive: true });
+    const badBytes = JSON.stringify({ providers: { structural: "bogus-provider" } });
+    await writeFile(join(bad.agentDir, "code-intelligence", "config.json"), badBytes, "utf8");
+    await emit(bad.host, "session_start", { type: "session_start", reason: "startup" }, bad.ctx);
+    assert.ok(bad.notifications.some((n) => /providers\.structural/.test(n)), bad.notifications.join(" | "));
+    assert.equal(await readFile(join(bad.agentDir, "code-intelligence", "config.json"), "utf8"), badBytes);
+    await emit(bad.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, bad.ctx);
+    for (const value of ["cie", "none"] as const) {
+      const good = await harness(true);
+      await mkdir(join(good.agentDir, "code-intelligence"), { recursive: true });
+      await writeFile(join(good.agentDir, "code-intelligence", "config.json"), JSON.stringify({ providers: { structural: value } }), "utf8");
+      await emit(good.host, "session_start", { type: "session_start", reason: "startup" }, good.ctx);
+      assert.equal(good.notifications.some((n) => /providers\.structural/.test(n)), false, `${value} must resolve without a warning`);
+      await emit(good.host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, good.ctx);
+    }
+  });
+
+  test("production search runs through the Context Engine adapter over CIE (plan + verification hook fires, output stays CIE)", async () => {
+    const calls: ContextEngineCallInfo[] = [];
+    const { agentDir, cwd, host, ctx } = await harness(true, { onContextEngineCall: (info) => calls.push(info) });
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-context-engine-"));
+    roots.push(storeRootDir);
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = join(storeRootDir, "cie-index.db");
     try {
-      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-context-engine", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
+      assert.ok(calls.length >= 1, "production search must reach the Context Engine adapter");
+      assert.ok(calls.some((call) => call.operation === "search" && call.query === "refreshSession"), JSON.stringify(calls));
+      assert.ok(calls.some((call) => (call.verification?.supported ?? 0) >= 1), JSON.stringify(calls));
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("structuralProviders selects cie/none by config, with no fallback provider, spawning nothing", async () => {
+    const stateFor = (structural: "cie" | "none") =>
+      ({
+        config: resolveConfig({ projectTrusted: true, global: { providers: { structural } } }).config,
+      }) as unknown as Parameters<typeof structuralProviders>[0];
+    const cie = structuralProviders(stateFor("cie"));
+    assert.ok(cie, "providers.structural=cie composes a provider");
+    assert.deepEqual([...cie.capabilities().languages].sort(), ["javascript", "typescript"]);
+    assert.equal(cie.capabilities().consistentSnapshot, false);
+    assert.equal(cie.providerName, "cie", "the cie composition reports itself as cie");
+    assert.equal(cie.fallbackProviderName, undefined, "no fallback structural provider is injected");
+    await cie.close();
+    assert.equal(structuralProviders(stateFor("none")), undefined, "none composes no structural provider");
+    // The runtime composition imports no dormant structural provider module.
+    const indexSource = await readFile(new URL("../../../lib/pi/index.ts", import.meta.url), "utf8");
+    assert.doesNotMatch(indexSource, /codegraph/i, "lib/pi/index.ts must not reference the dormant provider");
+    assert.doesNotMatch(indexSource, /keeper/i, "lib/pi/index.ts must not wire a keeper");
+  });
+
+  test("search with providers.structural=cie answers from the CIE provider without creating a .codegraph index", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-store-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(
+        join(cwd, "src", "display.ts"),
+        "export function refreshSession(): string { return \"refreshed\"; }\n",
+        "utf8",
+      );
       await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
       const tool = tools(host).find((candidate) => candidate.name === "search");
       assert.ok(tool, "the search tool was registered");
       const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-      // Owner contract (always initialized): on the safe session root the search call
-      // makes one bounded init attempt under the lease/store lock. This fake CLI
-      // refuses it, so the call falls back to text instead of failing — never stale.
-      assert.notEqual(outcome["isError"], true, "a refused init falls back instead of failing the call");
-      const log = await readFile(calls, "utf8");
-      assert.match(log, /^status /m, "the provider inspected the unindexed workspace");
-      assert.equal((log.match(/^init /gm) ?? []).length, 1, "exactly one bounded init attempt for the safe session root");
-      const entries = await readdir(cwd);
-      assert.ok(entries.includes(".codegraph"), "the guarded init bound the managed index link before running the CLI");
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      assert.match(resultText(outcome), /refreshSession/);
+      assert.match(resultText(outcome), /src\/display\.ts/);
+      assert.match(resultText(outcome), /cie \(structural\) answered/, resultText(outcome));
+      assert.doesNotMatch(resultText(outcome), /codegraph \(structural\)/, resultText(outcome));
+      assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE answer must not initialize a CodeGraph index");
+      assert.equal(await exists(storePath), true, "the CIE answer went through the env-isolated index store");
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
     } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
-      if (previousStoreEnv === undefined) delete process.env[CODEGRAPH_STORE_ENV];
-      else process.env[CODEGRAPH_STORE_ENV] = previousStoreEnv;
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
     }
   });
 
-  test("search on an initialized reindex-recommended index performs no maintenance and answers with a truthful limit", async () => {
-    const { cwd, host, ctx } = await harness(true);
-    const random = await mkdtemp(join(tmpdir(), "pi-ci-search-reindex-bin-"));
-    roots.push(random);
-    const calls = join(random, "calls.log");
-    const binary = join(random, "codegraph");
-    const queryNode =
-      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
-    await writeFile(
-      binary,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":true,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  init|sync|index) printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-wal"; printf 'MUTATED' >> "$PWD/.codegraph/codegraph.db-shm" ;;\n  *) exit 1 ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    const previousPath = process.env["PATH"];
-    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
+  test("search with providers.structural=cie stays complete-within-scope despite unsupported-file noise in the workspace", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-complete-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
     try {
-      await mkdir(join(cwd, ".codegraph"), { recursive: true });
-      const indexFiles = {
-        db: join(cwd, ".codegraph", "codegraph.db"),
-        wal: join(cwd, ".codegraph", "codegraph.db-wal"),
-        shm: join(cwd, ".codegraph", "codegraph.db-shm"),
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "README.md"), "# demo\n", "utf8");
+      await writeFile(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }), "utf8");
+      await writeFile(
+        join(cwd, "src", "display.ts"),
+        "export function refreshSession(): string { return \"refreshed\"; }\n",
+        "utf8",
+      );
+      await writeFile(
+        join(cwd, "src", "user.ts"),
+        'import { refreshSession } from "./display.ts";\nexport function useIt(): string { return refreshSession(); }\n',
+        "utf8",
+      );
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const outcome = await tool.execute("call-complete", { query: "refreshSession" }, undefined, undefined, ctx);
+      assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+      const text = resultText(outcome);
+      assert.match(text, /refreshSession/);
+      assert.match(text, /Coverage: complete-within-scope/, text);
+      assert.doesNotMatch(text, /Limitations:/, text);
+      assert.doesNotMatch(text, /index-degraded/, text);
+      const callers = await tool.execute("call-complete-2", { query: "who calls refreshSession?" }, undefined, undefined, ctx);
+      assert.match(resultText(callers), /Coverage: complete-within-scope/, resultText(callers));
+      assert.equal(await exists(join(cwd, ".codegraph")), false);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("search with providers.structural=cie answers multilang (python) callers natively without creating a .codegraph index", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-multilang-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "payload.py"), "def build_payload(item):\n    return str(item)\n", "utf8");
+      await writeFile(join(cwd, "src", "caller.py"), "from payload import build_payload\n\ndef use_payload():\n    return build_payload({})\n", "utf8");
+      await writeFile(join(cwd, "src", "decoy.py"), "def build_payload(item):\n    return None\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const callers = await tool.execute("call-py-1", { query: "who calls build_payload?" }, undefined, undefined, ctx);
+      assert.notEqual(callers["isError"], true, resultText(callers).slice(0, 400));
+      const text = resultText(callers);
+      assert.match(text, /Caller: src\/caller\.py/, text);
+      assert.doesNotMatch(text, /Caller: src\/decoy\.py/, text);
+      assert.match(text, /cie \(structural\) answered/, text);
+      assert.doesNotMatch(text, /cie\+codegraph-fallback/, text);
+      assert.doesNotMatch(text, /codegraph \(structural\)/, text);
+      assert.equal(await exists(join(cwd, ".codegraph")), false, "the CIE multilang answer must not initialize a CodeGraph index");
+      assert.equal(await exists(storePath), true, "the CIE answer went through the env-isolated index store");
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("cie composition injects a lazy session-scoped index manager reused across providers, shared across workspaces, and closed with the provider", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-manager-"));
+    roots.push(root);
+    const storePath = join(root, "cie-store", "cie-index.db");
+    const ws = join(root, "project");
+    const ws2 = join(root, "other-project");
+    for (const dir of [ws, ws2]) {
+      await mkdir(join(dir, "src"), { recursive: true });
+      await writeFile(join(dir, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+    }
+    await writeFile(join(ws, "src", "display.ts"), "export function refreshSession(): string { return \"refreshed\"; }\n", "utf8");
+    await writeFile(join(ws2, "src", "other.ts"), "export function otherWorkspaceSymbol(): string { return \"other\"; }\n", "utf8");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    type SeamState = Parameters<typeof structuralProviders>[0] & { cieIndexManager?: CieIndexManager };
+    const state = {
+      config: resolveConfig({ projectTrusted: true, global: { providers: { structural: "cie" } } }).config,
+      cwd: ws,
+    } as unknown as SeamState;
+    const first = structuralProviders(state);
+    const second = structuralProviders(state);
+    try {
+      assert.ok(first && second, "cie composition yields providers");
+      assert.notEqual(first, second, "each composition is its own provider instance");
+      const manager = state.cieIndexManager;
+      assert.ok(manager, "the session owns a CIE index manager after cie composition");
+      assert.equal(state.cieIndexManager, manager);
+      assert.equal(manager.storePath, storePath, "the manager uses the isolated env store path");
+      assert.equal(manager.status().storeOpened, false, "composition is lazy: no store opened yet");
+      assert.equal(manager.status().closed, false);
+      assert.equal(await exists(storePath), false, "composition created no store file");
+
+      const found = await first.search(contextFor(ws), { term: "refreshSession" });
+      assert.ok(found.status === "ok" || found.status === "partial", `search answered through the manager: ${found.status}`);
+      assert.match(JSON.stringify(found), /refreshSession/);
+      assert.equal(await exists(storePath), true, "the first search opened the isolated store");
+      assert.equal(manager.status().storeOpened, true);
+      assert.equal(manager.status().workspaces[0]?.watching, true, "production composition enables manager filesystem watching (T2)");
+
+      // A second workspace shares the one store (distinct manifest keys) through the same manager.
+      const other = await second.search(contextFor(ws2), { term: "otherWorkspaceSymbol" });
+      assert.ok(other.status === "ok" || other.status === "partial", `second workspace answered: ${other.status}`);
+      assert.match(JSON.stringify(other), /otherWorkspaceSymbol/);
+      assert.equal(manager.status().workspaces.length, 2, "both workspaces registered on the session manager");
+
+      // The second provider instance synchronizes through the same manager/store after an edit.
+      await writeFile(join(ws, "src", "display.ts"), "export function refreshSessionV2(): string { return \"v2\"; }\n", "utf8");
+      const synced = await second.synchronize(contextFor(ws));
+      assert.equal(synced.status, "ok", "synchronize reuses the manager refresh");
+      const afterEdit = await second.search(contextFor(ws), { term: "refreshSessionV2" });
+      assert.match(JSON.stringify(afterEdit), /refreshSessionV2/);
+
+      // Explicit provider close closes only that session manager (the seam has no other owner),
+      // and the next composition lazily recreates a fresh manager over the persisted store.
+      await first.close();
+      assert.equal(manager.status().closed, true, "provider close closed its own index manager");
+      const third = structuralProviders(state);
+      assert.ok(third);
+      try {
+        assert.notEqual(state.cieIndexManager, manager, "a closed manager is replaced, never reused");
+        assert.equal(state.cieIndexManager?.status().closed, false);
+        const reused = await third.search(contextFor(ws), { term: "refreshSessionV2" });
+        assert.ok(reused.status === "ok" || reused.status === "partial", `recreated manager answers from the persisted store: ${reused.status}`);
+        assert.match(JSON.stringify(reused), /refreshSessionV2/);
+      } finally {
+        await third.close();
+      }
+      assert.equal(state.cieIndexManager?.status().closed, true, "the recreated manager closed with its provider");
+    } finally {
+      await second?.close().catch(() => undefined);
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("none composition creates no CIE manager or store", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-cie-none-"));
+    roots.push(root);
+    const storePath = join(root, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    type SeamState = Parameters<typeof structuralProviders>[0] & { cieIndexManager?: CieIndexManager };
+    const stateFor = (structural: "none"): SeamState =>
+      ({
+        config: resolveConfig({ projectTrusted: true, global: { providers: { structural } } }).config,
+        cwd: root,
+      }) as unknown as SeamState;
+    try {
+      const noneState = stateFor("none");
+      assert.equal(structuralProviders(noneState), undefined, "none composes no structural provider");
+      assert.equal(noneState.cieIndexManager, undefined, "no CIE manager for the none branch");
+      assert.equal(await exists(storePath), false, "no CIE store was created");
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("a cie session opens no store at load or session start, closes its manager on shutdown/reload, and persists the store for the next session", async () => {
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-session-store-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    try {
+      assert.equal(await exists(storePath), false, "extension load opened no CIE store");
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function ciePersistedSymbol(): string { return \"persisted\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      assert.equal(await exists(storePath), false, "session start alone opened no CIE store (lazy)");
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const first = await tool.execute("call-1", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(first["isError"], true, resultText(first).slice(0, 400));
+      assert.match(resultText(first), /ciePersistedSymbol/);
+      assert.equal(await exists(storePath), true, "the search opened the isolated store");
+      assert.equal(await exists(join(cwd, ".codegraph")), false);
+
+      // Shutdown releases the session manager; the store file persists for the next session.
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+      assert.equal(await exists(storePath), true, "the store persists after shutdown");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const second = await tool.execute("call-2", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(second["isError"], true, resultText(second).slice(0, 400));
+      assert.match(resultText(second), /ciePersistedSymbol/, "a fresh session manager answers from the persisted store");
+
+      // Reload (start without a preceding shutdown) also releases the previous manager first.
+      await emit(host, "session_start", { type: "session_start", reason: "reload" }, ctx);
+      const third = await tool.execute("call-3", { query: "ciePersistedSymbol" }, undefined, undefined, ctx);
+      assert.notEqual(third["isError"], true, resultText(third).slice(0, 400));
+      assert.match(resultText(third), /ciePersistedSymbol/);
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
+    }
+  });
+
+  test("T2: a successful edit result invalidates the CIE manager so the next search serves new bytes without synchronize", async () => {
+    const storeRootDir = await mkdtemp(join(tmpdir(), "pi-ci-cie-mutation-"));
+    roots.push(storeRootDir);
+    const storePath = join(storeRootDir, "cie-index.db");
+    const previousCieStore = process.env["PI_CIE_INDEX_STORE"];
+    process.env["PI_CIE_INDEX_STORE"] = storePath;
+    const { agentDir, cwd, host, ctx } = await harness(true);
+    try {
+      await configure(agentDir, { features: { search: true }, providers: { structural: "cie" } });
+      await mkdir(join(cwd, "src"), { recursive: true });
+      await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+      await writeFile(join(cwd, "src", "display.ts"), "export function cieBeforeEdit(): string { return \"before\"; }\n", "utf8");
+      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+      const tool = tools(host).find((candidate) => candidate.name === "search");
+      assert.ok(tool, "the search tool was registered");
+      const first = await tool.execute("call-1", { query: "cieBeforeEdit" }, undefined, undefined, ctx);
+      assert.match(resultText(first), /cieBeforeEdit/);
+
+      await writeFile(join(cwd, "src", "display.ts"), "export function cieAfterEdit(): string { return \"after\"; }\n", "utf8");
+      const mutation = {
+        type: "tool_result",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        input: { path: join(cwd, "src", "display.ts") },
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+        details: { path: join(cwd, "src", "display.ts"), patch: "@@\n-cieBeforeEdit\n+cieAfterEdit\n" },
       };
-      await writeFile(indexFiles.db, "OLD-DB", "utf8");
-      await writeFile(indexFiles.wal, "OLD-WAL", "utf8");
-      await writeFile(indexFiles.shm, "OLD-SHM", "utf8");
-      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
-      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-      const tool = tools(host).find((candidate) => candidate.name === "search");
-      assert.ok(tool, "the search tool was registered");
-      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-      assert.notEqual(outcome["isError"], true, "a stale index degrades the answer instead of failing the call");
-      const log = await readFile(calls, "utf8");
-      assert.match(log, /^status /m, "the provider inspected the initialized workspace");
-      assert.doesNotMatch(log, /^(init|sync|index) /m, "search must not maintain an existing index inside the call");
-      assert.equal(await readFile(indexFiles.db, "utf8"), "OLD-DB", "the database bytes are unchanged");
-      assert.equal(await readFile(indexFiles.wal, "utf8"), "OLD-WAL", "the WAL bytes are unchanged");
-      assert.equal(await readFile(indexFiles.shm, "utf8"), "OLD-SHM", "the SHM bytes are unchanged");
-      const indexEntries = await readdir(join(cwd, ".codegraph"));
-      assert.ok(
-        !indexEntries.some((name) => name.startsWith("rebuild-backup-")),
-        "no rebuild backup was created",
-      );
-      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
-      assert.ok(
-        structured.coverage.limits.includes("reindex-recommended"),
-        `the truthful limit is reported: ${JSON.stringify(structured.coverage.limits)}`,
-      );
-      const text = (outcome["content"] as Array<{ text?: unknown }>).map((block) => String(block.text ?? "")).join("\n");
-      assert.match(text, /refreshSession/, "the limited structural evidence still answers");
-    } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
-    }
-  });
+      assert.equal(await emit(host, "tool_result", mutation, ctx), undefined, "mutation observer leaves the result untouched");
 
-  test("explore on an initialized reindex-recommended index still rebuilds it", async () => {
-    const { agentDir, cwd, host, ctx } = await harness();
-    await enableExplore(agentDir);
-    const random = await mkdtemp(join(tmpdir(), "pi-ci-explore-reindex-bin-"));
-    roots.push(random);
-    const calls = join(random, "calls.log");
-    const rebuilt = join(random, "rebuilt");
-    const binary = join(random, "codegraph");
-    const queryNode =
-      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
-    await writeFile(
-      binary,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    const previousPath = process.env["PATH"];
-    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
-    try {
-      await mkdir(join(cwd, ".codegraph"), { recursive: true });
-      const db = join(cwd, ".codegraph", "codegraph.db");
-      await writeFile(db, "OLD-DB", "utf8");
-      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
-      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-      const tool = tools(host).find((candidate) => candidate.name === "explore");
-      assert.ok(tool, "the explore tool was registered");
-      const outcome = await tool.execute("call-1", { query: "refreshSession" }, undefined, undefined, ctx);
-      assert.notEqual(outcome["isError"], true, "explore answers after rebuilding");
-      const log = await readFile(calls, "utf8");
-      assert.match(log, /^index /m, "explore keeps its bounded maintenance rebuild");
-      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
-      const structured = outcome["structuredContent"] as { coverage: { limits: string[] } };
-      assert.ok(
-        !structured.coverage.limits.includes("reindex-recommended"),
-        `a rebuilt index no longer reports the limit: ${JSON.stringify(structured.coverage.limits)}`,
-      );
+      const second = await tool.execute("call-2", { query: "cieAfterEdit" }, undefined, undefined, ctx);
+      assert.notEqual(second["isError"], true, resultText(second).slice(0, 400));
+      assert.match(resultText(second), /cieAfterEdit/, "the search after the edit result sees the new bytes");
+      await emit(host, "session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
     } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
-    }
-  });
-
-  test("a read symbol on an initialized reindex-recommended index keeps its previous maintenance", async () => {
-    const { cwd, host, ctx } = await harness(true);
-    const random = await mkdtemp(join(tmpdir(), "pi-ci-read-reindex-bin-"));
-    roots.push(random);
-    const calls = join(random, "calls.log");
-    const rebuilt = join(random, "rebuilt");
-    const binary = join(random, "codegraph");
-    const queryNode =
-      '[{"node":{"id":"function:refreshSession","kind":"function","name":"refreshSession","qualifiedName":"refreshSession","filePath":"seed.txt","language":"typescript","startLine":1,"endLine":1,"startColumn":1,"endColumn":16,"signature":"(): void","isExported":true},"score":1}]';
-    await writeFile(
-      binary,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in\n  status) if [ -e '${rebuilt}' ]; then rec=false; else rec=true; fi; printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.5","state":"complete","reindexRecommended":%s,"filesWithParseErrors":0,"filesNeedingReindex":0}}\\n' "$3" "$rec" ;;\n  query) printf '%s\\n' '${queryNode}' ;;\n  index) printf 'REBUILT' >> "$PWD/.codegraph/codegraph.db"; : > '${rebuilt}' ;;\n  *) exit 1 ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    const previousPath = process.env["PATH"];
-    process.env["PATH"] = `${random}:${previousPath ?? ""}`;
-    try {
-      await mkdir(join(cwd, ".codegraph"), { recursive: true });
-      const db = join(cwd, ".codegraph", "codegraph.db");
-      await writeFile(db, "OLD-DB", "utf8");
-      await writeFile(join(cwd, "seed.txt"), "refreshSession\n", "utf8");
-      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-      const tool = tools(host).find((candidate) => candidate.name === "read");
-      assert.ok(tool, "the read replacement was registered");
-      const outcome = await tool.execute(
-        "call-1",
-        { path: "seed.txt", symbol: "refreshSession" },
-        undefined,
-        undefined,
-        ctx,
-      );
-      assert.notEqual(outcome["isError"], true, "the symbol read resolves after the previous maintenance");
-      const log = await readFile(calls, "utf8");
-      assert.match(log, /^index /m, "only search is read-only; the read symbol keeps rebuilding a stale index");
-      assert.equal(await readFile(db, "utf8"), "OLD-DBREBUILT", "the rebuild ran in place");
-    } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
+      if (previousCieStore === undefined) delete process.env["PI_CIE_INDEX_STORE"];
+      else process.env["PI_CIE_INDEX_STORE"] = previousCieStore;
     }
   });
 
@@ -2147,101 +2330,21 @@ describe("extension wiring", () => {
   });
 });
 
-describe("codegraph keeper wiring (T1)", () => {
-  test("first touched resolution attaches one fake proxy for the session root; shutdown closes only that child", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-ci-keeper-"));
-    roots.push(root);
-    const cwd = join(root, "project");
-    await mkdir(join(cwd, ".codegraph"), { recursive: true });
-    await writeFile(join(cwd, "seed.ts"), "export const keeperSeed = 1;\n", "utf8");
-    const binDir = join(root, "bin");
-    await mkdir(binDir, { recursive: true });
-    await writeFile(
-      join(binDir, "codegraph"),
-      `#!/bin/sh
-if [ "$1" = "status" ]; then
-  printf '{"initialized":true,"version":"1.6.7","projectPath":"%s","lastIndexed":"2026-01-01T00:00:00.000Z","fileCount":1,"nodeCount":1,"edgeCount":0,"languages":["typescript"],"pendingChanges":{"added":0,"modified":0,"removed":0},"rebuildInProgress":false,"index":{"builtWithVersion":"1.6.7","state":"complete","reindexRecommended":false,"filesWithParseErrors":0}}\n' "$3"
-  exit 0
-fi
-exit 1
-`,
-      { mode: 0o755 },
-    );
-    const transports: Array<CodegraphProxyTransport & { closeCalls: number }> = [];
-    let nextPid = 60_000;
-    const spawner = (_request: { root: string; binary: string }): CodegraphProxyTransport => {
-      const lines: string[] = [];
-      const lineCallbacks: Array<(line: string) => void> = [];
-      const exitCallbacks: Array<(code: number | null) => void> = [];
-      const transport = {
-        pid: nextPid++,
-        lines,
-        closeCalls: 0,
-        exited: false,
-        write(line: string): void {
-          lines.push(line);
-          const message = JSON.parse(line) as { id?: number; method?: string };
-          if (message.method === "ping") {
-            queueMicrotask(() => {
-              const reply = JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} });
-              for (const cb of lineCallbacks) cb(reply);
-            });
-          }
-          if (message.method === "initialize") {
-            queueMicrotask(() => {
-              const reply = JSON.stringify({
-                jsonrpc: "2.0",
-                id: message.id,
-                result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "codegraph", version: "1.6.7" } },
-              });
-              for (const cb of lineCallbacks) cb(reply);
-            });
-          }
-        },
-        onLine(cb: (line: string) => void): void { lineCallbacks.push(cb); },
-        onExit(cb: (code: number | null) => void): void { exitCallbacks.push(cb); },
-        async close(_graceMs: number): Promise<void> {
-          transport.closeCalls += 1;
-          transport.exited = true;
-          for (const cb of exitCallbacks) cb(0);
-        },
-      };
-      transports.push(transport);
-      return transport;
-    };
-    const agentDir = join(root, "agent");
-    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
-    // No config file: shipped defaults (search on) are what the keeper warm keys on.
-    const host = createFakeHost();
-    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read", "grep", "bash", "edit", "write", "find", "ls", "explore", "search", "recall", "rewrite"];
-    const previousPath = process.env["PATH"];
-    process.env["PATH"] = `${binDir}:${previousPath ?? ""}`;
-    try {
-      registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir, codegraphKeeperSpawner: spawner });
-      const ctx = {
-        cwd,
-        model: { provider: "example", id: "model-default" },
-        sessionManager: { getSessionId: () => "session-keeper", getLeafId: () => "leaf-1" },
-        isProjectTrusted: () => false,
-        ui: { notify: () => undefined },
-      };
-      await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
-      assert.equal(transports.length, 0, "session_start alone spawns nothing and probes no CLI");
-      const tool = (host.tools as unknown as Array<{ name: string; execute: Function }>).find((c) => c.name === "search");
-      assert.ok(tool, "the search tool was registered");
-      await tool.execute("call-1", { query: "keeperSeed" }, undefined, undefined, ctx);
-      // The touched resolution attaches exactly one proxy for the session root.
-      const deadline = Date.now() + 5_000;
-      while (transports.length === 0 && Date.now() < deadline) {
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-      }
-      assert.equal(transports.length, 1, "session_start attached one keeper proxy");
-      await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
-      assert.equal(transports[0]?.closeCalls, 1, "shutdown closed only this session's proxy child");
-    } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
-    }
+describe("workspace resolution spawns no keeper", () => {
+  test("a search call resolves its workspace without creating an external index or keeper line", async () => {
+    const { cwd, host, ctx, notifications } = await harness(true);
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", type: "module" }), "utf8");
+    await writeFile(join(cwd, "src", "seed.ts"), "export const keeperSeed = 1;\n", "utf8");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const tool = tools(host).find((candidate) => candidate.name === "search");
+    assert.ok(tool, "the search tool was registered");
+    const outcome = await tool.execute("call-1", { query: "keeperSeed" }, undefined, undefined, ctx);
+    assert.notEqual(outcome["isError"], true, resultText(outcome).slice(0, 400));
+    assert.equal(await exists(join(cwd, ".codegraph")), false, "workspace resolution must not create an external index");
+    await emitCommand(host, ctx);
+    assert.doesNotMatch(notifications.at(-1) ?? "", /keeper/i, "doctor reports no keeper state");
+    await emit(host, "session_shutdown", { type: "session_shutdown" }, ctx);
   });
 });
 
@@ -2315,6 +2418,379 @@ async function emitCommand(host: Harness["host"], ctx: Record<string, unknown>):
   assert.ok(handler, "doctor command was not registered");
   await handler("doctor", ctx as never);
 }
+
+describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", () => {
+  interface FakeRunner extends CommandRunner { calls: Array<{ command: string; args: readonly string[] }>; }
+  function fakeRunner(opts: { status?: string; lintStdout?: string; lintStderr?: string } = {}): FakeRunner {
+    const calls: FakeRunner["calls"] = [];
+    return {
+      calls,
+      async run(command, request) {
+        calls.push({ command, args: request.args });
+        const base: CommandResult = { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false, cancelled: false, truncated: false };
+        if (command === "git" && request.args.includes("rev-parse")) return { ...base, stdout: "head-fixed\n" };
+        if (command === "git" && request.args.includes("status")) return { ...base, stdout: opts.status ?? "" };
+        if (command === "git" && request.args.includes("diff") && request.args.includes("--name-status")) return { ...base, stdout: "M\u0000src/app.py\u0000" };
+        if (command === "git" && request.args.includes("diff")) return { ...base, stdout: "" };
+        if (command === "git") return { ...base, exitCode: 1, stderr: "unexpected git call" };
+        return { ...base, exitCode: 1, stdout: opts.lintStdout ?? "", stderr: opts.lintStderr ?? "" };
+      },
+    } as FakeRunner;
+  }
+  async function emitPrompt(host: Harness["host"], ctx: Record<string, unknown>): Promise<string> {
+    const event = promptEvent();
+    await emit(host, "before_agent_start", event, ctx);
+    return (event.systemPromptOptions as { sections: Record<string, string> }).sections[PROMPT_SECTION_ID] ?? "";
+  }
+  async function start(host: Harness["host"], ctx: Record<string, unknown>): Promise<void> {
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+  }
+
+  test("projectContext: second dirty AGENTS.md edit delivers fresh rules; ecosystem + textual diff are labelled in production", async () => {
+    const runner = fakeRunner({ status: " M AGENTS.md\u0000 M src/app.py\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "AGENTS.md"), "rule v1\n", "utf8");
+    await writeFile(join(cwd, "src/app.py"), "print(1)\n", "utf8");
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    await start(host, ctx);
+    const first = await emitPrompt(host, ctx);
+    assert.match(first, /rule v1/);
+    assert.match(first, /js-ts|npm/, `ecosystem discovery delivered: ${first}`);
+    assert.match(first, /src\/app\.py/, `changed file labelled: ${first}`);
+    assert.match(first, /textual-fallback|textual/, `honest textual diff label: ${first}`);
+    await writeFile(join(cwd, "AGENTS.md"), "rule v2 fresh\n", "utf8");
+    const second = await emitPrompt(host, ctx);
+    assert.match(second, /rule v2 fresh/, `second dirty edit must not serve stale cached rules: ${second}`);
+    assert.doesNotMatch(second, /rule v1/);
+  });
+
+  test("projectContext reports the default nested-rule depth limit in the prompt", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner() });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "AGENTS.md"), "root rule");
+    await mkdir(join(cwd, "a/b/c/d/e"), { recursive: true });
+    await writeFile(join(cwd, "a/b/c/d/e/AGENTS.md"), "beyond depth marker");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /root rule/);
+    assert.doesNotMatch(text, /beyond depth marker/);
+    assert.match(text, /max-nested-rule-depth:4/);
+  });
+
+  test("staticAnalysis: detected lint command runs in production through the injected runner (banner stdout + diagnostic stderr)", async () => {
+    const runner = fakeRunner({
+      status: "",
+      lintStdout: "$ npm run lint\nprogress...\n",
+      lintStderr: "src/a.ts(1,1): error TS1000: broken\n",
+    });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", scripts: { lint: "eslint ." } }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.ok(runner.calls.some((c) => c.command === "npm" && c.args.includes("lint")), JSON.stringify(runner.calls));
+    assert.match(text, /Static analysis/);
+    assert.match(text, /TS1000/);
+  });
+
+  test("staticAnalysis: package-lock.json alone (no lint script in package.json) never invokes a lint command", async () => {
+    const runner = fakeRunner({ status: "", lintStdout: "src/a.ts(1,1): error TS1000: broken\n" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.ok(!runner.calls.some((c) => c.command === "npm"), `lockfile alone must not run npm: ${JSON.stringify(runner.calls)}`);
+    assert.doesNotMatch(text, /TS1000/);
+    assert.match(text, /lint command: unknown/, text);
+  });
+
+  test("projectContext: nested new/AGENTS.md edit delivers fresh nested rules in production (prompts disabled)", async () => {
+    const runner = fakeRunner({ status: " M new/AGENTS.md\u0000" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "new"), { recursive: true });
+    await writeFile(join(cwd, "new", "AGENTS.md"), "nested rule v1\n", "utf8");
+    await start(host, ctx);
+    const first = await emitPrompt(host, ctx);
+    assert.match(first, /nested rule v1/, `nested rule must reach the production prompt: ${first}`);
+    assert.doesNotMatch(first, /Project rules: unknown/);
+    await writeFile(join(cwd, "new", "AGENTS.md"), "nested rule v2 fresh\n", "utf8");
+    const second = await emitPrompt(host, ctx);
+    assert.match(second, /nested rule v2 fresh/, `second nested edit must not serve stale/unknown rules: ${second}`);
+    assert.doesNotMatch(second, /nested rule v1/);
+  });
+
+  test("staticAnalysis: lint script only in nested packages/ui/package.json runs bounded in that package dir, never at the root", async () => {
+    const calls: Array<{ command: string; args: readonly string[]; cwd?: string }> = [];
+    const runner = {
+      calls,
+      async run(command: string, request: { args: readonly string[]; cwd?: string }) {
+        calls.push({ command, args: request.args, cwd: request.cwd });
+        const base: CommandResult = { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false, cancelled: false, truncated: false };
+        if (command === "git" && request.args.includes("rev-parse")) return { ...base, stdout: "head-fixed\n" };
+        if (command === "git" && request.args.includes("status")) return { ...base, stdout: " M packages/ui/package.json\u0000" };
+        if (command === "git" && request.args.includes("diff") && request.args.includes("--name-status")) return { ...base, stdout: "M\u0000packages/ui/package.json\u0000" };
+        if (command === "git") return { ...base, stdout: "" };
+        return { ...base, exitCode: 1, stdout: "", stderr: "src/bad.ts(1,1): error TS9999: nested lint diag\n" };
+      },
+    } as never;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "packages", "ui"), { recursive: true });
+    await writeFile(join(cwd, "packages", "ui", "package.json"), JSON.stringify({ name: "ui", scripts: { lint: "eslint ." } }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    const npmCalls = calls.filter((c) => c.command === "npm");
+    assert.ok(npmCalls.length >= 1, `nested lint must run: ${JSON.stringify(calls)}`);
+    for (const call of npmCalls) {
+      assert.ok(call.args.includes("lint"), JSON.stringify(call));
+      assert.ok((call.cwd ?? "").endsWith(join("packages", "ui")), `lint must run in the package dir, not the root: ${JSON.stringify(call)} (workspace ${cwd})`);
+    }
+    assert.match(text, /TS9999/, text);
+    assert.match(text, /packages\/ui\/package\.json/, `provenance names the nested manifest: ${text}`);
+  });
+
+  test("discovers lint in a clean nested package and runs it only there", async () => {
+    const calls: Array<{ args: readonly string[]; cwd?: string }> = [];
+    const clean = fakeRunner({ status: "" });
+    const runner: CommandRunner = {
+      async run(command, request) {
+        if (command === "git") {
+          if (request.args.includes("diff")) {
+            return { ...(await clean.run(command, request)), stdout: "" };
+          }
+          return clean.run(command, request);
+        }
+        calls.push({ args: request.args, cwd: request.cwd });
+        return {
+          exitCode: 1, signal: null, stdout: "lint startup\n",
+          stderr: "src/bad.ts(4,2): error TS9999: nested lint\n",
+          durationMs: 1, timedOut: false, cancelled: false, truncated: false,
+        };
+      },
+    };
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    const packageDir = join(cwd, "packages", "ui");
+    await mkdir(packageDir, { recursive: true });
+    await writeFile(join(packageDir, "package.json"), '{"scripts":{"lint":"check"}}');
+    await writeFile(join(cwd, "package-lock.json"), "{}");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.deepEqual(calls, [{ args: ["run", "lint"], cwd: packageDir }]);
+    assert.match(text, /TS9999/);
+  });
+
+  test("does not silently report an uninspected ninth package script as absent", async () => {
+    const runner = fakeRunner({ status: "", lintStderr: "a.ts(1,1): error TS9997: lint\n" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package-lock.json"), "{}");
+    for (let i = 1; i <= 9; i++) {
+      const dir = join(cwd, `pkg${i}`);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "package.json"), JSON.stringify({ scripts: i === 9 ? { lint: "lint-fixture" } : {} }));
+    }
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    const npm = runner.calls.filter(call => call.command === "npm");
+    if (npm.length === 0) {
+      assert.match(text, /(?:package|manifest)[^\n]*(?:incomplete|cap|limit)/i);
+      assert.doesNotMatch(text, /no lint script in package\.json/);
+    } else {
+      assert.deepEqual(npm.map(call => call.args), [["run", "lint"]]);
+      assert.match(text, /TS9997/);
+    }
+  });
+
+  test("projectContext: incomplete nested-manifest walk never claims no lint script (blocker 1 production)", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
+    await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
+    const deep = join(cwd, "a/b/c/d/e/f/g");
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, "package.json"), JSON.stringify({ scripts: { lint: "eslint ." } }), "utf8");
+    await writeFile(join(deep, "package-lock.json"), "{}", "utf8");
+    (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted = () => true;
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /max-nested-manifest-depth:6/, text);
+    assert.doesNotMatch(text, /no lint script in package\.json/, `incomplete walk must not claim lint absence: ${text}`);
+    assert.match(text, /lint command: unknown[^\n]*incomplete/, text);
+    assert.ok(!runner.calls.some((c) => c.command === "npm"), "undiscovered lint script must never run");
+  });
+
+  test("projectContext clean checkout: nested a/gradlew binds ./gradlew for a/build.gradle (blocker 2 production)", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "a"), { recursive: true });
+    await writeFile(join(cwd, "a", "build.gradle"), "plugins {}\n", "utf8");
+    await writeFile(join(cwd, "a", "gradlew"), "#!/bin/sh\n", "utf8");
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /\.\/gradlew build/, text);
+    assert.match(text, /\.\/gradlew test/, text);
+    assert.match(text, /a\/gradlew/, `wrapper provenance named: ${text}`);
+    assert.doesNotMatch(text, /Detected build command \(gradle[^)]*\): gradle build/, text);
+  });
+
+  test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
+    const secretClient = {
+      context: async () => [{ id: "1", title: "creds password=supersecretvalue", content: "ordinary note", project: "demo" }],
+      search: async () => [],
+      save: async () => ({ id: "w" }),
+      update: async () => ({ id: "w" }),
+      capabilities: () => ({ available: true, writesEnabled: false }),
+    };
+    const h1 = await harness(false, { memoryClient: secretClient as never });
+    await configure(h1.agentDir, { features: { memoryContext: true }, prompts: { enabled: false } });
+    await start(h1.host, h1.ctx);
+    const text1 = await emitPrompt(h1.host, h1.ctx);
+    assert.match(text1, /advisory/i);
+    assert.ok(!text1.includes("supersecretvalue"), text1);
+
+    const blankClient = {
+      ...secretClient,
+      context: async () => [{ id: "1", title: "Note", content: "  \n\t ", project: "demo" }],
+    };
+    const h2 = await harness(false, { memoryClient: blankClient as never });
+    await configure(h2.agentDir, { features: { memoryContext: true }, prompts: { enabled: false } });
+    await start(h2.host, h2.ctx);
+    const text2 = await emitPrompt(h2.host, h2.ctx);
+    assert.ok(!/advisory/i.test(text2), `whitespace-only memory must be omitted: ${text2}`);
+    assert.equal(h2.diagnostics.at(-1)?.memory?.status, "omitted");
+  });
+
+  test("handoffContext: dirty mismatch re-retrieves fresh spans (sender spans withheld); cross-worktree rejected", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "src/app.py"), "def kept(): pass\ndef sender_v1(): pass\n", "utf8");
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", contentHash: sha256Hex(new TextEncoder().encode("def kept(): pass\ndef sender_v1(): pass\n")), symbol: "kept", startLine: 1, endLine: 1 }],
+    });
+    await start(host, ctx);
+    // Receiver worktree has since moved on: revision mismatch must re-retrieve.
+    await writeFile(join(cwd, "src/app.py"), "def kept(): pass\ndef receiver_v2(): pass\n", "utf8");
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /re-retrieved/i, `mismatch re-retrieves instead of reusing sender spans: ${text}`);
+    assert.match(text, /revision mismatch/, `a true revision mismatch keeps its wording: ${text}`);
+    assert.match(text, /src\/app\.py/);
+    assert.match(text, /textual-partial/, "labels preserved, never upgraded");
+    assert.doesNotMatch(text, /verified worktree\+revision; labels preserved, never upgraded\)\n- src\/app\.py.*kept/);
+    // Cross-worktree bundle: rejected outright, nothing delivered.
+    bundle = createHandoffBundle({
+      identity: { id: "some-other-worktree" },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "textual-partial", symbol: "senderSym" }],
+    });
+    const rejected = await emitPrompt(host, ctx);
+    assert.ok(!rejected.includes("senderSym") && !/Handoff/.test(rejected), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+
+  test("hashless handoff re-retrieval does not claim a matching revision changed", async () => {
+    const runner = fakeRunner({ status: "" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "app.py"), "def kept(): pass\n");
+    const { fingerprint } = await gitFingerprintDetailed(runner, { workspaceRoot: cwd });
+    assert.ok(fingerprint);
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: fingerprint },
+      spans: [{ relativePath: "app.py", symbol: "kept", startLine: 1, endLine: 1, language: "python", tier: "textual-partial" }],
+    });
+    await start(host, ctx);
+    const text = await emitPrompt(host, ctx);
+    assert.match(text, /Handoff \(re-retrieved/);
+    assert.match(text, /app\.py:1-1 kept \(python, textual-partial\)/);
+    assert.doesNotMatch(text, /revision mismatch/);
+    assert.match(text, /could not be verified/, `hashless re-retrieval names its real reason: ${text}`);
+  });
+
+  test("T3: does not request a lint script from an untrusted workspace", async () => {
+    const runner = fakeRunner({ status: "" });
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const dir = join(cwd, "apps", "ui");
+    const manifest = JSON.stringify({ scripts: { lint: "node --version" } });
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "package.json"), manifest);
+    await writeFile(join(dir, "package-lock.json"), "{}");
+    await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
+    await start(host, ctx);
+    await emitPrompt(host, ctx);
+    assert.deepEqual(runner.calls.filter(({ command }) => command !== "git"), []);
+    assert.equal(await readFile(join(dir, "package.json"), "utf8"), manifest);
+  });
+
+  test("T7: built-in reread withholds spans whose file resolves outside the workspace", async () => {
+    const { symlink } = await import("node:fs/promises");
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner({ status: "" }), handoffBundle: () => bundle });
+    const sibling = join(cwd, "..", "sibling.py");
+    const bytes = "def sibling_marker(): pass\n";
+    await writeFile(sibling, bytes);
+    await symlink(sibling, join(cwd, "module.py"));
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-revision" },
+      spans: [{ relativePath: "module.py", symbol: "sibling_marker", language: "python", tier: "textual-partial", startLine: 1, endLine: 1 }],
+    });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await start(host, ctx);
+    assert.doesNotMatch(await emitPrompt(host, ctx), /sibling_marker/);
+    assert.equal(await readFile(sibling, "utf8"), bytes);
+  });
+
+  test("handoffContext built-in reread: dirty Python edit deleting oldGo withholds the stale verified span", async () => {
+    const runner = fakeRunner({ status: " M src/app.py\u0000" });
+    let bundle: ReturnType<typeof createHandoffBundle> | undefined;
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner, handoffBundle: () => bundle });
+    await configure(agentDir, { features: { handoffContext: true }, prompts: { enabled: false } });
+    await mkdir(join(cwd, "src"), { recursive: true });
+    await writeFile(join(cwd, "src/app.py"), "def oldGo():\n    return 1\n", "utf8");
+    bundle = createHandoffBundle({
+      identity: { id: workspaceIdFor(cwd) },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "verified-syntax", contentHash: sha256Hex(new TextEncoder().encode("def oldGo():\n    return 1\n")), symbol: "oldGo", startLine: 1, endLine: 2 }],
+    });
+    await start(host, ctx);
+    // Dirty receiver edit deletes oldGo; the built-in reread must not re-emit
+    // the deleted symbol as verified — honest re-retrieve with nothing delivered.
+    await writeFile(join(cwd, "src/app.py"), "def newGo():\n    return 2\n", "utf8");
+    const text = await emitPrompt(host, ctx);
+    assert.doesNotMatch(text, /oldGo/, `deleted symbol must never be re-emitted: ${text}`);
+    assert.ok(!/Handoff/.test(text), `no handoff span may be delivered for a deleted symbol: ${text}`);
+    // Cross-worktree rejection still holds on the same production path.
+    bundle = createHandoffBundle({
+      identity: { id: "some-other-worktree" },
+      revision: { dirtyFingerprint: "sender-dirty-v1" },
+      spans: [{ relativePath: "src/app.py", language: "python", tier: "verified-syntax", symbol: "oldGo", startLine: 1, endLine: 2 }],
+    });
+    const rejected = await emitPrompt(host, ctx);
+    assert.ok(!/Handoff/.test(rejected) && !rejected.includes("oldGo"), `cross-worktree must deliver nothing: ${rejected}`);
+  });
+});
 
 async function exists(path: string): Promise<boolean> {
   try {

@@ -254,25 +254,35 @@ test("formatDoctorReport states the explore flag, provider readiness and index s
     features: { explore: true },
     explore: { enabled: true, provider: { status: "ready", indexState: "ready" } },
   });
-  assert.match(report, /^explore: on \(codegraph: ready; index: ready\)$/m);
+  assert.match(report, /^explore: on \(structural: ready; index: ready\)$/m);
+});
+
+test("a structural provider that was not probed reports that honestly", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: true },
+    explore: { enabled: true },
+  });
+  assert.match(report, /^explore: on \(structural provider not probed\)$/m);
 });
 
 test("an unavailable or uninitialized provider is named with its reason", () => {
   const unavailable: DoctorExploreState = {
     enabled: true,
-    provider: { status: "unavailable", detail: "codegraph is not installed on PATH" },
+    provider: { status: "unavailable", detail: "structural backend is not installed on PATH" },
   };
   const missing: DoctorExploreState = {
     enabled: true,
-    provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+    provider: { status: "missing", detail: "structural index is not initialized", indexState: "missing" },
   };
   assert.match(
     formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: unavailable }),
-    /^explore: on \(codegraph: unavailable — codegraph is not installed on PATH\)$/m,
+    /^explore: on \(structural: unavailable — structural backend is not installed on PATH\)$/m,
   );
   assert.match(
     formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT, features: { explore: true }, explore: missing }),
-    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+    /^explore: on \(structural: not-initialized; index: missing — structural index is not initialized\)$/m,
   );
 });
 
@@ -296,7 +306,7 @@ test("formatDoctorReport reports running CLI, minimum/tested and index build dia
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: yes\)$/m,
+    /^explore: on \(structural: ready; index: ready; cli: 1\.6\.5 \(min 1\.6\.5, tested 1\.6\.7\); built with: 1\.6\.5; reindex recommended: yes\)$/m,
   );
 });
 
@@ -309,7 +319,7 @@ test("an old CLI is reported with found version, minimum and upgrade guidance", 
       enabled: true,
       provider: {
         status: "unavailable",
-        detail: "CodeGraph CLI 1.6.4 is below the required minimum 1.6.5; run `codegraph upgrade`",
+        detail: "structural CLI 1.6.4 is below the required minimum 1.6.5; run `structural upgrade`",
         cliVersion: "1.6.4",
         minimumVersion: "1.6.5",
         testedVersion: "1.6.7",
@@ -318,7 +328,7 @@ test("an old CLI is reported with found version, minimum and upgrade guidance", 
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: unavailable; cli: 1\.6\.4 \(min 1\.6\.5, tested 1\.6\.7\) — CodeGraph CLI 1\.6\.4 .*codegraph upgrade.*\)$/m,
+    /^explore: on \(structural: unavailable; cli: 1\.6\.4 \(min 1\.6\.5, tested 1\.6\.7\) — structural CLI 1\.6\.4 .*structural upgrade.*\)$/m,
   );
 });
 
@@ -331,7 +341,7 @@ test("a missing CLI stays unavailable and still reports minimum/tested hints", (
       enabled: true,
       provider: {
         status: "unavailable",
-        detail: "codegraph is not installed on PATH",
+        detail: "structural backend is not installed on PATH",
         minimumVersion: "1.6.5",
         testedVersion: "1.6.7",
       },
@@ -339,7 +349,7 @@ test("a missing CLI stays unavailable and still reports minimum/tested hints", (
   });
   assert.match(
     report,
-    /^explore: on \(codegraph: unavailable; cli: unavailable \(min 1\.6\.5, tested 1\.6\.7\) — codegraph is not installed on PATH\)$/m,
+    /^explore: on \(structural: unavailable; cli: unavailable \(min 1\.6\.5, tested 1\.6\.7\) — structural backend is not installed on PATH\)$/m,
   );
 });
 
@@ -356,7 +366,7 @@ test("the doctor command reports live explore state alongside the store", async 
 
   await handler(DOCTOR_ARGUMENT, ctx);
 
-  assert.match(messages[0] ?? "", /^explore: on \(codegraph: ready; index: ready\)$/m);
+  assert.match(messages[0] ?? "", /^explore: on \(structural: ready; index: ready\)$/m);
   assert.match(messages[0] ?? "", /^recall store: opened$/m);
 });
 
@@ -515,7 +525,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
         telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 100 }),
         telemetryEvent({
           callId: "explore-1:child:1",
-          operation: "codegraph",
+          operation: "cie",
           nested: true,
           parentCallId: "explore-1",
         }),
@@ -528,7 +538,7 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
     [
       "pi-code-intelligence doctor",
       "package version: 0.1.0",
-      "explore: on (codegraph: ready; index: ready)",
+      "explore: on (structural: ready; index: ready)",
       "host capabilities:",
       "  registerTool: present",
       "  registerCommand: present",
@@ -552,9 +562,13 @@ test("a healthy session reports the source, mapping, ownership, bounds, schema a
       "prefetch: off (prompts.enabled is off; no prompt hook is registered)",
       "output: safe (max delta chain: 3, raw retention: off, retention days: 7, store MiB: 128)",
       "telemetry: on (events: 3, calls: 2, backend calls: 1, bytes: 500)",
+      "  token ledger: 500 delivered bytes, 125 estimated tokens (bytes/4, telemetry-only; no cutoff)",
+      "  ledger provider/cie: 1 entry, 0 bytes, 0 tokens",
+      "  ledger tool/explore: 1 entry, 400 bytes, 100 tokens",
+      "  ledger tool/recall: 1 entry, 100 bytes, 25 tokens",
       "  explore: calls: 1, bytes: 400",
       "  recall: calls: 1, bytes: 100",
-      "  codegraph: calls: 1, bytes: 0",
+      "  cie: calls: 1, bytes: 0",
     ].join("\n"),
   );
 });
@@ -567,7 +581,7 @@ test("an unavailable store reports no schema and claims no measurement", () => {
     storage: { status: "unavailable", reason: "database-open-failed" },
     explore: {
       enabled: true,
-      provider: { status: "missing", detail: "CodeGraph index is not initialized", indexState: "missing" },
+      provider: { status: "missing", detail: "structural index is not initialized", indexState: "missing" },
     },
     config: configState(),
   });
@@ -575,7 +589,7 @@ test("an unavailable store reports no schema and claims no measurement", () => {
   assert.match(report, /^recall store: unavailable \(database-open-failed\)$/m);
   assert.match(
     report,
-    /^explore: on \(codegraph: not-initialized; index: missing — CodeGraph index is not initialized\)$/m,
+    /^explore: on \(structural: not-initialized; index: missing — structural index is not initialized\)$/m,
   );
   assert.match(report, /^telemetry: on \(no measurements: the store is not open\)$/m);
   assert.doesNotMatch(report, /^store schema:/m);
@@ -607,6 +621,34 @@ test("an untrusted project is named with the defaults it fell back to", () => {
 
   assert.match(report, /^config source: defaults$/m);
   assert.match(report, /^project config: ignored \(the project is not trusted\)$/m);
+});
+
+test("a discarded invalid config layer is surfaced beside the effective source, naming only layer, field and code", () => {
+  const report = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    features: { explore: false },
+    config: configState({}, {
+      layers: [],
+      projectTrusted: true,
+      discardedConfig: ["global config providers.structural (invalid)"],
+    }),
+  });
+  assert.match(report, /^config source: defaults$/m);
+  assert.match(report, /^config discarded: global config providers\.structural \(invalid\)$/m);
+  assert.doesNotMatch(report, /discarded.*bogus|bogus-provider/);
+});
+
+test("valid cie/none selections (no discarded layer) stay silent", () => {
+  for (const structural of ["cie", "none"] as const) {
+    const report = formatDoctorReport({
+      version: "0.1.0",
+      capabilities: ALL_PRESENT,
+      config: configState({ providers: { structural, textual: "ripgrep" } }, { layers: ["global"] }),
+    });
+    assert.match(report, /^config source: global file$/m);
+    assert.doesNotMatch(report, /^config discarded:/m);
+  }
 });
 
 test("a trusted project with no file reports plain defaults as trusted", () => {
@@ -748,7 +790,7 @@ test("metric counts are aggregated per name and disclose what was not retained",
         telemetryEvent({ callId: "explore-1", outputBytes: 400 }),
         telemetryEvent({ callId: "explore-2", outputBytes: 100 }),
         telemetryEvent({ callId: "recall-1", operation: "recall", outputBytes: 50 }),
-        telemetryEvent({ callId: "explore-1:child:1", operation: "codegraph", nested: true }),
+        telemetryEvent({ callId: "explore-1:child:1", operation: "cie", nested: true }),
         telemetryEvent({ callId: "telemetry-1", operation: "telemetry", outcome: "partial", dropped: 2 }),
       ],
       omitted: 5,
@@ -762,7 +804,7 @@ test("metric counts are aggregated per name and disclose what was not retained",
   assert.deepEqual(report.split("\n").slice(-3), [
     "  explore: calls: 2, bytes: 500",
     "  recall: calls: 1, bytes: 50",
-    "  codegraph: calls: 1, bytes: 0",
+    "  cie: calls: 1, bytes: 0",
   ]);
   assert.match(report, /^store schema: version 2, warnings: none$/m);
 });
@@ -1246,6 +1288,32 @@ test("doctor reports provider tokens, cost sources and TTFT only for observed re
   assert.match(report, /^  ttft: avg 250 ms over 1 response\(s\), max 250 ms$/m);
   assert.match(report, /^  turn duration: avg 900 ms over 1 response\(s\), max 900 ms$/m);
   assert.match(report, /^  token estimate: 100 \(bytes\/4, not billing\)$/m);
+  // Slice 5: the token ledger rides the same telemetry block, telemetry-only (no cutoff).
+  assert.match(report, /^  token ledger: 400 delivered bytes, 100 estimated tokens/m);
+  assert.match(report, /ledger tool\/explore: 1 entry, 400 bytes, 100 tokens/);
+  assert.match(report, /token ledger cache: read 30 over 1 report\(s\), write 10 over 1 report\(s\)/);
+});
+
+test("doctor reports the slice 6 memory boundary and slice 7 handoff only when wired", () => {
+  const bare = formatDoctorReport({ version: "0.1.0", capabilities: ALL_PRESENT });
+  assert.doesNotMatch(bare, /^memory:/m);
+  assert.doesNotMatch(bare, /^handoff:/m);
+
+  const off = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    memory: { enabled: false, clientInjected: false, writesEnabled: false },
+  });
+  assert.match(off, /^memory: off .*writes off/m);
+
+  const unavailable = formatDoctorReport({
+    version: "0.1.0",
+    capabilities: ALL_PRESENT,
+    memory: { enabled: true, clientInjected: false, writesEnabled: false },
+    handoff: { status: "rejected", spans: 0 },
+  });
+  assert.match(unavailable, /^memory: unavailable \(no host-supplied client/m);
+  assert.match(unavailable, /^handoff: rejected/m);
 });
 
 test("doctor keeps estimated catalog cost distinct from provider-reported and bytes/4", () => {

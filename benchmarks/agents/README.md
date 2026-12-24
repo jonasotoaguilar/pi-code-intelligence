@@ -52,7 +52,7 @@ launched) with the names that exist.
 | `hard` | `corpus/hard/tasks.ts`, 4 | A, C, `REPLACEMENT_ARMS` R | 12 | `corpus/hard/fixtures/service-repo` and pinned clones |
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
-| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable Q | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
+| `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX, SI, SC | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
@@ -207,6 +207,157 @@ npm run bench:agents:plan -- --suite arch --arms A,S --repetitions 3 --max-attem
 ```
 
 Use identical task prompts that do not name `search`. Compare verified success, turns and wall time (including cold index work); report tokens and cost separately. A declaration is not adoption: inspect `search` calls and the resulting evidence before attributing any change to retrieval. Report architecture tasks that hit a ceiling separately from composite tasks, with their sample sizes and any failed cells. This plan does not authorize a live run.
+
+### Search-adoption experiments (`SB`, `SG`, `SX`, `SI`, `SC`)
+
+`SEARCH_ADOPTION_ARMS` is a separate list, never appended to `ARMS`, `SEARCH_WORKFLOW_ARMS` or any
+recorded list, so every default suite plan and cell count is unchanged. All five arms sit on the
+`S` base: the same `integration: replacement` for `bash` with the quiet-tools `cellEnv` (so the
+ownership recorder loads) and the production read/edit/bash replacement surface. `SB`/`SG`/`SX` get
+the production default feature layer `{}` (like `S`/`Q`); `SI` instead gets `{features:{search:false}}`,
+which suppresses the package's production `search` registration so its bench extension can register
+the real tool name `search` (see below). `SC` instead gets `{providers:{structural:"cie"}}` (see
+below) and lives in its own `SEARCH_CIE_ARMS` list, so `SEARCH_ADOPTION_ARMS` keeps its pinned
+four members. They are selectable with `--arms` on `arch` and `workflow`.
+
+| Arm | Mechanism | Extensions | Tools vs `S` |
+|---|---|---|---|
+| `SB` | Strict prohibition prompt section + bash→search/read bridge examples + cost/turn-efficient search patterns | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S` (`search`); `backendTools: ["search"]` |
+| `SG` | Mechanical `tool_call` guard: blocks the first discovery-class bash command per session | `extensions/index.ts`, `benchmarks/agents/extensions/bash-discovery-guard.ts` | same as `S` (`search`); `backendTools: ["search"]` |
+| `SX` | Benchmark-only `bash_exploring` alias (question-oriented `query`) instead of `search` | `extensions/index.ts`, `benchmarks/agents/extensions/bash-exploring.ts` | `search` swapped for `bash_exploring`; `backendTools: ["bash_exploring"]` |
+| `SI` | Benchmark-only multi-valued `command` intents (`grep`/`symbols`/`tests`/`callers`/`impact`/`related`/`flow`, single or deduped array) extending the production `search` schema | `extensions/index.ts`, `benchmarks/agents/extensions/search-intents.ts` | same as `S` (real tool name `search`); `backendTools: ["search"]`; layer `{features:{search:false}}` |
+| `SC` | `SB`'s strict rule on the `S` base with the opt-in first-party CIE structural provider (`providers.structural: "cie"`) as the primary provider | `extensions/index.ts`, `benchmarks/agents/extensions/search-strict-rule.ts` | same as `S`/`SB` (`search`); `backendTools: ["search"]`; layer `{providers:{structural:"cie"}}` |
+
+**Strict rule (`SB`)** emits one stable section (`search_strict_rule`, 1199 UTF-8 bytes, budget 1200)
+through `systemPromptOptions.sections` in `before_agent_start` only while `search` is selected. It
+prohibits bash `cat`/`grep`/`rg`/`sed`/`find`/`ls`/`awk` for exploring, reading or editing source
+(builds, tests and git remain bash) and maps bash chains to one production-shaped call each:
+`search({query:"X"})` / `search({query:"who calls X?"})` for grep exploration,
+one combined same-anchor `search({query:"who calls X and which tests cover X?"})` instead of separate
+definition+callers+tests commands, `search({query:"src/**/*.ts"})` for path/glob listings, and
+`read({path:"big.ts",outline:true})` then `read({reads:[{path:"big.ts",offset:10,limit:20}]})`
+for large-file ranges. It also carries cost/turn-efficiency guidance within the same byte budget:
+one combined regex (`search({query:"(stringify|toJSON)",regex:true,scope:"packages"})`) instead of
+one search per anchor, never looping `search` per package/scope inside codemode; broad terms start
+with `search({query:"X",output_mode:"files_with_matches"})` (or count), then narrow scope/`limit` and
+page with `limit`/`offset` without repeat per-scope scans; source and relation queries add
+`context:2` (`search({query:"X",context:2})`) so bodies return in-context instead of follow-up reads
+when enough, and already-shown files/results are not re-read; and a scoped coverage rule trusts
+complete-within-scope only with no Limitations/Unresolved and no failed/unavailable provider (treat
+the scope complete and stop instead of re-enumerating), while a partial result obeys the named limit
+once and narrows/pages once. Caveats are stated in the section (direct callers only; tests are static
+candidates, not proof of coverage), and `trust` appears only in that scoped coverage rule.
+
+**Mechanical guard (`SG`)** registers a Pi 1.10 `tool_call` hook (plus `session_start` reset). It
+blocks only the first top-level discovery-class bash command per session (`cat`/`grep`/`rg`/`sed`/
+`find`/`ls`/`awk` as the command word of the command or an `&&`/`||`/`;`/newline segment, leading
+environment assignments skipped) and returns `{block: true, reason}` naming the `search`/`outline`
+equivalents and the next step. A single `|` does not open a segment, so `npm test | grep ...` is an
+output filter and stays allowed, as do builds, tests and git. Nested calls (`parentToolCallId` or a
+`<parent>/<n>` id) are skipped and malformed arguments are allowed through; after the one block,
+all later bash is allowed, so it cannot loop.
+
+**Alias (`SX`)** registers `bash_exploring` from the parameterized benchmark unified-search factory:
+`query` is the primary, question-oriented input (`bash_exploring({query:"who calls X?"})`), with the
+same routing, coverage and caveats as bench `search` as closely as the shared factory allows. The
+arm's `tools`/`backendTools` swap `bash_exploring` for `search` cleanly (the plain bench search
+extension is not loaded), the production read/edit/bash replacements and ownership recorder are
+unchanged, and the runner's declared-tools guard still applies. **Confound:** production
+`lib/pi/tools/search.ts` is not parameterized by name and its factory needs product-owned
+authorization/telemetry deps, so the alias reuses the older benchmark search implementation, not
+production search — SX measures alias name + question framing over bench search, not aliasing over
+production search. No production file is modified.
+
+**Command intents (`SI`)** suppresses the package's production `search` registration
+(`{features:{search:false}}`) and registers the bench tool under the real name `search`, built over
+the production `createSearchTool` handler with the production `SearchInputSchema` properties plus an
+optional `command`: `"grep"|"symbols"|"tests"|"callers"|"impact"|"related"|"flow"`, single or an array of
+them (deduped preserving order, 1..7, nonempty; unknown/empty/malformed refused by name before any
+backend runs; grep keeps text controls such as `regex`/`ignoreCase`/`context`/`output_mode`/
+`include`/`exclude` passing through). Bridge examples in the tool description: `grep -rn X` becomes
+`search({query:"X", command:"grep"})`; definition+tests+impact for one anchor become
+`search({query:"X", command:["symbols", "tests", "impact"]})`; direct callers are `command:"callers"`,
+related context is `command:"related"` and execution flow is `command:"flow"`. Omitting `command`
+invokes the production handler with untouched params and returns its result verbatim (content and
+details), so the control path stays byte-identical to production `search`. Explicit commands
+transform the query into the shape production auto-routing routes to the matching mode (`grep` ->
+text, `symbols` -> symbol, `tests` -> tests, `callers` -> callers, `impact` -> impact, `related` ->
+related, `flow` -> flow) and run sequentially per requested command, returning one section per
+command in requested order, per-command reservations (`answered` / `partial(fallback)` /
+`unresolved`), cross-section line dedupe with a reported count, and a coverage footer — combined
+results are never claimed complete and caveats (direct callers only; tests are static candidates)
+are carried. **Confounds:** the bench instance uses the bench search provider composition
+(`defaultSearchProviders`/`defaultResolveWorkspace`) rather than the product keeper/telemetry/
+delivered composition, and the `search_many` companion is not advertised; there is no name-collision
+confound because production registration is suppressed for this arm alone. No production file is
+modified, and no promotion is claimed from this arm.
+
+**CIE strict search (`SC`, label `product-search-cie-strict`)** is `SB` exactly — same `S`-base surface, same strict-rule extension,
+same selected `search` tool — with one difference: its isolated global bench layer writes
+`{providers:{structural:"cie"}}`, so the opt-in first-party CIE provider is the primary structural
+provider for its cells. Only `SC` writes a `providers` section; `S`/`Q`/`SB`/`SG`/`SX` keep `{}` and
+`SI` keeps `{features:{search:false}}`, so every other arm's layer stays byte-identical and the
+shipped default remains `codegraph`. Selecting a structural provider is a global/user choice, so
+the project-layer tighten-only restriction on `providers.structural` is irrelevant here: the bench
+writes a global layer into each cell's isolated agent directory, never a project config. `SC` has
+no CodeGraph daemon dependency on its primary path: it prepares no CodeGraph index
+(`requiresCodegraphIndex` stays unset, so no index preparation runs for its cells) and the CIE
+provider answers structural queries first. An injected CodeGraph fallback, when the product
+composition supplies one, is still consulted only on a terminal CIE outcome (unsupported, denied or
+backend failure) and its evidence is labelled as fallback/partial — that is a safety net behind
+CIE, not the primary provider being measured. `SC` vs `SB` therefore isolates the provider
+(`cie` vs the shipped `codegraph` default) under the identical strict rule; no production default
+changes and no promotion is claimed from this arm.
+
+Screening (exploratory only; no production promotion until pass/turns evidence is reviewed —
+this plan does not authorize a live run):
+
+```sh
+node benchmarks/agents/runner.ts --dry-run --suite arch --arms A,S,SB,SG,SX,SI,SC --repetitions 1 --max-attempts 56 --budget-usd 5 --keep-raw --model example/model
+```
+
+That prints `8 tasks x 7 arms = 56 cells, one run per cell` (the earlier six-arm screen without
+`SC` prints 48 cells, the five-arm screen without `SI` prints 40). The live form drops `--dry-run` and
+needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
+
+### Context Engine comparison (`S0`, `S`, `CE`)
+
+`CONTEXT_ENGINE_ARMS` (`S0`, `CE`) is a separate list, never appended to any recorded arm list;
+`S` is the existing stock arm reused unmodified. All three share arm `S`'s exact tool surface,
+`bash`-replacement integration and quiet-tools `cellEnv`. `S0` writes the same empty layer `{}` as
+`S` but resolves `extensions/index.ts` from an explicit baseline checkout at
+`4f48aec221d2df4c568a6f599248420064c87cd918bdeba81a072d2bf333c39b` passed with
+`--baseline-package-root`: a missing root, a root without `extensions/index.ts`, or a git root at
+any other commit fails closed (a dry run without the flag only warns and names the blocker).
+HEAD is never substituted silently, and no checkout is created or modified by the runner; bench
+harness extensions (the ownership recorder) still resolve from the runner's own tree, and the
+ownership check expects the baseline entry point for `S0`. `CE` writes exactly
+`{features:{plannerBudgets:true,projectContext:true,staticAnalysis:true,memoryContext:false,handoffContext:false}}`
+into its isolated layer: memory stays off because the runner injects no host memory client, and
+handoff stays off because the runner has no seam to inject a host handoff bundle (on without a
+bundle would deliver nothing while claiming the gate). `--approve-workspaces` passes the host's
+`--approve` trust grant to every arm in the plan, aligning trust across the three arms without
+changing any arm definition; CE's configured-lint execution additionally needs a detected `lint`
+script in the fixture (present in the pinned Express/Hono clones, absent in the committed
+`autotest-tdd` fixture, where only captured-bash static diagnostics run). Every cell records
+`packageSource`, `packageRoot` and `configHash`, and the aggregate carries an `armManifest`
+(package path/commit, config layer + hash, deviation note, effective trust) per planned arm.
+The paired report's per-arm `adoption` summary adds search calls (by resolved mode from result
+details/header, by explicit `mode`/`command` argument, multi-intent), search share of discovery
+calls (named discovery tools plus discovery-first-token bash), turns, input/output/cacheRead/
+cacheWrite tokens, cost, verified passes and pre-mutation spend; retries are never invented (the
+runner has no retry). Screening plan (exploratory; a live run needs the owner's approval, a
+baseline checkout and a cap — see `benchmarks/reports/context-live-plan.md`):
+
+```sh
+node benchmarks/agents/runner.ts --dry-run --suite workflow --arms S0,S,CE \
+  --baseline-package-root <checkout at 4f48aec> --approve-workspaces --keep-raw \
+  --model example/model --repetitions 1 --max-attempts 12 --budget-usd 0.25
+```
+
+That prints `4 tasks x 3 arms = 12 cells, one run per cell`. Production defaults are unchanged:
+no arm here alters `lib/` or `contracts/` behaviour, and every default suite plan keeps its
+recorded cell count.
 
 ### New mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`)
 

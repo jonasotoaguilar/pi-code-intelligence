@@ -17,8 +17,9 @@
  * an empty result states its scope/coverage and never claims completeness or proof of absence.
  */
 
-import { stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   createFindToolDefinition,
@@ -46,7 +47,7 @@ import {
   detectEvidenceIntents,
   type EvidenceIntent,
 } from "../../intelligence/intent/requested.ts";
-import { asksForTests, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { asksForTests, estimateRenderedTokens, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
@@ -100,24 +101,20 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Ask search first with the whole question, or the exact term, file or path, instead of bash grep, rg, sed or cat. " +
-  "The query shape routes automatically: " +
-  'search({query:"application/json"}) is a literal text search inside file contents; ' +
-  'search({query:"src/**/*.ts"}) lists the files matching a path or glob; ' +
-  'search({query:"refreshSession"}) finds that identifier\'s definition; ' +
-  'search({query:"who calls refreshSession?"}) returns verified callers with source ranges; ' +
-  'search({query:"which tests cover refreshSession?"}) requests test candidates. ' +
-  "Quotes mean literal contents. " +
-  "One query can ask for several evidence types about the same anchor — tests, callers, impact, flow, related — " +
-  "in one bounded grouped answer with per-type coverage; do not split same-anchor asks. " +
-  "Split when anchors differ, the result guides the next query, or the shared budget would truncate it. " +
-  "Callers are direct edges only (re-export closure is a named gap); tests are static candidates, not proof of coverage. " +
-  "Then use `read` for missing ranges only. " +
-  "Query any named gap before claiming a complete answer. " +
-  "Empty means no match within scope/coverage, not proof of absence. " +
-  "`scope` limits inside the workspace (`search({query:\"refreshSession\",scope:\"src\"})`); `workdir` targets " +
-  "another workspace/worktree (`search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"})`). " +
-  "When the index cannot answer, a structural query falls back to literal text or path matching and says so.";
+  "Start from the task: name evidence, pick best call(s). " +
+  "explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text/paths/counts. " +
+  "Bash stays for builds/tests/git/scripts/running. " +
+  "Query shape routes automatically: " +
+  'literal search({query:"application/json"}); files search({query:"src/**/*.ts"}); definition search({query:"refreshSession"}); verified callers search({query:"who calls refreshSession?"}); tests (static, not proof of coverage) search({query:"which tests cover refreshSession?"}). ' +
+  "Quotes = literal. Ask whole questions: who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
+  "Same anchor: ONE search query \u2014 " +
+  'search({query:"who calls X, which tests cover X, what breaks if I change X, related context?"})' +
+  " \u2014 callers+importers+tests+impact+related/flow, per-type coverage. " +
+  "Distinct anchors: parallel independent search calls in one turn; split if anchors differ/budget truncates. " +
+  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. " +
+  "Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. " +
+  'scope/workdir: search({query:"refreshSession",scope:"src"}); search({query:"refreshSession",workdir:"../wt",scope:"src"}). ' +
+  "Structural results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual; read only ranges not shown.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -125,14 +122,14 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Literal text (quote: literal), path/glob, identifier or relationship question, e.g. "application/json", "src/**/*.ts", "refreshSession" or "who calls refreshSession?".',
+        'Like grep/find base: literal (quoted), path/glob, identifier, or whole question; combine same-anchor asks, e.g. "who calls X, which tests cover X, what breaks if I change X, related context?".',
     }),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'Workspace-relative file or directory limiting the search, e.g. "src"; omit for the whole workspace. Escaping scopes are refused.',
+          'In-workspace file/dir base like cd path before grep, e.g. "src"; omit = all. Escapes refused.',
       }),
     ),
     workdir: Type.Optional(
@@ -140,13 +137,257 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'Optional working directory, e.g. another linked worktree; a relative path resolves against the call cwd. Defaults to the call cwd.',
+          'Other workspace/worktree like cd <path> (relative to cwd; default cwd).',
+      }),
+    ),
+    regex: Type.Optional(
+      Type.Boolean({
+        description:
+          "grep -E regex text search (default literal). Combines with other text options.",
+      }),
+    ),
+    ignoreCase: Type.Optional(
+      Type.Boolean({
+        description: "grep -i case-insensitive text search (default sensitive).",
+      }),
+    ),
+    context: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 5,
+        description:
+          "grep -C/-A/-B: 0-5 excerpt lines at matches/refs (default 0)."
+      }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: 500,
+        description:
+          "grep head/-m on any route: cap items (text 100/path 1000, 1-500); obey stated limit once."
+      }),
+    ),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 10000,
+        description:
+          "Paging/skip on any route: skip items (default 0); pair limit, page total/nextOffset; past end notices."
+      }),
+    ),
+    output_mode: Type.Optional(
+      Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], {
+        description:
+          '"content" (grep -n, default), "files_with_matches" (grep -rl), "count" (grep -c; path: files).',
+      }),
+    ),
+    include: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+        minItems: 1,
+        maxItems: 8,
+        description:
+          "grep --include: max 8 searched workspace path/globs, within scope."
+      }),
+    ),
+    exclude: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+        minItems: 1,
+        maxItems: 8,
+        description:
+          "grep --exclude/-v: max 8 excluded workspace path/globs, within scope."
       }),
     ),
   },
   { additionalProperties: false },
 );
 export type SearchInput = Static<typeof SearchInputSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Granularity options (T1): additive text/path controls, absent = shipped   */
+/* -------------------------------------------------------------------------- */
+
+export const SEARCH_GRANULARITY_FIELDS = ["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const;
+export type SearchGranularityField = (typeof SEARCH_GRANULARITY_FIELDS)[number];
+export const SEARCH_OUTPUT_MODES = ["content", "files_with_matches", "count"] as const;
+export const SEARCH_MAX_OFFSET = 10000;
+export const SEARCH_MAX_INCLUDE_FILTERS = 8;
+export const SEARCH_MAX_CONTEXT = 5;
+export const SEARCH_MAX_LIMIT = 500;
+
+/** The granularity options present (not `undefined`) on an input, in canonical order. */
+export function presentGranularityFields(input: Readonly<Record<string, unknown>>): SearchGranularityField[] {
+  return SEARCH_GRANULARITY_FIELDS.filter((field) => input[field] !== undefined);
+}
+
+function granularityPatternError(field: "include" | "exclude", pattern: unknown): string | undefined {
+  if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > 200) {
+    return `"${field}" patterns must be non-empty strings of at most 200 characters`;
+  }
+  if (/[\u0000-\u001f]/.test(pattern)) return `"${field}" pattern ${JSON.stringify(pattern)} carries control characters`;
+  if (pattern.includes("\\")) return `"${field}" pattern ${JSON.stringify(pattern)} uses a backslash; use forward slashes`;
+  if (pattern.startsWith("/") || /^[A-Za-z]:/.test(pattern)) return `"${field}" pattern ${JSON.stringify(pattern)} is absolute; patterns must be workspace-relative`;
+  if (pattern.split("/").includes("..")) return `"${field}" pattern ${JSON.stringify(pattern)} escapes the workspace ('..' segments are refused)`;
+  return undefined;
+}
+
+/**
+ * Validates the granularity fields of a raw input (schema-validated calls pass trivially; direct
+ * `execute` callers share this one rule set). Returns one
+ * named error, or `undefined` when every present field is valid.
+ */
+export function validateSearchGranularity(input: Readonly<Record<string, unknown>>): string | undefined {
+  for (const field of ["regex", "ignoreCase"] as const) {
+    if (input[field] !== undefined && typeof input[field] !== "boolean") return `"${field}" must be a boolean`;
+  }
+  const context = input["context"];
+  if (context !== undefined && (typeof context !== "number" || !Number.isInteger(context) || context < 0 || context > SEARCH_MAX_CONTEXT)) {
+    return `"context" must be an integer between 0 and ${SEARCH_MAX_CONTEXT}`;
+  }
+  const limit = input["limit"];
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > SEARCH_MAX_LIMIT)) {
+    return `"limit" must be an integer between 1 and ${SEARCH_MAX_LIMIT}`;
+  }
+  const offset = input["offset"];
+  if (offset !== undefined && (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > SEARCH_MAX_OFFSET)) {
+    return `"offset" must be an integer between 0 and ${SEARCH_MAX_OFFSET}`;
+  }
+  const format = input["output_mode"];
+  if (format !== undefined && !(SEARCH_OUTPUT_MODES as readonly string[]).includes(format as string)) {
+    return `"output_mode" must be one of "content", "files_with_matches" or "count"`;
+  }
+  for (const field of ["include", "exclude"] as const) {
+    const value = input[field];
+    if (value === undefined) continue;
+    if (!Array.isArray(value) || value.length < 1 || value.length > SEARCH_MAX_INCLUDE_FILTERS) {
+      return `"${field}" must be an array of 1 to ${SEARCH_MAX_INCLUDE_FILTERS} patterns`;
+    }
+    for (const pattern of value) {
+      const error = granularityPatternError(field, pattern);
+      if (error !== undefined) return error;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Option precedence (T3, with the dual-purpose `context` refinement): the route
+ * `resolveEffectiveSearchMode` returns is the only route an option set can reach, so no supplied
+ * option is ever refused merely for the hidden route a query auto-resolved to. `limit`/`offset`
+ * are generic pagination and never reroute. `regex`/`ignoreCase` select the text route;
+ * `output_mode`/`include`/`exclude` select text on a structural-looking query and keep the path
+ * route on a path query they can already honour. `context` alone never reroutes a structural
+ * auto-mode (symbol/callers/impact/flow/related/tests/question): it expands the structural
+ * excerpts instead. On a text or path-like query, `context` keeps its shipped text selection.
+ */
+export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): ConcreteSearchMode {
+  const present = presentGranularityFields(input);
+  const structural = autoMode !== "text" && autoMode !== "path";
+  if (present.some((f) => f === "regex" || f === "ignoreCase")) return "text";
+  if (present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) {
+    return structural ? "text" : autoMode;
+  }
+  if (present.includes("context") && !structural) return "text";
+  return autoMode;
+}
+
+/**
+ * The named refusal for a genuinely contradictory granularity combination, or `undefined`.
+ * Route mismatch is no longer a refusal (T3 precedence above owns routing); `context > 0` with a
+ * non-`content` output mode remains impossible to honour on any route.
+ */
+export function granularityRefusalForMode(mode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): string | undefined {
+  void mode;
+  if ((input["context"] as number | undefined) !== undefined && (input["context"] as number) > 0 && input["output_mode"] !== undefined && input["output_mode"] !== "content") {
+    return `"context" cannot be combined with output_mode ${JSON.stringify(input["output_mode"])}; context lines are shown only in content output_mode`;
+  }
+  return undefined;
+}
+
+function granularitySegmentMatches(patternSegment: string, value: string): boolean {
+  let source = "";
+  for (let i = 0; i < patternSegment.length; i += 1) {
+    const ch = patternSegment[i]!;
+    if (ch === "*") source += "[^/]*";
+    else if (ch === "?") source += "[^/]";
+    else if (ch === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (patternSegment[j] === "!" || patternSegment[j] === "^") { negated = true; j += 1; }
+      let cls = "";
+      let closed = false;
+      while (j < patternSegment.length) {
+        const c = patternSegment[j]!;
+        if (c === "]" && cls.length > 0) { closed = true; break; }
+        cls += c === "\\" ? "\\\\" : c;
+        j += 1;
+      }
+      if (!closed || cls.length === 0) source += "\\[";
+      else { source += `[${negated ? "^" : ""}${cls}]`; i = j; }
+    } else if (/[.+^${}()|\\]/.test(ch)) source += `\\${ch}`;
+    else source += ch;
+  }
+  return new RegExp(`^${source}$`).test(value);
+}
+
+/**
+ * Glob match shared by both tools: a pattern with no slash matches the basename at any depth,
+ * otherwise `**` spans whole segments and `*`/`?`/character classes stay inside one segment.
+ */
+export function searchGlobMatches(pattern: string, value: string): boolean {
+  const normalized = pattern.replace(/^\.\//, "").replace(/\/$/, "");
+  if (!normalized.includes("/")) return granularitySegmentMatches(normalized, value.slice(value.lastIndexOf("/") + 1));
+  const wanted = normalized.split("/");
+  const actual = value.split("/");
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === wanted.length) return si === actual.length;
+    const segment = wanted[pi]!;
+    if (segment === "**") {
+      for (let skip = si; skip <= actual.length; skip += 1) if (matchFrom(pi + 1, skip)) return true;
+      return false;
+    }
+    return si < actual.length && granularitySegmentMatches(segment, actual[si]!) && matchFrom(pi + 1, si + 1);
+  };
+  return matchFrom(0, 0);
+}
+
+/** True when a workspace-relative candidate path survives the include/exclude filters. */
+export function pathMatchesGranularityFilters(
+  workspaceRelativePath: string,
+  include: readonly string[] | undefined,
+  exclude: readonly string[] | undefined,
+): boolean {
+  if (include !== undefined && include.length > 0 && !include.some((p) => searchGlobMatches(p, workspaceRelativePath))) return false;
+  if (exclude !== undefined && exclude.some((p) => searchGlobMatches(p, workspaceRelativePath))) return false;
+  return true;
+}
+
+/**
+ * Validates the literal directory prefix of every include/exclude pattern against the authorized
+ * read roots, so a pattern naming a symlink that escapes the workspace is refused before it can
+ * select or hide paths. Returns the named refusal, or `undefined`.
+ */
+export async function validateGranularityPathFilters(
+  authorizedScope: AuthorizedScope,
+  workspace: WorkspaceIdentity,
+  input: Readonly<Record<string, unknown>>,
+): Promise<string | undefined> {
+  for (const field of ["include", "exclude"] as const) {
+    const value = input[field];
+    if (!Array.isArray(value)) continue;
+    for (const pattern of value as string[]) {
+      const globIndex = pattern.search(/[*?[]/);
+      const head = globIndex === -1 ? pattern : pattern.slice(0, globIndex);
+      const slash = head.lastIndexOf("/");
+      const prefix = slash === -1 ? "" : head.slice(0, slash);
+      if (prefix.length === 0) continue;
+      const guarded = await resolveReadablePath(authorizedScope, workspace, prefix);
+      if (guarded.status === "denied") {
+        return `"${field}" pattern ${JSON.stringify(pattern)} is outside every authorized read root (${guarded.detail})`;
+      }
+    }
+  }
+  return undefined;
+}
 
 export interface SearchToolDetails {
   /** The route actually taken (the precedence winner), visible without telemetry: adoption is not evidence. */
@@ -159,12 +400,12 @@ export interface SearchToolDetails {
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
 export const SEARCH_PROMPT_SNIPPET =
-  "Search with search: literal text, paths, definitions, callers, impact and combined tests+callers in one call";
+  "Search with search: task evidence \u2014 definitions, callers, tests, impact, paths";
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "Ask search first with the whole question or a bare literal, path/glob or identifier; combine tests, callers, impact, flow or related for one anchor in one query. No bash grep, rg, sed or cat to find or read code.",
-  "After search, use read only for ranges it did not show; lines shown in full count as read. Query or inspect any named gap before claiming completeness.",
+  "search task-first: task -> needed evidence -> exact search call(s) (definition/callers/importers/re-export origin/tests/impact/related/statements/paths/counts); same-anchor = ONE combined query, distinct anchors = parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
+  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. On structural results, follow the Stop line when shown (last): complete-within-scope = stop; partial = its named limit once, never re-grep; empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -224,7 +465,7 @@ function planFromDecision(verdict: ExplorePlan | undefined): ExplorePlan {
   };
 }
 
-/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. Shared with `search_many`, which takes the same one snapshot for its whole batch. */
+/** Resolves the call's plan exactly once; a decision that cannot be read has authorized nothing. */
 export function resolveSearchPlan(deps: SearchToolDeps): ExplorePlan {
   const decide = deps.authorization;
   if (decide !== undefined) {
@@ -271,7 +512,7 @@ function isPathLikeOrGlob(value: string): boolean {
   return GLOB_CHARS.test(value) && !/\s/.test(value);
 }
 
-/** The route a query's shape selects. Shared with `search_many` so both tools route identically. */
+/** The route a query's shape selects. */
 export function resolveAutoMode(query: string): ConcreteSearchMode {
   const intent = resolveIntent(query);
   // Quoted literal punctuation (e.g. "feature*flag") is literal text, not a glob: the intent
@@ -314,7 +555,7 @@ export function resolveAutoMode(query: string): ConcreteSearchMode {
   return "question";
 }
 
-/** True when the value carries a glob metacharacter. Shared with `search_many`. */
+/** True when the value carries a glob metacharacter. */
 export function hasGlobChars(value: string): boolean {
   return GLOB_CHARS.test(value);
 }
@@ -323,8 +564,7 @@ export function hasGlobChars(value: string): boolean {
  * The literal term a text query searches for: matching surrounding single, double or backtick
  * quotes are stripped from a trimmed copy used only for detection; never trim an unquoted input,
  * whose surrounding spaces are part of the term. An empty inner (e.g. `""`) keeps the original
- * value, so it searches the raw two-character literal instead of matching every line. Shared
- * with `search_many` so both tools search the same literal the direct tool would.
+ * value, so it searches the raw two-character literal instead of matching every line.
  */
 export function literalSearchTerm(value: string): string {
   const trimmed = value.trim();
@@ -344,7 +584,6 @@ export function literalSearchTerm(value: string): string {
  * Validates a path/glob query against the authorized read roots before anything is listed: no
  * `..` segment, no absolute escape, and a glob's literal directory prefix must itself resolve
  * inside the workspace, so a symlinked segment cannot smuggle the search outside the scope.
- * Shared with `search_many`, which lists through its own bounded walk instead of host text.
  */
 export async function validateSearchPathQuery(
   authorizedScope: AuthorizedScope,
@@ -375,7 +614,7 @@ export async function validateSearchPathQuery(
   return { pattern: query };
 }
 
-/** The query text each structural mode sends through the explore intent resolver. Shared with `search_many`. */
+/** The query text each structural mode sends through the explore intent resolver.. */
 export function structuralQueryFor(mode: StructuralSearchMode, raw: string): string {
   switch (mode) {
     case "question":
@@ -476,7 +715,7 @@ function fallbackAnchorFor(value: string): string | undefined {
   return intent.terms.find((candidate) => !NON_ANCHOR_WORDS.has(candidate.toLowerCase()) && isStrongCodeToken(candidate));
 }
 
-/** True when the structural provider was not composed or could not answer this call. Shared with `search_many`. */
+/** True when the structural provider was not composed or could not answer this call.. */
 export function structuralUnavailable(result: ExploreResult): boolean {
   const report = result.coverage.providers.find((provider) => provider.role === "structural");
   if (report === undefined) {
@@ -515,6 +754,74 @@ export function deniedStructured(query: string, scope: string | undefined, denia
     },
     message: denial.reason,
   };
+}
+
+/** Decisive tail lines, worded exactly as the explore renderer words them. */
+const STOP_DENIED_LINE = "Stop: denied \u2014 fix the denied scope above; this is not an empty result.";
+const STOP_ERROR_LINE = "Stop: error \u2014 do not claim evidence from this call.";
+const STOP_CANCELLED_LINE = "Stop: cancelled \u2014 retry only with a narrower or explicit request; this is not an empty result.";
+const STOP_TIMEOUT_LINE = "Stop: timed out \u2014 narrow the scope or query; incomplete coverage is not proof of absence.";
+const STOP_FALLBACK_LINE = "Stop: partial \u2014 fallback evidence above is lexical/path matching only; do not claim verified structural completeness from it.";
+
+/** Appends the decisive tail line unless the text already ends with it (renderer-shaped bodies). */
+function appendStop(text: string, stop: string): string {
+  return text.endsWith(stop) ? text : `${text}\n${stop}`;
+}
+
+/** The structured estimate of a custom-text branch prices its exact rendered bytes. */
+function pricedStructured(structured: ExploreResult, text: string): ExploreResult {
+  return { ...structured, coverage: { ...structured.coverage, estimatedTokens: estimateRenderedTokens(text) } };
+}
+
+const TOKEN_BUDGET_LIMIT = /^token-budget:(\d+)(?: exceeded-by:\d+)?$/;
+
+/**
+ * Prices one structural response as the COMPLETE visible text (route header and past-end
+ * notice included) and recomputes its token-budget overage from the page actually shown:
+ * a full-result `token-budget:<max> exceeded-by:<n>` limit is stripped and re-derived
+ * against the shown page, so a paged answer never carries stale full-result overage.
+ * The Budget number inside the body prices header+body to a fixed point, and the
+ * structured estimate is set to that same rendered value.
+ */
+function priceStructuralResponse(prefix: string, result: ExploreResult, ceilingTokens: number): { text: string; structured: ExploreResult } {
+  let effectiveMax = ceilingTokens;
+  for (const limit of result.coverage.limits) {
+    const match = TOKEN_BUDGET_LIMIT.exec(limit);
+    if (match !== null) {
+      effectiveMax = Number(match[1]);
+      break;
+    }
+  }
+  let limits = result.coverage.limits.filter((limit) => !TOKEN_BUDGET_LIMIT.test(limit));
+  let estimated = result.coverage.estimatedTokens;
+  let text = "";
+  let structured = result;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const completeness =
+      result.outcome === "found" || result.outcome === "empty"
+        ? limits.length === 0 && result.coverage.unresolved.length === 0 && !result.coverage.truncated
+          ? ("complete-within-scope" as const)
+          : ("partial" as const)
+        : result.coverage.completeness;
+    structured = { ...result, coverage: { ...result.coverage, limits, completeness, estimatedTokens: estimated } };
+    text = prefix + formatExploreResult(structured, prefix);
+    const tokens = estimateRenderedTokens(text);
+    const over = tokens - effectiveMax;
+    const desired = over > 0 && (result.outcome === "found" || result.outcome === "empty")
+      ? `token-budget:${String(effectiveMax)} exceeded-by:${String(over)}`
+      : undefined;
+    const current = limits.find((limit) => TOKEN_BUDGET_LIMIT.test(limit));
+    if (desired === current && tokens === estimated) {
+      break;
+    }
+    limits = limits.filter((limit) => !TOKEN_BUDGET_LIMIT.test(limit));
+    if (desired !== undefined) {
+      limits = [...limits, desired];
+    }
+    estimated = tokens;
+  }
+  structured = { ...structured, coverage: { ...structured.coverage, estimatedTokens: estimateRenderedTokens(text) } };
+  return { text, structured };
 }
 
 function resultText(value: { readonly content?: unknown }): string {
@@ -605,18 +912,20 @@ export function createSearchTool(
         code: "tool-inactive",
         reason: "search is not active in the host's tool selection",
       };
+      const structured = deniedStructured(params.query, params.scope, denial, budgets.deadlineMs);
+      const priced = priceStructuralResponse(`${header}\n`, structured, budgets.maxModelTokens);
       return {
-        text: `${header}\nDenied: ${denial.reason}`,
+        text: priced.text,
         details: { mode },
         isError: true,
-        structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+        structured: priced.structured,
       };
     }
     const toolContext = ctx as ToolSessionContext | undefined;
     const cwd = toolContext?.cwd;
     if (cwd === undefined || cwd.length === 0) {
       return {
-        text: `${header}\nError: the host did not provide a working directory`,
+        text: appendStop(`${header}\nError: the host did not provide a working directory`, STOP_ERROR_LINE),
         details: { mode },
         isError: true,
       };
@@ -629,7 +938,7 @@ export function createSearchTool(
     const resolution = await resolveTarget(searchDirectory);
     if (resolution.status !== "resolved") {
       return {
-        text: `${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`,
+        text: appendStop(`${header}\nError: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}`, STOP_ERROR_LINE),
         details: { mode },
         isError: true,
       };
@@ -652,15 +961,33 @@ export function createSearchTool(
           code: guarded.reason,
           reason: `scope "${params.scope}" is not readable (${guarded.detail})`,
         };
+        const structured = deniedStructured(params.query, params.scope, denial, budgets.deadlineMs);
+        const priced = priceStructuralResponse(`${header}\n`, structured, budgets.maxModelTokens);
         return {
-          text: `${header}\nDenied: ${denial.reason}`,
+          text: priced.text,
           details: { mode },
           isError: true,
-          structured: deniedStructured(params.query, params.scope, denial, budgets.deadlineMs),
+          structured: priced.structured,
         };
       }
       scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
       scopeRoot = guarded.realPath;
+    }
+    const scopeIsFile =
+      scopeRoot !== undefined && (await stat(scopeRoot).catch(() => undefined))?.isFile() === true;
+
+    // Include/exclude patterns are validated against the authorized roots before anything runs:
+    // a pattern whose literal prefix escapes (including through a symlink) is refused by name.
+    // Structural refusals already happened in `execute`, so only text/path reach this point.
+    if (presentGranularityFields(params).length > 0) {
+      const filterError = await validateGranularityPathFilters(authorizedScope, workspace, params);
+      if (filterError !== undefined) {
+        return {
+          text: appendStop(`${header}\nDenied: ${filterError}`, STOP_DENIED_LINE),
+          details: { mode },
+          isError: true,
+        };
+      }
     }
 
     const hostCtx = { ...(ctx as Record<string, unknown>), cwd: workspace.root };
@@ -719,7 +1046,7 @@ export function createSearchTool(
     };
 
     const deniedPath = (reason: string): SearchOutcome => ({
-      text: `${header}\nDenied: ${reason}`,
+      text: appendStop(`${header}\nDenied: ${reason}`, STOP_DENIED_LINE),
       details: { mode: "path" },
       isError: true,
     });
@@ -729,8 +1056,435 @@ export function createSearchTool(
       validateSearchPathQuery(authorizedScope, workspace, scopeRoot ?? workspace.root, query);
 
     const noteIfEmpty = (text: string): string => /^(?:no matches|no files)/i.test(text) ? `\n${EMPTY_NOTE}` : "";
+    // Paginated fallback bodies decide emptiness from the parsed outcome (`empty`): a valid
+    // row must never trip the omitted-route prefix check (e.g. a scope literally named
+    // `no files here` restores a row starting with `no files`). With options omitted the
+    // paginator leaves `empty` undefined and the legacy prefix note stays byte-identical.
+    const fallbackNote = (paged: { readonly body: string; readonly empty?: boolean }): string =>
+      paged.empty === undefined ? noteIfEmpty(paged.body) : paged.empty ? `\n${EMPTY_NOTE}` : "";
+
+    /**
+     * Generic `limit`/`offset` pagination for a structural fallback body (T3): the host body is
+     * parsed structurally — grep match lines (`path:line:text`), context lines
+     * (`path-line-text`), `--` group separators and the host's own bracketed limit/truncation
+     * notices — never by a leading-character guess, so a bracket-leading filename such as
+     * `[entry].ts` is an entry, not a footer. Scoped rows regain their workspace prefix (the
+     * host answered relative to the scope root). A capped/truncated host body proves no exact
+     * total: an offset beyond the delivered entries surfaces the host cap footer plus an
+     * unresolved notice instead of a false past-end claim. With no pagination option present
+     * the body is returned byte-identical.
+     */
+    const paginateFallbackBody = (
+      body: string,
+      unit: "matches" | "files",
+    ): { readonly body: string; readonly pastEndTotal?: number; readonly empty?: boolean } => {
+      if (params.limit === undefined && params.offset === undefined) return { body };
+      // Empty host responses are standalone whole-body notices only ("No matches found" /
+      // "No files found matching pattern"): a body that parses as a match row — including
+      // one whose filename merely starts with "no matches", such as `no matches.ts:1: …` —
+      // is never an empty response. The whole-body equality makes a parsed row impossible.
+      const trimmedBody = body.trim();
+      if (trimmedBody === "" || /^(?:No matches found|No files found matching pattern)$/i.test(trimmedBody)) {
+        return offset > 0 ? { body, pastEndTotal: 0 } : { body, empty: true };
+      }
+      // Genuine host cap/truncation notices are a single bracketed line whose segments are
+      // the host's own notice forms (grep: "<n> matches limit reached. Use limit=<2n> for
+      // more, or refine pattern", "<size> limit reached", "Some lines truncated to <n>
+      // chars. Use read tool to see full lines"; find: "<n> results limit reached…"),
+      // joined with ". ". Anchored to those exact segment forms — never a substring search:
+      // a match row such as `[entry].ts:1: refreshSession [limit reached]` is a row (it is
+      // parsed as one below, before any notice check), not a footer.
+      const hostNoticeSegment =
+        String.raw`\d+ (?:matches|results) limit reached(?:\. Use limit=\d+ for more, or refine pattern)?|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached|Some lines truncated to \d+ chars\. Use read tool to see full lines`;
+      const hostNoticePattern = new RegExp(
+        `^\\[(?:${hostNoticeSegment})(?:\\. (?:${hostNoticeSegment}))*\\]$`,
+      );
+      const isHostNotice = (line: string): boolean => hostNoticePattern.test(line);
+      const isCapNotice = (line: string): boolean =>
+        isHostNotice(line) &&
+        /\d+ (?:matches|results) limit reached|\d+(?:\.\d+)?\s?(?:KB|MB|B) limit reached/.test(line);
+      const basename = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+      const scopedPathOf = (p: string): string => {
+        if (scopePath === undefined) return p;
+        if (scopeIsFile) {
+          // Host grep on a single file reports just its basename; that file is the scope.
+          if (p === basename(scopePath) || p === "" || p === "." || p === scopePath) return scopePath;
+          return `${scopePath}/${p}`;
+        }
+        // Directory scope: host rows are relative to the scope root, so the workspace
+        // prefix is restored unconditionally — never guessed from the string, since a
+        // scope-relative path may itself start with the scope's spelling (a nested
+        // `packages/repeat/...` under scope `packages/repeat`) and must not collapse
+        // onto the unrelated workspace sibling of that name.
+        if (p === "" || p === ".") return scopePath;
+        return `${scopePath}/${p}`;
+      };
+      interface FallbackGroup { readonly lines: string[]; readonly sortPath: string; readonly sortLine: number }
+      const footers: string[] = [];
+      let capped = false;
+      let sawSeparator = false;
+      const groups: FallbackGroup[] = [];
+      if (unit === "matches") {
+        // Host rows are `${path}:${line}: ${text}` (match) / `${path}-${line}- ${text}`
+        // (context): the real delimiter is `:<digits>: ` / `-<digits>- ` (space or end
+        // after the closing separator), never a bare `:<digits>:` inside the path, so a
+        // timestamped filename such as `2026-12-20T10:30:00Z.txt` keeps its embedded
+        // colons. The format stays ambiguous when the path itself — or the matched
+        // text — contains a `:<digits>: ` run, so every candidate delimiter is verified
+        // against the scope root and the earliest candidate naming a real file wins;
+        // with no verified candidate the earliest anchored delimiter is the
+        // deterministic fallback (match before context, as before). The sort key is
+        // captured here at parse time, never re-parsed from the rendered line.
+        interface RowCandidate { readonly path: string; readonly line: number; readonly text: string; readonly isMatch: boolean; readonly index: number }
+        const hostBase = scopeIsFile && scopeRoot !== undefined ? dirname(scopeRoot) : (scopeRoot ?? workspace.root);
+        const hostFileExists = (p: string): boolean => {
+          if (p.length === 0 || p.split("/").includes("..")) return false;
+          try { return statSync(join(hostBase, p)).isFile(); } catch { return false; }
+        };
+        const parseHostRow = (line: string): RowCandidate | undefined => {
+          const candidates: RowCandidate[] = [];
+          for (const [pattern, isMatch] of [[/:(\d+):(?: |$)/g, true], [/-\(\d+\)-(?: |$)/g, false]] as const) {
+            for (const m of line.matchAll(pattern)) {
+              candidates.push({ path: line.slice(0, m.index), line: Number(m[1]), text: line.slice(m.index + m[0].length), isMatch, index: m.index });
+            }
+          }
+          if (candidates.length === 0) return undefined;
+          candidates.sort((a, b) => a.index - b.index);
+          return candidates.find((c) => hostFileExists(c.path))
+            ?? candidates.find((c) => c.isMatch)
+            ?? candidates[0];
+        };
+        let current: FallbackGroup | undefined;
+        let leadContext: string[] = [];
+        for (const line of body.split("\n")) {
+          if (line === "") continue;
+          if (line === "--") {
+            sawSeparator = true;
+            if (current !== undefined) { groups.push(current); current = undefined; }
+            leadContext = [];
+            continue;
+          }
+          // Rows parse before any notice classification: a structurally valid
+          // match/context row is an entry even when its text or filename looks
+          // like a host notice (e.g. `[entry].ts:1: refreshSession [limit reached]`).
+          const parsed = parseHostRow(line);
+          if (parsed === undefined) {
+            if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
+            // Unrecognised host line: keep it with the group it trails rather than counting it.
+            if (current !== undefined) current.lines.push(line); else leadContext.push(line);
+            continue;
+          }
+          const scoped = scopedPathOf(parsed.path);
+          const sep = parsed.isMatch ? ":" : "-";
+          const rendered = `${scoped}${sep}${String(parsed.line)}${sep} ${parsed.text}`;
+          if (parsed.isMatch) {
+            if (current !== undefined) groups.push(current);
+            current = { lines: [...leadContext, rendered], sortPath: scoped, sortLine: parsed.line };
+            leadContext = [];
+          } else if (current !== undefined) {
+            current.lines.push(rendered);
+          } else {
+            leadContext.push(rendered);
+          }
+        }
+        if (current !== undefined) groups.push(current);
+        else if (leadContext.length > 0 && groups.length === 0) groups.push({ lines: leadContext, sortPath: leadContext[0] ?? "", sortLine: 0 });
+      } else {
+        for (const line of body.split("\n")) {
+          if (line === "") continue;
+          if (isHostNotice(line)) { footers.push(line); capped = capped || isCapNotice(line); continue; }
+          const scoped = scopedPathOf(line);
+          groups.push({ lines: [scoped], sortPath: scoped, sortLine: 0 });
+        }
+      }
+      // Host multi-file order varies between invocations (parallel traversal), so pages
+      // sliced in host order can repeat or skip rows across calls. Sort the structurally
+      // parsed entries by workspace-relative path, then line (stable within a file),
+      // keeping each match's context lines attached to its group. The sort is stable, so
+      // equal keys keep host order. A capped body sorts only what was delivered; the
+      // capped handling below still refuses an exact past-end total for it.
+      groups.sort((a, b) => {
+        if (a.sortPath !== b.sortPath) return a.sortPath < b.sortPath ? -1 : 1;
+        return a.sortLine - b.sortLine;
+      });
+      const total = groups.length;
+      if (offset > 0 && offset >= total) {
+        if (capped) {
+          return {
+            body: [
+              ...footers,
+              `[search: offset=${String(offset)} lies beyond the ${String(total)} ${unit} delivered by the capped host fallback; the exact total is unresolved]`,
+            ].join("\n"),
+            empty: false,
+          };
+        }
+        return { body, pastEndTotal: total };
+      }
+      const windowed = groups.slice(offset, params.limit === undefined ? undefined : offset + params.limit);
+      const omitted = total - offset - windowed.length;
+      const windowedLines: string[] = [];
+      windowed.forEach((group, i) => {
+        if (i > 0 && sawSeparator) windowedLines.push("--");
+        windowedLines.push(...group.lines);
+      });
+      const extraFooters: string[] = [];
+      if (params.limit !== undefined && omitted > 0) {
+        extraFooters.push(
+          capped
+            ? `[search: limit=${String(params.limit)} reached; more ${unit} omitted (host fallback capped)]`
+            : `[search: limit=${String(params.limit)} reached; ${String(omitted)} more ${unit} omitted]`,
+        );
+      }
+      return { body: [...windowedLines, ...footers, ...extraFooters].join("\n"), empty: total === 0 && footers.length === 0 };
+    };
+
+    const hasGranularity = presentGranularityFields(params).length > 0;
+    const outputMode = (params.output_mode ?? "content") as "content" | "files_with_matches" | "count";
+    const offset = params.offset ?? 0;
+    const truncateLineForDisplay = (line: string): string => {
+      const clean = line.replace(/\r$/, "");
+      return clean.length > 500 ? `${clean.slice(0, 500)}\u2026` : clean;
+    };
+
+    /**
+     * The granularity text route: the composed textual provider answers with typed
+     * evidence — host grep display text is never parsed. Regex,
+     * case and the match bound go to the provider natively; include/exclude filter its
+     * verified hits by workspace-relative path; context lines are read back through the
+     * scope guard. A missing/unavailable provider is a named error, never empty proof;
+     * omitting every option keeps the host literal route above/below.
+     */
+    const providerTextOutcome = async (): Promise<SearchOutcome> => {
+      const textual = plan.providers.textual;
+      const unavailable = (detail: string): SearchOutcome => ({
+        text: appendStop(`${scopedHeader} literal\nError: textual provider unavailable (${detail}); retry without text options to use the host literal search`, STOP_ERROR_LINE),
+        details: { mode },
+        isError: true,
+      });
+      if (textual === undefined) return unavailable("no textual provider is composed");
+      const pattern = literalTerm(params.query);
+      if (params.regex === true) {
+        try { new RegExp(pattern); } catch (error) {
+          return {
+            text: appendStop(`${scopedHeader} literal\nError: regex ${JSON.stringify(pattern)} is invalid: ${error instanceof Error ? error.message : String(error)}`, STOP_ERROR_LINE),
+            details: { mode },
+            isError: true,
+          };
+        }
+      }
+      const { sessionId, branchId } = sessionIdsOf(toolContext);
+      const controller = new AbortController();
+      const abort = (): void => controller.abort();
+      if (signal?.aborted === true) controller.abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+      try {
+        const requestContext: RequestContext = {
+          workspace, sessionId, branchId, callId: toolCallId,
+          role: plan.defaults.role, modelProfile: plan.defaults.modelProfile,
+          authorizedScope, deadlineMs: budgets.deadlineMs, signal: controller.signal,
+        };
+        const limit = params.limit ?? SEARCH_TEXT_LIMIT;
+        const outcome = await textual.search(requestContext, {
+          pattern,
+          mode: params.regex === true ? "regex" : "literal",
+          ...(params.ignoreCase === true ? { caseSensitive: false } : {}),
+          maxMatches: offset + limit,
+          ...(scopePath === undefined ? {} : { paths: [scopePath] }),
+        });
+        if (controller.signal.aborted) {
+          return { text: appendStop(`${scopedHeader} literal\nError: textual search cancelled`, STOP_CANCELLED_LINE), details: { mode }, isError: true };
+        }
+        const emptyBody = outputMode === "count" ? "count: 0" : "No matches found";
+        const pastEndOutcome = (total: number, unit: string): SearchOutcome => ({
+          text: `${scopedHeader} literal\n[search: offset=${String(offset)} is past the end (${String(total)} ${unit}); no entries at this offset]`,
+          details: { mode },
+        });
+        const emptyOutcome = (footer: string): SearchOutcome => ({
+          text: `${scopedHeader} literal\n${emptyBody}${footer}\n${EMPTY_NOTE}`,
+          details: { mode },
+        });
+        switch (outcome.status) {
+          case "ok":
+          case "partial":
+          case "stale": {
+            interface Hit { readonly path: string; readonly line: number; readonly preview: string }
+            const seen = new Set<string>();
+            const hits: Hit[] = [];
+            for (const item of outcome.value.items) {
+              const ref = item.refs[0];
+              if (ref === undefined) continue;
+              const key = `${ref.relativePath}:${String(ref.startLine)}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              if (!pathMatchesGranularityFilters(ref.relativePath, params.include, params.exclude)) continue;
+              hits.push({ path: ref.relativePath, line: ref.startLine, preview: item.kind === "text-match" ? item.preview : "" });
+            }
+            hits.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
+            const providerFooter = outcome.value.limits.length > 0 ? [`[search: ${outcome.value.limits.join("; ")}]`] : [];
+            const makeFooter = (omitted: number): string => {
+              const footers = [...providerFooter];
+              if (omitted > 0) footers.push(`[search: limit=${String(limit)} reached; ${String(omitted)} more matches omitted]`);
+              return footers.length > 0 ? `\n${footers.join("\n")}` : "";
+            };
+            if (outputMode === "files_with_matches") {
+              const files = [...new Set(hits.map((h) => h.path))];
+              if (offset > 0 && offset >= files.length) return pastEndOutcome(files.length, files.length === 1 ? "file" : "files");
+              if (files.length === 0) return emptyOutcome(makeFooter(0));
+              const windowFiles = files.slice(offset, offset + limit);
+              return { text: `${scopedHeader} literal\n${windowFiles.join("\n")}${makeFooter(Math.max(0, files.length - offset - windowFiles.length))}`, details: { mode } };
+            }
+            if (outputMode === "count") {
+              const counts = new Map<string, number>();
+              for (const hit of hits) counts.set(hit.path, (counts.get(hit.path) ?? 0) + 1);
+              const entries = [...counts.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+              if (offset > 0 && offset >= entries.length) return pastEndOutcome(entries.length, entries.length === 1 ? "file" : "files");
+              if (entries.length === 0) return emptyOutcome(makeFooter(0));
+              const windowEntries = entries.slice(offset, offset + limit);
+              const body = windowEntries.map(([p, n]) => `${p}: ${String(n)}`).join("\n");
+              return { text: `${scopedHeader} literal\n${body}${makeFooter(Math.max(0, entries.length - offset - windowEntries.length))}`, details: { mode } };
+            }
+            if (offset > 0 && offset >= hits.length) return pastEndOutcome(hits.length, hits.length === 1 ? "match" : "matches");
+            if (hits.length === 0) return emptyOutcome(makeFooter(0));
+            const capped = hits.slice(offset, offset + limit);
+            const footer = makeFooter(Math.max(0, hits.length - offset - capped.length));
+            const contextLines = params.context ?? 0;
+            if (contextLines === 0) {
+              const body = capped.map((h) => `${h.path}:${String(h.line)}: ${truncateLineForDisplay(h.preview)}`).join("\n");
+              return { text: `${scopedHeader} literal\n${body}${footer}`, details: { mode } };
+            }
+            const byPath = new Map<string, Hit[]>();
+            for (const hit of capped) {
+              const group = byPath.get(hit.path) ?? [];
+              group.push(hit);
+              byPath.set(hit.path, group);
+            }
+            const rendered: string[] = [];
+            for (const [path, group] of [...byPath.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+              const guarded = await resolveReadablePath(authorizedScope, workspace, path);
+              const raw = guarded.status === "allowed" ? await readFile(guarded.realPath, "utf8").catch(() => undefined) : undefined;
+              if (raw === undefined) {
+                for (const hit of group) rendered.push(`${hit.path}:${String(hit.line)}: ${truncateLineForDisplay(hit.preview)}`);
+                continue;
+              }
+              const lines = raw.split("\n");
+              const matchLines = new Set(group.map((h) => h.line));
+              const shown = new Set<number>();
+              for (const hit of group) {
+                for (let n = Math.max(1, hit.line - contextLines); n <= Math.min(lines.length, hit.line + contextLines); n += 1) {
+                  if (shown.has(n)) continue;
+                  shown.add(n);
+                  const text = truncateLineForDisplay(lines[n - 1] ?? "");
+                  rendered.push(matchLines.has(n) ? `${path}:${String(n)}: ${text}` : `${path}-${String(n)}- ${text}`);
+                }
+              }
+            }
+            rendered.sort((a, b) => a.localeCompare(b));
+            // Re-sort rendered lines by (path, numeric line) for stable grouped output.
+            const parsed = rendered.map((line) => {
+              const m = /^(.+?)[:\-](\d+)[:\-](?: |$)/.exec(line);
+              return { line, path: m?.[1] ?? line, n: m === null ? 0 : Number(m[2]) };
+            });
+            parsed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.n - b.n));
+            return { text: `${scopedHeader} literal\n${parsed.map((p) => p.line).join("\n")}${footer}`, details: { mode } };
+          }
+          case "no-matches":
+            return offset > 0 ? pastEndOutcome(0, "matches") : emptyOutcome("");
+          case "denied":
+            return { text: appendStop(`${scopedHeader} literal\nDenied: textual provider refused this search (${outcome.detail})`, STOP_DENIED_LINE), details: { mode }, isError: true };
+          case "timeout":
+            return { text: appendStop(`${scopedHeader} literal\nError: textual search timed out after ${String(outcome.deadlineMs)} ms`, STOP_TIMEOUT_LINE), details: { mode }, isError: true };
+          case "cancelled":
+            return { text: appendStop(`${scopedHeader} literal\nError: textual search cancelled`, STOP_CANCELLED_LINE), details: { mode }, isError: true };
+          case "unsupported":
+            return unavailable(`unsupported capability ${outcome.capability}: ${outcome.detail}`);
+          case "backend-failure":
+            return unavailable(`${outcome.reason}: ${outcome.detail}`);
+        }
+      } finally {
+        signal?.removeEventListener("abort", abort);
+      }
+    };
+
+    /**
+     * The granularity path route: a bounded typed walk of the validated anchor (symlinks and
+     * `.git`/`node_modules` never descended), never host find/ls display text. Candidates are
+     * workspace-relative file paths (plain directory: its immediate entries), filtered by
+     * include/exclude on their workspace-relative spelling, sorted, deduped and capped.
+     */
+    const walkerPathOutcome = async (patternIn: string): Promise<SearchOutcome> => {
+      const anchor = scopeRoot ?? workspace.root;
+      const cap = params.limit ?? SEARCH_PATH_LIMIT;
+      const emptyOutcome = (footer: string): SearchOutcome => ({
+        text: `${scopedHeader}\n${outputMode === "count" ? "count: 0" : "No matches found"}${footer}\n${EMPTY_NOTE}`,
+        details: { mode },
+      });
+      interface Candidate { readonly abs: string; readonly display: string }
+      const finish = (candidates: Candidate[], walkTruncated: boolean): SearchOutcome => {
+        const seen = new Set<string>();
+        const unique: Candidate[] = [];
+        for (const c of candidates) {
+          if (seen.has(c.display)) continue;
+          seen.add(c.display);
+          unique.push(c);
+        }
+        unique.sort((a, b) => (a.display < b.display ? -1 : a.display > b.display ? 1 : 0));
+        const filtered = unique.filter((c) => pathMatchesGranularityFilters(relative(workspace.root, c.abs).split("\\").join("/"), params.include, params.exclude));
+        if (offset > 0 && offset >= filtered.length) {
+          return { text: `${scopedHeader}\n[search: offset=${String(offset)} is past the end (${String(filtered.length)} ${filtered.length === 1 ? "file" : "files"}); no entries at this offset]`, details: { mode } };
+        }
+        const windowed = filtered.slice(offset, offset + cap);
+        const footers: string[] = [];
+        if (filtered.length > offset + windowed.length) footers.push(`[search: limit=${String(cap)} reached; ${String(filtered.length - offset - windowed.length)} more paths omitted]`);
+        if (walkTruncated) footers.push("[search: path walk limit reached]");
+        const footer = footers.length > 0 ? `\n${footers.join("\n")}` : "";
+        if (windowed.length === 0) return emptyOutcome(footer);
+        if (outputMode === "count") return { text: `${scopedHeader}\ncount: ${String(filtered.length)}${footer}`, details: { mode } };
+        return { text: `${scopedHeader}\n${windowed.map((c) => c.display).join("\n")}${footer}`, details: { mode } };
+      };
+      const toCandidate = (abs: string): Candidate => ({ abs, display: relative(workspace.root, abs).split("\\").join("/") });
+      if (!GLOB_CHARS.test(patternIn)) {
+        const target = patternIn === "." ? anchor : join(anchor, patternIn);
+        const workspaceRelative = relative(workspace.root, target).split("\\").join("/");
+        const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, workspaceRelative === "" ? "." : workspaceRelative);
+        if (guarded.status === "denied") return deniedPath(`path query "${params.query}" is not readable (${guarded.detail})`);
+        const info = await lstat(target).catch(() => undefined);
+        if (info === undefined || info.isSymbolicLink()) return finish([], false);
+        if (info.isFile()) return finish([toCandidate(target)], false);
+        if (!info.isDirectory()) return finish([], false);
+        const entries = await readdir(target, { withFileTypes: true }).catch(() => undefined);
+        if (entries === undefined) return finish([], false);
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        const listed = entries.filter((e) => !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules");
+        return finish(listed.map((e) => toCandidate(join(target, e.name))), false);
+      }
+      const matches: Candidate[] = [];
+      let scanned = 0;
+      let walkTruncated = false;
+      const pending: string[] = [anchor];
+      while (pending.length > 0) {
+        const current = pending.shift()!;
+        const entries = await readdir(current, { withFileTypes: true }).catch(() => undefined);
+        if (entries === undefined) continue;
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const entry of entries) {
+          scanned += 1;
+          if (scanned > 10_000) { walkTruncated = true; pending.length = 0; break; }
+          if (entry.isSymbolicLink()) continue;
+          const abs = join(current, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name !== ".git" && entry.name !== "node_modules") pending.push(abs);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          const anchorRelative = relative(anchor, abs).split("\\").join("/");
+          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: relative(workspace.root, abs).split("\\").join("/") });
+        }
+      }
+      return finish(matches, walkTruncated);
+    };
 
     if (mode === "text") {
+      if (hasGranularity) return providerTextOutcome();
       const text = await hostText(literalTerm(params.query));
       return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
     }
@@ -740,6 +1494,7 @@ export function createSearchTool(
       if ("denied" in checked) {
         return deniedPath(checked.denied);
       }
+      if (hasGranularity) return walkerPathOutcome(checked.pattern);
       let text: string;
       if (!GLOB_CHARS.test(checked.pattern) && scopePath === undefined) {
         // A plain path names one place: a directory is listed, a file is found by its path.
@@ -785,6 +1540,9 @@ export function createSearchTool(
     const retrieveDeps = {
       ...plan.providers,
       budgets,
+      // Slice 1 planner gate, inherited from the shared explore deps and set at registration
+      // by the composition; absent/false keeps the shipped search budgets and expansion.
+      ...(deps.plannerBudgets === true ? { plannerBudgets: true } : {}),
       ...(deps.now === undefined ? {} : { now: deps.now }),
     };
     try {
@@ -796,17 +1554,21 @@ export function createSearchTool(
           // Requested evidence is detected from the raw query, so the precedence-winning
           // route's transformed query cannot lose the other explicit asks.
           ...(intents.length > 1 ? { requestedEvidence: intents } : {}),
+          // Dual-purpose context: on a structural route it expands non-primary excerpts;
+          // omitted/0 passes nothing, so the shipped shaping is unchanged.
+          ...(params.context === undefined || params.context === 0 ? {} : { context: params.context }),
           ctx: requestContext,
         },
         retrieveDeps,
       );
 
       if (result.outcome === "denied") {
+        const priced = priceStructuralResponse(`${header}\n`, result, budgets.maxModelTokens);
         return {
-          text: `${header}\n${formatExploreResult(result)}`,
+          text: priced.text,
           details: { mode },
           isError: true,
-          structured: result,
+          structured: priced.structured,
         };
       }
       if (
@@ -818,43 +1580,110 @@ export function createSearchTool(
           const checked = await validatePathQuery(params.query);
           if (!("denied" in checked)) {
             const text = await hostFind(checked.pattern);
-            return {
-              text:
+            const paged = paginateFallbackBody(text, "files");
+            if (paged.pastEndTotal !== undefined) {
+              const text = appendStop(
                 `${scopedHeader} fallback=path\n` +
-                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${text}${noteIfEmpty(text)}`,
-              details: { mode, fallback: "path" },
-              structured: result,
-            };
+                `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n` +
+                `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "file" : "files"}); no entries at this offset]`,
+                STOP_FALLBACK_LINE,
+              );
+              return { text, details: { mode, fallback: "path" }, structured: pricedStructured(result, text) };
+            }
+            const fallbackText = appendStop(
+              `${scopedHeader} fallback=path\n` +
+              `[search: structural retrieval unavailable; fell back to path matching for "${params.query}"]\n${paged.body}${fallbackNote(paged)}`,
+              STOP_FALLBACK_LINE,
+            );
+            return { text: fallbackText, details: { mode, fallback: "path" }, structured: pricedStructured(result, fallbackText) };
           }
           return deniedPath(checked.denied);
         }
         if (term === undefined) {
           // No usable code anchor: say so and name the next action instead of grepping a
           // filename or the whole sentence and presenting generic hits as an answer.
-          return {
-            text:
-              `${scopedHeader}\n` +
-              `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
-              `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
-            details: { mode },
-            structured: result,
-          };
+          const text = appendStop(
+            `${scopedHeader}\n` +
+            `[search: structural retrieval unavailable; lexical-only fallback not run because the query names no usable code anchor]\n` +
+            `No literal text search was run for "${params.query}". Search an exact identifier (for example "refreshSession") for lexical matches, or list a bounded glob (for example "src/**/*.ts") and read only the necessary ranges.`,
+            STOP_FALLBACK_LINE,
+          );
+          return { text, details: { mode }, structured: pricedStructured(result, text) };
         }
         const text = await hostText(term);
-        return {
-          text:
+        const paged = paginateFallbackBody(text, "matches");
+        if (paged.pastEndTotal !== undefined) {
+          const text = appendStop(
             `${scopedHeader} fallback=text\n` +
-            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${text}${noteIfEmpty(text)}`,
-          details: { mode, fallback: "text" },
-          structured: result,
+            `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n` +
+            `[search: offset=${String(offset)} is past the end (${String(paged.pastEndTotal)} ${paged.pastEndTotal === 1 ? "match" : "matches"}); no entries at this offset]`,
+            STOP_FALLBACK_LINE,
+          );
+          return { text, details: { mode, fallback: "text" }, structured: pricedStructured(result, text) };
+        }
+        const fallbackText = appendStop(
+          `${scopedHeader} fallback=text\n` +
+          `[search: structural retrieval unavailable; fell back to literal text search for "${term}" (lexical-only; not verified structural evidence)]\n${paged.body}${fallbackNote(paged)}`,
+          STOP_FALLBACK_LINE,
+        );
+        return { text: fallbackText, details: { mode, fallback: "text" }, structured: pricedStructured(result, fallbackText) };
+      }
+      // Generic pagination (T3): slice the presentation-ordered groups/items; coverage stays
+      // attached, so a paginated structural answer never loses its completeness statement.
+      let shown = result;
+      let pastEndNotice: string | undefined;
+      if (params.limit !== undefined || params.offset !== undefined) {
+        const totalEntries = result.groups.reduce((n, group) => n + group.items.length, 0);
+        const endExclusive = params.limit === undefined ? Number.POSITIVE_INFINITY : offset + params.limit;
+        let index = 0;
+        const groups = result.groups.map((group) => {
+          const items = group.items.filter(() => {
+            const at = index;
+            index += 1;
+            return at >= offset && at < endExclusive;
+          });
+          return { ...group, items };
+        });
+        const shownCount = groups.reduce((n, group) => n + group.items.length, 0);
+        const omitted = Math.max(0, totalEntries - offset - shownCount);
+        if (offset > 0 && offset >= totalEntries) {
+          pastEndNotice = `[search: offset=${String(offset)} is past the end (${String(totalEntries)} ${totalEntries === 1 ? "entry" : "entries"}); no entries at this offset]`;
+        }
+        // An offset page never claims complete-within-scope: leading entries were skipped
+        // (or the offset is past the end), so the page is partial behind a named limit.
+        const paginationLimits: string[] = [];
+        if (offset > 0 && offset >= totalEntries) {
+          paginationLimits.push(`search-pagination:offset-past-end offset=${String(offset)} is past the end (${String(totalEntries)} ${totalEntries === 1 ? "entry" : "entries"})`);
+        } else if (offset > 0) {
+          paginationLimits.push(`search-pagination:offset-skipped offset=${String(offset)} skipped ${String(offset)} leading entries`);
+        }
+        if (omitted > 0) {
+          paginationLimits.push(`search-pagination: ${String(omitted)} entries omitted (offset=${String(offset)}, limit=${String(params.limit ?? "all")})`);
+        }
+        shown = {
+          ...result,
+          groups,
+          coverage: {
+            ...result.coverage,
+            truncated: result.coverage.truncated || omitted > 0,
+            limits: [...new Set([...result.coverage.limits, ...paginationLimits])],
+            ...(omitted > 0 || offset > 0 ? { completeness: "partial" as const } : {}),
+          },
         };
       }
-      recordDelivered(result, workspace.root, ctx, toolCallId);
+      recordDelivered(shown, workspace.root, ctx, toolCallId);
+      // Price the COMPLETE visible response (route header and past-end notice included) and
+      // recompute any token-budget overage from this shown page only.
+      const priced = priceStructuralResponse(
+        pastEndNotice === undefined ? `${header}\n` : `${header}\n${pastEndNotice}\n`,
+        shown,
+        budgets.maxModelTokens,
+      );
       return {
-        text: `${header}\n${formatExploreResult(result)}`,
+        text: priced.text,
         details: { mode },
         ...(result.outcome === "error" ? { isError: true } : {}),
-        structured: result,
+        structured: priced.structured,
       };
     } finally {
       signal?.removeEventListener("abort", abort);
@@ -876,17 +1705,36 @@ export function createSearchTool(
           : resolveAutoMode(params.query);
       if (params.query === undefined || params.query.trim().length === 0) {
         return {
-          content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required` }],
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: "query" is required\n${STOP_ERROR_LINE}` }],
           details: { mode },
           isError: true,
         };
       }
-      const intents = detectEvidenceIntents(params.query, resolveIntent(params.query));
+      const granularityError = validateSearchGranularity(params as Record<string, unknown>);
+      if (granularityError !== undefined) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${granularityError}\n${STOP_ERROR_LINE}` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+      // T3 precedence: explicit text controls reroute to text; limit/offset never reroute.
+      const effectiveMode = resolveEffectiveSearchMode(mode, params as Record<string, unknown>);
+      const refusal = granularityRefusalForMode(effectiveMode, params as Record<string, unknown>);
+      if (refusal !== undefined) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${effectiveMode}]\nError: ${refusal}\n${STOP_ERROR_LINE}` }],
+          details: { mode: effectiveMode },
+          isError: true,
+        };
+      }
+      const detectedIntents = detectEvidenceIntents(params.query, resolveIntent(params.query));
+      const intents = effectiveMode !== mode ? [] : detectedIntents;
       const withIntents = (details: SearchToolDetails): SearchToolDetails =>
         intents.length > 1 ? { ...details, intents } : details;
       try {
         const outcome = await run(
-          toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents,
+          toolCallId, params, effectiveMode, signal ?? toolContext?.signal, ctx, intents,
         );
         return {
           content: [{ type: "text", text: outcome.text }],
@@ -897,10 +1745,10 @@ export function createSearchTool(
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         const header =
-          intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
+          intents.length > 1 ? `[search: mode=${effectiveMode} intents=${intents.join("+")}]` : `[search: mode=${effectiveMode}]`;
         return {
-          content: [{ type: "text", text: `${header}\nError: ${detail}` }],
-          details: withIntents({ mode }),
+          content: [{ type: "text", text: `${header}\nError: ${detail}\n${STOP_ERROR_LINE}` }],
+          details: withIntents({ mode: effectiveMode }),
           isError: true,
         };
       }

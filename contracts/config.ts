@@ -27,7 +27,8 @@ const integration = Type.Object(
 );
 const providers = Type.Object(
   {
-    structural: Type.Union([Type.Literal("codegraph"), Type.Literal("none")]),
+    // `cie` is the shipped default (T22). Any other structural value is invalid.
+    structural: Type.Union([Type.Literal("cie"), Type.Literal("none")]),
     textual: Type.Union([Type.Literal("ripgrep"), Type.Literal("none")]),
   },
   strict,
@@ -50,6 +51,44 @@ const features = Type.Object(
     autoTest: Type.Boolean(),
     /** Scoped multifile literal rewrite tool; default on, tighten-only in project layers. */
     rewrite: Type.Boolean(),
+    /**
+     * Planner-driven budgets for search/explore (Context Engine evolution slice 1): when on, the
+     * `plan.ts` task-kind + role/model narrowing applies inside the shipped hard ceilings and
+     * AST-unit expansion is tier-aware. Default off: the shipped budgets and expansion are
+     * unchanged byte for byte. Tighten-only in project layers, like the other gate arms.
+     */
+    plannerBudgets: Type.Boolean(),
+    /**
+     * Project/git context provider wiring (Context Engine evolution slice 2): when on, project
+     * rules/docs are discovered language-neutrally and delivered in the stable prompt prefix,
+     * and git status/diff/log/blame/co-change + semantic changed-symbol diff (honest textual
+     * fallback) are available through the in-memory fingerprint-keyed session cache. Default
+     * off: no discovery, no git calls and no prompt change. Tighten-only in project layers.
+     */
+    projectContext: Type.Boolean(),
+    /**
+     * Static-analysis producer + widened claim gate (Context Engine evolution slice 3): when
+     * on, captured bash output and repo-configured commands produce generic normalized
+     * diagnostics (static vs executed-test labelled honestly) and the structural verification
+     * gate widens to labelled claims with those diagnostics/test outcomes. Default off: no
+     * producer runs, no capture is parsed for diagnostics and verification is the shipped
+     * structural wrapper exactly. Tighten-only in project layers.
+     */
+    staticAnalysis: Type.Boolean(),
+    /**
+     * Memory boundary (Context Engine evolution slice 6): when on, advisory memory is read only
+     * through a client the host injects at registration; no client is shipped and none is loaded.
+     * Writes stay off unconditionally. Default off: no client is consulted and no prompt changes.
+     * Tighten-only in project layers.
+     */
+    memoryContext: Type.Boolean(),
+    /**
+     * Cross-agent handoff consumption (Context Engine evolution slice 7): when on, a handoff
+     * bundle the host supplies is re-verified against this worktree identity + revision (HEAD +
+     * dirty fingerprint) before any span is delivered; mismatch re-retrieves/rejects and language/
+     * tier labels are preserved, never upgraded. Default off: no bundle is consumed. Tighten-only.
+     */
+    handoffContext: Type.Boolean(),
   },
   strict,
 );
@@ -153,7 +192,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
   // (per-call `workdir`). Every one delegates to the host's own execution when its added form is
   // not used; the pre-registration gate still declines beside Gentle Shell quiet tools.
   integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
-  providers: { structural: "codegraph", textual: "ripgrep" },
+  providers: { structural: "cie", textual: "ripgrep" },
   features: {
     // E02 delivered behind this key: with it on, the owned `read` and the Bash hook add one
     // delimited annotation block. Nothing has measured that yet, so it ships off.
@@ -168,6 +207,11 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     knowledgeRetrieval: false,
     autoTest: false,
     rewrite: true,
+    plannerBudgets: false,
+    projectContext: false,
+    staticAnalysis: false,
+    memoryContext: false,
+    handoffContext: false,
   },
   output: { mode: "safe", maxDeltaChain: 3, retainRaw: false, retentionDays: 7, maxStoreMiB: 128 },
   // The value the routing already resolved an omitted selector to before this key existed.
@@ -217,6 +261,11 @@ const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "features.knowledgeRetrieval",
   "features.autoTest",
   "features.rewrite",
+  "features.plannerBudgets",
+  "features.projectContext",
+  "features.staticAnalysis",
+  "features.memoryContext",
+  "features.handoffContext",
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
@@ -233,6 +282,23 @@ const AUTOTEST_SCOPE_TIGHTNESS: Readonly<Record<string, number>> = {
   depth1: 2,
   direct: 3,
 };
+
+/**
+ * Project layers may only tighten `providers.structural` to `none` (or repeat the value already
+ * in effect): selecting a provider, or switching providers at all, is a user/global/session
+ * choice, never something a repository config can turn on. Repeating the effective value
+ * changes nothing — a project `cie` pin is a no-op repeat while `cie` is the shipped default.
+ */
+function projectStructuralIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
+  if (path !== "providers.structural") return undefined;
+  if (value === "none" || value === current.providers.structural) return undefined;
+  return {
+    path,
+    code: "protected",
+    message:
+      'Project configuration may only tighten providers.structural to "none"; selecting a structural provider (including "cie") is a user/global/session choice.',
+  };
+}
 
 /** Project layers may tighten auto-test policy (less execution/guidance), never widen it. */
 function projectAutotestIssue(path: string, value: unknown, current: Config): ConfigIssue | undefined {
@@ -439,6 +505,10 @@ export function resolveConfig(input: ResolveInput): ResolvedConfig {
         report([{ path, code: "protected", message: `Project configuration cannot change ${path}.` }]);
       } else if (name === "project" && PROJECT_TIGHTEN_ONLY_PATHS.includes(path) && value !== false) {
         report([{ path, code: "protected", message: `Project configuration may only turn ${path} off.` }]);
+      } else if (name === "project" && path === "providers.structural") {
+        const issue = projectStructuralIssue(path, value, config);
+        if (issue !== undefined) report([issue]);
+        else accepted.push(entry);
       } else if (name === "project" && path.startsWith("autotest.")) {
         const issue = projectAutotestIssue(path, value, config);
         if (issue !== undefined) report([issue]);

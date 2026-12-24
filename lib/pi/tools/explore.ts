@@ -14,7 +14,7 @@ import {
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import type { TelemetryOutcome } from "../../../contracts/telemetry.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
-import { mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/budgets.ts";
+import { estimateRenderedTokens, mergeBudgets, type ExploreBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import type { TelemetryRecorder, TelemetrySpan } from "../../telemetry/recorder.ts";
@@ -71,6 +71,11 @@ export interface ExploreToolDeps {
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { role: string; modelProfile: string };
   budgets?: Partial<ExploreBudgets>;
+  /**
+   * Slice 1 planner gate (`features.plannerBudgets`), set at registration like
+   * `knowledgeRetrieval`. Absent/false: the shipped budgets and expansion, byte for byte.
+   */
+  plannerBudgets?: boolean;
   now?: () => number;
   /** Injected by the composition root; absent, nothing is measured. */
   telemetry?: () => TelemetryRecorder | undefined;
@@ -281,6 +286,12 @@ export function createExploreTool(
         result = errorResult(params, detail, budgets.deadlineMs);
       }
       const text = formatExploreResult(result);
+      // The structured estimate prices the exact rendered text for every outcome branch
+      // (denied/error included), matching the Budget number printed in that text.
+      const renderedTokens = estimateRenderedTokens(text);
+      if (renderedTokens !== result.coverage.estimatedTokens) {
+        result = { ...result, coverage: { ...result.coverage, estimatedTokens: renderedTokens } };
+      }
       endExploreSpan(span, result, text);
       const details: ExploreToolDetails = {
         outcome: result.outcome,
@@ -365,7 +376,12 @@ export function createExploreTool(
           ...(content === undefined ? {} : { content }),
           ctx: requestContext,
         },
-        { ...providers, budgets, ...(deps.now === undefined ? {} : { now: deps.now }) },
+        {
+          ...providers,
+          budgets,
+          ...(deps.plannerBudgets === true ? { plannerBudgets: true } : {}),
+          ...(deps.now === undefined ? {} : { now: deps.now }),
+        },
       );
     } finally {
       signal?.removeEventListener("abort", abort);

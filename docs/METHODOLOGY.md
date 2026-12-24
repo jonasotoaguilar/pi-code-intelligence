@@ -85,7 +85,7 @@ Use test-first for bug fixes, invariants and transformations when practical: rep
 
 - unit tests for parsers, rankings, delta computation, state transitions and authorization;
 - contract tests that compare adapters against fixtures;
-- integration tests against actual Git/worktrees, SQLite, pinned CodeGraph and Pi;
+- integration tests against actual Git/worktrees, SQLite, the native CIE provider and Pi;
 - end-to-end RPC for real declarations, context delivery, cancellations and permission behavior.
 
 Use fake provider/recorded responses for deterministic tests. Paid live benchmarks are separate opt-in runs. Never require credentials for the normal test suite.
@@ -152,7 +152,7 @@ Documentation and configuration retrieval (E-12..E-15) follows the same cycle wi
 
 | Stage | What it can establish | What it cannot |
 |---|---|---|
-| SPIKE-07 capability probe | Installed CodeGraph coverage of non-code files, parser feasibility and verified ranges, FTS5 availability in the actual Node runtime, current multilingual routing behavior | Any utility, any default, any claim about model behavior |
+| SPIKE-07 capability probe | Installed structural-provider coverage of non-code files, parser feasibility and verified ranges, FTS5 availability in the actual Node runtime, current multilingual routing behavior | Any utility, any default, any claim about model behavior |
 | Offline fixtures and replay | Span accuracy against real bytes, classification and routing precision on pinned snapshots, fallbacks, budgets, isolation, redundancy, provider calls and latency | Whether a model chooses or understands the evidence differently |
 | Interface microtasks | Whether a description, selector or excerpt is understood, including a non-English query and a duplicate-heading selector | End-task value |
 | Paired live pilot (`B03a`, requirement B-07) | Cost per verified success, turns, tokens, latency and correctness with and without non-code evidence, per task class | Proof for an arm the pilot did not test, or a default for another model family |

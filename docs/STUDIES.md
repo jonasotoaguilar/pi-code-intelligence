@@ -1,6 +1,6 @@
 # Studies: research and measured evidence shaping this package
 
-This versioned study records the research that shaped Pi Code Intelligence: the questions asked, the evidence found, the conclusions adopted, and the measurements taken here. It cites **official provider documentation, papers by arXiv identifier, and language, runner and standards documentation**. Other harnesses, plugins, products and example projects are described **only by mechanism**; an idea is reported as a mechanism, never as a named endorsement or dependency. CodeGraph is named because it is the structural engine this project depends on and is already recorded in the ADRs.
+This versioned study records the research that shaped Pi Code Intelligence: the questions asked, the evidence found, the conclusions adopted, and the measurements taken here. It cites **official provider documentation, papers by arXiv identifier, and language, runner and standards documentation**. Other harnesses, plugins, products and example projects are described **only by mechanism**; an idea is reported as a mechanism, never as a named endorsement or dependency. The native CIE provider is the structural engine this project depends on.
 
 Author-reported results are labelled as such and are not results of this project. Section 10 contains the numbers measured locally; the working ledger is `odd/tasks/bench-cycle.md` and the recorded reports under `benchmarks/reports/`.
 
@@ -9,7 +9,7 @@ Author-reported results are labelled as such and are not results of this project
 | Question | Findings and adopted design |
 |---|---|
 | Why do agents ignore structural tools? | Learned tool preferences, overlapping descriptions, role allowlists and prompt composition all matter. Adopt familiar tool names, simple contracts, augmentation and measured guidance; do not force use by blocking tools. |
-| Does a code graph make agents faster? | Evidence is mixed and depends on retrieval quality, task, model and output. Keep CodeGraph behind a provider port and retained literal search and exact source. |
+| Does a code graph make agents faster? | Evidence is mixed and depends on retrieval quality, task, model and output. Keep the structural provider behind a provider port and retained literal search and exact source. |
 | How should worktrees be supported? | Separate checkout state, reuse compatible snapshots only with correctness proofs, coordinate same-checkout sessions and bound warm-up. |
 | How can round trips be reduced? | Composite retrieval, scoped prefetch, failure and diff context, evidence reuse, batch read and adaptive ranking. |
 | How can context be reduced safely? | Command-aware rendering, recoverable output, exact or semantic deltas with visible baselines. Avoid aggressive source compression, retroactive history rewrites and mid-session cache churn. |
@@ -20,9 +20,9 @@ Author-reported results are labelled as such and are not results of this project
 
 ## 2. Structural code intelligence and the engine we use
 
-### 2.1 What CodeGraph gives
+### 2.1 What the structural provider gives
 
-The structural provider is CodeGraph, pinned and measured at 1.6.5 in this repository. Its JSON subcommands cover symbol `query`, `callers`, `callees`, `impact`, `context`, `files` and `status`; the high-level `explore` and `node` subcommands are prose only and are never parsed into edges. The provider composes JSON subcommands and local source reads, and checks each returned range against current bytes.
+The structural provider is the native CIE provider. Its operations cover symbol `query`, `callers`, `callees`, `impact`, `context`, `files` and `status`; prose output is never parsed into edges. The provider composes those operations and local source reads, and checks each returned range against current bytes.
 
 What it exposes directly:
 
@@ -36,7 +36,7 @@ Measured gaps in the pinned version:
 - Anonymous default exports and higher-order wrappers, dynamic `import(expr)`/`require(expr)`, and Python doctests are unresolved; there is no type checker or language server.
 - Re-exports (`export *`) are followed to depth 8 and TypeScript path aliases are supported; Python `__init__`/`__all__` are supported.
 - Test detection in `affected` is path-based only; a test scope classifier exists elsewhere in the engine but is not used by `affected`.
-- SPIKE-07 measured that CodeGraph does not cover Markdown, JSON, TOML, plain text, MDX, INI or extensionless files; YAML appears only as a file record without ranges.
+- SPIKE-07 measured that the retired external provider did not cover Markdown, JSON, TOML, plain text, MDX, INI or extensionless files; YAML appears only as a file record without ranges.
 
 The engine's own author-reported benchmark used one architecture question per repository, a median of 4 runs, a strong model, and the CLI blocked in both arms: 88% fewer calls, 53% faster, 62% fewer tokens and 44% cheaper. Its stated caveat is about 80% more retrieval context left resident afterwards. The win occurs because one graph query answers and stops (2–4 calls against 6–43); our suites mostly used small repositories, implementation tasks, and no declared `explore` in the replacement arm, so that condition does not transfer automatically.
 
@@ -59,7 +59,7 @@ Alternatives surveyed by mechanism only:
 | Result-hook augmentation | Adds structural context to familiar search/read results | Useful precedent for our additive mode; not a replacement for a provider contract |
 | Textual ranking or indexed search | Fast candidate discovery | Complements structure; ranking and next-action sufficiency matter more than raw search speed |
 
-**Decision:** keep CodeGraph as a read-only dependency through its public CLI and API, close its gaps in our own layer, and keep an optional language-server precision tier as a possible experiment. Do not modify the foreign repository, do not build a full indexer of our own, and do not introduce a second provider into every request.
+**Decision:** keep structure served by the native CIE provider, close its gaps in our own layer, and keep an optional language-server precision tier as a possible experiment. Do not introduce a second provider into every request.
 
 ## 3. Document and configuration retrieval
 
@@ -70,7 +70,7 @@ Evidence:
 - Code-QA-Bench (arXiv:2605.29277) reports 628 repository QA tasks, 100 documentation-dependent. On those 100, average normalised score rose from 0.860 with code only to 0.931 with documentation access; gains were model-dependent (+0.053 to +0.091).
 - Compact documentation (arXiv:2609.31587) reports mean test-pass fraction rising from 0.08 to 0.71 on 11 source-withheld fixtures with optimised descriptions, but inconsistent issue-resolution gains when source was available. Generated descriptions are not a substitute for human specifications or configuration.
 - A small contributor experiment on six documentation questions in a repository with 109 Markdown files reported no behaviour change from heading indexing alone; after returning selected sections directly, median calls were 1 versus 4 and cost $0.30 versus $0.54 per cell. It used an experimental branch and one frontier model; it is a design lead, not a reproducible result.
-- SPIKE-07 on this repository established that CodeGraph does not index the non-code formats named above, that Markdown sections and JSON Pointer spans are feasible with current dependencies, that YAML and TOML extraction is only partial (anchors, aliases, merge keys, unsafe tags and duplicates are reported rather than guessed), and that SQLite FTS5 with `bm25()` works on Node 22.23.4 and 26.8.1 but is unverified on the declared floor 22.19.
+- SPIKE-07 on this repository established that the retired external provider did not index the non-code formats named above, that Markdown sections and JSON Pointer spans are feasible with current dependencies, that YAML and TOML extraction is only partial (anchors, aliases, merge keys, unsafe tags and duplicates are reported rather than guessed), and that SQLite FTS5 with `bm25()` works on Node 22.23.4 and 26.8.1 but is unverified on the declared floor 22.19.
 
 Adopted design:
 
@@ -182,7 +182,7 @@ Corpus and protocol rules:
 
 The live harness runs five suites: `agents` (16 tasks × 4 arms), `non-code` (12 tasks × 4 content policies), `repos` (13 tasks on pinned clones × 4 arms), `headroom` (4 synthetic tasks × 3 arms) and `scale` (6 synthetic tasks × 3 arms). Arms are:
 
-- **A** bare Pi, native tools; **B** conventional CodeGraph tools; **C** unified `explore`; **D** C plus output adapters and `recall`.
+- **A** bare Pi, native tools; **B** conventional structural tools; **C** unified `explore`; **D** C plus output adapters and `recall`.
 - **P** arm C with prompt guidance enabled; **R** replacement surface (`grep`, `read`, `edit`, and later `bash` with `workdir`) with ownership recorded from the host registry; **K0–K3** non-code content policies (`code`, explicit `code`, `auto`, `all`).
 - Every arm declares the same base tool list including `codemode`, and `--tools` is identical for arms that differ only in implementation, so reports identify arms by id and ownership rather than by tool list.
 
@@ -251,7 +251,7 @@ Honest limits of that result: one model, one pinned host and one host environmen
 
 **Papers and studies (arXiv identifiers):** 2607.12161 (token reduction vs cost), 2611.12122 (cost-efficient harnesses), 2609.20804 (harness design), 2605.29676 (notation/compact formats), 2610.35496 (observation deletion), 2611.22238 (context has a price), 2610.31710 (compact bench), 2611.25673 (post-compaction accuracy), 2502.08745 (instruction hierarchy), 2612.17348 (position bias), 2604.20148 (few-shot tool use), 2505.18135 and 2605.23916 (position bias), 2610.14334 (tool metadata), 2609.22114 (schema filtering), 2609.19969 and 2606.19348 (DeepSeek V4.1/V4), 2405.15793 (agent-computer interface), 2410.14684 (repository graph), 2602.20048 (controlled graph study), 2604.08417 and 2602.06751 (context in vulnerability detection), 2612.04270 (paired retrieval), 2605.29277 (code QA with documentation), 2609.31587 (compact documentation), 2607.24882 (retrieval benchmark), 2606.07297 (exploration isolation), 2602.05892 (context bench), 2608.02639 and 2507.00699 (competing instructions and model differences), 2603.29919 (skill reduction), 2510.00307 (tool description bias), 2408.02442 and 2604.03616 (output format studies). Also: the DeepSeek V4.1-Flash model card, a published function-calling prompt-variation report, a tool-form preprint, and a 2018 vendor engineering report and a 2015 vendor paper on predictive test selection and test scheduling.
 
-**Standards, systems and language/runner documentation:** GNU Bash manual (`https://www.gnu.org/software/bash/manual/bash.html`), Node child process API (`https://nodejs.org/api/child_process.html`), CommonMark (`https://spec.commonmark.org/current/`) and GFM (`https://github.github.com/gfm/`), JSON Pointer RFC 6901 (`https://www.rfc-editor.org/info/rfc6901/`), SQLite FTS5 (`https://www.sqlite.org/fts5.html`), CodeGraph API/CLI reference (`https://github.com/colbymchenry/codegraph/blob/main/site/src/content/docs/reference/api.md`, `.../cli.md`), and runner documentation for Vitest, Jest, pytest, cargo test/cargo-nextest, `go test`, Gradle, Maven, `dotnet test`, PHPUnit, RSpec, CTest and GoogleTest.
+**Standards, systems and language/runner documentation:** GNU Bash manual (`https://www.gnu.org/software/bash/manual/bash.html`), Node child process API (`https://nodejs.org/api/child_process.html`), CommonMark (`https://spec.commonmark.org/current/`) and GFM (`https://github.github.com/gfm/`), JSON Pointer RFC 6901 (`https://www.rfc-editor.org/info/rfc6901/`), SQLite FTS5 (`https://www.sqlite.org/fts5.html`), and runner documentation for Vitest, Jest, pytest, cargo test/cargo-nextest, `go test`, Gradle, Maven, `dotnet test`, PHPUnit, RSpec, CTest and GoogleTest.
 
 ### Addendum: the architecture suite (runs 17-18)
 
@@ -275,7 +275,7 @@ After measuring real session behavior (80% filtered test commands, test turns ~1
 
 ### Real-repository validation and final status of the auto-test module
 
-A conservative transitive-test module was validated beyond synthetic fixtures on provisioned copies of three real repositories (Go `ken`, Rust `cargo-litmus`, JS `fastify`): 17 frozen mutation cases with a full-suite oracle per case passed with zero escaped failures and zero timeouts, saving 3,198 of 17,109 executed tests, with selection averaging 33 ms (max 102 ms) and conservative recycling (188 hits / 752 misses). The validation exposed and fixed real defects: JS directory/package-entry resolution (`require('..')` to `fastify.js`, 100/100 test files), unsupported-language widening, Go dynamic subtest gap scoping, and Rust nested/doctest enumeration plus mixed unit/integration targets. Real-repository timing showed that gap scoping and incremental map updates are essential (incremental map 8-94 ms vs 50-956 ms before; steady hook 248-290 ms on vitest/self vs 729-1074 ms). Dependency evaluation measured the in-process CodeGraph library at <36 ms warm vs 0.7-1.3 s CLI at a 298 MiB/native packaging cost; the MCP daemon returns prose only and was rejected for structured evidence; own extractors matched parser libraries without missing edges. At the agent level, a paired suite with normal/TDD prompts and policy variants (no-rerun guidance, direct-only scope, code-only trigger) showed all arms passing, TDD prompts adding turns without pass gain, the no-rerun guidance cutting duplicate test runs and reducing turns/tokens versus default autoTest, but no autoTest policy beating bare Pi on wall time or cost per success on the ceilinged tasks. The feature therefore ships default off, with the no-rerun-guidance variant recorded as the best opt-in configuration and the selection/recycling engine validated on real repositories.
+A conservative transitive-test module was validated beyond synthetic fixtures on provisioned copies of three real repositories (Go `ken`, Rust `cargo-litmus`, JS `fastify`): 17 frozen mutation cases with a full-suite oracle per case passed with zero escaped failures and zero timeouts, saving 3,198 of 17,109 executed tests, with selection averaging 33 ms (max 102 ms) and conservative recycling (188 hits / 752 misses). The validation exposed and fixed real defects: JS directory/package-entry resolution (`require('..')` to `fastify.js`, 100/100 test files), unsupported-language widening, Go dynamic subtest gap scoping, and Rust nested/doctest enumeration plus mixed unit/integration targets. Real-repository timing showed that gap scoping and incremental map updates are essential (incremental map 8-94 ms vs 50-956 ms before; steady hook 248-290 ms on vitest/self vs 729-1074 ms). Dependency evaluation measured the in-process external library at <36 ms warm vs 0.7-1.3 s CLI at a 298 MiB/native packaging cost; the MCP daemon returns prose only and was rejected for structured evidence; own extractors matched parser libraries without missing edges. At the agent level, a paired suite with normal/TDD prompts and policy variants (no-rerun guidance, direct-only scope, code-only trigger) showed all arms passing, TDD prompts adding turns without pass gain, the no-rerun guidance cutting duplicate test runs and reducing turns/tokens versus default autoTest, but no autoTest policy beating bare Pi on wall time or cost per success on the ceilinged tasks. The feature therefore ships default off, with the no-rerun-guidance variant recorded as the best opt-in configuration and the selection/recycling engine validated on real repositories.
 
 ### Evidence sufficiency beyond offline replay: rejected
 

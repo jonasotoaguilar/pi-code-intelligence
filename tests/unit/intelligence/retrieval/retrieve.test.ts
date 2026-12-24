@@ -3,6 +3,8 @@ import { after, before, describe, test } from "node:test";
 
 import type { Evidence, EvidenceOutcome, RelationQuery } from "../../../../contracts/evidence.ts";
 import { retrieveExploration } from "../../../../lib/intelligence/retrieval/retrieve.ts";
+import { formatExploreResult } from "../../../../lib/intelligence/retrieval/render.ts";
+import { createCodeIntelligenceProvider } from "../../../../lib/providers/code-intelligence.ts";
 import {
   contextFor,
   createFixture,
@@ -88,6 +90,56 @@ function relation(
     from,
     to,
   };
+}
+
+function cieSymbol(
+  relativePath: string,
+  startLine: number,
+  endLine: number,
+  name: string,
+): Evidence {
+  const contentHash = hashes[relativePath];
+  assert.ok(contentHash, `missing hash for ${relativePath}`);
+  return {
+    id: `cie:${relativePath}:${name}`,
+    kind: "symbol",
+    provenance: { provider: "cie", operation: "search:declaration", revision: "cie-1" },
+    confidence: "verified",
+    freshness: "current",
+    refs: [refTo(workspaceId(), contentHash, relativePath, startLine, endLine, name)],
+    name,
+    symbolKind: "function",
+  };
+}
+
+function cieRelation(
+  relativePath: string,
+  startLine: number,
+  endLine: number,
+  from: string,
+  to: string,
+): Evidence {
+  const contentHash = hashes[relativePath];
+  assert.ok(contentHash, `missing hash for ${relativePath}`);
+  return {
+    id: `cie:callers:${relativePath}:${from}`,
+    kind: "relation",
+    provenance: { provider: "cie", operation: "relationships:callers:resolved", revision: "cie-1" },
+    confidence: "inferred",
+    freshness: "current",
+    refs: [refTo(workspaceId(), contentHash, relativePath, startLine, endLine, from)],
+    relation: "calls",
+    from,
+    to,
+  };
+}
+
+/** Labels a scripted structural double as the CIE composition (providerName + fallback). */
+function asCie<T>(provider: T, fallbackProviderName?: string): T {
+  const labeled = provider as unknown as Record<string, unknown>;
+  labeled["providerName"] = "cie";
+  if (fallbackProviderName !== undefined) labeled["fallbackProviderName"] = fallbackProviderName;
+  return provider;
 }
 
 function textMatch(relativePath: string, line: number, preview: string): Evidence {
@@ -212,13 +264,208 @@ describe("explore retrieval", () => {
     assert.deepEqual(
       result.coverage.providers.map((provider) => [provider.name, provider.role, provider.status]),
       [
-        ["codegraph", "structural", "answered"],
+        ["cie", "structural", "answered"],
         ["ripgrep", "textual", "answered"],
       ],
     );
     assert.equal(result.coverage.completeness, "complete-within-scope");
     assert.ok(result.coverage.estimatedTokens > 0);
     assert.deepEqual(result.intent, { shape: "question", mode: "hybrid" });
+  });
+
+  test("the default (unlabelled) structural provider reports cie, keeping its evidence provenance", async () => {
+    const structural = fakeStructural({
+      search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+      relationships: callersOf({
+        refreshSession: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+      }),
+    });
+    const result = await retrieveExploration(
+      { query: "who calls refreshSession?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.ok(primary, JSON.stringify(result.groups));
+    assert.deepEqual(primary.items[0]?.provenance, { provider: "codegraph", operation: "query --json" });
+    const caller = result.groups.find((group) => group.group === "caller");
+    assert.ok(caller, JSON.stringify(result.groups));
+    assert.deepEqual(caller.items[0]?.provenance, { provider: "codegraph", operation: "callers --json" });
+    const report = result.coverage.providers.find((p) => p.role === "structural");
+    assert.deepEqual([report?.name, report?.status], ["cie", "answered"]);
+  });
+
+  test("a cie-labelled provider reports cie provenance with its real operations", async () => {
+    const structural = asCie(
+      fakeStructural({
+        search: (query) =>
+          query.term === "refreshSession"
+            ? evidenceResult([cieSymbol("src/session.ts", 10, 12, "refreshSession")])
+            : evidenceResult([]),
+        relationships: callersOf({
+          refreshSession: [cieRelation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+        }),
+      }),
+    );
+    const result = await retrieveExploration(
+      { query: "who calls refreshSession?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+    assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.ok(primary, JSON.stringify(result.groups));
+    assert.deepEqual(primary.items[0]?.provenance, { provider: "cie", operation: "search:declaration" });
+    const caller = result.groups.find((group) => group.group === "caller");
+    assert.ok(caller, JSON.stringify(result.groups));
+    assert.deepEqual(caller.items[0]?.provenance, {
+      provider: "cie",
+      operation: "relationships:callers:resolved",
+    });
+    const report = result.coverage.providers.find((p) => p.role === "structural");
+    assert.equal(report?.name, "cie");
+    assert.equal(report?.status, "answered");
+    const rendered = formatExploreResult(result);
+    assert.match(rendered, /providers: cie \(structural\) answered/);
+    assert.doesNotMatch(rendered, /codegraph/);
+  });
+
+  test("delegated fallback evidence keeps the fallback provider provenance and is labelled cie+other-index-fallback", async () => {
+    const delegated: EvidenceOutcome = {
+      status: "partial",
+      value: {
+        items: [relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession")],
+        completeness: "partial",
+        unresolved: [],
+        limits: ["fallback:cie-unsupported:relationships:multilang-relationships-unsupported"],
+      },
+      limits: ["fallback:cie-unsupported:relationships:multilang-relationships-unsupported"],
+    };
+    const structural = asCie(
+      fakeStructural({
+        search: () => evidenceResult([cieSymbol("src/session.ts", 10, 12, "refreshSession")]),
+        relationships: () => delegated,
+      }),
+      "other-index",
+    );
+    const result = await retrieveExploration(
+      { query: "who calls refreshSession?", ctx: contextFor(fixture.root) },
+      { structural, textual: fakeTextual(), now: () => 0 },
+    );
+    const caller = result.groups.find((group) => group.group === "caller");
+    assert.ok(caller, JSON.stringify(result.groups));
+    // The delegated edge is never claimed as a CIE answer: its own provenance stays the fallback fixture's.
+    assert.deepEqual(caller.items[0]?.provenance, { provider: "codegraph", operation: "callers --json" });
+    const primary = result.groups.find((group) => group.group === "primary");
+    assert.deepEqual(primary?.items[0]?.provenance, { provider: "cie", operation: "search:declaration" });
+    const report = result.coverage.providers.find((p) => p.role === "structural");
+    assert.equal(report?.name, "cie+other-index-fallback");
+    assert.ok(
+      result.coverage.limits.some((l) => l.startsWith("fallback:cie-unsupported:")),
+      result.coverage.limits.join(" | "),
+    );
+    assert.equal(result.coverage.completeness, "partial");
+    assert.match(formatExploreResult(result), /cie\+other-index-fallback \(structural\)/);
+  });
+
+  test("an explicit structural report label survives an unnamed fallback without changing item provenance", async () => {
+    const delegation = "fallback:cie-unsupported:relationships";
+    const definition = cieSymbol("src/session.ts", 10, 12, "refreshSession");
+    const caller = relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession");
+    const request = { query: "who calls refreshSession?", ctx: contextFor(fixture.root) };
+    for (const { limits, expected } of [
+      { limits: [], expected: "local-index" },
+      { limits: [delegation], expected: "local-index-fallback" },
+    ]) {
+      const structural = asCie(fakeStructural({
+        search: () => evidenceResult([definition]),
+        relationships: () => limits.length > 0 ? evidenceResult([caller], limits) : evidenceResult([]),
+      }));
+      const result = await retrieveExploration(request, {
+        structural, structuralProviderName: "local-index", now: () => 0,
+      });
+
+      const reports = result.coverage.providers.filter((p) => p.role === "structural");
+      assert.deepEqual(reports.map((p) => [p.name, p.status]), [[expected, "answered"]]);
+      const items = result.groups.flatMap((group) => group.items);
+      assert.deepEqual(items.find((item) => item.symbol === "refreshSession")?.provenance,
+        { provider: "cie", operation: "search:declaration" });
+      assert.equal(result.coverage.limits.includes(delegation), limits.length > 0);
+      if (limits.length > 0) {
+        assert.equal(result.coverage.completeness, "partial");
+        assert.deepEqual(items.find((item) => item.symbol === "requireSession")?.provenance,
+          { provider: "codegraph", operation: "callers --json" });
+      }
+    }
+  });
+
+  test("real CIE multilang (python) callers are accepted by retrieval as cie evidence, never labelled fallback", async () => {
+    await fixture.write("src/pygreet.py", "def pygreet():\n    return 1\n");
+    await fixture.write("src/pycaller.py", "from pygreet import pygreet\n\ndef use_pygreet():\n    return pygreet()\n");
+    const structural = createCodeIntelligenceProvider();
+    try {
+      const result = await retrieveExploration(
+        { query: "who calls pygreet?", ctx: contextFor(fixture.root) },
+        { structural, textual: fakeTextual(), now: () => 0 },
+      );
+      assert.equal(result.outcome, "found", JSON.stringify(result.coverage));
+      const caller = result.groups.find((group) => group.group === "caller");
+      assert.ok(caller, JSON.stringify(result.groups.map((g) => g.group)));
+      const item = caller.items.find((i) => i.relativePath === "src/pycaller.py");
+      assert.ok(item, JSON.stringify(caller.items.map((i) => i.relativePath)));
+      assert.equal(item.provenance.provider, "cie");
+      const report = result.coverage.providers.find((p) => p.role === "structural");
+      assert.equal(report?.name, "cie");
+      assert.equal(report?.status, "answered");
+      assert.doesNotMatch(formatExploreResult(result), /codegraph/);
+    } finally {
+      await structural.close();
+    }
+  });
+
+  test("context expands non-primary excerpts within file and snippet bounds; omitted/0 keep locations only", async () => {
+    const makeDeps = () => ({
+      structural: fakeStructural({
+        search: () => evidenceResult([symbol("src/session.ts", 10, 12, "refreshSession")]),
+        relationships: callersOf({
+          refreshSession: [
+            relation("src/middleware.ts", 3, 5, "requireSession", "refreshSession"),
+            relation("tests/session.test.ts", 3, 5, "testRefresh", "refreshSession"),
+          ],
+        }),
+      }),
+      textual: fakeTextual(() => evidenceResult([])),
+      now: () => 0,
+    });
+    const query = "who calls refreshSession?";
+    const omitted = await retrieveExploration({ query, ctx: contextFor(fixture.root) }, makeDeps());
+    const zero = await retrieveExploration({ query, context: 0, ctx: contextFor(fixture.root) }, makeDeps());
+    assert.deepEqual(zero.groups, omitted.groups, "context:0 shapes exactly like an omitted context");
+    const omittedCaller = omitted.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(omittedCaller?.snippet, undefined);
+
+    const widened = await retrieveExploration({ query, context: 2, ctx: contextFor(fixture.root) }, makeDeps());
+    const caller = widened.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(caller, JSON.stringify(widened.groups));
+    assert.equal(caller.startLine, 3);
+    assert.equal(caller.snippetStartLine, 1, "start 3 expanded by 2, clamped at line 1");
+    assert.equal(caller.snippet, MIDDLEWARE_SOURCE, "end 5+2 clamped at EOF (5 lines), not dropped as out of bounds");
+    const primary = widened.groups.flatMap((g) => g.items).find((i) => i.group === "primary");
+    assert.equal(primary?.snippetStartLine, undefined, "primary snippet bounds are unchanged by context");
+    assert.match(primary?.snippet ?? "", /^export function refreshSession/);
+    const testItem = widened.groups.flatMap((g) => g.items).find((i) => i.group === "test");
+    assert.ok(testItem, JSON.stringify(widened.groups));
+    assert.equal(testItem.snippetStartLine, 1);
+    assert.match(testItem.snippet ?? "", /refreshSession\(\{ id: "a", expiresAt: 0 \}\)/);
+
+    const capped = await retrieveExploration(
+      { query, context: 2, ctx: contextFor(fixture.root) },
+      { ...makeDeps(), budgets: { snippetMaxLines: 4 } },
+    );
+    const cappedCaller = capped.groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(cappedCaller, JSON.stringify(capped.groups));
+    assert.equal((cappedCaller.snippet ?? "").replace(/\n$/, "").split("\n").length, 4, "the excerpt respects the per-item line budget");
+    assert.equal(cappedCaller.snippetTruncated, true);
+    assert.equal(capped.coverage.completeness, "partial", "a capped excerpt is never claimed complete");
+    assert.ok(capped.coverage.limits.some((l) => l.startsWith("context-snippet-truncated:")), capped.coverage.limits.join("; "));
   });
 
   test("expansion asks for callers of the ranked primary definitions at depth one", async () => {
@@ -403,7 +650,7 @@ describe("explore retrieval", () => {
 
   test("a structural provider that is not initialized falls back to text and says so", async () => {
     const structural = fakeStructural({
-      open: { status: "missing", detail: "CodeGraph index is not initialized" },
+      open: { status: "missing", detail: "structural index is not initialized" },
     });
     const textual = fakeTextual(() =>
       evidenceResult([textMatch("src/session.ts", 10, "export function refreshSession(")]),
@@ -432,7 +679,7 @@ describe("explore retrieval", () => {
 
   test("a missing backend binary is reported as unavailable while text evidence answers", async () => {
     const structural = fakeStructural({
-      open: { status: "unavailable", detail: "codegraph is not installed on PATH" },
+      open: { status: "unavailable", detail: "structural backend is not installed on PATH" },
     });
     const textual = fakeTextual(() => evidenceResult([textMatch("src/session.ts", 10, "export function refreshSession(")]));
     const result = await retrieveExploration(
@@ -605,8 +852,17 @@ describe("explore retrieval", () => {
     );
 
     assert.equal(result.coverage.truncated, true);
-    assert.ok(result.coverage.estimatedTokens <= 20, String(result.coverage.estimatedTokens));
-    assert.ok(result.coverage.limits.some((limit) => limit.startsWith("token-budget:")), result.coverage.limits.join(" | "));
+    // Honest accounting: the estimate prices the whole rendered text (labels, gutters,
+    // footer, Stop line), so with a 20-token bound the first shown item plus footer already
+    // overshoots — and the overage is named numerically instead of silently absorbed.
+    const rendered = formatExploreResult(result);
+    assert.equal(result.coverage.estimatedTokens, Math.ceil(Buffer.byteLength(rendered, "utf8") / 4), rendered);
+    assert.ok(result.coverage.estimatedTokens > 20, String(result.coverage.estimatedTokens));
+    assert.ok(
+      result.coverage.limits.some((limit) => /^token-budget:20 exceeded-by:\d+$/.test(limit)),
+      result.coverage.limits.join(" | "),
+    );
+    assert.match(rendered.split("\n").at(-1) ?? "", /^Stop: partial \u2014/, rendered);
   });
 
   test("nothing matched is an empty answer with the coverage caveat, not a claimed absence", async () => {

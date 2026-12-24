@@ -78,7 +78,7 @@ export interface DoctorExploreState {
     status: "ready" | "dirty" | "degraded" | "missing" | "unavailable" | "failed";
     detail?: string;
     indexState?: IndexState;
-    /** Running CLI version from status (`--version` fallback only in open/doctor). */
+    /** Running provider version from status, when reported. */
     cliVersion?: string;
     minimumVersion?: string;
     testedVersion?: string;
@@ -88,25 +88,17 @@ export interface DoctorExploreState {
   };
 }
 
-/**
- * Read-only keeper state: the touched roots this session's CodeGraph keeper holds
- * (attached proxy, degraded spawn, or a gate refusal) — never a daemon pid, which
- * this package neither reads nor signals.
- */
-export interface DoctorCodegraphKeeperState {
-  roots: readonly {
-    root: string;
-    status: string;
-    relation?: string;
-    error?: string;
-  }[];
-}
-
 /** The configuration this session actually resolved, and where it came from. */
 export interface DoctorConfigState {
   config: Config;
   /** Layer files that supplied at least one effective setting; empty means pure defaults. */
   layers: readonly ConfigLayerName[];
+  /**
+   * Invalid layers resolution discarded, as `layer config path (code)` strings naming only the
+   * layer, rejected field and diagnostic code — never a supplied value. Absent or empty when
+   * every layer was valid, so a valid selection stays silent.
+   */
+  discardedConfig?: readonly string[];
   /** Whether the host trusts the project directory (an untrusted project file is ignored). */
   projectTrusted: boolean;
 }
@@ -140,6 +132,19 @@ export interface DoctorVisibilityState {
 
 /** Why the prefetch arm did or did not inject, for the operator reading one line. */
 export type DoctorPrefetchState = PrefetchOutcome;
+
+/** Slice 6 memory-boundary state: injected-client-only, advisory reads, writes off. */
+export interface DoctorMemoryState {
+  enabled: boolean;
+  clientInjected: boolean;
+  writesEnabled: boolean;
+}
+
+/** Slice 7 newest handoff verification decision of this session. */
+export interface DoctorHandoffState {
+  status: "applied" | "omitted" | "unavailable" | "re-retrieve" | "re-retrieved" | "rejected";
+  spans?: number;
+}
 
 /**
  * Whether the description seam can reach a request in this session (T4), and what carries it.
@@ -183,8 +188,46 @@ export interface DoctorReport {
   prefetch?: DoctorPrefetchState;
   /** Whether the loadout description seam can reach a request, and what carries it (T4). */
   descriptionLoadout?: DoctorDescriptionLoadoutState;
-  /** CodeGraph keeper roots this session holds; absent when no root was ever touched. */
-  codegraphKeeper?: DoctorCodegraphKeeperState;
+  /** Slice 6 memory boundary, when this registration wired one. */
+  memory?: DoctorMemoryState;
+  /** Slice 7 newest handoff verification decision, when one was observed. */
+  handoff?: DoctorHandoffState;
+}
+
+function memoryLine(state: DoctorMemoryState): string {
+  if (!state.enabled) return "memory: off (features.memoryContext is off; no client is consulted, writes off)";
+  if (!state.clientInjected) return "memory: unavailable (no host-supplied client injected; advisory reads only, writes off)";
+  return "memory: on (host-injected client only; advisory reads only, writes off)";
+}
+
+function handoffLine(state: DoctorHandoffState): string {
+  switch (state.status) {
+    case "applied": return `handoff: verified bundle delivered (${state.spans ?? 0} span(s); labels preserved)`;
+    case "re-retrieve": return "handoff: re-retrieve (identity/revision mismatch; bundle spans not trusted)";
+    case "re-retrieved": return `handoff: re-retrieved fresh spans in this worktree (${state.spans ?? 0} span(s); sender spans withheld, labels preserved)`;
+    case "rejected": return "handoff: rejected (cross-worktree bundle; no spans reused)";
+    case "unavailable": return "handoff: unavailable (verification could not complete this session)";
+    case "omitted": return "handoff: omitted (no verified bundle this session)";
+  }
+}
+
+function ledgerLines(summary: ReturnType<typeof summarizeTelemetry>): string[] {
+  const ledger = summary.ledger;
+  if (ledger === undefined || ledger.totals.entries === 0) return [];
+  const lines = [`  token ledger: ${ledger.totals.deliveredBytes} delivered bytes, ${ledger.totals.estimatedTokens} estimated tokens (bytes/4, telemetry-only; no cutoff)`];
+  if (ledger.totals.cacheReadReports > 0 || ledger.totals.cacheWriteReports > 0) {
+    lines.push(`  token ledger cache: read ${ledger.totals.cacheReadTokens} over ${ledger.totals.cacheReadReports} report(s), write ${ledger.totals.cacheWriteTokens} over ${ledger.totals.cacheWriteReports} report(s)`);
+  }
+  for (const kind of ["section", "provider", "tool"] as const) {
+    const bucket = ledger.entries[kind];
+    if (bucket === undefined) continue;
+    for (const name of Object.keys(bucket).sort()) {
+      const t = bucket[name]!;
+      lines.push(`  ledger ${kind}/${name}: ${t.entries} entr${t.entries === 1 ? "y" : "ies"}, ${t.deliveredBytes} bytes, ${t.estimatedTokens} tokens`);
+    }
+  }
+  if (ledger.omittedKeys > 0) lines.push(`  token ledger: ${ledger.omittedKeys} key(s) beyond the bound counted, not shown`);
+  return lines;
 }
 
 /** Live state the command reads at call time; never cached, never mutating. */
@@ -205,20 +248,12 @@ export interface DoctorDeps {
   prefetch?(): DoctorPrefetchState | undefined;
   /** Optional: whether the description seam is reachable in this session, and what carries it. */
   descriptionLoadout?(): DoctorDescriptionLoadoutState | undefined;
+  /** Optional: slice 6 memory-boundary state, when a boundary exists for this registration. */
+  memory?(): DoctorMemoryState | undefined;
+  /** Optional: slice 7 newest handoff decision of this session. */
+  handoff?(): DoctorHandoffState | undefined;
   /** Optional: bounded cleanup of this package's own expired store entries. */
   cleanup?(): CleanupReport | Promise<CleanupReport>;
-  /** Optional: this session's CodeGraph keeper snapshot (touched roots and their state). */
-  codegraphKeeper?(): DoctorCodegraphKeeperState | undefined;
-}
-
-/** One bounded line: how many touched roots the keeper holds and in what state. */
-function codegraphKeeperLine(state: DoctorCodegraphKeeperState): string {
-  const parts = state.roots.map((root) => {
-    const detail = root.status === "degraded" && root.error !== undefined ? `: ${root.error.slice(0, 80)}` : "";
-    const relation = root.relation === undefined ? "" : `, ${root.relation}`;
-    return `${root.root} (${root.status}${relation}${detail})`;
-  });
-  return `codegraph keeper: ${String(state.roots.length)} touched root(s): ${parts.join("; ")}`;
 }
 
 function exploreLine(explore: DoctorExploreState | undefined): string {
@@ -230,7 +265,7 @@ function exploreLine(explore: DoctorExploreState | undefined): string {
   }
   const provider = explore.provider;
   if (provider === undefined) {
-    return "explore: on (no structural provider configured)";
+    return "explore: on (structural provider not probed)";
   }
   const label = provider.status === "missing" ? "not-initialized" : provider.status;
   const index = provider.indexState === undefined ? "" : `; index: ${provider.indexState}`;
@@ -253,7 +288,7 @@ function exploreLine(explore: DoctorExploreState | undefined): string {
   }
   const versions = versionParts.length === 0 ? "" : `; ${versionParts.join("; ")}`;
   const detail = provider.detail === undefined ? "" : ` — ${provider.detail}`;
-  return `explore: on (codegraph: ${label}${index}${versions}${detail})`;
+  return `explore: on (structural: ${label}${index}${versions}${detail})`;
 }
 
 function layerLabel(layer: ConfigLayerName): string {
@@ -275,12 +310,18 @@ function configLines(state: DoctorConfigState): string[] {
     state.layers.length === 0
       ? "defaults"
       : state.layers.map((layer) => layerLabel(layer)).join(", ");
-  return [
+  const lines = [
     `config source: ${source}`,
     state.projectTrusted
       ? "project config: trusted"
       : "project config: ignored (the project is not trusted)",
   ];
+  // A discarded layer supplied no effective setting, so the source above can read as pure
+  // defaults; name the discard beside it. Only layer, field and code are carried here.
+  if (state.discardedConfig !== undefined && state.discardedConfig.length > 0) {
+    lines.push(`config discarded: ${state.discardedConfig.join("; ")}`);
+  }
+  return lines;
 }
 
 /**
@@ -430,6 +471,7 @@ function telemetryLines(
     parts.push(`not retained: ${omitted}`);
   }
   const lines = [`telemetry: on (${parts.join(", ")})`];
+  lines.push(...ledgerLines(summary));
   lines.push(...providerTelemetryLines(summary));
   for (const [name, counters] of sortedEntries(summary.tools)) {
     lines.push(`  ${name}: calls: ${counters.calls}, bytes: ${counters.bytes}`);
@@ -552,15 +594,13 @@ export function formatDoctorReport({
   visibility,
   prefetch,
   descriptionLoadout,
-  codegraphKeeper,
+  memory,
+  handoff,
   exploreUnreadable,
 }: DoctorReport & { exploreUnreadable?: boolean }): string {
   const lines = [`${PACKAGE_NAME} doctor`, `package version: ${version}`];
   if (explore !== undefined || exploreUnreadable === true) {
     lines.push(exploreLine(exploreUnreadable === true ? undefined : explore));
-  }
-  if (codegraphKeeper !== undefined && codegraphKeeper.roots.length > 0) {
-    lines.push(codegraphKeeperLine(codegraphKeeper));
   }
   lines.push("host capabilities:");
   for (const name of HOST_CAPABILITIES) {
@@ -588,6 +628,12 @@ export function formatDoctorReport({
   // and it is the one place an operator can see that the arm is on but unreachable.
   if (descriptionLoadout !== undefined) {
     lines.push(descriptionLoadoutLine(descriptionLoadout));
+  }
+  if (memory !== undefined) {
+    lines.push(memoryLine(memory));
+  }
+  if (handoff !== undefined) {
+    lines.push(handoffLine(handoff));
   }
   // No configuration gate: the observer records whether or not an arm is on, so its line is the
   // only place an operator can see that the claim machinery is live.
@@ -630,7 +676,6 @@ function usageText(): string {
 }
 
 interface SafeReport {
-  codegraphKeeper?: DoctorCodegraphKeeperState;
   features?: Record<string, boolean>;
   storage?: DoctorStorageState;
   explore?: DoctorExploreState;
@@ -641,6 +686,8 @@ interface SafeReport {
   visibility?: DoctorVisibilityState;
   prefetch?: DoctorPrefetchState;
   descriptionLoadout?: DoctorDescriptionLoadoutState;
+  memory?: DoctorMemoryState;
+  handoff?: DoctorHandoffState;
 }
 
 /** Live state, or the honest fallback when the runtime cannot answer. */
@@ -704,15 +751,11 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
   } catch {
     descriptionLoadout = undefined;
   }
-  let codegraphKeeper: DoctorCodegraphKeeperState | undefined;
-  try {
-    const keeper = deps.codegraphKeeper?.();
-    codegraphKeeper = keeper !== undefined && keeper.roots.length > 0 ? keeper : undefined;
-  } catch {
-    codegraphKeeper = undefined;
-  }
+  let memory: DoctorMemoryState | undefined;
+  try { memory = deps.memory?.(); } catch { memory = undefined; }
+  let handoff: DoctorHandoffState | undefined;
+  try { handoff = deps.handoff?.(); } catch { handoff = undefined; }
   return {
-    ...(codegraphKeeper === undefined ? {} : { codegraphKeeper }),
     ...(features === undefined ? {} : { features }),
     storage,
     ...(explore === undefined ? {} : { explore }),
@@ -723,6 +766,8 @@ async function safeReport(deps: DoctorDeps | undefined, cwd: string): Promise<Sa
     ...(visibility === undefined ? {} : { visibility }),
     ...(prefetch === undefined ? {} : { prefetch }),
     ...(descriptionLoadout === undefined ? {} : { descriptionLoadout }),
+    ...(memory === undefined ? {} : { memory }),
+    ...(handoff === undefined ? {} : { handoff }),
   };
 }
 

@@ -27,7 +27,10 @@ import {
 } from "../ranking/select.ts";
 import { readSourceRange } from "../../workspace/source.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
-import { LOCATION_TOKEN_COST, asksForTests, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { DEFAULT_EXPLORE_BUDGETS, LOCATION_TOKEN_COST, asksForTests, estimateRenderedTokens, mergeBudgets, widenForEnumeration, widenForExplicitPaths, type ExploreBudgets } from "./budgets.ts";
+import { TEST_GROUP_NOTE, formatExploreResult, renderItemLines, snippetLineKeys } from "./render.ts";
+import { deriveContextPlan, narrowExploreBudgets, type ContextPlan } from "../context/plan.ts";
+import { multilangGrammarForPath, multilangGrammarTier } from "../../code-intelligence/syntax-multilang.ts";
 import { bareSymbolName, type Candidate } from "./candidates.ts";
 import { combineStatus, decisionSummary, retrieveKnowledge } from "./knowledge.ts";
 import {
@@ -50,14 +53,67 @@ import { knowledgeUnits, restatingUnits, unitVocabulary, type KnowledgeUnit } fr
 /**
  * The one bounded retrieval call behind `explore`.
  *
- * CodeGraph answers when the index is ready, ripgrep answers literal-looking queries always and
+ * The structural provider answers when its index is ready, ripgrep answers literal-looking queries always and
  * stands in for everything when the graph cannot, expansion is bounded and only happens while an
  * observable gap exists, and every returned range is verified against current bytes. Nothing here
  * throws: a provider failure is a limitation reported next to whatever evidence exists.
  */
 
-export const STRUCTURAL_PROVIDER_NAME = "codegraph";
+/** Native JS/TS extensions served by the builtin AST extractor (verified-syntax tier). */
+const JS_TS_EXTENSIONS: ReadonlySet<string> = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+
+/** Default structural report label, kept for providers that declare none. */
+export const STRUCTURAL_PROVIDER_NAME = "cie";
 export const TEXTUAL_PROVIDER_NAME = "ripgrep";
+
+/**
+ * The structural report label for one call: an explicit deps override wins, then the
+ * composed provider's declared `providerName`, then the `cie` default
+ * (so unlabelled providers report under the shipped label).
+ */
+function structuralBaseLabel(deps: ExploreRetrievalDeps): string {
+  return deps.structuralProviderName ?? deps.structural?.providerName ?? STRUCTURAL_PROVIDER_NAME;
+}
+
+/**
+ * When a valued structural result reports delegation (`fallback:…` limits, as the CIE
+ * provider emits), the structural coverage entry is renamed to name both providers
+ * so a delegated answer is never presented as the
+ * primary provider's own. Returns the entry's current (possibly upgraded) name.
+ */
+function upgradedStructuralName(
+  state: State,
+  baseLabel: string,
+  provider: StructuralProvider | undefined,
+  limits: readonly string[],
+): string {
+  const entry = state.providers.find((report) => report.role === "structural");
+  const current = entry?.name ?? baseLabel;
+  if (current !== baseLabel || !limits.some((limit) => limit.startsWith("fallback:"))) {
+    return current;
+  }
+  const fallback = provider?.fallbackProviderName;
+  const next = fallback === undefined ? `${baseLabel}-fallback` : `${baseLabel}+${fallback}-fallback`;
+  if (entry !== undefined) {
+    entry.name = next;
+  }
+  return next;
+}
+
+/**
+ * Distinct structural candidates, whatever label their own evidence provenance carries
+ * (a CIE primary and its delegated fallback items can coexist in one call). Textual and
+ * knowledge candidates are the only other pools, identified by their provider names.
+ */
+function structuralCandidatesFrom(state: State): number {
+  let count = 0;
+  for (const candidate of state.candidates.values()) {
+    if (candidate.provider !== TEXTUAL_PROVIDER_NAME && candidate.provider !== KNOWLEDGE_PROVIDER_NAME) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 /**
  * A query that asks for callers across re-exports (or transitive callers) names a set the one
@@ -84,6 +140,12 @@ function asksForTransitiveCallers(query: string): boolean {
 
 export interface ExploreRetrievalDeps {
   readonly structural?: StructuralProvider;
+  /**
+   * Report-label override for the structural provider, winning over its declared
+   * `providerName`. Absent (the shipped wiring): the provider's own label, else the
+   * `cie` default.
+   */
+  readonly structuralProviderName?: string;
   readonly textual?: TextSearchProvider;
   /** Composed only while knowledge retrieval is enabled; absent means the kinds cannot answer. */
   readonly knowledge?: KnowledgeProvider;
@@ -92,6 +154,12 @@ export interface ExploreRetrievalDeps {
   /** Bound of that lazy creation, for the limitation text. */
   readonly lazyIndexMs?: number;
   readonly budgets?: Partial<ExploreBudgets>;
+  /**
+   * Slice 1 planner gate (`features.plannerBudgets` at the composition). Absent/false is the
+   * shipped call unchanged; true narrows budgets by the derived ContextPlan inside the shipped
+   * hard ceilings and makes expansion tier-aware. Read once per call, never widened here.
+   */
+  readonly plannerBudgets?: boolean;
   readonly now?: () => number;
 }
 
@@ -111,6 +179,12 @@ export interface ExploreRequest {
    * unresolved instead of the answer claiming completeness.
    */
   readonly requestedEvidence?: readonly EvidenceIntent[];
+  /**
+   * Surrounding source lines to include with non-primary items (the `search` tool's
+   * dual-purpose `context`, 0–5). Absent or 0 is the shipped shaping: only primary items
+   * carry snippets. Values are clamped to 0–5 here so direct callers cannot widen the bound.
+   */
+  readonly context?: number;
   readonly ctx: RequestContext;
 }
 
@@ -222,15 +296,20 @@ function candidateFrom(
   rank: number,
   depth: number,
   direction?: Candidate["direction"],
+  fromProvenance = false,
 ): Candidate | undefined {
   const ref = evidence.refs[0];
   if (ref === undefined) {
     return undefined;
   }
+  // Structural evidence carries its real provider/operation in its provenance (the
+  // provider that actually answered — primary or delegated fallback); the call-site
+  // values remain the default for evidence that declares none.
   const base = {
     id: evidence.id,
-    provider,
-    operation,
+    provider: fromProvenance && evidence.provenance.provider.length > 0 ? evidence.provenance.provider : provider,
+    operation:
+      fromProvenance && evidence.provenance.operation.length > 0 ? evidence.provenance.operation : operation,
     relativePath: ref.relativePath,
     startLine: ref.startLine,
     endLine: ref.endLine,
@@ -290,10 +369,11 @@ function collectEvidence(
   operation: string,
   depth: number,
   direction?: Candidate["direction"],
+  fromProvenance = false,
 ): string[] {
   const ids: string[] = [];
   for (const [index, evidence] of items.entries()) {
-    const candidate = candidateFrom(evidence, provider, operation, index, depth, direction);
+    const candidate = candidateFrom(evidence, provider, operation, index, depth, direction, fromProvenance);
     if (candidate === undefined || state.candidates.has(candidate.id)) {
       ids.push(evidence.id);
       continue;
@@ -378,11 +458,62 @@ export async function retrieveExploration(
   // A question that asks for a set must not be cut by the caps that bound a lookup's relevance answer.
   const baseBudgets = widenForEnumeration(request.query, mergeBudgets(deps.budgets));
   // Explicit file names outrank the default two-term lookup window.
-  const budgets = widenForExplicitPaths(explicitPathTerms(intent), baseBudgets);
+  const widenedBudgets = widenForExplicitPaths(explicitPathTerms(intent), baseBudgets);
+  // Slice 1: only behind the gate, the plan narrows. Ceilings are the smaller of what this call
+  // would otherwise have run with and the shipped hard ceilings, so the plan can never widen a
+  // call (enumeration/explicit-path widening included) past either bound. Off: `widenedBudgets`
+  // passes through untouched and no plan is derived.
+  let plannerPlan: ContextPlan | undefined;
+  let budgets = widenedBudgets;
+  if (deps.plannerBudgets === true) {
+    plannerPlan = deriveContextPlan({
+      query: request.query,
+      request: { role: request.ctx.role, modelProfile: request.ctx.modelProfile, deadlineMs: request.ctx.deadlineMs },
+    });
+    const ceilings: ExploreBudgets = {
+      initialCandidates: Math.min(widenedBudgets.initialCandidates, DEFAULT_EXPLORE_BUDGETS.initialCandidates),
+      maxModelTokens: Math.min(widenedBudgets.maxModelTokens, DEFAULT_EXPLORE_BUDGETS.maxModelTokens),
+      maxItems: Math.min(widenedBudgets.maxItems, DEFAULT_EXPLORE_BUDGETS.maxItems),
+      snippetMaxLines: Math.min(widenedBudgets.snippetMaxLines, DEFAULT_EXPLORE_BUDGETS.snippetMaxLines),
+      snippetMaxItems: Math.min(widenedBudgets.snippetMaxItems, DEFAULT_EXPLORE_BUDGETS.snippetMaxItems),
+      primarySlots: Math.min(widenedBudgets.primarySlots, DEFAULT_EXPLORE_BUDGETS.primarySlots),
+      perGroupLimit: Math.min(widenedBudgets.perGroupLimit, DEFAULT_EXPLORE_BUDGETS.perGroupLimit),
+      expansionTargets: Math.min(widenedBudgets.expansionTargets, DEFAULT_EXPLORE_BUDGETS.expansionTargets),
+      expansionLimit: Math.min(widenedBudgets.expansionLimit, DEFAULT_EXPLORE_BUDGETS.expansionLimit),
+      deadlineMs: Math.min(widenedBudgets.deadlineMs, DEFAULT_EXPLORE_BUDGETS.deadlineMs),
+      lazyInitMs: Math.min(widenedBudgets.lazyInitMs, DEFAULT_EXPLORE_BUDGETS.lazyInitMs),
+      maxTerms: Math.min(widenedBudgets.maxTerms, DEFAULT_EXPLORE_BUDGETS.maxTerms),
+      knowledgeCandidates: Math.min(widenedBudgets.knowledgeCandidates, DEFAULT_EXPLORE_BUDGETS.knowledgeCandidates),
+      knowledgeSlots: Math.min(widenedBudgets.knowledgeSlots, DEFAULT_EXPLORE_BUDGETS.knowledgeSlots),
+    };
+    budgets = narrowExploreBudgets(plannerPlan, ceilings);
+    // Explicitly named files are the caller's own terms, not planner discretion: narrowing may
+    // shrink every other budget inside the ceilings, but it never drops a named path silently.
+    // Preserve the shipped explicit-path allowance (up to five named paths, within the plan's
+    // hard maxTerms cap of five) and name any path still cut past it as a limit instead.
+    const explicitPaths = explicitPathTerms(intent);
+    const preservedTerms = Math.min(5, explicitPaths.length);
+    if (budgets.maxTerms < preservedTerms) {
+      budgets = { ...budgets, maxTerms: preservedTerms };
+    }
+    const basenameOf = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+    const plannedText = textPatterns(intent, request.query, budgets);
+    const plannedStructural = structuralLookupTerms(intent).slice(0, budgets.maxTerms);
+    for (const dropped of explicitPaths) {
+      const searched =
+        plannedText.some((pattern) => pattern.pattern === dropped || basenameOf(pattern.pattern) === basenameOf(dropped)) ||
+        plannedStructural.some((term) => term === dropped || basenameOf(term) === basenameOf(dropped));
+      if (!searched) {
+        state.limits.push(`planner-budget-dropped-explicit-path:${basenameOf(dropped)}`);
+      }
+    }
+  }
   // The selector decides which providers this call may reach before anything is asked. Absent, it
   // is exactly the shipped call: both code providers, no knowledge provider, no knowledge report.
   let routing = routeContent(intent, request.content, budgets.maxTerms);
   const structuralProvider = routing.structural ? deps.structural : undefined;
+  const structuralBaseName = structuralBaseLabel(deps);
+  let structuralName = structuralBaseName;
   const textualProvider = routing.textual ? deps.textual : undefined;
   /** Shown when a composed provider was not asked, so a narrowed call is never a silent skip. */
   const restricted = `content=${routing.selection} restricted this call to ${contentKindLabel(
@@ -392,8 +523,20 @@ export async function retrieveExploration(
   const deadlineAt = startedAt + Math.min(request.ctx.deadlineMs, budgets.deadlineMs);
   const remaining = (): number => deadlineAt - now();
 
-  const finish = (outcome: ExploreResult["outcome"], message?: string): ExploreResult =>
-    baseResult(request, intent, budgets, state, outcome, 0, message);
+  const finish = (outcome: ExploreResult["outcome"], message?: string): ExploreResult => {
+    // Terminal branches (denied/cancelled/timeout/error) carry no shaped items to price during
+    // shaping, so price the exact rendered text here: the structured estimate must equal the
+    // Budget number the renderer prints for these branches too, never a stale 0.
+    let result = baseResult(request, intent, budgets, state, outcome, 0, message);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const priced = estimateRenderedTokens(formatExploreResult(result));
+      if (priced === result.coverage.estimatedTokens) {
+        break;
+      }
+      result = { ...result, coverage: { ...result.coverage, estimatedTokens: priced } };
+    }
+    return result;
+  };
 
   try {
     if (request.ctx.signal.aborted) {
@@ -427,7 +570,7 @@ export async function retrieveExploration(
     let structuralUsable = false;
     if (structuralProvider === undefined) {
       setProvider(state, {
-        name: STRUCTURAL_PROVIDER_NAME,
+        name: structuralName,
         role: "structural",
         status: "skipped",
         detail:
@@ -438,7 +581,7 @@ export async function retrieveExploration(
       const opened = await safeCall(() => structural.open(phaseContext()));
       if (opened.status === "failed") {
         setProvider(state, {
-          name: STRUCTURAL_PROVIDER_NAME,
+          name: structuralName,
           role: "structural",
           status: "failed",
           detail: opened.error,
@@ -449,12 +592,12 @@ export async function retrieveExploration(
         switch (open.status) {
           case "ready":
             structuralUsable = true;
-            setProvider(state, { name: STRUCTURAL_PROVIDER_NAME, role: "structural", status: "answered" });
+            setProvider(state, { name: structuralName, role: "structural", status: "answered" });
             break;
           case "dirty":
             structuralUsable = true;
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "answered",
               detail: "the index reports pending changes",
@@ -464,7 +607,7 @@ export async function retrieveExploration(
           case "degraded":
             structuralUsable = true;
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "answered",
               detail: open.detail,
@@ -473,7 +616,7 @@ export async function retrieveExploration(
             break;
           case "missing":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "not-initialized",
               detail: open.detail,
@@ -486,7 +629,7 @@ export async function retrieveExploration(
             break;
           case "unavailable":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "unavailable",
               detail: open.detail,
@@ -496,7 +639,7 @@ export async function retrieveExploration(
             break;
           case "failed":
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "failed",
               detail: open.detail,
@@ -527,7 +670,7 @@ export async function retrieveExploration(
         if (outcome.status === "failed") {
           state.limits.push(`structural-error:${outcome.error}`);
           setProvider(state, {
-            name: STRUCTURAL_PROVIDER_NAME,
+            name: structuralName,
             role: "structural",
             status: "failed",
             detail: outcome.error,
@@ -543,7 +686,7 @@ export async function retrieveExploration(
         if (value.status === "timeout") {
           state.limits.push(`structural-timeout:${String(value.deadlineMs)}`);
           setProvider(state, {
-            name: STRUCTURAL_PROVIDER_NAME,
+            name: structuralName,
             role: "structural",
             status: "timeout",
             detail: `after ${String(value.deadlineMs)} ms`,
@@ -556,21 +699,21 @@ export async function retrieveExploration(
           state.limits.push(`structural-${value.status}:${message}`);
           if (value.status === "backend-failure" && value.reason === "missing-index") {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "not-initialized",
               detail: value.detail,
             });
           } else if (value.status === "backend-failure" && value.reason === "missing-backend") {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: "unavailable",
               detail: value.detail,
             });
           } else {
             setProvider(state, {
-              name: STRUCTURAL_PROVIDER_NAME,
+              name: structuralName,
               role: "structural",
               status: value.status === "unsupported" ? "unsupported" : value.status === "denied" ? "denied" : "failed",
               detail: message,
@@ -587,6 +730,7 @@ export async function retrieveExploration(
           for (const entry of value.value.unresolved) {
             state.unresolved.push(entry);
           }
+          structuralName = upgradedStructuralName(state, structuralBaseName, deps.structural, value.value.limits);
           if (value.status === "stale") {
             for (const stale of value.stale) {
               state.stale.push(stale);
@@ -600,15 +744,15 @@ export async function retrieveExploration(
             state.limits.push(`scope-filtered:${scopePrefix ?? ""}`);
           }
           found += items.length;
-          const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, "query --json", 0);
+          const ids = collectEvidence(state, items, structuralName, "query --json", 0, undefined, true);
           if (ids.length > 0) {
-            state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${term}`, ids });
+            state.lists.push({ source: `${structuralName}:${term}`, ids });
           }
         }
       }
       if (asked > 0 && !terminal) {
         setProvider(state, {
-          name: STRUCTURAL_PROVIDER_NAME,
+          name: structuralName,
           role: "structural",
           status: found > 0 ? "answered" : "no-matches",
           ...(found > 0 ? {} : { detail: "no symbol matched the query" }),
@@ -755,7 +899,7 @@ export async function retrieveExploration(
     let knowledgeNoMatches = false;
 
     const codeCandidates = (): number =>
-      candidatesFrom(state, STRUCTURAL_PROVIDER_NAME) + candidatesFrom(state, TEXTUAL_PROVIDER_NAME);
+      structuralCandidatesFrom(state) + candidatesFrom(state, TEXTUAL_PROVIDER_NAME);
 
     /**
      * One knowledge round: discovery, bounded extraction, and the evidence it produced. The two
@@ -981,6 +1125,7 @@ export async function retrieveExploration(
       budgets,
       remaining,
       request.requestedEvidence,
+      plannerPlan,
     );
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
@@ -990,7 +1135,7 @@ export async function retrieveExploration(
     // Both backends have answered, so what they returned decides which evidence is authoritative;
     // the shape hint only breaks a tie. With no evidence at all the hint is published unchanged.
     const evidenceSelection = selectEvidence(intent, {
-      structuralCandidates: candidatesFrom(state, STRUCTURAL_PROVIDER_NAME),
+      structuralCandidates: structuralCandidatesFrom(state),
       textualCandidates: candidatesFrom(state, TEXTUAL_PROVIDER_NAME),
     });
 
@@ -1112,9 +1257,16 @@ export async function retrieveExploration(
     let estimated = 0;
     let shown = 0;
     let snippets = 0;
+    // Source lines already delivered by earlier items (path + gutter + text), so overlapping
+    // excerpts are priced — and later rendered — once, never per item.
+    const deliveredLines = new Set<string>();
+    // Dual-purpose `context` (search): surrounding lines for non-primary items only. Absent/0
+    // keeps the shipped shaping byte-for-byte; primary snippets below are untouched either way.
+    const contextLines = Math.max(0, Math.min(5, Math.floor(request.context ?? 0) || 0));
     const groups: ExploreGroup[] = [];
     for (const [groupIndex, group] of selection.groups.entries()) {
       const items: ExploreItem[] = [];
+      let testNoteCharged = false;
       const laterReserve = laterRequestedReserve(groupIndex);
       const isRequestedGroup = reserveByGroupIndex.has(groupIndex);
       const itemLimit =
@@ -1129,6 +1281,7 @@ export async function retrieveExploration(
           break;
         }
         let snippet: string | undefined;
+        let snippetStartLine: number | undefined;
         let snippetTruncated: boolean | undefined;
         if (group.group === "primary" && snippets < budgets.snippetMaxItems) {
           const endLine = Math.min(candidate.endLine, candidate.startLine + budgets.snippetMaxLines - 1);
@@ -1155,8 +1308,81 @@ export async function retrieveExploration(
           } else if (read.status === "missing" || read.status === "denied") {
             continue;
           }
+        } else if (contextLines > 0 && group.group !== "primary" && group.knowledge === undefined) {
+          // A bounded excerpt around this item's range: expanded by `contextLines` on both
+          // sides, clamped at the file start here and at EOF on the retry below (the range
+          // reader refuses an end past EOF), and capped at the per-item snippet line budget
+          // so a multi-line item never dumps its whole range. The read goes through the same
+          // scope-guarded, hash-checked reader as primary snippets; the token budget below
+          // prices the excerpt like any snippet, so a cut excerpt is also a named limit.
+          const excerptStart = Math.max(1, candidate.startLine - contextLines);
+          const desiredEnd = candidate.endLine + contextLines;
+          const cappedEnd = Math.min(desiredEnd, excerptStart + Math.max(1, budgets.snippetMaxLines) - 1);
+          let excerptEnd = cappedEnd;
+          const readExcerpt = (endLine: number) =>
+            readSourceRange(ctx, {
+              relativePath: candidate.relativePath,
+              startLine: excerptStart,
+              endLine,
+              expectedContentHash: candidate.contentHash,
+              ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+            });
+          let read = await readExcerpt(excerptEnd);
+          if (
+            read.status === "stale" &&
+            read.stale.reason === "range-out-of-bounds" &&
+            read.current.lineCount >= excerptStart
+          ) {
+            excerptEnd = Math.min(cappedEnd, read.current.lineCount);
+            read = await readExcerpt(excerptEnd);
+          }
+          if (read.status === "verified" || read.status === "partial") {
+            snippet = read.text;
+            snippetStartLine = excerptStart === candidate.startLine ? undefined : excerptStart;
+            if (cappedEnd < desiredEnd) {
+              snippetTruncated = true;
+              state.truncated = true;
+              state.limits.push(`context-snippet-truncated:${candidate.relativePath}:${String(excerptStart)}`);
+            }
+            if (read.status === "partial") {
+              snippetTruncated = true;
+              state.limits.push(read.limit);
+            }
+          } else if (read.status === "stale") {
+            state.stale.push(read.stale);
+            state.limits.push(`stale:${read.stale.relativePath}:${read.stale.reason}`);
+            continue;
+          } else if (read.status === "missing" || read.status === "denied") {
+            continue;
+          }
         }
-        const cost = snippet === undefined ? LOCATION_TOKEN_COST : Math.ceil(Buffer.byteLength(snippet, "utf8") / 4);
+        const item: ExploreItem = {
+          group: group.group,
+          kind: candidate.kind,
+          relativePath: candidate.relativePath,
+          startLine: candidate.startLine,
+          endLine: candidate.endLine,
+          ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
+          ...(candidate.signature === undefined ? {} : { signature: candidate.signature }),
+          ...(candidate.relatedSymbol === undefined ? {} : { relatedSymbol: candidate.relatedSymbol }),
+          ...(snippet === undefined ? {} : { snippet }),
+          ...(snippetStartLine === undefined ? {} : { snippetStartLine }),
+          ...(snippetTruncated === undefined ? {} : { snippetTruncated }),
+          provenance: { provider: candidate.provider, operation: candidate.operation },
+          confidence: candidate.confidence,
+          // The item is only shown when its own range verified, so its freshness is its own.
+          freshness: candidate.freshness,
+        };
+        // Honest per-item pricing: the exact rendered lines of this item (label, location,
+        // signature, guttered snippet lines not already delivered, truncation note), plus the
+        // once-per-test-group caveat line when this is the group's first shown item. The final
+        // recount below then prices headers/footers too, so nothing model-visible is unpriced.
+        const renderedLines = renderItemLines({ group: group.group, label: group.label, items: [] }, item, deliveredLines);
+        let itemBytes = renderedLines.reduce((total, line) => total + Buffer.byteLength(line, "utf8") + 1, 0);
+        if (group.group === "test" && !testNoteCharged) {
+          itemBytes += Buffer.byteLength(TEST_GROUP_NOTE, "utf8") + 1;
+        }
+        const cost = Math.ceil(itemBytes / 4);
         const tokenLimit = budgets.maxModelTokens - laterReserve * LOCATION_TOKEN_COST;
         if (estimated + cost > tokenLimit && shown > 0) {
           state.truncated = true;
@@ -1171,22 +1397,13 @@ export async function retrieveExploration(
         }
         estimated += cost;
         shown += 1;
-        items.push({
-          group: group.group,
-          kind: candidate.kind,
-          relativePath: candidate.relativePath,
-          startLine: candidate.startLine,
-          endLine: candidate.endLine,
-          ...(candidate.symbol === undefined ? {} : { symbol: candidate.symbol }),
-          ...(candidate.signature === undefined ? {} : { signature: candidate.signature }),
-          ...(candidate.relatedSymbol === undefined ? {} : { relatedSymbol: candidate.relatedSymbol }),
-          ...(snippet === undefined ? {} : { snippet }),
-          ...(snippetTruncated === undefined ? {} : { snippetTruncated }),
-          provenance: { provider: candidate.provider, operation: candidate.operation },
-          confidence: candidate.confidence,
-          // The item is only shown when its own range verified, so its freshness is its own.
-          freshness: candidate.freshness,
-        });
+        if (group.group === "test") {
+          testNoteCharged = true;
+        }
+        for (const key of snippetLineKeys(item)) {
+          deliveredLines.add(key);
+        }
+        items.push(item);
       }
       if (items.length > 0) {
         groups.push({ group: group.group, label: group.label, items });
@@ -1219,14 +1436,28 @@ export async function retrieveExploration(
     // named unresolved (merged by group, so redundant caller intents state it once), which
     // keeps completeness partial instead of claiming the combined answer was complete. A
     // test-path relation stays in the test group, so it never satisfies caller coverage.
-    if (request.requestedEvidence !== undefined && requestedGroups !== undefined) {
+    // The requested set is the caller's explicit one when given, else the intents the query
+    // itself explicitly asks for — so a single-intent tests ask (`which tests cover X?`)
+    // answered only by a definition/caller is partial too, never a complete stop. A lone
+    // non-tests intent keeps its shipped completeness (a direct-caller ask answered through
+    // the flow-shaped expansion is pinned complete by the existing contract); several
+    // detected intents keep the full per-group honesty above. With no evidence at all the
+    // result stays the shipped honest empty, unnamed here.
+    const detectedIntents = detectEvidenceIntents(request.query, intent);
+    const honestyIntents =
+      request.requestedEvidence ??
+      (detectedIntents.length > 1
+        ? detectedIntents
+        : detectedIntents.filter((detected) => detected === "tests"));
+    const honestyGroups = evidenceGroupsForIntents(honestyIntents);
+    if (honestyIntents.length > 0 && groups.length > 0) {
       const present = new Set(groups.map((group) => group.group));
-      for (const group of requestedGroups) {
+      for (const group of honestyGroups) {
         if (present.has(group)) {
           continue;
         }
-        const needing = request.requestedEvidence.filter((intent) =>
-          evidenceGroupsForIntents([intent]).includes(group),
+        const needing = honestyIntents.filter((honestyIntent) =>
+          evidenceGroupsForIntents([honestyIntent]).includes(group),
         );
         state.unresolved.push(
           `requested ${needing.join("+")} evidence unresolved: no ${group} evidence found within scope/coverage`,
@@ -1249,16 +1480,57 @@ export async function retrieveExploration(
       }
     }
 
-    const result = baseResult(
-      request,
-      evidenceSelection.intent,
-      budgets,
-      state,
-      groups.length > 0 ? "found" : "empty",
-      estimated,
-      groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage",
-    );
-    return { ...result, groups };
+    // Final honest recount: `estimatedTokens` prices the exact rendered text (item labels,
+    // gutters, headers, footers and the Stop line included), not a per-item shortcut. When the
+    // rendered text exceeds the token bound — reserved slots are shown past it by design —
+    // the overage is named numerically as a limit (which keeps coverage partial) instead of
+    // being silently absorbed. The limit line itself is part of the rendered bytes, so the
+    // recount iterates until the named overage and the priced text agree.
+    const outcome: ExploreResult["outcome"] = groups.length > 0 ? "found" : "empty";
+    const emptyMessage =
+      groups.length > 0 ? undefined : "no matching evidence was found within the requested scope and coverage";
+    let overLimit: string | undefined;
+    let finalResult: ExploreResult | undefined;
+    for (let attempt = 0; attempt < 6 && finalResult === undefined; attempt += 1) {
+      const candidateResult: ExploreResult = {
+        ...baseResult(request, evidenceSelection.intent, budgets, state, outcome, estimated, emptyMessage),
+        groups,
+      };
+      const tokens = estimateRenderedTokens(formatExploreResult(candidateResult));
+      const over = tokens - budgets.maxModelTokens;
+      if (over <= 0) {
+        if (overLimit !== undefined) {
+          const at = state.limits.indexOf(overLimit);
+          if (at >= 0) state.limits.splice(at, 1);
+          overLimit = undefined;
+          continue;
+        }
+        finalResult = { ...candidateResult, coverage: { ...candidateResult.coverage, estimatedTokens: tokens } };
+        break;
+      }
+      const desired = `token-budget:${String(budgets.maxModelTokens)} exceeded-by:${String(over)}`;
+      if (desired === overLimit) {
+        finalResult = { ...candidateResult, coverage: { ...candidateResult.coverage, estimatedTokens: tokens } };
+        break;
+      }
+      if (overLimit !== undefined) {
+        const at = state.limits.indexOf(overLimit);
+        if (at >= 0) state.limits.splice(at, 1);
+      }
+      state.limits.push(desired);
+      overLimit = desired;
+    }
+    if (finalResult === undefined) {
+      const last: ExploreResult = {
+        ...baseResult(request, evidenceSelection.intent, budgets, state, outcome, estimated, emptyMessage),
+        groups,
+      };
+      finalResult = {
+        ...last,
+        coverage: { ...last.coverage, estimatedTokens: estimateRenderedTokens(formatExploreResult(last)) },
+      };
+    }
+    return finalResult;
   } catch (error) {
     state.limits.push(`internal-error:${error instanceof Error ? error.message : String(error)}`);
     return finish("error", "the retrieval pipeline failed; no evidence is claimed");
@@ -1293,11 +1565,14 @@ async function expand(
   budgets: ExploreBudgets,
   remaining: () => number,
   requestedEvidence?: readonly EvidenceIntent[],
+  plannerPlan?: ContextPlan,
 ): Promise<"ok" | "cancelled"> {
   const structural = deps.structural;
   if (structural === undefined || remaining() <= 0) {
     return "ok";
   }
+  const structuralBaseName = structuralBaseLabel(deps);
+  let structuralName = structuralBaseName;
 
   const initialIds = [...state.candidates.keys()];
   if (initialIds.length === 0) {
@@ -1309,7 +1584,7 @@ async function expand(
     const candidate = state.candidates.get(entry.id);
     return candidate === undefined ? [] : [{ ...candidate, order: index }];
   });
-  const targets =
+  const selectedTargets =
     selectGroups(ranked, {
       terms: intent.terms,
       primarySlots: budgets.primarySlots,
@@ -1317,6 +1592,40 @@ async function expand(
     })
       .groups.find((group) => group.group === "primary")
       ?.items.slice(0, budgets.expansionTargets) ?? [];
+  // Tier-aware expansion (slice 1, gate on only): AST-unit expansion follows only targets whose
+  // evidence is `verified` AND whose file grammar tier is an AST tier. Tier is a property of
+  // the grammar, never of the confidence label: CIE reports custom file-level grammars
+  // (xml/properties/liquid/twig, the textual-partial tier) with verified confidence, and an
+  // unknown extension is an unsupported tier — neither names an AST unit, so no relationship
+  // round is spent on them. Native JS/TS and every non-textual-partial multilang grammar
+  // (verified-syntax, wasm-ast and delegated-ast such as python/vue) expand as shipped. A
+  // skipped target stays in the answer as labelled evidence behind a named limit, keeping
+  // coverage honestly partial. Gate off: targets are exactly as shipped.
+  let targets = selectedTargets;
+  if (plannerPlan !== undefined) {
+    const expandable = (target: (typeof selectedTargets)[number]): boolean => {
+      if (target.confidence !== "verified") {
+        return false;
+      }
+      const grammar = multilangGrammarForPath(target.relativePath);
+      if (grammar !== null) {
+        return multilangGrammarTier(grammar) !== "textual-partial";
+      }
+      const basename = target.relativePath.slice(target.relativePath.lastIndexOf("/") + 1);
+      const dot = basename.lastIndexOf(".");
+      const extension = dot > 0 ? basename.slice(dot).toLowerCase() : "";
+      return JS_TS_EXTENSIONS.has(extension);
+    };
+    targets = selectedTargets.filter(expandable);
+    for (const skipped of selectedTargets) {
+      if (expandable(skipped)) continue;
+      const name = bareSymbolName(skipped.symbol) ?? skipped.symbol ?? skipped.relativePath;
+      state.limits.push(`expansion-skipped:textual-tier:${name}`);
+    }
+    if (targets.length === 0) {
+      return "ok";
+    }
+  }
   if (targets.length === 0) {
     return "ok";
   }
@@ -1371,6 +1680,7 @@ async function expand(
     for (const limit of value.value.limits) {
       state.limits.push(limit);
     }
+    structuralName = upgradedStructuralName(state, structuralBaseName, structural, value.value.limits);
     if (value.status === "stale") {
       for (const stale of value.stale) {
         state.stale.push(stale);
@@ -1378,10 +1688,10 @@ async function expand(
       }
     }
     const items = value.value.items.filter((item) => item.kind === "relation");
-    const ids = collectEvidence(state, items, STRUCTURAL_PROVIDER_NAME, operation, depth, direction);
+    const ids = collectEvidence(state, items, structuralName, operation, depth, direction, true);
     if (ids.length > 0) {
       const suffix = depth > 1 ? ":depth2" : "";
-      state.lists.push({ source: `${STRUCTURAL_PROVIDER_NAME}:${direction}:${symbol}${suffix}`, ids });
+      state.lists.push({ source: `${structuralName}:${direction}:${symbol}${suffix}`, ids });
     }
     for (const id of ids) {
       const candidate = state.candidates.get(id);
@@ -1454,6 +1764,12 @@ async function expand(
   const depthTwo =
     gapSymbol ?? (ambiguous === undefined ? undefined : bareSymbolName(ambiguous.symbol));
   if (depthTwo === undefined) {
+    return "ok";
+  }
+  // Gate on, the plan's depth/rounds stop depth two the same way `decideExpansion` would; the
+  // gap is named instead of silently dropped, so completeness cannot overclaim.
+  if (plannerPlan !== undefined && (plannerPlan.depth < 2 || plannerPlan.expansion.maxRounds === 0)) {
+    state.limits.push(`expansion-skipped:planner-depth:${depthTwo}`);
     return "ok";
   }
   if (remaining() <= 0) {

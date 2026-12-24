@@ -66,6 +66,9 @@ export const DEFAULT_QUERY_TIMEOUT_MS = 10_000;
 export const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
 /** A lease outlives the bounded step it protects, so a slow sync never lapses mid-flight. */
 export const DEFAULT_LEASE_TTL_MS = 120_000;
+
+/** Report label of the CodeGraph structural provider, in evidence provenance and coverage. */
+export const CODEGRAPH_PROVIDER_NAME = "codegraph";
 /** Watcher-drain poll: total window and interval defaults for the freshness backstop. */
 export const DEFAULT_FRESHNESS_POLL_WINDOW_MS = 2_000;
 export const DEFAULT_FRESHNESS_POLL_INTERVAL_MS = 300;
@@ -1554,10 +1557,12 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
   }
 
   function provenance(operation: string, index: IndexStatus): Evidence["provenance"] {
-    return { provider: "codegraph", operation, revision: generationOf(index) ?? "unknown" };
+    return { provider: CODEGRAPH_PROVIDER_NAME, operation, revision: generationOf(index) ?? "unknown" };
   }
 
   return {
+    providerName: CODEGRAPH_PROVIDER_NAME,
+
     capabilities(): ProviderCapabilities {
       return observed;
     },
@@ -1789,7 +1794,7 @@ export function createCodegraphProvider(options: CodegraphProviderOptions = {}):
       const item: Evidence = {
         id: `codegraph:${read.ref.relativePath}:${read.ref.startLine}:source`,
         kind: "source",
-        provenance: { provider: "codegraph", operation: "inspect", revision: read.ref.contentHash },
+        provenance: { provider: CODEGRAPH_PROVIDER_NAME, operation: "inspect", revision: read.ref.contentHash },
         confidence: "verified",
         freshness: "current",
         refs: [read.ref],

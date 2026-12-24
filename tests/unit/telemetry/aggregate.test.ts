@@ -35,7 +35,7 @@ describe("per-run telemetry summary", () => {
       event({ callId: "explore-1", operation: "explore", outputBytes: 400, durationMs: 20 }),
       event({
         callId: "explore-1:child:1",
-        operation: "codegraph",
+        operation: "cie",
         nested: true,
         parentCallId: "explore-1",
       }),
@@ -98,7 +98,7 @@ describe("per-run telemetry summary", () => {
     });
     assert.deepEqual(summary.tools["recall"]?.outcomes, { ok: 1 });
     assert.deepEqual(summary.tools["bash-shaping"]?.outcomes, { ok: 1, partial: 1 });
-    assert.deepEqual(summary.backends["codegraph"], {
+    assert.deepEqual(summary.backends["cie"], {
       calls: 1,
       bytes: 0,
       estimatedTokens: 0,
@@ -138,7 +138,7 @@ describe("per-run telemetry summary", () => {
       now: steppedClock(),
     });
     const span = recorder.begin({ operation: "explore", callId: "call-1" });
-    span.child({ operation: "codegraph", outcome: "ok" });
+    span.child({ operation: "cie", outcome: "ok" });
     span.child({ operation: "ripgrep", outcome: "ok" });
     span.end({ outcome: "ok", outputBytes: 40 });
 
@@ -147,7 +147,7 @@ describe("per-run telemetry summary", () => {
     assert.equal(summary.backendCalls, 2);
     assert.equal(summary.bytes, 40);
     assert.equal(summary.tools["explore"]?.calls, 1);
-    assert.equal(summary.backends["codegraph"]?.calls, 1);
+    assert.equal(summary.backends["cie"]?.calls, 1);
     assert.equal(summary.backends["ripgrep"]?.calls, 1);
   });
 });

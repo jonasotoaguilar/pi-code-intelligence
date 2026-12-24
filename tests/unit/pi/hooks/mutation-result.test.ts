@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 
 import { createReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
+import { createCieIndexManager } from "../../../../lib/code-intelligence/indexer.ts";
+import { isProvablyReadOnlyBashCommand, registerBashResultHook } from "../../../../lib/pi/hooks/bash-result.ts";
 
 import {
   OBSERVED_MUTATION_TOOLS,
@@ -375,5 +377,457 @@ describe("native write snapshot refresh (T1): optional callback, absent means no
     });
     assert.equal(await emit(host, "tool_result", eventFor("write", { path: "src/b.ts" }), { cwd: "/repo" }), undefined);
     assert.equal(tracker.take(), true);
+  });
+});
+
+describe("CIE mutation invalidation (T2): onMutation reaches every proven mutation", () => {
+  test("edit, write and rewrite facts invoke onMutation with cwd; failed edits do not", async () => {
+    const seen: Array<{ toolName: string; path: string; cwd: string | undefined }> = [];
+    const { host } = setup(createMutationTracker(), {
+      onMutation: (facts, cwd) => { seen.push({ ...facts, cwd }); },
+    });
+    await emit(host, "tool_result", eventFor("edit", { path: "src/a.ts" }), { cwd: "/repo" });
+    await emit(host, "tool_result", eventFor("write", { path: "src/b.ts" }), { cwd: "/repo" });
+    await emit(host, "tool_result", {
+      type: "tool_result", toolName: "rewrite", toolCallId: "rewrite-9", input: { planRef: "p" },
+      content: [{ type: "text", text: "applied" }], isError: false,
+      details: { outcome: "applied", files: [{ path: "src/c.ts", status: "edited" }], edited: 1, failed: 0, notAttempted: 0 },
+    }, { cwd: "/repo" });
+    await emit(host, "tool_result", eventFor("edit", { path: "src/a.ts", isError: true }), { cwd: "/repo" });
+    assert.deepEqual(seen, [
+      { toolName: "edit", path: "src/a.ts", cwd: "/repo" },
+      { toolName: "write", path: "src/b.ts", cwd: "/repo" },
+      { toolName: "rewrite", path: "src/c.ts", cwd: "/repo" },
+    ]);
+  });
+
+  test("a throwing onMutation callback never breaks the tool result", async () => {
+    const { host, tracker } = setup(createMutationTracker(), {
+      onMutation: () => { throw new Error("cie exploded"); },
+    });
+    assert.equal(await emit(host, "tool_result", eventFor("edit", { path: "src/a.ts" }), { cwd: "/repo" }), undefined);
+    assert.equal(tracker.take(), true);
+  });
+});
+
+describe("CIE mutation invalidation (T2): path/workspace notifiers reach a real manager", () => {
+  async function cieHelpers(): Promise<{
+    noteCiePathChanged: (manager: unknown, cwd: string | undefined, path: string) => boolean;
+    noteCieWorkspaceChanged: (manager: unknown, cwd: string | undefined) => boolean;
+  }> {
+    const mod = (await import("../../../../lib/pi/hooks/mutation-result.ts")) as unknown as Record<string, unknown>;
+    assert.equal(typeof mod["noteCiePathChanged"], "function", "noteCiePathChanged helper must exist");
+    assert.equal(typeof mod["noteCieWorkspaceChanged"], "function", "noteCieWorkspaceChanged helper must exist");
+    return mod as never;
+  }
+
+  function scratchProject(): { root: string; storePath: string; cleanup(): void } {
+    const root = mkdtempSync(join(tmpdir(), "pi-cie-notify-"));
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "demo", type: "module" }));
+    writeFileSync(join(root, "src", "a.ts"), "export function alphaV1(): string { return \"a\"; }\n");
+    const storeRoot = mkdtempSync(join(tmpdir(), "pi-cie-notify-store-"));
+    return {
+      root,
+      storePath: join(storeRoot, "cie.db"),
+      cleanup: () => { rmSync(root, { recursive: true, force: true }); rmSync(storeRoot, { recursive: true, force: true }); },
+    };
+  }
+
+  test("a proven edit path notes the primed workspace and the debounced refresh serves the new bytes", async () => {
+    const { noteCiePathChanged } = await cieHelpers();
+    const proj = scratchProject();
+    const manager = createCieIndexManager({ storePath: proj.storePath, debounceMs: 10 });
+    try {
+      const opened = await manager.openWorkspace({ root: proj.root });
+      assert.equal(opened.status, "ready");
+      assert.equal((await manager.refreshWorkspace(proj.root)).status, "refreshed");
+
+      writeFileSync(join(proj.root, "src", "a.ts"), "export function alphaV2(): string { return \"a2\"; }\n");
+      assert.equal(noteCiePathChanged(manager, proj.root, join(proj.root, "src", "a.ts")), true);
+      await manager.whenIdle(proj.root);
+      const got = await manager.getWorkspaceSnapshot(proj.root);
+      assert.equal(got.status, "fresh");
+      assert.ok(got.status === "fresh" && got.snapshot.files.get("src/a.ts")?.includes("alphaV2"), "manager refreshed to the edited bytes");
+
+      // A path outside every primed workspace notes nothing.
+      assert.equal(noteCiePathChanged(manager, proj.root, join(tmpdir(), "elsewhere.ts")), false);
+    } finally {
+      await manager.close().catch(() => undefined);
+      proj.cleanup();
+    }
+  });
+
+  test("notifiers no-op without a primed workspace: they never force an index build", async () => {
+    const { noteCiePathChanged, noteCieWorkspaceChanged } = await cieHelpers();
+    const proj = scratchProject();
+    const manager = createCieIndexManager({ storePath: proj.storePath, debounceMs: 10 });
+    try {
+      // Registered but never refreshed: noting must not schedule a build.
+      assert.equal((await manager.openWorkspace({ root: proj.root })).status, "ready");
+      assert.equal(noteCiePathChanged(manager, proj.root, "src/a.ts"), false);
+      assert.equal(noteCieWorkspaceChanged(manager, proj.root), false);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(existsSync(proj.storePath), false, "no store was opened by a mutation note");
+      assert.equal(manager.status().workspaces[0]?.manifestRevision, null);
+    } finally {
+      await manager.close().catch(() => undefined);
+      proj.cleanup();
+    }
+  });
+
+  test("the workspace notifier (bash path) dirties only the primed workspace containing cwd", async () => {
+    const { noteCieWorkspaceChanged } = await cieHelpers();
+    const proj = scratchProject();
+    const manager = createCieIndexManager({ storePath: proj.storePath, debounceMs: 10 });
+    try {
+      assert.equal((await manager.openWorkspace({ root: proj.root })).status, "ready");
+      assert.equal((await manager.refreshWorkspace(proj.root)).status, "refreshed");
+      writeFileSync(join(proj.root, "src", "a.ts"), "export function alphaBash(): string { return \"b\"; }\n");
+      assert.equal(noteCieWorkspaceChanged(manager, join(proj.root, "src")), true);
+      await manager.whenIdle(proj.root);
+      const got = await manager.getWorkspaceSnapshot(proj.root);
+      assert.ok(got.status === "fresh" && got.snapshot.files.get("src/a.ts")?.includes("alphaBash"), JSON.stringify(got.status));
+      assert.equal(noteCieWorkspaceChanged(manager, tmpdir()), false, "an unrelated cwd notes nothing");
+    } finally {
+      await manager.close().catch(() => undefined);
+      proj.cleanup();
+    }
+  });
+});
+
+describe("CIE bash invalidation (verifier A/B): explicit workdir target and read-only skip", () => {
+  interface TwoRoots { base: string; sessionRoot: string; targetRoot: string; storePath: string; cleanup(): void }
+  function twoRoots(): TwoRoots {
+    const base = mkdtempSync(join(tmpdir(), "pi-cie-bash-wd-"));
+    const sessionRoot = join(base, "session-wt");
+    const targetRoot = join(base, "target-wt");
+    const storeRoot = mkdtempSync(join(tmpdir(), "pi-cie-bash-wd-store-"));
+    for (const root of [sessionRoot, targetRoot]) {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "demo", type: "module" }));
+      writeFileSync(join(root, "src", "a.ts"), "export function alphaV1(): string { return \"a\"; }\n");
+    }
+    return { base, sessionRoot, targetRoot, storePath: join(storeRoot, "cie.db"), cleanup: () => { rmSync(base, { recursive: true, force: true }); rmSync(storeRoot, { recursive: true, force: true }); } };
+  }
+
+  async function setupBash(roots: TwoRoots) {
+    const { noteCieWorkspaceChanged } = (await import("../../../../lib/pi/hooks/mutation-result.ts")) as unknown as { noteCieWorkspaceChanged: (m: unknown, cwd: string | undefined) => boolean };
+    const manager = createCieIndexManager({ storePath: roots.storePath, debounceMs: 10 });
+    assert.equal((await manager.openWorkspace({ root: roots.sessionRoot })).status, "ready");
+    assert.equal((await manager.openWorkspace({ root: roots.targetRoot })).status, "ready");
+    assert.equal((await manager.refreshWorkspace(roots.sessionRoot)).status, "refreshed");
+    assert.equal((await manager.refreshWorkspace(roots.targetRoot)).status, "refreshed");
+    const host = createFakeHost();
+    registerBashResultHook(host.pi as never, {
+      features: () => ({ outputShaping: false, recall: false }),
+      recallService: () => undefined,
+      scope: () => ({ workspaceId: "ws", sessionId: "s", branchId: "main" }),
+      onSuccessfulBash: (cwd) => { noteCieWorkspaceChanged(manager, cwd ?? roots.sessionRoot); },
+    });
+    const pendingOf = (root: string) => manager.status(root).workspaces[0]?.pending;
+    const revisionOf = (root: string) => manager.status(root).workspaces[0]?.manifestRevision;
+    return { manager, host, pendingOf, revisionOf };
+  }
+
+  function bashToolResult(callId: string, command: string, workdir?: string): Record<string, unknown> {
+    return {
+      type: "tool_result", toolName: "bash", toolCallId: callId,
+      input: workdir === undefined ? { command } : { command, workdir },
+      content: [{ type: "text", text: "ok\n" }], isError: false,
+      structuredContent: { output: "ok\n", truncated: false, exit_code: 0 },
+    };
+  }
+
+  test("relative workdir: the target worktree is noted/refreshed and the session root is not moved", async () => {
+    const roots = twoRoots();
+    const { manager, host, pendingOf, revisionOf } = await setupBash(roots);
+    try {
+      const sessionRev = revisionOf(roots.sessionRoot);
+      const targetRev = revisionOf(roots.targetRoot);
+      writeFileSync(join(roots.targetRoot, "src", "a.ts"), "export function targetOnlyFn(): string { return \"t\"; }\n");
+      await emit(host, "tool_result", bashToolResult("bash-wd-1", "make generate", "../target-wt"), { cwd: roots.sessionRoot });
+      assert.equal(pendingOf(roots.targetRoot), true, "target worktree must be marked changed");
+      assert.equal(pendingOf(roots.sessionRoot), false, "session root must not be noted");
+      await manager.whenIdle(roots.targetRoot);
+      const got = await manager.getWorkspaceSnapshot(roots.targetRoot);
+      assert.ok(got.status === "fresh" && got.snapshot.files.get("src/a.ts")?.includes("targetOnlyFn"), "target refreshed to new bytes");
+      assert.ok((revisionOf(roots.targetRoot) ?? 0) > (targetRev ?? 0), "target revision moved");
+      assert.equal(revisionOf(roots.sessionRoot), sessionRev, "session revision unchanged");
+      assert.equal(pendingOf(roots.sessionRoot), false);
+    } finally { await manager.close().catch(() => undefined); roots.cleanup(); }
+  });
+
+  test("absolute workdir with a redirection (possible mutation) still notes the resolved target", async () => {
+    const roots = twoRoots();
+    const { manager, host, pendingOf } = await setupBash(roots);
+    try {
+      writeFileSync(join(roots.targetRoot, "src", "a.ts"), "export function absTargetFn(): string { return \"t\"; }\n");
+      await emit(host, "tool_result", bashToolResult("bash-wd-2", "node gen.mjs > gen.log", roots.targetRoot), { cwd: roots.sessionRoot });
+      assert.equal(pendingOf(roots.targetRoot), true, "redirection command must count as possible mutation");
+      assert.equal(pendingOf(roots.sessionRoot), false);
+      await manager.whenIdle(roots.targetRoot);
+      const got = await manager.getWorkspaceSnapshot(roots.targetRoot);
+      assert.ok(got.status === "fresh" && got.snapshot.files.get("src/a.ts")?.includes("absTargetFn"));
+    } finally { await manager.close().catch(() => undefined); roots.cleanup(); }
+  });
+
+  test("provably read-only single commands (pwd/ls/cat/git status/...) do not note any workspace", async () => {
+    const roots = twoRoots();
+    const { manager, host, pendingOf, revisionOf } = await setupBash(roots);
+    try {
+      const sessionRev = revisionOf(roots.sessionRoot);
+      const targetRev = revisionOf(roots.targetRoot);
+      const readOnly = ["pwd", "ls -la", "cat src/a.ts", "head -5 src/a.ts", "wc -l src/a.ts", "git status --short", "git branch --show-current", "grep -rn alpha src", "rg alpha src", "find src -name a.ts", "echo hello", "node -v", "true"];
+      for (const [i, command] of readOnly.entries()) {
+        await emit(host, "tool_result", bashToolResult(`bash-ro-${i}`, command, roots.targetRoot), { cwd: roots.sessionRoot });
+        assert.equal(pendingOf(roots.targetRoot), false, `${JSON.stringify(command)} must not note the target`);
+        assert.equal(pendingOf(roots.sessionRoot), false, `${JSON.stringify(command)} must not note the session root`);
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(revisionOf(roots.sessionRoot), sessionRev);
+      assert.equal(revisionOf(roots.targetRoot), targetRev);
+    } finally { await manager.close().catch(() => undefined); roots.cleanup(); }
+  });
+
+  test("every git diff/show/log form notes the target workspace (conservative allowlist: no driver-flag exceptions)", async () => {
+    const roots = twoRoots();
+    const { manager, host, pendingOf } = await setupBash(roots);
+    try {
+      const possibleMutations = [
+        "git diff --function-context",
+        "git diff",
+        "git show HEAD",
+        "git show",
+        "git log -p -1",
+        "git log --stat -1",
+        "git log --patch -1",
+        // Formerly-"safe" flag forms and obscure options count too: the
+        // allowlist proves nothing about diff/log/show at all.
+        "git diff --no-ext-diff --no-textconv --function-context -- main.ts",
+        "git show --no-ext-diff --no-textconv HEAD",
+        "git log -p --no-ext-diff --no-textconv -1",
+        "git log --stat --no-ext-diff --no-textconv -1",
+        "git log --oneline -3",
+        "git log --check -1",
+        "git diff --check",
+        "git log --binary -1",
+        "git log -SAfter -1",
+        "git log -L 1,1:a.ts -1",
+        "git log --format=oneline -1",
+        "git diff --name-width=40 --output=local.patch",
+      ];
+      for (const [i, command] of possibleMutations.entries()) {
+        await emit(host, "tool_result", bashToolResult(`bash-gitdrivers-${i}`, command, roots.targetRoot), { cwd: roots.sessionRoot });
+        assert.equal(pendingOf(roots.targetRoot), true, `${JSON.stringify(command)} must note the target (only git status / git branch --show-current are provably read-only)`);
+        assert.equal(pendingOf(roots.sessionRoot), false);
+        await manager.whenIdle(roots.targetRoot);
+      }
+    } finally { await manager.close().catch(() => undefined); roots.cleanup(); }
+  });
+});
+
+describe("CIE nested-workspace notifiers (independent verify blocker 1): most specific primed workspace wins", () => {
+  async function setupNested() {
+    const { noteCiePathChanged, noteCieWorkspaceChanged } = await import("../../../../lib/pi/hooks/mutation-result.ts");
+    const base = mkdtempSync(join(tmpdir(), "pi-cie-nested-"));
+    const parent = join(base, "parent");
+    const nested = join(parent, "nested");
+    const storeRoot = mkdtempSync(join(tmpdir(), "pi-cie-nested-store-"));
+    for (const root of [parent, nested]) {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "demo", type: "module" }));
+      writeFileSync(join(root, "src", "a.ts"), "export function alphaV1(): string { return \"a\"; }\n");
+    }
+    const manager = createCieIndexManager({ storePath: join(storeRoot, "cie.db"), debounceMs: 10 });
+    // Parent registered/primed FIRST: two correct helpers must not stop at it.
+    assert.equal((await manager.openWorkspace({ root: parent })).status, "ready");
+    assert.equal((await manager.openWorkspace({ root: nested })).status, "ready");
+    assert.equal((await manager.refreshWorkspace(parent)).status, "refreshed");
+    assert.equal((await manager.refreshWorkspace(nested)).status, "refreshed");
+    const pendingOf = (root: string) => manager.status(root).workspaces[0]?.pending;
+    const cleanup = async () => { await manager.close().catch(() => undefined); rmSync(base, { recursive: true, force: true }); rmSync(storeRoot, { recursive: true, force: true }); };
+    return { noteCiePathChanged, noteCieWorkspaceChanged, manager, parent, nested, pendingOf, cleanup };
+  }
+
+  test("noteCieWorkspaceChanged with workdir=nested notes nested only, not the parent", async () => {
+    const s = await setupNested();
+    try {
+      assert.equal(s.noteCieWorkspaceChanged(s.manager, s.nested), true);
+      assert.equal(s.pendingOf(s.nested), true, "nested workspace must be marked changed");
+      assert.equal(s.pendingOf(s.parent), false, "parent workspace must stay clean");
+    } finally { await s.cleanup(); }
+  });
+
+  test("noteCiePathChanged for a nested path notes nested only (absolute and parent-relative)", async () => {
+    const s = await setupNested();
+    try {
+      assert.equal(s.noteCiePathChanged(s.manager, s.parent, join(s.nested, "src", "a.ts")), true);
+      assert.equal(s.pendingOf(s.nested), true, "nested workspace must be marked changed for its own file");
+      assert.equal(s.pendingOf(s.parent), false, "parent workspace must stay clean for a nested file");
+      await s.manager.whenIdle(s.nested);
+      assert.equal(s.pendingOf(s.parent), false);
+      assert.equal(s.noteCiePathChanged(s.manager, s.parent, "nested/src/a.ts"), true);
+      assert.equal(s.pendingOf(s.nested), true);
+      assert.equal(s.pendingOf(s.parent), false);
+    } finally { await s.cleanup(); }
+  });
+});
+
+describe("read-only bash predicate (independent verify blocker 2): write-capable options are possible mutations", () => {
+  test("Git allowlist is minimal: every git log/diff/show form is a possible mutation, flags or not", () => {
+    const forms = [
+      "git log -p --grep --no-textconv --no-ext-diff -1",
+      "git log --binary -1",
+      "git log --binary -- --no-ext-diff --no-textconv",
+      "git log -p -W --no-ext-diff --no-textconv -1",
+      "git log -p --diff-merges=first-parent --no-ext-diff --no-textconv -1",
+      "git log --compact-summary --no-ext-diff --no-textconv -1",
+      "git log --patch-with-stat --no-ext-diff --no-textconv -1",
+      "git log --dirstat=files --no-ext-diff --no-textconv -1",
+      "git log --pretty --output=report -1",
+      "git log --color-moved --output=report -1",
+      "git log --no-textconv --no-ext-diff -U --output=report -1",
+      "git log -SAfter --no-ext-diff --no-textconv -1",
+      "git log -GAfter --no-ext-diff --no-textconv -1",
+      "git log -L 1,1:a.ts --no-ext-diff --no-textconv -1",
+      "git log --check -1",
+      "git log --check --no-ext-diff --no-textconv -1",
+      "git diff --check",
+      "git log --oneline -3",
+      "git log --format=oneline -3",
+      "git log --name-width=40 -1",
+      "git diff --name-width=40 --output=local.patch",
+      "git log",
+      "git diff",
+      "git show HEAD",
+      "git diff --no-ext-diff --no-textconv",
+      "git show --no-ext-diff --no-textconv HEAD",
+      "git log -p --no-ext-diff --no-textconv -1",
+    ];
+    for (const command of forms) {
+      assert.equal(isProvablyReadOnlyBashCommand(command), false, command);
+    }
+  });
+
+  test("only git status (recognised forms) and exact git branch --show-current stay provably read-only", () => {
+    for (const command of [
+      "git status",
+      "git status --short",
+      "git status -uno",
+      "git status -u",
+      "git status --untracked-files=no",
+      "git status --porcelain",
+      "git status --branch --ahead-behind",
+      "git branch --show-current",
+      "git -C /repo status --short",
+      "git -C /repo branch --show-current",
+    ]) {
+      assert.equal(isProvablyReadOnlyBashCommand(command), true, command);
+    }
+    for (const command of [
+      // Verbose status can emit a patch (`diff --git ...` for a staged file),
+      // so it counts as a possible mutation like the diff-producing forms.
+      "git status -v",
+      "git status --verbose",
+      "git status -sv",
+      "git status --verbose --short",
+      "git status --output=local.patch",
+      "git status --unknown-option",
+      "git branch",
+      "git branch -a",
+      "git branch --show-current --force",
+      "git rev-parse HEAD",
+      "git ls-files",
+    ]) {
+      assert.equal(isProvablyReadOnlyBashCommand(command), false, command);
+    }
+  });
+
+  test("write-capable option forms are NOT provably read-only", () => {
+    const writeCapable = [
+      "git diff --output=local.patch -- main.ts",
+      "git diff --output local.patch -- main.ts",
+      "git log --output=local.patch -1",
+      "git show --output=local.patch HEAD",
+      "git status --output=local.patch",
+      "git diff --ext-diff HEAD",
+      "git diff --textconv HEAD",
+      "git diff -o local.patch",
+      "rg --pre cat alpha src",
+      "rg --pre=cat alpha src",
+      "rg --pre-glob ts alpha src",
+      "rg --unknown-option alpha src",
+      "find src -fprint out.txt",
+      "find src -fprint0 out.txt",
+      "find src -fprintf out.txt %p",
+      "find src -delete",
+      "sed -i s/a/b/ src/a.ts",
+      "ls --output=x",
+      "cat --output=x src/a.ts",
+      "grep --output=x alpha src",
+      "git log --open-files-in-pager=cat -1",
+      // Boolean-flag neighbours must not swallow a following write option as their value.
+      "git diff --function-context --output=local.patch -- main.ts",
+      "git diff --function-context --output local.patch -- main.ts",
+      "git diff --function-context --ext-diff HEAD",
+      "git log --invert-grep --output=local.patch -1",
+      "git show --output=local.patch HEAD",
+      "git log --oneline --output local.patch -1",
+      "git diff -o=local.patch HEAD",
+      // Configured diff.external / textconv drivers (repo config or gitattributes)
+      // can execute/write on plain diff, show, and patch-producing log forms.
+      "git diff --function-context",
+      "git diff",
+      "git diff HEAD",
+      "git diff --stat main.ts",
+      "git diff --cached",
+      "git show HEAD",
+      "git show",
+      "git show --stat HEAD",
+      "git diff --no-ext-diff HEAD",
+      "git diff --no-textconv HEAD",
+      "git diff --no-ext-diff -- main.ts",
+      "git log -p -1",
+      "git log -u -1",
+      "git log --patch -1",
+      "git log --stat -1",
+      "git log --raw -1",
+      "git log --name-only -1",
+      "git log --no-ext-diff -p -1",
+      "git log --no-textconv --patch -1",
+      "git log --check -1",
+      "git diff --check",
+      "git show --check HEAD",
+    ];
+    for (const command of writeCapable) {
+      assert.equal(isProvablyReadOnlyBashCommand(command), false, `${JSON.stringify(command)} must count as a possible mutation`);
+    }
+  });
+
+  test("plain read forms stay provably read-only", () => {
+    const readOnly = [
+      "pwd", "ls -la", "cat src/a.ts", "head -5 src/a.ts", "tail -n 5 src/a.ts", "wc -l src/a.ts",
+      "git status --short", "git status", "git branch --show-current",
+      "grep -rn alpha src", "rg alpha src", "rg -n alpha src", "find src -name a.ts", "find src -name a.ts -type f",
+      "echo hello", "node -v", "true",
+      // Nearby read-only forms that must not churn a false-positive note.
+      "grep -l plainFn main.ts",
+      "grep -P plainFn main.ts",
+      "grep -r plainFn src",
+      "grep -rn plainFn src",
+      "grep -L plainFn main.ts",
+      "grep --files-with-matches plainFn main.ts",
+      "grep --perl-regexp plainFn main.ts",
+      "git status -uno",
+      "git status -u",
+      "git status -uno --short",
+      "git status --untracked-files=no",
+      "git status --porcelain=v1",
+      "git status -s -b",
+    ];
+    for (const command of readOnly) {
+      assert.equal(isProvablyReadOnlyBashCommand(command), true, `${JSON.stringify(command)} must stay read-only`);
+    }
   });
 });

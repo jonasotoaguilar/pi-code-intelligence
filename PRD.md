@@ -20,7 +20,7 @@ status: draft
 
 ## 1. Executive summary
 
-Build a native extension that turns Pi's agent-computer interface (ACI) into a code-aware, context-aware and model-compatible development environment. Improve how agents select tools, obtain evidence and consume results. The product is not a wrapper that simply exposes CodeGraph tools or a prompt that forces their adoption. It is an independent intelligence and optimization layer that initially uses CodeGraph for structural analysis, ripgrep for exact textual retrieval, Git for revisions/history and the filesystem for authoritative source.
+Build a native extension that turns Pi's agent-computer interface (ACI) into a code-aware, context-aware and model-compatible development environment. Improve how agents select tools, obtain evidence and consume results. The product is not a wrapper that simply exposes structural tools or a prompt that forces their adoption. It is an independent intelligence and optimization layer that uses the native CIE provider for structural analysis, ripgrep for exact textual retrieval, Git for revisions/history and the filesystem for authoritative source.
 
 The extension should save expensive model round trips, unnecessary exploration and repeated tool output while preserving correctness. It must benefit agents that continue to use familiar Bash, Grep and Read calls, not just agents that select a new exploration tool. It should serve economical coding subagents as well as capable orchestrators and independent verification agents.
 
@@ -67,7 +67,7 @@ G7. Establish a reproducible feedback loop for tool descriptions, schemas, outpu
 - A new agent/orchestrator, task manager, general memory system, automatic reviewer or selective test runner. Integration with such projects may be considered later; do not make them dependencies.
 - A second agent-facing tool for documentation or configuration (`search_docs`, `explore_docs`, `read_config`), a parallel retrieval system or a second evidence registry; `explore`, `read` and `grep` are extended instead (E-12..E-15).
 - Autonomous memory or decision capture, architectural enforcement, automatic documentation or ADR generation, and a general parser framework for formats that no requirement reaches.
-- A fork of Pi, forced CodeGraph usage, blocking familiar tools solely to increase graph adoption, or mandatory Codemode.
+- A fork of Pi, forced structural-tool usage, blocking familiar tools solely to increase graph adoption, or mandatory Codemode.
 - Building a multilang graph engine, Rust daemon, vector database or neural compressor before evidence warrants it. Embeddings and a persistent documentation index stay experimental alternatives, never a mandatory baseline (E-11).
 - An external documentation crawler, remote fetching of documentation or links, execution or evaluation of MDX, JavaScript or configuration files, and treating repository prose as authoritative instructions.
 - Rewriting the existing compaction algorithm or aggressively pruning previous messages by default.
@@ -79,10 +79,10 @@ G7. Establish a reproducible feedback loop for tool descriptions, schemas, outpu
 | ID | Decision |
 |---|---|
 | [ADR-0001](docs/adrs/0001-typescript-modular-extension.md) | TypeScript extension and host-independent TypeScript core first. All first-party implementation, tests and runners are TypeScript; any future language change is outside this scope and requires explicit approval. |
-| ADR-002 | CodeGraph initially, provider interface with bounded capability discovery; no required alternate graph engine. |
+| ADR-002 | Native CIE provider, provider interface with bounded capability discovery; no required alternate graph engine. |
 | ADR-003 | Use hooks for safe augmentation, explicit registration/replacement for new schemas or execution control. |
 | ADR-004 | Deterministic runtime with no extra model calls. |
-| ADR-005 | Local SQLite and bounded blob storage, independent of CodeGraph's DB. |
+| ADR-005 | Local SQLite and bounded blob storage in the CIE store. |
 | ADR-006 | Quality-preserving, recoverable output; do not equate compression with savings. |
 | ADR-007 | Prompt-optional and permission-preserving. |
 | ADR-008 | Benchmark-gated defaults. |
@@ -119,7 +119,7 @@ Priority **P0** is the core usable release; **P1** is the full planned product a
 
 | ID | Priority | Requirement and acceptance |
 |---|---|---|
-| E-01 | P0 | Introduce a structural provider contract supporting discovery, lookup, relations, impact, status and sync when available. Integrate CodeGraph via one validated transport. If unavailable, degrade honestly to text/filesystem; do not invent graph edges. |
+| E-01 | P0 | Introduce a structural provider contract supporting discovery, lookup, relations, impact, status and sync when available. Serve it from the native CIE provider. If unavailable, degrade honestly to text/filesystem; do not invent graph edges. |
 | E-02 | P0 | Hybrid retrieval selects graph, textual, Git or exact source operations based on scope/intent/capabilities/freshness. Preserve literal strings, regex and configuration queries; no universal graph-first mandate. **P1 extension (E-13):** the selection also covers resource kinds (code, documentation, configuration) through four ordered steps — explicit selection, deterministic resource analysis, bounded evidence-based selection for ambiguous queries, and adaptive expansion only on observable signals. Provider raw scores are never compared across providers without fusion; each content kind keeps a separate candidate pool until composition. |
 | E-03 | P0 | Rank and shape evidence by match quality, task, scope, relation type and confidence. Preserve production vs test distinctions. Budget outputs and return unresolved/truncated/partial indicators. **P1 extension (E-14):** reserved slots per content kind, so a long README cannot displace an implementation and a code-heavy repository cannot displace a direct documentation answer; every excerpt carries provenance, coverage and extraction state. |
 | E-04 | P0 | Bounded adaptive expansion: resolve obvious gaps within one call; stop on time/token/candidate limits; no hidden model calls. Provide evidence or an explicit abstention. |
@@ -171,7 +171,7 @@ Priority **P0** is the core usable release; **P1** is the full planned product a
 | W-03 | P0 | Coordinate concurrent sessions using bounded locks/leases; reuse host/provider services when safe. No stale cross-worktree results; shutdown only owned resources. |
 | W-04 | P1 | Safe incremental index seeding from compatible checkout snapshot; verify schema/version/identity and reconcile target changes before use. Full rebuild fallback. |
 | W-05 | P1 | Content-addressed immutable cache across permitted worktrees, with per-checkout resolution and privacy boundaries. Garbage collect idle/orphaned resources safely. |
-| W-06 | P0 | Local SQLite and bounded storage with migrations, retention, recovery, cancellation, and no external telemetry. Separate CodeGraph storage from intelligence storage. |
+| W-06 | P0 | Local SQLite and bounded storage with migrations, retention, recovery, cancellation, and no external telemetry. Keep CIE index storage separate from recall storage. |
 | W-07 | P0 | Support real Pi versions through capability checks and documented compatibility; Gentle Shell adapter optional. Child RPC sessions must receive actual extension/tool allowlists or report unavailability. |
 
 ### F. Evaluation
@@ -234,14 +234,14 @@ Hard gates: no permission bypass, no hidden failure/false success, no cross-work
 Each item keeps its original question. The spikes have answered some of them; the item now names the record that answers it, and the rest stay open ([plan §11](docs/IMPLEMENTATION_PLAN.md#11-progress-and-review-corrections) lists what has command evidence).
 
 1. Minimum supported Pi and Node versions and actual API shape; Gentle Shell's bundled version and tool ownership.
-2. CodeGraph transport (private persistent MCP versus programmatic API); support for exact structured operations, daemon sharing, cancellation and freshness. **Resolved:** the CLI JSON subcommands, not MCP ([ADR-0005 — CodeGraph transport](docs/adrs/0005-codegraph-transport.md)).
+2. Structural transport for exact structured operations, daemon sharing, cancellation and freshness. **Resolved:** the native CIE provider in-process, no external transport (ADR-0005, historical).
 3. Whether native Bash supports full raw output access and exit metadata without a wrapper; if not, implement validated explicit replacement. **Resolved:** `exit_code` is present in the native structured output, so P0 needs no owned wrapper ([ADR-0004 — Bash capture through hooks](docs/adrs/0004-bash-capture.md)).
 4. Visibility confirmation when other extensions transform context or provider payload; conservative fallback if not observable.
 5. Child identity and permission policy from launchers; adapter event availability and actual propagation to RPC sessions.
 6. Safe seeding mechanism or rebuild fallback; no commitment to internal DB schema modification.
 7. Supported first-wave language/tool adapters based on baseline traces, and actual model/provider identifiers.
 8. Dependency licensing and redistribution, runtime platform targets, final package name. Record choices in ADRs.
-9. Which non-code formats the installed CodeGraph version already covers, which parsers are feasible on demand, and whether SQLite FTS5 is available in the actual runtime (SPIKE-07, plan §2). No index is built before that answer. **Resolved:** CodeGraph 1.6.5 covers none of Markdown, JSON, TOML, plain text, MDX, INI or extensionless files; Markdown sections and JSON Pointer spans are feasible, YAML and TOML only partially; FTS5 works unflagged on Node 22.23.4 and 26.8.1 and is unverified on 22.19.0 ([ADR-0011 — Knowledge retrieval feasibility](docs/adrs/0011-knowledge-retrieval-feasibility.md)).
+9. Which non-code formats the structural provider covers, which parsers are feasible on demand, and whether SQLite FTS5 is available in the actual runtime (SPIKE-07, plan §2). **Resolved:** the retired external provider covered none of Markdown, JSON, TOML, plain text, MDX, INI or extensionless files; Markdown sections and JSON Pointer spans are feasible, YAML and TOML only partially; FTS5 works unflagged on Node 22.23.4 and 26.8.1 and is unverified on 22.19.0 (ADR-0011, historical).
 10. Whether a script-agnostic resource extraction (identifiers, paths, extensions, keys) is sufficient for non-English queries, or whether the intent resolver needs a different term model. Validated on multilingual fixtures, not assumed.
 
 ## 10. Definition of done

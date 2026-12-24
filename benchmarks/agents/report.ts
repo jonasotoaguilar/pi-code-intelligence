@@ -96,6 +96,124 @@ export interface ArmSummary {
   readonly testCommands?: TestCommandAggregate;
   /** T10 auto-test hook counters summed over this arm's cells; absent when no cell has the DB. */
   readonly autoTest?: AutoTestAggregate;
+  /** Search-adoption and token diagnostics summed over this arm's cells (see AdoptionSummary). */
+  readonly adoption: AdoptionSummary;
+}
+
+/**
+ * Per-arm adoption diagnostics: whether the model reached for `search`, what it resolved to,
+ * and what the arm spent. Totals sum every cell (failures included, like `totalCostUsd`);
+ * `searchShareOfDiscovery` and the pre-mutation totals are `null` when their denominator is
+ * absent, never a fabricated zero. Cells recorded before search-adoption instrumentation fall
+ * back to their `toolCallsByName` search count with every such call unreported by mode.
+ * Retries are structurally absent — the runner never retries a cell — so no retry counter is
+ * invented here; attempt/budget stops are recorded on the aggregate instead.
+ */
+export interface AdoptionSummary {
+  readonly cells: number;
+  readonly verifiedPass: number;
+  readonly turns: number;
+  readonly tokens: {
+    readonly input: number;
+    readonly output: number;
+    readonly cacheRead: number;
+    readonly cacheWrite: number;
+    readonly total: number;
+  };
+  readonly costUsd: number;
+  readonly searchCalls: number;
+  readonly discoveryCalls: number;
+  readonly bashDiscoveryCalls: number;
+  /** `searchCalls / discoveryCalls` over the arm; null when no discovery call was made. */
+  readonly searchShareOfDiscovery: number | null;
+  readonly searchByResolvedMode: Readonly<Record<string, number>>;
+  readonly searchByArgMode: Readonly<Record<string, number>>;
+  readonly searchByCommand: Readonly<Record<string, number>>;
+  readonly searchMultiIntentCalls: number;
+  readonly searchResolvedUnreported: number;
+  readonly preMutationCells: number;
+  /** Summed pre-mutation tokens over cells that mutated; null when no cell did. */
+  readonly preMutationTokens: number | null;
+  readonly preMutationCostUsd: number | null;
+}
+
+const ADOPTION_DISCOVERY_TOOLS = ["search", "explore", "grep", "find", "ls", "bash_exploring"] as const;
+
+function addCounts(target: Record<string, number>, source: Readonly<Record<string, number>> | undefined): void {
+  for (const [key, value] of Object.entries(source ?? {})) {
+    target[key] = (target[key] ?? 0) + numeric(value);
+  }
+}
+
+/** The adoption summary for one arm's cells; exported so a report reader need not rebuild it. */
+export function adoptionSummaryForCells(cells: readonly CellResult[]): AdoptionSummary {
+  const byResolvedMode: Record<string, number> = {};
+  const byArgMode: Record<string, number> = {};
+  const byCommand: Record<string, number> = {};
+  let searchCalls = 0;
+  let discoveryCalls = 0;
+  let bashDiscoveryCalls = 0;
+  let multiIntent = 0;
+  let unreported = 0;
+  let costUsd = 0;
+  let turns = 0;
+  let verifiedPass = 0;
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  let preMutationCells = 0;
+  let preMutationTokens = 0;
+  let preMutationCostUsd = 0;
+  for (const cell of cells) {
+    const metrics = cell.metrics;
+    if (cell.outcome === "verified-pass") verifiedPass += 1;
+    turns += numeric(metrics.turns);
+    costUsd += numeric(metrics.usage?.costUsd);
+    tokens.input += numeric(metrics.usage?.input);
+    tokens.output += numeric(metrics.usage?.output);
+    tokens.cacheRead += numeric(metrics.usage?.cacheRead);
+    tokens.cacheWrite += numeric(metrics.usage?.cacheWrite);
+    tokens.total += numeric(metrics.usage?.total);
+    const adoption = metrics.searchAdoption;
+    if (adoption !== undefined) {
+      searchCalls += numeric(adoption.searchCalls);
+      discoveryCalls += numeric(adoption.discoveryCalls);
+      bashDiscoveryCalls += numeric(adoption.bashDiscoveryCalls);
+      multiIntent += numeric(adoption.searchMultiIntentCalls);
+      unreported += numeric(adoption.searchResolvedUnreported);
+      addCounts(byResolvedMode, adoption.searchByResolvedMode);
+      addCounts(byArgMode, adoption.searchByArgMode);
+      addCounts(byCommand, adoption.searchByCommand);
+    } else {
+      const calls = metrics.toolCallsByName ?? {};
+      const fallbackSearch = numeric(calls["search"]);
+      searchCalls += fallbackSearch;
+      unreported += fallbackSearch;
+      for (const tool of ADOPTION_DISCOVERY_TOOLS) discoveryCalls += numeric(calls[tool]);
+    }
+    if (metrics.preMutation !== undefined) {
+      preMutationCells += 1;
+      preMutationTokens += numeric(metrics.preMutation.usage.total);
+      preMutationCostUsd += numeric(metrics.preMutation.usage.costUsd);
+    }
+  }
+  return {
+    cells: cells.length,
+    verifiedPass,
+    turns,
+    tokens,
+    costUsd: Math.round(costUsd * 1e6) / 1e6,
+    searchCalls,
+    discoveryCalls,
+    bashDiscoveryCalls,
+    searchShareOfDiscovery: discoveryCalls > 0 ? searchCalls / discoveryCalls : null,
+    searchByResolvedMode: byResolvedMode,
+    searchByArgMode: byArgMode,
+    searchByCommand: byCommand,
+    searchMultiIntentCalls: multiIntent,
+    searchResolvedUnreported: unreported,
+    preMutationCells,
+    preMutationTokens: preMutationCells === 0 ? null : preMutationTokens,
+    preMutationCostUsd: preMutationCells === 0 ? null : Math.round(preMutationCostUsd * 1e6) / 1e6,
+  };
 }
 
 export interface PairedDifference {
@@ -592,6 +710,7 @@ export function buildReport(
         partialScore: partialScoreOf(armCells),
         ...(testCommands === undefined ? {} : { testCommands }),
         ...(autoTest === undefined ? {} : { autoTest }),
+        adoption: adoptionSummaryForCells(armCells),
       };
     });
 

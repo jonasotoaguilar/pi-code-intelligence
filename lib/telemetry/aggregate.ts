@@ -5,6 +5,7 @@ import {
   type TelemetryOperationCounters,
   type TelemetryRunSummary,
 } from "../../contracts/telemetry.ts";
+import { summarizeTokenLedger, type TokenLedgerSummary } from "./ledger.ts";
 import { estimateTokens } from "./redaction.ts";
 import {
   PROVIDER_COST_SOURCES,
@@ -16,6 +17,8 @@ import {
 /** The run summary plus the provider-response block `doctor` reports. */
 export type TelemetryRunSummaryWithResponses = TelemetryRunSummary & {
   responses: ProviderTelemetryTotals;
+  /** Slice 5 token ledger over the same events (telemetry-only, never a cutoff). */
+  ledger: TokenLedgerSummary;
 };
 
 function emptyProviderTotals(): ProviderTelemetryTotals {
@@ -107,6 +110,7 @@ export function summarizeTelemetry(
     recall: {},
     dropped: 0,
     responses: emptyProviderTotals(),
+    ledger: summarizeTokenLedger(events),
   };
   const limitations = new Set<string>();
 

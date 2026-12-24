@@ -1,10 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { armExtensionPaths, featureLayerForArm } from "./arms.ts";
+import {
+  BASELINE_PACKAGE_COMMIT,
+  agentConfigHashForArm,
+  agentConfigJsonForArm,
+  armDeviationNote,
+  armExtensionPaths,
+  armPackageRoot,
+  featureLayerForArm,
+} from "./arms.ts";
 import { extractAutoTestDatabaseMetrics } from "./autotest-metrics.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
@@ -18,6 +26,7 @@ import {
   summarizeToolResults,
   withSessionStats,
   zeroArgumentCounts,
+  zeroSearchAdoption,
 } from "./metrics.ts";
 import {
   TOOL_OWNER_FILE,
@@ -92,8 +101,6 @@ import type {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(HERE, "..", "..");
-/** The entry point that registers the same-name replacements, as the host reports it. */
-const PACKAGE_EXTENSION_PATH = resolve(PACKAGE_ROOT, "extensions", "index.ts");
 
 const ATTEMPTS_FILE = "attempts.json";
 const AGGREGATE_FILE = "aggregate.json";
@@ -169,6 +176,10 @@ export interface PilotOptions {
    * Every record resets it. Absent uses {@link DEFAULT_INACTIVITY_TIMEOUT_MS}; `0` disables it.
    */
   readonly inactivityTimeoutMs?: number;
+  /** Alternate baseline checkout for baseline-package arms (S0); required for such arms. */
+  readonly baselinePackageRoot?: string;
+  /** Pass `--approve` to every arm's host, aligning workspace trust across the comparison. */
+  readonly approveWorkspaces?: boolean;
 }
 
 export interface PilotSummary {
@@ -286,6 +297,7 @@ function emptyMetrics(): CellMetrics {
     testCommandsSameTurnAfterEdit: 0,
     repeatedTestCommands: 0,
     repeatedTestCommandGroups: 0,
+    searchAdoption: zeroSearchAdoption(),
   };
 }
 
@@ -293,11 +305,63 @@ function unverified(task: AgentTask, reason: string): VerifierResult {
   return { passed: false, probe: task.verifier.probe, exitCode: null, failures: [reason], output: "" };
 }
 
+export interface BaselinePackageValidation {
+  readonly root: string;
+  readonly extensionPath: string;
+  /** Git HEAD of the root when it is a git tree; `unknown` for a plain (e.g. fake) directory. */
+  readonly commit: string;
+}
+
+/**
+ * Fail-closed validation of an explicit baseline package root: it must exist and carry the
+ * package entry `extensions/index.ts`, and when it is a git tree its HEAD must be the pinned
+ * baseline commit. A non-git directory is accepted with commit `unknown` (tests use fake
+ * roots; a live checkout is a git tree and gets the exact-commit check). HEAD of this runner's
+ * own tree is never consulted as a fallback.
+ */
+export function validateBaselinePackageRoot(
+  root: string | undefined,
+  expectedCommit: string = BASELINE_PACKAGE_COMMIT,
+): BaselinePackageValidation {
+  if (root === undefined || root.length === 0) {
+    throw new Error(
+      `arm S0 needs an explicit baseline package root: pass --baseline-package-root <checkout at ${expectedCommit}>; HEAD is never substituted silently`,
+    );
+  }
+  const resolvedRoot = resolve(root);
+  const extensionPath = join(resolvedRoot, "extensions", "index.ts");
+  if (!existsSync(extensionPath)) {
+    throw new Error(
+      `baseline package root ${resolvedRoot} does not contain extensions/index.ts; refusing to fall back to HEAD for arm S0`,
+    );
+  }
+  let commit = "unknown";
+  try {
+    const output = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: resolvedRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(output)) {
+      commit = output;
+    }
+  } catch {
+    commit = "unknown";
+  }
+  if (commit !== "unknown" && commit !== expectedCommit) {
+    throw new Error(
+      `baseline package root ${resolvedRoot} is at ${commit}, not the pinned baseline ${expectedCommit}; arm S0 refuses to measure the wrong checkout as its baseline`,
+    );
+  }
+  return { root: resolvedRoot, extensionPath, commit };
+}
+
 function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: string): string[] {
   const args = ["--mode", "rpc", "--no-session"];
-  // Project trust is granted through the host's documented one-run override, and only for an arm
-  // whose cells need it (autoTest executes tests only in a trusted workspace).
-  if (arm.trustedWorkspace === true) {
+  // Project trust is granted through the host's documented one-run override: per-arm for arms
+  // that need it (autoTest/static lint execute only in a trusted workspace), or for every arm
+  // when a run aligns trust explicitly with --approve-workspaces.
+  if (arm.trustedWorkspace === true || options.approveWorkspaces === true) {
     args.push("--approve");
   }
   args.push("--agent-dir", agentDir, "--model", options.plan.model);
@@ -308,7 +372,7 @@ function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: strin
     args.push("--thinking", options.plan.thinking);
   }
   args.push("--tools", arm.tools.join(","));
-  for (const extension of armExtensionPaths(arm, PACKAGE_ROOT, options.env)) {
+  for (const extension of armExtensionPaths(arm, PACKAGE_ROOT, options.env, options.baselinePackageRoot)) {
     args.push("-e", extension);
   }
   return args;
@@ -318,10 +382,7 @@ function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: strin
 function writeAgentConfig(agentDir: string, arm: ArmDefinition): void {
   const directory = join(agentDir, "code-intelligence");
   mkdirSync(directory, { recursive: true });
-  writeFileSync(
-    join(directory, "config.json"),
-    `${JSON.stringify({ schemaVersion: 1, ...featureLayerForArm(arm) }, null, 2)}\n`,
-  );
+  writeFileSync(join(directory, "config.json"), `${agentConfigJsonForArm(arm)}\n`);
 }
 
 interface CellRun {
@@ -434,6 +495,12 @@ async function runCell(
     if (refusedPolicy !== undefined) {
       throw new Error(refusedPolicy);
     }
+    // A baseline-package arm (S0) fails closed before any worktree or host exists when its
+    // explicit root is missing, invalid or at the wrong commit: measuring HEAD under the
+    // baseline arm's id would be worse than an error cell.
+    if (arm.baselinePackage !== undefined) {
+      validateBaselinePackageRoot(options.baselinePackageRoot, arm.baselinePackage.commit);
+    }
     prepared = await deps.prepare({ task, arm });
     if (needsCodegraphIndex(arm)) {
       const preparation = await deps.indexPrep(prepared.worktree);
@@ -466,7 +533,11 @@ async function runCell(
     let missingTools: readonly string[] | undefined;
     let toolsChecked = false;
     const assessCellOwnership = (inventory: unknown): void => {
-      const assessment = assessOwnership(arm, inventory, PACKAGE_EXTENSION_PATH);
+      const assessment = assessOwnership(
+        arm,
+        inventory,
+        join(armPackageRoot(arm, PACKAGE_ROOT, options.baselinePackageRoot), "extensions", "index.ts"),
+      );
       ownership = assessment.ownership;
       ownershipChecked = true;
       if (assessment.failures.length > 0) {
@@ -689,6 +760,12 @@ async function runCell(
     resultTools: summarizeToolResults(records),
     warmCache,
     errors,
+    packageSource: arm.baselinePackage === undefined ? "head" : "baseline",
+    packageRoot:
+      arm.baselinePackage === undefined
+        ? PACKAGE_ROOT
+        : (options.baselinePackageRoot === undefined ? "(unset: --baseline-package-root required)" : resolve(options.baselinePackageRoot)),
+    configHash: agentConfigHashForArm(arm),
     ...(evidence === undefined ? {} : { evidence }),
   };
   return { cell: result, records };
@@ -744,6 +821,36 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       },
       stopped: stop,
       cells: results,
+      armManifest: options.plan.arms.map((arm) => {
+        const isBaseline = arm.baselinePackage !== undefined;
+        let packageRoot = PACKAGE_ROOT;
+        let packageCommit = deps.packageCommit?.() ?? installedPackageCommit();
+        if (isBaseline) {
+          try {
+            const validated = validateBaselinePackageRoot(options.baselinePackageRoot, arm.baselinePackage?.commit);
+            packageRoot = validated.root;
+            packageCommit = validated.commit;
+          } catch {
+            packageRoot =
+              options.baselinePackageRoot === undefined || options.baselinePackageRoot.length === 0
+                ? "(unset: --baseline-package-root required)"
+                : resolve(options.baselinePackageRoot);
+            packageCommit = "unknown";
+          }
+        }
+        return {
+          armId: arm.id,
+          label: arm.label,
+          packageSource: isBaseline ? ("baseline" as const) : ("head" as const),
+          packageRoot,
+          packageCommit,
+          ...(arm.baselinePackage === undefined ? {} : { expectedCommit: arm.baselinePackage.commit }),
+          configLayer: featureLayerForArm(arm),
+          configHash: agentConfigHashForArm(arm),
+          deviation: armDeviationNote(arm),
+          trustedWorkspace: arm.trustedWorkspace === true || options.approveWorkspaces === true,
+        };
+      }),
       rollup: rollupByTierAndFront(results),
       repetitionRollup: rollupByRepetition(results),
     };
@@ -854,9 +961,9 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>]",
-  "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>)",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
+  "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>; arm S0 needs --baseline-package-root, HEAD is never substituted)",
 ].join("\n");
 
 function parseArguments(argv: readonly string[]): ParsedArguments | string {
@@ -873,6 +980,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let arms: string[] | undefined;
   let dryRun = false;
   let keepRaw = false;
+  let baselinePackageRoot: string | undefined;
+  let approveWorkspaces = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -884,6 +993,17 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       case "--keep-raw":
         keepRaw = true;
         break;
+      case "--approve-workspaces":
+        approveWorkspaces = true;
+        break;
+      case "--baseline-package-root": {
+        if (value === undefined) {
+          return "--baseline-package-root needs a value (a checkout at the pinned baseline commit)";
+        }
+        baselinePackageRoot = value;
+        index += 1;
+        break;
+      }
       case "--model":
       case "--provider":
       case "--thinking":
@@ -971,6 +1091,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
     ...(keepRaw ? { keepRaw: true } : {}),
+    ...(baselinePackageRoot === undefined ? {} : { baselinePackageRoot }),
+    ...(approveWorkspaces ? { approveWorkspaces: true } : {}),
   };
 }
 
@@ -1014,6 +1136,22 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       ? suite.arms
       : parsed.arms.flatMap((id) => selectable.filter((arm) => arm.id === id).slice(0, 1));
 
+  // A supplied baseline root is validated before any plan prints as runnable: a wrong path or a
+  // wrong-commit checkout is refused even on a dry run, while an absent root on a dry run only
+  // warns (evaluateLaunch) so a preflight can still show the cells and name the blocker.
+  if (parsed.baselinePackageRoot !== undefined) {
+    const baselineArm = plannedArms.find((arm) => arm.baselinePackage !== undefined);
+    if (baselineArm !== undefined) {
+      try {
+        validateBaselinePackageRoot(parsed.baselinePackageRoot, baselineArm.baselinePackage?.commit);
+      } catch (error) {
+        context.writeError(error instanceof Error ? error.message : String(error));
+        context.writeError(USAGE);
+        return EXIT_REFUSED;
+      }
+    }
+  }
+
   // The repetition count is refused before a plan exists: it multiplies the paid cells, so a count
   // outside the guard must never reach `buildPlan` and never print a plan that looks runnable.
   const repetitionProblem = repetitionsRefusal(parsed.repetitions ?? 1);
@@ -1031,6 +1169,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
+    ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
+    ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
   });
   const decision = evaluateLaunch({ plan, options: parsed, env: context.env });
 
@@ -1066,6 +1206,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
       ...(decision.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: decision.inactivityTimeoutMs }),
       ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
+      ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
+      ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
       outDir,
       env: context.env,
     },

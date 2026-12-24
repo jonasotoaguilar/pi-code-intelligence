@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import { open as fsOpen } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import Type from "typebox";
 import Value from "typebox/value";
@@ -271,6 +273,14 @@ export type NativeWriteSnapshotRefresh = (
 
 export interface MutationResultHookOptions {
   /**
+   * Called (and awaited when it returns a promise) for every file a proven
+   * `edit`/`write`/`rewrite` result changed, with the session cwd from the
+   * handler context. This is the CIE invalidation seam: the composition
+   * forwards each fact to the session index manager. A throwing callback is
+   * swallowed and never changes the host result.
+   */
+  onMutation?: (facts: MutationFacts, cwd: string | undefined) => void | Promise<void>;
+  /**
    * When supplied (and no `onNativeWrite` callback is), a proven native `write` refreshes its
    * snapshot from disk with a bounded read. Absent both, this hook reads no file at all and
    * keeps its original observe-only contract exactly.
@@ -308,8 +318,17 @@ export function registerMutationResultHook(
       const facts = all[0];
       if (facts !== undefined) {
         tracker.record(facts);
+        const cwd = cwdOfValue(ctx) ?? cwdOfValue(event);
+        if (options.onMutation !== undefined) {
+          for (const fact of all) {
+            try {
+              await options.onMutation(fact, cwd);
+            } catch {
+              // A CIE invalidation failure never changes the result the host already has.
+            }
+          }
+        }
         if (facts.toolName === "write" && (options.onNativeWrite !== undefined || options.snapshots !== undefined)) {
-          const cwd = cwdOfValue(ctx) ?? cwdOfValue(event);
           for (const fact of all) {
             try {
               if (options.onNativeWrite !== undefined) {
@@ -329,4 +348,100 @@ export function registerMutationResultHook(
     // Exactly what makes the result untouched: no content, details or structured content patch.
     return undefined;
   });
+}
+
+/**
+ * The slice of the CIE index manager the mutation notifiers need. Structural
+ * so the composition can pass its session manager (or nothing) without this
+ * hook module depending on the indexer implementation.
+ */
+export interface CieMutationManagerLike {
+  status(): {
+    readonly closed: boolean;
+    readonly workspaces: readonly { readonly root: string; readonly manifestRevision: number | null }[];
+  };
+  notePathChanged(target: string, relativePath?: string): boolean;
+}
+
+/** Deepest (longest-root) first: a nested primed workspace beats its primed parent. */
+function byMostSpecificRoot(workspaces: readonly { readonly root: string; readonly manifestRevision: number | null }[]): readonly { readonly root: string; readonly manifestRevision: number | null }[] {
+  return [...workspaces].sort((a, b) => b.root.length - a.root.length || (a.root < b.root ? -1 : a.root > b.root ? 1 : 0));
+}
+
+function primedWorkspaces(manager: CieMutationManagerLike | undefined): readonly { readonly root: string; readonly manifestRevision: number | null }[] {
+  if (manager === undefined) return [];
+  try {
+    if (manager.status().closed) return [];
+    // Only a workspace the manager has already refreshed (manifestRevision
+    // set) is noted: scheduling a refresh for a merely registered workspace
+    // would force an index build no search asked for.
+    return manager.status().workspaces.filter((ws) => ws.manifestRevision !== null);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Forwards one proven mutation path to the CIE manager of the primed
+ * workspace containing it (absolute paths, cwd-relative paths, and paths
+ * already workspace-relative are all accepted). Returns whether a manager
+ * workspace was noted. Never throws and never forces a build: with no
+ * manager, or no primed workspace containing the path, it is a no-op.
+ */
+export function noteCiePathChanged(
+  manager: CieMutationManagerLike | undefined,
+  cwd: string | undefined,
+  path: string,
+): boolean {
+  try {
+    if (path.trim().length === 0) return false;
+    const workspaces = primedWorkspaces(manager);
+    if (manager === undefined || workspaces.length === 0) return false;
+    const absolute = isAbsolute(path) ? resolve(path) : cwd !== undefined ? resolve(cwd, path) : resolve(path);
+    for (const ws of byMostSpecificRoot(workspaces)) {
+      const rel = relative(ws.root, absolute);
+      if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+        if (manager.notePathChanged(ws.root, rel.split(sep).join("/"))) return true;
+      }
+    }
+    if (!isAbsolute(path)) {
+      for (const ws of byMostSpecificRoot(workspaces)) {
+        if (existsSync(join(ws.root, path)) && manager.notePathChanged(ws.root, path.split(sep).join("/"))) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forwards a possible-mutation signal with no single file (a successful
+ * `bash` result) to the primed workspace containing `cwd`, or to every
+ * primed workspace when no cwd is known. Returns whether anything was
+ * noted. Never throws and never forces a build.
+ */
+export function noteCieWorkspaceChanged(
+  manager: CieMutationManagerLike | undefined,
+  cwd: string | undefined,
+): boolean {
+  try {
+    const workspaces = primedWorkspaces(manager);
+    if (manager === undefined || workspaces.length === 0) return false;
+    if (cwd === undefined || cwd.trim().length === 0) {
+      let noted = false;
+      for (const ws of workspaces) noted = manager.notePathChanged(ws.root) || noted;
+      return noted;
+    }
+    const absolute = resolve(cwd);
+    for (const ws of byMostSpecificRoot(workspaces)) {
+      const rel = relative(ws.root, absolute);
+      if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+        return manager.notePathChanged(ws.root);
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }

@@ -8,7 +8,6 @@
     "pi-package",
     "pi-coding-agent",
     "code-intelligence",
-    "codegraph",
     "context-engineering"
   ],
   "pi": {
@@ -73,5 +72,9 @@
     "@ast-grep/lang-rust": "0.0.8",
     "@ast-grep/lang-yaml": "0.0.7",
     "@ast-grep/napi": "0.51.4"
+  },
+  "dependencies": {
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.25.3"
   }
 }

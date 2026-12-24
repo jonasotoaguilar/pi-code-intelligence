@@ -362,7 +362,7 @@ describe("explore with the content selector", () => {
     assert.deepEqual(knowledge.discovers[0]?.terms, ["retry", "limits"], "discovery is called with the query's terms");
 
     assert.equal(result.outcome, "found");
-    assert.deepEqual(reports(result), ["codegraph:skipped", "ripgrep:skipped", "knowledge:answered"]);
+    assert.deepEqual(reports(result), ["cie:skipped", "ripgrep:skipped", "knowledge:answered"]);
     const documented = result.groups.find((group) => group.label === "Documented constraint");
     assert.ok(documented, JSON.stringify(result.groups));
     assert.equal(documented.group, "reference");
@@ -443,7 +443,7 @@ describe("explore with the content selector", () => {
     assert.equal(textual.searches.length > 0, true);
     assert.equal(knowledge.discovers.length, 1);
     assert.deepEqual(knowledge.discovers[0]?.kinds, ["docs", "config"]);
-    assert.deepEqual(reports(result), ["codegraph:no-matches", "ripgrep:answered", "knowledge:answered"]);
+    assert.deepEqual(reports(result), ["cie:no-matches", "ripgrep:answered", "knowledge:answered"]);
   });
 
   test("auto reports a code-first decision instead of hiding it", async () => {

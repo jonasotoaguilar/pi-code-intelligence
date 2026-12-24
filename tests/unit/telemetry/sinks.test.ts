@@ -82,7 +82,7 @@ describe("SQLite telemetry sink", () => {
         fallbacks: ["raw-fallback"],
       }),
     );
-    sink.write(event({ callId: "child-1", operation: "codegraph", nested: true, parentCallId: "call-1", durationMs: 3 }));
+    sink.write(event({ callId: "child-1", operation: "cie", nested: true, parentCallId: "call-1", durationMs: 3 }));
     sink.write(event({ callId: "telemetry-1", operation: "telemetry", outcome: "partial", dropped: 2 }));
 
     assert.equal(stores.telemetry.countByEvent(scope, "bash-shaping.ok"), 1);
@@ -91,7 +91,7 @@ describe("SQLite telemetry sink", () => {
     assert.equal(stores.telemetry.countByEvent(scope, "bash-shaping.fallback.raw-fallback"), 1);
     assert.equal(stores.telemetry.countByEvent(scope, "bash-shaping.command.npx"), 1);
     assert.equal(stores.telemetry.countByEvent(scope, "bash-shaping.command.redacted"), 0);
-    assert.equal(stores.telemetry.countByEvent(scope, "codegraph.ok"), 1);
+    assert.equal(stores.telemetry.countByEvent(scope, "cie.ok"), 1);
     assert.equal(stores.telemetry.countByEvent(scope, "telemetry.dropped"), 2);
   });
 

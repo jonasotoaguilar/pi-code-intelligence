@@ -1,11 +1,14 @@
 import {
   ARMS,
   AUTOTEST_ARMS,
+  CONTEXT_ENGINE_ARMS,
   AUTOTEST_POLICY_ARMS,
   K_ARM_REFUSALS,
   MEASURABLE_K_ARMS,
   PROMPT_ARMS,
   REPLACEMENT_ARMS,
+  SEARCH_ADOPTION_ARMS,
+  SEARCH_CIE_ARMS,
   SEARCH_WORKFLOW_ARMS,
   armById,
 } from "./arms.ts";
@@ -92,7 +95,14 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, explore declared with the rewritten text and first-listed position, and the same-name
     // replacement surface: the three cells an architecture discovery task compares.
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, armById("S"), armById("Q")],
+    selectableArms: [
+      ...SEARCH_WORKFLOW_ARMS,
+      ...AUTOTEST_ARMS,
+      ...SEARCH_ADOPTION_ARMS,
+      ...SEARCH_CIE_ARMS,
+      armById("S"),
+      armById("Q"),
+    ],
   },
   hard: {
     name: "hard",
@@ -124,6 +134,9 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Workflow pilot plan",
     tasks: WORKFLOW_TASKS,
     arms: [armById("A"), armById("S")],
+    // The search-adoption experiments (and the CIE strict arm SC) are selectable here without
+    // changing the default A/S plan.
+    selectableArms: [...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS],
   },
 };
 
@@ -159,6 +172,10 @@ export interface BuildPlanInput {
   readonly repetitions?: number;
   /** Seed recorded with the plan and used by the paired report bootstrap. */
   readonly seed?: number;
+  /** Alternate baseline checkout for a baseline-package arm (S0); recorded, never defaulted. */
+  readonly baselinePackageRoot?: string;
+  /** Grant workspace trust (`--approve`) to every arm in this plan, aligning trust across arms. */
+  readonly approveWorkspaces?: boolean;
 }
 
 /** The pre-registered arm-order rule: task `i`, repetition `r` starts at `(i + r) mod arms.length`. */
@@ -220,6 +237,8 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     suite: input.suite ?? DEFAULT_SUITE,
     repetitions,
     seed: input.seed ?? DEFAULT_RUN_SEED,
+    ...(input.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: input.baselinePackageRoot }),
+    ...(input.approveWorkspaces === undefined ? {} : { approveWorkspaces: input.approveWorkspaces }),
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -236,6 +255,10 @@ export interface LaunchOptions {
   readonly budgetTokens?: number;
   /** Stall bound per cell in ms; `0` disables it, absent uses the runner default. */
   readonly inactivityTimeoutMs?: number;
+  /** Alternate baseline checkout for a baseline-package arm; absent refuses/warns for such arms. */
+  readonly baselinePackageRoot?: string;
+  /** Pass the host `--approve` trust grant to every arm, aligning trust across the comparison. */
+  readonly approveWorkspaces?: boolean;
 }
 
 export interface LaunchDecision {
@@ -246,6 +269,8 @@ export interface LaunchDecision {
   readonly budgetUsd: number | undefined;
   readonly budgetTokens: number | undefined;
   readonly inactivityTimeoutMs?: number;
+  readonly baselinePackageRoot?: string;
+  readonly approveWorkspaces?: boolean;
 }
 
 function isPositiveInteger(value: number): boolean {
@@ -318,7 +343,34 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     `${arm.contentPolicy?.requirement ?? "no cell can set it"}; its cells abort instead of ` +
     "measuring another arm";
 
+  const baselineArms = plan.arms.filter((arm) => arm.baselinePackage !== undefined);
+  const baselineReason = (arm: ArmDefinition): string =>
+    `arm ${arm.id} needs an explicit baseline package checkout at ${arm.baselinePackage?.commit ?? ""}: ` +
+    "pass --baseline-package-root <checkout>; HEAD is never substituted silently, and a missing, " +
+    "invalid or wrong-commit root fails closed instead of measuring HEAD as the baseline";
+  const contextArms = plan.arms.filter(
+    (arm) => arm.features.plannerBudgets !== undefined || arm.features.projectContext !== undefined,
+  );
+  const contextReasons = (arm: ArmDefinition): readonly string[] => [
+    `arm ${arm.id} enables plannerBudgets/projectContext/staticAnalysis with memoryContext and handoffContext off: ` +
+      "the runner injects no host memory client and no handoff bundle, so those gates would deliver nothing",
+    ...(options.approveWorkspaces === true || arm.trustedWorkspace === true
+      ? []
+      : [
+          `arm ${arm.id} staticAnalysis lint execution needs a trusted workspace and a detected lint command in the fixture: ` +
+            "pass --approve-workspaces to align trust across every arm (captured-bash diagnostics still run untrusted)",
+        ]),
+  ];
+
   if (options.dryRun) {
+    for (const arm of baselineArms) {
+      if ((options.baselinePackageRoot ?? "").length === 0) {
+        warnings.push(baselineReason(arm));
+      }
+    }
+    for (const arm of contextArms) {
+      warnings.push(...contextReasons(arm));
+    }
     if (env[APPROVAL_ENV] !== "1") {
       warnings.push(`live runs need ${APPROVAL_ENV}=1 and the owner's approval; this was a dry run`);
     }
@@ -347,6 +399,14 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     for (const arm of missingExternal) {
       refusals.push(externalReason(arm));
     }
+    for (const arm of baselineArms) {
+      if ((options.baselinePackageRoot ?? "").length === 0) {
+        refusals.push(baselineReason(arm));
+      }
+    }
+    for (const arm of contextArms) {
+      warnings.push(...contextReasons(arm));
+    }
   }
 
   return {
@@ -357,6 +417,8 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     budgetUsd: options.budgetUsd,
     budgetTokens: options.budgetTokens,
     ...(options.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: options.inactivityTimeoutMs }),
+    ...(options.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: options.baselinePackageRoot }),
+    ...(options.approveWorkspaces === undefined ? {} : { approveWorkspaces: options.approveWorkspaces }),
   };
 }
 
@@ -382,6 +444,30 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
       ? "order: rotated per task (every task starts one arm later than the previous one)"
       : `order: rotated per task and repetition (${COUNTERBALANCE_RULE}; every repetition starts one arm later)`,
   ];
+  const baselineArms = plan.arms.filter((arm) => arm.baselinePackage !== undefined);
+  for (const arm of baselineArms) {
+    lines.push(
+      `baseline package: arm ${arm.id} resolves extensions/index.ts from --baseline-package-root <checkout at ${arm.baselinePackage?.commit ?? ""}>; ` +
+        `root: ${plan.baselinePackageRoot ?? "(unset: --baseline-package-root is required; HEAD is never substituted silently)"}`,
+    );
+  }
+  const gatedArms = plan.arms.filter((arm) => arm.features.plannerBudgets !== undefined);
+  for (const arm of gatedArms) {
+    lines.push(
+      `context gates (arm ${arm.id}): plannerBudgets ${arm.features.plannerBudgets ? "on" : "off"}, ` +
+        `projectContext ${arm.features.projectContext ? "on" : "off"}, staticAnalysis ${arm.features.staticAnalysis ? "on" : "off"}, ` +
+        `memoryContext ${arm.features.memoryContext ? "on" : "off"} (no host memory client seam in runner), ` +
+        `handoffContext ${arm.features.handoffContext ? "on" : "off"} (no host handoff bundle seam in runner, so off delivers nothing falsely)`,
+    );
+  }
+  if (plan.approveWorkspaces === true) {
+    lines.push("workspace trust: --approve-workspaces on (--approve passed to every arm; trust aligned across arms)");
+  } else if (baselineArms.length > 0 || gatedArms.length > 0) {
+    lines.push(
+      "workspace trust: --approve-workspaces off (only arms with trustedWorkspace are approved; " +
+        "static lint execution needs --approve-workspaces plus a detected lint command)",
+    );
+  }
   // A plan must say what it did not measure, not only what it did (BENCHMARKS §10.2).
   if (plan.suite === "non-code") {
     for (const refusal of K_ARM_REFUSALS) {

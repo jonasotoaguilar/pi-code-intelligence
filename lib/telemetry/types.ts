@@ -3,8 +3,11 @@ import Type, { type Static } from "typebox";
 import {
   TELEMETRY_SCHEMA_VERSION,
   TelemetryEventSchema,
+  TokenLedgerEntrySchema,
+  TOKEN_LEDGER_MAX_ENTRIES,
   type TelemetryEvent,
   type TelemetryOperation,
+  type TokenLedgerEntry,
 } from "../../contracts/telemetry.ts";
 
 /**
@@ -77,6 +80,8 @@ export type TelemetryOperationWithResponse = TelemetryOperation | typeof TELEMET
  */
 export interface TelemetryEventWithResponse extends Omit<TelemetryEvent, "operation"> {
   operation: TelemetryOperationWithResponse;
+  /** Slice 5 additive ledger entries; absent on tool events that carry none. */
+  tokenLedger?: TokenLedgerEntry[];
   /** Real provider usage for an assistant response; absent when the host reported none. */
   providerUsage?: ProviderUsage;
   /** Request/turn start to the first observable content update, when one was streamed. */
@@ -94,6 +99,7 @@ export const TelemetryEventWithResponseSchema = Type.Object(
     schemaVersion: Type.Literal(TELEMETRY_SCHEMA_VERSION),
     operation: Type.Union([TelemetryEventSchema.properties.operation, Type.Literal(TELEMETRY_RESPONSE_OPERATION)]),
     providerUsage: Type.Optional(ProviderUsageSchema),
+    tokenLedger: Type.Optional(Type.Array(TokenLedgerEntrySchema, { maxItems: TOKEN_LEDGER_MAX_ENTRIES })),
     ttftMs: Type.Optional(int0),
     turnDurationMs: Type.Optional(int0),
   },

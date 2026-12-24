@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -12,6 +12,7 @@ import {
   SearchInputSchema,
   createSearchTool,
   registerSearchTool,
+  structuralUnavailable,
   type SearchToolDeps,
 } from "../../../../lib/pi/tools/search.ts";
 import {
@@ -198,7 +199,7 @@ describe("search tool surface", () => {
     assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
     assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode is not published");
-    for (const extra of ["mode", "pattern", "path", "glob", "limit", "depth", "literal"]) {
+    for (const extra of ["mode", "pattern", "path", "glob", "depth", "literal"]) {
       assert.equal(
         Value.Check(SearchInputSchema, { query: "x", [extra]: "y" }),
         false,
@@ -229,14 +230,18 @@ describe("search tool surface", () => {
     assert.match(description, /quotes/i, "exact word text is quoted");
     assert.match(description, /not proof of absence/i, "empty is not proof of absence");
     assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
-    assert.equal(description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
+    assert.match(description, /start from the task/i, "the description teaches task-first evidence planning");
+    assert.match(description, /combine[^.]*text\/path\/count\/files\/context[^.]*read/i, "description teaches combining plain text/path/count/files/context with focused reads");
+    assert.match(description, /Structural results end with a Stop line/, "the Stop promise is scoped to structural results");
+    assert.doesNotMatch(description, /(^| )Results end with a Stop line:/, "no unqualified Stop promise the text/path routes do not keep");
+    assert.match(description, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor evidence is asked together in one query");
+    assert.match(description, /parallel independent search calls/, "distinct anchors use parallel independent search calls");
 
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /\bsearch\b/);
     assert.equal(snippet.includes("\n"), false, "one line");
     assert.ok(Buffer.byteLength(snippet, "utf8") <= 160, "snippet within budget");
     const guidelines = tool.promptGuidelines ?? [];
-    assert.equal((snippet + guidelines.join("\n")).includes("search_many"), false, "no direct prompt surface names the Codemode-only tool");
     assert.ok(guidelines.length >= 1 && guidelines.length <= 3, "at most three guidelines");
     for (const guideline of guidelines) {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
@@ -253,12 +258,82 @@ describe("search tool surface", () => {
     const parameterBytes = Object.values(properties)
       .map((property) => property.description ?? "")
       .join("\n");
-    assert.ok(bytes(description) <= 1600, `description is ${String(bytes(description))} bytes`);
-    assert.ok(bytes(guidelines.join("\n")) <= 512, "guidelines within budget");
-    assert.ok(bytes(parameterBytes) <= 700, "parameter descriptions within budget");
+    assert.ok(bytes(description) <= 2300, `description is ${String(bytes(description))} bytes`);
+    assert.ok(bytes(guidelines.join("\n")) <= 900, "guidelines within budget");
+    assert.ok(bytes(parameterBytes) <= 1200, "parameter descriptions within budget");
     const total =
       bytes(description) + bytes(snippet) + bytes(guidelines.join("\n")) + bytes(parameterBytes);
-    assert.ok(total <= 2400, `total model-facing text is ${String(total)} bytes`);
+    assert.ok(total <= 4300, `total model-facing text is ${String(total)} bytes`);
+  });
+});
+
+describe("search complete-response pricing and Stop tails (T8 blockers)", () => {
+  test("structural search prices the complete response and does not stop on a past-end page", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    for (const params of [
+      { query: "who calls refreshSession?" },
+      { query: "who calls refreshSession?", offset: 500 },
+    ]) {
+      const text = textOf(await tool.execute("budget-tail", params, undefined, undefined, toolContext(fixture.root)));
+      assert.equal(Number(text.match(/Budget: ~(\d+)/)?.[1]), Math.ceil(Buffer.byteLength(text, "utf8") / 4), text);
+      if ("offset" in params) assert.doesNotMatch(text.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/);
+    }
+  });
+
+  test("structural search authorization and scope denials end with a denied Stop", async () => {
+    const cases: Array<[DepsOptions, { query: string; scope?: string }]> = [
+      [{ authorization: () => ({ status: "denied" as const, denial: { code: "tool-inactive", reason: "search inactive" } }) }, { query: "refreshSession" }],
+      [{}, { query: "refreshSession", scope: "../outside" }],
+    ];
+    for (const [options, params] of cases) {
+      const tool = createSearchTool(deps(options)) as unknown as Registered;
+      const result = await tool.execute("denied-tail", params, undefined, undefined, toolContext(fixture.root));
+      assert.equal(result["isError"], true);
+      assert.match(textOf(result).split("\n").at(-1) ?? "", /^Stop: denied/, textOf(result));
+    }
+  });
+
+  test("a positive offset over zero structural matches ends partial, not empty", async () => {
+    const tool = createSearchTool(deps({ structural: fakeStructural(), textual: fakeTextual() })) as unknown as Registered;
+    const result = await tool.execute("empty-offset", { query: "missingWidget", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(result);
+    const structured = result["structuredContent"] as ExploreResult;
+    assert.equal(structured.coverage.completeness, "partial");
+    assert.ok(structured.coverage.limits.includes("search-pagination:offset-past-end offset=1 is past the end (0 entries)"));
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: partial \u2014 /);
+  });
+
+  test("the workflow guideline scopes Stop and retains the focused-read bridge", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const workflow = tool.promptGuidelines?.find((line) => line.includes("Stop")) ?? "";
+    assert.match(workflow, /(?:structural results|Stop line (?:when|if) (?:shown|present))/i);
+    assert.match(workflow, /text\/path\/count\/files\/context.*outline:true\/reads/);
+  });
+
+  test("offset-only structural suffixes do not claim complete-within-scope", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const result = await tool.execute("offset-suffix", { query: "who calls refreshSession?", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    const text = textOf(result);
+    assert.doesNotMatch(text.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/, text);
+    const structured = result["structuredContent"] as ExploreResult;
+    assert.equal(structured.coverage.completeness, "partial", text);
+    assert.match(structured.coverage.limits.join("\n"), /offset=1/);
+  });
+
+  test("paged structural results price token overage from the shown page only", async () => {
+    const tool = createSearchTool({ ...deps(), budgets: { maxModelTokens: 60 } }) as unknown as Registered;
+    const budgetOf = (text: string): number => Number(text.match(/Budget: ~(\d+)/)?.[1]);
+    const overageOf = (text: string): number | undefined =>
+      text.match(/token-budget:60 exceeded-by:(\d+)/)?.[1] === undefined ? undefined : Number(text.match(/token-budget:60 exceeded-by:(\d+)/)?.[1]);
+    const full = textOf(await tool.execute("overage-full", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root)));
+    assert.equal(overageOf(full), budgetOf(full) - 60, full);
+    const page = textOf(await tool.execute("overage-page", { query: "who calls refreshSession?", limit: 1 }, undefined, undefined, toolContext(fixture.root)));
+    assert.equal(budgetOf(page), Math.ceil(Buffer.byteLength(page, "utf8") / 4), page);
+    if (budgetOf(page) > 60) {
+      assert.equal(overageOf(page), budgetOf(page) - 60, page);
+    } else {
+      assert.equal(overageOf(page), undefined, page);
+    }
   });
 });
 
@@ -330,6 +405,8 @@ describe("search tool routing", () => {
     const structured = outcome["structuredContent"] as ExploreResult;
     assert.equal(Value.Check(ExploreResultSchema, structured), true, JSON.stringify(structured));
     assert.equal(structured.outcome, "found");
+    // T8: the decisive Stop line is the last line of a structural search result.
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: /, text);
   });
 
   test("bare identifiers that are also routing words still request their definitions", async () => {
@@ -411,6 +488,43 @@ describe("search tool routing", () => {
     assert.doesNotMatch(textOf(control), /distinct anchors/, "bare+qualified control stays one anchor");
   });
 
+  test("a single tests ask with definition/caller evidence but no test candidate is partial, never a complete stop", async () => {
+    // Default deps: structural answers the definition and its caller, but no test candidate.
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const outcome = await tool.execute(
+      "call-tests-missing-evidence",
+      { query: "which tests cover refreshSession?" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const text = textOf(outcome);
+    const structured = outcome["structuredContent"] as ExploreResult;
+    assert.equal(text.split("\n")[0], "[search: mode=tests]", text);
+    assert.equal((outcome["details"] as Details).intents, undefined, "single-intent details stay shipped");
+    assert.ok(structured.groups.some((group) => group.group === "primary"), text);
+    assert.ok(structured.groups.some((group) => group.group === "caller"), text);
+    assert.ok(!structured.groups.some((group) => group.group === "test"), text);
+    assert.equal(structured.coverage.completeness, "partial", text);
+    assert.match(text, /Unresolved: requested tests evidence unresolved: no test evidence found within scope\/coverage/, text);
+    assert.match(text.split("\n").at(-1) ?? "", /^Stop: partial/, text);
+    assert.doesNotMatch(text.split("\n").at(-1) ?? "", /complete-within-scope/, text);
+    assert.doesNotMatch(text, /Coverage: complete-within-scope/, text);
+    // Budget still prices the exact complete visible response.
+    assert.equal(Number(text.match(/Budget: ~(\d+)/)?.[1]), Math.ceil(Buffer.byteLength(text, "utf8") / 4), text);
+    // Control: the ordinary caller ask whose requested evidence is present still stops complete.
+    const callers = await tool.execute(
+      "call-callers-complete",
+      { query: "who calls refreshSession?" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    const callerText = textOf(callers);
+    assert.equal((callers["structuredContent"] as ExploreResult).coverage.completeness, "complete-within-scope", callerText);
+    assert.match(callerText.split("\n").at(-1) ?? "", /^Stop: complete-within-scope/, callerText);
+  });
+
   test("a single-intent query keeps the shipped header and details byte-identical", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const outcome = await tool.execute(
@@ -423,31 +537,107 @@ describe("search tool routing", () => {
 
   test("the description advertises combined asks within the exact prompt budget", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
-    assert.match(tool.description, /several evidence types about the same anchor/);
+    assert.match(tool.description, /same anchor/i);
+    assert.match(tool.description, /ONE search query/);
     assert.match(tool.description, /per-type coverage/);
-    assert.match(tool.description, /Split when anchors differ/);
+    assert.match(tool.description, /anchors differ/);
     assert.match(tool.description, /direct edges only/);
     assert.equal(tool.description.includes("One call answers one question"), false);
-    assert.equal(tool.description.includes("search_many"), false, "direct search never names the Codemode-only batch tool");
     assert.equal(
       tool.description.includes('search({query:"which tests and calls cover refreshSession?"})'),
       false,
       "the contract's combined example is illustrative, not quoted from the description",
     );
     const snippet = tool.promptSnippet ?? "";
-    assert.match(snippet, /combined tests\+callers/);
-    assert.match((tool.promptGuidelines ?? []).join("\n"), /combine tests, callers, impact, flow or related for one anchor/);
+    assert.match(snippet, /task evidence/);
+    assert.match((tool.promptGuidelines ?? []).join("\n"), /same-anchor/);
     const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact shipped arithmetic: description 1451 + snippet 108 + guidelines 364 + parameters 427 = 2350 <= 2400.
-    assert.equal(bytes(tool.description), 1451);
-    assert.equal(bytes(snippet), 108);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 364);
-    assert.equal(bytes(parameterBytes), 427);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 2350);
+    // Exact arithmetic after the T8 trim (the result tail carries the decisive Stop line, so
+    // description/guidelines no longer repeat the full stop rule twice): description 1857 +
+    // snippet 80 + guidelines 848 + parameters 982 = 3767 <= 4300 (caps 2300/160/900/1200/4300;
+    // per-variable Bash equivalents stay in schema descriptions, description/guidelines teach
+    // task-first combinations and structural extras, with no why-it-is-better prose).
+    assert.equal(bytes(tool.description), 1857);
+    assert.equal(bytes(snippet), 80);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 848);
+    assert.equal(bytes(parameterBytes), 982);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3767);
+  });
+
+  test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const description = tool.description;
+    const guidelines = (tool.promptGuidelines ?? []).join("\n");
+    const promptText = `${description}\n${guidelines}`;
+    const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
+    const field = (name: string): string => properties[name]?.description ?? "";
+    // Per-variable Bash equivalence lives in each schema field description (decision point).
+    assert.match(field("query"), /literal.*path.*identifier|path\/glob.*identifier/i, "query: literal/path/identifier");
+    assert.match(field("query"), /whole question/i, "query: whole question");
+    assert.match(field("query"), /grep|find/, "query: Bash base named");
+    assert.match(field("scope"), /cd .*path/, "scope: cd path base");
+    assert.match(field("workdir"), /cd /, "workdir: cd other workspace/worktree");
+    assert.match(field("regex"), /grep -E/, "regex = grep -E");
+    assert.match(field("ignoreCase"), /grep -i/, "ignoreCase = grep -i");
+    assert.match(field("context"), /grep -C\/-A\/-B/, "context = grep -C/-A/-B");
+    assert.match(field("limit"), /head|-m/, "limit = head/-m cap");
+    assert.match(field("offset"), /skip|paging/i, "offset = page/skip");
+    assert.match(field("output_mode"), /grep -n/, "output_mode content = grep -n");
+    assert.match(field("output_mode"), /grep -rl/, "output_mode files = grep -rl");
+    assert.match(field("output_mode"), /grep -c/, "output_mode count = grep -c");
+    assert.match(field("include"), /grep --include/, "include = grep --include");
+    assert.match(field("exclude"), /grep --exclude/, "exclude = grep --exclude");
+    // Description/guidelines must NOT repeat the per-variable bridge list.
+    for (const flag of [/grep -E/, /grep -rl/, /grep -C/, /regex:true/, /ignoreCase:true/, /output_mode/, /files_with_matches/]) {
+      assert.doesNotMatch(promptText, flag, `description/guidelines omit per-variable flag: ${String(flag)}`);
+    }
+    assert.doesNotMatch(promptText, /search_many/, "no removed tool name");
+    assert.doesNotMatch(promptText, /Why better/i, "no literal why-better prose");
+    assert.doesNotMatch(promptText, /workspace-relative refs\/hashes|scope\/symlink safety|shell noise|structured statements\/origins/, "no behind-the-scenes internals prose");
+    // Mini-training: task-first workflow and focused combinations.
+    assert.match(description, /start from the task/i, "teaching starts from the task");
+    assert.match(description, /explain\/flow/, "explain/flow evidence is named");
+    assert.match(description, /bugfix\/debug/, "bugfix/debug evidence is named");
+    assert.match(description, /refactor\/impact/, "refactor/impact evidence is named");
+    assert.match(description, /implement/, "implement-feature evidence is named");
+    assert.match(description, /review/, "review evidence is named");
+    assert.match(guidelines, /task.*evidence.*search call/i, "guidelines: task -> evidence -> exact search call(s)");
+    assert.match(promptText, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor combined query taught");
+    assert.match(promptText, /N Bash/, "N Bash turns named as the thing replaced");
+    assert.match(promptText, /grep chains/, "grep chains named");
+    assert.match(promptText, /find\+cat\/sed/, "find+cat/sed named");
+    assert.match(promptText, /per-package loops/, "per-package loops named");
+    assert.match(promptText, /ONE scoped\/combined search/, "N Bash -> ONE search taught");
+    assert.match(promptText, /parallel independent search calls/, "distinct anchors run in parallel in one turn");
+    assert.match(promptText, /Codemode/, "distinct anchors may batch through Codemode");
+    assert.match(promptText, /outline:true/, "read outline combo taught");
+    assert.match(promptText, /missing bodies/, "read only missing bodies");
+    // Structural extras beyond Bash.
+    assert.match(promptText, /re-export origin/, "re-export origin taught");
+    assert.match(promptText, /via re-export/, "importers distinguish direct vs via re-export");
+    assert.match(promptText, /verified/, "verified evidence labelled");
+    assert.match(promptText, /textual-candidate/, "textual-candidate fallback labelled");
+    assert.match(promptText, /static/, "tests are static candidates");
+    assert.match(promptText, /impact/, "impact taught");
+    assert.match(promptText, /flow/, "flow taught");
+    assert.match(promptText, /related/, "related taught");
+    assert.match(promptText, /total\/nextOffset|total.*nextOffset/, "total/nextOffset taught");
+    assert.match(description, /what breaks if I change/, "impact phrasing is taught");
+    assert.match(description, /reach/, "flow phrasing is taught");
+    assert.match(description, /related context/, "related context phrasing is taught");
+    assert.match(description, /direct edges only/, "direct-edges-only callers stated");
+    // Bash stays for execution; search owns source discovery.
+    assert.match(description, /Bash stays for builds\/tests\/git\/scripts\/running/, "bash is reserved for builds/tests/git/scripts/running");
+    assert.match(guidelines, /builds, tests, git/, "guidelines reserve bash for execution");
+    // Stop / coverage discipline.
+    assert.match(promptText, /complete-within-scope/, "the stop condition is named");
+    assert.match(promptText, /nextOffset/, "pagination uses total/nextOffset");
+    assert.match(promptText, /never re-grep/, "partial results are not re-grepped");
+    assert.match(promptText, /not proof of absence/, "empty/partial is not proof of absence");
   });
 
   test("symbol-like test or spec definition questions keep the question route", async () => {
@@ -1107,5 +1297,784 @@ describe("search tool authorization and scope safety", () => {
     assert.match(textOf(outcome), /cannot be resolved/);
     assert.doesNotMatch(textOf(outcome), /src\/http\.ts:/, "no host text search ran");
     assert.equal(structural.searches.length, 0);
+  });
+});
+
+describe("search granularity options (T1 S1-S4)", () => {
+  test("schema accepts bounded granularity fields and rejects out-of-range values", () => {
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", regex: true, ignoreCase: true, context: 5, limit: 500, offset: 3, output_mode: "count", include: ["src/**"], exclude: ["docs/**"] }), true);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 0 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", limit: 501 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", context: 6 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", context: -1 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", output_mode: "json" }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", output_mode: "files" }), false, "Bash-aligned snake values only");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", offset: -1 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", offset: 10001 }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", format: "count" }), false, "no duplicate format alias");
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", include: Array.from({ length: 9 }, (_, i) => `f${String(i)}`) }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", include: [""] }), false);
+    assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode knob still not published");
+  });
+
+  test("regex is opt-in: literal default matches metachars, regex:true interprets them", async () => {
+    await fixture.write("gran-regex.txt", "a+b literal\naaab regex\na-b other\n");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const literal = await tool.execute("g1", { query: '"a+b"', scope: "gran-regex.txt" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(literal), /gran-regex\.txt:1: a\+b literal/);
+    assert.doesNotMatch(textOf(literal), /aaab/);
+    const regex = await tool.execute("g2", { query: '"a+b"', scope: "gran-regex.txt", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.match(textOf(regex), /gran-regex\.txt:2: aaab regex/);
+    assert.doesNotMatch(textOf(regex), /a\+b literal/);
+    const bad = await tool.execute("g3", { query: '"(unclosed"', scope: "gran-regex.txt", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(bad["isError"], true);
+    assert.match(textOf(bad), /regex.*invalid/i);
+  });
+
+  test("ignoreCase, context, limit and output_modes over the textual provider", async () => {
+    await fixture.write("gran-ctx.txt", "before\nAPPLICATION/JSON here\nafter\nneedle two\nneedle three\n");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const ci = await tool.execute("g4", { query: '"application/json"', scope: "gran-ctx.txt", ignoreCase: true, context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(ci["isError"], undefined, textOf(ci));
+    assert.match(textOf(ci), /gran-ctx\.txt-1- before/);
+    assert.match(textOf(ci), /gran-ctx\.txt:2: APPLICATION\/JSON here/);
+    assert.match(textOf(ci), /gran-ctx\.txt-3- after/);
+    const cs = await tool.execute("g5", { query: '"application/json"', scope: "gran-ctx.txt", ignoreCase: false }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(cs), /no match within scope\/coverage/);
+    const limited = await tool.execute("g6", { query: '"needle"', scope: "gran-ctx.txt", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const hitLines = textOf(limited).split("\n").filter((l) => /^gran-ctx\.txt:\d+:/.test(l));
+    assert.equal(hitLines.length, 1, textOf(limited));
+    const files = await tool.execute("g7", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(files), "[search: mode=text scope=gran-ctx.txt] literal\ngran-ctx.txt");
+    const count = await tool.execute("g8", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(count), "[search: mode=text scope=gran-ctx.txt] literal\ngran-ctx.txt: 2");
+    const emptyCount = await tool.execute("g9", { query: '"ABSENT_NEEDLE_XYZ"', scope: "gran-ctx.txt", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(emptyCount), /count: 0/);
+  });
+
+  test("include/exclude filter text candidates and escaping or symlink patterns are refused", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const inc = await tool.execute("g10", { query: '"application/json"', include: ["src/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(inc), /src\/http\.ts:/);
+    assert.doesNotMatch(textOf(inc), /docs\/http\.md/);
+    const exc = await tool.execute("g11", { query: '"application/json"', exclude: ["src/**", "docs/**", "@policy/**", "policy/**"], output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(exc), /^(src|docs|@policy|policy)\//m, textOf(exc));
+    for (const include of [["../outside/**"], ["/etc/**"], ["escape-link/**"], ["src\\**.ts"]]) {
+      const refused = await tool.execute("g12", { query: '"application/json"', include }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(refused["isError"], true, include.join(","));
+      assert.match(textOf(refused), /include/);
+    }
+  });
+
+  test("T3: explicit text controls on a structural-looking query select the text route (observed RED calls)", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchTool(deps({ structural, textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const regex = await tool.execute("t3-1", { query: "refreshSession", regex: true, scope: "src" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.equal((regex["details"] as Details).mode, "text");
+    assert.match(textOf(regex), /^\[search: mode=text scope=src\] literal/m);
+    assert.match(textOf(regex), /src\/session\.ts:\d+:.*refreshSession/, "workspace-relative hit keeps the scope prefix");
+    assert.doesNotMatch(textOf(regex), /^session\.ts:/m, "scoped paths are not stripped to package-relative");
+    const ctx = await tool.execute("t3-2", { query: "refreshSession", context: 1, scope: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(ctx["isError"], undefined, textOf(ctx));
+    assert.equal((ctx["details"] as Details).mode, "symbol", "context alone keeps the auto structural route for a bare symbol");
+    assert.match(textOf(ctx), /Primary implementation: src\/session\.ts:10-12/, "structural evidence, not a text hit list");
+    assert.match(textOf(ctx), /  10 \| export function refreshSession/, "the primary snippet keeps its bounded gutter");
+    assert.doesNotMatch(textOf(ctx), /^src\/session\.ts:\d+:.*refreshSession/m, "not the text-route line format");
+    const files = await tool.execute("t3-3", { query: "refreshSession", output_mode: "files_with_matches" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(files["isError"], undefined, textOf(files));
+    assert.equal((files["details"] as Details).mode, "text");
+    assert.match(textOf(files), /^src\/session\.ts$/m);
+    assert.doesNotMatch(textOf(files), /^session\.ts$/m);
+    const question = await tool.execute("t3-4", { query: "who calls refreshSession?", context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(question["isError"], undefined, textOf(question));
+    assert.equal((question["details"] as Details).mode, "callers", "context alone keeps the structural callers route");
+    assert.match(textOf(question), /Caller: src\/middleware\.ts:3-5/, "verified caller evidence");
+    assert.match(textOf(question), /  4 \|   return refreshSession\(state\);/, "the caller excerpt shows the call line with its gutter");
+    const callerItem = (question["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(callerItem?.snippetStartLine, 2, "excerpt starts one context line before the caller range");
+    assert.match(callerItem?.snippet ?? "", /return refreshSession\(state\)/);
+    const pathLike = await tool.execute("t3-5", { query: "src/**/*.ts", ignoreCase: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(pathLike["isError"], undefined, textOf(pathLike));
+    assert.equal((pathLike["details"] as Details).mode, "text", "a text-only option on a path-like query routes text, not a refusal");
+    const included = await tool.execute("t3-6", { query: "refreshSession", include: ["src/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(included["isError"], undefined, textOf(included));
+    assert.equal((included["details"] as Details).mode, "text");
+    assert.match(textOf(included), /src\/session\.ts:/);
+    const pathCtx = await tool.execute("t3-7b", { query: "src/**/*.ts", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(pathCtx["isError"], undefined, textOf(pathCtx));
+    assert.equal((pathCtx["details"] as Details).mode, "text", "a path-like query with context still routes text as before");
+    assert.ok(structural.searches.length > 0, "context on structural queries reaches the structural provider; the text controls above did not need it");
+  });
+
+  test("context alone expands structural excerpts; omitted and context:0 stay byte-identical", async () => {
+    const testHash = await fixture.hash("tests/session.test.ts");
+    const testRelation: Evidence = {
+      id: "codegraph:callers:tests/session.test.ts:testRefresh",
+      kind: "relation",
+      provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+      confidence: "inferred",
+      freshness: "current",
+      refs: [refTo(workspaceId(), testHash, "tests/session.test.ts", 3, 5, "testRefresh")],
+      relation: "calls",
+      from: "testRefresh",
+      to: "refreshSession",
+    };
+    const structural = fakeStructural({
+      search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller(), testRelation] : []),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const omitted = await tool.execute("ctx-0", { query: "who calls refreshSession?" }, undefined, undefined, toolContext(fixture.root));
+    const zero = await tool.execute("ctx-0z", { query: "who calls refreshSession?", context: 0 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(zero), textOf(omitted), "context:0 is byte-identical to omitting context");
+    const omittedCaller = (omitted["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.equal(omittedCaller?.snippet, undefined, "omitted context keeps location-only caller items");
+    const widened = await tool.execute("ctx-2", { query: "who calls refreshSession?", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((widened["details"] as Details).mode, "callers");
+    const caller = (widened["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "caller");
+    assert.ok(caller, textOf(widened));
+    assert.equal(caller.snippetStartLine, 1, "3-2 clamped at the file start");
+    const excerptLines = (caller.snippet ?? "").replace(/\n$/, "").split("\n");
+    assert.equal(excerptLines.length, 5, "range 3-5 expanded by 2 and clamped at EOF (file has 5 lines)");
+    assert.match(textOf(widened), /  1 \| import \{ refreshSession, type SessionState \} from "\.\/session\.ts";/);
+    assert.match(textOf(widened), /  5 \| \}/);
+    const primary = (widened["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "primary");
+    assert.equal(primary?.snippetStartLine, undefined, "primary snippets keep their shipped start line");
+    assert.match(primary?.snippet ?? "", /^export function refreshSession/);
+    const tests = await tool.execute("ctx-tests", { query: "which tests cover refreshSession?", context: 2 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((tests["details"] as Details).mode, "tests");
+    const testItem = (tests["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).find((i) => i.group === "test");
+    assert.ok(testItem, textOf(tests));
+    assert.equal(testItem.snippetStartLine, 1);
+    assert.match(textOf(tests), /  4 \|   refreshSession\(\{ id: "a", expiresAt: 0 \}\);/, "the test-candidate excerpt shows the calling line");
+    const scoped = await tool.execute("ctx-scope", { query: "refreshSession", context: 2, scope: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((scoped["details"] as Details).mode, "symbol");
+    assert.doesNotMatch(textOf(scoped), /Caller:|Test candidate:/, "no out-of-scope items are shown");
+    assert.doesNotMatch(textOf(scoped), /return refreshSession\(state\)/, "excerpts never escape the authorized scope (the out-of-scope paths may be named unresolved)");
+    assert.match(textOf(scoped), /outside-scope/, "the scope exclusion is stated, not hidden");
+  });
+
+  test("T3: limit/offset alone keep the structural route and paginate it deterministically", async () => {
+    const second: Evidence = {
+      id: "codegraph:src/middleware.ts:requireSession", kind: "symbol",
+      provenance: { provider: "codegraph", operation: "query --json", revision: "gen-1" },
+      confidence: "verified", freshness: "current",
+      refs: [refTo(workspaceId(), hashes["src/middleware.ts"] ?? "", "src/middleware.ts", 3, 5, "requireSession")],
+      name: "requireSession", symbolKind: "function",
+    };
+    const structural = fakeStructural({ search: () => evidenceResult([refreshDefinition(), second]) });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const omitted = await tool.execute("t3-7", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(omitted["isError"], undefined, textOf(omitted));
+    assert.equal((omitted["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 2, "omitted options keep the full structural result");
+    const first = await tool.execute("t3-8", { query: "refreshSession", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(first["isError"], undefined, textOf(first));
+    assert.equal((first["details"] as Details).mode, "symbol");
+    assert.equal((first["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 1);
+    assert.match(textOf(first), /src\/session\.ts:10-12/);
+    assert.doesNotMatch(textOf(first), /src\/middleware\.ts:3-5/, "limit slices in presentation order");
+    assert.match(textOf(first), /Coverage:/, "coverage/details are preserved when paginating");
+    const secondPage = await tool.execute("t3-9", { query: "refreshSession", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(secondPage["isError"], undefined, textOf(secondPage));
+    assert.equal((secondPage["details"] as Details).mode, "symbol");
+    assert.match(textOf(secondPage), /src\/middleware\.ts:3-5/);
+    assert.doesNotMatch(textOf(secondPage), /src\/session\.ts:10-12/);
+    const past = await tool.execute("t3-10", { query: "refreshSession", offset: 99, limit: 5 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(past["isError"], undefined, textOf(past));
+    assert.equal((past["details"] as Details).mode, "symbol");
+    assert.match(textOf(past), /\[search: offset=99 is past the end \(2 entries\); no entries at this offset\]/);
+    assert.doesNotMatch(textOf(past), /no match within scope\/coverage/, "past-end pagination is not a false empty");
+    assert.match(textOf(past), /Coverage:/, "past-end keeps coverage, never a bare empty claim");
+    assert.equal((past["structuredContent"] as ExploreResult).groups.flatMap((g) => g.items).length, 0);
+    const question = await tool.execute("t3-11", { query: "where is refreshSession defined?", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(question["isError"], undefined, textOf(question));
+    assert.equal((question["details"] as Details).mode, "question", "limit alone keeps a question structural");
+  });
+
+  test("T3: genuine contradictions stay named errors", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const contradiction = await tool.execute("t3-c1", { query: "refreshSession", context: 2, output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(contradiction["isError"], true);
+    assert.match(textOf(contradiction), /"context" cannot be combined with output_mode "count"/);
+    const invalidLimit = await tool.execute("t3-c2", { query: "refreshSession", limit: 0 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(invalidLimit["isError"], true);
+    assert.match(textOf(invalidLimit), /"limit" must be an integer between 1 and 500/);
+    const invalidGlob = await tool.execute("t3-c3", { query: "refreshSession", regex: true, include: ["../outside/**"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(invalidGlob["isError"], true);
+    assert.match(textOf(invalidGlob), /include/);
+  });
+
+  test("path route supports files/count/limit/include/exclude with bounded walker", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const count = await tool.execute("g15", { query: "src/**/*.ts", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(count), /count: [1-9]\d*$/m, textOf(count));
+    const limited = await tool.execute("g16", { query: "src/**/*.ts", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const lines = textOf(limited).split("\n").filter((l) => l.endsWith(".ts"));
+    assert.equal(lines.length, 1, textOf(limited));
+    const filtered = await tool.execute("g17", { query: "src/**/*.ts", exclude: ["src/session.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(filtered), /session\.ts/);
+    assert.match(textOf(filtered), /middleware\.ts/);
+  });
+
+  test("options route names textual-provider unavailability instead of empty proof", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const custom = {
+      ...deps({ structural }),
+      providers: () => ({ structural }),
+    } as SearchToolDeps;
+    const tool = createSearchTool(custom) as unknown as Registered;
+    const out = await tool.execute("g18", { query: '"application/json"', regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], true);
+    assert.match(textOf(out), /textual provider.*unavailable|unavailable.*textual provider/i);
+    const plain = await tool.execute("g19", { query: '"application/json"' }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(plain["isError"], undefined, "omitting options keeps the host literal route");
+    assert.match(textOf(plain), /application\/json/);
+  });
+
+  test("context coalesces overlapping windows and keeps match markers in numeric line order", async () => {
+    const path = "gran-overlap.txt";
+    const lines = Array.from({ length: 12 }, (_, i) => `line ${String(i + 1)}`);
+    lines[8] = "needle nine";
+    lines[9] = "needle ten";
+    await fixture.write(path, lines.join("\n"));
+    const hash = await fixture.hash(path);
+    const hits = [10, 9, 10].map((line): Evidence => ({
+      id: `text:${String(line)}`,
+      kind: "text-match",
+      provenance: { provider: "ripgrep", operation: "rg --json", revision: hash },
+      confidence: "verified",
+      freshness: "current",
+      refs: [refTo(workspaceId(), hash, path, line, line)],
+      mode: "literal",
+      line,
+      preview: lines[line - 1] ?? "",
+    }));
+    const textual = fakeTextual(() => evidenceResult(hits, ["match-limit:3"]));
+    const tool = createSearchTool(deps({ textual })) as unknown as Registered;
+    const outcome = await tool.execute(
+      "context-overlap", { query: '"needle"', scope: path, context: 1, offset: 1, limit: 2 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+
+    assert.equal(outcome["isError"], undefined, textOf(outcome));
+    assert.deepEqual(textual.searches, [{ pattern: "needle", mode: "literal", paths: [path], maxMatches: 3 }]);
+    assert.deepEqual(textOf(outcome).split("\n").slice(1), [
+      `${path}-9- needle nine`,
+      `${path}:10: needle ten`,
+      `${path}-11- line 11`,
+      "[search: match-limit:3]",
+    ]);
+
+    const both = await tool.execute(
+      "context-both", { query: '"needle"', scope: path, context: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(both["isError"], undefined, textOf(both));
+    assert.deepEqual(textOf(both).split("\n").slice(1), [
+      `${path}-8- line 8`,
+      `${path}:9: needle nine`,
+      `${path}:10: needle ten`,
+      `${path}-11- line 11`,
+      "[search: match-limit:3]",
+    ]);
+  });
+
+  test("cancellation while the textual provider responds takes precedence over an empty result", async () => {
+    const controller = new AbortController();
+    const textual = fakeTextual(() => {
+      controller.abort();
+      return { status: "no-matches", value: { items: [], completeness: "complete-within-scope", unresolved: [], limits: [] } };
+    });
+    const tool = createSearchTool(deps({ textual })) as unknown as Registered;
+    const result = await tool.execute(
+      "text-cancel", { query: '"needle"', output_mode: "count" },
+      controller.signal, undefined, toolContext(fixture.root),
+    );
+
+    assert.equal(textual.searches.length, 1);
+    assert.equal(result["isError"], true);
+    assert.match(textOf(result), /textual search cancelled/);
+    assert.doesNotMatch(textOf(result), /count: 0|No matches found/);
+  });
+
+  test("offset+limit paginate content/files_with_matches/count; past end is an explicit notice", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const page2 = await tool.execute("g20", { query: '"needle"', scope: "gran-ctx.txt", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(page2["isError"], undefined, textOf(page2));
+    assert.match(textOf(page2), /gran-ctx\.txt:5: needle three/);
+    assert.doesNotMatch(textOf(page2), /needle two/);
+    const past = await tool.execute("g21", { query: '"needle"', scope: "gran-ctx.txt", offset: 99, limit: 5 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=99 is past the end \(2 matches\); no entries at this offset/);
+    assert.doesNotMatch(textOf(past), /no match within scope\/coverage/, "past-end offset is not a false empty");
+    const filesPast = await tool.execute("g22", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "files_with_matches", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(filesPast), /offset=1 is past the end \(1 file\); no entries at this offset/);
+    const countPast = await tool.execute("g23", { query: '"needle"', scope: "gran-ctx.txt", output_mode: "count", offset: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(countPast), /no entries at this offset/);
+  });
+
+  test("path route offset paginates files and past-end is explicit", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const past = await tool.execute("g24", { query: "src/**/*.ts", offset: 9999 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=9999 is past the end \([1-9]\d* files\); no entries at this offset/, textOf(past));
+  });
+
+  test("schema descriptions carry Bash equivalents for the new options; description/guidelines omit the per-variable list", () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
+    const field = (name: string): string => properties[name]?.description ?? "";
+    assert.match(field("regex"), /grep -E/);
+    assert.match(field("ignoreCase"), /grep -i/);
+    assert.match(field("context"), /grep -C\/.*-A\/.*-B/);
+    assert.match(field("output_mode"), /grep -n/);
+    assert.match(field("output_mode"), /grep -rl/);
+    assert.match(field("output_mode"), /grep -c/);
+    assert.match(field("include"), /grep --include/);
+    assert.match(field("exclude"), /grep --exclude/);
+    assert.doesNotMatch(tool.description, /output_mode|files_with_matches|grep -E|grep -rl/);
+    assert.doesNotMatch((tool.promptGuidelines ?? []).join("\n"), /output_mode|files_with_matches|grep -E|grep -rl/);
+  });
+
+  test("verifier: scoped structural fallback paginates bracket-leading filenames and keeps the scope prefix", async () => {
+    await fixture.write("packages/core/[entry].ts", "export const entryNeedle = 'refreshSessionEntry';\n");
+    await fixture.write("packages/core/z.ts", "export const zNeedle = 'refreshSessionZed';\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const base = { query: "refreshSession", scope: "packages/core" };
+    const page1 = await tool.execute("v-fb-1", { ...base, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(page1["isError"], undefined, textOf(page1));
+    const rows1 = textOf(page1).split("\n").filter((l) => !l.startsWith("[search") && /:\d+: /.test(l));
+    assert.equal(rows1.length, 1, `limit:1 returns exactly one fallback row:\n${textOf(page1)}`);
+    assert.match(rows1[0] ?? "", /^packages\/core\//, "scoped fallback row keeps the workspace prefix");
+    // Host traversal order across files is not promised, so cross-page disjointness is not
+    // asserted; a wide page proves both bracket-leading and plain rows survive with prefix.
+    const wide = await tool.execute("v-fb-2", { ...base, limit: 10 }, undefined, undefined, toolContext(fixture.root));
+    const wideRows = textOf(wide).split("\n").filter((l) => !l.startsWith("[search") && /:\d+: /.test(l));
+    assert.equal(wideRows.length, 2, textOf(wide));
+    assert.deepEqual(new Set(wideRows.map((l) => l.split(":")[0])), new Set(["packages/core/[entry].ts", "packages/core/z.ts"]));
+    const past = await tool.execute("v-fb-3", { ...base, offset: 2, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(past), /offset=2 is past the end \(2 matches\); no entries at this offset/, textOf(past));
+    const omitted = await tool.execute("v-fb-4", base, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(omitted), /^\[entry\]\.ts:\d+:/m, "omitted options keep the shipped host baseline byte-identical");
+    assert.match(textOf(omitted), /^z\.ts:\d+:/m);
+  });
+
+  test("verifier: capped structural fallback never claims an exact past-end offset", async () => {
+    await fixture.write("packages/cap/many.txt", Array.from({ length: 105 }, (_, i) => `refreshSession cap line ${String(i + 1)}`).join("\n") + "\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const base = { query: "refreshSession", scope: "packages/cap" };
+    const beyond = await tool.execute("v-cap-1", { ...base, offset: 104, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(beyond["isError"], undefined, textOf(beyond));
+    assert.doesNotMatch(textOf(beyond), /offset=104 is past the end/, "a capped host fallback cannot prove the exact total");
+    assert.match(textOf(beyond), /100 matches limit reached/, "the host cap footer is surfaced");
+    assert.match(textOf(beyond), /unresolved/, textOf(beyond));
+    const first = await tool.execute("v-cap-2", { ...base, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    const matchRows = textOf(first).split("\n").filter((l) => /^packages\/cap\/many\.txt:\d+:/.test(l));
+    assert.equal(matchRows.length, 1, textOf(first));
+    assert.match(textOf(first), /100 matches limit reached/, "cap footer survives a within-window page");
+    const line100 = await tool.execute("v-cap-3", { ...base, offset: 99, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(line100), /packages\/cap\/many\.txt:100: refreshSession cap line 100/);
+  });
+
+  test("T3: scoped fallback prefixes a nested path even when it starts with the scope", async () => {
+    await fixture.write("packages/repeat/match.ts", "unrelated sibling\n");
+    await fixture.write("packages/repeat/packages/repeat/match.ts", "refreshSession nested\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const out = await tool.execute("t3-nested-1", { query: "refreshSession", scope: "packages/repeat", limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.match(textOf(out), /^packages\/repeat\/packages\/repeat\/match\.ts:1: refreshSession nested$/m, textOf(out));
+  });
+
+  test("T3: scoped fallback pages are stable across real host invocations", async () => {
+    await fixture.write("packages/stable/[entry].ts", "export const stableEntry = 'refreshSession';\n");
+    await fixture.write("packages/stable/z.ts", "export const stableZed = 'refreshSession';\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    let call = 0;
+    const page = async (offset: number): Promise<string> => {
+      call += 1;
+      const out = await tool.execute(`t3-stable-${String(call)}`, { query: "refreshSession", scope: "packages/stable", offset, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], undefined, textOf(out));
+      const rows = textOf(out).split("\n").filter((l) => /^packages\/stable\/.+:\d+: /.test(l));
+      assert.equal(rows.length, 1, textOf(out));
+      return rows[0] ?? "";
+    };
+    const firstPage0 = await page(0);
+    const firstPage1 = await page(1);
+    assert.notEqual(firstPage0, firstPage1, "pages 0 and 1 are distinct rows");
+    assert.deepEqual(
+      new Set([firstPage0.split(":")[0], firstPage1.split(":")[0]]),
+      new Set(["packages/stable/[entry].ts", "packages/stable/z.ts"]),
+      "both pages carry workspace-relative paths",
+    );
+    for (let i = 0; i < 24; i += 1) {
+      assert.equal(await page(0), firstPage0, `repeated page(0) call ${String(i + 1)} differs`);
+      assert.equal(await page(1), firstPage1, `repeated page(1) call ${String(i + 1)} differs`);
+    }
+  });
+
+  test("scoped fallback distinguishes match rows from host notices", async () => {
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const cases = [
+      ["packages/notice-row", "[entry].ts", "refreshSession [limit reached]"],
+      ["packages/empty-row", "no matches.ts", "refreshSession fixture"],
+    ] as const;
+    for (const [scope, file, source] of cases) {
+      await fixture.write(`${scope}/${file}`, `${source}\n`);
+      const args = { query: "refreshSession", scope, limit: 1 };
+      const first = await tool.execute(`${scope}-first`, args, undefined, undefined, toolContext(fixture.root));
+      assert.equal(first["isError"], undefined, textOf(first));
+      assert.ok(textOf(first).split("\n").includes(`${scope}/${file}:1: ${source}`), textOf(first));
+      const past = await tool.execute(`${scope}-past`, { ...args, offset: 1 }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(past["isError"], undefined, textOf(past));
+      assert.equal(textOf(past).split("\n").at(-2), "[search: offset=1 is past the end (1 match); no entries at this offset]");
+      assert.match(textOf(past).split("\n").at(-1) ?? "", /^Stop: partial \u2014 fallback/, textOf(past));
+    }
+  });
+
+  test("T3: a scoped fallback row is not an empty notice after prefix restoration", async () => {
+    await fixture.write("no files here/ordinary.ts", "refreshSession scoped prefix\n");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const out = await tool.execute(
+      "t3-scope-empty-note",
+      { query: "refreshSession", scope: "no files here", limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.match(textOf(out), /^no files here\/ordinary\.ts:1: refreshSession scoped prefix$/m);
+    assert.doesNotMatch(textOf(out), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+  });
+
+  test("T3: paginated fallback keeps the empty note only for a genuine host-empty response", async () => {
+    await fixture.write("packages/zero-note/empty.ts", "");
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "codegraph missing" },
+      search: () => evidenceResult([]),
+      relationships: () => evidenceResult([]),
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    const zeroByte = await tool.execute(
+      "t3-zero-note",
+      { query: "refreshSession", scope: "packages/zero-note", limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(zeroByte["isError"], undefined, textOf(zeroByte));
+    assert.match(textOf(zeroByte), /^No matches found$/m, textOf(zeroByte));
+    assert.match(textOf(zeroByte), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+    const past = await tool.execute(
+      "t3-zero-past",
+      { query: "refreshSession", scope: "packages/zero-note", offset: 1, limit: 1 },
+      undefined, undefined, toolContext(fixture.root),
+    );
+    assert.equal(past["isError"], undefined, textOf(past));
+    assert.match(textOf(past), /offset=1 is past the end \(0 matches\); no entries at this offset/, textOf(past));
+    assert.doesNotMatch(textOf(past), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
+  });
+
+  test("sorts fallback pages by the full path of timestamped filenames", async () => {
+    const scope = "exports";
+    const names = ["2026-12-20T10-notes.txt", "2026-12-20T10:30:00Z.txt"];
+    for (const name of names) {
+      await fixture.write(`${scope}/${name}`, "refreshSession export\n");
+    }
+    const structural = fakeStructural({
+      open: { status: "unavailable", detail: "synthetic missing index" },
+    });
+    const tool = createSearchTool(deps({ structural })) as unknown as Registered;
+    for (const [offset, name] of names.entries()) {
+      const result = await tool.execute(
+        `timestamp-page-${offset}`,
+        { query: "refreshSession", scope, limit: 1, offset },
+        undefined, undefined, toolContext(fixture.root),
+      );
+      assert.equal(result["isError"], undefined, textOf(result));
+      assert.deepEqual(
+        textOf(result).split("\n").filter((line) => line.startsWith(`${scope}/`)),
+        [`${scope}/${name}:1: refreshSession export`],
+      );
+    }
+  });
+
+  test("verifier: option-route walker returns workspace-relative scoped paths; omitted route baseline unchanged", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const filtered = await tool.execute("v-walk-1", { query: "*.ts", scope: "packages/core", output_mode: "files_with_matches", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(filtered["isError"], undefined, textOf(filtered));
+    assert.match(textOf(filtered), /^packages\/core\/\[entry\]\.ts$/m, "option route keeps the workspace prefix");
+    assert.doesNotMatch(textOf(filtered), /^\[entry\]\.ts$/m);
+    assert.doesNotMatch(textOf(filtered), /z\.ts/);
+    const counted = await tool.execute("v-walk-2", { query: "*.ts", scope: "packages/core", output_mode: "count", exclude: ["z.ts"] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(counted), /count: 1$/m, textOf(counted));
+    const page2 = await tool.execute("v-walk-3", { query: "*.ts", scope: "packages/core", offset: 1, limit: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(page2), /^packages\/core\/z\.ts$/m, textOf(page2));
+    assert.doesNotMatch(textOf(page2), /^z\.ts$/m);
+    const omitted = await tool.execute("v-walk-4", { query: "*.ts", scope: "packages/core" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(omitted), /^\[entry\]\.ts$/m, "omitted options keep the shipped scoped host baseline");
+    assert.match(textOf(omitted), /^z\.ts$/m);
+  });
+
+  test("structuralUnavailable is role-based: a cie-named answered report is available, an unsupported one is not", () => {
+    // Retrieval reports the structural role under the provider's own name (cie for the
+    // native provider, codegraph by default), so availability keys on role+status, never name.
+    const resultWith = (status: string): ExploreResult =>
+      ({
+        outcome: "found",
+        query: "refreshSession",
+        intent: { shape: "definition", mode: "structural" },
+        groups: [],
+        coverage: {
+          completeness: "complete-within-scope",
+          unresolved: [],
+          limits: [],
+          providers: [{ name: "cie", role: "structural", status }],
+          estimatedTokens: 0,
+          truncated: false,
+          deadlineMs: 1_000,
+        },
+        truncated: false,
+        estimatedTokens: 0,
+      }) as ExploreResult;
+    assert.equal(structuralUnavailable(resultWith("answered")), false);
+    assert.equal(structuralUnavailable(resultWith("no-matches")), false);
+    assert.equal(structuralUnavailable(resultWith("unsupported")), true);
+    assert.equal(structuralUnavailable(resultWith("unavailable")), true);
+    assert.equal(structuralUnavailable(resultWith("failed")), true);
+  });
+});
+
+describe("search with the real CIE provider (providers.structural=cie composition)", () => {
+  async function cieTool(withCodegraphFallback = false): Promise<{ tool: Registered; root: string; cleanup: () => Promise<void> }> {
+    const root = await mkdtemp(join(tmpdir(), "search-cie-e2e-"));
+    const write = async (rel: string, content: string): Promise<void> => {
+      const target = join(root, rel);
+      await mkdir(join(target, ".."), { recursive: true });
+      await writeFile(target, content, "utf8");
+    };
+    await write("package.json", JSON.stringify({ name: "demo", type: "module" }));
+    await write("README.md", "# demo needle-text-here\n");
+    await write("docs/notes.txt", "needle-text-here in notes\n");
+    await write("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true } }));
+    await write("src/stringify.ts", [
+      "export interface StringifyOptions { pretty?: boolean }",
+      "export function stringify(value: unknown, options?: StringifyOptions): string {",
+      "  return JSON.stringify(value);",
+      "}",
+      "export function encodePayload(value: unknown): string {",
+      "  return stringify(value);",
+      "}",
+      "",
+    ].join("\n"));
+    await write("src/barrel.ts", 'export { stringify } from "./stringify.ts";\n');
+    await write("src/consumer.ts", 'import { stringify } from "./barrel.ts";\nexport function useBarrel(): string { return stringify({}); }\n');
+    await write("src/alias.ts", 'import { stringify as stringifyValue } from "./stringify.ts";\nexport function useAlias(): string { return stringifyValue({}); }\n');
+    await write("src/importonly.ts", 'import { stringify } from "./stringify.ts";\nexport const stringifyRef = stringify;\n');
+    await write("src/decoy.ts", "export function decoy(): string { return JSON.stringify({}); }\n");
+    await write("src/hono.ts", "export function createHonoApp() { return { get(path: string) { return path; } }; }\nexport const app = createHonoApp();\n");
+    await write("src/nest.ts", "export class ExecutionContextHost {\n  getHandler(): string { return \"h\"; }\n}\nexport function createHost(): ExecutionContextHost { return new ExecutionContextHost(); }\n");
+    await write("tests/stringify.test.ts", 'import { stringify } from "../src/barrel.ts";\nexport function testStringify(): string { return stringify({}); }\n');
+    await write("src/payload.py", "def build_payload(item: object) -> str:\n    return str(item)\n");
+    await write("src/caller.py", "from payload import build_payload\n\ndef use_payload():\n    return build_payload({})\n");
+    await write("data.json", '{ "jsonOnlyKey": "x", "count": 3 }\n');
+    await write("src/dynamic.ts", 'export async function loadIt(): Promise<unknown> { return import("./decoy.ts"); }\n');
+    const { createCodeIntelligenceProvider } = await import("../../../../lib/providers/code-intelligence.ts");
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    // Optional delegated fallback standing in for the composed CodeGraph provider: it
+    // answers only relationships, with codegraph provenance on its evidence.
+    const fallback = withCodegraphFallback
+      ? Object.assign(
+          fakeStructural({
+            relationships: (query) =>
+              evidenceResult([
+                {
+                  id: "codegraph:callers:src/payload.py:payload_caller",
+                  kind: "relation",
+                  provenance: { provider: "codegraph", operation: "callers --json", revision: "gen-1" },
+                  confidence: "inferred",
+                  freshness: "current",
+                  refs: [
+                    refTo(
+                      sha256(`workspace:${root}`),
+                      sha256("def build_payload(item: object) -> str:\n    return str(item)\n"),
+                      "src/payload.py",
+                      1,
+                      2,
+                      "payload_caller",
+                    ),
+                  ],
+                  relation: "calls",
+                  from: "payload_caller",
+                  to: query.symbol,
+                },
+              ]),
+          }),
+          { providerName: "codegraph" },
+        )
+      : undefined;
+    const structural = createCodeIntelligenceProvider(fallback === undefined ? {} : { fallback });
+    const textual = createRipgrepProvider() as never;
+    const cieDeps: SearchToolDeps = {
+      providers: () => ({ structural, textual }),
+      resolveWorkspace: async (cwd: string) => ({
+        status: "resolved" as const,
+        workspace: { id: sha256(`workspace:${cwd}`), root: cwd },
+      }),
+      allowedTools: () => ["read", "grep", "search"],
+      defaults: () => ({ role: "worker", modelProfile: "universal" }),
+      now: () => 0,
+    };
+    const tool = createSearchTool(cieDeps) as unknown as Registered;
+    return {
+      tool,
+      root,
+      cleanup: async () => { await structural.close(); await rm(root, { recursive: true, force: true }); },
+    };
+  }
+
+  async function run(tool: Registered, root: string, label: string, params: Record<string, unknown>): Promise<string> {
+    const outcome = await tool.execute(`cie-${label}`, params, undefined, undefined, toolContext(root));
+    assert.equal(outcome["isError"], undefined, textOf(outcome).slice(0, 600));
+    return textOf(outcome);
+  }
+
+  test("definition/callers/importers/tests/impact answer complete-within-scope with no Limitations noise", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const definition = await run(tool, root, "def", { query: "stringify" });
+      assert.match(definition, /src\/stringify\.ts/, definition);
+      assert.match(definition, /providers: cie \(structural\) answered/, definition);
+      assert.doesNotMatch(definition, /codegraph \(structural\)/, definition);
+      assert.match(definition, /Coverage: complete-within-scope/, definition);
+      assert.doesNotMatch(definition, /Limitations:/, definition);
+      assert.ok(Buffer.byteLength(definition, "utf8") <= 2000, `definition bytes ${Buffer.byteLength(definition, "utf8")}`);
+
+      const callers = await run(tool, root, "callers", { query: "who calls stringify?" });
+      assert.match(callers, /providers: cie \(structural\) answered/, callers);
+      assert.doesNotMatch(callers, /codegraph/, callers);
+      assert.match(callers, /Caller: src\/alias\.ts/, callers);
+      assert.match(callers, /Caller: src\/consumer\.ts/, callers);
+      assert.doesNotMatch(callers, /Caller: [^\n]*decoy/, callers);
+      assert.match(callers, /Coverage: complete-within-scope/, callers);
+      assert.doesNotMatch(callers, /Limitations:/, callers);
+
+      const importers = await run(tool, root, "importers", { query: "importers of stringify" });
+      assert.match(importers, /src\/importonly\.ts/, importers);
+      assert.match(importers, /Coverage: complete-within-scope/, importers);
+
+      const tests = await run(tool, root, "tests", { query: "which tests cover stringify?" });
+      assert.match(tests, /Test candidate: tests\/stringify\.test\.ts/, tests);
+      assert.match(tests, /Coverage: complete-within-scope/, tests);
+
+      const impact = await run(tool, root, "impact", { query: "what breaks if I change stringify?" });
+      assert.match(impact, /Caller:/, impact);
+      assert.match(impact, /Test candidate:/, impact);
+      assert.match(impact, /Coverage: complete-within-scope/, impact);
+      assert.doesNotMatch(impact, /Limitations:/, impact);
+
+      const combined = await run(tool, root, "combined", { query: "who calls stringify and which tests cover stringify?" });
+      assert.match(combined, /Test candidate:/, combined);
+      assert.match(combined, /Caller:/, combined);
+      assert.match(combined, /Coverage: complete-within-scope/, combined);
+
+      for (const symbol of ["createHonoApp", "ExecutionContextHost"]) {
+        const found = await run(tool, root, symbol, { query: symbol });
+        assert.match(found, new RegExp(symbol), found);
+        assert.match(found, /Coverage: complete-within-scope/, found);
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("flow stays honestly partial (syntactic callees) while showing the dependency edge", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const flow = await run(tool, root, "flow", { query: "how does encodePayload reach stringify?" });
+      assert.match(flow, /encodePayload/, flow);
+      assert.match(flow, /Dependency:/, flow);
+      assert.match(flow, /Coverage: partial/, flow);
+      assert.match(flow, /callees: syntactic/, flow);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("plain text/path queries are not intercepted by CIE; multilang (python) relationships answer natively as cie", async () => {
+    const { tool, root, cleanup } = await cieTool();
+    try {
+      const text = await run(tool, root, "text", { query: '"needle-text-here"' });
+      assert.match(text, /^\[search: mode=text\b/m, text);
+      assert.match(text, /README\.md/, text);
+      assert.doesNotMatch(text, /^Coverage:/m, text);
+
+      const path = await run(tool, root, "path", { query: "src/**/*.ts" });
+      assert.match(path, /^\[search: mode=path\b/m, path);
+      assert.match(path, /src\/stringify\.ts/, path);
+
+      const pyDef = await run(tool, root, "pydef", { query: "build_payload" });
+      assert.match(pyDef, /src\/payload\.py/, pyDef);
+      const pyCallers = await run(tool, root, "pyrel", { query: "who calls build_payload?" });
+      assert.match(pyCallers, /build_payload/, pyCallers);
+      assert.match(pyCallers, /Caller: src\/caller\.py/, pyCallers);
+      assert.match(pyCallers, /providers: cie \(structural\) answered/, pyCallers);
+      assert.doesNotMatch(pyCallers, /structural-relations:unsupported/, pyCallers);
+      assert.doesNotMatch(pyCallers, /codegraph/, pyCallers);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("python relationships never delegate; a JSON property key renders as an honest CIE reference with no false fallback label", async () => {
+    const { tool, root, cleanup } = await cieTool(true);
+    try {
+      const pyCallers = await run(tool, root, "pynative", { query: "who calls build_payload?" });
+      assert.match(pyCallers, /Caller: src\/caller\.py/, pyCallers);
+      assert.doesNotMatch(pyCallers, /cie\+codegraph-fallback/, pyCallers);
+      assert.doesNotMatch(pyCallers, /payload_caller/, pyCallers);
+      // JSON keys have no code relationships in CIE; retrieval does not expand
+      // callers for property definitions, so the honest tool answer is the CIE
+      // reference itself (provider-level delegation is covered in the CIE
+      // provider tests) — never a fabricated caller or fallback claim.
+      const jsonCallers = await run(tool, root, "pyfallback", { query: "who calls jsonOnlyKey?" });
+      assert.match(jsonCallers, /data\.json/, jsonCallers);
+      assert.match(jsonCallers, /providers: cie \(structural\) answered/, jsonCallers);
+      assert.doesNotMatch(jsonCallers, /payload_caller/, jsonCallers);
+      assert.doesNotMatch(jsonCallers, /Caller:/, jsonCallers);
+    } finally {
+      await cleanup();
+    }
   });
 });

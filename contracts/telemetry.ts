@@ -29,7 +29,7 @@ export const TELEMETRY_OPERATIONS = [
   "explore",
   "recall",
   "bash-shaping",
-  "codegraph",
+  "cie",
   "ripgrep",
   "filesystem",
   /** The recorder's own drop marker; never a tool operation. */
@@ -39,7 +39,7 @@ export type TelemetryOperation = (typeof TELEMETRY_OPERATIONS)[number];
 export const TelemetryOperationSchema = Type.Enum(TELEMETRY_OPERATIONS);
 
 /** Backend operations are the provider calls a tool operation makes. */
-export const TELEMETRY_BACKEND_OPERATIONS = ["codegraph", "ripgrep", "filesystem"] as const;
+export const TELEMETRY_BACKEND_OPERATIONS = ["cie", "ripgrep", "filesystem"] as const;
 export type TelemetryBackendOperation = (typeof TELEMETRY_BACKEND_OPERATIONS)[number];
 
 /** Tool operations are what the host asked for; their event is the parent of every child. */
@@ -133,6 +133,29 @@ export const NonCodeCountersSchema = Type.Object(
 export type NonCodeCounters = Static<typeof NonCodeCountersSchema>;
 
 /**
+ * Slice 5 token ledger: additive per-section/provider/tool delivered-token entries on the one
+ * event (telemetry-only; never a cutoff). `estimatedTokens` stays the labeled bytes/4 estimate;
+ * cache fields are present only when a provider reported them, so unreported reads as absent.
+ */
+export const TOKEN_LEDGER_KINDS = ["section", "provider", "tool"] as const;
+export type TokenLedgerKind = (typeof TOKEN_LEDGER_KINDS)[number];
+
+export const TokenLedgerEntrySchema = Type.Object(
+  {
+    kind: Type.Enum(TOKEN_LEDGER_KINDS),
+    name: code,
+    deliveredBytes: int0,
+    estimatedTokens: int0,
+    cacheReadTokens: Type.Optional(int0),
+    cacheWriteTokens: Type.Optional(int0),
+  },
+  strict,
+);
+export type TokenLedgerEntry = Static<typeof TokenLedgerEntrySchema>;
+
+export const TOKEN_LEDGER_MAX_ENTRIES = 8;
+
+/**
  * One local measurement.
  *
  * `nested` is true exactly when `parentCallId` is present, so a call tree can be counted without
@@ -170,6 +193,8 @@ export const TelemetryEventSchema = Type.Object(
     /** Set on the recorder's own marker event: how many events a full queue discarded. */
     dropped: Type.Optional(int0),
     nonCode: Type.Optional(NonCodeCountersSchema),
+    /** Slice 5 additive ledger entries for this event; absent on every pre-existing event. */
+    tokenLedger: Type.Optional(Type.Array(TokenLedgerEntrySchema, { maxItems: TOKEN_LEDGER_MAX_ENTRIES })),
   },
   strict,
 );

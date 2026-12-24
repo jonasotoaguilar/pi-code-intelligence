@@ -2,7 +2,7 @@
 
 **Summary:** ship one native Pi package in TypeScript with a host-independent core, and keep every optimization default benchmark-gated.
 
-Status: accepted design direction; runtime compatibility pending technical validation. Date: 2026-12-07.
+Status: accepted design direction; runtime compatibility pending technical validation. Date: 2026-12-07. Amended in part by ADR-0014 (2026-12-20): TypeScript remains the default; optional measured Rust hot cores are allowed under ADR-0014 gates.
 
 ## Context
 
@@ -16,7 +16,7 @@ The product must optimize the Pi agent interface, evidence retrieval and tool re
 4. Initially integrate CodeGraph through one validated private adapter; use Git, ripgrep and filesystem separately.
 5. Prefer hooks for metadata and safe augmentation; explicitly own native-tool replacements when needed.
 6. Keep all optimization defaults benchmark-gated.
-7. No Rust service, fork of Pi, required external harness, additional model or alternative graph parser at this stage.
+7. No Rust service, fork of Pi, required external harness, additional model or alternative graph parser at this stage. (Amended by ADR-0014: optional measured Rust hot cores are allowed under its benchmark/package/fallback gates; TS remains the default/integration language.)
 
 ## Alternatives
 

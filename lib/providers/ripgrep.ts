@@ -21,6 +21,14 @@ import { createCommandRunner } from "./exec.ts";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 export const DEFAULT_MAX_MATCHES = 200;
 export const DEFAULT_PREVIEW_CHARS = 200;
+/**
+ * Hard ceiling for one search's match list: the `TextSearchQuery` contract maximum
+ * (`contracts/evidence.ts`). An explicit query `maxMatches` is honored up to this bound even
+ * when it exceeds the configured default (a paginated text search asks for `offset + limit`,
+ * which can reach 10_500; the excess is cut here and the `match-limit` footer names the
+ * effective bound, so the truncation is never reported under the requested number).
+ */
+export const MAX_MATCHES_CEILING = 10_000;
 
 const MatchEventSchema = Type.Object({
   type: Type.Literal("match"),
@@ -209,7 +217,14 @@ export function createRipgrepProvider(options: RipgrepOptions = {}): TextSearchP
         });
       }
 
-      const limit = Math.min(maxMatches, query.maxMatches ?? maxMatches);
+      // An explicit query bound wins over the configured default, up to the contract ceiling;
+      // an omitted bound keeps the configured default. The footer below names this effective
+      // limit, so a request clamped at the ceiling is reported at the ceiling.
+      const configured = Math.min(MAX_MATCHES_CEILING, Math.max(1, Math.floor(maxMatches)));
+      const limit =
+        query.maxMatches === undefined
+          ? configured
+          : Math.min(MAX_MATCHES_CEILING, Math.max(1, Math.floor(query.maxMatches)));
       const items: Evidence[] = [];
       for (const match of raw) {
         if (items.length >= limit) {

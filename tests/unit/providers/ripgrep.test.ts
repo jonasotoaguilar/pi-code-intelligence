@@ -224,6 +224,74 @@ test("a cut match list is reported as partial with the limit that cut it", async
   }
 });
 
+test("an explicit maxMatches above the configured default is honored and the limit footer names it", async () => {
+  const tree = makeTempTree();
+  try {
+    const lines = Array.from({ length: 501 }, (_, i) => `needle ${String(i + 1)}`);
+    tree.write("src/many.txt", `${lines.join("\n")}\n`);
+    const events = lines.map((text, i) => rgEvent({ path: "src/many.txt", line: i + 1, text }));
+    const provider = createRipgrepProvider({
+      runner: scriptedRunner(() => commandResult({ stdout: stream(events) })),
+      maxMatches: 200,
+    });
+    const outcome = await provider.search(contextFor(tree.root), {
+      pattern: "needle",
+      mode: "literal",
+      maxMatches: 500,
+    });
+
+    assert.ok(outcome.status === "partial", outcome.status);
+    assert.equal(outcome.value.items.length, 500, "explicit 500 beats the configured default 200");
+    assert.equal(outcome.value.completeness, "partial");
+    assert.ok(outcome.limits.some((limit) => limit === "match-limit:500"), outcome.limits.join("; "));
+    assert.ok(!outcome.limits.some((limit) => limit === "match-limit:200"), "no stale default in the footer");
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("a page request above the contract ceiling reports the effective match limit", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/handlers.ts", HANDLERS);
+    const match = rgEvent();
+    // Replay one verified line to exercise the bound without a large source fixture.
+    const provider = createRipgrepProvider({
+      runner: scriptedRunner(() => commandResult({ stdout: stream(Array<string>(10_001).fill(match)) })),
+    });
+    const outcome = await provider.search(contextFor(tree.root), {
+      pattern: "user.created",
+      mode: "literal",
+      maxMatches: 10_500,
+    });
+
+    assert.ok(outcome.status === "partial", outcome.status);
+    assert.equal(outcome.value.items.length, 10_000);
+    assert.equal(outcome.value.completeness, "partial");
+    assert.deepEqual(outcome.limits, ["match-limit:10000"]);
+    assert.deepEqual(outcome.value.limits, outcome.limits);
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("the configured default still bounds a query that omits maxMatches", async () => {
+  const tree = makeTempTree();
+  try {
+    tree.write("src/handlers.ts", HANDLERS);
+    const provider = createRipgrepProvider({
+      runner: scriptedRunner(() => commandResult({ stdout: stream([rgEvent(), rgEvent({ line: 2 })]) })),
+      maxMatches: 1,
+    });
+    const outcome = await provider.search(contextFor(tree.root), { pattern: "user.created", mode: "literal" });
+    assert.ok(outcome.status === "partial");
+    assert.equal(outcome.value.items.length, 1);
+    assert.ok(outcome.limits.some((limit) => limit.startsWith("match-limit:1")));
+  } finally {
+    tree.cleanup();
+  }
+});
+
 test("truncated output keeps the complete events and says the stream was cut", async () => {
   const tree = makeTempTree();
   try {

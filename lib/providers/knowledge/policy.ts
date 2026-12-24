@@ -22,7 +22,6 @@ const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
   ".git",
   ".hg",
   ".svn",
-  ".codegraph",
   ".pnpm-store",
   ".yarn",
   "node_modules",
@@ -68,7 +67,8 @@ const IGNORED_FILE_NAMES: ReadonlySet<string> = new Set([
 const IGNORED_FILE_SUFFIXES: readonly string[] = [".min.js", ".min.css", ".map", ".snap"];
 
 export function isIgnoredDirectory(name: string): boolean {
-  return IGNORED_DIRECTORIES.has(name);
+  // Hidden directories hold tool state, indexes and caches: skip them all.
+  return name.startsWith(".") || IGNORED_DIRECTORIES.has(name);
 }
 
 /** Files the ignore policy (not the scope guard) keeps out of automatic discovery. */

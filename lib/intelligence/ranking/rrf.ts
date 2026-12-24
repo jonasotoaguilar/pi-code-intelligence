@@ -1,7 +1,7 @@
 /**
  * Reciprocal rank fusion.
  *
- * Providers return rankings whose raw scores are not comparable (a CodeGraph match score is not a
+ * Providers return rankings whose raw scores are not comparable (a structural match score is not a
  * ripgrep match order), so only positions are fused: `1 / (k + rank)` with a tunable constant.
  * The result is a deterministic total order with no confidence percentages.
  */

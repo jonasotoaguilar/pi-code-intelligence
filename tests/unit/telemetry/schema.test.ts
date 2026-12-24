@@ -44,6 +44,10 @@ describe("telemetry event schema", () => {
     assert.equal(Value.Check(TelemetryEventSchema, value), true, JSON.stringify(value));
   });
 
+  test("a cie backend operation is defined and validates", () => {
+    assert.equal(Value.Check(TelemetryEventSchema, event({ operation: "cie", nested: true, parentCallId: "call-0" })), true);
+  });
+
   test("a version or operation nobody defined is rejected", () => {
     assert.equal(Value.Check(TelemetryEventSchema, event({ schemaVersion: 2 as never })), false);
     assert.equal(Value.Check(TelemetryEventSchema, event({ operation: "search" as never })), false);

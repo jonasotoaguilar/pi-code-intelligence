@@ -63,7 +63,7 @@ describe("explore telemetry", () => {
     const children = sink.events.filter((event) => event.parentCallId === "call-1");
     assert.equal(children.length >= 2, true, JSON.stringify(sink.events));
     assert.equal(
-      children.some((event) => event.operation === "codegraph"),
+      children.some((event) => event.operation === "cie"),
       true,
       "the structural provider calls are counted",
     );
