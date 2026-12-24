@@ -16,7 +16,7 @@ sources:
   - lib/intelligence/retrieval/fielded-lexical.ts
   - lib/intelligence/activity/service.ts
   - lib/pi/tools/activity.ts
-verified: c596bb3
+verified: 727549a
 status: current
 ---
 
@@ -196,7 +196,7 @@ Registration happens at `session_start` only while the gate is on; a reload-off 
 
 ## Fielded lexical / comment retrieval (implemented prototype behind `features.fieldedLexical`)
 
-For an explanatory query with the gate on, the CIE provider consults the in-memory fielded index (name/signature/path/docs/comments/code) built from comment facts plus current snapshot fields, and returns inferred lexical outcomes (same candidates exposed by the `searchLexical` seam) labelled by field/tier; comment/documentation hits never satisfy structural coverage. Gate-off (or a code-shaped query) the provider never builds/consults the index and the shipped routes answer byte-identically (`lib/intelligence/retrieval/fielded-lexical.ts`, `lib/code-intelligence/comment-index.ts`, provider `searchLexical` in `lib/providers/code-intelligence.ts`).
+For an explanatory query with the gate on, the CIE provider consults the in-memory fielded index (name/signature/path/docs/comments/code) built from comment facts plus current snapshot fields, and returns inferred lexical outcomes (same candidates exposed by the `searchLexical` seam) labelled by field/tier; comment/documentation hits never satisfy structural coverage. Building that index first resolves comment facts per file: gate-on with an index manager present, `ensureLexical` looks up persisted facts in `blob_facts` (content hash + parser `cie-comments`/`v1` + kind `comments:<language>:<lexer|textual-partial>`), validates them against language, byte/UTF-16 length and declarations key and rebinds them to the current path — a validated hit is reused without re-extraction across sessions/worktrees; a corrupt/wrong-tier payload is named `comment-fact-unusable:<path>`, fresh extractions are stored back (an oversize/unpersistable store is named `comment-fact-not-cached:<path>:<reason>`), and either way extraction proceeds honestly in-memory. The fielded index itself is never persisted (no schema bump, no FTS5/full-text table, no embeddings/models). Gate-off (or a code-shaped query) the provider never builds/consults the index, performs no comment-fact lookup or write, and the shipped routes answer byte-identically (`lib/intelligence/retrieval/fielded-lexical.ts`, `lib/code-intelligence/comment-index.ts`, `lib/code-intelligence/indexer.ts` `getStoredCommentFacts`/`storeCommentFacts`, provider `ensureLexical`/`lexicalEvidence`/`searchLexical` in `lib/providers/code-intelligence.ts`).
 
 ## Project docs / Rules Resolver / change context prompt delivery (`features.projectContext`)
 

@@ -15,7 +15,7 @@ sources:
   - lib/intelligence/activity/service.ts
   - lib/pi/tools/activity.ts
   - lib/pi/index.ts
-verified: c596bb3
+verified: 727549a
 status: current
 ---
 
@@ -138,7 +138,9 @@ stateDiagram-v2
     refused --> [*]
 ```
 
-Gate-off there is no fielded index build/consult and no activity registration; a reload that turns `features.repositoryActivity` off leaves registered activity tools answering `unavailable`. Activity outcomes (`unknown/unavailable/invalid/denied/cutoff-violation/not-found`) and low-history degradation are named states, never upgraded.
+Gate-off there is no fielded index build/consult, no comment-fact lookup or write, and no activity registration; a reload that turns `features.repositoryActivity` off leaves registered activity tools answering `unavailable`. Activity outcomes (`unknown/unavailable/invalid/denied/cutoff-violation/not-found`) and low-history degradation are named states, never upgraded.
+
+Comment-fact persistence sub-state (gate on, index manager present): a stored payload keyed by content hash + parser `cie-comments`/`v1` + kind `comments:<language>:<lexer|textual-partial>` is `reused` only after validation against current language, byte/UTF-16 length and declarations key, rebound to the current path — changed bytes hash to a different key, and a parser-version, wrong-language/tier, or declarations/length mismatch makes the payload unusable. Unusable payloads are named `comment-fact-unusable:<path>` and oversize/unpersistable fresh extractions `comment-fact-not-cached:<path>:<reason>`; both fall back to honest re-extraction (in-memory facts still serve the build), never to fabricated or stale-trusted facts. The fielded index built over the resulting facts remains in-memory session state.
 
 ## Delivered-block reuse / full-read state
 
