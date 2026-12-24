@@ -27,10 +27,12 @@ Branch `feat/context-engine-audit-fixes` from `27da50b` (main after PR #110). Au
 
 ## Tasks
 
-- T1 — S2: P0/P1 security+correctness fixes (project trust framing, activity committer cutoff, session_tree visibility/scope, invalid cutoff fail-closed) with regression tests. Risk item 2/3.
-- T2 — S2: P2 correctness/optimization fixes (delivered cap, unified completeness, watcher freshness, provider LRU, typed gate seam, config tighten derivation, byte caps, exec process-group, codegraph buffer/env). Risk item 2/3.
-- T3 — S1/S2: docs/glossary/ADRs/audit findings record; full gates + independent verification; commit/PR/merge.
+- T1 — S2: P0/P1 security+correctness fixes (project trust framing, activity committer cutoff, session_tree visibility/scope, invalid cutoff fail-closed) with regression tests. Risk item 2/3. **Done — `5dad8e3`.**
+- T2a — S2: delivered cache FIFO bound, shared complete predicate in render Stop/footer, UTF-8 byte-safe prompt caps. **Done — `8b5f74b`.**
+- T2b — S2: remaining P2 (provider LRU, dead-watcher freshness, typed gate seam, config tighten derivation, exec process-group, codegraph env/buffer). Pending.
+- T3 — S1/S2: docs/glossary/ADRs/audit findings record; full gates + independent verification; commit/PR/merge. Pending.
 
 ## Log
 
 - L1 — 2026-12-24: Four parallel audits (legibility/maintainability, correctness/tests, scalability/optimization, security/trust) produced findings summarized above; user asked to establish a correction/improvement plan and start implementing.
+- L2 — 2026-12-24: T1 implemented and committed `5dad8e3`: project rules/docs inject nothing authoritative in untrusted workspaces (`projectTrusted` required; regression test); activity search/get cutoff uses committer timestamp and invalid cutoff fails closed; `session_tree` clears pending visibility evidence and validates no stale `present`; targeted suites service/visibility/index pass 141/141 + typecheck. T2a committed `8b5f74b`: DeliveredFunctions bounded (512 files/512 blocks FIFO) with test; render Stop/footer share `isCompleteResult`; prompt volatile/project caps use UTF-8 byte-safe truncation; focused 79/79 + typecheck. Remaining T2b and T3 pending.
