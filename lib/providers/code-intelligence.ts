@@ -115,6 +115,19 @@ import {
 } from "../code-intelligence/syntax-multilang.ts";
 import type { CieIndexManager, CieWorkspaceHandle } from "../code-intelligence/indexer.ts";
 import { MULTILANG_RESOLVER_LIMITS } from "../code-intelligence/resolver-multilang.ts";
+import {
+  CommentFactCache,
+  commentLanguageForPath,
+  type CommentDeclarationInput,
+  type CommentFact,
+} from "../code-intelligence/comment-index.ts";
+import {
+  classifyLexicalQuery,
+  createFieldedLexicalIndex,
+  type FieldedLexicalIndex,
+  type LexicalDocumentInput,
+  type LexicalField,
+} from "../intelligence/retrieval/fielded-lexical.ts";
 
 /** Report label of the native CIE provider, in evidence provenance and coverage. */
 export const CODE_INTELLIGENCE_PROVIDER_NAME = "cie";
@@ -167,6 +180,33 @@ export interface CodeIntelligenceProviderOptions {
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
   readonly includeHidden?: boolean;
+  /**
+   * ADR-0018 in-memory fielded lexical prototype gate (default off): builds
+   * a per-entry fielded BM25-like index over declarations + comment/doc
+   * facts and lets explanatory/prose/tag queries reach inferred lexical
+   * candidates. Off (or unset): provider output is byte-identical to the
+   * pre-prototype behavior. No SQLite schema change, no new store. The
+   * parent wires `features.fieldedLexical` config to this option.
+   */
+  readonly fieldedLexical?: boolean;
+  /** Optional per-field weight overrides for the fielded lexical index (ablation seam). */
+  readonly fieldedLexicalWeights?: Partial<Record<LexicalField, number>>;
+  /** Optional bounds for the in-memory fielded lexical index. */
+  readonly fieldedLexicalLimits?: { readonly maxDocuments?: number; readonly maxTermsPerDocument?: number; readonly maxTotalTerms?: number };
+}
+
+/** Query for the provider's `searchLexical` seam (parent-wired, not part of `StructuralProvider`). */
+export interface SearchLexicalQuery {
+  readonly term?: string;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly weights?: Partial<Record<LexicalField, number>>;
+  readonly fields?: readonly LexicalField[];
+}
+
+/** CIE provider plus the ADR-0018 lexical seam the retrieval layer may call when gated on. */
+export interface CodeIntelligenceProvider extends StructuralProvider {
+  searchLexical(ctx: RequestContext, query: SearchLexicalQuery): Promise<EvidenceOutcome>;
 }
 
 const SUPPORTED_LANGUAGES: readonly string[] = ["javascript", "typescript"];
@@ -187,6 +227,17 @@ interface CachedWorkspace {
   readonly diskHeadToken?: string;
   /** Store manifest revision this entry was built from (manager-backed builds only); a moved store revision forces a rebuild. */
   readonly managerRevision?: number;
+  /** Lazily built ADR-0018 in-memory fielded lexical index for this entry (gate-on only). */
+  lexical?: CachedLexical;
+}
+
+type LexicalOrigin =
+  | { readonly type: "declaration"; readonly file: string; readonly range: CieRange; readonly name: string; readonly kind: string; readonly signature: string }
+  | { readonly type: "comment"; readonly file: string; readonly range: CieRange; readonly text: string };
+
+interface CachedLexical {
+  readonly index: FieldedLexicalIndex;
+  readonly originsById: ReadonlyMap<string, LexicalOrigin>;
 }
 
 interface SearchCandidate {
@@ -331,7 +382,7 @@ function terminalSummary(outcome: Outcome<unknown>): string {
   }
 }
 
-export function createCodeIntelligenceProvider(options: CodeIntelligenceProviderOptions = {}): StructuralProvider {
+export function createCodeIntelligenceProvider(options: CodeIntelligenceProviderOptions = {}): CodeIntelligenceProvider {
   const fallback = options.fallback;
   const loadSnapshot: SnapshotLoader = options.snapshotLoader ?? loadWorkspaceSnapshot;
   const indexManager = options.indexManager;
@@ -343,6 +394,8 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   // a loaded snapshot actually contained. `open`/`status` always report the
   // exact per-snapshot observed languages, never this union.
   const observedLanguages = new Set<string>(SUPPORTED_LANGUAGES);
+  const commentCache = new CommentFactCache();
+  const fieldedLexicalEnabled = options.fieldedLexical === true;
 
   /** Stable worktree/scope identity (manager-handle key): one handle per checkout+scope. */
   function workspaceKey(ctx: RequestContext): string {
@@ -1116,6 +1169,172 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     return `multilang-relationships-unsupported: "${symbol}" is declared in ${multi.file} (${multi.grammar} ${multi.kind}); CIE has no code-relationship resolution for this grammar in this slice`;
   }
 
+  /**
+   * Builds (once per cached entry) the ADR-0018 in-memory fielded index:
+   * one document per declaration (name/signature/path/docs/comments/code)
+   * plus one document per comment fact, so comment hits surface at the
+   * comment's own range and never masquerade as the declaration. Comment
+   * extraction is cached by (contentHash, declarations) in `commentCache`.
+   * Only called when the gate is on; never persists anything.
+   */
+  function ensureLexical(entry: CachedWorkspace): CachedLexical {
+    if (entry.lexical !== undefined) return entry.lexical;
+    const documents: LexicalDocumentInput[] = [];
+    const originsById = new Map<string, LexicalOrigin>();
+    const addDoc = (doc: LexicalDocumentInput, origin: LexicalOrigin): void => {
+      if (originsById.has(doc.id)) return;
+      originsById.set(doc.id, origin);
+      documents.push(doc);
+    };
+    const commentFactsFor = (file: string, content: string, decls: readonly CommentDeclarationInput[]): readonly CommentFact[] => {
+      if (commentLanguageForPath(file) === null) return [];
+      const contentHash = entry.hashByPath.get(file) ?? `${file}:${content.length}`;
+      const result = commentCache.getOrExtract({ path: file, content, contentHash, declarations: decls });
+      return result.facts;
+    };
+    for (const snapshotEntry of entry.snapshot.entries) {
+      const file = snapshotEntry.path;
+      const isMultilang = entry.multilangFacts.has(file);
+      const jsFacts = isMultilang ? undefined : entry.ws.factsByPath.get(file);
+      const mlFacts = entry.multilangFacts.get(file);
+      const declInputs: CommentDeclarationInput[] = [];
+      interface DeclDoc { readonly name: string; readonly kind: string; readonly signature: string; readonly text: string; readonly range: CieRange }
+      const declDocs: DeclDoc[] = [];
+      if (jsFacts !== undefined) {
+        for (const d of jsFacts.declarations) {
+          if (d.name === null) continue;
+          declInputs.push({ name: d.name, kind: d.kind, range: d.range, signature: d.signature });
+          declDocs.push({ name: d.name, kind: d.kind, signature: d.signature, text: d.text, range: d.range });
+        }
+      }
+      if (mlFacts !== undefined) {
+        for (const d of mlFacts.declarations) {
+          if (d.name === null) continue;
+          declInputs.push({ name: d.name, kind: d.kind, range: d.range, signature: d.signature });
+          declDocs.push({ name: d.name, kind: d.kind, signature: d.signature, text: d.text, range: d.range });
+        }
+      }
+      const comments = commentFactsFor(file, snapshotEntry.content, declInputs);
+      for (const declDoc of declDocs) {
+        const associated = comments.filter(
+          (f) => f.associatedSymbol === declDoc.name && f.associatedRange !== null &&
+            f.associatedRange.startUtf16 === declDoc.range.startUtf16 && f.associatedRange.endUtf16 === declDoc.range.endUtf16,
+        );
+        const docsText = associated.filter((f) => f.kind === "documentation").map((f) => f.text).join("\n");
+        const commentsText = associated.filter((f) => f.kind !== "documentation")
+          .map((f) => [f.text, ...f.tags.map((t) => t.value !== undefined ? `${t.label} ${t.value}` : t.label)].join("\n"))
+          .join("\n");
+        const id = `decl:${file}:${declDoc.range.startUtf16}:${declDoc.name}`;
+        addDoc(
+          {
+            id, path: file, name: declDoc.name, kind: declDoc.kind, signature: declDoc.signature,
+            docs: docsText, comments: commentsText, code: declDoc.text.slice(0, 4000),
+            range: { startLine: declDoc.range.startLine, endLine: declDoc.range.endLine, startUtf16: declDoc.range.startUtf16 },
+          },
+          { type: "declaration", file, range: declDoc.range, name: declDoc.name, kind: declDoc.kind, signature: declDoc.signature },
+        );
+      }
+      if (mlFacts !== undefined) {
+        for (const keyFact of mlFacts.topLevelKeys) {
+          const id = `key:${file}:${keyFact.range.startUtf16}:${keyFact.name}`;
+          addDoc(
+            { id, path: file, name: keyFact.name, kind: "property", signature: firstLine(keyFact.text), code: keyFact.text.slice(0, 4000) },
+            { type: "declaration", file, range: keyFact.range, name: keyFact.name, kind: "property", signature: firstLine(keyFact.text) },
+          );
+        }
+      }
+      for (const fact of comments) {
+        const id = `comment:${file}:${fact.range.startUtf16}`;
+        const tagText = fact.tags.map((t) => t.value !== undefined ? `${t.label} ${t.value}` : t.label).join("\n");
+        addDoc(
+          {
+            id, path: file, name: fact.associatedSymbol ?? "", kind: fact.kind,
+            docs: fact.kind === "documentation" ? fact.text : "",
+            comments: `${fact.text}\n${tagText}`, code: fact.text,
+            tier: fact.tier,
+            range: { startLine: fact.range.startLine, endLine: fact.range.endLine, startUtf16: fact.range.startUtf16 },
+          },
+          { type: "comment", file, range: fact.range, text: fact.text },
+        );
+      }
+    }
+    const index = createFieldedLexicalIndex(documents, {
+      ...(options.fieldedLexicalLimits?.maxDocuments !== undefined ? { maxDocuments: options.fieldedLexicalLimits.maxDocuments } : {}),
+      ...(options.fieldedLexicalLimits?.maxTermsPerDocument !== undefined ? { maxTermsPerDocument: options.fieldedLexicalLimits.maxTermsPerDocument } : {}),
+      ...(options.fieldedLexicalLimits?.maxTotalTerms !== undefined ? { maxTotalTerms: options.fieldedLexicalLimits.maxTotalTerms } : {}),
+      ...(options.fieldedLexicalWeights !== undefined ? { weights: options.fieldedLexicalWeights } : {}),
+    });
+    const cached: CachedLexical = { index, originsById };
+    entry.lexical = cached;
+    return cached;
+  }
+
+  /** Verified-ref lexical candidates; always `inferred`, partial by construction. */
+  async function lexicalEvidence(
+    ctx: RequestContext,
+    entry: CachedWorkspace,
+    term: string,
+    searchOptions?: SearchLexicalQuery,
+  ): Promise<{ readonly items: Evidence[]; readonly gaps: string[]; readonly stale: StaleLocation[] }> {
+    const cached = ensureLexical(entry);
+    const limit = Math.min(searchOptions?.limit ?? 20, 200);
+    const hits = cached.index.search(term, {
+      limit: Math.max(limit * 3, limit),
+      ...(searchOptions?.weights !== undefined ? { weights: searchOptions.weights } : {}),
+      ...(searchOptions?.fields !== undefined ? { fields: searchOptions.fields } : {}),
+    });
+    const items: Evidence[] = [];
+    const gaps: string[] = [];
+    const stale: StaleLocation[] = [];
+    const seen = new Set<string>();
+    for (const hit of hits) {
+      if (items.length >= limit) break;
+      const origin = cached.originsById.get(hit.id);
+      if (origin === undefined) continue;
+      const key = `${origin.type}:${origin.file}:${origin.range.startLine}:${origin.type === "declaration" ? origin.name : origin.range.startUtf16}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const verified = await verify(ctx, entry, origin.file, origin.range, origin.type === "declaration" ? origin.name : undefined);
+      if (verified.stale !== undefined) { stale.push(verified.stale); gaps.push(verified.gap as string); continue; }
+      if (verified.ref === undefined) {
+        if (verified.gap !== undefined) gaps.push(verified.gap);
+        continue;
+      }
+      if (verified.gap !== undefined) gaps.push(verified.gap);
+      const operation = `search:fielded-lexical:${hit.matchedFields.join("+")}`;
+      if (origin.type === "declaration") {
+        items.push({
+          id: `code-intelligence:fielded-lexical:${verified.ref.relativePath}:${verified.ref.startLine}:${origin.name}`,
+          kind: "symbol",
+          provenance: provenance(operation, entry.snapshot.revision),
+          confidence: "inferred",
+          freshness: "current",
+          refs: [verified.ref],
+          name: origin.name,
+          symbolKind: origin.kind,
+          signature: origin.signature,
+        });
+      } else {
+        items.push({
+          id: `code-intelligence:fielded-lexical-comment:${verified.ref.relativePath}:${verified.ref.startLine}:${origin.range.startUtf16}`,
+          kind: "text-match",
+          provenance: { ...provenance(operation, entry.snapshot.revision), extraction: `comment/${hit.tier ?? "lexer"}` },
+          confidence: "inferred",
+          freshness: "current",
+          refs: [verified.ref],
+          mode: "literal",
+          line: verified.ref.startLine,
+          preview: firstLine(origin.text),
+        });
+      }
+    }
+    if (items.length > 0) {
+      gaps.push("fielded-lexical: inferred textual candidates only; comment/documentation facts never satisfy structural coverage");
+    }
+    gaps.push(...cached.index.limits);
+    return { items, gaps, stale };
+  }
+
   async function runSearch(ctx: RequestContext, query: SymbolQuery): Promise<EvidenceOutcome> {
     const pre = precheck(ctx);
     if (pre !== null && pre.kind !== "ready") return ensureToEvidenceOutcome(pre) as unknown as EvidenceOutcome;
@@ -1335,6 +1554,25 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     }
     if (truncatedAtLimit) {
       gaps.push(`limit: search results truncated at limit ${String(limit)} of ${String(kindEligible.length)} candidates`);
+    }
+
+    // ADR-0018: explanatory/prose/tag queries additionally consult the
+    // in-memory fielded lexical index (gate-on only). Code-shaped queries
+    // never reach this branch, so they stay byte-identical with the gate
+    // off. Lexical items are inferred candidates appended after the
+    // structural ones and deduped against them.
+    if (fieldedLexicalEnabled && classifyLexicalQuery(query.term) === "explanatory") {
+      const existing = new Set(items.map((i) => `${i.kind}:${i.refs[0]?.relativePath}:${i.refs[0]?.startLine}:${i.kind === "symbol" ? i.name : ""}`));
+      const lex = await lexicalEvidence(ctx, entry, query.term, ...(query.kind !== undefined ? [{ limit: limit }] : []));
+      const lexItems = query.kind === undefined ? lex.items : lex.items.filter((i) => i.kind === "symbol" && i.symbolKind === query.kind);
+      for (const item of lexItems) {
+        const key = `${item.kind}:${item.refs[0]?.relativePath}:${item.refs[0]?.startLine}:${item.kind === "symbol" ? item.name : ""}`;
+        if (existing.has(key)) continue;
+        existing.add(key);
+        items.push(item);
+      }
+      gaps.push(...(lexItems.length > 0 ? lex.gaps : lex.gaps.filter((g) => !g.startsWith("fielded-lexical: inferred"))));
+      stale.push(...lex.stale);
     }
 
     const completeness =
@@ -1846,6 +2084,37 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
       return fallbackEvidence(outcome, () => fallback.search(ctx, query));
     },
 
+    /**
+     * ADR-0018 lexical seam for the retrieval layer (parent wires the
+     * `features.fieldedLexical` gate to the provider option): explanatory
+     * candidates over the in-memory fielded index, byte-verified refs,
+     * always `inferred`/partial. Gate off → typed `unsupported`.
+     */
+    async searchLexical(ctx: RequestContext, query: SearchLexicalQuery): Promise<EvidenceOutcome> {
+      if (!fieldedLexicalEnabled) {
+        return {
+          status: "unsupported",
+          capability: "fieldedLexical",
+          detail: "fielded lexical index is disabled (fieldedLexical gate off); enable the provider option to consult docs/comments fields",
+        };
+      }
+      const term = (query.term ?? query.query ?? "").trim();
+      return guardedEvidence(async () => {
+        const ensured = await ensure(ctx);
+        const blocked = ensureToEvidenceOutcome(ensured);
+        if (blocked !== null) return blocked;
+        if (ensured.kind !== "ready") return { status: "backend-failure", reason: "internal", detail: "code-intelligence workspace unavailable" } as EvidenceOutcome;
+        if (term === "") {
+          return toEvidenceOutcome({ items: [], gaps: ["fielded-lexical: empty term"], unresolved: [], stale: [], forcePartial: true });
+        }
+        const lex = await lexicalEvidence(ctx, ensured.entry, term, query);
+        const gaps = lex.items.length === 0 && lex.gaps.length === 0
+          ? ["fielded-lexical: no candidates"]
+          : lex.gaps;
+        return toEvidenceOutcome({ items: lex.items, gaps, unresolved: [], stale: lex.stale, forcePartial: lex.items.length > 0 });
+      });
+    },
+
     async inspect(ctx: RequestContext, ref: SourceRef): Promise<EvidenceOutcome> {
       const outcome = await guardedEvidence(() => runInspect(ctx, ref));
       if (fallback === undefined) return outcome;
@@ -1962,6 +2231,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
 
     async close(): Promise<void> {
       cache.clear();
+      commentCache.clear();
       managerHandles.clear();
       observedLanguages.clear();
       for (const language of SUPPORTED_LANGUAGES) observedLanguages.add(language);

@@ -1,0 +1,601 @@
+/**
+ * ADR-0018 T3 comment/documentation extraction (in-memory prototype):
+ * tier-honest lexical extraction of comment and documentation facts.
+ *
+ * This is a bounded lexical scanner, NOT an AST pass: it knows each
+ * supported language's comment syntax (line/block markers, JSDoc-style
+ * `/** *\/` blocks, Rustdoc `///`/`//!`, Python docstrings, Ruby `=begin`,
+ * Lua long comments, Pascal brace/star blocks, Erlang `%`, XML/properties
+ * textual forms, …) and skips string literals for the common string
+ * families so comment markers inside strings are never facts. Associations
+ * are derived only from supplied declaration ranges (leading comment →
+ * following declaration with no blank-line gap, inline comment → enclosing
+ * declaration range, Python docstring → enclosing def / file).
+ *
+ * Honesty contract:
+ * - Tier is `lexer-associated` when an association above was derived from
+ *   supplied declaration ranges, `lexer-unattached` when none applies, and
+ *   `textual-partial` for textual languages (xml/properties/yaml/liquid/
+ *   twig) which NEVER fabricate symbol associations.
+ * - Comment facts carry `satisfiesStructuralCoverage: false` on every fact:
+ *   they never satisfy structural code/coverage claims, regardless of tier.
+ * - Extraction never throws: caps apply (fact count, text length, source
+ *   size), unterminated blocks become truncated facts plus a limit, and
+ *   unsupported languages yield no facts.
+ *
+ * No filesystem, no dependencies, no persistence (ADR-0018 in-memory first).
+ */
+
+import type { SyntaxRange } from "./syntax.ts";
+import { syntaxGrammarForPath } from "./syntax.ts";
+import { multilangGrammarForPath } from "./syntax-multilang.ts";
+
+export const COMMENT_MAX_FACTS = 2_000;
+export const COMMENT_MAX_TEXT_CHARS = 4_096;
+export const COMMENT_MAX_SOURCE_CHARS = 1024 * 1024;
+export const COMMENT_CACHE_MAX_ENTRIES = 512;
+
+export type CommentFactKind = "documentation" | "comment" | "file-header" | "text-unit";
+export type CommentTier = "lexer-associated" | "lexer-unattached" | "textual-partial";
+export type CommentAssociation = "declaration" | "enclosing-declaration" | "file" | "unattached" | "text-unit";
+
+export interface CommentTag {
+  readonly label: string;
+  /** Tag payload: issue reference text, TODO remainder (≤120 chars), or doc-tag name. */
+  readonly value?: string;
+}
+
+export interface CommentDeclarationInput {
+  readonly name: string | null;
+  readonly kind?: string;
+  readonly range: SyntaxRange;
+  readonly signature?: string;
+}
+
+export interface CommentFact {
+  readonly path: string;
+  readonly language: string;
+  readonly kind: CommentFactKind;
+  /** Scanner style: `line`, `block`, `jsdoc`, `rustdoc`, `docstring`, … */
+  readonly style: string;
+  /** Comment text with markers (and JSDoc leading `*`) stripped; never the raw delimiters. */
+  readonly text: string;
+  readonly range: SyntaxRange;
+  readonly tier: CommentTier;
+  readonly association: CommentAssociation;
+  readonly associatedSymbol: string | null;
+  readonly associatedKind: string | null;
+  readonly associatedRange: SyntaxRange | null;
+  readonly tags: readonly CommentTag[];
+  readonly truncated: boolean;
+  /** Always false: comment facts never satisfy structural coverage (ADR-0018). */
+  readonly satisfiesStructuralCoverage: false;
+  readonly provenance: "comment-lexical";
+}
+
+export interface ExtractCommentFactsInput {
+  readonly path: string;
+  readonly content: string;
+  /** Caller-supplied grammar/language override; defaults to path-derived. */
+  readonly language?: string | null;
+  readonly declarations?: readonly CommentDeclarationInput[];
+  readonly maxFacts?: number;
+  readonly maxTextChars?: number;
+}
+
+export interface ExtractCommentFactsResult {
+  readonly facts: readonly CommentFact[];
+  readonly limits: readonly string[];
+  readonly truncated: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Per-language conventions
+// ---------------------------------------------------------------------------
+
+type StringFamily = "c" | "python" | "ruby" | "lua" | "bash" | "pascal" | "quote";
+
+interface Convention {
+  readonly id: string;
+  readonly line: readonly string[];
+  /** Line markers that mark documentation (///, //!, ---). */
+  readonly docLine: readonly string[];
+  readonly block: readonly (readonly [string, string])[];
+  readonly nestedBlock?: boolean;
+  readonly strings: StringFamily;
+  readonly pythonDocstring?: boolean;
+  readonly rubyBlock?: boolean;
+  readonly textual?: boolean;
+}
+
+const C_LIKE: Convention = {
+  id: "c-like",
+  line: ["//"], docLine: ["///", "//!", "//!!"],
+  block: [["/*", "*/"]], strings: "c",
+};
+const HASH: Convention = { id: "hash", line: ["#"], docLine: [], block: [], strings: "quote" };
+
+const BY_GRAMMAR: Readonly<Record<string, Convention>> = Object.freeze({
+  javascript: C_LIKE, typescript: C_LIKE,
+  python: { id: "python", line: ["#"], docLine: [], block: [], strings: "python", pythonDocstring: true },
+  rust: { ...C_LIKE, id: "rust", nestedBlock: true },
+  go: C_LIKE, java: C_LIKE, c: C_LIKE, cpp: C_LIKE, csharp: C_LIKE,
+  php: { id: "php", line: ["//", "#"], docLine: ["///", "//!", "//!!"], block: [["/*", "*/"]], strings: "c" },
+  ruby: { id: "ruby", line: ["#"], docLine: [], block: [], strings: "ruby", rubyBlock: true },
+  lua: { id: "lua", line: ["--"], docLine: ["---"], block: [["--[[", "]]"], ["--[==[", "]==]"]], strings: "lua" },
+  luau: { id: "lua", line: ["--"], docLine: ["---"], block: [["--[[", "]]"], ["--[==[", "]==]"]], strings: "lua" },
+  bash: { ...HASH, id: "bash", strings: "bash" },
+  swift: C_LIKE, kotlin: C_LIKE, scala: C_LIKE, dart: C_LIKE, arkts: C_LIKE,
+  solidity: C_LIKE, objc: C_LIKE, cfscript: C_LIKE,
+  pascal: { id: "pascal", line: ["//"], docLine: ["///"], block: [["{", "}"], ["(*", "*)"]], strings: "pascal" },
+  erlang: { id: "erlang", line: ["%"], docLine: ["%%"], block: [], strings: "quote" },
+  r: HASH,
+  nix: { id: "nix", line: ["#"], docLine: [], block: [["/*", "*/"]], strings: "quote" },
+  terraform: { id: "terraform", line: ["//", "#"], docLine: ["///"], block: [["/*", "*/"]], strings: "quote" },
+  cobol: { id: "cobol", line: ["*>"], docLine: [], block: [], strings: "quote" },
+  cfml: { id: "cfml", line: [], docLine: [], block: [["<!---", "--->"], ["<!--", "-->"]], strings: "quote", textual: true },
+  cfquery: { id: "xml", line: [], docLine: [], block: [["<!--", "-->"]], strings: "quote", textual: true },
+  xml: { id: "xml", line: [], docLine: [], block: [["<!--", "-->"]], strings: "quote", textual: true },
+  vue: { ...C_LIKE, id: "sfc", block: [["/*", "*/"], ["<!--", "-->"]] },
+  svelte: { ...C_LIKE, id: "sfc", block: [["/*", "*/"], ["<!--", "-->"]] },
+  astro: { ...C_LIKE, id: "sfc", block: [["/*", "*/"], ["<!--", "-->"]] },
+  razor: { ...C_LIKE, id: "razor", block: [["/*", "*/"], ["@*", "*@"]] },
+  properties: { id: "properties", line: ["#", "!"], docLine: [], block: [], strings: "quote", textual: true },
+  yaml: { ...HASH, id: "yaml", textual: true },
+  liquid: { id: "liquid", line: [], docLine: [], block: [["<!--", "-->"], ["{% comment %}", "{% endcomment %}"]], strings: "quote", textual: true },
+  twig: { id: "twig", line: [], docLine: [], block: [["<!--", "-->"], ["{#", "#}"]], strings: "quote", textual: true },
+});
+
+/** Convention/language id for a path, or null when no comment syntax is modelled (e.g. JSON). */
+export function commentLanguageForPath(path: string): string | null {
+  const grammar = syntaxGrammarForPath(path) !== null
+    ? (syntaxGrammarForPath(path) === "JavaScript" ? "javascript" : "typescript")
+    : multilangGrammarForPath(path);
+  if (grammar === null) return null;
+  const convention = BY_GRAMMAR[grammar];
+  return convention === undefined ? null : grammar;
+}
+
+// ---------------------------------------------------------------------------
+// Ranges
+// ---------------------------------------------------------------------------
+
+function bytePrefixByUtf16(source: string): Uint32Array {
+  const prefix = new Uint32Array(source.length + 1);
+  let bytes = 0;
+  let index = 0;
+  while (index < source.length) {
+    const codePoint = source.codePointAt(index) as number;
+    const byteLength = codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+    const units = codePoint > 0xffff ? 2 : 1;
+    bytes += byteLength;
+    prefix[index + 1] = bytes;
+    if (units === 2) prefix[index + 2] = bytes;
+    index += units;
+  }
+  prefix[source.length] = bytes;
+  return prefix;
+}
+
+function lineStartsOf(source: string): number[] {
+  const starts = [0];
+  for (let at = source.indexOf("\n"); at !== -1; at = source.indexOf("\n", at + 1)) starts.push(at + 1);
+  return starts;
+}
+
+function makeRangeFn(source: string): (start: number, end: number) => SyntaxRange {
+  const lineStarts = lineStartsOf(source);
+  const bytePrefix = bytePrefixByUtf16(source);
+  const lineAt = (index: number): number => {
+    let low = 0;
+    let high = lineStarts.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high + 1) / 2);
+      if ((lineStarts[mid] as number) <= index) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  return (startRaw, endRaw) => {
+    const startUtf16 = Math.max(0, Math.min(source.length, Math.floor(startRaw)));
+    const endUtf16 = Math.max(startUtf16, Math.min(source.length, Math.floor(endRaw)));
+    const sLine = lineAt(startUtf16);
+    const eLine = lineAt(endUtf16);
+    return {
+      startLine: sLine + 1, endLine: eLine + 1,
+      startColumnUtf16: startUtf16 - (lineStarts[sLine] as number),
+      endColumnUtf16: endUtf16 - (lineStarts[eLine] as number),
+      startUtf16, endUtf16,
+      startByte: bytePrefix[startUtf16] as number, endByte: bytePrefix[endUtf16] as number,
+    };
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+const INLINE_TAG = /\b(TODO|FIXME|XXX|HACK|NOTE)\b[ \t]*[:\-]?[ \t]*([^\n]*)/g;
+const ISSUE_REF = /\b(?:[A-Z][A-Z0-9]+-\d+|GH-\d+|#\d+)\b/g;
+const DOC_TAG = /(?:^|\n)[ \t]*\*?[ \t]*@([A-Za-z][A-Za-z0-9_-]*)\b/g;
+
+export function extractCommentTags(text: string): readonly CommentTag[] {
+  const tags: CommentTag[] = [];
+  const seen = new Set<string>();
+  const push = (label: string, value?: string): void => {
+    const key = `${label}\0${value ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tags.push(value === undefined || value === "" ? { label } : { label, value: value.slice(0, 120) });
+  };
+  for (const m of text.matchAll(INLINE_TAG)) push(m[1] as string, (m[2] ?? "").trim());
+  for (const m of text.matchAll(ISSUE_REF)) push("issue-ref", m[0]);
+  for (const m of text.matchAll(DOC_TAG)) push(m[1] as string);
+  return tags;
+}
+
+// ---------------------------------------------------------------------------
+// Scanner
+// ---------------------------------------------------------------------------
+
+interface RawFact {
+  start: number;
+  end: number;
+  style: string;
+  documentation: boolean;
+  text: string;
+  truncated: boolean;
+  /** Python docstrings only: start-of-line standalone string token. */
+  docstring?: boolean;
+}
+
+function cleanBlockText(inner: string, jsdoc: boolean): string {
+  const lines = inner.split("\n");
+  const cleaned = lines.map((line, idx) => {
+    let l = line;
+    if (jsdoc || idx > 0) l = l.replace(/^[ \t]*\*[ \t]?/, "");
+    return l;
+  });
+  return cleaned.join("\n").trim();
+}
+
+function cleanLineText(rest: string): string {
+  return rest.startsWith(" ") ? rest.slice(1) : rest;
+}
+
+/** Consumes a quoted string starting at i; returns the index past the closing quote (or EOF). */
+function consumeString(content: string, i: number, family: StringFamily): number {
+  const n = content.length;
+  const quote = content[i] as string;
+  // Lua long strings [[ ... ]]
+  if (family === "lua" && quote === "[" && content[i + 1] === "[") {
+    const close = content.indexOf("]]", i + 2);
+    return close === -1 ? n : close + 2;
+  }
+  if (quote === "'" && content[i + 1] === "'" && family === "quote") {
+    const close = content.indexOf("''", i + 2);
+    return close === -1 ? n : close + 2;
+  }
+  let j = i + 1;
+  while (j < n) {
+    const ch = content[j] as string;
+    if (family === "pascal" && ch === "'" && content[j + 1] === "'") { j += 2; continue; }
+    if (family !== "pascal" && ch === "\\") { j += 2; continue; }
+    if (ch === quote) return j + 1;
+    if (ch === "\n" && quote !== "`") return j; // unterminated single-line string: stop at EOL
+    j += 1;
+  }
+  return n;
+}
+
+function isStringStart(content: string, i: number, family: StringFamily): boolean {
+  const ch = content[i] as string;
+  if (family === "c") return ch === '"' || ch === "'" || ch === "`";
+  if (family === "python") return ch === '"' || ch === "'";
+  if (family === "ruby" || family === "quote" || family === "bash" || family === "pascal") return ch === '"' || ch === "'";
+  if (family === "lua") return ch === '"' || ch === "'" || (ch === "[" && content[i + 1] === "[");
+  return false;
+}
+
+function scanRaw(content: string, convention: Convention, limits: string[]): { readonly raw: RawFact[]; readonly truncated: boolean } {
+  const raw: RawFact[] = [];
+  const n = content.length;
+  const blocks = [...convention.block].sort((a, b) => b[0].length - a[0].length);
+  const lines = [...convention.line, ...convention.docLine.filter((m) => !convention.line.includes(m))]
+    .sort((a, b) => b.length - a.length);
+  let truncated = false;
+  let i = 0;
+  const atLineStart = (idx: number): boolean => {
+    let j = idx - 1;
+    while (j >= 0 && content[j] !== "\n") {
+      const c = content[j] as string;
+      if (c !== " " && c !== "\t" && c !== "\r") return false;
+      j -= 1;
+    }
+    return true;
+  };
+  while (i < n) {
+    // Ruby =begin block (must be at line start)
+    if (convention.rubyBlock === true && content.startsWith("=begin", i) && atLineStart(i)) {
+      const endMarker = content.indexOf("\n=end", i + 6);
+      const end = endMarker === -1 ? n : endMarker + 5;
+      raw.push({
+        start: i, end, style: "ruby-block", documentation: false,
+        text: content.slice(i + 6, endMarker === -1 ? n : endMarker).trim(),
+        truncated: endMarker === -1,
+      });
+      if (endMarker === -1) { truncated = true; limits.push("comment-unterminated-block:ruby =begin without =end"); }
+      i = end;
+      continue;
+    }
+    // Python triple-quoted strings: docstring candidates when standalone on their lines
+    if (convention.pythonDocstring === true && (content.startsWith('"""', i) || content.startsWith("'''", i))) {
+      const delim = content.slice(i, i + 3);
+      const close = content.indexOf(delim, i + 3);
+      const end = close === -1 ? n : close + 3;
+      const beforeOk = atLineStart(i);
+      const afterIdx = end;
+      let afterOk = afterIdx >= n || content[afterIdx] === "\n" || content[afterIdx] === "\r";
+      if (!afterOk) {
+        // allow trailing comment/whitespace to EOL
+        const eol = content.indexOf("\n", afterIdx);
+        const tail = content.slice(afterIdx, eol === -1 ? n : eol);
+        afterOk = /^[ \t\r]*$/.test(tail) || /^[ \t]*#/.test(tail);
+      }
+      if (beforeOk && afterOk && close !== -1) {
+        raw.push({
+          start: i, end, style: "docstring", documentation: true, docstring: true,
+          text: content.slice(i + 3, close).trim(), truncated: false,
+        });
+      }
+      i = end;
+      continue;
+    }
+    // Block comments
+    let matchedBlock = false;
+    for (const [open, closeMark] of blocks) {
+      if (!content.startsWith(open, i)) continue;
+      const jsdoc = open === "/*" && (content.startsWith("/**", i) && !content.startsWith("/**/", i) || content.startsWith("/*!", i));
+      let end: number;
+      let innerEnd: number;
+      if (convention.nestedBlock === true && open === "/*") {
+        let depth = 1;
+        let j = i + 2;
+        end = n; innerEnd = n;
+        while (j < n) {
+          if (content.startsWith("/*", j)) { depth += 1; j += 2; continue; }
+          if (content.startsWith("*/", j)) {
+            depth -= 1;
+            if (depth === 0) { end = j + 2; innerEnd = j; break; }
+            j += 2; continue;
+          }
+          j += 1;
+        }
+        if (depth > 0) truncated = true;
+      } else {
+        const close = content.indexOf(closeMark, i + open.length);
+        if (close === -1) { end = n; innerEnd = n; truncated = true; }
+        else { end = close + closeMark.length; innerEnd = close; }
+      }
+      const unterminated = end === n && content.indexOf(closeMark, i + open.length) === -1 && !(convention.nestedBlock === true && open === "/*");
+      if (unterminated) { truncated = true; limits.push(`comment-unterminated-block:${open} at offset ${i}`); }
+      raw.push({
+        start: i, end,
+        style: jsdoc ? "jsdoc" : open === "<!--" ? "xml-comment" : "block",
+        documentation: jsdoc,
+        text: cleanBlockText(content.slice(i + open.length, innerEnd), jsdoc),
+        truncated: unterminated,
+      });
+      i = end;
+      matchedBlock = true;
+      break;
+    }
+    if (matchedBlock) continue;
+    // Line comments (longest marker first so /// wins over //)
+    let matchedLine = false;
+    for (const marker of lines) {
+      if (!content.startsWith(marker, i)) continue;
+      const eol = content.indexOf("\n", i);
+      const end = eol === -1 ? n : eol;
+      const isDoc = convention.docLine.includes(marker);
+      raw.push({
+        start: i, end,
+        style: isDoc ? "rustdoc" : "line",
+        documentation: isDoc,
+        text: cleanLineText(content.slice(i + marker.length, end).replace(/\r$/, "")),
+        truncated: false,
+      });
+      i = end;
+      matchedLine = true;
+      break;
+    }
+    if (matchedLine) continue;
+    if (isStringStart(content, i, convention.strings)) {
+      i = consumeString(content, i, convention.strings);
+      continue;
+    }
+    i += 1;
+  }
+  return { raw, truncated };
+}
+
+/** Merges adjacent single-newline line comments of the same style into one fact. */
+function mergeLineFacts(content: string, raw: readonly RawFact[]): RawFact[] {
+  const out: RawFact[] = [];
+  for (const fact of raw) {
+    const prev = out[out.length - 1];
+    if (
+      prev !== undefined && fact.style === prev.style && fact.style !== "block" && fact.style !== "jsdoc" &&
+      fact.documentation === prev.documentation &&
+      /^[ \t]*\n[ \t]*$/.test(content.slice(prev.end, fact.start))
+    ) {
+      out[out.length - 1] = {
+        ...prev, end: fact.end,
+        text: `${prev.text}\n${fact.text}`,
+        truncated: prev.truncated || fact.truncated,
+      };
+      continue;
+    }
+    out.push(fact);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Association
+// ---------------------------------------------------------------------------
+
+function isBlankLineGap(gap: string): boolean {
+  return /\n[ \t]*\n/.test(gap);
+}
+
+function isDecoratorOnlyGap(gap: string): boolean {
+  const lines = gap.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  return lines.length > 0 && lines.every((l) => l.startsWith("@") || l.startsWith("#[") || l.startsWith("#!"));
+}
+
+function prefixIsOnlyCommentsOrBlank(content: string, before: number, raw: readonly RawFact[]): boolean {
+  let rest = content.slice(0, before);
+  for (const f of raw) {
+    if (f.start >= before) break;
+    rest = rest.replace(content.slice(f.start, Math.min(f.end, before)), "");
+  }
+  return /^[ \t\r\n]*$/.test(rest);
+}
+
+export function extractCommentFacts(input: ExtractCommentFactsInput): ExtractCommentFactsResult {
+  const limits: string[] = [];
+  try {
+    const language = input.language ?? commentLanguageForPath(input.path);
+    if (language === null) return { facts: [], limits, truncated: false };
+    const convention = BY_GRAMMAR[language] ?? BY_GRAMMAR[commentLanguageForPath(input.path) ?? ""];
+    if (convention === undefined) return { facts: [], limits, truncated: false };
+    const content = typeof input.content === "string" ? input.content : "";
+    if (content.length > COMMENT_MAX_SOURCE_CHARS) {
+      return { facts: [], limits: [`comment-source-too-large:${input.path}`], truncated: true };
+    }
+    const maxFacts = input.maxFacts !== undefined && input.maxFacts >= 0 ? Math.floor(input.maxFacts) : COMMENT_MAX_FACTS;
+    const maxText = input.maxTextChars !== undefined && input.maxTextChars >= 0 ? Math.floor(input.maxTextChars) : COMMENT_MAX_TEXT_CHARS;
+    const rangeOf = makeRangeFn(content);
+    const scanned = scanRaw(content, convention, limits);
+    const merged = mergeLineFacts(content, scanned.raw);
+    let truncated = scanned.truncated;
+    const decls = [...(input.declarations ?? [])]
+      .filter((d) => d.name !== null && d.name !== "")
+      .sort((a, b) => a.range.startUtf16 - b.range.startUtf16);
+    const facts: CommentFact[] = [];
+    let capped = false;
+    for (const item of merged) {
+      if (facts.length >= maxFacts) {
+        if (!capped) { capped = true; limits.push(`comment-facts-truncated:${input.path} at cap ${maxFacts}`); }
+        truncated = true;
+        continue;
+      }
+      let text = item.text;
+      let factTruncated = item.truncated;
+      if (text.length > maxText) { text = text.slice(0, maxText); factTruncated = true; truncated = true; }
+      let association: CommentAssociation = "unattached";
+      let associated: CommentDeclarationInput | null = null;
+      let kind: CommentFactKind = item.documentation ? "documentation" : "comment";
+      if (convention.textual === true) {
+        association = "text-unit";
+        kind = "text-unit";
+      } else if (item.docstring === true) {
+        const containing = decls.find((d) => item.start >= d.range.startUtf16 && item.start < d.range.endUtf16);
+        if (containing !== undefined) {
+          associated = containing;
+          association = "enclosing-declaration";
+        } else if (prefixIsOnlyCommentsOrBlank(content, item.start, merged)) {
+          association = "file";
+        }
+      } else {
+        const containing = decls
+          .filter((d) => item.start >= d.range.startUtf16 && item.end <= d.range.endUtf16)
+          .sort((a, b) => (a.range.endUtf16 - a.range.startUtf16) - (b.range.endUtf16 - b.range.startUtf16))[0];
+        if (containing !== undefined) {
+          associated = containing;
+          association = "enclosing-declaration";
+        } else {
+          const following = decls.find((d) => d.range.startUtf16 >= item.end);
+          if (following !== undefined) {
+            const gap = content.slice(item.end, following.range.startUtf16);
+            if (!isBlankLineGap(gap) && (gap.trim() === "" || isDecoratorOnlyGap(gap))) {
+              associated = following;
+              association = "declaration";
+            }
+          }
+          if (associated === null && prefixIsOnlyCommentsOrBlank(content, item.start, merged)) {
+            association = "file";
+          }
+        }
+      }
+      if (association === "file" && kind === "comment") kind = "file-header";
+      const tier: CommentTier =
+        association === "text-unit" ? "textual-partial"
+        : association === "unattached" ? "lexer-unattached"
+        : "lexer-associated";
+      facts.push({
+        path: input.path,
+        language,
+        kind,
+        style: item.style,
+        text,
+        range: rangeOf(item.start, item.end),
+        tier,
+        association,
+        associatedSymbol: associated?.name ?? null,
+        associatedKind: associated?.kind ?? null,
+        associatedRange: associated?.range ?? (association === "file" ? rangeOf(0, content.length) : null),
+        tags: extractCommentTags(text),
+        truncated: factTruncated,
+        satisfiesStructuralCoverage: false,
+        provenance: "comment-lexical",
+      });
+    }
+    return { facts, limits: [...new Set(limits)], truncated };
+  } catch (error) {
+    return {
+      facts: [],
+      limits: [`comment-extraction-failure:${input.path}:${error instanceof Error ? error.message : String(error)}`],
+      truncated: true,
+    };
+  }
+}
+
+/** Stable association-relevant key for a declaration list (cache key material). */
+export function commentDeclarationsKey(declarations: readonly CommentDeclarationInput[]): string {
+  return [...declarations]
+    .sort((a, b) => a.range.startUtf16 - b.range.startUtf16)
+    .map((d) => `${d.name ?? ""}:${d.kind ?? ""}:${d.range.startUtf16}-${d.range.endUtf16}`)
+    .join(",");
+}
+
+/**
+ * Bounded in-memory cache keyed by (contentHash, declarationsKey): the same
+ * bytes with different supplied declarations are different association
+ * results and are never confused. Evicts oldest-first (insertion order).
+ */
+export class CommentFactCache {
+  readonly #map = new Map<string, ExtractCommentFactsResult>();
+  readonly #maxEntries: number;
+  constructor(maxEntries: number = COMMENT_CACHE_MAX_ENTRIES) {
+    this.#maxEntries = Math.max(0, Math.floor(maxEntries));
+  }
+  get size(): number { return this.#map.size; }
+  clear(): void { this.#map.clear(); }
+  getOrExtract(input: ExtractCommentFactsInput & { readonly contentHash: string }): ExtractCommentFactsResult {
+    const key = `${input.contentHash}\0${commentDeclarationsKey(input.declarations ?? [])}\0${input.path}`;
+    const hit = this.#map.get(key);
+    if (hit !== undefined) return hit;
+    const result = extractCommentFacts(input);
+    if (this.#maxEntries > 0) {
+      while (this.#map.size >= this.#maxEntries) {
+        const oldest = this.#map.keys().next().value;
+        if (oldest === undefined) break;
+        this.#map.delete(oldest);
+      }
+      this.#map.set(key, result);
+    }
+    return result;
+  }
+}
