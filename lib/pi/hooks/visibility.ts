@@ -17,6 +17,7 @@ import type { SessionInvalidationReason } from "../../context/visibility/states.
  *   recorded when the next one begins, because only then is it complete evidence.
  * - `session_compact` — compaction was announced, so earlier claims describe a transcript that no
  *   longer exists.
+ * - `session_tree` — branch navigation: pending visibility state is discarded and claims invalidated.
  * - `session_start` — a session replacement: `fork` is a branch change, everything else a restart.
  *
  * Observation only. Every handler returns `undefined`, so the host keeps the tool result, details,
@@ -169,6 +170,16 @@ export function registerVisibilityHook(
     observe((registry) => {
       pending = undefined;
       registry.invalidated({ kind: "compaction" });
+    });
+    return undefined;
+  });
+
+  pi.on("session_tree", () => {
+    // Branch navigation voids pending visibility claims: recording the old request on the
+    // next context event would otherwise resurrect a claim from the abandoned branch.
+    observe((registry) => {
+      pending = undefined;
+      registry.invalidated({ kind: "branch-switch" });
     });
     return undefined;
   });

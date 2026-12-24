@@ -218,6 +218,20 @@ describe("pre-task cutoff", () => {
     );
   });
 
+  test("invalid cutoff fails closed for both search and get", async () => {
+    const { runner } = createSampleGitRunner({});
+    const service = createActivityService({
+      runner,
+      defaultWorkdir: "/repo",
+      cutoff: { before: "not-a-date" },
+      structured: fakeStructured(STRUCTURED_ITEMS),
+    });
+    const outcome = await service.search({ query: "refresh token rotate" });
+    assert.equal(outcome.status, "cutoff-violation");
+    const got = await service.get(`commit:${"a".repeat(40)}`);
+    assert.equal(got.status, "cutoff-violation");
+  });
+
   test("structured items with unknown timestamps cannot prove pre-cutoff and are excluded", async () => {
     const { runner } = createSampleGitRunner({});
     const service = createActivityService({

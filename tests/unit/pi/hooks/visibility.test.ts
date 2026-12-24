@@ -58,9 +58,9 @@ describe("visibility observer", () => {
 
     assert.deepEqual(
       [...host.handlers.keys()].sort(),
-      ["context", "context_with_system", "session_compact", "session_start", "tool_result"],
+      ["context", "context_with_system", "session_compact", "session_start", "session_tree", "tool_result"],
     );
-    for (const event of ["context", "context_with_system", "session_compact", "session_start", "tool_result"]) {
+    for (const event of ["context", "context_with_system", "session_compact", "session_start", "session_tree", "tool_result"]) {
       assert.equal(host.handlers.get(event)?.length, 1, event);
     }
   });
@@ -212,6 +212,19 @@ describe("visibility observer", () => {
 
     // Every recording step was attempted and refused; not one failure reached the host.
     assert.equal(registration.failures(), 5);
+  });
+
+  test("branch navigation discards pending visibility state instead of reviving it", async () => {
+    const { host, registry } = setup();
+    const ctx = {};
+
+    await emit(host, "tool_result", toolResult("call-alpha"), ctx);
+    await emit(host, "context", { type: "context", messages: transcript("call-alpha") }, ctx);
+    await emit(host, "session_tree", { type: "session_tree" }, ctx);
+    await emit(host, "context_with_system", { type: "context_with_system", messages: transcript() }, ctx);
+
+    const state = stateOf(registry, "call-alpha");
+    assert.notEqual(state.state, "present");
   });
 
   test("a host payload the observer does not recognise changes nothing", async () => {

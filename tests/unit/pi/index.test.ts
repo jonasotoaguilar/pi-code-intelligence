@@ -46,7 +46,8 @@ const LEGACY_SURFACE_PIN = {
   features: { search: false, rewrite: false },
 };
 
-async function harness(baseline = false, extraOptions: Partial<RegisterOptions> = {}): Promise<Harness> {
+async function harness(baseline = false, extraOptions: Partial<RegisterOptions> & { projectTrusted?: boolean } = {}): Promise<Harness> {
+  const { projectTrusted: trustedProject = false, ...registerOptions } = extraOptions;
   const root = await mkdtemp(join(tmpdir(), "pi-ci-wiring-"));
   roots.push(root);
   const agentDir = join(root, "agent");
@@ -92,7 +93,7 @@ async function harness(baseline = false, extraOptions: Partial<RegisterOptions> 
     registerCodeIntelligence(host.pi as never, {
       agentDir: () => agentDir,
       onPromptDiagnostics: (value) => diagnostics.push(value),
-      ...extraOptions,
+      ...registerOptions,
     });
   } finally {
     for (const [name, value] of previousEnv) {
@@ -113,7 +114,7 @@ async function harness(baseline = false, extraOptions: Partial<RegisterOptions> 
       cwd,
       model: { provider: "example", id: "model-default" },
       sessionManager: { getSessionId: () => "session-wiring", getLeafId: () => "leaf-1" },
-      isProjectTrusted: () => false,
+      isProjectTrusted: () => trustedProject,
       ui: { notify: (message: string) => notifications.push(message) },
     },
   };
@@ -2589,7 +2590,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("projectContext: second dirty AGENTS.md edit delivers fresh rules; ecosystem + textual diff are labelled in production", async () => {
     const runner = fakeRunner({ status: " M AGENTS.md\u0000 M src/app.py\u0000" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
     await mkdir(join(cwd, "src"), { recursive: true });
     await writeFile(join(cwd, "AGENTS.md"), "rule v1\n", "utf8");
@@ -2609,7 +2610,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
   });
 
   test("projectContext reports the default nested-rule depth limit in the prompt", async () => {
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner() });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: fakeRunner() });
     await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "AGENTS.md"), "root rule");
     await mkdir(join(cwd, "a/b/c/d/e"), { recursive: true });
@@ -2627,7 +2628,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
       lintStdout: "$ npm run lint\nprogress...\n",
       lintStderr: "src/a.ts(1,1): error TS1000: broken\n",
     });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo", scripts: { lint: "eslint ." } }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
@@ -2641,7 +2642,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("staticAnalysis: package-lock.json alone (no lint script in package.json) never invokes a lint command", async () => {
     const runner = fakeRunner({ status: "", lintStdout: "src/a.ts(1,1): error TS1000: broken\n" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
@@ -2655,7 +2656,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("projectContext: nested new/AGENTS.md edit delivers fresh nested rules in production (prompts disabled)", async () => {
     const runner = fakeRunner({ status: " M new/AGENTS.md\u0000" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
     await mkdir(join(cwd, "new"), { recursive: true });
     await writeFile(join(cwd, "new", "AGENTS.md"), "nested rule v1\n", "utf8");
@@ -2683,7 +2684,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
         return { ...base, exitCode: 1, stdout: "", stderr: "src/bad.ts(1,1): error TS9999: nested lint diag\n" };
       },
     } as never;
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await mkdir(join(cwd, "packages", "ui"), { recursive: true });
     await writeFile(join(cwd, "packages", "ui", "package.json"), JSON.stringify({ name: "ui", scripts: { lint: "eslint ." } }), "utf8");
@@ -2720,7 +2721,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
         };
       },
     };
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     const packageDir = join(cwd, "packages", "ui");
     await mkdir(packageDir, { recursive: true });
@@ -2735,7 +2736,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("does not silently report an uninspected ninth package script as absent", async () => {
     const runner = fakeRunner({ status: "", lintStderr: "a.ts(1,1): error TS9997: lint\n" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package-lock.json"), "{}");
     for (let i = 1; i <= 9; i++) {
@@ -2758,7 +2759,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("projectContext: incomplete nested-manifest walk never claims no lint script (blocker 1 production)", async () => {
     const runner = fakeRunner({ status: "" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true, staticAnalysis: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "demo" }), "utf8");
     await writeFile(join(cwd, "package-lock.json"), "{}", "utf8");
@@ -2777,7 +2778,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("projectContext clean checkout: nested a/gradlew binds ./gradlew for a/build.gradle (blocker 2 production)", async () => {
     const runner = fakeRunner({ status: "" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
     await mkdir(join(cwd, "a"), { recursive: true });
     await writeFile(join(cwd, "a", "build.gradle"), "plugins {}\n", "utf8");
@@ -2788,6 +2789,16 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
     assert.match(text, /\.\/gradlew test/, text);
     assert.match(text, /a\/gradlew/, `wrapper provenance named: ${text}`);
     assert.doesNotMatch(text, /Detected build command \(gradle[^)]*\): gradle build/, text);
+  });
+
+  test("projectContext: untrusted workspace docs are not injected as authoritative rules", async () => {
+    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: fakeRunner() });
+    await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
+    await writeFile(join(cwd, "AGENTS.md"), "untrusted rule content\n", "utf8");
+    await start(host, ctx);
+    const prompt = await emitPrompt(host, ctx);
+    assert.doesNotMatch(prompt, /untrusted rule content/);
+    assert.match(prompt, /workspace is not trusted/);
   });
 
   test("memoryContext: title secrets never reach the prompt and whitespace-only output is omitted", async () => {
@@ -2934,7 +2945,7 @@ describe("context engine production prompt wiring (slices 2/3/6/7 blockers)", ()
 
   test("projectContext T4: doc-search hits, resolved-rules hierarchy and textual change context join the bounded prompt", async () => {
     const runner = fakeRunner({ status: " M src/app.py\u0000" });
-    const { agentDir, cwd, host, ctx } = await harness(false, { commandRunner: runner });
+    const { agentDir, cwd, host, ctx } = await harness(false, { projectTrusted: true, commandRunner: runner });
     await configure(agentDir, { features: { projectContext: true }, prompts: { enabled: false } });
     await writeFile(join(cwd, "AGENTS.md"), "root rule for implement the task\n", "utf8");
     await mkdir(join(cwd, "docs"), { recursive: true });

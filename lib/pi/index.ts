@@ -1435,6 +1435,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       const provider = withProjectContextCache(createProjectContextProvider(runner), projectContextCache, async () => fingerprint);
       const outcome = await provider.discoverProjectRules(ctx, { maxFiles: 12 });
       if (outcome.status === "ok" || outcome.status === "partial" || outcome.status === "truncated" || outcome.status === "no-matches") {
+        if (box.state.loaded?.projectTrusted !== true) {
+          // Repository docs are untrusted content in an unapproved workspace: never inject them as
+          // authoritative project rules/instructions.
+          return "Project rules: unavailable — workspace is not trusted; repository docs were not injected as instructions.";
+        }
         const rulesText = renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
         // Slice 2 production delivery of ecosystem discovery + changed-file
         // diff (honest textual fallback in the prompt path: no CIE facts are
@@ -1931,7 +1936,6 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     evidenceRegistry.clearAll();
     // ADR-0021: branch navigation voids captured verification evidence alike.
     box.state.verificationContext?.clearAll();
-    visibility.invalidated({ kind: "branch-switch" });
     rewriteTool.clearPendingPlan();
     resetResponseProbe();
   });
