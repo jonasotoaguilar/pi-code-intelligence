@@ -327,6 +327,35 @@ describe("activity get", () => {
     }
   });
 
+  test("cutoff refuses commit-range compare that could include post-cutoff history", async () => {
+    const diffFile = "created-after-cutoff.ts";
+    const { runner } = createSampleGitRunner({
+      extra: (call) => (call.args[0] === "diff" ? { stdout: `A\x00${diffFile}\x00` } : undefined),
+    });
+    const service = createActivityService({ runner, defaultWorkdir: "/repo", cutoff: { before: CUTOFF_ISO } });
+    const outcome = await service.get(`commit:${"b".repeat(40)}..HEAD`, "compare");
+    if (outcome.status === "ok" || outcome.status === "partial") {
+      assert.ok(!(outcome.files ?? []).some((f) => f.path === diffFile));
+    } else {
+      assert.equal(outcome.status, "cutoff-violation");
+    }
+  });
+
+  test("cutoff refuses single-commit compare against HEAD (unprovable head)", async () => {
+    const diffFile = "created-after-cutoff.ts";
+    const { runner } = createSampleGitRunner({
+      extra: (call) => (call.args[0] === "diff" ? { stdout: `A\x00${diffFile}\x00` } : undefined),
+    });
+    const service = createActivityService({ runner, defaultWorkdir: "/repo", cutoff: { before: CUTOFF_ISO } });
+    // b (2026-01-02T10:00Z) is pre-cutoff, but HEAD is a moving ref that cannot be proven pre-cutoff.
+    const outcome = await service.get(`commit:${"b".repeat(40)}`, "compare");
+    if (outcome.status === "ok" || outcome.status === "partial") {
+      assert.ok(!(outcome.files ?? []).some((f) => f.path === diffFile));
+    } else {
+      assert.equal(outcome.status, "cutoff-violation");
+    }
+  });
+
   test("post-cutoff commit patch is refused as cutoff contamination", async () => {
     const { runner } = createSampleGitRunner({
       extra: (call) => (call.args[0] === "show" ? { stdout: "diff" } : undefined),

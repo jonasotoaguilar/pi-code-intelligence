@@ -206,6 +206,17 @@ describe("deterministic rules resolver", () => {
     );
   });
 
+  test("descriptive documents never rank ahead of explicit instructions", () => {
+    const res = resolveProjectRulesFromDocs([
+      { path: "AGENTS.md", text: "# Root\n\nroot rule\n" },
+      { path: "packages/ui/README.md", text: "# UI\n\ndescriptive\n" },
+    ], { targetPath: "packages/ui/src/a.ts", includeDescriptiveDocuments: true });
+    const firstDescriptive = res.rules.findIndex((r) => r.authority === "descriptive-document");
+    const lastExplicit = res.rules.map((r) => r.authority).lastIndexOf("explicit-instruction");
+    assert.ok(lastExplicit >= 0 && firstDescriptive >= 0);
+    assert.ok(lastExplicit < firstDescriptive);
+  });
+
   test("same scope tie-break AGENTS before CLAUDE; prompt budget caps rendered rules", () => {
     const res = resolveProjectRulesFromDocs([
       { path: "CLAUDE.md", text: "# Claude\n\nClaude rule body.\n" },

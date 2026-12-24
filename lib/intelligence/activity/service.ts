@@ -620,9 +620,29 @@ export function createActivityService(options: ActivityServiceOptions): Activity
     }
     limits.push(...index.limits);
 
+    // A compare range is only answerable under a cutoff when BOTH endpoints
+    // are provably pre-cutoff: HEAD is a moving ref (never provable), an
+    // endpoint outside the bounded index or with unknown/non-finite time is
+    // conservative-refused, and a post-cutoff endpoint is refused outright.
+    // Without a cutoff this guard is inert and behaviour is unchanged.
+    const endpointProvablyPreCutoff = (endpoint: string): boolean => {
+      if (cutoffAt === undefined) return true;
+      if (endpoint === "HEAD") return false;
+      const resolvedEndpoint = resolveCommit(index, endpoint.toLowerCase());
+      return (
+        resolvedEndpoint !== undefined &&
+        resolvedEndpoint !== "ambiguous" &&
+        Number.isFinite(resolvedEndpoint.timestampMs) &&
+        resolvedEndpoint.timestampMs <= cutoffAt
+      );
+    };
+
     if (parsed.kind === "commit-range") {
       if (view !== "compare") {
         return failure(handle, view, "invalid", "a commit range is only valid with the compare view", limits);
+      }
+      if (!endpointProvablyPreCutoff(parsed.base) || !endpointProvablyPreCutoff(parsed.head)) {
+        return failure(handle, view, "cutoff-violation", "commit range cannot be proven pre-cutoff; refusing to expose a compare that could include post-cutoff history", limits);
       }
       return compareView(options.runner, workdir, parsed.base, parsed.head, getOptions, limits);
     }
@@ -644,8 +664,8 @@ export function createActivityService(options: ActivityServiceOptions): Activity
       }
     }
     const commit = resolved !== undefined ? resolved : undefined;
-    if (commit !== undefined && cutoffAt !== undefined && commit.timestampMs > cutoffAt) {
-      return failure(handle, view, "cutoff-violation", "commit is after the pre-task cutoff", limits);
+    if (commit !== undefined && cutoffAt !== undefined && (!Number.isFinite(commit.timestampMs) || commit.timestampMs > cutoffAt)) {
+      return failure(handle, view, "cutoff-violation", "commit is after the pre-task cutoff or its date cannot be proven pre-cutoff", limits);
     }
     const sha = commit?.sha ?? parsed.sha;
 
@@ -664,6 +684,13 @@ export function createActivityService(options: ActivityServiceOptions): Activity
       case "patch":
         return patchView(options.runner, workdir, sha, getOptions, limits);
       case "compare":
+        // Single-commit compare diffs against HEAD, a moving ref that cannot
+        // be proven pre-cutoff, so under a cutoff it is refused rather than
+        // allowed to leak post-cutoff files (patch/worktree stay at the
+        // single, already cutoff-checked commit).
+        if (!endpointProvablyPreCutoff("HEAD")) {
+          return failure(handle, view, "cutoff-violation", "compare against HEAD cannot be proven pre-cutoff; refusing to expose post-cutoff history", limits);
+        }
         return compareView(options.runner, workdir, sha, "HEAD", getOptions, limits);
       case "worktree":
         return worktreeView(options.runner, workdir, sha, getOptions, limits);

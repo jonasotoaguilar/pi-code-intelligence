@@ -796,9 +796,11 @@ function isAncestorScope(scopeDir: string, targetDir: string): boolean {
 
 /**
  * Resolve project rules deterministically for an optional target path.
- * Precedence: nearest enclosing scope first (a nested AGENTS.md beats the
+ * Precedence: authority first (every `explicit-instruction` before every
+ * `descriptive-document`, regardless of nesting depth), then nearest
+ * enclosing scope within the same authority (a nested AGENTS.md beats the
  * root for files under it), then AGENTS > CLAUDE > muse-instructions >
- * docs/rules, then path/startLine. Files outside the target's ancestor
+ * docs/rules rank, then path/startLine. Files outside the target's ancestor
  * chain are excluded and named in `unresolved`, never ranked in. Descriptive
  * documents are included only with `includeDescriptiveDocuments`, ranked
  * below every explicit instruction and labelled as such.
@@ -854,7 +856,13 @@ export function resolveProjectRulesFromDocs(
       });
     }
   }
+  // Authority outranks scope: descriptive documents (rank >= 10) must never
+  // precede any explicit instruction (rank 0-3), however deeply nested.
+  // Nearest-scope precedence is retained among rules of the same authority.
+  const authorityOrder = (authority: ResolvedRule["authority"]): number =>
+    authority === "explicit-instruction" ? 0 : 1;
   scored.sort((a, b) =>
+    authorityOrder(a.rule.authority) - authorityOrder(b.rule.authority) ||
     b.rule.scopeDepth - a.rule.scopeDepth ||
     a.rule.rank - b.rule.rank ||
     comparePaths(a.rule.path, b.rule.path) ||
