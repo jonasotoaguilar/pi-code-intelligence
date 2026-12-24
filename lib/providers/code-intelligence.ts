@@ -393,6 +393,16 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   const loadSnapshot: SnapshotLoader = options.snapshotLoader ?? loadWorkspaceSnapshot;
   const indexManager = options.indexManager;
   const cache = new Map<string, CachedWorkspace>();
+  const MAX_CACHED_WORKSPACES = 4;
+  const cacheSet = (key: string, value: CachedWorkspace): void => {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > MAX_CACHED_WORKSPACES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
   const managerHandles = new Map<string, CieWorkspaceHandle>();
   // Observed-language reporting for `capabilities()` (mirrors the observed
   // pattern of the other structural provider): seeded with the fully
@@ -899,15 +909,18 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             return { kind: "ready", entry: hit };
           }
           const storeRevision = wsStatus.storeManifestRevision ?? wsStatus.manifestRevision;
+          const watcherDegraded = wsStatus.limits.some((limit) => limit.startsWith("cie-watcher-error:"));
           const managerMoved =
             wsStatus.pending ||
             wsStatus.refreshing ||
             wsStatus.freshness === "stale" ||
+            watcherDegraded ||
             (hit.managerRevision !== undefined && storeRevision !== null && storeRevision !== hit.managerRevision);
           if (!managerMoved) {
             return { kind: "ready", entry: hit };
           }
-          allowHeldReuse = true;
+          // A dead/failed watcher cannot vouch for held bytes: rebuild rather than reusing the held snapshot.
+          allowHeldReuse = !watcherDegraded;
           heldHitToken = hit.diskHeadToken ?? "";
         }
       }
@@ -949,7 +962,7 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
         diskHeadToken: beforeToken !== "" ? beforeToken : afterToken,
       };
       noteObservedLanguages(stamped.snapshot);
-      cache.set(key, stamped);
+      cacheSet(key, stamped);
       return { kind: "ready", entry: stamped };
     }
     return {

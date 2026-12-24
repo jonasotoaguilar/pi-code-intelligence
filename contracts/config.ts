@@ -290,29 +290,16 @@ const MAPPING_PATHS: readonly string[] = ["roles.routing", "modelProfiles.routin
 const STARTUP_ONLY_PATHS = ["integration.mode", "integration.replaceTools"] as const;
 /** Project files may never change who owns a tool. */
 const PROJECT_OWNERSHIP_PATHS: readonly string[] = ["integration.mode", "integration.replaceTools"];
+/** Legacy feature keys intentionally left outside the tighten-only feature list. */
+const PROJECT_FEATURE_TIGHTEN_ALLOWLIST = new Set(["augmentation", "prefetch", "failureRetrieval", "incrementalResults"]);
 /** Project files may turn these off but never on: they widen what is stored or exposed. */
 const PROJECT_TIGHTEN_ONLY_PATHS: readonly string[] = [
   "output.retainRaw",
   "telemetry.includeSource",
   "telemetry.includePrompts",
-  "features.explore",
-  "features.search",
-  "features.recall",
-  "features.outputShaping",
-  "features.knowledgeRetrieval",
-  "features.autoTest",
-  "features.rewrite",
-  "features.plannerBudgets",
-  "features.projectContext",
-  "features.staticAnalysis",
-  "features.memoryContext",
-  "features.handoffContext",
-  "features.contextReuse",
-  "features.fieldedLexical",
-  "features.repositoryActivity",
-  "features.testIntelligence",
-  "features.verificationContext",
-  "features.semanticIntelligence",
+  ...Object.keys((features as unknown as { properties: Record<string, unknown> }).properties)
+    .filter((key) => !PROJECT_FEATURE_TIGHTEN_ALLOWLIST.has(key))
+    .map((key) => `features.${key}`),
 ];
 const FORBIDDEN_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
