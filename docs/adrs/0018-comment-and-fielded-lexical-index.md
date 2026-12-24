@@ -107,7 +107,7 @@ structural coverage) and the in-memory fielded lexical index
 (`lib/intelligence/retrieval/fielded-lexical.ts`: name/signature/path/docs/
 comments/code fields, frozen default weights with per-field ablation, named
 caps), wired into the CIE provider as the `fieldedLexical` option and the
-`searchLexical` seam consulted only for explanatory queries (commit `c596bb3`
+provider explanatory search branch (with the `searchLexical` seam for callers) consulted only for explanatory queries (commit `c596bb3`
 wires `features.fieldedLexical` to that option). No CIE schema bump, no
 SQLite/FTS persistence, no new dependency and no embeddings/model calls.
 Tests: `tests/unit/code-intelligence/comment-index.test.ts`,
