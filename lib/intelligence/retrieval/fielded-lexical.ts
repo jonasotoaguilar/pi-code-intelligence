@@ -254,7 +254,9 @@ export function createFieldedLexicalIndex(
 ): FieldedLexicalIndex {
   const limits: string[] = [];
   const maxDocuments = options.maxDocuments !== undefined && options.maxDocuments >= 0 ? Math.floor(options.maxDocuments) : LEXICAL_DEFAULT_MAX_DOCUMENTS;
-  const maxTermsPerDoc = options.maxTermsPerDocument ?? LEXICAL_DEFAULT_MAX_TERMS_PER_DOCUMENT;
+  const maxTermsPerDoc = options.maxTermsPerDocument !== undefined && Number.isFinite(options.maxTermsPerDocument) && options.maxTermsPerDocument >= 0
+    ? Math.floor(options.maxTermsPerDocument)
+    : LEXICAL_DEFAULT_MAX_TERMS_PER_DOCUMENT;
   const maxTotalTerms = options.maxTotalTerms ?? LEXICAL_DEFAULT_MAX_TOTAL_TERMS;
   const capTermLength = LEXICAL_DEFAULT_MAX_TERM_LENGTH;
   const weights = resolveFieldWeights(options.weights);
@@ -280,20 +282,34 @@ export function createFieldedLexicalIndex(
     const terms = new Map<string, Partial<Record<LexicalField, number>>>();
     const lengths: Partial<Record<LexicalField, number>> = {};
     let docTerms = 0;
+    // maxTermsPerDocument is a DOCUMENT-total cap consumed in the fixed
+    // LEXICAL_FIELDS order, not a per-field cap: tokenize one past the
+    // remaining budget so overflow is detected, then slice it off.
+    let remainingTerms = maxTermsPerDoc;
+    let docTruncated = false;
     for (const field of LEXICAL_FIELDS) {
       const isProse = field === "docs" || field === "comments";
-      const tokens = tokenizeCodeText(fieldText(doc, field), {
-        maxTerms: maxTermsPerDoc,
+      let tokens = tokenizeCodeText(fieldText(doc, field), {
+        maxTerms: remainingTerms + 1,
         maxTermLength: capTermLength,
         stopwords: isProse,
       });
+      if (tokens.length > remainingTerms) {
+        docTruncated = true;
+        tokens = tokens.slice(0, remainingTerms);
+      }
       lengths[field] = tokens.length;
       docTerms += tokens.length;
+      remainingTerms -= tokens.length;
       for (const token of tokens) {
         let entry = terms.get(token);
         if (entry === undefined) { entry = {}; terms.set(token, entry); }
         entry[field] = (entry[field] ?? 0) + 1;
       }
+    }
+    if (docTruncated) {
+      truncated = true;
+      limits.push(`fielded-lexical terms truncated at maxTermsPerDocument:${maxTermsPerDoc}`);
     }
     if (totalTerms + docTerms > maxTotalTerms) {
       if (!truncated) limits.push(`fielded-lexical terms truncated at cap ${maxTotalTerms}`);

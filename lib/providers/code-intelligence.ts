@@ -1562,17 +1562,37 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     // off. Lexical items are inferred candidates appended after the
     // structural ones and deduped against them.
     if (fieldedLexicalEnabled && classifyLexicalQuery(query.term) === "explanatory") {
-      const existing = new Set(items.map((i) => `${i.kind}:${i.refs[0]?.relativePath}:${i.refs[0]?.startLine}:${i.kind === "symbol" ? i.name : ""}`));
-      const lex = await lexicalEvidence(ctx, entry, query.term, ...(query.kind !== undefined ? [{ limit: limit }] : []));
-      const lexItems = query.kind === undefined ? lex.items : lex.items.filter((i) => i.kind === "symbol" && i.symbolKind === query.kind);
-      for (const item of lexItems) {
-        const key = `${item.kind}:${item.refs[0]?.relativePath}:${item.refs[0]?.startLine}:${item.kind === "symbol" ? item.name : ""}`;
-        if (existing.has(key)) continue;
-        existing.add(key);
-        items.push(item);
+      // The requested limit is a TOTAL across structural + lexical items:
+      // lexical evidence may only fill the slots the structural pass left.
+      const remainingSlots = limit - items.length;
+      if (remainingSlots <= 0) {
+        if (!truncatedAtLimit) {
+          gaps.push(`limit: search results truncated at limit ${String(limit)}; fielded-lexical candidates not consulted`);
+        }
+      } else {
+        const existing = new Set(items.map((i) => `${i.kind}:${i.refs[0]?.relativePath}:${i.refs[0]?.startLine}:${i.kind === "symbol" ? i.name : ""}`));
+        // With a kind filter the lexical pass must over-fetch (filtering
+        // happens after it); without one it is capped at the remaining
+        // slots directly. Either way the append loop below never pushes
+        // the total past `limit`.
+        // One past the remaining slots (no kind filter) so the append
+        // loop can observe — and report — lexical overflow past the cap.
+        const lex = await lexicalEvidence(ctx, entry, query.term, ...(query.kind !== undefined ? [{ limit: limit }] : [{ limit: remainingSlots + 1 }]));
+        const lexItems = query.kind === undefined ? lex.items : lex.items.filter((i) => i.kind === "symbol" && i.symbolKind === query.kind);
+        let cappedLexical = false;
+        for (const item of lexItems) {
+          const key = `${item.kind}:${item.refs[0]?.relativePath}:${item.refs[0]?.startLine}:${item.kind === "symbol" ? item.name : ""}`;
+          if (existing.has(key)) continue;
+          if (items.length >= limit) { cappedLexical = true; break; }
+          existing.add(key);
+          items.push(item);
+        }
+        if (cappedLexical) {
+          gaps.push(`limit: search results truncated at limit ${String(limit)}; fielded-lexical results capped by remaining slots`);
+        }
+        gaps.push(...(lexItems.length > 0 ? lex.gaps : lex.gaps.filter((g) => !g.startsWith("fielded-lexical: inferred"))));
+        stale.push(...lex.stale);
       }
-      gaps.push(...(lexItems.length > 0 ? lex.gaps : lex.gaps.filter((g) => !g.startsWith("fielded-lexical: inferred"))));
-      stale.push(...lex.stale);
     }
 
     const completeness =

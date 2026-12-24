@@ -216,7 +216,13 @@ function makeRangeFn(source: string): (start: number, end: number) => SyntaxRang
 // ---------------------------------------------------------------------------
 
 const INLINE_TAG = /\b(TODO|FIXME|XXX|HACK|NOTE)\b[ \t]*[:\-]?[ \t]*([^\n]*)/g;
-const ISSUE_REF = /\b(?:[A-Z][A-Z0-9]+-\d+|GH-\d+|#\d+)\b/g;
+// Issue refs only: `#<n>` and the explicit `GH-<n>` prefix, at a valid
+// boundary (start, whitespace or punctuation before; never a word char
+// glued on either side). Bare `LETTERS-<digit>` tokens such as UTF-8 or
+// ISO-8859 are NOT issue refs and must never be labelled as such. A
+// leading `\b` before `#` can never match (both sides are non-word), so
+// the boundary is spelled out with a lookbehind instead.
+const ISSUE_REF = /(?<![\p{L}\p{N}_])(?:GH-\d+|#\d+)(?![\p{L}\p{N}_])/gu;
 const DOC_TAG = /(?:^|\n)[ \t]*\*?[ \t]*@([A-Za-z][A-Za-z0-9_-]*)\b/g;
 
 export function extractCommentTags(text: string): readonly CommentTag[] {
@@ -358,7 +364,12 @@ function scanRaw(content: string, convention: Convention, limits: string[]): { r
       const jsdoc = open === "/*" && (content.startsWith("/**", i) && !content.startsWith("/**/", i) || content.startsWith("/*!", i));
       let end: number;
       let innerEnd: number;
+      let unterminatedBlock = false;
       if (convention.nestedBlock === true && open === "/*") {
+        // Nested block comments (Rust): depth must return to zero. An
+        // inner `*/` that only closes the inner block leaves the outer
+        // block unterminated — that is a truncated fact plus a named
+        // limit, never a silent swallow of the remaining source.
         let depth = 1;
         let j = i + 2;
         end = n; innerEnd = n;
@@ -371,13 +382,13 @@ function scanRaw(content: string, convention: Convention, limits: string[]): { r
           }
           j += 1;
         }
-        if (depth > 0) truncated = true;
+        if (depth > 0) unterminatedBlock = true;
       } else {
         const close = content.indexOf(closeMark, i + open.length);
-        if (close === -1) { end = n; innerEnd = n; truncated = true; }
+        if (close === -1) { end = n; innerEnd = n; unterminatedBlock = true; }
         else { end = close + closeMark.length; innerEnd = close; }
       }
-      const unterminated = end === n && content.indexOf(closeMark, i + open.length) === -1 && !(convention.nestedBlock === true && open === "/*");
+      const unterminated = unterminatedBlock;
       if (unterminated) { truncated = true; limits.push(`comment-unterminated-block:${open} at offset ${i}`); }
       raw.push({
         start: i, end,
