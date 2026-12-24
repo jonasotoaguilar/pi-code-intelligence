@@ -131,6 +131,10 @@ export interface AdoptionSummary {
   readonly searchByCommand: Readonly<Record<string, number>>;
   readonly searchMultiIntentCalls: number;
   readonly searchResolvedUnreported: number;
+  /** `activity_search` calls summed from `toolCallsByName`; zero on arms that never select it. */
+  readonly activitySearchCalls: number;
+  /** `activity_get` calls summed from `toolCallsByName`; zero on arms that never select it. */
+  readonly activityGetCalls: number;
   readonly preMutationCells: number;
   /** Summed pre-mutation tokens over cells that mutated; null when no cell did. */
   readonly preMutationTokens: number | null;
@@ -162,6 +166,8 @@ export function adoptionSummaryForCells(cells: readonly CellResult[]): AdoptionS
   let preMutationCells = 0;
   let preMutationTokens = 0;
   let preMutationCostUsd = 0;
+  let activitySearchCalls = 0;
+  let activityGetCalls = 0;
   for (const cell of cells) {
     const metrics = cell.metrics;
     if (cell.outcome === "verified-pass") verifiedPass += 1;
@@ -172,6 +178,8 @@ export function adoptionSummaryForCells(cells: readonly CellResult[]): AdoptionS
     tokens.cacheRead += numeric(metrics.usage?.cacheRead);
     tokens.cacheWrite += numeric(metrics.usage?.cacheWrite);
     tokens.total += numeric(metrics.usage?.total);
+    activitySearchCalls += numeric(metrics.toolCallsByName?.["activity_search"]);
+    activityGetCalls += numeric(metrics.toolCallsByName?.["activity_get"]);
     const adoption = metrics.searchAdoption;
     if (adoption !== undefined) {
       searchCalls += numeric(adoption.searchCalls);
@@ -210,6 +218,8 @@ export function adoptionSummaryForCells(cells: readonly CellResult[]): AdoptionS
     searchByCommand: byCommand,
     searchMultiIntentCalls: multiIntent,
     searchResolvedUnreported: unreported,
+    activitySearchCalls,
+    activityGetCalls,
     preMutationCells,
     preMutationTokens: preMutationCells === 0 ? null : preMutationTokens,
     preMutationCostUsd: preMutationCells === 0 ? null : Math.round(preMutationCostUsd * 1e6) / 1e6,

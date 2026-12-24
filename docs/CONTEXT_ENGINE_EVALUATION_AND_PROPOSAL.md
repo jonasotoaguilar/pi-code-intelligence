@@ -587,3 +587,27 @@ gaps (unchanged by implementation): the prepared live arms have not run under
 an approved budget; memory/handoff injection in the live runner and the
 CIE-facts-per-prompt-turn harness gap are still open; and no result here
 supports a default change, a tier upgrade, or an efficiency claim.
+
+**Benchmark harness for the promotion screen (prepared, not run).** A
+benchmark-only `CF` arm ("Context Engine full") now sits beside `CE` in
+`CONTEXT_ENGINE_ARMS`/`CONTEXT_COMPARISON_ARMS`: arm `S`'s surface on HEAD
+with `plannerBudgets`, `projectContext`, `staticAnalysis`, `contextReuse`,
+`fieldedLexical` and `repositoryActivity` on in its isolated layer and
+`memoryContext`/`handoffContext` explicitly off (no runner injection seam
+for either), plus the experimental `activity_search`/`activity_get` in its
+`--tools` allowlist (registered gate-on at `session_start`; no structured
+issue/PR provider is injected, so activity is local-history only with no
+network). `CF` is workflow-selectable only and in no default/recorded list;
+existing arm definitions, layers and default suite plans are unchanged.
+Metrics status: activity calls are counted from the transcript in
+`toolCallsByName`/`backendCalls` and summed as `activitySearchCalls`/
+`activityGetCalls` in the report's per-arm adoption summary, deliberately
+outside the search-discovery denominator; turns/tokens/cache/cost,
+verified pass, `searchAdoption` and read counts cover the screen
+indirectly, while dedicated reuse-counter/sufficiency-bucket metrics
+remain unimplemented (no read-reuse marker is invented). The dry-run
+screen (`--arms S0,S,CE,CF --suite workflow`, 16 cells) is unit-tested with
+a fake host and runs clean without launching anything; a live run still
+needs owner approval and cap, model credentials, and a real baseline
+checkout at `4f48aec` (`benchmarks/reports/context-live-plan.md`). No
+gate is promoted by this preparation.

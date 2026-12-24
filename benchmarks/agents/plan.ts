@@ -352,8 +352,22 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     (arm) => arm.features.plannerBudgets !== undefined || arm.features.projectContext !== undefined,
   );
   const contextReasons = (arm: ArmDefinition): readonly string[] => [
-    `arm ${arm.id} enables plannerBudgets/projectContext/staticAnalysis with memoryContext and handoffContext off: ` +
-      "the runner injects no host memory client and no handoff bundle, so those gates would deliver nothing",
+    `arm ${arm.id} enables ${
+      [
+        arm.features.plannerBudgets === true ? "plannerBudgets" : undefined,
+        arm.features.projectContext === true ? "projectContext" : undefined,
+        arm.features.staticAnalysis === true ? "staticAnalysis" : undefined,
+        arm.features.contextReuse === true ? "contextReuse" : undefined,
+        arm.features.fieldedLexical === true ? "fieldedLexical" : undefined,
+        arm.features.repositoryActivity === true ? "repositoryActivity" : undefined,
+      ]
+        .filter((name) => name !== undefined)
+        .join("/")
+    } with memoryContext and handoffContext off: ` +
+      "the runner injects no host memory client and no handoff bundle, so those gates would deliver nothing" +
+      (arm.features.repositoryActivity === true
+        ? "; activity_search/activity_get answer from local git history only (no structured issue/PR provider is injected, so no network or credentials are involved)"
+        : ""),
     ...(options.approveWorkspaces === true || arm.trustedWorkspace === true
       ? []
       : [
@@ -453,9 +467,19 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
   }
   const gatedArms = plan.arms.filter((arm) => arm.features.plannerBudgets !== undefined);
   for (const arm of gatedArms) {
+    const fullGates =
+      arm.features.contextReuse !== undefined ||
+      arm.features.fieldedLexical !== undefined ||
+      arm.features.repositoryActivity !== undefined
+        ? `contextReuse ${arm.features.contextReuse ? "on" : "off"}, ` +
+          `fieldedLexical ${arm.features.fieldedLexical ? "on" : "off"}, ` +
+          `repositoryActivity ${arm.features.repositoryActivity ? "on" : "off"} ` +
+          `(experimental activity_search/activity_get selected in --tools; registered gate-on at session_start, local git history only, no structured provider/network), `
+        : "";
     lines.push(
       `context gates (arm ${arm.id}): plannerBudgets ${arm.features.plannerBudgets ? "on" : "off"}, ` +
         `projectContext ${arm.features.projectContext ? "on" : "off"}, staticAnalysis ${arm.features.staticAnalysis ? "on" : "off"}, ` +
+        fullGates +
         `memoryContext ${arm.features.memoryContext ? "on" : "off"} (no host memory client seam in runner), ` +
         `handoffContext ${arm.features.handoffContext ? "on" : "off"} (no host handoff bundle seam in runner, so off delivers nothing falsely)`,
     );
