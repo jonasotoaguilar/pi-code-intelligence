@@ -108,6 +108,25 @@ in `contracts/config.ts`.
 
 ## 5. Modular architecture
 
+### 5.1 Six-module map
+
+The Context Engine has **six modules** (design-level modules, not files or tools). Providers are
+internal; tools/hooks are the only model-facing surface. External Context (web/MCP fetch) is not
+a module yet — it is deferred (slice 8).
+
+| # | Module | Responsibility | Shipped state |
+|---|---|---|---|
+| 1 | **Code Intelligence (CIE)** | Code facts/graph/evidence: symbols, imports/exports, relations, tests, impact, flow, multi-language tiers, freshness/store. | **On by default** (`providers.structural: "cie"`) |
+| 2 | **Knowledge, Memory & Execution** | Documentation/configuration knowledge, injected persistent memory (Engram boundary, read-only advisory), and session execution context (read snapshots, recall, delivered-block reuse, token ledger). | Knowledge gate off; memory gate off (injected-client only); execution context on; ledger additive |
+| 3 | **Static Analysis** | Normalized diagnostics (compiler/linter/SARIF/test failures), captured or configured producer, static-vs-executed labels, feeds claim verification. | Gate `features.staticAnalysis` off |
+| 4 | **Project & Change Context** | Project rules/docs/ADRs, language-neutral manifest/ecosystem command discovery, Git status/diff/log/blame/co-change, semantic changed-symbol diff with textual fallback. | Gate `features.projectContext` off |
+| 5 | **Selection & Routing** | Task/intent classification, routing, retrieval/ranking/dedupe, tier-aware expansion, budgets, assembly/render (`search`/`explore`). | Routing/retrieval/render on; planner-budget narrowing gate `features.plannerBudgets` off |
+| 6 | **Verification & Agents** | Claim verification against current bytes/diagnostics, coverage honesty, cross-agent handoff keyed by worktree+revision, provenance/tier labels. | Structural verification wrapper on; widened claim gate requires `staticAnalysis`; `features.handoffContext` off |
+
+These six map the research concerns (code graph, knowledge/memory, static analysis, project/
+change, selection/routing, agents/verification) to one composition behind existing tools and
+hooks; no Context Engine module is exposed as a new model-facing tool in phase 1.
+
 Providers are internal services behind narrow contracts. Services (planner, ranking,
 assembly, verification) sit above providers. Tools/hooks are the only model-facing surface.
 
