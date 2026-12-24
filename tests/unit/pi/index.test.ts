@@ -447,6 +447,87 @@ describe("extension wiring", () => {
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
   });
 
+  test("tree navigation and compaction clear context-reuse evidence so a re-read delivers in full", async () => {
+    // Bespoke registration (the replacement read is decided at load, not session start):
+    // the config names the replacement and the gate before the extension registers.
+    const root = await mkdtemp(join(tmpdir(), "pi-ci-reuse-tree-"));
+    roots.push(root);
+    const agentDir = join(root, "agent");
+    const cwd = join(root, "project");
+    await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    await writeFile(
+      join(agentDir, "code-intelligence", "config.json"),
+      JSON.stringify({
+        integration: { mode: "replacement", replaceTools: ["read"] },
+        features: { contextReuse: true },
+      }),
+      "utf8",
+    );
+    await writeFile(join(cwd, "a.txt"), "alpha\nbeta\n", "utf8");
+    const host = createFakeHost();
+    (host.pi as unknown as { getActiveTools: () => string[] }).getActiveTools = () => ["read"];
+    const previousEnv = new Map<string, string | undefined>();
+    for (const name of ["PI_PROGRAM_STATUS_APP", "GENTLE_PI_QUIET_TOOLS"]) {
+      previousEnv.set(name, process.env[name]);
+      delete process.env[name];
+    }
+    process.env["GENTLE_PI_QUIET_TOOLS"] = "0";
+    try {
+      registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir });
+    } finally {
+      for (const [name, value] of previousEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    const ctx = {
+      cwd,
+      sessionManager: { getSessionId: () => "session-tree", getLeafId: () => "leaf-1" },
+      isProjectTrusted: () => false,
+    };
+    const textOfTool = (outcome: Record<string, unknown>): string =>
+      ((outcome["content"] as Array<{ text?: unknown }> | undefined) ?? [])
+        .map((block) => (typeof block.text === "string" ? block.text : ""))
+        .join("");
+    await emit(host, "session_start", { type: "session_start", reason: "startup" }, ctx);
+    const read = tools(host).find((candidate) => candidate.name === "read");
+    assert.ok(read !== undefined, "the owned read is declared");
+    const readOnce = async (id: string): Promise<string> =>
+      textOfTool(await read.execute(id, { path: "a.txt" }, undefined, undefined, ctx));
+
+    assert.equal(await readOnce("r1"), "alpha\nbeta\n", "first read delivers the file");
+    const reused = await readOnce("r2");
+    assert.match(reused, /unchanged since delivered by read/, "gate-on read-to-read reuse elides the repeat");
+    assert.doesNotMatch(reused, /alpha/);
+
+    await emit(host, "session_tree", { type: "session_tree" }, ctx);
+    assert.equal(await readOnce("r3"), "alpha\nbeta\n", "tree navigation cleared the evidence");
+
+    assert.match(await readOnce("r4"), /delivered by read/, "evidence re-records after navigation");
+    await emit(host, "session_compact", { type: "session_compact" }, ctx);
+    assert.equal(await readOnce("r5"), "alpha\nbeta\n", "compaction cleared the evidence");
+  });
+
+  test("features.contextReuse adds the constant clause to the prompt section; off leaves shipped bytes", async () => {
+    const on = await harness();
+    await configure(on.agentDir, { prompts: { enabled: true }, features: { contextReuse: true, explore: true, recall: true } });
+    await emit(on.host, "session_start", { type: "session_start", reason: "startup" }, on.ctx);
+    const onEvent = promptEvent();
+    await emit(on.host, "before_agent_start", onEvent, on.ctx);
+    const onText = (onEvent.systemPromptOptions as { sections: Record<string, string> }).sections[PROMPT_SECTION_ID] ?? "";
+    assert.match(onText, /answer from evidence already visible in this conversation when it is current and sufficient/);
+    assert.equal(onText.split("answer from evidence already visible").length - 1, 1, "the clause appears exactly once");
+
+    const off = await harness();
+    await configure(off.agentDir, { prompts: { enabled: true }, features: { explore: true, recall: true } });
+    await emit(off.host, "session_start", { type: "session_start", reason: "startup" }, off.ctx);
+    const offEvent = promptEvent();
+    await emit(off.host, "before_agent_start", offEvent, off.ctx);
+    const offText = (offEvent.systemPromptOptions as { sections: Record<string, string> }).sections[PROMPT_SECTION_ID] ?? "";
+    assert.doesNotMatch(offText, /answer from evidence already visible/);
+  });
+
   test("session shutdown clears a pending rewrite plan", async () => {
     const { agentDir, cwd, host, ctx } = await harness();
     await configure(agentDir, { features: { rewrite: true } });

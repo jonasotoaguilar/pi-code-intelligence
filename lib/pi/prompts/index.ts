@@ -137,6 +137,21 @@ export interface RegisteredPromptHook {
   unsubscribe(): void;
 }
 
+/**
+ * ADR-0016 A: the constant context-reuse/sufficiency clause, adapted from proposal §17.3.
+ * Constant text only — it rides in the same stable section every turn while
+ * `features.contextReuse` is on, so it never varies per turn and never breaks prompt-cache
+ * prefix stability; gate off, it is absent and the composed bytes are the shipped ones.
+ * It teaches reuse of current, sufficient evidence and selective retrieval of a specific
+ * missing/stale/unverified fact — never suppression of a necessary call.
+ */
+export const CONTEXT_REUSE_PROMPT_CLAUSE =
+  "Context reuse: answer from evidence already visible in this conversation when it is current and sufficient; " +
+  "call a tool only for a specific missing, stale, or unverified fact. " +
+  "Prefer one scoped `search` over shell discovery (grep/find/cat chains) for locating code; " +
+  "use `bash` to execute, build, test, and inspect dynamic state — not to re-derive facts already returned. " +
+  "If a needed fact is already shown in full and unchanged, reuse it instead of re-reading or re-searching.";
+
 const SKIPPED_GLOBAL = "prompts.globalGuidelines is off";
 const SKIPPED_ROLE = "prompts.roleGuidelines is off";
 const SKIPPED_UNIVERSAL = "universal profile adds no model section";
@@ -443,9 +458,15 @@ export function registerPromptHook(pi: ExtensionAPI, options: PromptHookOptions)
             ? `${projectText}\n\n${composition.content}`
             : projectText;
       const volatileBlocks = [memoryText, handoffText].filter((t): t is string => t !== undefined);
+      // ADR-0016 A: with `features.contextReuse` on, the constant clause joins the stable
+      // section (ahead of the volatile blocks, which keep trailing). Gate off, `stableWithReuse`
+      // is `stableContent` itself, so the composed bytes are byte-identical to the shipped ones.
+      const reuseClause = features.contextReuse === true ? CONTEXT_REUSE_PROMPT_CLAUSE : undefined;
+      const stableWithReuse =
+        reuseClause === undefined ? stableContent : stableContent === "" ? reuseClause : `${stableContent}\n\n${reuseClause}`;
       const finalContent =
-        volatileBlocks.length === 0 ? stableContent : [stableContent, ...volatileBlocks].filter((t) => t !== "").join("\n\n");
-      const applied = composition.applied || projectText !== undefined || volatileBlocks.length > 0;
+        volatileBlocks.length === 0 ? stableWithReuse : [stableWithReuse, ...volatileBlocks].filter((t) => t !== "").join("\n\n");
+      const applied = composition.applied || projectText !== undefined || volatileBlocks.length > 0 || reuseClause !== undefined;
       // Slice 5 audit: the delivered order must keep the stable prefix first and never reorder
       // it mid-session; the audit is reported, the composition itself is never reordered.
       const audited = (options.projectContext !== undefined || options.memory !== undefined || options.handoff !== undefined)

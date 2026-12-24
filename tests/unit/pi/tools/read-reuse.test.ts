@@ -8,6 +8,8 @@ import {
   createDeliveredFunctions,
   fingerprintDeliveredLines,
 } from "../../../../lib/context/delivered-functions.ts";
+import { createEvidenceRegistry } from "../../../../lib/context/evidence/registry.ts";
+import { splitDeliveredLines } from "../../../../lib/context/delivered-functions.ts";
 import { createReadReplacementTool } from "../../../../lib/pi/tools/read.ts";
 import { createSearchTool, type SearchToolDeps } from "../../../../lib/pi/tools/search.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
@@ -90,6 +92,19 @@ async function searchTool(
     delivered,
   };
   return createSearchTool(deps);
+}
+
+function gatedReadTool(
+  delivered: ReturnType<typeof createDeliveredFunctions>,
+  evidence: ReturnType<typeof createEvidenceRegistry>,
+  gateOn: boolean,
+): Registered {
+  return createReadReplacementTool({
+    resolveWorkspace: async (cwd: string) => workspaceOf(cwd),
+    delivered,
+    evidence,
+    contextReuse: () => gateOn,
+  }) as unknown as Registered;
 }
 
 function readTool(delivered: ReturnType<typeof createDeliveredFunctions>): Registered {
@@ -277,6 +292,197 @@ describe("read reuse of blocks search delivered in full (S9-S10)", () => {
       const native = createReadToolDefinition(fixture.root);
       const theirs = await native.execute("call-read", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root) as never);
       assert.deepEqual(ours, theirs as unknown as Record<string, unknown>);
+    });
+  });
+});
+
+describe("context-reuse gate: read-to-read whole-block reuse (ADR-0016 C)", () => {
+  test("gate off: a repeated read is byte-identical and records no evidence", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, false);
+      const first = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      const second = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(textOf(second), textOf(first));
+      assert.equal(textOf(second), SESSION_SOURCE);
+      assert.equal(evidence.size(), 0, "gate off records nothing");
+    });
+  });
+
+  test("gate off: shipped search-to-read elision still applies (byte parity for the old path)", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      await runSearch(fixture, delivered);
+      const read = gatedReadTool(delivered, evidence, false);
+      const outcome = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(outcome), /unchanged since delivered by search/);
+      assert.doesNotMatch(textOf(outcome), /60_000/);
+      assert.equal(evidence.size(), 0);
+    });
+  });
+
+  test("gate on: a second whole-file read elides the range the first read delivered", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      const first = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(textOf(first), SESSION_SOURCE);
+      assert.equal(evidence.size(), 1, "the delivered window was recorded as evidence");
+      const second = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      const lineCount = splitDeliveredLines(SESSION_SOURCE).length;
+      assert.equal(textOf(second), `[lines 1-${String(lineCount)}: unchanged since delivered by read]\n`);
+    });
+  });
+
+  test("gate on: a windowed first read elides only its shown window inside a later wider read", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/session.ts", offset: 6, limit: 7 }, undefined, undefined, toolContext(fixture.root));
+      const outcome = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      const text = textOf(outcome);
+      assert.match(text, /\[lines 6-12: unchanged since delivered by read\]/);
+      assert.doesNotMatch(text, /60_000/, "lines inside the recorded window are not repeated");
+      assert.match(text, /export interface SessionState/, "lines outside the window arrive in full");
+    });
+  });
+
+  test("gate on: a partially overlapping window is delivered in full (no new info omitted)", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/session.ts", offset: 1, limit: 5 }, undefined, undefined, toolContext(fixture.root));
+      const outcome = await read.execute(
+        "r2", { path: "src/session.ts", offset: 3, limit: 5 }, undefined, undefined, toolContext(fixture.root),
+      );
+      const text = textOf(outcome);
+      assert.doesNotMatch(text, /delivered by read/, "the recorded 1-5 block is not wholly inside 3-7");
+      assert.match(text, /validateSession/, "the requested lines arrive whole");
+    });
+  });
+
+  test("gate on: bytes changed after the first read are delivered in full (stale hash never elides)", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      await fixture.write("src/session.ts", SESSION_SOURCE.replace("+ 60_000", "+ 120_000"));
+      const outcome = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.doesNotMatch(textOf(outcome), /delivered by read/);
+      assert.match(textOf(outcome), /120_000/);
+    });
+  });
+
+  test("gate on: clearing the registry (session_tree/compaction invalidation) restores full reads", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      evidence.clearAll();
+      delivered.clearAll();
+      const outcome = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(textOf(outcome), SESSION_SOURCE);
+    });
+  });
+
+  test("gate on: evidence from another session or branch never elides this session's read", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      const otherSession = toolContext(fixture.root, {
+        sessionManager: { getSessionId: () => "session-other", getLeafId: () => "leaf-reuse" },
+      });
+      const bySession = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, otherSession);
+      assert.equal(textOf(bySession), SESSION_SOURCE, "a different session re-reads in full");
+      const otherBranch = toolContext(fixture.root, {
+        sessionManager: { getSessionId: () => "session-reuse", getLeafId: () => "leaf-other" },
+      });
+      const byBranch = await read.execute("r3", { path: "src/session.ts" }, undefined, undefined, otherBranch);
+      assert.equal(textOf(byBranch), SESSION_SOURCE, "a different branch re-reads in full");
+    });
+  });
+
+  test("gate on: bash evidence is never an omission authority", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const lines = splitDeliveredLines(SESSION_SOURCE).slice(9, 12);
+      evidence.record({
+        workspace: fixture.root,
+        path: "src/session.ts",
+        startLine: 10,
+        endLine: 12,
+        contentHash: fingerprintDeliveredLines(lines),
+        sourceTool: "bash",
+        complete: true,
+        freshnessClass: "shell-dynamic",
+        sessionId: "session-reuse",
+        branchId: "leaf-reuse",
+        observedInTranscript: true,
+      });
+      const read = gatedReadTool(delivered, evidence, true);
+      const outcome = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.doesNotMatch(textOf(outcome), /delivered by/);
+      assert.match(textOf(outcome), /60_000/, "shell output never substitutes for the file bytes");
+    });
+  });
+
+  test("gate on: unobserved evidence never elides; visibility is not an authority either way", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const lines = splitDeliveredLines(SESSION_SOURCE).slice(9, 12);
+      evidence.record({
+        workspace: fixture.root,
+        path: "src/session.ts",
+        startLine: 10,
+        endLine: 12,
+        contentHash: fingerprintDeliveredLines(lines),
+        sourceTool: "search",
+        complete: true,
+        freshnessClass: "verified-range",
+        sessionId: "session-reuse",
+        branchId: "leaf-reuse",
+        observedInTranscript: false,
+      });
+      const read = gatedReadTool(delivered, evidence, true);
+      const outcome = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(outcome), /60_000/, "evidence never observed in a transcript cannot elide");
+    });
+  });
+
+  test("gate on: a registry-recorded search block elides cross-tool, hash-verified", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const lines = splitDeliveredLines(SESSION_SOURCE).slice(9, 12);
+      evidence.record({
+        workspace: fixture.root,
+        path: "src/session.ts",
+        startLine: 10,
+        endLine: 12,
+        contentHash: fingerprintDeliveredLines(lines),
+        sourceTool: "search",
+        symbol: "refreshSession",
+        complete: true,
+        freshnessClass: "verified-range",
+        sessionId: "session-reuse",
+        branchId: "leaf-reuse",
+        observedInTranscript: true,
+      });
+      const read = gatedReadTool(delivered, evidence, true);
+      const outcome = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(outcome), /\[lines 10-12: refreshSession unchanged since delivered by search\]/);
+      assert.doesNotMatch(textOf(outcome), /60_000/);
     });
   });
 });

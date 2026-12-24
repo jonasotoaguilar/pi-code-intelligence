@@ -57,6 +57,7 @@ import {
 import type { RecallService } from "../context/recall/service.ts";
 import { createDeliveredFunctions } from "../context/delivered-functions.ts";
 import { createReadSnapshots } from "../context/read-snapshots.ts";
+import { createEvidenceRegistry } from "../context/evidence/registry.ts";
 import { createVisibilityRegistry } from "../context/visibility/registry.ts";
 import {
   registerDoctorCommand,
@@ -809,6 +810,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   });
   const deliveredFunctions = createDeliveredFunctions();
   const readSnapshots = createReadSnapshots();
+  // ADR-0016 B: the session evidence registry over the delivered/read keys above. Session-
+  // scoped and bounded; cleared with them on compaction, session start/shutdown and tree
+  // navigation, and consulted by `read` only while `features.contextReuse` is on.
+  const evidenceRegistry = createEvidenceRegistry();
   /** Tool call ids a nested call (codemode script) issued, tracked from the host's own events. */
   const nestedToolCallIds = new Set<string>();
   pi.on("tool_execution_start", (event: unknown) => {
@@ -1462,6 +1467,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
           snapshots: readSnapshots,
+          evidence: evidenceRegistry,
+          contextReuse: () => box.state.config.features.contextReuse === true,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -1646,6 +1653,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_compact", () => {
     deliveredFunctions.clearAll();
     readSnapshots.clearAll();
+    evidenceRegistry.clearAll();
     retryNudge.reset();
     resetResponseProbe();
   });
@@ -1653,6 +1661,13 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // A pending rewrite plan belongs to the transcript position that issued it: navigating the
   // tree abandons it, exactly like a session start or shutdown below.
   pi.on("session_tree", () => {
+    // ADR-0016 B precondition: branch navigation voids every delivered-evidence claim,
+    // exactly as compaction/restart do — byte hashes alone cannot honour a branch the
+    // model is no longer on, and visibility claims must not survive the switch either.
+    deliveredFunctions.clearAll();
+    readSnapshots.clearAll();
+    evidenceRegistry.clearAll();
+    visibility.invalidated({ kind: "branch-switch" });
     rewriteTool.clearPendingPlan();
     resetResponseProbe();
   });
@@ -1665,6 +1680,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       retryNudge.reset();
       deliveredFunctions.clearAll();
       readSnapshots.clearAll();
+      evidenceRegistry.clearAll();
       projectContextCache.clear();
       rewriteTool.clearPendingPlan();
       await releaseSession(box);
@@ -1791,11 +1807,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           enabled: () => box.state.config.features.augmentation,
         }).registered;
       }
-      if ((box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true) && !promptHookRegistered) {
+      if ((box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true || box.state.config.features.contextReuse === true) && !promptHookRegistered) {
         promptHookRegistered = registerPromptHook(pi, {
           // Slice 2: with prompts off, the hook still delivers stable-prefix project rules
           // while `features.projectContext` is on (guidance assets stay unread in that mode).
-          enabled: () => box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true,
+          enabled: () => box.state.config.prompts.enabled || box.state.config.features.projectContext === true || box.state.config.features.memoryContext === true || box.state.config.features.handoffContext === true || box.state.config.features.contextReuse === true,
           config: () => box.state.config,
           features: () => box.state.config.features,
           activeTools: () => pi.getActiveTools(),
@@ -1828,6 +1844,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     serialized(async () => {
       resetResponseProbe();
       readSnapshots.clearAll();
+      evidenceRegistry.clearAll();
       projectContextCache.clear();
       rewriteTool.clearPendingPlan();
       retryNudge.reset();
