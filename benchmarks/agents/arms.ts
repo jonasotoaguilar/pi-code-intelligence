@@ -36,6 +36,24 @@ export const CONVENTIONAL_CODEGRAPH_TOOLS = [
 ] as const;
 
 const NATIVE_TOOLS = ["read", "write", "edit", "bash", "find", "grep", "ls", "codemode"] as const;
+/** Product package surface: native tools plus the package's search and default-on rewrite tool. */
+const PRODUCT_SURFACE_TOOLS = [...NATIVE_TOOLS, "search", "rewrite"] as const;
+const SEARCH_ONLY_SURFACE_TOOLS = [
+  ...NATIVE_TOOLS.filter((name) => name !== "grep" && name !== "find"),
+  "search",
+  "rewrite",
+] as const;
+const ALL_CONTEXT_GATE_KEYS: readonly ContextGateKey[] = [
+  "plannerBudgets",
+  "projectContext",
+  "staticAnalysis",
+  "contextReuse",
+  "fieldedLexical",
+  "repositoryActivity",
+  "testIntelligence",
+  "verificationContext",
+  "semanticIntelligence",
+];
 const PACKAGE_EXTENSION = "extensions/index.ts";
 const UNIFIED_SEARCH_EXTENSION = "benchmarks/agents/extensions/unified-search.ts";
 const ALIAS_FIND_EXTENSION = "benchmarks/agents/extensions/alias-find.ts";
@@ -48,6 +66,7 @@ const CONTEXT_GUARD_EXTENSION = "benchmarks/agents/extensions/context-guard.ts";
 const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-search-routing.ts";
 const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
 const SEARCH_STRICT_RULE_EXTENSION = "benchmarks/agents/extensions/search-strict-rule.ts";
+const TOOL_ROUTING_EXTENSION = "benchmarks/agents/extensions/tool-routing.ts";
 const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
@@ -237,7 +256,7 @@ export const PRODUCT_SEARCH: ArmDefinition = {
   summary: "Package defaults: unified search and Bash with per-call workdir; no prompt playbook.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -250,7 +269,7 @@ export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
   summary: "Package defaults with `search` as the only file-discovery tool: native grep/find not selected.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS.filter((name) => name !== "grep" && name !== "find"), "search"],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -567,7 +586,7 @@ const PRODUCT_SEARCH_STRICT_RULE: ArmDefinition = {
     "source exploration, with bash-to-search/read bridge examples; production untouched.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -585,7 +604,7 @@ const PRODUCT_SEARCH_GUARD: ArmDefinition = {
     "per session with a search/outline redirect; builds, tests and git untouched.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, BASH_DISCOVERY_GUARD_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -605,7 +624,7 @@ const PRODUCT_BASH_EXPLORING: ArmDefinition = {
     "production search); read/edit/bash replacement surface unchanged.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, BASH_EXPLORING_EXTENSION],
-  tools: [...NATIVE_TOOLS, "bash_exploring"],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "search"), "bash_exploring"],
   backendTools: ["bash_exploring"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -629,7 +648,7 @@ const PRODUCT_SEARCH_INTENTS: ArmDefinition = {
     "command returns production search verbatim, multi commands combine evidence with coverage.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, SEARCH_INTENTS_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -669,7 +688,7 @@ const PRODUCT_SEARCH_CIE_STRICT: ArmDefinition = {
     "is a dependency of the arm.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -705,7 +724,7 @@ const BASELINE_PRODUCT_SEARCH: ArmDefinition = {
     "resolved via --baseline-package-root; fails closed without it, never falls back to HEAD.",
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -737,7 +756,7 @@ const CONTEXT_ENGINE: ArmDefinition = {
     handoffContext: false,
   },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search"],
+  tools: [...PRODUCT_SURFACE_TOOLS],
   backendTools: ["search"],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -785,7 +804,7 @@ const CONTEXT_ENGINE_FULL: ArmDefinition = {
     handoffContext: false,
   },
   extensions: [PACKAGE_EXTENSION],
-  tools: [...NATIVE_TOOLS, "search", ...ACTIVITY_TOOLS],
+  tools: [...PRODUCT_SURFACE_TOOLS, ...ACTIVITY_TOOLS],
   backendTools: ["search", ...ACTIVITY_TOOLS],
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -808,6 +827,78 @@ export const CONTEXT_COMPARISON_ARMS: readonly ArmDefinition[] = [
   PRODUCT_SEARCH,
   CONTEXT_ENGINE,
   CONTEXT_ENGINE_FULL,
+];
+
+/** Bench-only guidance arms: search-only surface, strict rule, general Context Engine routing, and all-gate variants. */
+const SEARCH_ONLY_STRICT: ArmDefinition = {
+  id: "QB",
+  label: "product-search-only-strict",
+  summary: "Search-only surface (grep/find hidden, rewrite selected) plus the strict search rule.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const SEARCH_ONLY_GUIDANCE: ArmDefinition = {
+  id: "TG",
+  label: "product-search-only-tool-routing",
+  summary: "Search-only surface plus general Context Engine exploration/implementation/verification guidance.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, TOOL_ROUTING_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const FULL_GATES_STRICT: ArmDefinition = {
+  id: "CFB",
+  label: "product-full-strict",
+  summary: "Arm CF (all nine gates, rewrite, activity tools) plus the strict search rule.",
+  features: gateArmFeatures(ALL_CONTEXT_GATE_KEYS),
+  contextGates: [...ALL_CONTEXT_GATE_KEYS],
+  extensions: [PACKAGE_EXTENSION, SEARCH_STRICT_RULE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS, ...ACTIVITY_TOOLS],
+  backendTools: ["search", ...ACTIVITY_TOOLS],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const FULL_GATES_SEARCH_ONLY: ArmDefinition = {
+  id: "CFQ",
+  label: "product-full-search-only",
+  summary: "Arm CF (all nine gates, rewrite, activity tools) with grep/find hidden (search-only surface).",
+  features: gateArmFeatures(ALL_CONTEXT_GATE_KEYS),
+  contextGates: [...ALL_CONTEXT_GATE_KEYS],
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS, ...ACTIVITY_TOOLS],
+  backendTools: ["search", ...ACTIVITY_TOOLS],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const FULL_GATES_GUIDANCE: ArmDefinition = {
+  id: "CFTG",
+  label: "product-full-tool-routing",
+  summary: "Arm CFQ (all nine gates, rewrite, activity tools, search-only) plus general Context Engine tool-routing guidance.",
+  features: gateArmFeatures(ALL_CONTEXT_GATE_KEYS),
+  contextGates: [...ALL_CONTEXT_GATE_KEYS],
+  extensions: [PACKAGE_EXTENSION, TOOL_ROUTING_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS, ...ACTIVITY_TOOLS],
+  backendTools: ["search", ...ACTIVITY_TOOLS],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+export const TOOL_GUIDANCE_MATRIX_ARMS: readonly ArmDefinition[] = [
+  SEARCH_ONLY_STRICT,
+  SEARCH_ONLY_GUIDANCE,
+  FULL_GATES_STRICT,
+  FULL_GATES_SEARCH_ONLY,
+  FULL_GATES_GUIDANCE,
 ];
 
 function gateLayerFeatures(gates: readonly ContextGateKey[]): NonNullable<ConfigLayer["features"]> {
@@ -845,7 +936,7 @@ function contextGateArm(input: {
     features: gateArmFeatures(input.gates),
     contextGates: [...input.gates],
     extensions: [PACKAGE_EXTENSION],
-    tools: activity ? [...NATIVE_TOOLS, "search", ...ACTIVITY_TOOLS] : [...NATIVE_TOOLS, "search"],
+    tools: activity ? [...PRODUCT_SURFACE_TOOLS, ...ACTIVITY_TOOLS] : [...PRODUCT_SURFACE_TOOLS],
     backendTools: activity ? ["search", ...ACTIVITY_TOOLS] : ["search"],
     integration: { mode: "replacement", replaceTools: ["bash"] },
     cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
@@ -877,7 +968,7 @@ export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
 export function armDeviationNote(arm: ArmDefinition): string {
   if (arm.contextGates !== undefined) {
     const activity = arm.contextGates.includes("repositoryActivity");
-    return `HEAD shipped defaults plus ${arm.contextGates.join("/")} on${activity ? " with activity_search/activity_get selected" : ""}; memoryContext/handoffContext off (no host client/bundle seam in runner)`;
+    return `HEAD shipped defaults plus ${arm.contextGates.join("/")} on${activity ? " with activity_search/activity_get selected" : ""}; rewrite selected; memoryContext/handoffContext off (no host client/bundle seam in runner)`;
   }
   if (arm.baselinePackage !== undefined) {
     return `baseline package ${arm.baselinePackage.commit} via --baseline-package-root (never HEAD); shipped defaults of that checkout`;
@@ -954,6 +1045,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...SEARCH_CIE_ARMS,
     ...CONTEXT_ENGINE_ARMS,
     ...CONTEXT_GATE_MATRIX_ARMS,
+    ...TOOL_GUIDANCE_MATRIX_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -1015,6 +1107,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   if (
     arm.id === PRODUCT_SEARCH.id ||
     arm.id === PRODUCT_SEARCH_ONLY.id ||
+    arm.id === "QB" ||
+    arm.id === "TG" ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};
