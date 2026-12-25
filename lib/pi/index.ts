@@ -1356,11 +1356,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // stable prefix, so a search excerpt of the same file would only duplicate it.
     const resolvedRulePaths = new Set(resolved.rules.map((r) => r.path));
     const docHits = (
-      taskText === undefined || taskText === "" ? [] : searchProjectDocIndex(index, taskText, { limit: 5 })
+      taskText === undefined || taskText === "" ? [] : searchProjectDocIndex(index, taskText, { limit: 3 })
     ).filter((hit) => !resolvedRulePaths.has(hit.path));
     const body = renderProjectAndChangeAdditions(
       { ...(docHits.length > 0 ? { docHits } : {}), change },
-      { maxBytes: 1536 },
+      { maxBytes: 768 },
     );
     const hierarchy =
       resolved.rules.length === 0
@@ -1384,8 +1384,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         ...(discovered.status === "partial" || discovered.status === "truncated" ? discovered.limits : []),
         ...index.limits,
       ]),
-    ].slice(0, 4);
-    const limitsLine = limits.length > 0 ? `\nProject docs discovery limits: ${limits.join("; ")}` : "";
+    ].slice(0, 2);
+    const limitsLine = limits.length > 0 ? `\nDiscovery limits: ${limits.join("; ")}` : "";
     const noQueryLine =
       taskText === undefined || taskText === ""
         ? "\nProject docs search: skipped \u2014 no user task text was available this turn (no query was fabricated)."

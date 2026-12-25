@@ -951,6 +951,16 @@ const DEFAULT_MAX_PREFIX_BYTES = 4096;
  * content hash and excerpt (capped in document order). An empty discovery renders
  * an honest `unknown` line, never silence that reads as "no rules exist".
  */
+const MAX_PREFIX_DOC_EXCERPT_BYTES = 384;
+
+function capExcerptBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(maxBytes, buf.length);
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return `${buf.subarray(0, Math.max(0, end)).toString("utf8")}…`;
+}
+
 export function renderStablePrefixRules(
   docs: readonly ProjectDocLike[],
   options: { readonly maxBytes?: number; readonly fingerprint?: string } = {},
@@ -965,8 +975,10 @@ export function renderStablePrefixRules(
   if (options.fingerprint !== undefined) lines.push(`Fingerprint: ${options.fingerprint.slice(0, 16)}`);
   let used = Buffer.byteLength(lines.join("\n"), "utf8");
   for (const doc of orderStablePrefixDocs(docs)) {
-    const meta = `## ${doc.relativePath} (${doc.kind}, ${doc.sizeBytes} bytes, sha256:${doc.contentHash.slice(0, 12)}${doc.excerptTruncated ? ", excerpt truncated" : ""})`;
-    const block = `${meta}\n${doc.excerpt}`;
+    const excerpt = doc.kind === "project-rules" ? doc.excerpt : capExcerptBytes(doc.excerpt, MAX_PREFIX_DOC_EXCERPT_BYTES);
+    const excerptTruncated = doc.excerptTruncated || excerpt !== doc.excerpt;
+    const meta = `## ${doc.relativePath} (${doc.kind}, ${doc.sizeBytes} bytes, sha256:${doc.contentHash.slice(0, 12)}${excerptTruncated ? ", excerpt truncated" : ""})`;
+    const block = `${meta}\n${excerpt}`;
     const blockBytes = Buffer.byteLength(block, "utf8") + 1;
     if (used + blockBytes > maxBytes) break;
     lines.push(block);
@@ -1099,7 +1111,7 @@ export function renderEcosystemAndChangedFiles(
     const parts = discovery.ecosystems.map(
       (e) => `${e.id} (${e.languages.join(", ") || "language-neutral"}; manifests: ${e.manifests.join(", ")})`,
     );
-    lines.push(`Project ecosystem: detected ${parts.join("; ")}`);
+    lines.push(`Project ecosystem: ${parts.join("; ")}`);
     for (const kind of ["build", "test", "lint"] as const) {
       const cmd = detectedCommand(discovery, kind);
       lines.push(
