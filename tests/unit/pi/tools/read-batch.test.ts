@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,54 +7,71 @@ import { after, before, describe, test } from "node:test";
 
 import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 
+import type { EvidenceOutcome } from "../../../../contracts/evidence.ts";
+import type { ExplorePlan } from "../../../../lib/pi/tools/explore.ts";
 import {
   createReadReplacementTool,
+  normalizeLegacyReadArguments,
+  prepareReadReplacementArguments,
+  READ_BATCH_EMPTY_MESSAGE,
   READ_BATCH_MAX_BYTES,
   READ_BATCH_MAX_ITEMS,
   readBatchFieldMessage,
+  readBatchTooManyMessage,
+  readItemEmptyMessage,
+  readItemPathMessage,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
+import { fakeStructural } from "../../intelligence/support.ts";
 
 /**
- * The batch form of the owned `read` (T8): several files or ranges in one call, under one hard
- * byte budget, with an item that cannot be read reported by name instead of failing the call.
- *
- * The single-file path is compared against the host's own definition for the same call, so the
- * familiar bytes, notices and error strings cannot drift while the batch form is added beside
- * them. The budget cases use real files large enough that the bound is reached by size, not by a
- * count the fixture happens to hit.
+ * Same-file multi-operation `reads` (S13/L7): one call names one `path` and 1–10 operations on
+ * it. Several ranges, symbols, keys or sections ride one call in the requested order under the
+ * 51,200-byte budget; one operation behaves exactly like the corresponding single read; shape,
+ * mixed-form, legacy-beside-`reads` and cross-file (`path` inside an item) refusals happen
+ * before anything is read, while runtime failures stay per-item outcomes.
  */
 
-const ALPHA = "ALPHA_LINE\n";
-const BETA = "BETA_LINE\n";
-const SAMPLE = "ALPHA\nBETA_MARKER\nGAMMA\n";
+const LINES = Array.from({ length: 40 }, (_l, i) => `line ${String(i + 1)}`).join("\n") + "\n";
 
-/** One line of `PADDING_LINE_BYTES` characters: a file's size is then exactly its line count × it. */
+const SYMBOLS = [
+  "export function x(): number {",
+  "  return 1; // BODY_X",
+  "}",
+  "",
+  "export function y(): number {",
+  "  return 2; // BODY_Y",
+  "}",
+  "",
+  "export function z(): number {",
+  "  return 3; // BODY_Z",
+  "}",
+  "",
+].join("\n");
+
+const HANDBOOK = ["# Handbook", "", "## Alpha", "", "alpha body", "", "## Beta", "", "beta body", "",].join("\n");
+const SETTINGS = ['{', '  "service": {', '    "name": "widget-service",', '    "retries": 2', "  }", "}", ""].join("\n");
+
 const PADDING_LINE_BYTES = 150;
+function padding(lines: number): string {
+  return `${"x".repeat(PADDING_LINE_BYTES)}\n`.repeat(lines);
+}
 
 let root = "";
 
 before(() => {
   root = mkdtempSync(join(tmpdir(), "pi-read-batch-"));
-  write("alpha.txt", ALPHA);
-  write("beta.txt", BETA);
-  write("sample.txt", SAMPLE);
-  // Two files that cannot both fit under the budget: one block is well under it, two are not.
-  write("big-a.txt", padding(200));
-  write("big-b.txt", padding(200));
-  // One file whose single block crosses the budget on its own.
-  write("huge.txt", padding(400));
+  write("sample.txt", LINES);
+  write("symbols.ts", SYMBOLS);
+  write("docs/handbook.md", HANDBOOK);
+  write("settings.json", SETTINGS);
+  write("big.txt", padding(400));
 });
 
 after(() => {
   rmSync(root, { recursive: true, force: true });
 });
-
-function padding(lines: number): string {
-  const line = `${"x".repeat(PADDING_LINE_BYTES)}\n`;
-  return line.repeat(lines);
-}
 
 function write(relativePath: string, content: string): void {
   const target = join(root, relativePath);
@@ -73,11 +91,17 @@ interface Registered {
     onUpdate: unknown,
     ctx: unknown,
   ) => Promise<Record<string, unknown>>;
+  prepareArguments?: (input: unknown) => unknown;
 }
 
-function harness(): Registered {
+interface HarnessOptions {
+  readonly authorization?: () => ExplorePlan;
+}
+
+function harness(options: HarnessOptions = {}): Registered {
   return createReadReplacementTool({
     resolveWorkspace: async () => resolved(),
+    ...(options.authorization === undefined ? {} : { authorization: options.authorization }),
   }) as unknown as Registered;
 }
 
@@ -108,228 +132,328 @@ async function rejection(tool: Registered, params: ReadReplacementInput): Promis
   }
 }
 
-describe("one call reads several files or ranges", () => {
-  test("every item is returned, delimited and in the requested order", async () => {
-    const text = textOf(await call(harness(), { reads: [{ path: "alpha.txt" }, { path: "beta.txt" }] }));
-    assert.match(text, /^\[read 1\/2: alpha\.txt\]\nALPHA_LINE\n/);
-    assert.match(text, /\[read 2\/2: beta\.txt\]\nBETA_LINE/);
-    assert.ok(text.indexOf("ALPHA_LINE") < text.indexOf("BETA_LINE"), "the requested order is the reading order");
-  });
+function symbolOutcome(name: string, startLine: number, endLine: number): EvidenceOutcome {
+  return {
+    status: "ok",
+    value: {
+      items: [
+        {
+          id: `codegraph:symbols.ts:${name}`,
+          kind: "symbol",
+          provenance: { provider: "codegraph", operation: "query --json", revision: "codegraph/1" },
+          confidence: "verified",
+          freshness: "current",
+          refs: [
+            {
+              workspaceId: "workspace-1",
+              relativePath: "symbols.ts",
+              contentHash: createHash("sha256").update(SYMBOLS).digest("hex"),
+              startLine,
+              endLine,
+              symbol: name,
+            },
+          ],
+          name,
+          symbolKind: "function",
+        },
+      ],
+      completeness: "complete-within-scope",
+      unresolved: [],
+      limits: [],
+    },
+  };
+}
 
-  test("a range is honoured per item and keeps the native paging notice", async () => {
-    const text = textOf(
-      await call(harness(), {
-        reads: [{ path: "sample.txt", offset: 2, limit: 1 }, { path: "alpha.txt" }],
-      }),
-    );
-    assert.match(text, /\[read 1\/2: sample\.txt\]\nBETA_MARKER\n\n\[2 more lines in file\. Use offset=3 to continue\.\]/);
-    assert.match(text, /\[read 2\/2: alpha\.txt\]\nALPHA_LINE/);
-  });
-
-  test("the single-file call is the host's own result, byte for byte", async () => {
-    const tool = harness();
-    const native = createReadToolDefinition(root);
-    const params = { path: "sample.txt", offset: 2, limit: 1 };
-    const ours = await call(tool, params);
-    const theirs = await native.execute("call-1", params, undefined, undefined, toolContext() as never);
-    assert.deepEqual(ours, theirs);
-  });
-
-  test("the batch result reports one entry per item in details", async () => {
-    const result = await call(harness(), { reads: [{ path: "alpha.txt" }, { path: "beta.txt" }] });
+describe("several operations on one file in one call, in the requested order", () => {
+  test("two ranges are labelled and ordered as requested", async () => {
+    const result = await call(harness(), {
+      path: "sample.txt",
+      reads: [
+        { offset: 10, limit: 3 },
+        { offset: 20, limit: 13 },
+      ],
+    });
+    const text = textOf(result);
+    assert.match(text, /^\[read 1\/2: sample\.txt\]\nline 10\nline 11\nline 12/);
+    assert.match(text, /\[read 2\/2: sample\.txt\]\nline 20\nline 21/);
+    assert.ok(text.indexOf("line 10") < text.indexOf("line 20"), "the requested order is the reading order");
     const details = result["details"] as Record<string, unknown>;
     const items = details["items"] as Array<Record<string, unknown>>;
-    assert.equal(items.length, 2);
     assert.deepEqual(
       items.map((item) => [item["path"], item["status"]]),
       [
-        ["alpha.txt", "read"],
-        ["beta.txt", "read"],
+        ["sample.txt", "read"],
+        ["sample.txt", "read"],
       ],
     );
     assert.equal(details["omitted"], 0);
   });
+
+  test("three symbols of one file return their labelled bodies in order", async () => {
+    const ranges: Record<string, readonly [number, number]> = { x: [1, 3], y: [5, 7], z: [9, 11] };
+    const structural = fakeStructural({ search: (query) => symbolOutcome(query.term, ...ranges[query.term]!) });
+    const tool = harness({
+      authorization: () =>
+        ({
+          status: "authorized",
+          tools: ["read"],
+          providers: { structural, lazyIndex: false },
+          defaults: { role: "default", modelProfile: "universal" },
+        }) as never,
+    });
+    const result = await call(tool, {
+      path: "symbols.ts",
+      reads: [{ symbol: "x" }, { symbol: "y" }, { symbol: "z" }],
+    });
+    const text = textOf(result);
+    assert.ok(text.indexOf("BODY_X") < text.indexOf("BODY_Y") && text.indexOf("BODY_Y") < text.indexOf("BODY_Z"), text);
+    assert.match(text, /\[read 1\/3: symbols\.ts:1-3 \(symbol "x"\)\]/);
+    assert.match(text, /\[read 3\/3: symbols\.ts:9-11 \(symbol "z"\)\]/);
+    const details = result["details"] as { items: Array<Record<string, unknown>> };
+    assert.deepEqual(
+      details.items.map((item) => [item["status"], item["selector"], item["value"], item["startLine"], item["endLine"]]),
+      [
+        ["read", "symbol", "x", 1, 3],
+        ["read", "symbol", "y", 5, 7],
+        ["read", "symbol", "z", 9, 11],
+      ],
+    );
+    assert.deepEqual(structural.searches.map((query) => query.term), ["x", "y", "z"]);
+  });
+
+  test("two JSON keys and two Markdown sections ride one call each", async () => {
+    const keys = await call(harness(), {
+      path: "settings.json",
+      reads: [{ key: "/service/name" }, { key: "/service/retries" }],
+    });
+    const keyText = textOf(keys);
+    assert.match(keyText, /\[read 1\/2: settings\.json \(key "\/service\/name"\)\]\n"widget-service"/);
+    assert.match(keyText, /\[read 2\/2: settings\.json \(key "\/service\/retries"\)\]\n2/);
+    const sections = await call(harness(), {
+      path: "docs/handbook.md",
+      reads: [{ section: "Alpha" }, { section: "Beta" }],
+    });
+    const sectionText = textOf(sections);
+    assert.match(sectionText, /\[read 1\/2: docs\/handbook\.md \(section "Alpha"\)\]/);
+    assert.ok(sectionText.includes("alpha body") && sectionText.includes("beta body"), sectionText);
+    assert.ok(sectionText.indexOf("alpha body") < sectionText.indexOf("beta body"));
+  });
+
+  test("one operation behaves exactly like the corresponding single read", async () => {
+    const tool = harness();
+    const native = createReadToolDefinition(root);
+    const ranged = await call(tool, { path: "sample.txt", reads: [{ offset: 10, limit: 3 }] });
+    const theirs = await native.execute(
+      "call-1",
+      { path: "sample.txt", offset: 10, limit: 3 },
+      undefined,
+      undefined,
+      toolContext() as never,
+    );
+    assert.deepEqual(ranged, theirs as unknown as Record<string, unknown>);
+    // A selector in reads:[one] is byte-identical to the legacy top-level selector call.
+    const viaReads = await call(tool, { path: "settings.json", reads: [{ key: "/service/name" }] });
+    const viaLegacy = await call(tool, { path: "settings.json", key: "/service/name" });
+    assert.deepEqual(viaReads, viaLegacy);
+  });
+
+  test("a runtime failure is one named item line, not a failed call", async () => {
+    const text = textOf(
+      await call(harness(), {
+        path: "sample.txt",
+        reads: [{ offset: 1, limit: 2 }, { offset: 99, limit: 1 }, { offset: 5, limit: 1 }],
+      }),
+    );
+    assert.match(text, /\[read 1\/3: sample\.txt\]\nline 1/);
+    assert.match(text, /\[read 2\/3: sample\.txt — not read: Offset 99 is beyond end of file/);
+    assert.match(text, /\[read 3\/3: sample\.txt\]\nline 5/);
+  });
 });
 
-describe("the batch is bounded and says so", () => {
-  const notice = (readCount: number, total: number): string =>
-    `[read: the batch budget of ${String(READ_BATCH_MAX_BYTES)} bytes was reached after ` +
-    `${String(readCount)} of ${String(total)} items; the rest was not returned. ` +
-    "Call read with a single path to read one of them.]";
-
-  test("the byte budget truncates the batch with a marked notice", async () => {
-    const result = await call(harness(), { reads: [{ path: "big-a.txt" }, { path: "big-b.txt" }] });
+describe("the multi-operation budget", () => {
+  test("the byte budget omits whole later operations with a marked notice", async () => {
+    const result = await call(harness(), {
+      path: "big.txt",
+      reads: [
+        { offset: 1, limit: 200 },
+        { offset: 201, limit: 200 },
+      ],
+    });
     const text = textOf(result);
-    assert.match(text, /^\[read 1\/2: big-a\.txt\]\n/);
-    assert.ok(text.includes(notice(1, 2)), text.slice(-400));
-    // The file that did not fit is not present at all: nothing is truncated mid-item.
+    assert.match(text, /^\[read 1\/2: big\.txt\]/);
+    assert.ok(
+      text.includes(
+        `[read: the batch budget of ${String(READ_BATCH_MAX_BYTES)} bytes was reached after 1 of 2 items; ` +
+          "the rest was not returned. Call read again for the omitted operations.]",
+      ),
+      text.slice(-400),
+    );
+    assert.equal(text.includes("[read 2/2: big.txt]"), false, "nothing is cut mid-item");
     const details = result["details"] as Record<string, unknown>;
     assert.deepEqual(
       (details["items"] as Array<Record<string, unknown>>).map((item) => item["status"]),
       ["read", "not-read"],
     );
     assert.equal(details["omitted"], 1);
-    assert.equal(text.includes("[read 2/2: big-b.txt]"), false);
   });
 
-  /**
-   * T38 round 3: with three items the second is read and then dropped and only the third is never
-   * opened, so a notice that said "the rest was not read" was false for the second. The result may
-   * claim only that the omitted items were not returned.
-   */
-  test("a three-item batch says its omitted items were not returned, not that they were not read", async () => {
+  test("the first operation is returned even when its own block crosses the budget", async () => {
     const result = await call(harness(), {
-      reads: [{ path: "big-a.txt" }, { path: "big-b.txt" }, { path: "alpha.txt" }],
-    });
-    const text = textOf(result);
-    assert.match(text, /^\[read 1\/3: big-a\.txt\]\n/);
-    assert.ok(text.includes(notice(1, 3)), text.slice(-400));
-    assert.equal(text.includes("the rest was not read"), false, "item 2 was read and then discarded");
-    const details = result["details"] as Record<string, unknown>;
-    assert.deepEqual(
-      (details["items"] as Array<Record<string, unknown>>).map((item) => item["status"]),
-      ["read", "not-read", "not-read"],
-    );
-    assert.equal(details["omitted"], 2);
-  });
-
-  test("an item that cannot be read is one named line, not a failed call", async () => {
-    const text = textOf(
-      await call(harness(), {
-        reads: [{ path: "alpha.txt" }, { path: "absent.txt" }, { path: "beta.txt" }],
-      }),
-    );
-    assert.match(text, /\[read 1\/3: alpha\.txt\]\nALPHA_LINE/);
-    assert.match(text, /\[read 2\/3: absent\.txt — not read: ENOENT: no such file or directory, access '/);
-    assert.match(text, /\[read 3\/3: beta\.txt\]\nBETA_LINE/);
-  });
-
-  /** The contract's "at most one selector per item (or that item is rejected by name)". */
-  test("an item with two selectors is refused by name and the other items are returned", async () => {
-    const result = await call(harness(), {
+      path: "big.txt",
       reads: [
-        { path: "sample.txt", section: "Intro", key: "/service" },
-        { path: "alpha.txt" },
+        { offset: 1, limit: 400 },
+        { offset: 1, limit: 1 },
       ],
     });
     const text = textOf(result);
-    assert.match(
-      text,
-      /\[read 1\/2: sample\.txt — not read: read: "section" and "key" are mutually exclusive; pass exactly one of them\.\]/,
-    );
-    assert.match(text, /\[read 2\/2: alpha\.txt\]\nALPHA_LINE/);
+    assert.match(text, /^\[read 1\/2: big\.txt\]/);
+    assert.ok(Buffer.byteLength(text, "utf8") > READ_BATCH_MAX_BYTES, "one item alone may cross the budget");
     const details = result["details"] as Record<string, unknown>;
     assert.deepEqual(
       (details["items"] as Array<Record<string, unknown>>).map((item) => item["status"]),
-      ["error", "read"],
+      ["read", "not-read"],
     );
-  });
-
-  /** "The first item is always returned, because that case is the plain read." */
-  test("the first item is returned even when its own block crosses the budget", async () => {
-    const result = await call(harness(), { reads: [{ path: "huge.txt" }] });
-    const text = textOf(result);
-    assert.match(text, /^\[read 1\/1: huge\.txt\]\n/);
-    assert.ok(
-      Buffer.byteLength(text, "utf8") > READ_BATCH_MAX_BYTES,
-      "one item alone is over the budget and is still returned",
-    );
-    const details = result["details"] as Record<string, unknown>;
-    assert.deepEqual(
-      (details["items"] as Array<Record<string, unknown>>).map((item) => item["status"]),
-      ["read"],
-    );
-    assert.equal(details["omitted"], 0);
   });
 });
 
-describe("the batch form is validated before anything is read", () => {
-  test("neither path nor reads", async () => {
+describe("shape is validated before anything is read", () => {
+  test("an empty reads list and an empty item say how to read the whole file", async () => {
+    assert.equal(await rejection(harness(), { path: "sample.txt", reads: [] }), READ_BATCH_EMPTY_MESSAGE);
+    assert.equal(await rejection(harness(), { path: "sample.txt", reads: [{}] }), readItemEmptyMessage(1));
     assert.equal(
-      await rejection(harness(), {}),
-      'read: pass "path" or a non-empty "reads" list; one of them names what to read.',
+      await rejection(harness(), { path: "sample.txt", reads: [{ outline: false }] }),
+      readItemEmptyMessage(1),
     );
   });
 
-  test("path and reads together", async () => {
+  test("more than ten operations", async () => {
+    const reads = Array.from({ length: READ_BATCH_MAX_ITEMS + 1 }, () => ({ offset: 1, limit: 1 }));
+    assert.equal(await rejection(harness(), { path: "sample.txt", reads }), readBatchTooManyMessage());
+  });
+
+  test("a per-item path is the retired cross-file batch, refused by name", async () => {
     assert.equal(
-      await rejection(harness(), { path: "alpha.txt", reads: [{ path: "beta.txt" }] }),
-      'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.',
+      await rejection(harness(), {
+        path: "sample.txt",
+        reads: [{ path: "other.txt", offset: 1 }],
+      } as unknown as ReadReplacementInput),
+      readItemPathMessage(1),
+    );
+    assert.equal(
+      await rejection(harness(), { reads: [{ path: "other.txt" }] } as unknown as ReadReplacementInput),
+      readItemPathMessage(1),
+      "even with no top-level path, the item path is named before the missing-path refusal",
     );
   });
 
-  test("an empty reads list", async () => {
-    assert.equal(await rejection(harness(), { reads: [] }), 'read: "reads" is empty; name at least one file to read.');
-  });
-
-  /**
-   * T38/S9: a top-level field the batch form cannot honour is refused by name, never ignored. A
-   * silently dropped argument is a caller believing something was applied, which is the defect the
-   * top-level `edits` loss was, and `path` was already refused for the same reason.
-   */
-  test("a single-file field beside reads is refused by name instead of ignored", async () => {
-    const fields = [
-      ["offset", 2],
-      ["limit", 1],
-      ["section", "Project handbook"],
-      ["key", "/service"],
-      ["symbol", "validateSession"],
-    ] as const;
-    for (const [field, value] of fields) {
-      const params = { reads: [{ path: "alpha.txt" }], [field]: value } as ReadReplacementInput;
-      const message = await rejection(harness(), params);
-      assert.equal(message, readBatchFieldMessage(field), field);
-      assert.match(message, new RegExp(`"${field}"`), "the refusal names the field");
-      assert.match(message, /"reads"/, "the refusal names the form it conflicts with");
+  test("a legacy top-level field beside reads is refused by name, never merged or dropped", async () => {
+    for (const field of ["offset", "limit", "section", "key", "symbol"] as const) {
+      const params = { path: "sample.txt", reads: [{ offset: 1, limit: 1 }], [field]: field === "offset" ? 2 : "x" } as unknown as ReadReplacementInput;
+      assert.equal(await rejection(harness(), params), readBatchFieldMessage(field), field);
     }
-  });
-
-  test("more items than the bound", async () => {
-    const reads = Array.from({ length: READ_BATCH_MAX_ITEMS + 1 }, () => ({ path: "alpha.txt" }));
-    assert.equal(
-      await rejection(harness(), { reads }),
-      `read: "reads" accepts at most ${String(READ_BATCH_MAX_ITEMS)} items; split the call.`,
+    assert.match(
+      await rejection(harness(), { path: "sample.txt", reads: [{ offset: 1 }], outline: true }),
+      /top-level "outline" cannot be combined with "reads"/,
     );
   });
-});
 
-describe("malformed batch items are refused by name", () => {
-  test("a non-object item or one without a string path names the item", async () => {
+  test("mixed forms, unknown fields and wrong types are whole-call refusals by name", async () => {
     const cases: Array<[string, unknown, string]> = [
-      ["a string item", ["alpha.txt"], 'read: "reads" item 1 must be an object with a string "path".'],
-      ["a null item", [null], 'read: "reads" item 1 must be an object with a string "path".'],
-      ["a missing path", [{ offset: 2 }], 'read: "reads" item 1 must be an object with a string "path".'],
-      ["a numeric path", [{ path: 7 }], 'read: "reads" item 1 must be an object with a string "path".'],
       [
-        "a malformed second item",
-        [{ path: "alpha.txt" }, { path: false }],
-        'read: "reads" item 2 must be an object with a string "path".'],
+        "two selectors",
+        [{ symbol: "x", section: "Alpha" }],
+        'read: "symbol" and "section" are mutually exclusive; pass exactly one of them.',
+      ],
+      [
+        "selector with paging",
+        [{ key: "/service", limit: 2 }],
+        'read: "key" cannot be combined with "limit"; a selector returns one whole current span, and offset/limit page a plain read only.',
+      ],
+      [
+        "selector with outline",
+        [{ section: "Alpha", outline: true }],
+        'read: "reads" item 1: "outline" cannot be combined with "section"',
+      ],
+      ["unknown field", [{ offset: 1, units: "lines" }], 'read: "reads" item 1: unknown field "units"'],
+      ["non-object item", ["sample.txt"], 'read: "reads" item 1 must be an object naming one operation.'],
+      ["section empty", [{ section: "" }], 'read: "reads" item 1: "section" must be a non-empty string.'],
+      ["key number", [{ key: 2 }], 'read: "reads" item 1: "key" must be a string.'],
+      ["offset string", [{ offset: "2" }], 'read: "reads" item 1: "offset" must be a number.'],
+      ["outline string", [{ outline: "yes" }], 'read: "reads" item 1: "outline" must be a boolean.'],
     ];
     for (const [label, reads, expected] of cases) {
-      assert.equal(
-        await rejection(harness(), { reads } as unknown as ReadReplacementInput),
-        expected,
-        label,
-      );
+      const params = { path: "sample.txt", reads } as unknown as ReadReplacementInput;
+      const message = await rejection(harness(), params);
+      assert.ok(message.startsWith(expected), `${label}: ${message}`);
     }
+    // A valid first item does not save a call whose second item is mixed: nothing was read.
+    assert.match(
+      await rejection(harness(), {
+        path: "sample.txt",
+        reads: [{ offset: 1, limit: 1 }, { symbol: "x", key: "/a" }],
+      }),
+      /mutually exclusive/,
+    );
   });
 
-  test("a selector or paging field of the wrong type names the field", async () => {
-    const cases: Array<[string, Record<string, unknown>, string]> = [
-      ["section number", { path: "sample.txt", section: 2 }, 'read: "reads" item 1: "section" must be a non-empty string.'],
-      ["section empty", { path: "sample.txt", section: "" }, 'read: "reads" item 1: "section" must be a non-empty string.'],
-      ["key number", { path: "sample.txt", key: 2 }, 'read: "reads" item 1: "key" must be a string.'],
-      ["symbol number", { path: "sample.txt", symbol: 2 }, 'read: "reads" item 1: "symbol" must be a non-empty string.'],
-      ["symbol empty", { path: "sample.txt", symbol: "" }, 'read: "reads" item 1: "symbol" must be a non-empty string.'],
-      ["offset string", { path: "sample.txt", offset: "2" }, 'read: "reads" item 1: "offset" must be a number.'],
-      ["limit string", { path: "sample.txt", limit: "1" }, 'read: "reads" item 1: "limit" must be a number.'],
-    ];
-    for (const [label, item, expected] of cases) {
-      assert.equal(
-        await rejection(harness(), { reads: [item] } as unknown as ReadReplacementInput),
-        expected,
-        label,
-      );
-    }
+  test("reads without a path is refused in the host's missing-path words", async () => {
+    const message = await rejection(harness(), { reads: [{ offset: 1, limit: 1 }] });
+    assert.match(message, /^Validation failed for tool "read":\n  - path: missing/);
+  });
+});
+
+describe("legacy normalization", () => {
+  test("prepareArguments folds legacy top-level forms into reads:[one item] and leaves {path} alone", () => {
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts" }), { path: "a.ts" });
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts", offset: 10, limit: 3 }), {
+      path: "a.ts",
+      reads: [{ offset: 10, limit: 3 }],
+    });
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.md", section: "Intro" }), {
+      path: "a.md",
+      reads: [{ section: "Intro" }],
+    });
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts", outline: true }), {
+      path: "a.ts",
+      reads: [{ outline: true }],
+    });
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts", offset: 20, limit: 101, outline: true }), {
+      path: "a.ts",
+      reads: [{ offset: 20, limit: 101, outline: true }],
+    });
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts", outline: false }), { path: "a.ts" });
+    // Mixed legacy and already-canonical forms are left for the handler to refuse by name.
+    assert.deepEqual(prepareReadReplacementArguments({ path: "a.ts", section: "Intro", key: "/a" }), {
+      path: "a.ts",
+      section: "Intro",
+      key: "/a",
+    });
+    assert.deepEqual(normalizeLegacyReadArguments({ path: "a.ts", reads: [{ offset: 1 }] }), {
+      path: "a.ts",
+      reads: [{ offset: 1 }],
+    });
+    // The registered tool carries the same hook the host calls before validation.
+    assert.equal(harness().prepareArguments, prepareReadReplacementArguments);
+  });
+
+  test("a legacy range-plus-outline call outlines that window's symbols only (limit is a line count)", async () => {
+    const text = textOf(
+      await call(harness(), { path: "symbols.ts", offset: 5, limit: 3, outline: true }),
+    );
+    assert.equal(text.includes("BODY_Y"), false, text);
+    assert.ok(text.includes("- 5-7 function y(): number"), text);
+    assert.equal(text.includes("function x"), false, text);
+    // offset+limit count semantics: offset 10 limit 50 covers lines 10..59, so the y window
+    // (lines 5-7) is outside while z (9-11) intersects it but x (1-3) does not.
+    const counted = textOf(
+      await call(harness(), { path: "symbols.ts", reads: [{ offset: 10, limit: 50, outline: true }] }),
+    );
+    assert.ok(counted.includes("function z"), counted);
+    assert.equal(counted.includes("function y"), false, counted);
+    // An empty window answers honestly instead of inventing symbols.
+    const empty = textOf(
+      await call(harness(), { path: "symbols.ts", reads: [{ offset: 100, limit: 5, outline: true }] }),
+    );
+    assert.match(empty, /\(no symbols\)/);
   });
 });

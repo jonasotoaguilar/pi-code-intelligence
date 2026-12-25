@@ -47,7 +47,7 @@ const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', " 
 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
 const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
-const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "outline", "path", "reads", "section", "symbol"];
+const REPLACEMENT_READ_PARAMETERS = ["path", "reads"];
 const REPLACEMENT_EDIT_PARAMETERS = ["edits", "path"];
 
 let binary: string | undefined;
@@ -624,7 +624,7 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
           // The single-file form without its path, with and without a paging field.
           { calls: [{ tool: "read", args: {}, callId: "read-empty" }] },
           { calls: [{ tool: "read", args: { offset: 2 }, callId: "read-no-path" }] },
-          // Both read forms in one call, which the old `oneOf` excluded.
+          // A retired cross-file item (per-item path) inside the one file's reads.
           {
             calls: [
               { tool: "read", args: { path: "one.txt", reads: [{ path: "one.txt" }] }, callId: "read-both" },
@@ -666,12 +666,16 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
     assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
 
     const refused: ReadonlyArray<readonly [string, string]> = [
-      ["read-empty", 'read: pass "path" or a non-empty "reads" list; one of them names what to read.'],
+      ["read-empty", 'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{}'],
       [
         "read-no-path",
-        'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "offset": 2\n}',
+        'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "reads": [\n    {\n      "offset": 2\n    }\n  ]\n}',
       ],
-      ["read-both", 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'],
+      [
+        "read-both",
+        'read: "reads" item 1: "path" is not allowed inside "reads"; one call reads one file — ' +
+          "make a separate read call (or Code Mode call) per file.",
+      ],
       [
         "edit-no-path",
         'Validation failed for tool "edit":\n  - path: missing\n\nReceived arguments:\n{\n  "edits": [\n    {\n      "oldText": "ALPHA",\n      "newText": "alpha"\n    }\n  ]\n}',
@@ -686,7 +690,7 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
         (record) => record.event === "tool_call" && record.toolCallId === `probe-${callId}`,
       );
       const result = resultOf(run, `probe-${callId}`);
-      if (callId.startsWith("edit-")) {
+      if (callId.startsWith("edit-") || result === undefined) {
         // `edit` now declares required path/edits and no `files` property, so the host refuses
         // these at the declaration boundary before dispatch; either way nothing is written
         // (proven by the after-read below).
@@ -694,9 +698,10 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
         if (result !== undefined) assert.equal(text(result), message, callId);
         continue;
       }
-      // The host handed the call to a handler: the declaration admitted arguments the root union
-      // rejected, which is what "no root union keyword" means on the wire.
-      assert.ok(dispatched, `${callId} reached a handler instead of being refused by the declaration`);
+      // Either the declaration refused it (missing required path) or the handler refused it by
+      // name (the cross-file item passes the compact item schema): both refuse before any read,
+      // which the after-read below proves. A dispatched refusal must carry the named message.
+      assert.ok(!dispatched || result?.isError === true, `${callId} refused before any read`);
       assert.equal(result?.isError, true, `${callId} is reported as an error`);
       assert.equal(text(result), message, callId);
     }
@@ -706,25 +711,26 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
   });
 
   /**
-   * T38: the batch form refuses every single-file field by name, and the refusal happens before
-   * anything opens the target. The sentinel's access time is set to 2000, so a read of it would move
-   * it; its content is compared too, and a valid batch in the same run proves the form still works.
+   * T38/S13: a legacy top-level field beside an explicit `reads` list is refused by name, and the
+   * refusal happens before anything opens the target. The sentinel's access time is set to 2000, so
+   * a read of it would move it; its content is compared too, and a valid same-file reads call in
+   * the same run proves the form still works.
    */
-  test("batch read refuses every top-level single-file field without accessing its target", async (t) => {
+  test("reads refuses every legacy top-level field beside it without accessing its target", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
     const frozen = new Date("2000-01-01T00:00:00Z");
     let sentinelPath = "";
     let sentinelAtime = 0;
-    const reads = [{ path: "sentinel.txt" }];
+    const reads = [{ offset: 1, limit: 1 }];
     const fields: ReadonlyArray<readonly [string, unknown]> = [
       ["offset", 0],
       ["limit", 1],
       ["section", "Setup"],
       ["key", "/x"],
       ["symbol", "found"],
-      ["path", "sentinel.txt"],
+      ["outline", true],
     ];
 
     const run = await runCase({
@@ -740,9 +746,19 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
       plan: {
         steps: [
           ...fields.map(([field, value]) => ({
-            calls: [{ tool: "read", args: { reads, [field]: value }, callId: `field-${field}` }],
+            calls: [
+              { tool: "read", args: { path: "sentinel.txt", reads, [field]: value }, callId: `field-${field}` },
+            ],
           })),
-          { calls: [{ tool: "read", args: { reads: [{ path: "seed.txt" }] }, callId: "valid-batch" }] },
+          {
+            calls: [
+              {
+                tool: "read",
+                args: { path: "seed.txt", reads: [{ offset: 1, limit: 1 }, { offset: 2, limit: 1 }] },
+                callId: "valid-batch",
+              },
+            ],
+          },
         ],
         finalText: "read batch field refusals complete",
       },
@@ -754,22 +770,25 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
       assert.equal(refused?.isError, true, `${field} is refused`);
       assert.equal(
         text(refused),
-        field === "path"
-          ? 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'
-          : `read: "${field}" and "reads" are mutually exclusive; name it inside each "reads" item, ` +
-              "where it applies to that one read.",
+        field === "outline"
+          ? 'read: top-level "outline" cannot be combined with "reads"; put "outline": true inside a "reads" item ' +
+              '(legacy top-level forms are normalized only when "reads" is absent).'
+          : `read: top-level "${field}" cannot be combined with "reads"; put "${field}" inside a "reads" item ` +
+              '(legacy top-level forms are normalized only when "reads" is absent).',
         field,
       );
     }
 
     // The target was never opened: a read of it would have moved the access time set above.
-    assert.equal(statSync(sentinelPath).atimeMs, sentinelAtime, "a refused batch never accessed the sentinel");
+    assert.equal(statSync(sentinelPath).atimeMs, sentinelAtime, "a refused reads call never accessed the sentinel");
     assert.equal(readFileSync(sentinelPath, "utf8"), SAMPLE_TEXT);
 
-    // A valid batch in the same run is framed and returned, so the refusals did not break the form.
+    // A valid same-file reads call in the same run is framed and returned, so the refusals did
+    // not break the form.
     const valid = resultOf(run, "probe-valid-batch");
     assert.equal(valid?.isError, false, text(valid));
-    assert.equal(text(valid), `[read 1/1: seed.txt]\n${SAMPLE_TEXT}`);
+    assert.match(text(valid), /^\[read 1\/2: seed\.txt\]/);
+    assert.match(text(valid), /\[read 2\/2: seed\.txt\]/);
   });
 });
 

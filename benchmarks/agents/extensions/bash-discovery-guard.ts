@@ -21,7 +21,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export const BASH_DISCOVERY_GUARD_BLOCK_REASON =
   "Blocked discovery bash (first this session): use search instead — e.g. search({query:\"X\"}) or " +
   "search({query:\"who calls X?\"}) for definitions/callers/tests in one call, or " +
-  "read({path,outline:true}) then read({reads:[...]}) offsets for a large file. " +
+  "read({path,reads:[{outline:true}]}) then read({path,reads:[{offset,limit}]}) ranges for a large file. " +
   "Next step: retry the exploration with search/outline; builds, tests and git remain bash.";
 
 const DISCOVERY_COMMANDS: ReadonlySet<string> = new Set([

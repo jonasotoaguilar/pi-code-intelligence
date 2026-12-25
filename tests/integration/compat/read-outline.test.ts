@@ -9,7 +9,7 @@ import { findPi, makeScratch, type Scratch } from "./support.ts";
 
 /**
  * T1 on the real pinned host: a direct plain read the host truncates gains the bounded structural
- * continuation, while a batch item and a nested codemode read of the same file do not. The faux
+ * continuation, while `reads` range items and a nested codemode read of the same file do not. The faux
  * provider issues the calls; no model or network is involved, and an unavailable host skips as the
  * sibling compat cases do.
  */
@@ -36,9 +36,13 @@ const PLAN: CompatProbePlan = {
     {
       calls: [
         { tool: "read", args: { path: BIG }, callId: "outline-direct" },
-        { tool: "read", args: { path: BIG, outline: true }, callId: "outline-explicit" },
+        { tool: "read", args: { path: BIG, reads: [{ outline: true }] }, callId: "outline-explicit" },
         { tool: "read", args: { path: BIG, outline: true, symbol: "tailFn" }, callId: "outline-mixed" },
-        { tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-batch" },
+        {
+          tool: "read",
+          args: { path: BIG, reads: [{ offset: 1, limit: 2 }, { offset: 3, limit: 2 }] },
+          callId: "outline-reads",
+        },
         { tool: "codemode", args: { code: NESTED_SCRIPT }, callId: "outline-nested" },
       ],
     },
@@ -46,7 +50,15 @@ const PLAN: CompatProbePlan = {
     // the host before dispatch, so it produces no tool events of its own to assert on.
     { calls: [{ tool: "read", args: { reads: [] }, callId: "outline-empty-reads" }] },
     { calls: [{ tool: "read", args: { path: BIG, outline: true, reads: [] }, callId: "outline-empty-mixed" }] },
-    { calls: [{ tool: "read", args: { reads: [{ path: BIG }] }, callId: "outline-after" }] },
+    {
+      calls: [
+        {
+          tool: "read",
+          args: { path: BIG, reads: [{ offset: 1, limit: 1 }, { offset: 2, limit: 1 }] },
+          callId: "outline-after",
+        },
+      ],
+    },
   ],
   finalText: "read outline complete",
 };
@@ -110,8 +122,8 @@ async function runCase(): Promise<HostRun> {
   });
 }
 
-describe("on the real host a truncated direct read gains the outline, batch and nested reads do not", () => {
-  test("direct plain read maps the omitted tail; batch and codemode-nested reads stay native", async (t) => {
+describe("on the real host a truncated direct read gains the outline, reads items and nested reads do not", () => {
+  test("direct plain read maps the omitted tail; reads items and codemode-nested reads stay native", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
@@ -144,12 +156,14 @@ describe("on the real host a truncated direct read gains the outline, batch and 
       'read: "outline" cannot be combined with "symbol"; outline lists a whole file\'s symbols without reading its contents.',
     );
 
-    const batch = text(resultOf(run, "probe-outline-batch"));
-    assert.equal(batch.includes("[read outline:"), false, "a batch item gained an outline footer");
+    const readsItems = text(resultOf(run, "probe-outline-reads"));
+    assert.equal(readsItems.includes("[read outline:"), false, "a reads range item gained an outline footer");
+    assert.match(readsItems, /\[read 1\/2: src\/big\.ts\]/);
+    assert.match(readsItems, /\[read 2\/2: src\/big\.ts\]/);
 
-    // Legacy schema behavior, preserved exactly: `reads` keeps `minItems: 1`, so on the real
-    // host an empty list fails host validation before dispatch — alone, and beside
-    // `outline: true` alike. The handler's named refusals are what a direct call reaches
+    // Schema behavior, preserved exactly: `reads` keeps `minItems: 1` (beside required
+    // `path`), so on the real host an empty list fails host validation before dispatch —
+    // alone, and beside a top-level `outline` alike. The handler's named refusals are what a direct call reaches
     // (pinned in the unit suite); on the host the empty list never dispatches at all: no
     // `tool_call` and no `tool_result` record exists for either id, while the provider turns
     // carrying them were served (4 steps + final) and later calls still execute.
@@ -163,7 +177,7 @@ describe("on the real host a truncated direct read gains the outline, batch and 
       [1, 2, 3, 4, 5],
       "every step, including the two refused empty lists, was served",
     );
-    assert.ok(text(resultOf(run, "probe-outline-after")).includes("[read 1/1: src/big.ts]"), "calls after the refused empty lists still execute");
+    assert.ok(text(resultOf(run, "probe-outline-after")).includes("[read 1/2: src/big.ts]"), "calls after the refused empty lists still execute");
 
     const nested = text(resultOf(run, "probe-outline-nested"));
     assert.match(nested, /Script completed/, `the codemode script did not complete: ${nested.slice(0, 400)}`);

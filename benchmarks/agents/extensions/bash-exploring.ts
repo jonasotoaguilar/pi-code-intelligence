@@ -41,7 +41,7 @@ export const BASH_EXPLORING_PROMPT_SNIPPET =
 
 export const BASH_EXPLORING_PROMPT_GUIDELINES = [
   "Explore with bash_exploring({query:\"who calls X?\"}) and combined same-anchor questions before reading files; never bash grep/rg/find/ls/cat/sed/awk to discover code.",
-  "Use read({path,outline:true}) then read({reads:[...]}) for large-file ranges search did not show; callers are direct only and tests are static candidates.",
+  "Use read({path,reads:[{outline:true}]}) then read({path,reads:[{offset,limit}]}) for large-file ranges search did not show; callers are direct only and tests are static candidates.",
 ] as const;
 
 export function createBashExploringTool(deps: UnifiedSearchDeps = {}) {

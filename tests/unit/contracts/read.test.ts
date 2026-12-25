@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import {
   READ_BATCH_MAX_BYTES,
   READ_BATCH_MAX_ITEMS,
-  READ_BATCH_REQUIRED_MESSAGE,
+  READ_PATH_REQUIRED_MESSAGE,
   READ_PROMPT_GUIDELINES,
   READ_PROMPT_SNIPPET,
   readBatchBudgetNotice,
@@ -66,10 +66,13 @@ describe("read contract", () => {
 
   test("the compact item schema moves validation into the handler and names its refusals", () => {
     const section = readSection();
-    assert.match(section, /`reads` is a compact array of `{}` items with `minItems: 1`/);
+    assert.match(section, /`reads` is optional \(omitted = the native whole-file read\)/);
+    assert.match(section, /`minItems: 1`, `maxItems: 10`/);
     for (const message of [
-      'read: "reads" item 2 must be an object with a string "path".',
+      'read: "reads" item 2 must be an object naming one operation.',
       'read: "reads" item 2: "section" must be a non-empty string.',
+      'read: "reads" item 1: "path" is not allowed inside "reads"; one call reads one file — make a separate read call (or Code Mode call) per file.',
+      'read: "reads" item 1 is empty; name one operation (offset/limit range, outline:true, symbol, key or section) — omit "reads" entirely to read the whole file.',
     ]) {
       assert.ok(section.includes(message), `the contract quotes the refusal: ${message}`);
     }
@@ -79,14 +82,14 @@ describe("read contract", () => {
     const section = readSection();
     assert.ok(
       section.includes(
-        "Path to the file to read (relative or absolute) Required for a single-file read; use `reads` for a batch.",
+        "Path to the file to read (relative or absolute) The one file this call reads; use `reads` for several operations on it, or omit `reads` for the whole file.",
       ),
       "the contract quotes the shipped path description suffix",
     );
-    assert.ok(section.includes(READ_BATCH_REQUIRED_MESSAGE), "the contract quotes the empty-call refusal");
+    assert.ok(section.includes(READ_PATH_REQUIRED_MESSAGE), "the contract quotes the empty-call refusal");
     assert.ok(section.includes('Validation failed for tool "read":'), "the contract quotes the host refusal");
-    assert.ok(section.includes("{offset:1}"), "the contract names the single-file call without path");
-    assert.ok(section.includes("read.ts:1847-1853"), "the contract cites the missing-path branch");
+    assert.ok(section.includes("{offset:1}"), "the contract names the operation call without path");
+    assert.ok(section.includes("read.ts:2163"), "the contract cites the missing-path branch");
   });
 
   test("the bound is one budget and one item count, stated the same way everywhere", () => {
@@ -111,9 +114,8 @@ describe("read contract", () => {
       "`path` is the host's object plus one sentence on its description",
     );
     assert.match(section, /form rule is the handler's/);
-    assert.match(section, /single-file form requires `path`/);
-    assert.match(section, /batch form requires `reads`/);
-    assert.ok(section.includes("minItems: 1"), "an empty batch is still a schema violation");
+    assert.match(section, /`path` is required, `reads` is optional/);
+    assert.ok(section.includes("minItems: 1"), "an empty reads list is still a schema violation");
     // The retained provider citations, which are the backing for "not portable".
     for (const citation of [
       "anthropic-messages.ts:1833",
@@ -146,7 +148,7 @@ describe("read contract", () => {
     for (const field of ["offset", "limit", "section", "key", "symbol"]) {
       assert.ok(section.includes(`\`${field}\``), `the exclusive single-file field is named: ${field}`);
     }
-    assert.match(section, /now gets an error instead of a batch with the field ignored/);
+    assert.match(section, /now gets an error instead of a multi-operation call with the field ignored/);
   });
 
   test("the selector refusals say which side refuses and which formats are read first", () => {
@@ -211,13 +213,15 @@ describe("read contract", () => {
     }
     assert.equal(section.includes("`outline` is not shipped"), false, "the explicit outline shipped");
     assert.equal(section.includes("no `outline` parameter exists"), false, "the narrowing clause is gone");
-    assert.ok(section.includes('read({path:"big.ts",outline:true})'), "the contract shows the outline-first workflow");
+    assert.ok(section.includes('read({path:"big.ts",reads:[{outline:true}]})'), "the contract shows the outline-first workflow");
+    assert.ok(section.includes("offset: 20, limit: 101"), "the contract states the limit-count window example");
     assert.ok(section.includes("100 symbols"), "the contract states the symbol cap");
     assert.ok(section.includes("8192"), "the contract states the listing byte cap");
     assert.ok(section.includes("1 MiB"), "the contract states the source capture cap");
     assert.ok(section.includes("unsupported-language"), "the contract names the unsupported refusal");
     for (const message of [
-      'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.',
+      'read: top-level "outline" cannot be combined with "reads"; put "outline": true inside a "reads" item (legacy top-level forms are normalized only when "reads" is absent).',
+      'read: "reads" item 1: "outline" cannot be combined with "section"; an outline item is a range {offset?,limit?,outline:true} with no selector.',
       'read: "outline" cannot be combined with "<field>"; outline lists a whole file\'s symbols without reading its contents.',
       "read: outline for <path> was refused: the captured bytes are not valid UTF-8.",
       "read: outline for <path> was refused: parser failure (the file does not parse under its registered grammar).",

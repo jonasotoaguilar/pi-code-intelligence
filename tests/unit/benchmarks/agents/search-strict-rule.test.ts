@@ -135,7 +135,7 @@ test("SB section: strict prohibition, bridge examples, exact production params, 
   const text = SEARCH_STRICT_RULE_TEXT;
   const bytes = Buffer.byteLength(text, "utf8");
   assert.ok(bytes <= 1200, `section fits the 1200-byte budget (got ${bytes})`);
-  assert.equal(bytes, 1199, "section is exactly the pinned 1199 UTF-8 bytes");
+  assert.equal(bytes, 1198, "section is exactly the pinned 1198 UTF-8 bytes");
   assert.match(text, /NEVER/i, "prohibition-style strict rule");
   assert.match(text, /prohibit/i);
   for (const cmd of ["cat", "grep", "rg", "sed", "find", "ls", "awk"]) {
@@ -150,9 +150,9 @@ test("SB section: strict prohibition, bridge examples, exact production params, 
     "same-anchor definition+callers+tests in one combined query",
   );
   assert.ok(text.includes('search({query:"src/**/*.ts"})'), "path/glob listing form");
-  assert.ok(text.includes('read({path:"big.ts",outline:true})'), "outline form");
+  assert.ok(text.includes('read({path:"big.ts",reads:[{outline:true}]})'), "outline form");
   assert.ok(
-    text.includes('read({reads:[{path:"big.ts",offset:10,limit:20}]})'),
+    text.includes('read({path:"big.ts",reads:[{offset:10,limit:20}]})'),
     "batched reads with offsets form",
   );
   // Cost/turn efficiency: combined regex, broad-term paging, context bodies (no per-anchor/per-scope loops).

@@ -17,7 +17,7 @@ export const TOOL_ROUTING_TEXT = `Context Engine rule: exploration is search gat
 - search is the primary exploration tool (definitions, callers, imports, tests, impact, flow, related, paths, text); no bash cat/grep/rg/sed/find/ls for source; bash stays for builds/tests/git/scripts.
 - python/sed edits: edit({path,edits:[...]}) per known file (text {oldText,newText,replace_all?}, lines {range,content}, symbol {symbol,part,content}); rewrite preview then {planRef} for multi-file/AST/unknown.
 - search shapes: one call per anchor; regex:true whenever the query contains |, groups or \\ escapes (otherwise it is literal); sets use files_with_matches or count; inventory/sets use one search with regex/include/context directly instead of find/cat loops; context only for bodies; no per-package loops. Trust Stop complete-within-scope and stop; partial obey limit once; never re-grep; empty is not absence.
-- read: reads[]; outline:true, symbol, section or key on big/unknown files; never re-read delivered output.
+- read: path + reads[] (ranges, outline:true, symbol, section/key items); one file per call; never re-read delivered output.
 - edit replaces oldText: keep the anchor in newText when inserting; rename/multi-file literal: rewrite preview directly (no pre-search/ls), apply {planRef}, verify once with the project test command.
 - verify: focused tests while iterating, full suite once; bash for commands.`;
 export function toolRoutingTextFor(selectedTools: readonly string[]): string {

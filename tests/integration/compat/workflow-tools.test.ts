@@ -127,16 +127,17 @@ const PLAN: CompatProbePlan = {
   steps: [
     { calls: [{ tool: "search", args: { query: "src/**/*.mjs" }, callId: "glob" }] },
     {
+      // One file per read call (S13): the two bounded ranges are parallel calls in one step.
       calls: [
         {
           tool: "read",
-          args: {
-            reads: [
-              { path: ALPHA, offset: 2, limit: 3 },
-              { path: BETA, offset: 2, limit: 4 },
-            ],
-          },
-          callId: "bounded-read",
+          args: { path: ALPHA, reads: [{ offset: 2, limit: 3 }] },
+          callId: "bounded-read-alpha",
+        },
+        {
+          tool: "read",
+          args: { path: BETA, reads: [{ offset: 2, limit: 4 }] },
+          callId: "bounded-read-beta",
         },
       ],
     },
@@ -204,7 +205,7 @@ function bashValue(section: string, stage: string): BashRunValue {
 }
 
 describe("one alternative workflow across exploration, implementation and verification", () => {
-  test("search glob, bounded batched read, grouped RED tests, grouped edits, focused GREEN", async (t) => {
+  test("search glob, bounded parallel reads, grouped RED tests, grouped edits, focused GREEN", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
@@ -253,11 +254,13 @@ describe("one alternative workflow across exploration, implementation and verifi
       assert.ok(globText.includes(path), `the glob did not list ${path}: ${globText}`);
     }
 
-    // Exploration: one batched read returns exactly the bounded ranges of the two needed
+    // Exploration: parallel bounded reads return exactly the bounded ranges of the two needed
     // files — no unrelated lines from those files, and nothing from the unrelated file.
-    const bounded = resultOf(run, "probe-bounded-read");
-    assert.equal(bounded?.isError, false);
-    const boundedText = text(bounded);
+    const boundedAlpha = resultOf(run, "probe-bounded-read-alpha");
+    const boundedBeta = resultOf(run, "probe-bounded-read-beta");
+    assert.equal(boundedAlpha?.isError, false);
+    assert.equal(boundedBeta?.isError, false);
+    const boundedText = `${text(boundedAlpha)}\n${text(boundedBeta)}`;
     for (const needed of [
       "export function alpha(value) {",
       "return value + 1;",

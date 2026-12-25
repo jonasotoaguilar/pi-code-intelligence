@@ -241,9 +241,9 @@ test("argument shapes are counted, so the same-name options are visible in the r
     records: [
       observed("tool_execution_start", 1_200, {
         toolName: "read",
-        args: { reads: [{ path: "lib/a.js" }, { path: "lib/b.js", offset: 10, limit: 5 }] },
+        args: { path: "lib/a.js", reads: [{ offset: 1, limit: 5 }, { offset: 10, limit: 5 }] },
       }),
-      observed("tool_execution_start", 1_300, { toolName: "read", args: { reads: [{ path: "lib/c.js" }] } }),
+      observed("tool_execution_start", 1_300, { toolName: "read", args: { path: "lib/c.js", reads: [{ offset: 2, limit: 3 }] } }),
       observed("tool_execution_start", 1_400, {
         toolName: "edit",
         args: { files: [{ path: "lib/a.js", edits: [{}] }, { path: "lib/b.js", edits: [{}] }] },
@@ -322,12 +322,12 @@ test("a cd word is counted anywhere in a bash command and only first when it lea
   assert.deepEqual(metrics.argumentCounts.commandCd, { calls: 2, first: 1 });
 });
 
-test("a batched read counts its ranges without changing what filesRead saw", () => {
+test("a same-file reads call counts its operations and its one path", () => {
   const metrics = extractMetrics({
     records: [
       observed("tool_execution_start", 1_200, {
         toolName: "read",
-        args: { reads: [{ path: "lib/a.js" }, { path: "lib/b.js" }] },
+        args: { path: "lib/a.js", reads: [{ offset: 1, limit: 5 }, { offset: 9, limit: 2 }] },
       }),
     ],
     backendTools: BACKEND_TOOLS,
@@ -336,7 +336,7 @@ test("a batched read counts its ranges without changing what filesRead saw", () 
   });
 
   assert.deepEqual(metrics.argumentCounts.reads, { calls: 1, ranges: 2 });
-  assert.deepEqual(metrics.filesRead, [], "filesRead still reads the single path argument only");
+  assert.deepEqual(metrics.filesRead, ["lib/a.js"], "filesRead reads the single top-level path argument");
 });
 
 test("time to first tool is measured from the prompt to the first tool call", () => {

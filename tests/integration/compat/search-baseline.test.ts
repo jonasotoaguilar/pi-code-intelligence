@@ -127,7 +127,7 @@ describe("the shipped search and bash baseline on the real host", () => {
     assert.deepEqual(owner(run, "bash")?.parameterKeys, ["command", "timeout", "workdir"]);
     assert.equal(owner(run, "read")?.path, PROBE_EXTENSION, "this package owns the compatible read");
     assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns the compatible edit");
-    assert.ok(owner(run, "read")?.parameterKeys?.includes("reads"), "read publishes its batch form");
+    assert.ok(owner(run, "read")?.parameterKeys?.includes("reads"), "read publishes its reads form");
     assert.deepEqual(owner(run, "edit")?.parameterKeys, ["edits", "path"], "edit publishes the unified path + edits schema");
 
     // `workdir` applies to its own call only: the next call starts from the session cwd again.
