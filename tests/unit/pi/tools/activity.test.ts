@@ -70,7 +70,11 @@ describe("activity tool registration", () => {
     assert.equal(search.parameters, ActivitySearchInputSchema);
     assert.equal(get.parameters, ActivityGetInputSchema);
     assert.match(search.description, /local/i);
+    assert.match(search.description, /FIRST tool call of every task/i);
+    assert.match(search.description, /never skip/i);
     assert.match(get.description, /bounded/i);
+    assert.match(String(search.promptSnippet ?? ""), /activity_search/);
+    assert.ok((search.promptGuidelines ?? []).some((line) => /FIRST tool call/i.test(line)));
 
     assert.equal(Value.Check(ActivitySearchInputSchema, { query: "token", limit: 5 }), true);
     assert.equal(Value.Check(ActivitySearchInputSchema, { query: "token", limit: 5000 }), false);

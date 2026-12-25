@@ -343,10 +343,13 @@ describe("the plain read is the host's own contract", () => {
     assert.equal(joined.includes("no `outline` parameter exists"), false, "the old narrowing clause is gone");
     assert.ok(Buffer.byteLength(joined, "utf8") <= 600, "guidelines stay inside the 600-byte budget");
     const properties = (
-      JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
+      JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     assert.equal("outline" in properties, true, "the explicit outline parameter is declared");
     assert.equal("symbols" in properties, false, "no top-level symbols[] parameter");
+    assert.match(String(properties["section"]?.description), /Markdown heading/i);
+    assert.match(String(properties["key"]?.description), /JSON Pointer/i);
+    assert.match(String(properties["symbol"]?.description), /definition range/i);
   });
 
   test("outline:false follows the normal read byte for byte", async () => {

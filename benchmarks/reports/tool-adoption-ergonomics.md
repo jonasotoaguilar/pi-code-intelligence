@@ -28,10 +28,10 @@ Date: 2026-12-25. Iterative benchmark cycle under the owner-authorized **$5** cy
 
 Key adoption outcomes (cycle 1 → cycle 2):
 - **Activity:** 21/24 → **24/24** activity-capable cells called `activity_search` (every task, both reps; including the direct-read task that previously skipped); cycle 3 workflow confirmed **32/32** activity-capable cells.
-- **Rewrite:** **14/14** rewrite-bulk cells used rewrite preview+apply (2 calls each; total 28 rewrite calls) after the task and description bridge; also used in 3 workflow refactor cells (6 calls).
-- **Read selectors:** cycle 2 used `symbol` 6, `section` 5, `key` 3, `reads` batch 4 (cycle 1 also used `outline` 2); `read symbol` failures **0** after the scope fix.
+- **Rewrite:** cycle 2 tooling **14/14** rewrite-bulk cells used rewrite preview+apply (2 calls each; total 28 rewrite calls) after the task and description bridge; cycle 3 workflow also used it in 3 refactor cells (6 calls).
+- **Read selectors:** cycle 2 used `symbol` 6, `section` 5, `key` 3, `reads` batch 4 (cycle 1 used `outline` 4 times in CFB r0, S r0/r1 and TG r1); `read symbol` failures **0** after the scope fix.
 - **Search:** structural denials/fallback errors **0/0** (cycle 1 had many scope-denial errors); search was correctly skipped on direct known-file read tasks in some arms (decision-based guidance).
-- **Edit (cycle 3 workflow):** 77 valid file-level `replace_all` placements, **0 misplaced/nested `replace_all`**, only 1 genuine oldText mismatch and 1 malformed edits entry (both unrelated to placement), versus 10 placement refusals in the prior matrix.
+- **Edit (cycle 3 workflow):** 77 valid file-level `replace_all` placements, **0 misplaced/nested `replace_all`**, only 1 genuine oldText mismatch and 1 malformed edits entry (both unrelated to placement), versus repeated placement refusals in the prior matrix.
 
 ### Workflow validation cycle 3 (56/56 verified, $0.245973; 4 tasks × 2 reps)
 
