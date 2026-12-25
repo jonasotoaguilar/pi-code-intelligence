@@ -1899,6 +1899,30 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.doesNotMatch(textOf(past), /\[search: no match within scope\/coverage; empty is not proof of absence\]/);
   });
 
+  test("literal regex-looking empty query hints regex:true without changing literal semantics", async () => {
+    await fixture.write("packages/regex-hint/sample.ts", "res.links = function (links) { return links; };\n");
+    const tool = createSearchTool(deps({ structural: fakeStructural({ open: { status: "unavailable", detail: "none" } }) })) as unknown as Registered;
+    const literal = await tool.execute(
+      "regex-hint-literal",
+      { query: "res\\.|proto\\.", scope: "packages/regex-hint" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(literal["isError"], undefined, textOf(literal));
+    assert.match(textOf(literal), /No matches found/, textOf(literal));
+    assert.match(textOf(literal), /pass regex:true/, textOf(literal));
+    const regex = await tool.execute(
+      "regex-hint-regex",
+      { query: "res\\.|proto\\.", regex: true, scope: "packages/regex-hint" },
+      undefined,
+      undefined,
+      toolContext(fixture.root),
+    );
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.doesNotMatch(textOf(regex), /pass regex:true/, textOf(regex));
+  });
+
   test("sorts fallback pages by the full path of timestamped filenames", async () => {
     const scope = "exports";
     const names = ["2026-12-20T10-notes.txt", "2026-12-20T10:30:00Z.txt"];

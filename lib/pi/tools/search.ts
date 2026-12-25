@@ -828,6 +828,21 @@ function resultText(value: { readonly content?: unknown }): string {
 
 const EMPTY_NOTE = "[search: no match within scope/coverage; empty is not proof of absence]";
 
+/**
+ * A literal query that looks like a regular expression is the common footgun (`res\\.|proto\\.`):
+ * explain the missing `regex: true` on an empty result instead of leaving the model to guess why
+ * literal search found nothing. The actual matching stays literal, unchanged.
+ */
+function regexLiteralHint(query: string, regex: boolean | undefined): string {
+  if (regex === true) {
+    return "";
+  }
+  if (!/(?:\\[.\\+*?()\[\]{}|^$]|\||\.\*|\.\+|\[[^\]]+\]|\([^)]*\))/u.test(query)) {
+    return "";
+  }
+  return "[search hint: query looks like a regex; pass regex:true to treat it as a pattern (current match was literal)]";
+}
+
 /* -------------------------------------------------------------------------- */
 /* The tool                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -1289,7 +1304,7 @@ export function createSearchTool(
           details: { mode },
         });
         const emptyOutcome = (footer: string): SearchOutcome => ({
-          text: `${scopedHeader} literal\n${emptyBody}${footer}\n${EMPTY_NOTE}`,
+          text: `${scopedHeader} literal\n${emptyBody}${footer}\n${regexLiteralHint(params.query, params.regex) === "" ? "" : `${regexLiteralHint(params.query, params.regex)}\n`}${EMPTY_NOTE}`,
           details: { mode },
         });
         switch (outcome.status) {
@@ -1404,7 +1419,7 @@ export function createSearchTool(
       const anchor = scopeRoot ?? workspace.root;
       const cap = params.limit ?? SEARCH_PATH_LIMIT;
       const emptyOutcome = (footer: string): SearchOutcome => ({
-        text: `${scopedHeader}\n${outputMode === "count" ? "count: 0" : "No matches found"}${footer}\n${EMPTY_NOTE}`,
+        text: `${scopedHeader}\n${outputMode === "count" ? "count: 0" : "No matches found"}${footer}\n${regexLiteralHint(params.query, params.regex) === "" ? "" : `${regexLiteralHint(params.query, params.regex)}\n`}${EMPTY_NOTE}`,
         details: { mode },
       });
       interface Candidate { readonly abs: string; readonly display: string }
@@ -1475,7 +1490,8 @@ export function createSearchTool(
     if (mode === "text") {
       if (hasGranularity) return providerTextOutcome();
       const text = await hostText(literalTerm(params.query));
-      return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}`, details: { mode } };
+      const emptyHint = /^(?:no matches|no files)/i.test(text) ? regexLiteralHint(params.query, params.regex) : "";
+      return { text: `${scopedHeader} literal\n${text}${noteIfEmpty(text)}${emptyHint === "" ? "" : `\n${emptyHint}`}`, details: { mode } };
     }
 
     if (mode === "path") {

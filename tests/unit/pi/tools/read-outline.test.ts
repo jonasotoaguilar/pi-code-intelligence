@@ -1315,6 +1315,31 @@ describe("explicit outline returns a bounded symbol listing with no file body", 
     assert.deepEqual(details["symbols"], EXPLICIT_SYMBOLS);
   });
 
+  test("outline lists function-valued member/export assignments (CommonJS/prototype style)", async () => {
+    write(
+      "assigned.js",
+      [
+        "const x = 1;",
+        "",
+        "exports.validateTimeout = function validateTimeout(value) {",
+        "  return value;",
+        "};",
+        "",
+        "res.links = function (links) {",
+        "  return links;",
+        "};",
+        "",
+        "app.helper = (item) => item + 1;",
+      ].join("\n"),
+    );
+    const result = await call(harness(), { path: "assigned.js", outline: true });
+    const text = textOf(result);
+    assert.match(text, /- 3-5 function exports\.validateTimeout\(value\)/, text);
+    assert.match(text, /- 7-9 function res\.links\(links\)/, text);
+    assert.match(text, /- 11-11 function app\.helper\(item\)/, text);
+    assert.equal(text.includes("return value"), false, "no body text leaks into the outline");
+  });
+
   test("CRLF, BOM and Unicode content keep exact ranges and leak no body", async () => {
     const source = EXPLICIT_SOURCE.replace("return state.id", "return \"café € 😀\" === state.id ? true : state.id");
     const bytes = Buffer.concat([
