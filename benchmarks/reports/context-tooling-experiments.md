@@ -25,13 +25,9 @@ Trace defect: `read({path,outline:true})` missed CommonJS/prototype assignments 
 - Contracts updated in `contracts/TOOL_CONTRACTS.md`.
 - Limitation: outline lists declarations/bindings only; imports are references (not listed), as documented.
 
-### 2. `search` accepts grep-style `path` as a scope alias
+### 2. Rejected/reverted in follow-up: `search path` alias
 
-Trace defect found in arch (CFQ `vitest-stringify-relations`): the model sent `path:"packages"` 7 times alongside `query` (and often `scope`), every call was rejected by strict schema (`path: unknown field`), costing turns/tokens and driving fallback loops. Product fix:
-
-- `SearchInputSchema` accepts optional `path` (workspace-relative root alias). If `scope` is omitted, `path` becomes the scope; if both are present they must normalize to the same spelling (`./src/` == `src`), otherwise the call fails by name before any provider/read: `"path" and "scope" name different roots ("docs" vs "src"); pass one root as "scope"`.
-- Never widens authorization/scope; the same `resolveReadablePath` validation runs on the effective scope.
-- Contract/docs and prompt budget updated: parameter descriptions 1030 bytes, total search prompt metadata 3268 (cap 4300); tests cover schema acceptance, path==scope equivalence, conflict refusal before search.
+An arch CFQ trace showed 7 rejected calls because the model sent grep-style `path`; a temporary `path`→`scope` alias was added in #120, then removed after design review: two names for one root duplicated the contract, added validation/schema bytes and contradicted the no-patch rule. `scope` remains the sole canonical field; `path` is rejected like other unknown fields. The root issue is vocabulary drift, not a second field.
 
 ### 3. Existing prior-cycle fixes kept
 
@@ -72,6 +68,6 @@ All were real product gates default-off implemented with unit/integration tests 
 ## Validation and metrics
 
 - Focused unit tests: read-outline + languages 76/76; search + contracts 178/178 before arch run; typecheck pass; boundaries pass.
-- Arch validation after final fixes (CFQ, 1 rep, 8 tasks, 8/8 verified): 943,713 tokens / 48 turns / $0.048659; prior CFQ arch screen (before outline/path-alias fixes): 996,781 tokens / 52 turns / $0.048714 and 7 rejected `path: unknown field` search calls. Post-fix rejected path calls: 0 (descriptive 1-rep signal, not statistical proof).
+- Arch validation with outline fixes + temporary alias (CFQ, 1 rep, 8 tasks, 8/8 verified): 943,713 tokens / 48 turns / $0.048659; prior CFQ arch 996,781 / 52 turns / $0.048714. The alias was subsequently reverted as a design correction; outline fixes remain.
 - Historical comparison context: fixed native workflow baseline 8/8 499,569 tok/$0.025587/52t/212.8s; tooling baseline 6/6 144,065/$0.007512/27t/66.3s. Arch has no separate fixed native baseline; the same-cycle S/CFQ readings above are descriptive (1 rep, high variance).
-- Honest limit: no new token-cost breakthrough was found in this wave; the durable result is two general tool-defect fixes (cross-language outline extraction, grep-style `path` alias) plus documented negative evidence for compaction/affordances/readBudget/guard. Remaining token gap requires language-neutral capabilities/state/IO-level changes not yet shown to work; prompt-only and retroactive-pruning shortcuts did not.
+- Honest limit: no new token-cost breakthrough was found in this wave; the durable result is one general tool-defect fix (cross-language outline extraction) plus documented negative evidence for compaction/affordances/readBudget/guard. Remaining token gap requires language-neutral capabilities/state/IO-level changes not yet shown to work; prompt-only and retroactive-pruning shortcuts did not.
