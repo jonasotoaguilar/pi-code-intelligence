@@ -65,7 +65,20 @@ Comparison to the pre-change screen (`S,CN,CO` on workflow/tooling):
 - `CO` (code-only) improved sharply on workflow: 385,201→211,244 tokens (-45%), $0.017698→$0.011232, 26→19 turns, 91.0→54.4 s, with 15 codemode calls. It also beat `CN` strongly on `hard` (197,520 vs 430,874 tokens; 22 vs 34 turns; $0.011286 vs $0.019373). It was still worse than `S`/`CN` on tooling tokens/cost and worse than `CN` on arch tokens/cost.
 - `S` stayed close on workflow tokens (352,646→350,187) and best on tooling; `CN` remained best on arch. No single exposure dominates across suites; no default role/model exposure change was made from 1-rep observations.
 - Tool usage shifted with the new read schema: read calls dropped in favor of bash in several arms (e.g. workflow `S` reads 7→1; `CO` still uses nested reads). All runs remained verified; this is 1 rep and mixes edit/read/prompt changes, so multi-rep/model attribution is required before promoting any policy.
-- Against the fixed native `A` baseline (workflow 499,569 tokens/$0.025587/52 turns; tooling 144,065/$0.007512/27 turns): post-change product arms used fewer tokens/cost/turns on both suites (`CO` workflow best tokens/cost/turns; `S` tooling best cost/tokens; `CN` tooling tokens slightly below `S`).
+- **Correction — native comparison must normalize repetitions:** the fixed native `A` baseline is a 2-rep total (workflow 8/8: 499,569 tokens/$0.025587/52 turns/212.8 s; tooling 6/6: 144,065/$0.007512/27 turns/66.3 s), while the post matrix above is 1 rep per arm. Per-rep normalized native `A`: workflow 249,785 tokens/$0.012794/26 turns/106.4 s; tooling 72,033/$0.003756/13.5 turns/33.15 s.
+
+| Suite | Arm | Tokens/rep | Cost/rep | Turns/rep | Wall/rep | vs native tokens | vs native cost | vs native turns | vs native wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| workflow | native `A` (fixed, /2) | 249,785 | $0.012794 | 26.0 | 106.4 s | — | — | — | — |
+| workflow | `S` | 350,187 | $0.016165 | 26 | 72.3 s | +40.2% | +26.4% | 0% | −32.0% |
+| workflow | `CN` | 310,110 | $0.013652 | 28 | 82.5 s | +24.2% | +6.7% | +7.7% | −22.5% |
+| workflow | `CO` | 211,244 | $0.011232 | 19 | 54.4 s | **−15.4%** | **−12.2%** | **−26.9%** | **−48.9%** |
+| tooling | native `A` (fixed, /2) | 72,033 | $0.003756 | 13.5 | 33.15 s | — | — | — | — |
+| tooling | `S` | 102,074 | $0.004873 | 13 | 24.1 s | +41.7% | +29.7% | −3.7% | −27.3% |
+| tooling | `CN` | 101,387 | $0.004911 | 14 | 30.9 s | +40.8% | +30.8% | +3.7% | −6.8% |
+| tooling | `CO` | 119,141 | $0.005616 | 15 | 33.2 s | +65.4% | +49.5% | +11.1% | +0.2% |
+
+Normalized reading: on workflow only `CO` beats fixed native per rep on tokens/cost/turns/wall; `S`/`CN` still spend more tokens/cost than native (faster wall, `S` equal turns). On tooling all product arms spend more tokens/cost than native per rep; `S` uses slightly fewer turns and less wall, `CN` is near native turns/wall, `CO` is heavier. `arch` and `hard` have no separate fixed native `A` baseline in this matrix (`hard` also lacks arm `S`); do not compare them to the workflow/tooling baseline. 1 rep and mixed changes remain insufficient for a default exposure policy.
 
 ## Product changes summarized
 
