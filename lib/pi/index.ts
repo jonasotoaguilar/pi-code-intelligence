@@ -1360,7 +1360,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     ).filter((hit) => !resolvedRulePaths.has(hit.path));
     const body = renderProjectAndChangeAdditions(
       { ...(docHits.length > 0 ? { docHits } : {}), change },
-      { maxBytes: 768 },
+      { maxBytes: 640 },
     );
     const hierarchy =
       resolved.rules.length === 0
@@ -1440,7 +1440,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // authoritative project rules/instructions.
           return "Project rules: unavailable — workspace is not trusted; repository docs were not injected as instructions.";
         }
-        const rulesText = renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
+        // The stable prefix is for project rules/instructions only; generic README/docs
+        // excerpts remain discoverable on demand through the docs search below and never
+        // consume the per-turn stable prefix. Project-rule files keep their full excerpt.
+        const stableRuleDocs = outcome.value.items.filter((doc) => doc.kind === "project-rules");
+        const rulesText = renderStablePrefixRules(stableRuleDocs, fingerprint === undefined ? {} : { fingerprint });
         // Slice 2 production delivery of ecosystem discovery + changed-file
         // diff (honest textual fallback in the prompt path: no CIE facts are
         // built for a prompt turn, so no symbol identity is ever claimed).
@@ -1539,7 +1543,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               ctx,
               ...(fingerprint === undefined ? {} : { fingerprint }),
               changedFiles,
-              stableRulePaths: new Set(outcome.value.items.map((d) => d.relativePath)),
+              stableRulePaths: new Set(stableRuleDocs.map((d) => d.relativePath)),
               ...(input.taskText === undefined ? {} : { taskText: input.taskText }),
             });
             extra += `\n${additions}`;

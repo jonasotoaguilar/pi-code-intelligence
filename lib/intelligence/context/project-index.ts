@@ -530,7 +530,7 @@ export function renderDocSearchHits(hits: readonly DocSearchHit[], options: { re
   if (hits.length === 0) return "Project docs search: no lexical matches in the indexed documentation.";
   const lines = [`Project docs search (lexical index, labelled excerpts — not code facts):`];
   for (const hit of hits) {
-    const firstLine = (hit.excerpt.split("\n")[0] ?? "").slice(0, 140);
+    const firstLine = (hit.excerpt.split("\n")[0] ?? "").slice(0, 120);
     lines.push(`- ${hit.path}:${hit.startLine}-${hit.endLine} [${hit.chunkKind}${hit.headingPath.length > 0 ? `; ${hit.headingPath.join(" > ")}` : ""}; score ${hit.score}] ${firstLine}`);
   }
   let text = lines.join("\n");
