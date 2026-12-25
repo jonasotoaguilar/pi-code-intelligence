@@ -1440,10 +1440,7 @@ export function createEditReplacementTool(
   const definition = {
     ...nativeEdit,
     description:
-      `${nativeEdit.description} Set "replace_all": true to replace every literal occurrence of each ` +
-      "edits[].oldText in the named file instead of requiring a unique match; put replace_all beside edits " +
-      "(top level, or on each files[] item), never inside edits[]. Set \"range\" with \"newText\" to replace 1-based inclusive lines. " +
-      'Set "symbol" with "newText" to replace a symbol\'s definition lines.',
+      `${nativeEdit.description} Set "replace_all": true for every literal occurrence (flag beside edits: top level or each files[] item, never inside edits[]). "range"+newText replaces 1-based inclusive lines; "symbol"+newText replaces a symbol's definition lines.`,
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     prepareArguments: prepareEditReplacementArguments,

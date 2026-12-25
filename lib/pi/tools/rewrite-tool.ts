@@ -72,34 +72,32 @@ export const RewriteToolInputSchema = Type.Object(
       Type.String({
         minLength: 1,
         description:
-          "Workspace-relative directory or file to preview in (preview form). Required to preview; there is no default whole-workspace search.",
+          "Workspace-relative dir/file to preview; required; no whole-workspace default.",
       }),
     ),
     oldText: Type.Optional(
-      Type.String({ description: "Literal text to find, case-sensitive; every occurrence is counted (preview form)." }),
+      Type.String({ description: "Literal text to find (case-sensitive; every occurrence; preview form)." }),
     ),
     newText: Type.Optional(
-      Type.String({ description: "Literal replacement text for each occurrence (preview form)." }),
+      Type.String({ description: "Literal replacement (preview form)." }),
     ),
     pattern: Type.Optional(
       Type.String({
         description:
-          "Syntax-aware AST pattern matching one code node, with $NAME/$$$NAME captures (preview form; " +
-          "Registered AST grammar files only (JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); mutually exclusive with oldText/newText).",
+          "AST pattern matching one node with $NAME/$$NAME captures (registered grammars only; not with oldText/newText).",
       }),
     ),
     replacement: Type.Optional(
       Type.String({
         description:
-          "Replacement template for matched AST nodes; $NAME/$$$NAME refer to pattern captures " +
-          "(an empty string deletes the matched node; preview form).",
+          "AST replacement template ($NAME captures; empty deletes; preview form).",
       }),
     ),
     planRef: Type.Optional(
       Type.String({
         minLength: 1,
         description:
-          "Opaque ref of the pending preview, taken from a preview result's planRef (apply form). Applies exactly that previewed set; never combine with scope, oldText or newText.",
+          "planRef from a preview result (apply form; alone; never with preview fields).",
       }),
     ),
   },
@@ -199,7 +197,7 @@ export type RewriteToolAppliedOutput = Extract<RewriteToolOutput, { outcome: "ap
 export const REWRITE_PROMPT_SNIPPET = "Rewrite with rewrite: preview a scope, then apply {planRef}";
 
 export const REWRITE_PROMPT_GUIDELINES: readonly string[] = [
-  "Use rewrite for a multi-file rename or AST change across unknown or many files (what a python/sed loop would do): preview scope, then apply {planRef}; for one or a few known files use edit files[]/replace_all.",
+  "For a multi-file rename/AST change across unknown or many files (a python/sed loop): rewrite preview then {planRef} apply; for one/few known files use edit files[]/replace_all.",
 ];
 
 export const REWRITE_TOOL_MAX_INELIGIBLE = 100;
@@ -354,6 +352,24 @@ function isScopeDenial(message: string): boolean {
   return message.includes("is outside the workspace or resolves through a symlink");
 }
 
+function compactPreviewText(details: RewritePreviewDetails, planLine: string): string {
+  const totalOccurrences = details.targets.reduce((sum, target) => sum + target.occurrences, 0);
+  const overBound = details.targets.filter((target) => target.outputExceedsBound).length;
+  const lines = [
+    `[rewrite preview: ${String(details.targets.length)} target(s), ${String(totalOccurrences)} occurrence(s); scope ${details.scope}; complete=${String(details.complete)}${details.capped ? `, capped=${details.capReason ?? "yes"}` : ""}${details.coverageIncomplete ? `, coverage-incomplete=${details.incompleteReason ?? "yes"}` : ""}${overBound > 0 ? `, over-bound=${String(overBound)}` : ""}]`,
+  ];
+  for (const target of details.targets.slice(0, 20)) {
+    lines.push(`- ${target.path}: ${String(target.occurrences)} occurrence(s)`);
+  }
+  if (details.targets.length > 20) lines.push(`- ... +${String(details.targets.length - 20)} target(s)`);
+  if (details.ineligible.length > 0) {
+    const shown = details.ineligible.slice(0, 5).map((entry) => `${entry.path} (${entry.reason})`).join(", ");
+    lines.push(`Ineligible: ${shown}${details.ineligible.length > 5 ? ` +${String(details.ineligible.length - 5)} more` : ""}`);
+  }
+  lines.push(planLine);
+  return lines.join("\n");
+}
+
 function previewOutput(
   details: RewritePreviewDetails,
   planRef: string | undefined,
@@ -480,7 +496,6 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
       ...(deps.loadAstBackend === undefined ? {} : { loadAstBackend: deps.loadAstBackend }),
     });
     let details: RewritePreviewDetails;
-    let engineText: string;
     try {
       const previewResult = await previewTool.execute(
         toolCallId,
@@ -492,8 +507,6 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
         { cwd: workspace.root } as never,
       );
       details = previewResult.details as RewritePreviewDetails;
-      const blocks = previewResult.content as readonly { readonly text?: string }[];
-      engineText = blocks.map((block) => block.text ?? "").join("\n");
     } catch (error) {
       const message = errorMessageOf(error);
       return isScopeDenial(message) ? denied(message, roots) : errored(message, roots);
@@ -562,7 +575,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
       planRef !== undefined
         ? `[rewrite preview: planRef "${planRef}" — apply exactly this preview with {"planRef": "${planRef}"}; no files were changed]`
         : `[rewrite preview: no plan was issued (${noPlanReason ?? "no plan"}); preview again to apply]`;
-    return resultFor(output, scrubRoots(`${engineText}\n${planLine}`, roots));
+    return resultFor(output, scrubRoots(compactPreviewText(details, planLine), roots));
   };
 
   const runApply = async (
@@ -662,12 +675,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     name: REWRITE_TOOL_NAME,
     label: "Rewrite",
     description:
-      "Preview a bounded replacement across an explicit scope, then apply that previewed set with its planRef. " +
-      "Use rewrite for a multi-file rename/AST rewrite across unknown or many files (what a python/sed script would loop over): preview names matching files/counts/snippets and writes nothing; `{planRef}` alone applies and revalidates each file. For one or a few known files use `edit` (`files[]`/`replace_all`) instead. " +
-      "Literal preview: {scope, oldText, newText}; syntax-aware: {scope, pattern, replacement} matches one AST node per match ($NAME/$$$NAME captures) in registered grammars (JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); others are ineligible. Examples: " +
-      '`rewrite({scope:"src",oldText:"foo",newText:"bar"})`; ' +
-      '`rewrite({scope:"src",pattern:"console.log($A)",replacement:"logger.log($A)"})`; apply ' +
-      "`rewrite({planRef})`. PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are never accepted; apply is not atomic and reports each file edited, failed or not attempted.",
+      "Preview a scoped replacement, then apply {planRef}. Use rewrite for a multi-file rename/AST rewrite across unknown/many files (what a python/sed loop would do): preview names files/counts/snippets and writes nothing; {planRef} alone applies that exact set and revalidates files. For one/few known files use edit (files[]/replace_all). Literal preview: {scope,oldText,newText}; AST preview: {scope,pattern,replacement} matches one node ($NAME/$$$NAME captures) in registered grammars; others ineligible. Examples: rewrite({scope:\"src\",oldText:\"foo\",newText:\"bar\"}); rewrite({scope:\"src\",pattern:\"console.log($A)\",replacement:\"logger.log($A)\"}); rewrite({planRef}). PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are refused; apply is not atomic and reports edited/failed/notAttempted.",
     promptSnippet: REWRITE_PROMPT_SNIPPET,
     promptGuidelines: [...REWRITE_PROMPT_GUIDELINES],
     parameters: RewriteToolInputSchema,
