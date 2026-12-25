@@ -112,7 +112,7 @@ test("tool-routing guidance section is conditional, byte-stable, compact and gen
   const before = JSON.stringify(active);
   host.handlers[0]?.(active);
   assert.equal(JSON.stringify(active), before);
-  assert.ok(Buffer.byteLength(toolRoutingTextFor([...active.systemPromptOptions.selectedTools, "activity_search"]), "utf8") <= 1900);
+  assert.ok(Buffer.byteLength(toolRoutingTextFor([...active.systemPromptOptions.selectedTools, "activity_search"]), "utf8") <= 2100);
   assert.match(TOOL_ROUTING_TEXT, /Context Engine/);
   assert.match(TOOL_ROUTING_TEXT, /search is the primary exploration tool/);
   assert.match(TOOL_ROUTING_TEXT, /files_with_matches/);
@@ -131,8 +131,9 @@ test("tool-routing guidance section is conditional, byte-stable, compact and gen
     withActivity.systemPromptOptions.sections[TOOL_ROUTING_SECTION_KEY],
     `${TOOL_ROUTING_TEXT}\n${ACTIVITY_ROUTING_LINE}`,
   );
-  assert.match(ACTIVITY_ROUTING_LINE, /FIRST tool call/);
-  assert.match(ACTIVITY_ROUTING_LINE, /ONE activity_search/);
-  assert.match(ACTIVITY_ROUTING_LINE, /empty\/unavailable is fine/);
-  assert.match(ACTIVITY_ROUTING_LINE, /never skip/);
+  assert.match(ACTIVITY_ROUTING_LINE, /Activity when it applies/);
+  assert.match(ACTIVITY_ROUTING_LINE, /bug fixes\/triage/);
+  assert.match(ACTIVITY_ROUTING_LINE, /new features\/changes/);
+  assert.match(ACTIVITY_ROUTING_LINE, /skip for direct known-file/);
+  assert.match(ACTIVITY_ROUTING_LINE, /empty\/unavailable is cheap/);
 });

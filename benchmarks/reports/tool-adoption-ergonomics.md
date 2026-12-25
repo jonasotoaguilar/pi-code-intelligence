@@ -63,6 +63,23 @@ All 56 workflow cells passed; all 32 activity-capable cells called `activity_sea
 4. **Activity once per task:** make it the first tool call when `repositoryActivity` is enabled, even for read-only/direct-file tasks; empty/unavailable is cheap; follow refs with `activity_get`. With one clear rule, 56/56 enabled cells adopted it.
 5. **Measure outcome + trajectory:** pass/verified, cost, turns, tokens, feature adoption (rewrite preview/apply, selectors, batch replace_all, activity/get), structural/search errors, and thinking rationale. Pass alone hides adoption and tool defects.
 
+## Native baseline comparison (A vs system arms, 2 reps)
+
+Workflow: 4 tasks × 2 reps = 8 cells/arm, all 8/8 verified. Tooling: 3 tasks × 2 reps = 6 cells/arm, all 6/6 verified. Total comparison cost $0.149933; tokens/cost are provider-reported session totals; wall is sum of per-cell wall times.
+
+| Suite | Arm | Pass | Cost | Δcost | Turns | Δturns | Tokens | Δtokens | Wall sum | Δwall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| workflow | A native | 8/8 | $0.025587 | — | 52 | — | 499,569 | — | 212.8s | — |
+| workflow | S product | 8/8 | $0.027766 | +8.5% | 45 | −13.5% | 647,985 | +29.7% | 179.7s | −15.5% |
+| workflow | TG guidance | 8/8 | $0.029346 | +14.7% | 49 | −5.8% | 662,543 | +32.6% | 199.3s | −6.4% |
+| workflow | CFQ all gates | 8/8 | $0.028644 | +12.0% | 44 | −15.4% | 660,421 | +32.2% | 179.1s | −15.8% |
+| tooling | A native | 6/6 | $0.007512 | — | 27 | — | 144,065 | — | 66.3s | — |
+| tooling | S product | 6/6 | $0.010035 | +33.6% | 26 | −3.7% | 230,686 | +60.1% | 73.0s | +10.1% |
+| tooling | TG guidance | 6/6 | $0.009155 | +21.9% | 24 | −11.1% | 209,115 | +45.2% | 63.1s | −4.8% |
+| tooling | CFQ all gates | 6/6 | $0.011888 | +58.3% | 25 | −7.4% | 262,448 | +82.2% | 72.0s | +8.6% |
+
+**Verdict:** on these saturated suites (all arms pass), the system does **not** yet beat native on cost/tokens: it uses ~30–32% more tokens and 8–12% more cost on workflow (native is cheapest), while saving 13–15% turns and ~15–16% wall time in S/CFQ. On the small tooling tasks only TG improves turns/wall (11%/5%) but costs +22% and +45% tokens; S/CFQ are more expensive/tokens and slower wall. No accuracy/effectiveness separation is measurable because native passes all tasks too. Search/activity/rewrite value needs harder non-ceiling tasks (where bash misses/loops) and output/prompt overhead reductions before claiming cost efficiency. CFQ activity fired only on git-history (1 call), confirming the conditional applicability policy; read-large skipped it.
+
 ## Remaining questions
 
 - No production default promotion of general guidance or `repositoryActivity` is made here; the `tooling` suite and cycle data are the evidence base.

@@ -11,7 +11,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export const TOOL_ROUTING_SECTION_KEY = "tool_routing_guidance";
 
 export const ACTIVITY_ROUTING_LINE =
-  "- FIRST tool call of every task (even read-only/direct-file, before reads/grep/bash): ONE activity_search with task keywords (commits/issues/PRs); empty/unavailable is fine and cheap; never skip; follow useful refs with activity_get; prefer it over git log.";
+  "- Activity when it applies: for bug fixes/triage, new features/changes with possible prior work, or history/ownership/why questions, call activity_search FIRST once with task terms + paths/symbols; fix/triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits; follow refs with activity_get; skip for direct known-file reads/edits or simple mechanical changes unless history matters; empty/unavailable is cheap; prefer over git log.";
 
 export const TOOL_ROUTING_TEXT = `Context Engine rule: exploration is search gathering the minimal necessary context for the task.
 - search is the primary exploration tool: definitions, callers/importers, tests, impact, flow, related, paths, text. Do not use bash cat/grep/rg/sed/find/ls/awk for source; bash stays for builds, tests, git status/branch/diff, scripts.
