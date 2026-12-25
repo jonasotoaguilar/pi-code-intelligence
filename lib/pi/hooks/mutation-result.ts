@@ -22,15 +22,17 @@ import {
  * `isError` or usage is touched, no file is read and nothing is executed. A failed, cancelled or
  * error result, and a result that reports no actual change, invalidates nothing.
  *
- * One exception, because the `edit` replacement and the `rewrite` tool report per file: a batch
- * result carries `details.files` and aggregates `isError` (true when any file failed), so a
- * *partial* batch is an error result that still wrote bytes. Every file the batch reports as
- * `edited` is a change; a file it reports as `error`/`failed`/`notAttempted` is treated as
- * unchanged: the host's refusals (missing or ambiguous text, bounds, form) all happen before its
- * write, so a failed file contributes no fact instead of an invalidation this observer cannot
- * prove. A failure during the host's own in-place write can leave changed bytes behind an error
- * status; this observer does not see that case (T38 documents it). A `rewrite` preview or denial
- * carries no `files` entries, so it never invalidates.
+ * One exception, because the `rewrite` tool reports per file: its apply result carries
+ * `details.files` and aggregates `isError` (true when any file failed), so a *partial* apply is
+ * an error result that still wrote bytes. Every file the apply reports as `edited` is a change;
+ * a file it reports as `error`/`failed`/`notAttempted` is treated as unchanged: the refusals
+ * (missing or ambiguous text, bounds, form) all happen before any write, so a failed file
+ * contributes no fact instead of an invalidation this observer cannot prove. A failure during an
+ * in-place write can leave changed bytes behind an error status; this observer does not see that
+ * case (T38 documents it). A `rewrite` preview or denial carries no `edited` entries, so it
+ * never invalidates. The unified `edit` tool is single-file: its owned details name `path` with
+ * `changed: true`, and a pure-text delegation carries the host's own details, so the single-file
+ * path below covers it.
  *
  * `find` and `ls` only read the tree, so they need no observer and are left untouched.
  */
@@ -62,7 +64,7 @@ const DetailsSchema = Type.Object({
   patch: Type.Optional(Type.String()),
 });
 
-/** One file of an `edit` batch result, read only as far as "did this file change". */
+/** One file of a `rewrite` apply result, read only as far as "did this file change". */
 const BatchFileSchema = Type.Object({
   path: Type.String({ minLength: 1 }),
   status: Type.Union([
@@ -75,7 +77,7 @@ const BatchFileSchema = Type.Object({
   error: Type.Optional(Type.String()),
 });
 
-/** The `edit` batch details: one entry per requested file, where `status` is the per-file truth. */
+/** The `rewrite` apply details: one entry per planned file, where `status` is the per-file truth. */
 const BatchDetailsSchema = Type.Object({
   files: Type.Array(BatchFileSchema),
   edited: Type.Optional(Type.Number()),
@@ -92,7 +94,7 @@ interface BatchDetails {
 }
 
 /**
- * The first file a batch reports as edited, or `undefined` when it reports none. The tracker's mark
+ * The first file a rewrite apply reports as edited, or `undefined` when it reports none. The tracker's mark
  * is one bit for the whole session, so the first edited file already answers "evidence may be
  * stale"; the file is kept in the fact because that is what a fact is.
  */
@@ -151,8 +153,8 @@ export function readMutationFacts(event: unknown): MutationFacts | undefined {
     const record = event as Record<string, unknown>;
     const detailsValue = record["details"];
     const toolName = record["toolName"] as ObservedMutationTool;
-    // A batch answers per file, so the call's aggregate `isError` cannot decide for the files that
-    // were written: a partial batch is an error and a real change at the same time.
+    // A rewrite apply answers per file, so the call's aggregate `isError` cannot decide for the
+    // files that were written: a partial apply is an error and a real change at the same time.
     const batchPath = batchEditedPath(detailsValue);
     if (batchPath !== undefined) {
       return { toolName, path: batchPath };
@@ -212,7 +214,7 @@ export function createMutationTracker(): MutationTracker {
 }
 
 /**
- * Every file one result proves changed: all edited batch entries, or the single fact. The
+ * Every file one result proves changed: all edited rewrite entries, or the single fact. The
  * tracker's one-bit mark needs only the first, but snapshot refresh needs each path.
  */
 export function readMutationFactsList(event: unknown): MutationFacts[] {

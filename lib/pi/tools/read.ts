@@ -70,6 +70,7 @@ import type { ExplorePlan } from "./explore.ts";
 import {
   buildExplicitReadOutline,
   buildReadOutlineFooter,
+  formatExplicitReadOutline,
   capturedBytes,
   createReadCapture,
   langForReadPath,
@@ -95,7 +96,10 @@ export const READ_KEY_PARAMETER_DESCRIPTION = 'JSON Pointer (`""` = whole docume
 
 export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range to return.";
 
-export const READ_READS_PARAMETER_DESCRIPTION = "Several reads in one call: each item is a `path` and at most one selector.";
+export const READ_READS_PARAMETER_DESCRIPTION =
+  "Operations on the one file named by `path` (omit `reads` for the whole file): `{offset?,limit?}` native range " +
+  "(offset 1-based start, limit a line count), `{outline:true}` symbol outline only (with offset/limit, symbols intersecting that window), " +
+  "`{symbol}`, `{key}` or `{section}` — one nonempty form per item.";
 
 export const READ_OUTLINE_PARAMETER_DESCRIPTION =
   "List this file's symbols without reading its contents; single-file only.";
@@ -104,7 +108,7 @@ export const READ_OUTLINE_PARAMETER_DESCRIPTION =
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `symbol`, `outline`";
+export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `symbol`, `key` or `section` per item)";
 
 /**
  * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
@@ -115,10 +119,9 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Read only missing ranges; shown lines count as read. Big/unknown file: `read({path:\"big.ts\",outline:true})` first; " +
-    "several ranges: `read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})` reads ranges graph-free (max 10 items / 51200 bytes); " +
-    "range: `read({path,offset:10,limit:20})`. Selectors (one per item): `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item; " +
-    "`symbol` needs the structural graph. A truncated plain read may add an automatic tail-outline footer.",
+  "Read only missing ranges; shown lines count as read. Whole file: `read({path})`; big/unknown file: `read({path:\"big.ts\",reads:[{outline:true}]})` first; " +
+    "several parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
+    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat items for several selectors. A truncated plain read may add an automatic tail-outline footer.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -130,16 +133,24 @@ export const READ_BATCH_MAX_ITEMS = 10;
  */
 export const READ_BATCH_MAX_BYTES = 51_200;
 
-export const READ_BATCH_REQUIRED_MESSAGE =
-  'read: pass "path" or a non-empty "reads" list; one of them names what to read.';
+export const READ_PATH_REQUIRED_MESSAGE =
+  'read: pass "path" naming the one file to read; omit "reads" to read the whole file.';
 
-export const READ_BATCH_AND_PATH_MESSAGE =
-  'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.';
+export const READ_BATCH_EMPTY_MESSAGE = 'read: "reads" is empty; omit "reads" to read the whole file, or name at least one operation.';
 
-export const READ_BATCH_EMPTY_MESSAGE = 'read: "reads" is empty; name at least one file to read.';
+export function readItemEmptyMessage(index: number): string {
+  return (
+    `read: "reads" item ${String(index)} is empty; name one operation (offset/limit range, outline:true, symbol, key or section) — ` +
+    'omit "reads" entirely to read the whole file.'
+  );
+}
 
-export const READ_OUTLINE_AND_READS_MESSAGE =
-  'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
+export function readItemPathMessage(index: number): string {
+  return (
+    `read: "reads" item ${String(index)}: "path" is not allowed inside "reads"; one call reads one file — ` +
+    "make a separate read call (or Code Mode call) per file."
+  );
+}
 
 /** One field an explicit outline cannot honour beside it, refused by name before anything is read. */
 export function readOutlineConflictMessage(field: string): string {
@@ -219,8 +230,14 @@ export function readBatchTooManyMessage(): string {
  */
 export function readBatchFieldMessage(field: (typeof SINGLE_FILE_FIELDS)[number]): string {
   return (
-    `read: "${field}" and "reads" are mutually exclusive; name it inside each "reads" item, ` +
-    "where it applies to that one read."
+    `read: top-level "${field}" cannot be combined with "reads"; put "${field}" inside a "reads" item ` +
+    '(legacy top-level forms are normalized only when "reads" is absent).'
+  );
+}
+
+export function readLegacyMixedMessage(detail: string): string {
+  return (
+    `read: ${detail}; pass exactly one operation in "reads" (range, outline, symbol, key or section).`
   );
 }
 
@@ -233,7 +250,7 @@ export function readBatchBudgetNotice(readCount: number, total: number): string 
   return (
     `[read: the batch budget of ${String(READ_BATCH_MAX_BYTES)} bytes was reached after ` +
     `${String(readCount)} of ${String(total)} items; the rest was not returned. ` +
-    "Call read with a single path to read one of them.]"
+    "Call read again for the omitted operations.]"
   );
 }
 
@@ -243,8 +260,8 @@ export function readBatchItemHeader(index: number, total: number, label: string)
 }
 
 /** One item that could not be read: a named line, never a failed call and never partial bytes. */
-export function readBatchItemError(index: number, total: number, path: string, message: string): string {
-  return `[read ${String(index)}/${String(total)}: ${path} — not read: ${message}]`;
+export function readBatchItemError(index: number, total: number, label: string, message: string): string {
+  return `[read ${String(index)}/${String(total)}: ${label} — not read: ${message}]`;
 }
 
 /**
@@ -260,64 +277,55 @@ const hostPath = nativeRead.parameters.properties.path as { readonly description
 const readPathProperty = Type.Unsafe({
   ...nativeRead.parameters.properties.path,
   description:
-    `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a single-file read; use \`reads\` for a batch.`,
+    `${typeof hostPath.description === "string" ? hostPath.description : ""} The one file this call reads; use \`reads\` for several operations on it, or omit \`reads\` for the whole file.`,
 });
 
-const readSectionParameter = Type.String({ minLength: 1, description: READ_SECTION_PARAMETER_DESCRIPTION });
-// Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
-const readKeyParameter = Type.String({ description: READ_KEY_PARAMETER_DESCRIPTION });
-const readSymbolParameter = Type.String({ minLength: 1, description: READ_SYMBOL_PARAMETER_DESCRIPTION });
-
 /**
- * One item of a batch: a path and at most one selector for it. The declared item is compact on
- * purpose — every item schema repeats bytes on every request of every turn whether a batch is used
- * or not — and the handler validates each item before anything is read.
+ * One operation on the file `path` names. The declared item is compact on purpose — every item
+ * schema repeats bytes on every request of every turn whether `reads` is used or not — and the
+ * handler validates each item before anything is read.
  */
 export const ReadBatchItemSchema = Type.Any();
 
 export interface ReadBatchItem {
-  readonly path: string;
+  /** Retired cross-file batch field: typed only so legacy direct calls reach the handler's named refusal. */
+  readonly path?: string;
   readonly offset?: number;
   readonly limit?: number;
+  readonly outline?: boolean;
   readonly section?: string;
   readonly key?: string;
   readonly symbol?: string;
 }
 
 const readParameters = {
-  /** Optional in the schema, required by the single-file form and enforced by the handler below. */
-  path: Type.Optional(readPathProperty),
-  offset: nativeRead.parameters.properties.offset,
-  limit: nativeRead.parameters.properties.limit,
-  section: readSectionParameter,
-  key: readKeyParameter,
-  symbol: readSymbolParameter,
-  outline: Type.Optional(Type.Boolean({ description: READ_OUTLINE_PARAMETER_DESCRIPTION })),
+  /** Required in the exposed schema; the handler re-checks for direct (unvalidated) calls. */
+  path: readPathProperty,
   reads: Type.Optional(
-    Type.Array(ReadBatchItemSchema, { minItems: 1, description: READ_READS_PARAMETER_DESCRIPTION }),
+    Type.Array(ReadBatchItemSchema, {
+      minItems: 1,
+      maxItems: READ_BATCH_MAX_ITEMS,
+      description: READ_READS_PARAMETER_DESCRIPTION,
+    }),
   ),
 } as const;
 
 /**
- * The two forms of one call, as one plain object schema.
- *
- * Nothing is composed at the root (T34, L46): Anthropic rejects a top-level `oneOf`/`allOf`/`anyOf`,
- * the OpenAI Responses API also rejects a top-level `enum`/`not`, and Gemini rejects `oneOf`, so a
- * form guard expressed there fails every request that carries the tool — the whole session, on
- * providers our fixture does not simulate. Every property is therefore optional in the schema and
- * the form rule is enforced by the handler, which states exactly one form per call and answers a
- * broken one in the host's own words: the missing-`path` rejection below is the host's validation
- * text for its single-file `read` (`@earendil-works/pi-ai` `utils/validation`), and the property
- * descriptions carry what the root no longer says.
+ * The exposed schema: required `path`, optional non-empty `reads`. Nothing is composed at the
+ * root (T34, L46): Anthropic rejects a top-level `oneOf`/`allOf`/`anyOf`, the OpenAI Responses
+ * API also rejects a top-level `enum`/`not`, and Gemini rejects `oneOf`, so the one-form-per-item
+ * rule lives in the handler and the property descriptions. Legacy top-level forms never reach
+ * this schema on the host path: `prepareArguments` normalizes them into `reads:[item]` first.
  */
 const readObject = Type.Object(readParameters);
 
-export const ReadReplacementInputSchema = Type.Unsafe<ReadReplacementInput>({
-  ...readObject,
-  required: [],
-});
+export const ReadReplacementInputSchema = Type.Unsafe<ReadReplacementInput>(readObject);
 
-/** The input as the handler sees it: every field optional in the schema, and the form rule decides. */
+/**
+ * The input as the handler sees it. `path` is required by the exposed schema; the legacy
+ * top-level fields stay typed here only so direct (unvalidated) calls carrying them get the
+ * handler's normalization/refusal instead of a type lie.
+ */
 export interface ReadReplacementInput {
   readonly path?: string;
   readonly offset?: number;
@@ -383,7 +391,7 @@ export interface ReadSymbolDetails {
 export interface ReadBatchItemDetails {
   readonly path: string;
   readonly status: "read" | "not-read" | "error";
-  readonly selector?: "symbol" | "section" | "key";
+  readonly selector?: "symbol" | "section" | "key" | "outline";
   readonly value?: string;
   readonly startLine?: number;
   readonly endLine?: number;
@@ -1533,9 +1541,9 @@ function rangeOf(details: ReadReplacementDetails): { readonly startLine?: number
   };
 }
 
-/** A batch item with no place to read: the schema no longer rejects it, so the handler does. */
+/** A `reads` item that is not an operation object: the compact item schema admits it, so the handler names it. */
 function readBatchItemShapeMessage(index: number): string {
-  return `read: "reads" item ${String(index)} must be an object with a string "path".`;
+  return `read: "reads" item ${String(index)} must be an object naming one operation.`;
 }
 
 /** A field of an item that is present with the wrong type. */
@@ -1543,54 +1551,119 @@ function readBatchItemFieldMessage(index: number, field: string, expected: strin
   return `read: "reads" item ${String(index)}: "${field}" must be ${expected}.`;
 }
 
-/** An `outline` field inside a batch item: the explicit outline is a single-file form only. */
-export function readBatchItemOutlineMessage(index: number): string {
-  return (
-    `read: "reads" item ${String(index)}: "outline" is not a batch item field; pass "outline": true ` +
-    "alone for a single-file outline."
-  );
+const READ_ITEM_FIELDS = new Set(["offset", "limit", "outline", "section", "key", "symbol"]);
+const LEGACY_READ_FIELDS = ["offset", "limit", "section", "key", "symbol", "outline"] as const;
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * Validates every batch item before anything is read, mirroring what the removed nested object
- * schema enforced: an object with a string `path`, a number for paging, and strings for selectors;
- * `section` and `symbol` are non-empty, while `key` admits `""`. Selector conflicts stay an item's
- * own named refusal inside the batch.
+ * Legacy normalization, shared by `prepareArguments` and the handler's direct-call fallback:
+ * a top-level `{path,offset,limit}` / `{outline}` / one selector becomes `reads:[one item]`, and
+ * `outline:false` alone drops away (the whole-file read). Shapes normalization cannot honour —
+ * several selectors, a selector with paging, `outline:true` beside a selector, or any legacy
+ * field beside an explicit `reads` — are returned untouched so the handler refuses them by name
+ * instead of a silently dropped argument being believed applied. Pure `{path}` is unchanged.
+ */
+export function normalizeLegacyReadArguments(input: unknown): unknown {
+  if (!isRecordValue(input)) return input;
+  if (input["reads"] !== undefined) return input;
+  const present = LEGACY_READ_FIELDS.filter((field) => input[field] !== undefined);
+  if (present.length === 0) return input;
+  const selectors = SELECTOR_FIELDS.filter((field) => input[field] !== undefined);
+  const paging = PAGING_FIELDS.filter((field) => input[field] !== undefined);
+  const outline = input["outline"];
+  if (outline === true && selectors.length > 0) return input;
+  if (selectors.length > 1) return input;
+  if (selectors.length === 1 && paging.length > 0) return input;
+  let item: Record<string, unknown>;
+  if (selectors.length === 1) {
+    const field = selectors[0] as string;
+    item = { [field]: input[field] };
+  } else if (outline === true) {
+    item = {
+      ...(paging.includes("offset") ? { offset: input["offset"] } : {}),
+      ...(paging.includes("limit") ? { limit: input["limit"] } : {}),
+      outline: true,
+    };
+  } else if (paging.length > 0) {
+    item = {
+      ...(paging.includes("offset") ? { offset: input["offset"] } : {}),
+      ...(paging.includes("limit") ? { limit: input["limit"] } : {}),
+    };
+  } else {
+    // Only `outline:false` was present: it never changed the read.
+    const out: Record<string, unknown> = { ...input };
+    delete out["outline"];
+    return out;
+  }
+  const out: Record<string, unknown> = { ...input };
+  for (const field of LEGACY_READ_FIELDS) delete out[field];
+  out["reads"] = [item];
+  return out;
+}
+
+/** The host calls this before schema validation, so legacy forms validate as the canonical `reads` form. */
+export function prepareReadReplacementArguments(input: unknown): unknown {
+  return normalizeLegacyReadArguments(input);
+}
+
+/**
+ * Validates every `reads` item before anything is read: a per-item `path` (the retired cross-file
+ * batch), unknown or wrongly-typed fields, mixed selector/paging/outline forms and empty items
+ * are whole-call refusals by name. Runtime failures (a missing file, an unresolved selector)
+ * stay per-item outcomes in a multi-operation call.
  */
 function validateReadBatchItems(batch: readonly unknown[]): void {
   for (const [position, item] of batch.entries()) {
     const index = position + 1;
-    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    if (!isRecordValue(item)) {
       throw new Error(readBatchItemShapeMessage(index));
     }
-    const record = item as Record<string, unknown>;
-    if (typeof record["path"] !== "string") {
-      throw new Error(readBatchItemShapeMessage(index));
+    const record = item;
+    if ("path" in record && record["path"] !== undefined) {
+      throw new Error(readItemPathMessage(index));
     }
-    if (record["outline"] !== undefined) {
-      throw new Error(readBatchItemOutlineMessage(index));
+    for (const field of Object.keys(record)) {
+      if (field !== "path" && !READ_ITEM_FIELDS.has(field)) {
+        throw new Error(
+          `read: "reads" item ${String(index)}: unknown field "${field}"; an item is a range {offset?,limit?,outline?}, {symbol}, {key} or {section}.`,
+        );
+      }
     }
-    const fields: readonly (readonly [string, "number" | "string" | "non-empty string"])[] = [
+    const fields: readonly (readonly [string, "number" | "string" | "non-empty string" | "boolean"])[] = [
       ["offset", "number"],
       ["limit", "number"],
       ["section", "non-empty string"],
       ["key", "string"],
       ["symbol", "non-empty string"],
+      ["outline", "boolean"],
     ];
     for (const [field, expected] of fields) {
       const value = record[field];
-      if (value === undefined) {
-        continue;
-      }
+      if (value === undefined) continue;
       const valid =
         expected === "number"
           ? typeof value === "number"
-          : expected === "string"
-            ? typeof value === "string"
-            : typeof value === "string" && value.length > 0;
-      if (!valid) {
-        throw new Error(readBatchItemFieldMessage(index, field, `a ${expected}`));
-      }
+          : expected === "boolean"
+            ? typeof value === "boolean"
+            : expected === "string"
+              ? typeof value === "string"
+              : typeof value === "string" && value.length > 0;
+      if (!valid) throw new Error(readBatchItemFieldMessage(index, field, `a ${expected}`));
+    }
+    const selector = selectorOf(record as SelectorFields);
+    if (selector.status === "rejected") throw new Error(selector.message);
+    if (record["outline"] !== undefined && selector.status === "selector") {
+      throw new Error(
+        `read: "reads" item ${String(index)}: "outline" cannot be combined with "${selector.kind}"; ` +
+          "an outline item is a range {offset?,limit?,outline:true} with no selector.",
+      );
+    }
+    if (selector.status === "none") {
+      const hasRange = record["offset"] !== undefined || record["limit"] !== undefined;
+      if (!hasRange && record["outline"] !== true) throw new Error(readItemEmptyMessage(index));
     }
   }
 }
@@ -1628,11 +1701,11 @@ export function createReadReplacementTool(
    * an outline shows no body bytes, so it must not arm or refresh the snapshot guard. Every state
    * that cannot produce an exact listing is a named refusal.
    */
-  async function readExplicitOutline(
+  async function captureExplicitOutline(
     path: string,
     signal: AbortSignal | undefined,
     ctx: Parameters<ReadExecute>[4],
-  ): Promise<ReadExecuteResult> {
+  ): Promise<{ readonly text: string; readonly symbols: readonly ReadOutlineSymbol[]; readonly omitted: number }> {
     if (aborted(signal)) {
       throw new Error("Operation aborted");
     }
@@ -1676,16 +1749,7 @@ export function createReadReplacementTool(
     );
     switch (built.status) {
       case "ok":
-        return {
-          content: [{ type: "text" as const, text: built.text }],
-          details: {
-            selector: "outline",
-            path,
-            symbols: built.symbols,
-            omitted: built.omitted,
-          },
-          structuredContent: built.text,
-        };
+        return { text: built.text, symbols: built.symbols, omitted: built.omitted };
       case "unsupported-language":
         throw new Error(readOutlineUnsupportedMessage(path));
       case "over-cap":
@@ -1701,19 +1765,63 @@ export function createReadReplacementTool(
     }
   }
 
+  /** The explicit whole-file outline as a tool result; see {@link captureExplicitOutline}. */
+  async function readExplicitOutline(
+    path: string,
+    signal: AbortSignal | undefined,
+    ctx: Parameters<ReadExecute>[4],
+  ): Promise<ReadExecuteResult> {
+    const built = await captureExplicitOutline(path, signal, ctx);
+    return {
+      content: [{ type: "text" as const, text: built.text }],
+      details: { selector: "outline", path, symbols: built.symbols, omitted: built.omitted },
+      structuredContent: built.text,
+    };
+  }
+
   /** One item, whichever form it asks for; the caller decides how it is framed. */
   async function readOne(
     toolCallId: string,
-    params: ReadBatchItem,
+    params: ReadBatchItem & { readonly path: string },
     signal: AbortSignal | undefined,
     onUpdate: Parameters<ReadExecute>[3],
     ctx: Parameters<ReadExecute>[4],
-    /** Batch items carry no annotation: one block per call is the bound (S9, S17). */
+    /** Annotation/elision/evidence stay active for every single-file operation (S13). */
     annotate: boolean,
   ): Promise<ReadOutcome> {
     const selector = selectorOf(params);
     if (selector.status === "rejected") {
       throw new Error(selector.message);
+    }
+    if (selector.status === "none" && params.outline === true) {
+      const outline = await captureExplicitOutline(params.path, signal, ctx);
+      const details: ReadOutlineDetails = {
+        selector: "outline",
+        path: params.path,
+        symbols: outline.symbols,
+        omitted: outline.omitted,
+      };
+      if (params.offset === undefined && params.limit === undefined) {
+        return {
+          text: outline.text,
+          label: `${params.path} (outline)`,
+          details,
+          structuredContent: outline.text,
+        };
+      }
+      // Range + outline: only the symbol entries whose definition span intersects the native
+      // range window — `offset` is the 1-based start line (default 1) and `limit` a line COUNT
+      // (offset 10, limit 50 covers lines 10..59). No source text is returned for an outline item.
+      const start = Math.max(1, Math.floor(params.offset ?? 1));
+      const end = params.limit === undefined ? Number.POSITIVE_INFINITY : start + Math.max(0, Math.floor(params.limit)) - 1;
+      const inWindow = outline.symbols.filter((s) => s.startLine <= end && s.endLine >= start);
+      const formatted = formatExplicitReadOutline(params.path, inWindow);
+      return {
+        text: formatted.text,
+        label: `${params.path} (outline ${String(start)}-${end === Number.POSITIVE_INFINITY ? "end" : String(end)})`,
+        details: { ...details, symbols: formatted.symbols, omitted: formatted.omitted },
+        structuredContent: formatted.text,
+      };
     }
     if (selector.status === "none") {
       const cwd = cwdOf(ctx) ?? process.cwd();
@@ -1954,9 +2062,10 @@ export function createReadReplacementTool(
     };
   }
 
-  /** One item of a batch: a framed block, its size, and its own entry in `details`. */
+  /** One operation of a multi-operation call: a framed block, its size, and its `details` entry. */
   async function readItem(
     toolCallId: string,
+    path: string,
     item: ReadBatchItem,
     index: number,
     total: number,
@@ -1965,106 +2074,100 @@ export function createReadReplacementTool(
     ctx: Parameters<ReadExecute>[4],
   ): Promise<{ readonly block: string; readonly bytes: number; readonly details: ReadBatchItemDetails }> {
     try {
-      const outcome = await readOne(toolCallId, item, signal, onUpdate, ctx, false);
+      const outcome = await readOne(toolCallId, { ...item, path }, signal, onUpdate, ctx, true);
       const block = `${readBatchItemHeader(index, total, outcome.label)}\n${outcome.text}`;
       const selector = selectorOf(item);
       return {
         block,
         bytes: Buffer.byteLength(block, "utf8"),
         details: {
-          path: item.path,
+          path,
           status: "read",
           ...(selector.status === "selector"
             ? { selector: selector.kind, value: selector.value, ...rangeOf(outcome.details) }
-            : {}),
+            : item.outline === true
+              ? { selector: "outline" as const, ...rangeOf(outcome.details) }
+              : {}),
         },
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const block = readBatchItemError(index, total, item.path, message);
+      const block = readBatchItemError(index, total, path, message);
       return {
         block,
         bytes: Buffer.byteLength(block, "utf8"),
-        details: { path: item.path, status: "error", error: message },
+        details: { path, status: "error", error: message },
       };
     }
   }
 
+  /** The single-operation result shape: native untouched for a plain read, the symbol header where one belongs. */
+  function singleResult(outcome: ReadOutcome): ReadExecuteResult {
+    if (outcome.native !== undefined) {
+      return outcome.native;
+    }
+    const isSymbol =
+      outcome.details !== undefined && "selector" in outcome.details && outcome.details.selector === "symbol";
+    return {
+      content: [
+        { type: "text" as const, text: isSymbol ? `[read: ${outcome.label}]\n${outcome.text}` : outcome.text },
+      ],
+      details: outcome.details,
+      structuredContent: outcome.structuredContent,
+    };
+  }
+
   const execute: ToolDefinition<typeof ReadReplacementInputSchema, ReadReplacementDetails>["execute"] =
-    async (toolCallId, params, signal, onUpdate, ctx) => {
-      if (params.outline === true) {
-        // The explicit outline is a single-file form, refused by name before anything is opened:
-        // beside a batch it could only be dropped, and beside a selector or paging field the
-        // answer would be ambiguous between contents and a listing.
-        if (params.reads !== undefined) {
-          throw new Error(READ_OUTLINE_AND_READS_MESSAGE);
-        }
-        for (const field of OUTLINE_CONFLICT_FIELDS) {
-          if (params[field] !== undefined) {
-            throw new Error(readOutlineConflictMessage(field));
-          }
-        }
-        if (params.path === undefined) {
-          throw new Error(readMissingPathMessage(params));
-        }
-        return await readExplicitOutline(params.path, signal, ctx);
-      }
+    async (toolCallId, rawParams, signal, onUpdate, ctx) => {
+      // Direct calls bypass the host's prepareArguments, so the handler applies the same legacy
+      // normalization itself; mixed legacy shapes survive it and are refused by name below.
+      const params = normalizeLegacyReadArguments(rawParams) as ReadReplacementInput;
       const batch = params.reads;
       if (batch === undefined) {
-        if (params.path === undefined) {
-          // A call that carries a paging or selector field is the single-file form without its
-          // path, and the host's own text is what says so. A call carrying nothing is ambiguous
-          // between the two forms, and says which of them it may take.
-          const singleFile = SINGLE_FILE_FIELDS.some((field) => params[field] !== undefined);
-          throw new Error(singleFile ? readMissingPathMessage(params) : READ_BATCH_REQUIRED_MESSAGE);
+        // No reads: either the whole-file read ({path}), or a legacy shape normalization refused
+        // to honour (outline beside a selector, mixed selectors, selector with paging).
+        if (params.outline === true) {
+          const field = OUTLINE_CONFLICT_FIELDS.find((name) => params[name] !== undefined);
+          if (field !== undefined) throw new Error(readOutlineConflictMessage(field));
         }
-        const outcome = await readOne(
-          toolCallId,
-          {
-            path: params.path,
-            ...(params.offset === undefined ? {} : { offset: params.offset }),
-            ...(params.limit === undefined ? {} : { limit: params.limit }),
-            ...(params.section === undefined ? {} : { section: params.section }),
-            ...(params.key === undefined ? {} : { key: params.key }),
-            ...(params.symbol === undefined ? {} : { symbol: params.symbol }),
-          },
-          signal,
-          onUpdate,
-          ctx,
-          true,
-        );
-        if (outcome.native !== undefined) {
-          return outcome.native;
+        const selector = selectorOf(params);
+        if (selector.status === "rejected") throw new Error(selector.message);
+        if (typeof params.path !== "string" || params.path.length === 0) {
+          const carried = Object.keys(params as Record<string, unknown>).length > 0;
+          throw new Error(carried ? readMissingPathMessage(params) : READ_PATH_REQUIRED_MESSAGE);
         }
-        // A symbol result states the range it came from; a documentation or configuration span is
-        // the bytes the caller asked for, so it adds no line of its own.
-        const isSymbol =
-          outcome.details !== undefined && "selector" in outcome.details && outcome.details.selector === "symbol";
-        return {
-          content: [
-            { type: "text" as const, text: isSymbol ? `[read: ${outcome.label}]\n${outcome.text}` : outcome.text },
-          ],
-          details: outcome.details,
-          structuredContent: outcome.structuredContent,
-        };
+        if (params.outline === true) {
+          return await readExplicitOutline(params.path, signal, ctx);
+        }
+        const outcome = await readOne(toolCallId, { path: params.path }, signal, onUpdate, ctx, true);
+        return singleResult(outcome);
       }
-      if (params.path !== undefined) {
-        throw new Error(READ_BATCH_AND_PATH_MESSAGE);
-      }
-      // The single-file form's other fields cannot apply to a list, so a call carrying one is
-      // refused by name instead of returning the batch with the field silently dropped.
+      // Legacy top-level fields beside an explicit reads list cannot be honoured per file, so
+      // they are refused by name instead of silently dropped or merged.
       for (const field of SINGLE_FILE_FIELDS) {
-        if (params[field] !== undefined) {
-          throw new Error(readBatchFieldMessage(field));
-        }
+        if (params[field] !== undefined) throw new Error(readBatchFieldMessage(field));
       }
-      if (batch.length === 0) {
-        throw new Error(READ_BATCH_EMPTY_MESSAGE);
+      if (params.outline !== undefined) {
+        throw new Error(
+          'read: top-level "outline" cannot be combined with "reads"; put "outline": true inside a "reads" item '
+          + '(legacy top-level forms are normalized only when "reads" is absent).',
+        );
       }
-      if (batch.length > READ_BATCH_MAX_ITEMS) {
-        throw new Error(readBatchTooManyMessage());
+      if (!Array.isArray(batch)) {
+        throw new Error('read: "reads" must be a non-empty list of operations on "path".');
       }
+      if (batch.length === 0) throw new Error(READ_BATCH_EMPTY_MESSAGE);
+      if (batch.length > READ_BATCH_MAX_ITEMS) throw new Error(readBatchTooManyMessage());
       validateReadBatchItems(batch);
+      if (typeof params.path !== "string" || params.path.length === 0) {
+        throw new Error(readMissingPathMessage(params));
+      }
+      const path = params.path;
+      if (batch.length === 1) {
+        const item = batch[0] as ReadBatchItem;
+        const outcome = await readOne(toolCallId, { ...item, path }, signal, onUpdate, ctx, true);
+        return singleResult(outcome);
+      }
       const blocks: string[] = [];
       const items: ReadBatchItemDetails[] = [];
       let used = 0;
@@ -2073,7 +2176,7 @@ export function createReadReplacementTool(
         if (signal?.aborted === true) {
           throw new Error("Operation aborted");
         }
-        const read = await readItem(toolCallId, item, position + 1, batch.length, signal, onUpdate, ctx);
+        const read = await readItem(toolCallId, path, item, position + 1, batch.length, signal, onUpdate, ctx);
         // The budget bounds the whole call, and nothing is cut mid-item. An item that crosses it is
         // omitted whole — but only after it was read: how many bytes come back is decided by the
         // host's own truncation and by the selectors, so it cannot be known before the read, and
@@ -2081,8 +2184,8 @@ export function createReadReplacementTool(
         // always returned, because that case is the plain read.
         if (position > 0 && used + read.bytes > READ_BATCH_MAX_BYTES) {
           omitted = batch.length - position;
-          for (const rest of batch.slice(position)) {
-            items.push({ path: rest.path, status: "not-read" });
+          for (const _rest of batch.slice(position)) {
+            items.push({ path, status: "not-read" });
           }
           break;
         }
@@ -2107,6 +2210,7 @@ export function createReadReplacementTool(
     promptSnippet: READ_PROMPT_SNIPPET,
     promptGuidelines: [...READ_PROMPT_GUIDELINES],
     parameters: ReadReplacementInputSchema,
+    prepareArguments: prepareReadReplacementArguments,
     execute,
   };
   /**

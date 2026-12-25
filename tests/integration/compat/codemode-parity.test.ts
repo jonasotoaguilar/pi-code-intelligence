@@ -17,8 +17,8 @@ import { findPi, makeScratch, type Scratch } from "./support.ts";
  *
  * A script calls `tools.<name>(args)` and resolves through the same registry a same-name
  * registration overrides, so a replacement that only worked as a declared tool would be a tool the
- * model loses the moment it batches. One script exercises the shapes the batch surface exists for —
- * the batched read, the structural search, the multi-file edit, and a failure — and the script's own
+ * model loses the moment it batches. One script exercises the shapes the replacement surface exists for —
+ * parallel same-file reads, the structural search, the multi-file edit, and a failure — and the script's own
  * output is the only thing that reaches the model, so everything asserted here is read from the
  * codemode result and not from the tools' own results.
  *
@@ -61,20 +61,20 @@ const DOCS_SOURCE = (() => {
 
 /** One script, four calls: the shapes a batched tool surface has to survive inside the sandbox. */
 const SCRIPT = `
-const batched = await tools.read({ reads: [
-  { path: "${ALPHA}", offset: 1, limit: 2 },
-  { path: "${BETA}" },
-] });
+const batched = await Promise.all([
+  tools.read({ path: "${ALPHA}", reads: [{ offset: 1, limit: 2 }] }),
+  tools.read({ path: "${BETA}" }),
+]);
 text("BATCHED>>>" + JSON.stringify(batched));
 
 const search = await tools.grep({ pattern: "alphaSymbol" });
 text("SEARCH>>>" + JSON.stringify(search));
 
-const edited = await tools.edit({ files: [
-  { path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] },
-  { path: "${BETA}", edits: [{ oldText: "alphaSymbol(input) * 2", newText: "alphaSymbol(input) * 3" }] },
-] });
-text("EDITED>>>" + JSON.stringify(edited));
+const edited = await Promise.allSettled([
+  tools.edit({ path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] }),
+  tools.edit({ path: "${BETA}", edits: [{ oldText: "alphaSymbol(input) * 2", newText: "alphaSymbol(input) * 3" }] }),
+]);
+text("EDITED>>>" + JSON.stringify(edited.map((entry) => entry.status === "fulfilled" ? entry.value : { rejected: String(entry.reason) })));
 
 const doc = await tools.read({ path: "${DOCS}" });
 text("DOC>>>" + JSON.stringify(doc));
@@ -198,7 +198,7 @@ function sectionOf(result: string, marker: string): string {
 }
 
 describe("in replacement mode a codemode script reaches the same replacements", () => {
-  test("a batched read, a structural search, a multi-file edit and a failure all behave inside the script", async (t) => {
+  test("parallel same-file reads, a structural search, a multi-file edit and a failure all behave inside the script", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
@@ -208,9 +208,9 @@ describe("in replacement mode a codemode script reaches the same replacements", 
     assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
 
     const batched = sectionOf(result, "BATCHED");
-    assert.ok(batched.includes("alphaSymbol"), `the batched read did not reach the first file: ${batched}`);
-    assert.ok(batched.includes("betaEntry"), `the batched read did not reach the second file: ${batched}`);
-    assert.equal(batched.includes("ALPHA_LIMIT"), false, "the first item's limit was not honoured inside the script");
+    assert.ok(batched.includes("alphaSymbol"), `the bounded read did not reach the first file: ${batched}`);
+    assert.ok(batched.includes("betaEntry"), `the whole-file read did not reach the second file: ${batched}`);
+    assert.equal(batched.includes("ALPHA_LIMIT"), false, "the first read's limit was not honoured inside the script");
 
     const search = sectionOf(result, "SEARCH");
     assert.ok(search.includes(ALPHA), `the structural search lost the match: ${search}`);

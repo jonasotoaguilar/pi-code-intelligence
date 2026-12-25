@@ -47,8 +47,8 @@ const SETTINGS_JSON = ['{', '  "service": {', '    "name": "widget-service"', " 
 
 const NATIVE_READ_PARAMETERS = ["limit", "offset", "path"];
 const REPLACEMENT_BASH_PARAMETERS = ["command", "timeout", "workdir"];
-const REPLACEMENT_READ_PARAMETERS = ["key", "limit", "offset", "outline", "path", "reads", "section", "symbol"];
-const REPLACEMENT_EDIT_PARAMETERS = ["edits", "files", "newText", "path", "range", "replace_all", "symbol"];
+const REPLACEMENT_READ_PARAMETERS = ["path", "reads"];
+const REPLACEMENT_EDIT_PARAMETERS = ["edits", "path"];
 
 let binary: string | undefined;
 let binarySkip: string | undefined;
@@ -276,7 +276,7 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.equal(report.mode.preserved.includes("grep"), false, "grep is no longer left to the host");
   });
 
-  test("edit is requested and exposes the additive multifile form", async (t) => {
+  test("edit is requested and exposes only path+edits; files is refused and single edits land", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
@@ -305,19 +305,18 @@ describe("in replacement mode this package answers with its own read payload", (
               },
             ],
           },
+          { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after-batch-refusal" }] },
+          {
+            calls: [
+              { tool: "edit", args: { path: "one.txt", edits: [{ oldText: "ALPHA", newText: "alpha" }] }, callId: "one" },
+              { tool: "edit", args: { path: "two.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, callId: "two" },
+            ],
+          },
           { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after-batch" }] },
           {
             calls: [
-              {
-                tool: "edit",
-                args: {
-                  files: [
-                    { path: "one.txt", edits: [{ oldText: "alpha", newText: "ALPHA_AGAIN" }] },
-                    { path: "missing.txt", edits: [{ oldText: "X", newText: "y" }] },
-                  ],
-                },
-                callId: "partial",
-              },
+              { tool: "edit", args: { path: "one.txt", edits: [{ oldText: "alpha", newText: "ALPHA_AGAIN" }] }, callId: "again" },
+              { tool: "edit", args: { path: "missing.txt", edits: [{ oldText: "X", newText: "y" }] }, callId: "missing" },
             ],
           },
           { calls: [{ tool: "read", args: { path: "one.txt" }, callId: "after-partial" }] },
@@ -326,30 +325,25 @@ describe("in replacement mode this package answers with its own read payload", (
       },
     });
     assertStarted(run);
-
     assert.doesNotMatch(run.outcome.stderr, /conflicts with/);
     assert.equal(owner(run, "edit")?.path, PROBE_EXTENSION, "this package owns edit");
     assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
 
-    // Two files in one call, both written, each reported by its own line.
+    // The retired files[] form is not in the exposed schema: the host refuses it at the
+    // declaration boundary before dispatch (no probe record), and nothing is written. The
+    // handler-level refusal for a direct call is pinned by the unit tests.
     const batch = resultOf(run, "probe-batch");
-    assert.equal(batch?.isError, false, text(batch));
-    assert.match(text(batch), /\[edit 1\/2: one\.txt — edited 1 block\(s\)\]/);
-    assert.match(text(batch), /\[edit 2\/2: two\.txt — edited 1 block\(s\)\]/);
-    // The host's own read proves the bytes really changed on disk.
+    assert.ok(batch === undefined || batch.isError === true, text(batch));
+    assert.equal(text(resultOf(run, "probe-after-batch-refusal")), "ALPHA\n");
+
+    // One call per file lands each known-file edit.
+    assert.equal(resultOf(run, "probe-one")?.isError, false, text(resultOf(run, "probe-one")));
+    assert.equal(resultOf(run, "probe-two")?.isError, false, text(resultOf(run, "probe-two")));
     assert.equal(text(resultOf(run, "probe-after-batch")), "alpha\n");
 
-    // A partial batch is an error that names the failed file and keeps the successful write.
-    const partial = resultOf(run, "probe-partial");
-    assert.equal(partial?.isError, true);
-    // T38: an error entry is "refused or failed", and the footer never claims the file was untouched.
-    assert.match(
-      text(partial),
-      /\[edit 2\/2: missing\.txt — refused or failed: Could not edit file: missing\.txt\. Error code: ENOENT\.\]/,
-    );
-    assert.match(text(partial), /1 of 2 files reported edited and 1 refused or failed/);
-    assert.equal(text(partial).includes("did not"), false, "the footer does not claim a failed file was unchanged");
+    // A later single edit lands; a missing file refuses without touching it.
     assert.equal(text(resultOf(run, "probe-after-partial")), "ALPHA_AGAIN\n");
+    assert.equal(resultOf(run, "probe-missing")?.isError, true, text(resultOf(run, "probe-missing")));
 
     const report = compat(run);
     assert.deepEqual(report.mode.replaced, ["edit"]);
@@ -373,7 +367,7 @@ describe("in replacement mode this package answers with its own read payload", (
             calls: [
               {
                 tool: "edit",
-                args: { path: "seed.txt", range: { startLine: 1, endLine: 1 }, newText: "must not write", oldText: "ALPHA" },
+                args: { path: "seed.txt", edits: [{ range: { startLine: 1, endLine: 1 }, content: "must not write", oldText: "ALPHA" }] },
                 callId: "range-with-oldtext",
               },
             ],
@@ -385,9 +379,7 @@ describe("in replacement mode this package answers with its own read payload", (
                 tool: "edit",
                 args: {
                   path: "seed.txt",
-                  range: { startLine: 1, endLine: 1 },
-                  newText: "must not write",
-                  edits: [{ oldText: "ALPHA", newText: "alpha" }],
+                  edits: [{ range: { startLine: 1, endLine: 1 }, content: "must not write", oldText: "ALPHA", newText: "alpha" }],
                 },
                 callId: "range-with-edits",
               },
@@ -416,7 +408,7 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.equal(refused?.isError, true, text(refused));
     assert.equal(
       text(refused),
-      'edit: unknown field "oldText" beside "range"; pass only "path", "range" and "newText".',
+      'edit: edits[0] mixes fields of different edit kinds; pass exactly one of a text {oldText,newText}, lines {range,content} or symbol {symbol,part,content} edit; nothing was changed.',
       text(refused),
     );
     assert.equal(text(resultOf(run, "probe-after-refusal")), "ALPHA\nBETA\n");
@@ -426,7 +418,7 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.equal(mixed?.isError, true, text(mixed));
     assert.equal(
       text(mixed),
-      'edit: "range" and "edits" are mutually exclusive; pass "range", "path" and "newText" alone for a range edit.',
+      'edit: edits[0] mixes fields of different edit kinds; pass exactly one of a text {oldText,newText}, lines {range,content} or symbol {symbol,part,content} edit; nothing was changed.',
       text(mixed),
     );
 
@@ -454,7 +446,7 @@ describe("in replacement mode this package answers with its own read payload", (
             calls: [
               {
                 tool: "edit",
-                args: { path: "seed.txt", symbol: "target", newText: "must not write", oldText: "ALPHA" },
+                args: { path: "seed.txt", edits: [{ symbol: "target", part: "definition", content: "must not write", oldText: "ALPHA" }] },
                 callId: "symbol-with-oldtext",
               },
             ],
@@ -464,7 +456,7 @@ describe("in replacement mode this package answers with its own read payload", (
             calls: [
               {
                 tool: "edit",
-                args: { path: "seed.txt", symbol: "target", newText: "must not write" },
+                args: { path: "seed.txt", edits: [{ symbol: "target", part: "definition", content: "must not write" }] },
                 callId: "symbol-no-graph",
               },
             ],
@@ -482,7 +474,7 @@ describe("in replacement mode this package answers with its own read payload", (
     assert.equal(refused?.isError, true, text(refused));
     assert.equal(
       text(refused),
-      'edit: unknown field "oldText" beside "symbol"; pass only "path", "symbol" and "newText".',
+      'edit: edits[0] mixes fields of different edit kinds; pass exactly one of a text {oldText,newText}, lines {range,content} or symbol {symbol,part,content} edit; nothing was changed.',
       text(refused),
     );
     assert.equal(text(resultOf(run, "probe-after-refusal")), "ALPHA\nBETA\n");
@@ -632,7 +624,7 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
           // The single-file form without its path, with and without a paging field.
           { calls: [{ tool: "read", args: {}, callId: "read-empty" }] },
           { calls: [{ tool: "read", args: { offset: 2 }, callId: "read-no-path" }] },
-          // Both read forms in one call, which the old `oneOf` excluded.
+          // A retired cross-file item (per-item path) inside the one file's reads.
           {
             calls: [
               { tool: "read", args: { path: "one.txt", reads: [{ path: "one.txt" }] }, callId: "read-both" },
@@ -674,23 +666,42 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
     assert.deepEqual(owner(run, "edit")?.parameterKeys, REPLACEMENT_EDIT_PARAMETERS);
 
     const refused: ReadonlyArray<readonly [string, string]> = [
-      ["read-empty", 'read: pass "path" or a non-empty "reads" list; one of them names what to read.'],
+      ["read-empty", 'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{}'],
       [
         "read-no-path",
-        'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "offset": 2\n}',
+        'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "reads": [\n    {\n      "offset": 2\n    }\n  ]\n}',
       ],
-      ["read-both", 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'],
-      ["edit-no-path", 'edit: pass "path" and "edits", or a non-empty "files" list; one of them names what to edit.'],
-      ["edit-both", 'edit: "path" and "files" are mutually exclusive; pass "files" alone for a batch.'],
+      [
+        "read-both",
+        'read: "reads" item 1: "path" is not allowed inside "reads"; one call reads one file — ' +
+          "make a separate read call (or Code Mode call) per file.",
+      ],
+      [
+        "edit-no-path",
+        'Validation failed for tool "edit":\n  - path: missing\n\nReceived arguments:\n{\n  "edits": [\n    {\n      "oldText": "ALPHA",\n      "newText": "alpha"\n    }\n  ]\n}',
+      ],
+      [
+        "edit-both",
+        'edit: "files" is not supported by "edit"; use "rewrite" for multi-file changes or one "edit" call per file; nothing was changed.',
+      ],
     ];
     for (const [callId, message] of refused) {
-      // The host handed the call to a handler: the declaration admitted arguments the root union
-      // rejected, which is what "no root union keyword" means on the wire.
       const dispatched = run.records.some(
         (record) => record.event === "tool_call" && record.toolCallId === `probe-${callId}`,
       );
-      assert.ok(dispatched, `${callId} reached a handler instead of being refused by the declaration`);
       const result = resultOf(run, `probe-${callId}`);
+      if (callId.startsWith("edit-") || result === undefined) {
+        // `edit` now declares required path/edits and no `files` property, so the host refuses
+        // these at the declaration boundary before dispatch; either way nothing is written
+        // (proven by the after-read below).
+        assert.ok(!dispatched || result?.isError === true, `${callId} refused before any write`);
+        if (result !== undefined) assert.equal(text(result), message, callId);
+        continue;
+      }
+      // Either the declaration refused it (missing required path) or the handler refused it by
+      // name (the cross-file item passes the compact item schema): both refuse before any read,
+      // which the after-read below proves. A dispatched refusal must carry the named message.
+      assert.ok(!dispatched || result?.isError === true, `${callId} refused before any read`);
       assert.equal(result?.isError, true, `${callId} is reported as an error`);
       assert.equal(text(result), message, callId);
     }
@@ -700,25 +711,26 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
   });
 
   /**
-   * T38: the batch form refuses every single-file field by name, and the refusal happens before
-   * anything opens the target. The sentinel's access time is set to 2000, so a read of it would move
-   * it; its content is compared too, and a valid batch in the same run proves the form still works.
+   * T38/S13: a legacy top-level field beside an explicit `reads` list is refused by name, and the
+   * refusal happens before anything opens the target. The sentinel's access time is set to 2000, so
+   * a read of it would move it; its content is compared too, and a valid same-file reads call in
+   * the same run proves the form still works.
    */
-  test("batch read refuses every top-level single-file field without accessing its target", async (t) => {
+  test("reads refuses every legacy top-level field beside it without accessing its target", async (t) => {
     const pi = requireHost(t);
     if (pi === undefined) return;
 
     const frozen = new Date("2000-01-01T00:00:00Z");
     let sentinelPath = "";
     let sentinelAtime = 0;
-    const reads = [{ path: "sentinel.txt" }];
+    const reads = [{ offset: 1, limit: 1 }];
     const fields: ReadonlyArray<readonly [string, unknown]> = [
       ["offset", 0],
       ["limit", 1],
       ["section", "Setup"],
       ["key", "/x"],
       ["symbol", "found"],
-      ["path", "sentinel.txt"],
+      ["outline", true],
     ];
 
     const run = await runCase({
@@ -734,9 +746,19 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
       plan: {
         steps: [
           ...fields.map(([field, value]) => ({
-            calls: [{ tool: "read", args: { reads, [field]: value }, callId: `field-${field}` }],
+            calls: [
+              { tool: "read", args: { path: "sentinel.txt", reads, [field]: value }, callId: `field-${field}` },
+            ],
           })),
-          { calls: [{ tool: "read", args: { reads: [{ path: "seed.txt" }] }, callId: "valid-batch" }] },
+          {
+            calls: [
+              {
+                tool: "read",
+                args: { path: "seed.txt", reads: [{ offset: 1, limit: 1 }, { offset: 2, limit: 1 }] },
+                callId: "valid-batch",
+              },
+            ],
+          },
         ],
         finalText: "read batch field refusals complete",
       },
@@ -748,22 +770,25 @@ describe("the flattened form rules reach the host as runtime refusals", () => {
       assert.equal(refused?.isError, true, `${field} is refused`);
       assert.equal(
         text(refused),
-        field === "path"
-          ? 'read: "path" and "reads" are mutually exclusive; pass "reads" alone for a batch.'
-          : `read: "${field}" and "reads" are mutually exclusive; name it inside each "reads" item, ` +
-              "where it applies to that one read.",
+        field === "outline"
+          ? 'read: top-level "outline" cannot be combined with "reads"; put "outline": true inside a "reads" item ' +
+              '(legacy top-level forms are normalized only when "reads" is absent).'
+          : `read: top-level "${field}" cannot be combined with "reads"; put "${field}" inside a "reads" item ` +
+              '(legacy top-level forms are normalized only when "reads" is absent).',
         field,
       );
     }
 
     // The target was never opened: a read of it would have moved the access time set above.
-    assert.equal(statSync(sentinelPath).atimeMs, sentinelAtime, "a refused batch never accessed the sentinel");
+    assert.equal(statSync(sentinelPath).atimeMs, sentinelAtime, "a refused reads call never accessed the sentinel");
     assert.equal(readFileSync(sentinelPath, "utf8"), SAMPLE_TEXT);
 
-    // A valid batch in the same run is framed and returned, so the refusals did not break the form.
+    // A valid same-file reads call in the same run is framed and returned, so the refusals did
+    // not break the form.
     const valid = resultOf(run, "probe-valid-batch");
     assert.equal(valid?.isError, false, text(valid));
-    assert.equal(text(valid), `[read 1/1: seed.txt]\n${SAMPLE_TEXT}`);
+    assert.match(text(valid), /^\[read 1\/2: seed\.txt\]/);
+    assert.match(text(valid), /\[read 2\/2: seed\.txt\]/);
   });
 });
 

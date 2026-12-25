@@ -231,16 +231,7 @@ describe("this package in augmented mode on the real host", () => {
 
     // The registration is proven by ownership, not by configuration.
     assert.equal(owner(settled, "read")?.path, PROBE_EXTENSION, "this package owns read");
-    assert.deepEqual(owner(settled, "read")?.parameterKeys, [
-      "key",
-      "limit",
-      "offset",
-      "outline",
-      "path",
-      "reads",
-      "section",
-      "symbol",
-    ]);
+    assert.deepEqual(owner(settled, "read")?.parameterKeys, ["path", "reads"]);
     assert.equal(owner(settled, "grep")?.path, PROBE_EXTENSION, "this package owns grep");
     assert.equal(text(resultOf(settled, "probe-read")), SAMPLE_TEXT, "the replacement's own read answered");
 

@@ -15,9 +15,13 @@ import { createKnowledgeProvider } from "../../../../lib/providers/knowledge/ind
 import type { ExplorePlan } from "../../../../lib/pi/tools/explore.ts";
 import {
   createReadReplacementTool,
-  READ_BATCH_AND_PATH_MESSAGE,
-  READ_BATCH_REQUIRED_MESSAGE,
+  normalizeLegacyReadArguments,
+  prepareReadReplacementArguments,
+  READ_BATCH_EMPTY_MESSAGE,
+  READ_PATH_REQUIRED_MESSAGE,
   READ_REPLACEMENT_TOOL_NAME,
+  readBatchFieldMessage,
+  readItemPathMessage,
   registerReadReplacementTool,
   type ReadReplacementInput,
 } from "../../../../lib/pi/tools/read.ts";
@@ -210,33 +214,19 @@ describe("the plain read is the host's own contract", () => {
     write("sample.txt", SAMPLE_TEXT);
   });
 
-  test("the declared surface is the native schema plus the additive selectors and the batch form", () => {
+  test("the declared surface is only path (required) and reads (optional, 1-10)", () => {
     const tool = harness();
     const native = createReadToolDefinition(root) as unknown as Registered;
     assert.equal(tool.name, READ_REPLACEMENT_TOOL_NAME);
-    assert.deepEqual(Object.keys(tool.parameters.properties ?? {}).sort(), [
-      "key",
-      "limit",
-      "offset",
-      "outline",
-      "path",
-      "reads",
-      "section",
-      "symbol",
-    ]);
-    const outlineProperty = tool.parameters.properties?.["outline"] as { type?: unknown; description?: string };
-    assert.equal(outlineProperty.type, "boolean", "outline is a boolean flag, not a symbols array");
-    assert.match(String(outlineProperty.description), /symbols/);
-    assert.match(String(outlineProperty.description), /without reading its contents/);
-    assert.equal("symbols" in (tool.parameters.properties ?? {}), false, "no top-level symbols[] parameter");
-    // The native properties are the host's own objects: `offset` and `limit` byte for byte, and
-    // `path` the host's object plus the form sentence the flattened root can no longer state.
-    for (const name of ["offset", "limit"]) {
-      // The host's own objects, compared against a definition built for this test's cwd: the host
-      // builds fresh (equal) objects per factory call, so equality is the drift guard that identity
-      // cannot be here. The tool takes them from its own host definition, never from a copy.
-      assert.deepEqual(tool.parameters.properties?.[name], native.parameters.properties?.[name]);
+    assert.deepEqual(Object.keys(tool.parameters.properties ?? {}).sort(), ["path", "reads"]);
+    assert.deepEqual(tool.parameters.required, ["path"], "path is the one required field; reads stays optional");
+    for (const removed of ["offset", "limit", "outline", "section", "key", "symbol", "symbols"]) {
+      assert.equal(removed in (tool.parameters.properties ?? {}), false, `no duplicated top-level ${removed}`);
     }
+    const readsProperty = tool.parameters.properties?.["reads"] as Record<string, unknown>;
+    assert.equal(readsProperty["minItems"], 1);
+    assert.equal(readsProperty["maxItems"], 10);
+    assert.match(String(readsProperty["description"]), /omit `reads` for the whole file/);
     const hostPath = native.parameters.properties?.["path"] as { type?: unknown; description?: string };
     const ourPath = tool.parameters.properties?.["path"] as { type?: unknown; description?: string };
     assert.equal(ourPath.type, hostPath.type, "path keeps the host's type");
@@ -245,7 +235,7 @@ describe("the plain read is the host's own contract", () => {
       true,
       "path keeps the host's own description and adds the form sentence after it",
     );
-    assert.match(String(ourPath.description), /single-file read/);
+    assert.match(String(ourPath.description), /one file/);
     assert.match(String(ourPath.description), /reads/);
     assert.deepEqual(tool.outputSchema, native.outputSchema);
     assert.equal(tool.description, native.description, "the description is the host's own, byte for byte");
@@ -256,50 +246,66 @@ describe("the plain read is the host's own contract", () => {
    * the providers refuse to parse. The observable outcome is unchanged — the call fails, no file is
    * read, and the single-file form is refused in the host's own words.
    */
-  test("a single-file call without a path is refused in the host's own words", async () => {
+  test("a call without a path is refused in the host's own words, after legacy normalization", async () => {
     const tool = harness();
-    for (const params of [{ offset: 2 }, { limit: 1 }, { section: "Intro" }, { symbol: "validateSession" }]) {
-      // The declared schema admits it, so nothing is rejected before a turn is spent.
-      assert.equal(Value.Check(tool.parameters as never, params), true, JSON.stringify(params));
-      // The handler refuses it with the text the host's own validator prints for a missing `path`.
+    for (const params of [{ offset: 2 }, { limit: 1 }, { section: "Intro" }, { symbol: "validateSession" }] as ReadReplacementInput[]) {
+      // The exposed schema requires path, so on the host these fail validation outright; a
+      // direct call is refused by the handler in the host's own missing-path words, over the
+      // normalized arguments it actually judged.
+      assert.equal(Value.Check(tool.parameters as never, params), false, JSON.stringify(params));
+      const normalized = normalizeLegacyReadArguments(params);
       assert.equal(
         await rejection(tool, params),
-        `Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n${JSON.stringify(params, null, 2)}`,
+        `Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n${JSON.stringify(normalized, null, 2)}`,
         JSON.stringify(params),
       );
     }
-    // An argument-less call is ambiguous between the two forms, and says which one it may take.
-    assert.equal(await rejection(tool, {}), READ_BATCH_REQUIRED_MESSAGE);
+    // An argument-less call names the one file it must pass.
+    assert.equal(await rejection(tool, {}), READ_PATH_REQUIRED_MESSAGE);
   });
 
-  test("the batch form is the only form that admits reads", async () => {
+  test("reads is optional for the whole file and non-empty when present", async () => {
     const tool = harness();
     const ours = tool.parameters as never;
-    assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt" }] }), true);
-    // Legacy behavior preserved: the declared schema keeps `minItems: 1`, so on the real host an
-    // empty batch (alone or beside outline) fails host validation before dispatch, exactly as
-    // the baseline did. The handler still refuses both shapes by name when called directly
-    // (unit calls bypass host validation): empty alone is the empty-reads refusal, and an
-    // empty list beside `outline: true` is the named outline/reads conflict, before any read.
-    assert.equal(Value.Check(ours, { reads: [] }), false, "an empty batch fails schema validation (legacy minItems: 1)");
+    assert.equal(Value.Check(ours, { path: "sample.txt" }), true, "omitted reads = whole file");
+    assert.equal(Value.Check(ours, { path: "sample.txt", reads: [{ offset: 1, limit: 2 }] }), true);
+    assert.equal(Value.Check(ours, { reads: [{ offset: 1 }] }), false, "path is required even with reads");
+    assert.equal(Value.Check(ours, { path: "sample.txt", reads: [] }), false, "minItems: 1");
     assert.equal(
-      Value.Check(ours, { path: "sample.txt", outline: true, reads: [] }),
+      Value.Check(ours, { path: "sample.txt", reads: Array.from({ length: 11 }, () => ({ offset: 1 })) }),
       false,
-      "outline beside an empty reads list also fails pre-dispatch on the host",
+      "maxItems: 10",
     );
-    const readsProperty = tool.parameters.properties?.["reads"] as Record<string, unknown>;
-    assert.equal(readsProperty["minItems"], 1, "the reads schema keeps minItems: 1");
-    assert.equal(await rejection(tool, { reads: [] }), 'read: "reads" is empty; name at least one file to read.');
-    const outlineReads = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
-    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), outlineReads);
-    assert.equal(await rejection(tool, { path: "missing.ts", outline: true, reads: [] }), outlineReads, "conflict precedes file access");
     // The item schema is compact and the handler owns item validation: malformed items reach it.
-    assert.equal(Value.Check(ours, { reads: [{ path: "sample.txt", section: 7 }] }), true);
-    assert.equal(Value.Check(ours, { reads: ["not an object"] }), true);
-    // Both forms in one call is admitted by the schema and refused by the handler, by name.
-    const both = { path: "sample.txt", reads: [{ path: "sample.txt" }] };
-    assert.equal(Value.Check(ours, both), true);
-    assert.equal(await rejection(tool, both), READ_BATCH_AND_PATH_MESSAGE);
+    assert.equal(Value.Check(ours, { path: "sample.txt", reads: [{ section: 7 }] }), true);
+    assert.equal(Value.Check(ours, { path: "sample.txt", reads: ["not an object"] }), true);
+    // Direct calls bypass host validation, so the handler refuses each shape by name.
+    assert.equal(await rejection(tool, { path: "sample.txt", reads: [] }), READ_BATCH_EMPTY_MESSAGE);
+    assert.match(
+      await rejection(tool, { path: "sample.txt", outline: true, reads: [] }),
+      /top-level "outline" cannot be combined with "reads"/,
+    );
+    assert.equal(
+      await rejection(tool, { path: "sample.txt", reads: [{ path: "sample.txt" }] } as unknown as ReadReplacementInput),
+      readItemPathMessage(1),
+    );
+    assert.equal(
+      await rejection(tool, { path: "sample.txt", offset: 2, reads: [{ offset: 1, limit: 1 }] }),
+      readBatchFieldMessage("offset"),
+    );
+    // prepareArguments turns legacy forms into the canonical schema before validation.
+    for (const legacy of [
+      { path: "sample.txt" },
+      { path: "sample.txt", offset: 2, limit: 1 },
+      { path: "sample.txt", section: "Intro" },
+      { path: "sample.txt", outline: true },
+    ]) {
+      assert.equal(
+        Value.Check(ours, prepareReadReplacementArguments(legacy) as never),
+        true,
+        JSON.stringify(legacy),
+      );
+    }
   });
 
   /**
@@ -322,37 +328,34 @@ describe("the plain read is the host's own contract", () => {
     assert.ok(guidelines.includes("Use read instead of cat or sed."));
   });
 
-  test("the guidelines carry concrete range, batch, selector, outline and automatic-outline forms (T2)", () => {
+  test("the guidelines carry concrete whole-file, range, multi-operation, selector, outline and automatic-outline forms (T2)", () => {
     const tool = harness();
     const guidelines = tool.promptGuidelines ?? [];
     const joined = guidelines.join("\n");
     for (const example of [
-      "`read({path,offset:10,limit:20})`",
-      '`read({path:"big.ts",outline:true})`',
-      '`read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})`',
-      "reads ranges graph-free",
-      "`symbol` needs the structural graph",
+      "`read({path})`",
+      '`read({path:"big.ts",reads:[{outline:true}]})`',
+      "`read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})`",
+      "`symbol` (definition, needs the structural graph)",
       "max 10 items / 51200 bytes",
       "`section` (heading)",
       "`key` (JSON Pointer)",
-      "`symbol` (definition), one per item",
+      "one form per item",
+      "repeat items for several selectors",
       "automatic tail-outline footer",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
-    assert.equal(joined.includes("no `outline` parameter exists"), false, "the old narrowing clause is gone");
     assert.ok(Buffer.byteLength(joined, "utf8") <= 600, "guidelines stay inside the 600-byte budget");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
-    assert.equal("outline" in properties, true, "the explicit outline parameter is declared");
-    assert.equal("symbols" in properties, false, "no top-level symbols[] parameter");
-    assert.match(String(properties["section"]?.description), /Markdown heading/i);
-    assert.match(String(properties["key"]?.description), /JSON Pointer/i);
-    assert.match(String(properties["symbol"]?.description), /definition range/i);
+    assert.deepEqual(Object.keys(properties).sort(), ["path", "reads"], "no top-level selector/outline parameters");
+    assert.match(String(properties["reads"]?.description), /outline:true/);
+    assert.match(String(properties["reads"]?.description), /symbol/);
   });
 
-  test("outline:false follows the normal read byte for byte", async () => {
+  test("legacy outline:false follows the normal read byte for byte", async () => {
     const tool = harness();
     const native = createReadToolDefinition(root);
     const ours = await call(tool, { path: "sample.txt", outline: false });
@@ -369,29 +372,34 @@ describe("the plain read is the host's own contract", () => {
     assert.deepEqual(pagedOurs, pagedTheirs as unknown as Record<string, unknown>);
   });
 
-  test("outline:true is mutually exclusive with every paging, selector and batch field, by name, before any read", async () => {
+  test("legacy outline:true beside a selector is refused by name; beside paging it becomes a range outline", async () => {
     const tool = harness();
     const conflict = (field: string): string =>
       `read: "outline" cannot be combined with "${field}"; outline lists a whole file's symbols without reading its contents.`;
     for (const params of [
-      { path: "sample.txt", outline: true, offset: 1 }, { path: "sample.txt", outline: true, limit: 1 },
       { path: "sample.txt", outline: true, section: "Intro" }, { path: "sample.txt", outline: true, key: "/a" },
       { path: "sample.txt", outline: true, symbol: "f" },
     ] as ReadReplacementInput[]) {
-      const field = ["offset", "limit", "section", "key", "symbol"].find((name) => (params as Record<string, unknown>)[name] !== undefined) ?? "";
+      const field = ["section", "key", "symbol"].find((name) => (params as Record<string, unknown>)[name] !== undefined) ?? "";
       assert.equal(await rejection(tool, params), conflict(field), field);
     }
-    const readsMessage = 'read: "outline" and "reads" are mutually exclusive; pass "outline" alone for a single-file outline.';
-    assert.equal(await rejection(tool, { outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
-    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [] }), readsMessage, "even an empty reads list");
-    assert.equal(await rejection(tool, { path: "sample.txt", outline: true, reads: [{ path: "sample.txt" }] }), readsMessage);
+    // Top-level outline beside an explicit reads list is refused by name, before any read.
+    assert.match(
+      await rejection(tool, { path: "sample.txt", outline: true, reads: [{ offset: 1, limit: 1 }] }),
+      /top-level "outline" cannot be combined with "reads"/,
+    );
+    assert.match(
+      await rejection(tool, { path: "missing.ts", outline: true, reads: [{ offset: 1 }] }),
+      /top-level "outline" cannot be combined with "reads"/,
+      "conflict precedes file access",
+    );
   });
 
-  test("outline:true without a path is refused in the host's own missing-path words", async () => {
+  test("outline:true without a path is refused in the host's own missing-path words (after normalization)", async () => {
     const tool = harness();
     assert.equal(
       await rejection(tool, { outline: true }),
-      'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "outline": true\n}',
+      'Validation failed for tool "read":\n  - path: missing\n\nReceived arguments:\n{\n  "reads": [\n    {\n      "outline": true\n    }\n  ]\n}',
     );
   });
 

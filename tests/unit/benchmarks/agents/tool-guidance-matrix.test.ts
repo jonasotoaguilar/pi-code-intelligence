@@ -120,7 +120,7 @@ test("tool-routing guidance section is conditional, byte-stable, compact and gen
   assert.match(TOOL_ROUTING_TEXT, /python\/sed/);
   assert.match(TOOL_ROUTING_TEXT, /rewrite/);
   assert.match(TOOL_ROUTING_TEXT, /replace_all/);
-  assert.match(TOOL_ROUTING_TEXT, /beside edits/);
+  assert.match(TOOL_ROUTING_TEXT, /per known file/);
   assert.match(TOOL_ROUTING_TEXT, /outline:true/);
   assert.match(TOOL_ROUTING_TEXT, /complete-within-scope/);
   assert.doesNotMatch(TOOL_ROUTING_TEXT, /workflow|Hono|Express|formatCents|order\.mjs/i);

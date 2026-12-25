@@ -1015,6 +1015,35 @@ export function agentConfigHashForArm(arm: ArmDefinition): string {
   return createHash("sha256").update(agentConfigJsonForArm(arm), "utf8").digest("hex");
 }
 
+
+/** Native Pi codemode exposure experiment arms: CN removes codemode; CO uses codemode.mode="only". */
+const CODE_NATIVE_NO_CODEMODE: ArmDefinition = {
+  id: "CN",
+  label: "code-mode-native-only",
+  summary: "Product S surface without the codemode tool (direct native tool calling only).",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "codemode")],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const CODE_ONLY: ArmDefinition = {
+  id: "CO",
+  label: "code-mode-only",
+  summary: "Product S surface with native Pi codemode.mode=only (direct tools hidden from the model, callable from scripts).",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  agentSettings: { codemode: { mode: "only" } },
+};
+
+export const CODE_MODE_ARMS: readonly ArmDefinition[] = [CODE_NATIVE_NO_CODEMODE, CODE_ONLY];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1046,6 +1075,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...CONTEXT_ENGINE_ARMS,
     ...CONTEXT_GATE_MATRIX_ARMS,
     ...TOOL_GUIDANCE_MATRIX_ARMS,
+    ...CODE_MODE_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -1109,6 +1139,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     arm.id === PRODUCT_SEARCH_ONLY.id ||
     arm.id === "QB" ||
     arm.id === "TG" ||
+    arm.id === CODE_NATIVE_NO_CODEMODE.id ||
+    arm.id === CODE_ONLY.id ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};

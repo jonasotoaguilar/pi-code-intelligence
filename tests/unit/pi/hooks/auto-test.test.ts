@@ -73,10 +73,9 @@ describe("auto-test controller and owned edit replacement", () => {
     assert.equal(result["isError"], undefined);
   });
 
-  test("a batch edit reports every edited file and still preserves its details", async (t) => {
-    const temp = createTestWorkspace(t, "pi-autotest-batch-");
+  test("a multi-item edit still preserves its details and appends the summary", async (t) => {
+    const temp = createTestWorkspace(t, "pi-autotest-multi-");
     writeNodeFixture(temp.root);
-    writeWorkspaceFile(temp.root, "src/other.mjs", "export const other = 1;\n");
     const controller = createAutoTestController({
       enabled: () => true,
       trusted: () => true,
@@ -90,21 +89,22 @@ describe("auto-test controller and owned edit replacement", () => {
       autoTest: async (request) => (await controller.runMutation(request)).summary,
     }) as unknown as RegisteredEdit;
     const result = await tool.execute(
-      "batch-1",
+      "multi-1",
       {
-        files: [
-          { path: "src/math.mjs", edits: [{ oldText: "return a + b;", newText: "return a + b + 0;" }] },
-          { path: "src/other.mjs", edits: [{ oldText: "export const other = 1;", newText: "export const other = 2;" }] },
+        path: "src/math.mjs",
+        edits: [
+          { oldText: "return a + b;", newText: "return a + b + 0;" },
+          { range: { startLine: 1, endLine: 1 }, content: "export function add(a, b) { // v2" },
         ],
       },
       undefined,
       undefined,
       { cwd: temp.root },
     );
-    const details = result["details"] as { edited: number; failed: number; files: unknown[] };
-    assert.equal(details.edited, 2);
-    assert.equal(details.failed, 0);
-    assert.equal(details.files.length, 2);
+    const details = result["details"] as { path?: string; changed?: boolean; edits?: unknown[] };
+    assert.equal(details.path, "src/math.mjs");
+    assert.equal(details.changed, true);
+    assert.equal(details.edits?.length, 2);
     assert.match(textOf(result), /Transitive tests 1\/1 PASSED, detail in AT-/);
   });
 

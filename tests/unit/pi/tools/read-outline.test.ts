@@ -335,10 +335,16 @@ describe("a truncated plain direct read gains a bounded structural continuation"
     assert.deepEqual(ours, await nativeCall({ path: "big.ts" }));
   });
 
-  test("a batch item carries no map", async () => {
-    const ours = await call(harness(), { reads: [{ path: "big.ts" }] });
+  test("a reads item carries no automatic map", async () => {
+    const ours = await call(harness(), {
+      path: "big.ts",
+      reads: [
+        { offset: 1, limit: 100 },
+        { offset: 101, limit: 5 },
+      ],
+    });
     assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false);
-    assert.match(textOf(ours), /\[read 1\/1: big\.ts\]/);
+    assert.match(textOf(ours), /\[read 1\/2: big\.ts\]/);
     // The host bytes of the item are still there, header aside.
     assert.ok(textOf(ours).includes("// filler 100"));
   });
@@ -1077,7 +1083,7 @@ describe("every supported installed language maps its omitted tail", () => {
       assert.equal(textOf(ours).includes(READ_OUTLINE_MARKER), false, JSON.stringify(params));
       assert.deepEqual(ours, await nativeCall(params), JSON.stringify(params));
     }
-    const batch = await call(harness(), { reads: [{ path: "big.py" }] });
+    const batch = await call(harness(), { path: "big.py", reads: [{ offset: 1, limit: 2 }, { offset: 3, limit: 2 }] });
     assert.equal(textOf(batch).includes(READ_OUTLINE_MARKER), false);
     const nested = await call(harness(), { path: "big.py" }, toolContext({ parentToolCallId: "parent-1" }));
     assert.equal(textOf(nested).includes(READ_OUTLINE_MARKER), false);
@@ -1829,9 +1835,10 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
 
   test("outline-derived offset/limit ranges ride the one reads call", async () => {
     const result = await call(harness(), {
+      path: "multi.ts",
       reads: [
-        { path: "multi.ts", offset: 1, limit: 3 },
-        { path: "multi.ts", offset: 5, limit: 3 },
+        { offset: 1, limit: 3 },
+        { offset: 5, limit: 3 },
       ],
     });
     const text = textOf(result);
@@ -1852,9 +1859,10 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
     assert.ok(outlineText.includes("- 1-3 function alphaFn(): number"), outlineText);
     assert.ok(outlineText.includes("- 5-7 function betaFn(): number"), outlineText);
     const ranged = await call(harness(), {
+      path: "multi.ts",
       reads: [
-        { path: "multi.ts", offset: 1, limit: 3 },
-        { path: "multi.ts", offset: 5, limit: 3 },
+        { offset: 1, limit: 3 },
+        { offset: 5, limit: 3 },
       ],
     });
     assert.ok(textOf(ranged).includes("RANGE_ALPHA_BODY"), textOf(ranged));
@@ -1866,10 +1874,8 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
     // A mixed batch whose first item asks by symbol refuses that item by name (no provider composed),
     // while the outline-derived range item beside it still reads.
     const mixed = await call(harness(), {
-      reads: [
-        { path: "multi.ts", symbol: "alphaFn" },
-        { path: "multi.ts", offset: 5, limit: 3 },
-      ],
+      path: "multi.ts",
+      reads: [{ symbol: "alphaFn" }, { offset: 5, limit: 3 }],
     });
     const mixedText = textOf(mixed);
     const symbolError =
@@ -1901,10 +1907,8 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
         }) as never,
     );
     const result = await call(tool, {
-      reads: [
-        { path: "multi.ts", symbol: "alphaFn" },
-        { path: "multi.ts", symbol: "betaFn" },
-      ],
+      path: "multi.ts",
+      reads: [{ symbol: "alphaFn" }, { symbol: "betaFn" }],
     });
     const text = textOf(result);
     assert.ok(text.includes("RANGE_ALPHA_BODY"), text);
@@ -1920,10 +1924,35 @@ describe("one reads batch reads several symbols or ranges of the same file", () 
     assert.deepEqual(structural.searches.map((query) => query.term), ["alphaFn", "betaFn"]);
   });
 
-  test("an outline field inside a batch item is refused by name instead of ignored", async () => {
+  test("an outline item rides reads, alone and beside a range; a per-item path is refused by name", async () => {
+    const alone = await call(harness(), { path: "multi.ts", reads: [{ outline: true }] });
+    assert.ok(textOf(alone).includes("- 1-3 function alphaFn(): number"), textOf(alone));
+    assert.ok(textOf(alone).includes("- 5-7 function betaFn(): number"), textOf(alone));
+    const beside = await call(harness(), {
+      path: "multi.ts",
+      reads: [{ outline: true }, { offset: 5, limit: 3 }],
+    });
+    assert.match(textOf(beside), /\[read 1\/2: multi\.ts \(outline\)\]/);
+    assert.ok(textOf(beside).includes("- 1-3 function alphaFn(): number"), textOf(beside));
+    assert.ok(textOf(beside).includes("RANGE_BETA_BODY"), textOf(beside));
     assert.equal(
-      await rejectionOf(harness(), { reads: [{ path: "multi.ts", outline: true } as never] }),
-      'read: "reads" item 1: "outline" is not a batch item field; pass "outline": true alone for a single-file outline.',
+      await rejectionOf(harness(), { path: "multi.ts", reads: [{ path: "other.ts", offset: 1 }] as never }),
+      'read: "reads" item 1: "path" is not allowed inside "reads"; one call reads one file — ' +
+        "make a separate read call (or Code Mode call) per file.",
     );
+  });
+
+  test("a range outline lists only the symbols intersecting its window, with no source text", async () => {
+    const result = await call(harness(), {
+      path: "multi.ts",
+      reads: [{ offset: 5, limit: 3, outline: true }],
+    });
+    const text = textOf(result);
+    assert.equal(text.includes("RANGE_BETA_BODY"), false, text);
+    assert.ok(text.includes("- 5-7 function betaFn(): number"), text);
+    assert.equal(text.includes("alphaFn"), false, text);
+    const details = result["details"] as Record<string, unknown>;
+    assert.equal(details["selector"], "outline");
+    assert.equal((details["symbols"] as unknown[]).length, 1);
   });
 });

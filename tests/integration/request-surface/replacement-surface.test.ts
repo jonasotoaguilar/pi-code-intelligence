@@ -291,33 +291,31 @@ function assertPackageRead(request: HostRequest): void {
     read.parameterKeys.includes("reads"),
     `the declared read is this package's (S2/S9): parameter keys ${read.parameterKeys.join(",")}`,
   );
-  assert.ok(
-    read.parameterKeys.includes("outline"),
-    `the declared read carries the explicit outline (read-outline-selector T1): parameter keys ${read.parameterKeys.join(",")}`,
-  );
-  assert.equal(
-    read.parameterKeys.includes("symbols"),
-    false,
-    `no top-level symbols array is declared: parameter keys ${read.parameterKeys.join(",")}`,
-  );
+  // S13: outline lives only inside reads[] items — no top-level outline/offset/limit/selector duplication.
+  for (const retired of ["outline", "offset", "limit", "section", "key", "symbol", "symbols"]) {
+    assert.equal(
+      read.parameterKeys.includes(retired),
+      false,
+      `no top-level ${retired} is declared: parameter keys ${read.parameterKeys.join(",")}`,
+    );
+  }
 }
 
-/** Requirement 2, `edit`: the package's multifile property. */
+/** Requirement 2, `edit`: the package's unified single-file path + edits schema. */
 function assertPackageEdit(request: HostRequest): void {
   const edit = named(request, "edit");
   assert.ok(edit !== undefined, "edit is declared");
   assert.ok(
-    edit.parameterKeys.includes("files"),
+    edit.parameterKeys.includes("edits") && edit.parameterKeys.includes("path"),
     `the declared edit is this package's: parameter keys ${edit.parameterKeys.join(",")}`,
   );
-  assert.ok(
-    edit.parameterKeys.includes("range") && edit.parameterKeys.includes("newText"),
-    `the declared edit carries the range form: parameter keys ${edit.parameterKeys.join(",")}`,
-  );
-  assert.ok(
-    edit.parameterKeys.includes("symbol"),
-    `the declared edit carries the symbol form: parameter keys ${edit.parameterKeys.join(",")}`,
-  );
+  for (const retired of ["files", "range", "symbol", "newText", "replace_all"]) {
+    assert.equal(
+      edit.parameterKeys.includes(retired),
+      false,
+      `the declared edit no longer exposes top-level ${retired}: parameter keys ${edit.parameterKeys.join(",")}`,
+    );
+  }
 }
 
 /**

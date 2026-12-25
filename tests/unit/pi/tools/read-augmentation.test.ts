@@ -320,32 +320,63 @@ describe("with the arm off nothing is read and nothing is added", () => {
 });
 
 /**
- * T38: the contract says a batch item is never annotated, and the reason is volume — one block per
- * call is the bound, and one per item multiplies it for no evidence (S9, S17). The arm was applying
- * the plain-read and selector annotations per item, so the promise was unbacked.
+ * S13: annotation stays active for every same-file operation — there is no unannotated batch
+ * path. Each `reads` item is annotated exactly as the corresponding single read is (one block
+ * per operation, built only from that operation's verified span), and with the arm off a
+ * multi-operation call adds nothing and never builds the provider.
  */
-describe("a batch is not annotated, because the annotation is one block per call", () => {
-  test("a batch item carries the native bytes only and no provider is reached", async () => {
+describe("reads operations are annotated per operation, exactly like single reads", () => {
+  test("each range item of one file carries its own annotation block after its native bytes", async () => {
     const { provider, recording } = recordingProvider();
     const result = await call(harness({ knowledge: provider }), {
-      reads: [{ path: "docs/handbook.md" }, { path: "values.yaml" }],
+      path: "docs/handbook.md",
+      reads: [
+        { offset: 1, limit: 3 },
+        { offset: 15, limit: 3 },
+      ],
     });
     const text = textOf(result);
-    assert.equal(text.includes(AUGMENTATION_ANNOTATION_OPEN), false, "a batch item carries no annotation block");
-    assert.match(text, /\[read 1\/2: docs\/handbook\.md\]\n/);
-    assert.ok(text.includes(HANDBOOK), "the native bytes are still there, unchanged");
-    assert.equal(recording.constructions(), 0, "no provider was built to annotate a batch item");
+    assert.match(text, /\[read 1\/2: docs\/handbook\.md\]\n# Project handbook/);
+    assert.match(text, /\[read 2\/2: docs\/handbook\.md\]\n## Setup/);
+    assert.ok(text.includes("Intro paragraph."), "the first item's native bytes are there, unchanged");
+    assert.ok(text.includes("Setup body."), "the second item's native bytes are there, unchanged");
+    const blocks = text.split(AUGMENTATION_ANNOTATION_OPEN).length - 1;
+    assert.equal(blocks, 2, "one verified annotation block per operation");
+    assert.ok(recording.constructions() > 0, "the arm built its provider to verify each block");
   });
 
-  test("a batch item that is a selector carries its verified bytes and no annotation", async () => {
+  test("a selector item in reads carries its verified bytes plus the single-read annotation", async () => {
     const { provider, recording } = recordingProvider();
     const result = await call(harness({ knowledge: provider }), {
-      reads: [{ path: "docs/handbook.md", section: "Project handbook > Setup" }],
+      path: "docs/handbook.md",
+      reads: [{ section: "Project handbook > Setup" }],
     });
     const text = textOf(result);
-    assert.equal(text.includes(AUGMENTATION_ANNOTATION_OPEN), false, "a selector item of a batch is not annotated");
-    assert.ok(text.endsWith("Setup body.\n"), text);
-    // One extract for the selector itself, and none for an annotation.
-    assert.equal(recording.extracts.length, 1, "the selector's own lookup is the only one");
+    assert.ok(text.includes("Setup body.\n"), text);
+    assert.ok(annotationOf(result), "the selector annotation reaches a reads item as it reaches a single read");
+    // One extract for the selector itself; its annotation is built from the verified details.
+    assert.equal(recording.extracts.length, 1, "the selector's own lookup is the only extraction");
+    // Byte-identical to the legacy top-level selector call.
+    const legacy = await call(harness({ knowledge: provider }), {
+      path: "docs/handbook.md",
+      section: "Project handbook > Setup",
+    });
+    assert.deepEqual(result, legacy);
+  });
+
+  test("with the arm off a multi-operation call carries native bytes only and builds no provider", async () => {
+    const { provider, recording } = recordingProvider();
+    const result = await call(harness({ augmentation: false, knowledge: provider }), {
+      path: "docs/handbook.md",
+      reads: [
+        { offset: 1, limit: 3 },
+        { offset: 15, limit: 3 },
+      ],
+    });
+    const text = textOf(result);
+    assert.equal(text.includes(AUGMENTATION_ANNOTATION_OPEN), false, "no annotation block with the arm off");
+    assert.match(text, /\[read 1\/2: docs\/handbook\.md\]\n# Project handbook/);
+    assert.ok(text.includes("Setup body."));
+    assert.equal(recording.constructions(), 0, "no provider was built with the arm off");
   });
 });
