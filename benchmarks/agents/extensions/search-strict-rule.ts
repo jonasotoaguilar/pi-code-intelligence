@@ -19,7 +19,7 @@ export const SEARCH_STRICT_RULE_SECTION_KEY = "search_strict_rule";
 export const SEARCH_ACTIVITY_RULE_SECTION_KEY = "search_activity_rule";
 
 export const SEARCH_ACTIVITY_RULE_TEXT =
-  "Activity rule: make activity_search your FIRST tool call in every task, even read-only/direct-file tasks; once with task keywords; empty/unavailable is cheap and fine; never skip; use activity_get for useful refs.";
+  "Activity rule: for a bug fix/triage, new feature/change with possible prior work, or history/ownership/why question, call activity_search FIRST once with task terms + paths/symbols; fix triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits; follow refs with activity_get; skip for direct known-file reads/edits or mechanical changes; empty/unavailable is cheap.";
 
 export const SEARCH_STRICT_RULE_TEXT = `Strict rule: NEVER use bash cat,grep,rg,sed,find,ls,awk to explore/read/edit source (prohibited). Bash only for builds, tests, git, running programs.
 - grep -> search({query:"X"}) / search({query:"who calls X?"})

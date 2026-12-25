@@ -110,8 +110,8 @@ test("the activity rule section is added only when activity_search is selected a
   emit(fake, withActivity);
   assert.equal(withActivity.systemPromptOptions.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY], SEARCH_ACTIVITY_RULE_TEXT);
   assert.equal(withActivity.systemPromptOptions.sections[SEARCH_STRICT_RULE_SECTION_KEY], SEARCH_STRICT_RULE_TEXT);
-  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /FIRST tool call/);
-  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /never skip/);
+  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /bug fix\/triage/);
+  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /skip for direct known-file/);
 });
 
 test("SC reuses the SB strict rule: same extension, search selected, CIE provider layer only", () => {

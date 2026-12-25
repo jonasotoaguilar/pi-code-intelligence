@@ -38,8 +38,8 @@ export const ACTIVITY_SEARCH_PROMPT_SNIPPET = "Activity Search with activity_sea
 export const ACTIVITY_GET_PROMPT_SNIPPET = "Activity Get with activity_get: item details by ref";
 
 export const ACTIVITY_SEARCH_TOOL_DESCRIPTION =
-  "Search repository activity: local commit history plus issues/pull requests when a structured host adapter is configured. " +
-  "Call as the FIRST tool call of every task (even read-only or direct-file tasks; before reads, grep or bash), once with task keywords and relevant paths/symbols; empty or unavailable is fine and cheap, never skip it, while a hit can reveal prior changes/issues/PRs. " +
+  "Repository activity: local commit history plus issues/pull requests when a structured host adapter is configured. " +
+  "Use it first when the task is a bug fix or triage, a new feature or change whose prior work may exist, or a history/ownership/why question: query task keywords plus paths/symbols to find related commits, issues and PRs. For fix/triage, filter types:[\"issue\", \"pull-request\"], state:\"open\", include:[\"src/...\"] to surface related bug reports and in-progress work; for a feature, look for open WIP issues/PRs and prior commits; follow hits with activity_get. Skip it for direct known-file reads/edits, formatting, test runs or simple mechanical changes unless history or related work matters; empty/unavailable is cheap. " +
   "Returns compact grouped results with recoverable refs for activity_get, provenance (local-history vs host-adapter), state and freshness. " +
   "An open issue/PR is a proposal, never an approved decision; inferred co-change is never stated intent. " +
   "Read-only and bounded: use limit/offset; limits are named, never silent. " +
@@ -160,7 +160,7 @@ export function createActivitySearchTool(deps: ActivityToolDeps): AnyToolDefinit
     description: ACTIVITY_SEARCH_TOOL_DESCRIPTION,
     promptSnippet: ACTIVITY_SEARCH_PROMPT_SNIPPET,
     promptGuidelines: [
-      "Make activity_search your first tool call in every task, even read-only/direct-file tasks: once with task keywords; empty or unavailable is cheap and fine; never skip; use activity_get for useful refs.",
+      "For a bug fix/triage, a new feature or change with possible prior work, or a history/ownership/why question, start with activity_search once: task terms + paths/symbols; fix/triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits; follow refs with activity_get. Skip it for direct known-file reads/edits or simple mechanical changes unless history/related work matters; empty/unavailable is cheap.",
     ],
     parameters: ActivitySearchInputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
