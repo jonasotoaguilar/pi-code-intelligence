@@ -606,7 +606,7 @@ describe("stable-prefix rules ordering and rendering (slice 2)", () => {
     const big = "x".repeat(2000);
     const text = renderStablePrefixRules(
       [
-        { relativePath: "AGENTS.md", kind: "project-rules", sizeBytes: 2000, contentHash: "a".repeat(64), excerpt: "RULE-START\n" + big, excerptTruncated: false },
+        { relativePath: "AGENTS.md", kind: "project-rules", sizeBytes: 2000, contentHash: "a".repeat(64), excerpt: "RULE-START\n" + "r".repeat(2000), excerptTruncated: false },
         { relativePath: "README.md", kind: "readme", sizeBytes: 2000, contentHash: "b".repeat(64), excerpt: big, excerptTruncated: false },
       ],
       { maxBytes: 4096 },
