@@ -100,6 +100,23 @@ describe("every registered tool input schema is a plain object at its root", () 
     }
   });
 
+  test("edit: the root carries only path and edits, both required, with flat items", () => {
+    const edit = schemas.find((s2) => s2.name === "edit");
+    assert.ok(edit !== undefined, "edit schema is walked");
+    assert.deepEqual(Object.keys((edit.parameters["properties"] as object) ?? {}).sort(), ["edits", "path"]);
+    assert.deepEqual([...((edit.parameters["required"] as string[]) ?? [])].sort(), ["edits", "path"]);
+    const properties = edit.parameters["properties"] as Record<string, unknown>;
+    const editsProp = properties["edits"] as Record<string, unknown>;
+    assert.equal(editsProp["minItems"], 1, "edits is non-empty at the schema");
+    const items = editsProp["items"] as Record<string, unknown>;
+    assert.equal(items["type"], "object", "items are one flat object, not a union");
+    for (const kw of ROOT_KEYWORDS) assert.equal(kw in items, false, `item ${kw} is not composed`);
+    assert.deepEqual(
+      Object.keys((items["properties"] as object) ?? {}).sort(),
+      ["content", "newText", "oldText", "part", "range", "replace_all", "symbol"],
+    );
+  });
+
   for (const { name, parameters } of schemas) {
     test(`${name}: the root is an object with properties and no composed form`, () => {
       assert.equal(parameters["type"], "object", `${name}: a root without type "object" is refused`);

@@ -177,8 +177,8 @@ describe("read contract", () => {
     assert.equal(quotes.filter((q) => q.startsWith('read: symbol "x"') && q.endsWith(next)).length, 4);
     assert.ok(quotes.some((q) => q.startsWith('edit: symbol "x"') && q.endsWith(next)));
     for (const start of [
-      "edit: range <start>-<end> is out of range",
-      "edit: range file changed after it was read",
+      "edit: edits[<i>] range <start>-<end> is out of range",
+      "edit: file changed after it was read",
     ]) {
       assert.ok(quotes.some((q) =>
         q.startsWith(start) && q.includes("use `read`") && q.endsWith("nothing was changed."),

@@ -197,7 +197,7 @@ export type RewriteToolAppliedOutput = Extract<RewriteToolOutput, { outcome: "ap
 export const REWRITE_PROMPT_SNIPPET = "Rewrite with rewrite: preview a scope, then apply {planRef}";
 
 export const REWRITE_PROMPT_GUIDELINES: readonly string[] = [
-  "For a multi-file rename/AST change across unknown or many files (a python/sed loop): rewrite preview then {planRef} apply; for one/few known files use edit files[]/replace_all.",
+  "For a multi-file rename/AST change across unknown or many files (a python/sed loop): rewrite preview then {planRef} apply; for one/few known files use edit({path,edits:[...]}).",
 ];
 
 export const REWRITE_TOOL_MAX_INELIGIBLE = 100;
@@ -675,7 +675,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     name: REWRITE_TOOL_NAME,
     label: "Rewrite",
     description:
-      "Preview a scoped replacement, then apply {planRef}. Use rewrite for a multi-file rename/AST rewrite across unknown/many files (what a python/sed loop would do): preview names files/counts/snippets and writes nothing; {planRef} alone applies that exact set and revalidates files. For one/few known files use edit (files[]/replace_all). Literal preview: {scope,oldText,newText}; AST preview: {scope,pattern,replacement} matches one node ($NAME/$$$NAME captures) in registered grammars; others ineligible. Examples: rewrite({scope:\"src\",oldText:\"foo\",newText:\"bar\"}); rewrite({scope:\"src\",pattern:\"console.log($A)\",replacement:\"logger.log($A)\"}); rewrite({planRef}). PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are refused; apply is not atomic and reports edited/failed/notAttempted.",
+      "Preview a scoped replacement, then apply {planRef}. Use rewrite for a multi-file rename/AST rewrite across unknown/many files (what a python/sed loop would do): preview names files/counts/snippets and writes nothing; {planRef} alone applies that exact set and revalidates files. For one/few known files use edit({path,edits:[...]}). Literal preview: {scope,oldText,newText}; AST preview: {scope,pattern,replacement} matches one node ($NAME/$$$NAME captures) in registered grammars; others ineligible. Examples: rewrite({scope:\"src\",oldText:\"foo\",newText:\"bar\"}); rewrite({scope:\"src\",pattern:\"console.log($A)\",replacement:\"logger.log($A)\"}); rewrite({planRef}). PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are refused; apply is not atomic and reports edited/failed/notAttempted.",
     promptSnippet: REWRITE_PROMPT_SNIPPET,
     promptGuidelines: [...REWRITE_PROMPT_GUIDELINES],
     parameters: RewriteToolInputSchema,

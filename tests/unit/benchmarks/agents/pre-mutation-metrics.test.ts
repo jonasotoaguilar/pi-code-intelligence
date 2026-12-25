@@ -115,7 +115,7 @@ test("a failed edit before the successful one counts as a call but its result is
   assert.equal(pre.usage.total, 180, "usage reported after the failure and before the retry is included");
 });
 
-test("write counts as a successful mutation, as do batch and replace_all edits", () => {
+test("write counts as a successful mutation, as do multi-item and replace_all edits", () => {
   const writeResult = metrics([
     start("r1", "read", 1_200, { path: "notes.md" }),
     end("r1", "read", 1_300, "hi"),
@@ -125,15 +125,15 @@ test("write counts as a successful mutation, as do batch and replace_all edits",
   assert.equal(writeResult.preMutation?.timeToFirstSuccessfulMutationMs, 900);
   assert.equal(writeResult.preMutation?.toolCallsBeforeMutation, 1);
 
-  const batch = metrics([
-    start("e1", "edit", 1_500, { files: [{ path: "a.ts" }, { path: "b.ts" }] }),
-    end("e1", "edit", 2_000, "batch ok"),
+  const multiItem = metrics([
+    start("e1", "edit", 1_500, { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { range: { startLine: 1, endLine: 2 }, content: "c" }] }),
+    end("e1", "edit", 2_000, "Successfully edited a.ts with 2 edits."),
   ]);
-  assert.equal(batch.preMutation?.timeToFirstSuccessfulMutationMs, 1_000, "the batch-files edit is one mutation call");
-  assert.equal(batch.preMutation?.toolCallsBeforeMutation, 0);
+  assert.equal(multiItem.preMutation?.timeToFirstSuccessfulMutationMs, 1_000, "the multi-item edit is one mutation call");
+  assert.equal(multiItem.preMutation?.toolCallsBeforeMutation, 0);
 
   const replaceAll = metrics([
-    start("e1", "edit", 1_500, { replace_all: true, path: "a.ts", edits: [{ oldText: "a", newText: "b" }] }),
+    start("e1", "edit", 1_500, { path: "a.ts", edits: [{ oldText: "a", newText: "b", replace_all: true }] }),
     end("e1", "edit", 1_800, "Successfully replaced 4 occurrence(s) in a.ts."),
   ]);
   assert.equal(replaceAll.preMutation?.timeToFirstSuccessfulMutationMs, 800, "a successful replace_all edit counts");
@@ -168,8 +168,8 @@ test("a rewrite preview is not a mutation; the applied rewrite is", () => {
 
 test("a not-changed edit result does not count as a successful mutation", () => {
   const result = metrics([
-    start("e1", "edit", 1_500, { replace_all: true, path: "a.ts", edits: [{ oldText: "z", newText: "y" }] }),
-    end("e1", "edit", 1_800, "edit: replace_all produced no change in a.ts; nothing was changed."),
+    start("e1", "edit", 1_500, { path: "a.txt", edits: [{ oldText: "z", newText: "y" }] }),
+    end("e1", "edit", 1_800, "edit: edits[0] matched 0 times in a.txt; nothing was changed."),
     start("e2", "edit", 2_500, { path: "a.ts" }),
     end("e2", "edit", 2_800, "Successfully replaced 1 occurrence(s) in a.ts."),
   ]);
@@ -178,7 +178,7 @@ test("a not-changed edit result does not count as a successful mutation", () => 
 
   const onlyNoChange = metrics([
     start("e1", "edit", 1_500, { path: "a.ts" }),
-    end("e1", "edit", 1_800, "edit: range produced no change in a.ts; nothing was changed."),
+    end("e1", "edit", 1_800, "edit: edits[0] produced no change in a.ts; nothing was changed."),
   ]);
   assert.equal(onlyNoChange.preMutation, undefined, "no successful mutation means no pre-mutation metrics, honestly absent");
 });
