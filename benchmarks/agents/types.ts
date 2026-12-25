@@ -75,7 +75,9 @@ export type ArmId =
   | "TG"
   | "CFB"
   | "CFQ"
-  | "CFTG";
+  | "CFTG"
+  | "CN"
+  | "CO";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -230,6 +232,8 @@ export interface ArmDefinition {
   readonly autotest?: AutoTestArmConfig;
   /** Present only on the baseline-package arm (S0); absent means the runner's own HEAD tree. */
   readonly baselinePackage?: BaselinePackageSource;
+  /** Settings written to the isolated agent-dir settings.json (for example native codemode.mode). */
+  readonly agentSettings?: Readonly<Record<string, unknown>>;
 }
 
 /** The configuration-layer fragment that asks this package to own the host's tool names. */

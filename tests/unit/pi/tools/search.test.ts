@@ -193,6 +193,7 @@ describe("search tool surface", () => {
     const tool = pi.tools[0];
     assert.equal(tool?.name, "search");
     assert.equal(SEARCH_TOOL_NAME, "search");
+    assert.equal((tool as unknown as { outputSchema?: unknown }).outputSchema, ExploreResultSchema, "search declares the ExploreResult output schema for coding-mode callers");
     // One bounded query interface: query is required, scope/workdir optional, no mode knob.
     assert.equal(Value.Check(SearchInputSchema, { query: "application/json" }), true);
     assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", scope: "src" }), true);

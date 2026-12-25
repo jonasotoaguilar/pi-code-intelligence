@@ -37,7 +37,7 @@ import {
 } from "../../context/delivered-functions.ts";
 import type { AuthorizedScope, RequestContext, WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
-import type { ExploreContent, ExploreResult } from "../../../contracts/tools.ts";
+import { ExploreResultSchema, type ExploreContent, type ExploreResult } from "../../../contracts/tools.ts";
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
 import {
   CALLERS_QUERY,
@@ -1702,6 +1702,7 @@ export function createSearchTool(
     promptSnippet: SEARCH_PROMPT_SNIPPET,
     promptGuidelines: [...SEARCH_PROMPT_GUIDELINES],
     parameters: SearchInputSchema,
+    outputSchema: ExploreResultSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const toolContext = ctx as ToolSessionContext | undefined;
       const mode: ConcreteSearchMode =

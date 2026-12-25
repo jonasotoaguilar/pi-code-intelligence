@@ -383,6 +383,9 @@ function writeAgentConfig(agentDir: string, arm: ArmDefinition): void {
   const directory = join(agentDir, "code-intelligence");
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "config.json"), `${agentConfigJsonForArm(arm)}\n`);
+  if (arm.agentSettings !== undefined) {
+    writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(arm.agentSettings, null, 2)}\n`);
+  }
 }
 
 interface CellRun {
