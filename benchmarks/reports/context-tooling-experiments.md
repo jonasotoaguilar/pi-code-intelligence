@@ -72,6 +72,6 @@ All were real product gates default-off implemented with unit/integration tests 
 ## Validation and metrics
 
 - Focused unit tests: read-outline + languages 76/76; search + contracts 178/178 before arch run; typecheck pass; boundaries pass.
-- Arch validation (job16, final fixes only): pending/recorded below.
+- Arch validation after final fixes (CFQ, 1 rep, 8 tasks, 8/8 verified): 943,713 tokens / 48 turns / $0.048659; prior CFQ arch screen (before outline/path-alias fixes): 996,781 tokens / 52 turns / $0.048714 and 7 rejected `path: unknown field` search calls. Post-fix rejected path calls: 0 (descriptive 1-rep signal, not statistical proof).
 - Historical comparison context: fixed native workflow baseline 8/8 499,569 tok/$0.025587/52t/212.8s; tooling baseline 6/6 144,065/$0.007512/27t/66.3s. Arch has no separate fixed native baseline; the same-cycle S/CFQ readings above are descriptive (1 rep, high variance).
 - Honest limit: no new token-cost breakthrough was found in this wave; the durable result is two general tool-defect fixes (cross-language outline extraction, grep-style `path` alias) plus documented negative evidence for compaction/affordances/readBudget/guard. Remaining token gap requires language-neutral capabilities/state/IO-level changes not yet shown to work; prompt-only and retroactive-pruning shortcuts did not.
