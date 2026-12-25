@@ -1208,6 +1208,24 @@ export async function retrieveExploration(
       return finish("cancelled", "the call was cancelled during expansion");
     }
 
+    // A scoped query keeps the workspace read roots for provider indexing (see above), but
+    // every emitted candidate — including relationship/expansion items fetched by providers —
+    // must still stay inside the requested scope. Drop out-of-scope candidates and state the
+    // exclusion in the coverage gaps/limits, the same way the scope-limited provider used to.
+    if (scopePrefix !== undefined) {
+      let filteredOut = 0;
+      for (const [id, candidate] of [...state.candidates]) {
+        if (!insideScope(candidate.relativePath, scopePrefix)) {
+          state.candidates.delete(id);
+          filteredOut += 1;
+          state.unresolved.push(`${candidate.relativePath}: outside-scope`);
+        }
+      }
+      if (filteredOut > 0) {
+        state.limits.push(`scope-filtered:${scopePrefix}:${String(filteredOut)}`);
+      }
+    }
+
     // ---- evidence-based selection -----------------------------------------
     // Both backends have answered, so what they returned decides which evidence is authoritative;
     // the shape hint only breaks a tie. With no evidence at all the hint is published unchanged.
