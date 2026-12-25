@@ -825,3 +825,38 @@ describe("edit prompt metadata and registration", () => {
     assert.match(message, /Could not edit file: missing\.txt\./);
   });
 });
+
+
+describe("legacy prepare compatibility regressions", () => {
+  test("legacy prepare accepts singleton object and JSON singleton", async () => {
+    const root = scratchRoot();
+    const tool = harness();
+    const pair = { oldText: "old", newText: "new" };
+    for (const edits of [pair, JSON.stringify(pair)]) {
+      write(root, "a.txt", "old\n");
+      await call(tool, tool.prepareArguments!({ path: "a.txt", edits }), root);
+      assert.equal(read(root, "a.txt"), "new\n");
+    }
+  });
+
+  test("legacy prepare never discards an explicit replace_all", async () => {
+    const root = scratchRoot();
+    const tool = harness();
+    const path = "a.txt";
+    const range = { startLine: 1, endLine: 1 };
+    for (const args of [
+      { path, range, newText: "new", replace_all: true },
+      { path, edits: [{ range, content: "new" }], replace_all: true },
+      {
+        path,
+        edits: [{ oldText: "old", newText: "new", replace_all: false }],
+        replace_all: true,
+      },
+    ]) {
+      write(root, path, "old\n");
+      const before = digest(root, path);
+      assert.match(await rejection(tool, tool.prepareArguments!(args), root), /replace_all/);
+      assert.equal(digest(root, path), before);
+    }
+  });
+});

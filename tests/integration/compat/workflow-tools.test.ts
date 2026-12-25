@@ -111,11 +111,11 @@ text("${marker}>>>" + JSON.stringify(value));
 
 /** One codemode round: both implementation edits, on distinct files, in a single script. */
 const IMPLEMENT_SCRIPT = `
-const edited = await tools.edit({ files: [
-  { path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 9;" }] },
-  { path: "${BETA}", edits: [{ oldText: "return alpha(value) * 2;", newText: "return alpha(value) * 3;" }] },
-] });
-text("EDITED>>>" + JSON.stringify(edited));
+const edited = await Promise.allSettled([
+  tools.edit({ path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 9;" }] }),
+  tools.edit({ path: "${BETA}", edits: [{ oldText: "return alpha(value) * 2;", newText: "return alpha(value) * 3;" }] }),
+]);
+text("EDITED>>>" + JSON.stringify(edited.map((entry) => entry.status === "fulfilled" ? entry.value : { rejected: String(entry.reason) })));
 `;
 
 /**

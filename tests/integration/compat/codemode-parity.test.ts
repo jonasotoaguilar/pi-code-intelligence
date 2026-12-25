@@ -70,11 +70,11 @@ text("BATCHED>>>" + JSON.stringify(batched));
 const search = await tools.grep({ pattern: "alphaSymbol" });
 text("SEARCH>>>" + JSON.stringify(search));
 
-const edited = await tools.edit({ files: [
-  { path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] },
-  { path: "${BETA}", edits: [{ oldText: "alphaSymbol(input) * 2", newText: "alphaSymbol(input) * 3" }] },
-] });
-text("EDITED>>>" + JSON.stringify(edited));
+const edited = await Promise.allSettled([
+  tools.edit({ path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] }),
+  tools.edit({ path: "${BETA}", edits: [{ oldText: "alphaSymbol(input) * 2", newText: "alphaSymbol(input) * 3" }] }),
+]);
+text("EDITED>>>" + JSON.stringify(edited.map((entry) => entry.status === "fulfilled" ? entry.value : { rejected: String(entry.reason) })));
 
 const doc = await tools.read({ path: "${DOCS}" });
 text("DOC>>>" + JSON.stringify(doc));

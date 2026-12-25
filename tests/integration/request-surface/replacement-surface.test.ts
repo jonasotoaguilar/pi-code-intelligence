@@ -302,22 +302,21 @@ function assertPackageRead(request: HostRequest): void {
   );
 }
 
-/** Requirement 2, `edit`: the package's multifile property. */
+/** Requirement 2, `edit`: the package's unified single-file path + edits schema. */
 function assertPackageEdit(request: HostRequest): void {
   const edit = named(request, "edit");
   assert.ok(edit !== undefined, "edit is declared");
   assert.ok(
-    edit.parameterKeys.includes("files"),
+    edit.parameterKeys.includes("edits") && edit.parameterKeys.includes("path"),
     `the declared edit is this package's: parameter keys ${edit.parameterKeys.join(",")}`,
   );
-  assert.ok(
-    edit.parameterKeys.includes("range") && edit.parameterKeys.includes("newText"),
-    `the declared edit carries the range form: parameter keys ${edit.parameterKeys.join(",")}`,
-  );
-  assert.ok(
-    edit.parameterKeys.includes("symbol"),
-    `the declared edit carries the symbol form: parameter keys ${edit.parameterKeys.join(",")}`,
-  );
+  for (const retired of ["files", "range", "symbol", "newText", "replace_all"]) {
+    assert.equal(
+      edit.parameterKeys.includes(retired),
+      false,
+      `the declared edit no longer exposes top-level ${retired}: parameter keys ${edit.parameterKeys.join(",")}`,
+    );
+  }
 }
 
 /**

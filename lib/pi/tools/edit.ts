@@ -36,8 +36,19 @@
  */
 
 import { isUtf8 } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access as fsAccess, open as fsOpen, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import {
+  access as fsAccess,
+  chmod as fsChmod,
+  open as fsOpen,
+  readFile as fsReadFile,
+  rename as fsRename,
+  stat as fsStat,
+  unlink as fsUnlink,
+  writeFile as fsWriteFile,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 import {
   createEditToolDefinition,
@@ -362,41 +373,96 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * the handler's explicit removal refusal. A JSON-string `edits` is parsed when possible (the
  * host's own prepareArguments did this).
  */
+function normalizeEditsValue(value: unknown): unknown {
+  let parsed = value;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return value;
+    }
+  }
+  return isRecord(parsed) ? [parsed] : parsed;
+}
+
+function isPureTextItem(item: unknown): item is Record<string, unknown> {
+  return (
+    isRecord(item) &&
+    typeof item["oldText"] === "string" &&
+    typeof item["newText"] === "string" &&
+    !("range" in item) &&
+    !("symbol" in item) &&
+    !("part" in item) &&
+    !("content" in item)
+  );
+}
+
+/** Whether every item is text and already agrees with (or omits) the legacy top-level flag. */
+function canConsumeTopReplaceAll(edits: readonly unknown[], top: unknown): boolean {
+  if (typeof top !== "boolean") return false;
+  return edits.every((item) => {
+    if (!isPureTextItem(item)) return false;
+    const own = item["replace_all"];
+    return own === undefined || own === top;
+  });
+}
+
 function normalizeLegacy(input: unknown): unknown {
   if (!isRecord(input)) return input;
   const out: Record<string, unknown> = { ...input };
-  if (typeof out["edits"] === "string") {
-    try {
-      out["edits"] = JSON.parse(out["edits"] as string);
-    } catch {
-      // Leave it; validation refuses a non-array edits.
-    }
-  }
-  const topReplaceAll = out["replace_all"];
-  if (Array.isArray(out["edits"]) && typeof topReplaceAll === "boolean") {
-    out["edits"] = (out["edits"] as unknown[]).map((item) =>
-      isRecord(item) && "oldText" in item && !("replace_all" in item)
-        ? { ...item, replace_all: topReplaceAll }
-        : item,
-    );
-  }
   const hadEdits = "edits" in out && out["edits"] !== undefined;
-  if (!hadEdits) {
-    const selectors = ["oldText", "range", "symbol"].filter((f) => f in out).length;
-    // Mixed legacy selectors are ambiguous: never silently pick one. Leave the raw fields in
-    // place; validation refuses by name with nothing changed.
-    if (selectors > 1) return out;
-    if ("oldText" in out || ("newText" in out && out["range"] === undefined && out["symbol"] === undefined)) {
-      out["edits"] = [
-        {
-          oldText: out["oldText"],
-          newText: out["newText"],
-          ...(typeof topReplaceAll === "boolean" ? { replace_all: topReplaceAll } : {}),
-        },
-      ];
-    } else if (out["range"] !== undefined) {
+  if (hadEdits) out["edits"] = normalizeEditsValue(out["edits"]);
+  const topReplaceAll = out["replace_all"];
+  const hasTopReplaceAll = "replace_all" in out && topReplaceAll !== undefined;
+
+  if (hadEdits) {
+    if (Array.isArray(out["edits"]) && hasTopReplaceAll) {
+      if (canConsumeTopReplaceAll(out["edits"], topReplaceAll)) {
+        out["edits"] = (out["edits"] as unknown[]).map((item) =>
+          isRecord(item) && !("replace_all" in item)
+            ? { ...item, replace_all: topReplaceAll }
+            : item,
+        );
+        delete out["replace_all"];
+      }
+      // Otherwise keep the top-level flag so validation refuses by name instead of dropping it.
+    }
+    // Legacy fields beside a caller-supplied edits stay in place for validation to refuse.
+    return out;
+  }
+
+  const selectors = ["oldText", "range", "symbol"].filter((f) => f in out).length;
+  if (selectors > 1) return out;
+  const hasOldText = "oldText" in out;
+  const hasNewTextOnly = "newText" in out && out["range"] === undefined && out["symbol"] === undefined;
+  if (hasOldText || hasNewTextOnly) {
+    out["edits"] = [
+      {
+        oldText: out["oldText"],
+        newText: out["newText"],
+        ...(typeof topReplaceAll === "boolean" ? { replace_all: topReplaceAll } : {}),
+      },
+    ];
+    for (const field of ["oldText", "newText", "range", "symbol", "part", "content"]) {
+      delete out[field];
+    }
+    if (typeof topReplaceAll === "boolean") delete out["replace_all"];
+    else if (hasTopReplaceAll) {
+      // Non-boolean legacy top-level flag must still reach validation, not disappear.
+      out["replace_all"] = topReplaceAll;
+    }
+    return out;
+  }
+  if (out["range"] !== undefined) {
+    if (!hasTopReplaceAll) {
       out["edits"] = [{ range: out["range"], content: out["newText"] }];
-    } else if (out["symbol"] !== undefined) {
+      for (const field of ["oldText", "newText", "range", "symbol", "part", "content"]) delete out[field];
+    }
+    // Any top-level replace_all beside range is left in place for an explicit refusal.
+    return out;
+  }
+  if (out["symbol"] !== undefined) {
+    if (!hasTopReplaceAll) {
       out["edits"] = [
         {
           symbol: out["symbol"],
@@ -404,19 +470,10 @@ function normalizeLegacy(input: unknown): unknown {
           content: out["newText"] ?? out["content"],
         },
       ];
+      for (const field of ["oldText", "newText", "range", "symbol", "part", "content"]) delete out[field];
     }
+    return out;
   }
-  if (!hadEdits) {
-    // Edits were created from the legacy fields above: drop them so only the unified form remains.
-    for (const field of ["oldText", "newText", "replace_all", "range", "symbol", "part", "content"]) {
-      if (field in out && out["edits"] !== undefined) delete out[field];
-    }
-  } else if (typeof topReplaceAll === "boolean") {
-    // Top-level replace_all was consumed into the text items above.
-    delete out["replace_all"];
-  }
-  // Otherwise legacy fields beside a caller-supplied `edits` stay in place for the handler to
-  // refuse by name; silently dropping one would edit different bytes than asked.
   return out;
 }
 
@@ -495,10 +552,16 @@ function validateItem(raw: unknown, index: number): ValidatedItem {
   return { kind: "text", index, oldText, newText, replaceAll: replace_all === true };
 }
 
+export const EDIT_TOP_LEVEL_REPLACE_ALL_MESSAGE =
+  'edit: top-level "replace_all" is only supported when every item is a text edit and agrees with it; put "replace_all" on each text item and never beside range/symbol items; nothing was changed.';
+
 function validateInput(input: unknown): { path: string; items: ValidatedItem[] } {
   const normalized = normalizeLegacy(input);
   if (!isRecord(normalized)) throw new Error(EDIT_PATH_REQUIRED_MESSAGE);
   if ("files" in normalized && normalized["files"] !== undefined) throw new Error(EDIT_FILES_REMOVED_MESSAGE);
+  if ("replace_all" in normalized && normalized["replace_all"] !== undefined) {
+    throw new Error(EDIT_TOP_LEVEL_REPLACE_ALL_MESSAGE);
+  }
   for (const field of Object.keys(normalized)) {
     if (field === "path" || field === "edits") continue;
     // Legacy fields reach here only when they were NOT safely normalized (e.g. mixed legacy
@@ -775,6 +838,31 @@ function applySpans(original: string, spans: readonly Span[]): string {
   return result;
 }
 
+async function writeFileAtomically(target: string, content: string): Promise<void> {
+  let mode: number | undefined;
+  try {
+    mode = (await fsStat(target)).mode & 0o7777;
+  } catch {
+    mode = undefined;
+  }
+  const temporary = join(
+    dirname(target),
+    `.${basename(target)}.edit-${String(process.pid)}-${randomUUID()}.tmp`,
+  );
+  try {
+    await fsWriteFile(temporary, content, {
+      encoding: "utf-8",
+      flag: "wx",
+      ...(mode === undefined ? {} : { mode }),
+    });
+    if (mode !== undefined) await fsChmod(temporary, mode);
+    await fsRename(temporary, target);
+  } catch (error) {
+    await fsUnlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function executeOwned(
   path: string,
   items: readonly ValidatedItem[],
@@ -789,7 +877,7 @@ async function executeOwned(
   const absolutePath = resolveEditPath(path, cwd);
   const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
   const writeFile =
-    io?.writeFile ?? ((file: string, content: string, encoding: "utf-8") => fsWriteFile(file, content, encoding));
+    io?.writeFile ?? ((file: string, content: string, _encoding: "utf-8") => writeFileAtomically(file, content));
   return withFileMutationQueue(absolutePath, async () => {
     const throwIfAborted = (): void => {
       if (signal?.aborted === true) throw new Error(OPERATION_ABORTED);
