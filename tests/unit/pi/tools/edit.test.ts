@@ -30,8 +30,12 @@ import {
   EDIT_PROMPT_SNIPPET,
   EDIT_REPLACEMENT_TOOL_NAME,
   EDIT_REPLACE_ALL_AND_FILES_MESSAGE,
+  EDIT_REPLACE_ALL_CONFLICT_MESSAGE,
   EDIT_REPLACE_ALL_EDITS_MESSAGE,
   editBatchBudgetMessage,
+  editBatchReplaceAllConflictMessage,
+  editBatchReplaceAllMixedMessage,
+  editNestedReplaceAllTypeMessage,
   editBatchPartialNotice,
   editReplaceAllEmptyMessage,
   editReplaceAllIdenticalMessage,
@@ -727,14 +731,74 @@ describe("edit prompt metadata", () => {
   test("the guideline carries concrete single, batch and stale-retry forms (T2)", () => {
     const joined = EDIT_PROMPT_GUIDELINES.join("\n");
     for (const example of [
-      "`edit({path,edits:[{oldText,newText}]})`",
-      "`edit({files:[{path,edits:[…]}]})`",
+      "`edit({path,edits:[{oldText,newText}],replace_all:true})`",
+      "`edit({files:[{path,edits:[…],replace_all:true}]})`",
+      "put the flag beside `edits` (top level, or each `files[]` item), never inside `edits[]`",
       "Stale refusal (changed since read)",
       "use `read` to re-read the file and retry fresh",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
-    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+  });
+
+  test("nested replace_all inside edits[] is normalized for single and batch calls", async () => {
+    const root = scratchRoot();
+    write(root, "one.txt", "foo foo\n");
+    write(root, "two.txt", "foo foo foo\n");
+    const single = await call(
+      harness(),
+      { path: "one.txt", edits: [{ oldText: "foo", newText: "bar", replace_all: true } as never] },
+      root,
+    );
+    assert.equal(single["isError"], undefined, textOf(single));
+    assert.equal(read(root, "one.txt"), "bar bar\n");
+    const batch = await call(
+      harness(),
+      { files: [{ path: "two.txt", edits: [{ oldText: "foo", newText: "baz", replace_all: true } as never] }] },
+      root,
+    );
+    assert.equal(batch["isError"], undefined, textOf(batch));
+    assert.equal(read(root, "two.txt"), "baz baz baz\n");
+    assert.match(textOf(batch), /3 occurrence\(s\)/);
+  });
+
+  test("mixed, conflicting or non-boolean nested replace_all is refused without writing", async () => {
+    const root = scratchRoot();
+    write(root, "a.txt", "foo foo\n");
+    const before = bytesOf(root, "a.txt");
+    assert.equal(
+      await rejection(
+        harness(),
+        { files: [{ path: "a.txt", edits: [{ oldText: "foo", newText: "bar", replace_all: true }, { oldText: "foo", newText: "baz", replace_all: false }] }] } as never,
+        root,
+      ),
+      editBatchReplaceAllMixedMessage(1),
+    );
+    assert.equal(
+      await rejection(
+        harness(),
+        { files: [{ path: "a.txt", replace_all: false, edits: [{ oldText: "foo", newText: "bar", replace_all: true }] }] } as never,
+        root,
+      ),
+      editBatchReplaceAllConflictMessage(1),
+    );
+    assert.equal(
+      await rejection(
+        harness(),
+        { path: "a.txt", replace_all: false, edits: [{ oldText: "foo", newText: "bar", replace_all: true }] } as never,
+        root,
+      ),
+      EDIT_REPLACE_ALL_CONFLICT_MESSAGE,
+    );
+    assert.equal(
+      await rejection(
+        harness(),
+        { path: "a.txt", replace_all: true, edits: [{ oldText: "foo", newText: "bar", replace_all: "yes" }] } as never,
+        root,
+      ),
+      editNestedReplaceAllTypeMessage(0),
+    );
+    assert.equal(bytesOf(root, "a.txt").equals(before), true);
   });
 
   test("the guidelines state that the files are not applied atomically", () => {

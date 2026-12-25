@@ -3,6 +3,8 @@ import { test } from "node:test";
 
 import { armById, featureLayerForArm } from "../../../../benchmarks/agents/arms.ts";
 import {
+  SEARCH_ACTIVITY_RULE_SECTION_KEY,
+  SEARCH_ACTIVITY_RULE_TEXT,
   SEARCH_STRICT_RULE_SECTION_KEY,
   SEARCH_STRICT_RULE_TEXT,
   searchStrictRuleExtension,
@@ -96,6 +98,20 @@ test("SB section: only while search is selected, stable, and removes only its ow
   const before = JSON.stringify(active);
   emit(fake, active);
   assert.equal(JSON.stringify(active), before, "byte-identical on repeated turns");
+});
+
+test("the activity rule section is added only when activity_search is selected and removed otherwise", () => {
+  const fake = host();
+  searchStrictRuleExtension(fake.pi as never);
+  const without = event(["read", "bash", "search"], { [SEARCH_ACTIVITY_RULE_SECTION_KEY]: "stale" });
+  emit(fake, without);
+  assert.equal(without.systemPromptOptions.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY], undefined);
+  const withActivity = event(["read", "bash", "search", "activity_search"]);
+  emit(fake, withActivity);
+  assert.equal(withActivity.systemPromptOptions.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY], SEARCH_ACTIVITY_RULE_TEXT);
+  assert.equal(withActivity.systemPromptOptions.sections[SEARCH_STRICT_RULE_SECTION_KEY], SEARCH_STRICT_RULE_TEXT);
+  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /FIRST tool call/);
+  assert.match(SEARCH_ACTIVITY_RULE_TEXT, /never skip/);
 });
 
 test("SC reuses the SB strict rule: same extension, search selected, CIE provider layer only", () => {

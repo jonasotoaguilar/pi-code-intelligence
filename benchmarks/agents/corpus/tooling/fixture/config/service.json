@@ -1,0 +1,14 @@
+{
+  "service": {
+    "name": "billing",
+    "retry": {
+      "limit": 7,
+      "backoffMs": 250,
+      "jitter": "full"
+    },
+    "limits": {
+      "maxInvoiceLines": 500
+    }
+  },
+  "region": "eu-west-1"
+}

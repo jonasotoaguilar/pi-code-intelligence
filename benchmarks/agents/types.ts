@@ -20,7 +20,8 @@ export type SuiteName =
   | "hard"
   | "autotest"
   | "autotest-tdd"
-  | "workflow";
+  | "workflow"
+  | "tooling";
 
 export type ArmId =
   | "A"
@@ -321,7 +322,7 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd" | "tooling";
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.

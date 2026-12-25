@@ -630,10 +630,10 @@ export async function retrieveExploration(
       }
       const asRelative = relative(request.ctx.workspace.root, guarded.realPath);
       scopePrefix = asRelative === "" ? undefined : asRelative;
-      ctx = {
-        ...request.ctx,
-        authorizedScope: { ...request.ctx.authorizedScope, readRoots: [guarded.realPath] },
-      };
+      // Keep the caller's workspace read roots for providers: a scoped search still needs the
+      // provider to scan/index the workspace, while `scopePrefix` restricts every emitted item
+      // (and providers receive paths/scope filters below). Narrowing readRoots to the scope path
+      // made CIE deny its own workspace root for file/dir scopes and fall back to text.
     }
 
     if (remaining() <= 0) {
@@ -1206,6 +1206,24 @@ export async function retrieveExploration(
     );
     if (expanded === "cancelled") {
       return finish("cancelled", "the call was cancelled during expansion");
+    }
+
+    // A scoped query keeps the workspace read roots for provider indexing (see above), but
+    // every emitted candidate — including relationship/expansion items fetched by providers —
+    // must still stay inside the requested scope. Drop out-of-scope candidates and state the
+    // exclusion in the coverage gaps/limits, the same way the scope-limited provider used to.
+    if (scopePrefix !== undefined) {
+      let filteredOut = 0;
+      for (const [id, candidate] of [...state.candidates]) {
+        if (!insideScope(candidate.relativePath, scopePrefix)) {
+          state.candidates.delete(id);
+          filteredOut += 1;
+          state.unresolved.push(`${candidate.relativePath}: outside-scope`);
+        }
+      }
+      if (filteredOut > 0) {
+        state.limits.push(`scope-filtered:${scopePrefix}:${String(filteredOut)}`);
+      }
     }
 
     // ---- evidence-based selection -----------------------------------------

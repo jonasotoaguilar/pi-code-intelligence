@@ -20,6 +20,7 @@ import { materializeAutotestFixture } from "./corpus/autotest/workspace.ts";
 import { materializeAutotestTddFixture } from "./corpus/autotest-tdd/workspace.ts";
 import { materializeHardFixture } from "./corpus/hard/workspace.ts";
 import { materializeHeadroomFixture } from "./corpus/headroom/workspace.ts";
+import { materializeToolingFixture } from "./corpus/tooling/workspace.ts";
 import { ensureRepository, installDependencies } from "../repos/cache.ts";
 import { HISTORY } from "./corpus/history.ts";
 import type { AgentTask, IndexPreparation, RepositorySource } from "./types.ts";
@@ -186,6 +187,9 @@ export async function materializeWorkspace(
   }
   if (task?.fixture === "hard") {
     return await materializeHardFixture();
+  }
+  if (task?.fixture === "tooling") {
+    return await materializeToolingFixture();
   }
   return await materializeFixture();
 }

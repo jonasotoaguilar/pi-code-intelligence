@@ -782,6 +782,11 @@ describe("explore retrieval", () => {
     assert.equal(result.scope, "src");
     const paths = result.groups.flatMap((group) => group.items.map((item) => item.relativePath));
     assert.deepEqual([...new Set(paths)], ["src/session.ts"]);
+    assert.ok(
+      structural.opens.length > 0 &&
+        structural.opens.every((ctx) => ctx.authorizedScope.readRoots.includes(fixture.root)),
+      "scope filters emitted items; it must not narrow provider readRoots to the scope path",
+    );
     assert.ok(textual.searches.every((search) => search.paths?.join(",") === "src"), JSON.stringify(textual.searches));
     assert.ok(result.coverage.limits.some((limit) => limit.startsWith("scope-filtered")), result.coverage.limits.join(" | "));
   });

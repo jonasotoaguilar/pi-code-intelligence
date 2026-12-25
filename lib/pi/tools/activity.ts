@@ -34,11 +34,15 @@ export const ACTIVITY_GET_TOOL_NAME = "activity_get";
 export const ACTIVITY_SEARCH_TOOL_LABEL = "Activity Search";
 export const ACTIVITY_GET_TOOL_LABEL = "Activity Get";
 
+export const ACTIVITY_SEARCH_PROMPT_SNIPPET = "Activity Search with activity_search: commits/issues/PRs";
+export const ACTIVITY_GET_PROMPT_SNIPPET = "Activity Get with activity_get: item details by ref";
+
 export const ACTIVITY_SEARCH_TOOL_DESCRIPTION =
-  "Search local repository activity: commit history from local git, plus issues and pull requests only when a structured host adapter is configured. " +
-  "Returns compact grouped results with a recoverable ref for activity_get, provenance (local-history vs host-adapter), lifecycle state and freshness. " +
+  "Search repository activity: local commit history plus issues/pull requests when a structured host adapter is configured. " +
+  "Call as the FIRST tool call of every task (even read-only or direct-file tasks; before reads, grep or bash), once with task keywords and relevant paths/symbols; empty or unavailable is fine and cheap, never skip it, while a hit can reveal prior changes/issues/PRs. " +
+  "Returns compact grouped results with recoverable refs for activity_get, provenance (local-history vs host-adapter), state and freshness. " +
   "An open issue/PR is a proposal, never an approved decision; inferred co-change is never stated intent. " +
-  "Read-only and bounded: use limit/offset to page; results name their limits instead of truncating silently. " +
+  "Read-only and bounded: use limit/offset; limits are named, never silent. " +
   'Example: activity_search({query:"refresh token rotation", types:["commit"], limit:5})';
 
 export const ACTIVITY_GET_TOOL_DESCRIPTION =
@@ -154,6 +158,10 @@ export function createActivitySearchTool(deps: ActivityToolDeps): AnyToolDefinit
     name: ACTIVITY_SEARCH_TOOL_NAME,
     label: ACTIVITY_SEARCH_TOOL_LABEL,
     description: ACTIVITY_SEARCH_TOOL_DESCRIPTION,
+    promptSnippet: ACTIVITY_SEARCH_PROMPT_SNIPPET,
+    promptGuidelines: [
+      "Make activity_search your first tool call in every task, even read-only/direct-file tasks: once with task keywords; empty or unavailable is cheap and fine; never skip; use activity_get for useful refs.",
+    ],
     parameters: ActivitySearchInputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let outcome: ActivitySearchOutcome;
@@ -189,6 +197,8 @@ export function createActivityGetTool(deps: ActivityToolDeps): ToolDefinition<ty
     name: ACTIVITY_GET_TOOL_NAME,
     label: ACTIVITY_GET_TOOL_LABEL,
     description: ACTIVITY_GET_TOOL_DESCRIPTION,
+    promptSnippet: ACTIVITY_GET_PROMPT_SNIPPET,
+    promptGuidelines: ["Use activity_get with a ref from activity_search to read summary/patch/compare/worktree details."],
     parameters: ActivityGetInputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let outcome: ActivityGetOutcome;
