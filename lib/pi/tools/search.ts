@@ -114,6 +114,13 @@ export const SearchInputSchema = Type.Object(
       description:
         'grep/find base: literal (quoted), path/glob, identifier or whole question; combine same-anchor asks.',
     }),
+    path: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 500,
+        description: "Alias for scope (grep-style path); if both are passed they must agree; never widens scope.",
+      }),
+    ),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
@@ -225,6 +232,17 @@ function granularityPatternError(field: "include" | "exclude", pattern: unknown)
  * `execute` callers share this one rule set). Returns one
  * named error, or `undefined` when every present field is valid.
  */
+export function validateSearchScopeAlias(scope: string | undefined, path: string | undefined): string | undefined {
+  if (scope === undefined || path === undefined) {
+    return undefined;
+  }
+  const normalize = (value: string): string => value.trim().replace(/^\.\/+/u, "").replace(/\/+$/u, "");
+  if (normalize(scope) !== normalize(path)) {
+    return `"path" and "scope" name different roots ("${path}" vs "${scope}"); pass one root as "scope"`;
+  }
+  return undefined;
+}
+
 export function validateSearchGranularity(input: Readonly<Record<string, unknown>>): string | undefined {
   for (const field of ["regex", "ignoreCase"] as const) {
     if (input[field] !== undefined && typeof input[field] !== "boolean") return `"${field}" must be a boolean`;
@@ -1714,6 +1732,17 @@ export function createSearchTool(
           details: { mode },
           isError: true,
         };
+      }
+      const aliasError = validateSearchScopeAlias(params.scope, params.path);
+      if (aliasError !== undefined) {
+        return {
+          content: [{ type: "text", text: `[search: mode=${mode}]\nError: ${aliasError}\n${STOP_ERROR_LINE}` }],
+          details: { mode },
+          isError: true,
+        };
+      }
+      if (params.scope === undefined && params.path !== undefined) {
+        params = { ...params, scope: params.path };
       }
       const granularityError = validateSearchGranularity(params as Record<string, unknown>);
       if (granularityError !== undefined) {

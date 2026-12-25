@@ -106,6 +106,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...SEARCH_CIE_ARMS,
       armById("S"),
       armById("Q"),
+      armById("CFQ"),
     ],
   },
   hard: {

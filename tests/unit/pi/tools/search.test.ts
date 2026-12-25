@@ -201,13 +201,26 @@ describe("search tool surface", () => {
     assert.equal(Value.Check(SearchInputSchema, {}), false, "query is required");
     assert.equal(Value.Check(SearchInputSchema, { query: "" }), false);
     assert.equal(Value.Check(SearchInputSchema, { query: "x", mode: "text" }), false, "mode is not published");
-    for (const extra of ["mode", "pattern", "path", "glob", "depth", "literal"]) {
+    assert.equal(Value.Check(SearchInputSchema, { query: "refreshSession", path: "src" }), true, "path alias is accepted");
+    for (const extra of ["mode", "pattern", "glob", "depth", "literal"]) {
       assert.equal(
         Value.Check(SearchInputSchema, { query: "x", [extra]: "y" }),
         false,
         `no ${extra} knob is published`,
       );
     }
+  });
+
+  test("path is a scope alias; matching roots work and conflicting roots refuse before search", async () => {
+    const tool = createSearchTool(deps()) as unknown as Registered;
+    const byScope = await tool.execute("alias-scope", { query: "application/json", scope: "src" }, undefined, undefined, toolContext(fixture.root));
+    const byPath = await tool.execute("alias-path", { query: "application/json", path: "src" }, undefined, undefined, toolContext(fixture.root));
+    const byBoth = await tool.execute("alias-both", { query: "application/json", scope: "src", path: "./src/" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(textOf(byPath), textOf(byScope), "path-only resolves to the same scope route");
+    assert.equal(textOf(byBoth), textOf(byScope), "equal path/scope spellings agree");
+    const conflict = await tool.execute("alias-conflict", { query: "application/json", scope: "src", path: "docs" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(conflict["isError"], true);
+    assert.match(textOf(conflict), /"path" and "scope" name different roots/);
   });
 
   test("the description carries the four worked examples and stays concise", () => {
@@ -560,14 +573,14 @@ describe("search tool routing", () => {
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
     // Exact arithmetic after the payload diet: concise task-first description and single compact
     // guideline, keeping per-variable Bash equivalents in schema descriptions:
-    // description 1772 + snippet 80 + guidelines 386 + parameters 939 = 3177 <= 3300
+    // description 1772 + snippet 80 + guidelines 386 + parameters 1030 (path scope alias) = 3268 <= 3300
     // (caps 2300/160/900/1200/4300; description/guidelines teach task-first combinations and
     // structural extras while schema fields own the per-variable Bash equivalents).
     assert.equal(bytes(tool.description), 1772);
     assert.equal(bytes(snippet), 80);
     assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 386);
-    assert.equal(bytes(parameterBytes), 939);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3177);
+    assert.equal(bytes(parameterBytes), 1030);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3268);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
