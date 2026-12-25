@@ -341,7 +341,7 @@ describe("the plain read is the host's own contract", () => {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
     assert.equal(joined.includes("no `outline` parameter exists"), false, "the old narrowing clause is gone");
-    assert.ok(Buffer.byteLength(joined, "utf8") <= 512, "guidelines stay inside the 512-byte budget");
+    assert.ok(Buffer.byteLength(joined, "utf8") <= 600, "guidelines stay inside the 600-byte budget");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, unknown> }
     ).properties;

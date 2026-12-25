@@ -616,6 +616,10 @@ describe("rewrite tool: declarations", () => {
       assert.ok(description.includes(example), `description carries: ${example}`);
     }
     assert.ok(Buffer.byteLength(description, "utf8") <= 1600, "description stays inside the 1600-byte budget");
+    assert.match(description, /python\/sed/);
+    assert.match(description, /edit/);
+    assert.match(String(handle.definition.promptSnippet ?? ""), /rewrite/);
+    assert.ok((handle.definition.promptGuidelines ?? []).some((line) => /python\/sed loop/.test(line)));
   });
 });
 

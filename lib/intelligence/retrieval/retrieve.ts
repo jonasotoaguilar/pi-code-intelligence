@@ -630,10 +630,10 @@ export async function retrieveExploration(
       }
       const asRelative = relative(request.ctx.workspace.root, guarded.realPath);
       scopePrefix = asRelative === "" ? undefined : asRelative;
-      ctx = {
-        ...request.ctx,
-        authorizedScope: { ...request.ctx.authorizedScope, readRoots: [guarded.realPath] },
-      };
+      // Keep the caller's workspace read roots for providers: a scoped search still needs the
+      // provider to scan/index the workspace, while `scopePrefix` restricts every emitted item
+      // (and providers receive paths/scope filters below). Narrowing readRoots to the scope path
+      // made CIE deny its own workspace root for file/dir scopes and fall back to text.
     }
 
     if (remaining() <= 0) {

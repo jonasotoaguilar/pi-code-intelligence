@@ -78,7 +78,8 @@ export const EDIT_BATCH_MAX_BYTES = 65_536;
 /** The host's own cancellation message, so an aborted batch reads exactly as an aborted edit. */
 const OPERATION_ABORTED = "Operation aborted";
 
-export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION = "Several files in one call: each item is a `path` and its `edits`.";
+export const EDIT_MULTIFILE_PARAMETER_DESCRIPTION =
+  "Several files in one call: each item is a `path`, its `edits`, and optional `replace_all` beside `edits`.";
 
 /**
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
@@ -94,8 +95,9 @@ export const EDIT_PROMPT_SNIPPET = "Edit with edit: `files` edits several files 
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
   "Use `write` for a new whole file or full replacement; use `edit` for targeted changes. " +
     "Call edit directly with known oldText (unique match); several files: edit `files` (not atomic). " +
-    "For literal repeats use edit (not python/sed) with `replace_all:true` for every occurrence. " +
-    "E.g. `edit({path,edits:[{oldText,newText}]})`, `edit({files:[{path,edits:[…]}]})`. " +
+    "For literal repeats use edit (not python/sed) with `replace_all:true` for every occurrence; " +
+    "put the flag beside `edits` (top level, or each `files[]` item), never inside `edits[]`: " +
+    "`edit({path,edits:[{oldText,newText}],replace_all:true})`, `edit({files:[{path,edits:[…],replace_all:true}]})`. " +
     "Stale refusal (changed since read): use `read` to re-read the file and retry fresh.",
 ];
 
@@ -128,7 +130,29 @@ export function editBatchFileLine(index: number, total: number, path: string, re
 }
 
 export const EDIT_REPLACE_ALL_AND_FILES_MESSAGE =
-  'edit: top-level "replace_all" and "files" are mutually exclusive; set "replace_all" on each file item instead.';
+  'edit: top-level "replace_all" and "files" are mutually exclusive; set "replace_all" beside "edits" on each file item instead.';
+
+export function editNestedReplaceAllTypeMessage(editIndex: number): string {
+  return `edit: edits[${String(editIndex)}] "replace_all" must be a boolean.`;
+}
+
+export function editBatchNestedReplaceAllTypeMessage(index: number, editIndex: number): string {
+  return `edit: "files" item ${String(index)} edit ${String(editIndex)} "replace_all" must be a boolean.`;
+}
+
+export const EDIT_REPLACE_ALL_MIXED_MESSAGE =
+  'edit: edits mix "replace_all" true and false entries; set one value beside "edits" instead.';
+
+export function editBatchReplaceAllMixedMessage(index: number): string {
+  return `edit: "files" item ${String(index)} edits mix "replace_all" true and false; set one value beside "edits" instead.`;
+}
+
+export const EDIT_REPLACE_ALL_CONFLICT_MESSAGE =
+  'edit: "replace_all" conflicts between top level and edits; set it in one place beside "edits".';
+
+export function editBatchReplaceAllConflictMessage(index: number): string {
+  return `edit: "files" item ${String(index)} conflicts "replace_all" between the item and its edits; set it once beside "edits".`;
+}
 
 export const EDIT_REPLACE_ALL_EDITS_MESSAGE = 'edit: "replace_all" requires a non-empty "edits" array.';
 
@@ -650,7 +674,52 @@ function editBatchItemEntryMessage(index: number, editIndex: number): string {
  * schema enforced: an object with a string `path` and a non-empty `edits` array whose entries each
  * carry string `oldText` and `newText`.
  */
-function validateBatchFiles(files: readonly unknown[]): void {
+function nestedReplaceAllOf(entry: Record<string, unknown>, error: () => string): boolean | undefined {
+  if (!("replace_all" in entry)) return undefined;
+  if (typeof entry["replace_all"] !== "boolean") throw new Error(error());
+  return entry["replace_all"];
+}
+
+function normalizeSingleEditPlacement(params: EditReplacementInput): {
+  readonly edits: unknown;
+  readonly replaceAll: boolean | undefined;
+} {
+  const explicit = params.replace_all;
+  if (!Array.isArray(params.edits)) return { edits: params.edits, replaceAll: explicit };
+  let nested: boolean | undefined;
+  let found = false;
+  const edits: Array<Record<string, unknown>> = [];
+  for (const [index, edit] of params.edits.entries()) {
+    if (typeof edit !== "object" || edit === null || Array.isArray(edit)) {
+      edits.push(edit as Record<string, unknown>);
+      continue;
+    }
+    const entry = edit as Record<string, unknown>;
+    const value = nestedReplaceAllOf(entry, () => editNestedReplaceAllTypeMessage(index));
+    if (value === undefined) {
+      edits.push(entry);
+      continue;
+    }
+    found = true;
+    if (nested !== undefined && nested !== value) throw new Error(EDIT_REPLACE_ALL_MIXED_MESSAGE);
+    nested = value;
+    const { replace_all: _drop, ...rest } = entry;
+    edits.push(rest);
+  }
+  if (!found) return { edits: params.edits, replaceAll: explicit };
+  if (explicit !== undefined && nested !== undefined && explicit !== nested) {
+    throw new Error(EDIT_REPLACE_ALL_CONFLICT_MESSAGE);
+  }
+  return { edits, replaceAll: explicit ?? nested };
+}
+
+/**
+ * Validates every file of a batch before any file is touched and normalizes a consistent
+ * `replace_all` mistakenly placed inside `edits[]` up to the file item, stripping it before the
+ * host delegate sees the edit entries. Mixed or conflicting values are refused by name.
+ */
+function normalizeBatchFiles(files: readonly unknown[]): EditBatchFile[] {
+  const normalized: EditBatchFile[] = [];
   for (const [position, file] of files.entries()) {
     const index = position + 1;
     if (typeof file !== "object" || file === null || Array.isArray(file)) {
@@ -660,11 +729,13 @@ function validateBatchFiles(files: readonly unknown[]): void {
     if (typeof record["path"] !== "string") {
       throw new Error(editBatchItemShapeMessage(index));
     }
-    const edits = record["edits"];
-    if (!Array.isArray(edits) || edits.length === 0) {
+    const rawEdits = record["edits"];
+    if (!Array.isArray(rawEdits) || rawEdits.length === 0) {
       throw new Error(editBatchItemEditsMessage(index));
     }
-    for (const [editPosition, edit] of edits.entries()) {
+    let nested: boolean | undefined;
+    const edits: Array<{ readonly oldText: string; readonly newText: string }> = [];
+    for (const [editPosition, edit] of rawEdits.entries()) {
       if (typeof edit !== "object" || edit === null || Array.isArray(edit)) {
         throw new Error(editBatchItemEntryMessage(index, editPosition + 1));
       }
@@ -672,11 +743,28 @@ function validateBatchFiles(files: readonly unknown[]): void {
       if (typeof entry["oldText"] !== "string" || typeof entry["newText"] !== "string") {
         throw new Error(editBatchItemEntryMessage(index, editPosition + 1));
       }
+      const value = nestedReplaceAllOf(entry, () => editBatchNestedReplaceAllTypeMessage(index, editPosition + 1));
+      if (value !== undefined) {
+        if (nested !== undefined && nested !== value) throw new Error(editBatchReplaceAllMixedMessage(index));
+        nested = value;
+      }
+      edits.push({ oldText: entry["oldText"] as string, newText: entry["newText"] as string });
     }
     if ("replace_all" in record && typeof record["replace_all"] !== "boolean") {
       throw new Error(editBatchItemReplaceAllMessage(index));
     }
+    const explicit = record["replace_all"] as boolean | undefined;
+    if (explicit !== undefined && nested !== undefined && explicit !== nested) {
+      throw new Error(editBatchReplaceAllConflictMessage(index));
+    }
+    const replaceAll = explicit ?? nested;
+    normalized.push({
+      path: record["path"] as string,
+      edits,
+      ...(replaceAll === undefined ? {} : { replace_all: replaceAll }),
+    });
   }
+  return normalized;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1251,8 +1339,9 @@ export function createEditReplacementTool(
     }
     const definition = definitionFor(deps, ctx);
     if (batch === undefined) {
-      if (params.replace_all === true) {
-        const edits = validateReplaceAllEdits(params.edits);
+      const single = normalizeSingleEditPlacement(params);
+      if (single.replaceAll === true) {
+        const edits = validateReplaceAllEdits(single.edits);
         const filePath = path ?? "";
         const { counts, occurrences } = await executeReplaceAllFile(
           filePath,
@@ -1274,7 +1363,7 @@ export function createEditReplacementTool(
       // The host's own call: its validation, its queue, its errors and its result object.
       const result = (await definition.execute(
         toolCallId,
-        nativeInput(path ?? "", params.edits),
+        nativeInput(path ?? "", single.edits as EditReplacementEdits | undefined),
         signal,
         onUpdate,
         ctx,
@@ -1299,15 +1388,15 @@ export function createEditReplacementTool(
     if (batch.length > EDIT_BATCH_MAX_FILES) {
       throw new Error(editBatchTooManyMessage());
     }
-    validateBatchFiles(batch);
-    const bytes = editBatchBytes(batch);
+    const normalizedBatch = normalizeBatchFiles(batch);
+    const bytes = editBatchBytes(normalizedBatch);
     if (bytes > EDIT_BATCH_MAX_BYTES) {
       throw new Error(editBatchBudgetMessage(bytes));
     }
 
     const blocks: string[] = [];
     const files: EditBatchFileDetails[] = [];
-    for (const [position, file] of batch.entries()) {
+    for (const [position, file] of normalizedBatch.entries()) {
       if (signal?.aborted === true) {
         throw new Error(OPERATION_ABORTED);
       }
@@ -1315,7 +1404,7 @@ export function createEditReplacementTool(
         definition,
         toolCallId,
         file,
-        { index: position + 1, total: batch.length },
+        { index: position + 1, total: normalizedBatch.length },
         signal,
         onUpdate,
         ctx,
@@ -1352,8 +1441,8 @@ export function createEditReplacementTool(
     ...nativeEdit,
     description:
       `${nativeEdit.description} Set "replace_all": true to replace every literal occurrence of each ` +
-      "edits[].oldText in the named file instead of requiring a unique match; in a batch, each files[] item " +
-      "may set its own replace_all. Set \"range\" with \"newText\" to replace 1-based inclusive lines. " +
+      "edits[].oldText in the named file instead of requiring a unique match; put replace_all beside edits " +
+      "(top level, or on each files[] item), never inside edits[]. Set \"range\" with \"newText\" to replace 1-based inclusive lines. " +
       'Set "symbol" with "newText" to replace a symbol\'s definition lines.',
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],

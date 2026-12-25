@@ -10,9 +10,11 @@ import {
 } from "../../../../benchmarks/agents/arms.ts";
 import { SUITES, buildPlan } from "../../../../benchmarks/agents/plan.ts";
 import {
+  ACTIVITY_ROUTING_LINE,
   TOOL_ROUTING_SECTION_KEY,
   TOOL_ROUTING_TEXT,
   toolRoutingExtension,
+  toolRoutingTextFor,
 } from "../../../../benchmarks/agents/extensions/tool-routing.ts";
 import { resolveConfig, validateConfigLayer } from "../../../../contracts/config.ts";
 
@@ -110,12 +112,27 @@ test("tool-routing guidance section is conditional, byte-stable, compact and gen
   const before = JSON.stringify(active);
   host.handlers[0]?.(active);
   assert.equal(JSON.stringify(active), before);
-  assert.ok(Buffer.byteLength(TOOL_ROUTING_TEXT, "utf8") <= 1400);
+  assert.ok(Buffer.byteLength(toolRoutingTextFor([...active.systemPromptOptions.selectedTools, "activity_search"]), "utf8") <= 1900);
   assert.match(TOOL_ROUTING_TEXT, /Context Engine/);
-  assert.match(TOOL_ROUTING_TEXT, /search/);
+  assert.match(TOOL_ROUTING_TEXT, /search is the primary exploration tool/);
   assert.match(TOOL_ROUTING_TEXT, /files_with_matches/);
+  assert.match(TOOL_ROUTING_TEXT, /regex:true/);
+  assert.match(TOOL_ROUTING_TEXT, /python\/sed/);
   assert.match(TOOL_ROUTING_TEXT, /rewrite/);
   assert.match(TOOL_ROUTING_TEXT, /replace_all/);
+  assert.match(TOOL_ROUTING_TEXT, /beside edits/);
+  assert.match(TOOL_ROUTING_TEXT, /outline:true/);
   assert.match(TOOL_ROUTING_TEXT, /complete-within-scope/);
   assert.doesNotMatch(TOOL_ROUTING_TEXT, /workflow|Hono|Express|formatCents|order\.mjs/i);
+
+  const withActivity = event(["read", "bash", "edit", "rewrite", "search", "activity_search"]);
+  host.handlers[0]?.(withActivity);
+  assert.equal(
+    withActivity.systemPromptOptions.sections[TOOL_ROUTING_SECTION_KEY],
+    `${TOOL_ROUTING_TEXT}\n${ACTIVITY_ROUTING_LINE}`,
+  );
+  assert.match(ACTIVITY_ROUTING_LINE, /FIRST tool call/);
+  assert.match(ACTIVITY_ROUTING_LINE, /ONE activity_search/);
+  assert.match(ACTIVITY_ROUTING_LINE, /empty\/unavailable is fine/);
+  assert.match(ACTIVITY_ROUTING_LINE, /never skip/);
 });

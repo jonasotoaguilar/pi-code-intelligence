@@ -196,6 +196,12 @@ export type RewriteToolPreviewOutput = Extract<RewriteToolOutput, { outcome: "pr
 export type RewriteToolAppliedOutput = Extract<RewriteToolOutput, { outcome: "applied" }>;
 
 /** Ineligible entries published per preview; the engine's own entry bound stays the outer limit. */
+export const REWRITE_PROMPT_SNIPPET = "Rewrite with rewrite: preview a scope, then apply {planRef}";
+
+export const REWRITE_PROMPT_GUIDELINES: readonly string[] = [
+  "Use rewrite for a multi-file rename or AST change across unknown or many files (what a python/sed loop would do): preview scope, then apply {planRef}; for one or a few known files use edit files[]/replace_all.",
+];
+
 export const REWRITE_TOOL_MAX_INELIGIBLE = 100;
 
 const OPERATION_ABORTED = "Operation aborted";
@@ -656,20 +662,14 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     name: REWRITE_TOOL_NAME,
     label: "Rewrite",
     description:
-      "Preview a bounded replacement across an explicitly scoped set of files in the current " +
-      "workspace, then apply exactly that previewed set with its planRef. Literal preview form: " +
-      "{scope, oldText, newText}. Syntax-aware preview form: {scope, pattern, replacement} matches " +
-      "one AST node per match (with $NAME/$$$NAME captures) in files of the registered AST grammars " +
-      "(JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); " +
-      "other files are reported ineligible. Examples: literal " +
-      '`rewrite({scope:"src",oldText:"foo",newText:"bar"})`; syntax-aware ' +
-      '`rewrite({scope:"src",pattern:"console.log($A)",replacement:"logger.log($A)"})`; apply only ' +
-      "`rewrite({planRef})` with a planRef from a preview. PHP/Vue syntax-aware is unsupported. " +
-      "A preview names matching files, occurrence counts and " +
-      "bounded before/after snippets and writes nothing. Apply form: {planRef} alone, using the planRef " +
-      "a preview returned. The forms are mutually exclusive and a raw plan is never accepted. Applying " +
-      "revalidates every previewed file and is not atomic: a partial apply reports each file edited, " +
-      "failed or not attempted.",
+      "Preview a bounded replacement across an explicit scope, then apply that previewed set with its planRef. " +
+      "Use rewrite for a multi-file rename/AST rewrite across unknown or many files (what a python/sed script would loop over): preview names matching files/counts/snippets and writes nothing; `{planRef}` alone applies and revalidates each file. For one or a few known files use `edit` (`files[]`/`replace_all`) instead. " +
+      "Literal preview: {scope, oldText, newText}; syntax-aware: {scope, pattern, replacement} matches one AST node per match ($NAME/$$$NAME captures) in registered grammars (JS/TS/TSX/JSX, Python, Rust, Go, Java, C, C++, C#, Ruby, Lua, Bash, JSON, YAML); others are ineligible. Examples: " +
+      '`rewrite({scope:"src",oldText:"foo",newText:"bar"})`; ' +
+      '`rewrite({scope:"src",pattern:"console.log($A)",replacement:"logger.log($A)"})`; apply ' +
+      "`rewrite({planRef})`. PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are never accepted; apply is not atomic and reports each file edited, failed or not attempted.",
+    promptSnippet: REWRITE_PROMPT_SNIPPET,
+    promptGuidelines: [...REWRITE_PROMPT_GUIDELINES],
     parameters: RewriteToolInputSchema,
     outputSchema: RewriteToolOutputSchema,
     execute,

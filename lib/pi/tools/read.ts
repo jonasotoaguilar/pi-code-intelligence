@@ -115,11 +115,10 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads`, `section`, `key`, `
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Lines already shown in full count as read; read only missing ranges. " +
-    "Outline: `read({path:\"big.ts\",outline:true})`, `read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})` " +
-    "reads ranges graph-free (max 10 items / 51200 bytes); `symbol` needs the structural graph. Range: `read({path,offset:10,limit:20})`; " +
-    "selectors `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item. " +
-    "A truncated plain read may add an automatic tail-outline footer.",
+  "Read only missing ranges; shown lines count as read. Big/unknown file: `read({path:\"big.ts\",outline:true})` first; " +
+    "several ranges: `read({reads:[{path,offset:10,limit:20},{path,offset:40,limit:5}]})` reads ranges graph-free (max 10 items / 51200 bytes); " +
+    "range: `read({path,offset:10,limit:20})`. Selectors (one per item): `section` (heading), `key` (JSON Pointer), `symbol` (definition), one per item; " +
+    "`symbol` needs the structural graph. A truncated plain read may add an automatic tail-outline footer.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -264,10 +263,10 @@ const readPathProperty = Type.Unsafe({
     `${typeof hostPath.description === "string" ? hostPath.description : ""} Required for a single-file read; use \`reads\` for a batch.`,
 });
 
-const readSectionParameter = Type.String({ minLength: 1 });
+const readSectionParameter = Type.String({ minLength: 1, description: READ_SECTION_PARAMETER_DESCRIPTION });
 // Empty is a real selector (`""` is the JSON root pointer), so only absence means "no key".
-const readKeyParameter = Type.String();
-const readSymbolParameter = Type.String({ minLength: 1 });
+const readKeyParameter = Type.String({ description: READ_KEY_PARAMETER_DESCRIPTION });
+const readSymbolParameter = Type.String({ minLength: 1, description: READ_SYMBOL_PARAMETER_DESCRIPTION });
 
 /**
  * One item of a batch: a path and at most one selector for it. The declared item is compact on
