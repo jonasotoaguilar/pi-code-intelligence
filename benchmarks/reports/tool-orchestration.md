@@ -92,3 +92,29 @@ Normalized reading: on workflow only `CO` beats fixed native per rep on tokens/c
 - Full gates after read redesign (`1382ce9`): typecheck 0, boundaries 650 files/0 violations, unit 4525/4525, integration 301/301, smoke:pack ok; focused edit/read/contract/host integration suites passed.
 - Independent edit verification confirmed symlink-preserving atomic write and default-signal RLIMIT integrity on `f792b33`; the combined symlink+limit and concurrent `EFBIG` probes passed. Final full integration suites are covered by the green full-gate run above.
 - Not yet done: multi-rep runs and second model; code-first selective exposure; state-reuse and prompt-example experiments; hard `S` arm registration (not selectable in the suite's arm registry); rewrite multi-file consolidation remains as currently scoped (guidance updated, no extra heterogeneous batch added); search field audit recorded usage evidence (query/scope/limit/output_mode used; no synonym/alias reintroduced).
+
+## Prompt-surface trim + conditional Codemode guidance screen (2 reps, commit `e12d661`)
+
+Same model/provider/thinking; 2 repetitions per cell; native `A` fixed baseline is also a 2-rep total (workflow 8 cells, tooling 6 cells), so totals are directly comparable. Arms: `S` product hybrid; `CN` product without codemode; `CO` codemode-only; `SCG` S + benchmark `codemode-guidance` extension; `COG` CO + guidance. All workflow cells verified except `CN` 7/8 (one `turn-limit` on `repo-express-impl-timeout` rep 1); tooling 6/6 for every arm.
+
+| Suite | Arm | Verified | Tokens | Cost | Turns | Wall | Codemode | Read | Bash | vs native tokens/cost/turns/wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| workflow | native `A` (fixed, 2 reps) | 8/8 | 499,569 | $0.025587 | 52 | 212.8 s | 0 | — | — | — |
+| workflow | `S` | 8/8 | 772,535 | $0.032366 | 57 | 187.1 s | 2 | 14 | 41 | +54.6% / +26.5% / +9.6% / −12.1% |
+| workflow | `CN` | 7/8 | 812,364 | $0.031064 | 68 | 191.3 s | 0 | 17 | 34 | +62.6% / +21.4% / +30.8% / −10.1% |
+| workflow | `CO` | 8/8 | 611,893 | $0.028477 | 48 | 150.5 s | 40 | 22 | 40 | +22.5% / +11.3% / −7.7% / −29.3% |
+| workflow | `SCG` | 8/8 | 1,091,751 | $0.035405 | 63 | 181.3 s | 3 | 7 | 32 | +118.5% / +38.4% / +21.2% / −14.8% |
+| workflow | `COG` | 8/8 | **498,170** | **$0.022731** | **44** | **124.1 s** | 36 | 11 | 31 | **−0.3% / −11.2% / −15.4% / −41.7%** |
+| tooling | native `A` (fixed, 2 reps) | 6/6 | 144,065 | $0.007512 | 27 | 66.3 s | 0 | — | — | — |
+| tooling | `S` | 6/6 | 197,315 | $0.008996 | 26 | 48.7 s | 0 | 6 | 9 | +37.0% / +19.8% / −3.7% / −26.5% |
+| tooling | `CN` | 6/6 | 183,721 | $0.009089 | 26 | 51.4 s | 0 | 7 | 9 | +27.5% / +21.0% / −3.7% / −22.5% |
+| tooling | `CO` | 6/6 | 170,234 | $0.008285 | 26 | 52.2 s | 20 | 11 | 13 | +18.2% / +10.3% / −3.7% / −21.3% |
+| tooling | `SCG` | 6/6 | 232,239 | $0.009771 | 29 | 54.2 s | 1 | 8 | 9 | +61.2% / +30.1% / +7.4% / −18.3% |
+| tooling | `COG` | 6/6 | 226,275 | $0.010666 | 30 | 60.0 s | 24 | 14 | 13 | +57.1% / +42.0% / +11.1% / −9.5% |
+
+Trim measurements (commit `e12d661`): search description 1783→1442 B (prompt total 3199→2858); edit delta 1152→948; read parameter description 312→160 B, read guideline 519→581 B (≤600) with multi-file guidance, read delta 871→781; bash delta 460→435; rewrite guideline 176→79 B; payload total 2537→2218 B (budget 2234). Focused 300/300, typecheck and boundaries 651/0 passed before the screen.
+
+Interpretation:
+- **Conditional Codemode guidance is not safe to promote globally.** It helps code-only on workflow in paired same-run comparison (`COG` vs `CO`: tokens −18.6%, cost −20.2%, turns −8.3%, wall −17.5%) and `COG` narrowly beats fixed native workflow totals across all four metrics; but it hurts tooling (`COG` vs `CO`: tokens +32.9%, cost +28.7%, turns +15.4%, wall +14.9%) and `SCG` is worse than `S` on both suites (workflow dominated by a 406,338-token Hono rep-1 outlier; tooling +17.7% tokens, +11.3% wall). Keep guidance benchmark-only (`SCG`/`COG`), no product emission.
+- **Trims/read guidance effects are mixed and need a matched pre-trim 2-rep baseline before claiming a win.** Workflow/tooling 2-rep totals are higher than the fixed native totals except `COG` workflow; compared with the earlier 1-rep post-#122 screen, `tooling-read-large` improved per-rep (S 32,585→~25,855; CN 38,215→~26,806 tokens) with reads still used (1–4/cell) and fewer bash calls, but rep/model variance and other changes prevent causal attribution. Surface bytes are objectively lower with triggers/refusals preserved.
+- `CN`'s single turn-limit failure (`repo-express-impl-timeout` rep 1) is an agent turn-limit outcome, not a tool refusal; no other arm failed.
