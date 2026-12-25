@@ -839,6 +839,36 @@ function applySpans(original: string, spans: readonly Span[]): string {
   return result;
 }
 
+let sigxfszDepth = 0;
+const ignoreSigxfsz = (): void => undefined;
+
+/**
+ * Keep a file-size-limit signal (`SIGXFSZ`) from killing the process during the temp write so the
+ * write returns EFBIG, the temp file is cleaned up, and the original remains intact. Restores the
+ * process's prior disposition by removing only our temporary listener.
+ */
+function enterSigxfszGuard(): boolean {
+  try {
+    if (sigxfszDepth === 0) process.on("SIGXFSZ", ignoreSigxfsz);
+    sigxfszDepth += 1;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function leaveSigxfszGuard(installed: boolean): void {
+  if (!installed) return;
+  sigxfszDepth = Math.max(0, sigxfszDepth - 1);
+  if (sigxfszDepth === 0) {
+    try {
+      process.off("SIGXFSZ", ignoreSigxfsz);
+    } catch {
+      // Platform without SIGXFSZ support: nothing to remove.
+    }
+  }
+}
+
 async function writeFileAtomically(target: string, content: string): Promise<void> {
   let resolved = target;
   try {
@@ -857,6 +887,7 @@ async function writeFileAtomically(target: string, content: string): Promise<voi
     dirname(resolved),
     `.${basename(resolved)}.edit-${String(process.pid)}-${randomUUID()}.tmp`,
   );
+  const guarded = enterSigxfszGuard();
   try {
     await fsWriteFile(temporary, content, {
       encoding: "utf-8",
@@ -868,6 +899,8 @@ async function writeFileAtomically(target: string, content: string): Promise<voi
   } catch (error) {
     await fsUnlink(temporary).catch(() => undefined);
     throw error;
+  } finally {
+    leaveSigxfszGuard(guarded);
   }
 }
 
