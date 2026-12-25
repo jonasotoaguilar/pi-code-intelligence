@@ -413,7 +413,10 @@ function functionSignature(node: AstNodeLike, sanitize = true): string {
  */
 function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined, sanitize = true): ReadOutlineSymbol | undefined {
   const rangeNode =
-    parent !== undefined && (parent.kind() === "export_statement" || parent.kind() === "ambient_declaration")
+    parent !== undefined &&
+    (parent.kind() === "export_statement" ||
+      parent.kind() === "ambient_declaration" ||
+      parent.kind() === "expression_statement")
       ? parent
       : node;
   const { startLine, endLine } = lineRange(rangeNode);
@@ -446,6 +449,28 @@ function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined, sanitize
       return { kind: "class", name, signature: "", startLine, endLine };
     }
     return { kind: "function", name, signature: functionSignature(value, sanitize), startLine, endLine };
+  }
+
+  // Function-valued assignments are the dominant CommonJS/prototype style:
+  // `exports.validateTimeout = function …`, `res.links = function (links) { … }`. The
+  // structural provider indexes them as methods/exports, so the outline must list them too
+  // or the advertised outline-first workflow misses nearly every method in such files.
+  if (node.kind() === "assignment_expression") {
+    const children = node.children();
+    const eq = children.findIndex((child) => child.kind() === "=");
+    const lhs = eq > 0 ? children[eq - 1] : undefined;
+    const rhs = eq > 0 ? children[eq + 1] : undefined;
+    if (lhs === undefined || rhs === undefined || !DECLARATOR_VALUE_KINDS.has(rhs.kind())) {
+      return undefined;
+    }
+    const name = collapseWhitespace(lhs.text());
+    if (!validSymbolName(name)) {
+      return undefined;
+    }
+    if (rhs.kind() === "class") {
+      return { kind: "class", name, signature: "", startLine, endLine };
+    }
+    return { kind: "function", name, signature: functionSignature(rhs, sanitize), startLine, endLine };
   }
   return undefined;
 }
