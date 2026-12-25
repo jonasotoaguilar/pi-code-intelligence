@@ -352,10 +352,6 @@ Context Engine search/read, implementation to edit/rewrite, verification to focu
 commands, and Bash to builds/tests/git/scripts. Default suites and recorded arm lists are
 unchanged.
 
-### Task-intent routing (`TGI`, `CFQI`)
-
-`TASK_ROUTING_ARMS` is a separate bench-only list selectable on `workflow` and `tooling`, changing no default plans. `TGI` is the search-only surface plus task-intent routing guidance; `CFQI` adds all nine gates and the activity tools to that surface and guidance. `benchmarks/agents/extensions/task-routing.ts` classifies the first user prompt into a general work shape (history, rename, inventory, facts, fix, named-file edit, or general) and appends one compact task-flow recipe to the general routing text inside `task_routing_guidance`; it names no project paths or names, keeps stable bytes per task, and clears the section when `search` is not selected.
-
 ### Context Engine gate matrix (`GPB`, `GPC`, `GSA`, `GCR`, `GFL`, `GRA`, `GTI`, `GVC`, `GSI`, `CPR`, `CTE`, `CCE`)
 
 `CONTEXT_GATE_MATRIX_ARMS` is a separate bench-only list selectable on `workflow`, never

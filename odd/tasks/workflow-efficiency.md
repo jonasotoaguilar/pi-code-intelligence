@@ -17,9 +17,9 @@ Branch `feat/workflow-efficiency` from `6d3585a` (`main` after PR #117). Owner-a
 
 - T1 [done] — Capture fresh S/TG/CFQ raw traces (workflow + tooling, 2 reps, A not rerun) into `$TMPDIR/efficiency-traces`; analyze per-task thinking/tool/turn/token trace against workflow-required and other tasks/ideal lower-bound (turn/token estimate), separating tool defect vs model underuse.
 - T2 [done] — Inspect upstream repos/docs (Express, Hono, Pi host, `docs/SEARCH_BENCH_OPTIMAL_USAGE.md`, `docs/BASH_EXPLORATION_PATTERNS.md`, relevant research) and web for existing exploration/tooling designs relevant to findings.
-- T3 [done] — Implement highest-value fixes on tools and/or guidance (search multi-anchor / task-intent / batching / output filters, read/edit/rewrite ergonomics, guards) with tests and contract updates; keep default-off gates honor.
-- T4 [done] — Validate with focused tests and live paired system-only benchmark vs fixed native baseline; iterate if defects remain.
-- T5 [in_progress] — Full gates, independent verification when admissible, report, PR/merge.
+- T3 [done; task-routing heuristic removed] — Implement highest-value fixes on tools and/or guidance (search multi-anchor / task-intent / batching / output filters, read/edit/rewrite ergonomics, guards) with tests and contract updates; keep default-off gates honor.
+- T4 [invalidated as general solution] — Validate with focused tests and live paired system-only benchmark vs fixed native baseline; iterate if defects remain.
+- T5 [done for PR #118; follow-up correction in progress] — Full gates, independent verification when admissible, report, PR/merge.
 
 ## Log
 
@@ -47,3 +47,5 @@ Hay muchas ideas o razones quebsesn alto, así que sigue el ciclo de mejoras, qu
 - L8 — Final TGI validation (2 reps, workflow 8 cells + tooling 6 cells, all 14/14 verified): workflow 643,500 tok/$0.029857/46t/124.3s vs pre-fix S 902,896/TG 707,339/CFQ 631,039 (S −28.7% tokens/−18.8% cost/−14.8% turns, TG −9%/−4.7%/−19.3%, CFQ +2%/−1.8%/−4.2%); native fixed baseline workflow 499,569/$0.025587/52t/212.8s (TGI +28.8% tokens, −11.5% turns, −41.6% wall). Tooling TGI 177,529/$0.010043/24t/56.6s vs S 168,300/TG 228,817/CFQ 192,972 and native 144,065/$0.007512/27t/66.3s. Report: benchmarks/reports/workflow-efficiency.md; baseline addendum updated in benchmarks/reports/optimal-workflow-baseline.md.
 - L9 — Cleanup: removed negative Bash-guard gate/arms/tests; kept product tool fixes (read outline assignments, search regex hint), guidance updates and bench task-routing extension/arms; full gates/PR/merge in T5.
 - L10 — Slice boundaries (review plan): `94baf3c` product tool fixes (read-outline assignments + search regex hint + contracts/tests), `14cd6e9` bench task-intent guidance (task-routing extension, arms, tests, guidance text), `docs(bench)` report/baseline/feature log (docs + committed evidence numbers; perf token-heavy but review-light). Guard experiment code is not present in any commit.
+
+- L11 — Owner correction: task-intent routing reads the first user prompt via English keyword regexes; it is a language-specific patch, not a solution (Spanish or other phrasing would fail). Confirmed invalid as product/general improvement: removed task-routing.ts, TGI/CFQI arms and tests; reports/baseline corrected to record task-intent only as rejected experiment, not as a shipped token win. Real shipped tool fixes remain: read outline function-valued assignments and search empty-result regex hint; guard remains rejected. Next improvements must be language-neutral tool/observable-state affordances, not prompt keyword parsing.
