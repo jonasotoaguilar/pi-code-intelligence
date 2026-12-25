@@ -41,3 +41,41 @@ Observations:
 - Tool contract corrections: `edit` per-item `edits[]` operations (text/range/symbol), remove top-level `files` and fold heterogeneous/multi-file semantics carefully into `rewrite` only where justified, single canonical `search` vocabulary/field audit (no aliases), regex auto-detect/fallback evaluation, internal defaults for low-use fields (`ignoreCase`, `exclude`, `offset`), richer multiline/statement search consideration.
 - Code-first selective exposure (some direct, some codemode/deferred) and role-aware policies; prompt/example experiments with Pi/Gentle-Shell rules; state-reuse experiments on `store/load` + Context Reuse invalidation; nested-call hook/evidence/freshness audit; harder/follow-up task suites and a second model (Muse Ember); full multi-rep benchmark matrix.
 - No exposure strategy/default change was made in this slice.
+
+## Post-change matrix (commit `1382ce9`, after edit/read contract redesigns, outputSchema fixes, prompt guidance)
+
+1 rep per cell, same model/provider/thinking/working options as the screen above; native `A` fixed baseline untouched. All cells verified. `hard` does not register arm `S`; it was run with `CN,CO`.
+
+| Suite | Arm | Verified | Tokens | Cost | Turns | Wall | Codemode calls |
+|---|---|---:|---:|---:|---:|---:|---:|
+| workflow | `S` | 4/4 | 350,187 | $0.016165 | 26 | 72.3 s | 1 |
+| workflow | `CN` | 4/4 | 310,110 | $0.013652 | 28 | 82.5 s | 0 |
+| workflow | `CO` | 4/4 | **211,244** | **$0.011232** | **19** | **54.4 s** | 15 |
+| tooling | `S` | 3/3 | **102,074** | **$0.004873** | **13** | **24.1 s** | 0 |
+| tooling | `CN` | 3/3 | 101,387 | $0.004911 | 14 | 30.9 s | 0 |
+| tooling | `CO` | 3/3 | 119,141 | $0.005616 | 15 | 33.2 s | 12 |
+| arch | `S` | 8/8 | 976,134 | $0.046483 | 50 | 209.4 s | 0 |
+| arch | `CN` | 8/8 | **878,591** | **$0.041863** | 51 | **189.7 s** | 0 |
+| arch | `CO` | 8/8 | 959,430 | $0.051154 | 51 | 198.2 s | 43 |
+| hard | `CN` | 4/4 | 430,874 | $0.019373 | 34 | 115.9 s | 0 |
+| hard | `CO` | 4/4 | **197,520** | **$0.011286** | **22** | **74.2 s** | 18 |
+
+Comparison to the pre-change screen (`S,CN,CO` on workflow/tooling):
+
+- `CO` (code-only) improved sharply on workflow: 385,201→211,244 tokens (-45%), $0.017698→$0.011232, 26→19 turns, 91.0→54.4 s, with 15 codemode calls. It also beat `CN` strongly on `hard` (197,520 vs 430,874 tokens; 22 vs 34 turns; $0.011286 vs $0.019373). It was still worse than `S`/`CN` on tooling tokens/cost and worse than `CN` on arch tokens/cost.
+- `S` stayed close on workflow tokens (352,646→350,187) and best on tooling; `CN` remained best on arch. No single exposure dominates across suites; no default role/model exposure change was made from 1-rep observations.
+- Tool usage shifted with the new read schema: read calls dropped in favor of bash in several arms (e.g. workflow `S` reads 7→1; `CO` still uses nested reads). All runs remained verified; this is 1 rep and mixes edit/read/prompt changes, so multi-rep/model attribution is required before promoting any policy.
+- Against the fixed native `A` baseline (workflow 499,569 tokens/$0.025587/52 turns; tooling 144,065/$0.007512/27 turns): post-change product arms used fewer tokens/cost/turns on both suites (`CO` workflow best tokens/cost/turns; `S` tooling best cost/tokens; `CN` tooling tokens slightly below `S`).
+
+## Product changes summarized
+
+1. **Code Mode structured outputs:** `search` declares `ExploreResultSchema`; `activity_search`/`activity_get` declare outcome schemas; text fallback remains for unstructured results.
+2. **`edit` contract:** one file per call, required `path` + non-empty typed `edits[]` (text `{oldText,newText,replace_all?}`, lines `{range:{startLine,endLine},content}` with documented newline/EOL/EOF rules, symbol `{symbol,part,content}` with required part and honest `interior` refusal). All items resolve against the original snapshot, overlap refusal, one atomic owned write (same-directory temp+rename preserving symlinks, mode, `SIGXFSZ`→EFBIG cleanup), legacy normalization, removed cross-file batch.
+3. **`read` contract:** `path` required + optional non-empty same-file `reads[]` operations; omitted reads = native whole-file; items are `{offset?,limit?}`, `{outline:true}` optionally with offset/limit (range outline semantics, limit is line count), `{symbol}`, `{key}`, `{section}`; selectors validated before reading; old cross-file batch and top-level selector fields removed from schema, legacy normalized in `prepareArguments`; budget/order/labels and per-operation snapshots/annotation preserved; multiple files use separate calls or Code Mode.
+4. **Exposure benchmark support:** isolated arm `settings.json` (`agentSettings`), `CN` (no codemode) and `CO` (`codemode.mode="only"`).
+
+## Verification and caveats
+
+- Full gates after read redesign (`1382ce9`): typecheck 0, boundaries 650 files/0 violations, unit 4525/4525, integration 301/301, smoke:pack ok; focused edit/read/contract/host integration suites passed.
+- Independent edit verification confirmed symlink-preserving atomic write and default-signal RLIMIT integrity on `f792b33`; the combined symlink+limit and concurrent `EFBIG` probes passed. Final full integration suites are covered by the green full-gate run above.
+- Not yet done: multi-rep runs and second model; code-first selective exposure; state-reuse and prompt-example experiments; hard `S` arm registration (not selectable in the suite's arm registry); rewrite multi-file consolidation remains as currently scoped (guidance updated, no extra heterogeneous batch added); search field audit recorded usage evidence (query/scope/limit/output_mode used; no synonym/alias reintroduced).
