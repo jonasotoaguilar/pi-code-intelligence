@@ -4,7 +4,7 @@ import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
 import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
 import { TOOL_OWNER_RECORDER } from "./ownership.ts";
-import type { ArmDefinition, ArmId } from "./types.ts";
+import type { ArmDefinition, ArmFeatures, ArmId, ContextGateKey } from "./types.ts";
 
 export { WORKFLOW_ENV };
 
@@ -810,8 +810,75 @@ export const CONTEXT_COMPARISON_ARMS: readonly ArmDefinition[] = [
   CONTEXT_ENGINE_FULL,
 ];
 
+function gateLayerFeatures(gates: readonly ContextGateKey[]): NonNullable<ConfigLayer["features"]> {
+  const has = (gate: ContextGateKey): boolean => gates.includes(gate);
+  return {
+    ...(has("plannerBudgets") ? { plannerBudgets: true } : {}),
+    ...(has("projectContext") ? { projectContext: true } : {}),
+    ...(has("staticAnalysis") ? { staticAnalysis: true } : {}),
+    ...(has("contextReuse") ? { contextReuse: true } : {}),
+    ...(has("fieldedLexical") ? { fieldedLexical: true } : {}),
+    ...(has("repositoryActivity") ? { repositoryActivity: true } : {}),
+    ...(has("testIntelligence") ? { testIntelligence: true } : {}),
+    ...(has("verificationContext") ? { verificationContext: true } : {}),
+    ...(has("semanticIntelligence") ? { semanticIntelligence: true } : {}),
+    memoryContext: false,
+    handoffContext: false,
+  };
+}
+
+function gateArmFeatures(gates: readonly ContextGateKey[]): ArmFeatures {
+  return { explore: false, recall: false, outputShaping: false, ...gateLayerFeatures(gates) };
+}
+
+function contextGateArm(input: {
+  readonly id: ArmId;
+  readonly label: string;
+  readonly summary: string;
+  readonly gates: readonly ContextGateKey[];
+}): ArmDefinition {
+  const activity = input.gates.includes("repositoryActivity");
+  return {
+    id: input.id,
+    label: input.label,
+    summary: input.summary,
+    features: gateArmFeatures(input.gates),
+    contextGates: [...input.gates],
+    extensions: [PACKAGE_EXTENSION],
+    tools: activity ? [...NATIVE_TOOLS, "search", ...ACTIVITY_TOOLS] : [...NATIVE_TOOLS, "search"],
+    backendTools: activity ? ["search", ...ACTIVITY_TOOLS] : ["search"],
+    integration: { mode: "replacement", replaceTools: ["bash"] },
+    cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  };
+}
+
+/**
+ * Bench-only separated/combined gate matrix on HEAD's stock S surface (memoryContext and
+ * handoffContext stay explicitly off: the runner has no host client/bundle seam). Every arm
+ * differs from S only by the listed default-off gates; repositoryActivity arms also select the
+ * activity tools the package registers only when that gate is on.
+ */
+export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
+  contextGateArm({ id: "GPB", label: "gate-planner-budgets", summary: "S plus only features.plannerBudgets on.", gates: ["plannerBudgets"] }),
+  contextGateArm({ id: "GPC", label: "gate-project-context", summary: "S plus only features.projectContext on.", gates: ["projectContext"] }),
+  contextGateArm({ id: "GSA", label: "gate-static-analysis", summary: "S plus only features.staticAnalysis on.", gates: ["staticAnalysis"] }),
+  contextGateArm({ id: "GCR", label: "gate-context-reuse", summary: "S plus only features.contextReuse on.", gates: ["contextReuse"] }),
+  contextGateArm({ id: "GFL", label: "gate-fielded-lexical", summary: "S plus only features.fieldedLexical on.", gates: ["fieldedLexical"] }),
+  contextGateArm({ id: "GRA", label: "gate-repository-activity", summary: "S plus only features.repositoryActivity on and activity tools selected.", gates: ["repositoryActivity"] }),
+  contextGateArm({ id: "GTI", label: "gate-test-intelligence", summary: "S plus only features.testIntelligence on.", gates: ["testIntelligence"] }),
+  contextGateArm({ id: "GVC", label: "gate-verification-context", summary: "S plus only features.verificationContext on.", gates: ["verificationContext"] }),
+  contextGateArm({ id: "GSI", label: "gate-semantic-intelligence", summary: "S plus only features.semanticIntelligence on.", gates: ["semanticIntelligence"] }),
+  contextGateArm({ id: "CPR", label: "combo-reuse-lexical", summary: "S plus contextReuse and fieldedLexical on.", gates: ["contextReuse", "fieldedLexical"] }),
+  contextGateArm({ id: "CTE", label: "combo-test-verify-semantic", summary: "S plus testIntelligence, verificationContext and semanticIntelligence on.", gates: ["testIntelligence", "verificationContext", "semanticIntelligence"] }),
+  contextGateArm({ id: "CCE", label: "combo-core-context", summary: "S plus plannerBudgets, projectContext, staticAnalysis, contextReuse and fieldedLexical on.", gates: ["plannerBudgets", "projectContext", "staticAnalysis", "contextReuse", "fieldedLexical"] }),
+];
+
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
+  if (arm.contextGates !== undefined) {
+    const activity = arm.contextGates.includes("repositoryActivity");
+    return `HEAD shipped defaults plus ${arm.contextGates.join("/")} on${activity ? " with activity_search/activity_get selected" : ""}; memoryContext/handoffContext off (no host client/bundle seam in runner)`;
+  }
   if (arm.baselinePackage !== undefined) {
     return `baseline package ${arm.baselinePackage.commit} via --baseline-package-root (never HEAD); shipped defaults of that checkout`;
   }
@@ -886,6 +953,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...SEARCH_ADOPTION_ARMS,
     ...SEARCH_CIE_ARMS,
     ...CONTEXT_ENGINE_ARMS,
+    ...CONTEXT_GATE_MATRIX_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -906,6 +974,9 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // structural provider is a global/user choice — the project-layer tighten-only restriction on
   // providers.structural does not apply to this isolated global layer.
   if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
+  if (arm.contextGates !== undefined) {
+    return { features: gateLayerFeatures(arm.contextGates) };
+  }
   // CF opts into the full post-CE gate set through the global bench layer; only these eleven
   // keys are written, so search/integration keep their shipped S defaults exactly.
   if (arm.id === CONTEXT_ENGINE_FULL.id) {

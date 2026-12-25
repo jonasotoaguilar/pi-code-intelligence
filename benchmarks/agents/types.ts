@@ -57,7 +57,19 @@ export type ArmId =
   | "SC"
   | "S0"
   | "CE"
-  | "CF";
+  | "CF"
+  | "GPB"
+  | "GPC"
+  | "GSA"
+  | "GCR"
+  | "GFL"
+  | "GRA"
+  | "GTI"
+  | "GVC"
+  | "GSI"
+  | "CPR"
+  | "CTE"
+  | "CCE";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -151,11 +163,25 @@ export interface ExternalToolProvider {
   readonly requirement: string;
 }
 
+/** Default-off Context Engine gates used by the isolated/combined benchmark matrix. */
+export type ContextGateKey =
+  | "plannerBudgets"
+  | "projectContext"
+  | "staticAnalysis"
+  | "contextReuse"
+  | "fieldedLexical"
+  | "repositoryActivity"
+  | "testIntelligence"
+  | "verificationContext"
+  | "semanticIntelligence";
+
 export interface ArmDefinition {
   readonly id: ArmId;
   readonly label: string;
   readonly summary: string;
   readonly features: ArmFeatures;
+  /** Bench matrix arms only: exact default-off gates this arm turns on in its isolated layer. */
+  readonly contextGates?: readonly ContextGateKey[];
   /** Repository-relative extension entry points loaded with `-e`; empty for native Pi. */
   readonly extensions: readonly string[];
   /** Tool allowlist passed to `--tools`. */
