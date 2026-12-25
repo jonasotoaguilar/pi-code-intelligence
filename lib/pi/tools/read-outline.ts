@@ -451,6 +451,41 @@ function tsSymbolOf(node: AstNodeLike, parent: AstNodeLike | undefined, sanitize
     return { kind: "function", name, signature: functionSignature(value, sanitize), startLine, endLine };
   }
 
+  // Function-valued class fields and object literal arrows (modern JS/TS idiom, analogous to
+  // CommonJS assignments): `class C { handler = (x) => x }`, `{ method: (x) => x }`.
+  if (node.kind() === "field_definition" || node.kind() === "public_field_definition") {
+    const value = node.field("value");
+    if (value === undefined || value === null || !DECLARATOR_VALUE_KINDS.has(value.kind())) {
+      return undefined;
+    }
+    const nameNode = node.field("property") ?? node.field("name");
+    const name = nameNode === undefined || nameNode === null ? undefined : collapseWhitespace(nameNode.text());
+    if (name === undefined || !validSymbolName(name)) {
+      return undefined;
+    }
+    if (value.kind() === "class") {
+      return { kind: "class", name, signature: "", startLine, endLine };
+    }
+    return { kind: "function", name, signature: functionSignature(value, sanitize), startLine, endLine };
+  }
+  if (node.kind() === "pair") {
+    const key = node.field("key");
+    const value = node.field("value");
+    if (key === undefined || key === null || value === undefined || value === null || !DECLARATOR_VALUE_KINDS.has(value.kind())) {
+      return undefined;
+    }
+    if (key.kind() !== "property_identifier" && key.kind() !== "identifier") {
+      return undefined;
+    }
+    const name = collapseWhitespace(key.text());
+    if (!validSymbolName(name)) {
+      return undefined;
+    }
+    if (value.kind() === "class") {
+      return { kind: "class", name, signature: "", startLine, endLine };
+    }
+    return { kind: "function", name, signature: functionSignature(value, sanitize), startLine, endLine };
+  }
   // Function-valued assignments are the dominant CommonJS/prototype style:
   // `exports.validateTimeout = function …`, `res.links = function (links) { … }`. The
   // structural provider indexes them as methods/exports, so the outline must list them too
@@ -589,6 +624,9 @@ function genericSignature(node: AstNodeLike, sanitize = true): string {
     if (kind === ":") {
       continue;
     }
+    if (kind === "end" || kind === "do") {
+      break;
+    }
     const text = collapseWhitespace(signatureNodeText(child, sanitize));
     if (text !== "") {
       parts.push(text);
@@ -596,6 +634,19 @@ function genericSignature(node: AstNodeLike, sanitize = true): string {
   }
   const suffix = parts.join(" ");
   return truncateChars(suffix === "" ? shown : `${shown} ${suffix}`, 80);
+}
+
+/** `(params)` for a Rust closure expression, pipes stripped and wrapped like other signatures. */
+function closureSignature(closure: AstNodeLike, sanitize = true): string {
+  const params = closure.namedChildren().find((child) => child.kind() === "closure_parameters");
+  if (params === undefined) {
+    return "";
+  }
+  let text = collapseWhitespace(signatureNodeText(params, sanitize));
+  if (text.startsWith("|") && text.endsWith("|")) {
+    text = text.slice(1, -1).trim();
+  }
+  return truncateChars(`(${text})`, 80);
 }
 
 /** A lambda's signature: its parameter text, parenthesised when the grammar writes it bare. */
@@ -636,21 +687,38 @@ function rangeNodeFor(node: AstNodeLike, parent: AstNodeLike | undefined): AstNo
   return node;
 }
 
+/** Unwrap a C/C++ declarator through pointer/parenthesis/reference wrappers to its leaf name. */
+function declaratorInnerName(node: AstNodeLike): string | undefined {
+  const leafKinds = [
+    "identifier",
+    "field_identifier",
+    "type_identifier",
+    "operator_name",
+    "destructor_name",
+    "qualified_identifier",
+  ];
+  if (leafKinds.includes(node.kind())) {
+    const text = collapseWhitespace(node.text());
+    return validSymbolName(text) ? text : undefined;
+  }
+  if (
+    !["parenthesized_declarator", "pointer_declarator", "reference_declarator", "rvalue_reference_declarator"].includes(
+      node.kind(),
+    )
+  ) {
+    return undefined;
+  }
+  const next = node.field("declarator") ?? singleNamedChild(node);
+  return next === undefined ? undefined : declaratorInnerName(next);
+}
+
 /** The name inside a C/C++ `function_declarator`, only when it is a plain/qualified leaf name. */
 function declaratorName(declarator: AstNodeLike): string | undefined {
   const inner = declarator.field("declarator");
   if (inner === undefined || inner === null) {
     return undefined;
   }
-  if (
-    !["identifier", "field_identifier", "type_identifier", "operator_name", "destructor_name", "qualified_identifier"].includes(
-      inner.kind(),
-    )
-  ) {
-    return undefined;
-  }
-  const text = collapseWhitespace(inner.text());
-  return validSymbolName(text) ? text : undefined;
+  return declaratorInnerName(inner);
 }
 
 /** The parameter list inside a C++ lambda expression (`[](int q){…}`), when directly probed. */
@@ -822,6 +890,40 @@ function genericSymbolOf(
     return validSymbolName(name) ? make("function", name, genericSignature(literal, sanitize)) : undefined;
   }
 
+  // Java/C#/C++ function-valued fields and Java local variables (`Runnable r = () -> {}`).
+  if (grammar === "java" && kind === "field_declaration") {
+    const declarator = node.field("declarator") ?? node.namedChildren().find((child) => child.kind() === "variable_declarator");
+    const value = declarator?.field("value") ?? declarator?.namedChildren().find((child) => child.kind() === "lambda_expression" || child.kind() === "method_reference");
+    if (declarator !== undefined && declarator !== null && value !== undefined && value !== null &&
+        (value.kind() === "lambda_expression" || value.kind() === "method_reference")) {
+      const nameNode = declarator.field("name") ?? declarator.namedChildren().find((child) => child.kind() === "identifier");
+      const name = nameNode === undefined || nameNode === null ? undefined : collapseWhitespace(nameNode.text());
+      if (name !== undefined && validSymbolName(name)) {
+        return make("function", name, value.kind() === "lambda_expression" ? lambdaSignature(value, sanitize) : "");
+      }
+    }
+  }
+  if (grammar === "java" && kind === "variable_declarator" && parent?.kind() !== "field_declaration") {
+    const value = node.field("value") ?? node.namedChildren().find((child) => child.kind() === "lambda_expression" || child.kind() === "method_reference");
+    if (value !== undefined && value !== null && (value.kind() === "lambda_expression" || value.kind() === "method_reference")) {
+      const nameNode = node.field("name") ?? node.namedChildren().find((child) => child.kind() === "identifier");
+      const name = nameNode === undefined || nameNode === null ? undefined : collapseWhitespace(nameNode.text());
+      if (name !== undefined && validSymbolName(name)) {
+        return make("function", name, value.kind() === "lambda_expression" ? lambdaSignature(value, sanitize) : "");
+      }
+    }
+  }
+  if (grammar === "csharp" && kind === "variable_declarator") {
+    const value = node.field("value") ?? node.namedChildren().find((child) => child.kind() === "lambda_expression" || child.kind() === "anonymous_method_expression");
+    if (value !== undefined && value !== null && (value.kind() === "lambda_expression" || value.kind() === "anonymous_method_expression")) {
+      const nameNode = node.field("name") ?? node.namedChildren().find((child) => child.kind() === "identifier");
+      const name = nameNode === undefined || nameNode === null ? undefined : collapseWhitespace(nameNode.text());
+      if (name !== undefined && validSymbolName(name)) {
+        return make("function", name, lambdaSignature(value, sanitize));
+      }
+    }
+  }
+
   // C / C++ functions and function declarations (prototypes), C++ lambdas in declarations.
   if ((grammar === "c" || grammar === "cpp") && kind === "function_definition") {
     const declarator = node.field("declarator");
@@ -840,8 +942,7 @@ function genericSymbolOf(
     if (init !== undefined) {
       const nameNode = init.field("declarator");
       const value = init.field("value");
-      if (
-        grammar === "cpp" &&
+      if (grammar === "cpp" &&
         nameNode !== undefined &&
         nameNode !== null &&
         nameNode.kind() === "identifier" &&
@@ -854,6 +955,12 @@ function genericSymbolOf(
         return validSymbolName(name)
           ? make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(signatureNodeText(params, sanitize)), 80))
           : undefined;
+      }
+      if (nameNode !== undefined && nameNode !== null && nameNode.kind() === "function_declarator") {
+        const name = declaratorName(nameNode);
+        if (name !== undefined) {
+          return make(hasAncestor(ancestors, CLASS_ANCESTORS) ? "method" : "function", name, genericSignature(nameNode, sanitize));
+        }
       }
       return undefined;
     }
@@ -870,12 +977,21 @@ function genericSymbolOf(
     return make(asMethod ? "method" : "function", name, genericSignature(declarator, sanitize));
   }
   if (grammar === "cpp" && kind === "field_declaration") {
+    const lambda = node.namedChildren().find((child) => child.kind() === "lambda_expression");
     const declarator = node.field("declarator");
-    if (declarator === undefined || declarator === null || declarator.kind() !== "function_declarator") {
+    if (lambda !== undefined && declarator !== undefined && declarator !== null && declarator.kind() === "field_identifier") {
+      const name = collapseWhitespace(declarator.text());
+      const params = cppLambdaParams(lambda);
+      if (validSymbolName(name)) {
+        return make("function", name, params === undefined ? "" : truncateChars(collapseWhitespace(signatureNodeText(params, sanitize)), 80));
+      }
+    }
+    const declaratorField = node.field("declarator");
+    if (declaratorField === undefined || declaratorField === null || declaratorField.kind() !== "function_declarator") {
       return undefined;
     }
-    const name = declaratorName(declarator);
-    return name === undefined ? undefined : make("method", name, genericSignature(declarator, sanitize));
+    const name = declaratorName(declaratorField);
+    return name === undefined ? undefined : make("method", name, genericSignature(declaratorField, sanitize));
   }
   if ((grammar === "c" || grammar === "cpp") &&
       (kind === "struct_specifier" || kind === "union_specifier" || kind === "enum_specifier" || kind === "class_specifier")) {
@@ -911,6 +1027,27 @@ function genericSymbolOf(
     }
     const name = collapseWhitespace(declarator.text());
     return validSymbolName(name) ? make("type", name) : undefined;
+  }
+
+  if (grammar === "rust" && (kind === "const_item" || kind === "static_item")) {
+    const value = node.field("value") ?? node.namedChildren().find((child) => child.kind() === "closure_expression");
+    if (value !== undefined && value !== null && value.kind() === "closure_expression") {
+      const name = genericName(node);
+      if (name !== undefined) {
+        return make("function", name, closureSignature(value, sanitize));
+      }
+    }
+  }
+  if (grammar === "rust" && kind === "let_declaration") {
+    const value = node.field("value") ?? node.namedChildren().find((child) => child.kind() === "closure_expression");
+    const nameNode = node.field("name") ?? node.namedChildren().find((child) => child.kind() === "identifier");
+    if (value !== undefined && value !== null && value.kind() === "closure_expression" &&
+        nameNode !== undefined && nameNode !== null && nameNode.kind() === "identifier") {
+      const name = collapseWhitespace(nameNode.text());
+      if (validSymbolName(name)) {
+        return make("function", name, closureSignature(value, sanitize));
+      }
+    }
   }
 
   // Rust impl blocks: `impl Trait for Type` / `impl Type`, named by its probed type nodes.
