@@ -310,7 +310,7 @@ describe("search complete-response pricing and Stop tails (T8 blockers)", () => 
     const tool = createSearchTool(deps()) as unknown as Registered;
     const workflow = tool.promptGuidelines?.find((line) => line.includes("Stop")) ?? "";
     assert.match(workflow, /(?:structural results|Stop line (?:when|if) (?:shown|present))/i);
-    assert.match(workflow, /text\/path\/count\/files\/context.*outline:true\/reads/);
+    assert.match(workflow, /text\/path\/count\/files\/context.*reads:\[\{outline:true\}\]/);
   });
 
   test("offset-only structural suffixes do not claim complete-within-scope", async () => {
@@ -561,14 +561,14 @@ describe("search tool routing", () => {
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
     // Exact arithmetic after the payload diet: concise task-first description and single compact
     // guideline, keeping per-variable Bash equivalents in schema descriptions:
-    // description 1772 + snippet 80 + guidelines 386 + parameters 939 = 3177 <= 3300
+    // description 1783 + snippet 80 + guidelines 397 + parameters 939 = 3199 <= 3300
     // (caps 2300/160/900/1200/4300; description/guidelines teach task-first combinations and
     // structural extras while schema fields own the per-variable Bash equivalents).
-    assert.equal(bytes(tool.description), 1772);
+    assert.equal(bytes(tool.description), 1783);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 386);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 397);
     assert.equal(bytes(parameterBytes), 939);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3177);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3199);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
