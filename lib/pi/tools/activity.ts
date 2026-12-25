@@ -50,6 +50,121 @@ export const ActivityItemTypeSchema = Type.Enum(["commit", "issue", "pull-reques
 export const ActivityStateFilterSchema = Type.Enum(["open", "closed", "merged", "committed", "draft", "unknown"] as const);
 export const ActivityViewSchema = Type.Enum(["summary", "patch", "compare", "worktree"] as const);
 
+export const ActivitySearchSourcesSchema = Type.Object({
+  commits: Type.Union([
+    Type.Literal("ok"),
+    Type.Literal("partial"),
+    Type.Literal("unknown"),
+    Type.Literal("unavailable"),
+    Type.Literal("skipped"),
+  ]),
+  structured: Type.Union([
+    Type.Literal("ok"),
+    Type.Literal("partial"),
+    Type.Literal("unavailable"),
+    Type.Literal("skipped"),
+  ]),
+});
+
+export const ActivityItemSchema = Type.Object({
+  ref: Type.String(),
+  id: Type.String(),
+  type: ActivityItemTypeSchema,
+  title: Type.String(),
+  summary: Type.String(),
+  paths: Type.Array(Type.String()),
+  timestamp: Type.Optional(Type.String()),
+  state: ActivityStateFilterSchema,
+  provenance: Type.Union([Type.Literal("local-history"), Type.Literal("host-adapter")]),
+  linkProvenance: Type.Union([Type.Literal("explicit"), Type.Literal("inferred"), Type.Literal("none")]),
+  freshness: Type.Union([
+    Type.Literal("fresh"),
+    Type.Literal("aging"),
+    Type.Literal("stale"),
+    Type.Literal("unknown"),
+  ]),
+  score: Type.Optional(Type.Number()),
+  changedSymbols: Type.Optional(Type.Array(Type.String())),
+  explicitRefs: Type.Optional(Type.Array(Type.String())),
+  author: Type.Optional(Type.String()),
+});
+
+export const ActivityGroupSchema = Type.Object({
+  type: ActivityItemTypeSchema,
+  items: Type.Array(ActivityItemSchema),
+});
+
+export const ActivitySearchOutcomeSchema = Type.Union([
+  Type.Object({
+    status: Type.Union([Type.Literal("ok"), Type.Literal("partial")]),
+    items: Type.Array(ActivityItemSchema),
+    groups: Type.Array(ActivityGroupSchema),
+    total: Type.Number(),
+    offset: Type.Number(),
+    limit: Type.Number(),
+    nextOffset: Type.Optional(Type.Number()),
+    limits: Type.Array(Type.String()),
+    sources: ActivitySearchSourcesSchema,
+  }),
+  Type.Object({
+    status: Type.Union([
+      Type.Literal("unknown"),
+      Type.Literal("unavailable"),
+      Type.Literal("invalid"),
+      Type.Literal("denied"),
+      Type.Literal("cutoff-violation"),
+    ]),
+    detail: Type.String(),
+    limits: Type.Array(Type.String()),
+    sources: Type.Optional(ActivitySearchSourcesSchema),
+  }),
+]);
+
+export const ActivitySummarySchema = Type.Object({
+  title: Type.String(),
+  body: Type.Optional(Type.String()),
+  trailers: Type.Array(Type.Object({ key: Type.String(), value: Type.String() })),
+  paths: Type.Array(Type.String()),
+  changedSymbols: Type.Array(Type.String()),
+  explicitRefs: Type.Array(Type.String()),
+  coChange: Type.Array(Type.Object({ path: Type.String(), count: Type.Number() })),
+});
+
+export const ActivityGetOutcomeSchema = Type.Union([
+  Type.Object({
+    status: Type.Union([Type.Literal("ok"), Type.Literal("partial")]),
+    ref: Type.String(),
+    view: ActivityViewSchema,
+    item: Type.Optional(ActivityItemSchema),
+    summary: Type.Optional(ActivitySummarySchema),
+    patch: Type.Optional(Type.String()),
+    files: Type.Optional(
+      Type.Array(
+        Type.Object({
+          path: Type.String(),
+          status: Type.Optional(Type.String()),
+          previousPath: Type.Optional(Type.String()),
+        }),
+      ),
+    ),
+    truncated: Type.Optional(Type.Boolean()),
+    limits: Type.Array(Type.String()),
+  }),
+  Type.Object({
+    status: Type.Union([
+      Type.Literal("invalid"),
+      Type.Literal("not-found"),
+      Type.Literal("unavailable"),
+      Type.Literal("denied"),
+      Type.Literal("cutoff-violation"),
+    ]),
+    ref: Type.String(),
+    view: ActivityViewSchema,
+    detail: Type.String(),
+    limits: Type.Array(Type.String()),
+  }),
+]);
+
 export const ActivitySearchInputSchema = Type.Object(
   {
     query: Type.Optional(
@@ -156,6 +271,7 @@ export function createActivitySearchTool(deps: ActivityToolDeps): AnyToolDefinit
       "For a bug fix/triage, new feature/change with possible prior work, or history/ownership/why question, start with activity_search once (task terms + paths/symbols; fix/triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits); follow refs with activity_get. Skip it for direct known-file reads/edits or simple mechanical changes; empty/unavailable is cheap.",
     ],
     parameters: ActivitySearchInputSchema,
+    outputSchema: ActivitySearchOutcomeSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let outcome: ActivitySearchOutcome;
       try {
@@ -193,6 +309,7 @@ export function createActivityGetTool(deps: ActivityToolDeps): ToolDefinition<ty
     promptSnippet: ACTIVITY_GET_PROMPT_SNIPPET,
     promptGuidelines: ["Use activity_get with a ref for details."],
     parameters: ActivityGetInputSchema,
+    outputSchema: ActivityGetOutcomeSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let outcome: ActivityGetOutcome;
       try {

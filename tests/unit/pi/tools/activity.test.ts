@@ -6,7 +6,9 @@ import {
   ACTIVITY_GET_TOOL_NAME,
   ACTIVITY_SEARCH_TOOL_NAME,
   ActivityGetInputSchema,
+  ActivityGetOutcomeSchema,
   ActivitySearchInputSchema,
+  ActivitySearchOutcomeSchema,
   createActivityGetTool,
   createActivitySearchTool,
   registerActivityTools,
@@ -69,6 +71,8 @@ describe("activity tool registration", () => {
     assert.equal(get.name, "activity_get");
     assert.equal(search.parameters, ActivitySearchInputSchema);
     assert.equal(get.parameters, ActivityGetInputSchema);
+    assert.equal((search as unknown as { outputSchema?: unknown }).outputSchema, ActivitySearchOutcomeSchema);
+    assert.equal((get as unknown as { outputSchema?: unknown }).outputSchema, ActivityGetOutcomeSchema);
     assert.match(search.description, /local/i);
     assert.match(search.description, /bug fix or triage, a new feature or change/i);
     assert.match(search.description, /Skip it for direct known-file reads\/edits/i);
@@ -104,6 +108,7 @@ describe("activity tool execution", () => {
     assert.match(text, /commit:/);
     assert.match(text, /local-history/);
     const structured = outcome["structuredContent"] as { status: string; total: number };
+    assert.equal(Value.Check(ActivitySearchOutcomeSchema, structured), true, "structured search outcome matches its declared outputSchema");
     assert.equal(structured.status, "ok");
     assert.ok(structured.total >= 2);
     assert.equal(outcome["isError"], undefined);
