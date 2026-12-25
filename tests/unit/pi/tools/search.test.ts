@@ -558,17 +558,16 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the T8 trim (the result tail carries the decisive Stop line, so
-    // description/guidelines no longer repeat the full stop rule twice) and the ADR-0017
-    // wording (per-route limit units 1-1000, filter precedence, context dual role):
-    // description 1857 + snippet 80 + guidelines 848 + parameters 1193 = 3978 <= 4300
-    // (caps 2300/160/900/1200/4300; per-variable Bash equivalents stay in schema descriptions,
-    // description/guidelines teach task-first combinations and structural extras).
-    assert.equal(bytes(tool.description), 1857);
+    // Exact arithmetic after the payload diet: concise task-first description and single compact
+    // guideline, keeping per-variable Bash equivalents in schema descriptions:
+    // description 1772 + snippet 80 + guidelines 386 + parameters 939 = 3177 <= 3300
+    // (caps 2300/160/900/1200/4300; description/guidelines teach task-first combinations and
+    // structural extras while schema fields own the per-variable Bash equivalents).
+    assert.equal(bytes(tool.description), 1772);
     assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 848);
-    assert.equal(bytes(parameterBytes), 1193);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3978);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 386);
+    assert.equal(bytes(parameterBytes), 939);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3177);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {

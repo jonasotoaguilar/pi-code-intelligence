@@ -101,20 +101,10 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Start from the task: name evidence, pick best call(s). " +
-  "explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions, statements, tests, related; tests/docs/config: text/paths/counts. " +
-  "Bash stays for builds/tests/git/scripts/running. " +
-  "Query shape routes automatically: " +
-  'literal search({query:"application/json"}); files search({query:"src/**/*.ts"}); definition search({query:"refreshSession"}); verified callers search({query:"who calls refreshSession?"}); tests (static, not proof of coverage) search({query:"which tests cover refreshSession?"}). ' +
-  "Quotes = literal. Ask whole questions: who calls/imports X? (direct vs via re-export; direct edges only), what breaks if I change X?, how does X reach Y?, related context? " +
-  "Same anchor: ONE search query \u2014 " +
-  'search({query:"who calls X, which tests cover X, what breaks if I change X, related context?"})' +
-  " \u2014 callers+importers+tests+impact+related/flow, per-type coverage. " +
-  "Distinct anchors: parallel independent search calls in one turn; split if anchors differ/budget truncates. " +
-  "Replace N Bash turns \u2014 grep chains, find+cat/sed, pipelines, per-package loops \u2014 with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. " +
-  "Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. " +
-  'scope/workdir: search({query:"refreshSession",scope:"src"}); search({query:"refreshSession",workdir:"../wt",scope:"src"}). ' +
-  "Structural results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once (narrow/offset), query gaps, never re-grep; empty/partial is not proof of absence; verified > textual; read only ranges not shown.";
+  "Search is the primary Context Engine tool: start from the task, name the evidence, pick the best call(s). explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions/statements/tests/related; tests/docs/config: paths/counts. Bash stays for builds/tests/git/scripts/running. " +
+  "Query shape routes automatically: literal search({query:\"application/json\"}); files search({query:\"src/**/*.ts\"}); definition search({query:\"refreshSession\"}); callers search({query:\"who calls refreshSession?\"}); tests (static, not proof of coverage) search({query:\"which tests cover refreshSession?\"}); search({query:\"refreshSession\",scope:\"src\"}); search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"}). Quotes = literal. " +
+  "Ask whole questions: who calls/imports X? (direct edges only), what breaks if I change X?, how does X reach Y?, related context? Same anchor: ONE search query — search({query:\"who calls X, which tests cover X, what breaks if I change X, related context?\"}) — per-type coverage; anchors differ: parallel independent search calls in one turn (Codemode too). " +
+  "Replace N Bash turns — grep chains, find+cat/sed, pipelines, per-package loops — with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. Beyond Bash: re-export origin (direct vs via re-export), verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. Structural results end with a Stop line: complete-within-scope + no limits/unresolved = stop; partial: obey named limit once, never re-grep; empty/partial is not proof of absence; verified > textual; tests static candidates.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -122,14 +112,14 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'Like grep/find base: literal (quoted), path/glob, identifier, or whole question; combine same-anchor asks, e.g. "who calls X, which tests cover X, what breaks if I change X, related context?".',
+        'grep/find base: literal (quoted), path/glob, identifier or whole question; combine same-anchor asks.',
     }),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'In-workspace base like cd path, e.g. "src"; omit = all. workdir resolves workspace (default call cwd) > scope inside it > include/exclude intersect. Escapes refused.',
+          'In-workspace base like cd path e.g. "src"; omit = all; workdir resolves workspace (default call cwd) > scope inside it > include/exclude intersect; escapes refused.',
       }),
     ),
     workdir: Type.Optional(
@@ -137,18 +127,18 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'Other workspace/worktree like cd <path> (relative to cwd; default cwd).',
+          'Other workspace/worktree like cd <path> relative to cwd.',
       }),
     ),
     regex: Type.Optional(
       Type.Boolean({
         description:
-          "grep -E regex text search (default literal). Combines with other text options.",
+          "grep -E regex text search; default literal.",
       }),
     ),
     ignoreCase: Type.Optional(
       Type.Boolean({
-        description: "grep -i case-insensitive text search (default sensitive).",
+        description: "grep -i case-insensitive text search.",
       }),
     ),
     context: Type.Optional(
@@ -156,7 +146,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 5,
         description:
-          "grep -C/-A/-B: 0-5; text lines around matches; structural excerpts around non-primary items (default 0; omitted/0 unchanged)."
+          "grep -C/-A/-B text lines around matches (0-5); structural excerpts around non-primary items (default 0; omitted/0 unchanged)."
       }),
     ),
     limit: Type.Optional(
@@ -172,13 +162,13 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 10000,
         description:
-          "Paging/skip on any route: skip items (default 0); pair limit, page total/nextOffset; past end notices."
+          "Paging/skip (0-10000); pair limit; total/nextOffset."
       }),
     ),
     output_mode: Type.Optional(
       Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], {
         description:
-          '"content" (grep -n, default), "files_with_matches" (grep -rl), "count" (grep -c; path: files).',
+          '"content" (grep -n default), "files_with_matches" (grep -rl), "count" (grep -c).',
       }),
     ),
     include: Type.Optional(
@@ -186,7 +176,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "grep --include: max 8 searched workspace path/globs, within scope."
+          "grep --include: up to 8 path/globs within scope."
       }),
     ),
     exclude: Type.Optional(
@@ -194,7 +184,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "grep --exclude/-v: max 8 excluded workspace path/globs, within scope."
+          "grep --exclude/-v: up to 8 excluded path/globs within scope."
       }),
     ),
   },
@@ -404,8 +394,7 @@ export const SEARCH_PROMPT_SNIPPET =
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "search task-first: task -> needed evidence -> exact search call(s) (definition/callers/importers/re-export origin/tests/impact/related/statements/paths/counts); same-anchor = ONE combined query, distinct anchors = parallel independent search calls in one turn (Codemode too). Bash stays for builds, tests, git, scripts, running.",
-  "Replace N Bash turns (grep chains, find+cat/sed, pipelines, per-package loops) with ONE scoped/combined search; combine text/path/count/files/context hits with focused read outline:true/reads only for missing bodies. Beyond Bash: re-export origin, verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset. On structural results, follow the Stop line when shown (last): complete-within-scope = stop; partial = its named limit once, never re-grep; empty/partial is not proof of absence.",
+  "search task-first: task -> evidence -> exact search call(s); same-anchor = ONE combined query; Bash stays for builds, tests, git, scripts. Combine text/path/count/files/context hits with outline:true/reads only for missing bodies. On structural results follow the Stop line: complete-within-scope = stop; partial = named limit once, never re-grep; empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */

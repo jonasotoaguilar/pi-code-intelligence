@@ -70,13 +70,14 @@ function payloadBytes(surface: Surface): number {
  * so the total budget is raised minimally from 2700 to 2910 for this named addition.
  *
  * Tool-adoption ergonomics added explicit read triggers/parameter descriptions (+227: read
- * 1144) and edit replace_all placement/bridge wording (+188: edit 1664).
- * read 1144 + grep 54 + edit 1664 + bash 460 = 3322; budget raised minimally to 3340.
+ * 1144) and edit replace_all placement/bridge wording, then the payload-diet cycle trimmed the
+ * edit description (-126: edit 1538).
+ * read 1144 + grep 54 + edit 1538 + bash 460 = 3196; budget lowered to 3210.
  */
-const TOTAL_BUDGET_BYTES = 3340;
-const EXPECTED_TOTAL_BYTES = 3322;
+const TOTAL_BUDGET_BYTES = 3210;
+const EXPECTED_TOTAL_BYTES = 3196;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 1144, grep: 54, edit: 1664, bash: 460 } as const;
+const EXPECTED_DELTAS = { read: 1144, grep: 54, edit: 1538, bash: 460 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {

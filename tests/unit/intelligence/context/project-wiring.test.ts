@@ -601,6 +601,21 @@ describe("stable-prefix rules ordering and rendering (slice 2)", () => {
     const empty = renderStablePrefixRules([]);
     assert.match(empty, /unknown/);
   });
+
+  it("caps non-rule documentation excerpts while keeping project-rule text intact", () => {
+    const big = "x".repeat(2000);
+    const text = renderStablePrefixRules(
+      [
+        { relativePath: "AGENTS.md", kind: "project-rules", sizeBytes: 2000, contentHash: "a".repeat(64), excerpt: "RULE-START\n" + "r".repeat(2000), excerptTruncated: false },
+        { relativePath: "README.md", kind: "readme", sizeBytes: 2000, contentHash: "b".repeat(64), excerpt: big, excerptTruncated: false },
+      ],
+      { maxBytes: 4096 },
+    );
+    assert.ok(text.includes("RULE-START"), "project rules keep their excerpt");
+    assert.match(text, /excerpt truncated/);
+    assert.ok(Buffer.byteLength(text, "utf8") < 4096, "long non-rule excerpts are capped below the full budget");
+    assert.equal(text.includes("x".repeat(1000)), false, "README excerpt is capped at the per-doc byte limit");
+  });
 });
 
 describe("semantic changed-symbol diff with honest textual fallback (slice 2)", () => {

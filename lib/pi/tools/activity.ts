@@ -38,17 +38,10 @@ export const ACTIVITY_SEARCH_PROMPT_SNIPPET = "Activity Search with activity_sea
 export const ACTIVITY_GET_PROMPT_SNIPPET = "Activity Get with activity_get: item details by ref";
 
 export const ACTIVITY_SEARCH_TOOL_DESCRIPTION =
-  "Repository activity: local commit history plus issues/pull requests when a structured host adapter is configured. " +
-  "Use it first when the task is a bug fix or triage, a new feature or change whose prior work may exist, or a history/ownership/why question: query task keywords plus paths/symbols to find related commits, issues and PRs. For fix/triage, filter types:[\"issue\", \"pull-request\"], state:\"open\", include:[\"src/...\"] to surface related bug reports and in-progress work; for a feature, look for open WIP issues/PRs and prior commits; follow hits with activity_get. Skip it for direct known-file reads/edits, formatting, test runs or simple mechanical changes unless history or related work matters; empty/unavailable is cheap. " +
-  "Returns compact grouped results with recoverable refs for activity_get, provenance (local-history vs host-adapter), state and freshness. " +
-  "An open issue/PR is a proposal, never an approved decision; inferred co-change is never stated intent. " +
-  "Read-only and bounded: use limit/offset; limits are named, never silent. " +
-  'Example: activity_search({query:"refresh token rotation", types:["commit"], limit:5})';
+  "Repository activity: local commit history plus issues/pull requests when a structured host adapter is configured. Use it first for a bug fix or triage, a new feature or change whose prior work may exist, or a history/ownership/why question: query task terms + paths/symbols. Fix/triage: types:[\"issue\",\"pull-request\"], state:\"open\", include:[\"src/...\"] for related bug reports/WIP; feature: open WIP issues/PRs + prior commits; follow hits with activity_get. Skip it for direct known-file reads/edits, formatting, tests or mechanical changes unless history matters; empty/unavailable is cheap. An open issue/PR is a proposal, never an approved decision; inferred co-change is never intent. Read-only; limit/offset named. Example: activity_search({query:\"refresh token rotation\", types:[\"commit\"], limit:5})";
 
 export const ACTIVITY_GET_TOOL_DESCRIPTION =
-  "Read one repository activity item by its recoverable ref from activity_search (commit:<sha>, issue:<n>, pull-request:<n>), with a bounded view: " +
-  "summary (message/body/trailers, touched paths, changed symbols), patch (bounded git-authoritative diff), compare (paths changed vs HEAD), or worktree (paths at the ref). " +
-  "Read-only; malformed refs and unknown views are refused before any command runs, and post-cutoff items are refused rather than leaked.";
+  "Read one activity item by its recovered ref from activity_search (commit:<sha>, issue:<n>, pull-request:<n>) with bounded summary, patch, compare or worktree views. Read-only; malformed refs/unknown views refused before any command; post-cutoff items refused, never leaked.";
 
 const strict = { additionalProperties: false } as const;
 const nonEmpty = Type.String({ minLength: 1, maxLength: 500 });
@@ -63,26 +56,26 @@ export const ActivitySearchInputSchema = Type.Object(
       Type.String({
         minLength: 1,
         maxLength: 500,
-        description: "Words, symbol or path to find in commit messages, paths, changed symbols, or structured titles/bodies.",
+        description: "Words/symbol/path in commits, paths, symbols or issue/PR text.",
       }),
     ),
     types: Type.Optional(
       Type.Array(ActivityItemTypeSchema, {
-        description: 'Activity kinds to include; omit for commits plus structured items when an adapter is configured.',
+        description: 'Activity types; omit for commits plus structured items when configured.',
       }),
     ),
     state: Type.Optional(ActivityStateFilterSchema),
     include: Type.Optional(
-      Type.Array(nonEmpty, { description: "Repo-relative path prefixes an item must touch." }),
+      Type.Array(nonEmpty, { description: "Path prefixes the item must touch." }),
     ),
     exclude: Type.Optional(
-      Type.Array(nonEmpty, { description: "Repo-relative path prefixes an item must not touch." }),
+      Type.Array(nonEmpty, { description: "Path prefixes to exclude." }),
     ),
     workdir: Type.Optional(
       Type.String({ minLength: 1, maxLength: 4096, description: "Workspace directory; defaults to the session workspace." }),
     ),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Maximum items to return (default 10)." })),
-    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000, description: "Pagination offset (default 0)." })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Max items (default 10)." })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000, description: "Offset." })),
   },
   strict,
 );
@@ -100,7 +93,7 @@ export const ActivityGetInputSchema = Type.Object(
       Type.String({ minLength: 1, maxLength: 4096, description: "Workspace directory; defaults to the session workspace." }),
     ),
     limit: Type.Optional(
-      Type.Integer({ minimum: 1, maximum: 262144, description: "Bound for patch bytes or listed paths (service caps apply)." }),
+      Type.Integer({ minimum: 1, maximum: 262144, description: "Patch/path bound (caps apply)." }),
     ),
   },
   strict,
@@ -160,7 +153,7 @@ export function createActivitySearchTool(deps: ActivityToolDeps): AnyToolDefinit
     description: ACTIVITY_SEARCH_TOOL_DESCRIPTION,
     promptSnippet: ACTIVITY_SEARCH_PROMPT_SNIPPET,
     promptGuidelines: [
-      "For a bug fix/triage, a new feature or change with possible prior work, or a history/ownership/why question, start with activity_search once: task terms + paths/symbols; fix/triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits; follow refs with activity_get. Skip it for direct known-file reads/edits or simple mechanical changes unless history/related work matters; empty/unavailable is cheap.",
+      "For a bug fix/triage, new feature/change with possible prior work, or history/ownership/why question, start with activity_search once (task terms + paths/symbols; fix/triage: types issue/pull-request + state open + include paths; feature: open issues/PRs + commits); follow refs with activity_get. Skip it for direct known-file reads/edits or simple mechanical changes; empty/unavailable is cheap.",
     ],
     parameters: ActivitySearchInputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -198,7 +191,7 @@ export function createActivityGetTool(deps: ActivityToolDeps): ToolDefinition<ty
     label: ACTIVITY_GET_TOOL_LABEL,
     description: ACTIVITY_GET_TOOL_DESCRIPTION,
     promptSnippet: ACTIVITY_GET_PROMPT_SNIPPET,
-    promptGuidelines: ["Use activity_get with a ref from activity_search to read summary/patch/compare/worktree details."],
+    promptGuidelines: ["Use activity_get with a ref for details."],
     parameters: ActivityGetInputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let outcome: ActivityGetOutcome;

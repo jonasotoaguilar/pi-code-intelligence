@@ -623,6 +623,26 @@ describe("rewrite tool: declarations", () => {
   });
 });
 
+describe("rewrite tool: compact preview text", () => {
+  test("model-visible preview text is a compact target summary while structured details keep excerpts", async () => {
+    const root = scratchRoot();
+    write(root, "src/a.txt", "foo foo\n");
+    const handle = harness(root);
+    const result = await execute(handle, { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const previewText = text(result);
+    assert.match(previewText, /rewrite preview: 1 target\(s\), 2 occurrence\(s\)/);
+    assert.match(previewText, /- src\/a\.txt: 2 occurrence\(s\)/);
+    assert.doesNotMatch(previewText, /foo foo/, "preview text stays compact and does not dump before/after bodies");
+    const preview = structured(result);
+    assert.equal(preview.outcome, "preview");
+    if (preview.outcome !== "preview") assert.fail("expected preview");
+    assert.equal(preview.targets[0]?.beforePreview, "foo foo\n");
+    assert.equal(preview.targets[0]?.afterPreview, "bar bar\n");
+    assert.ok(preview.planRef !== undefined);
+    assert.ok(previewText.includes(preview.planRef));
+  });
+});
+
 describe("rewrite tool: syntax-aware preview and apply (T3, S2-S3)", () => {
   test("matches real calls only, ignores comments and strings, writes nothing on preview, applies exact bytes", async () => {
     const root = scratchRoot();

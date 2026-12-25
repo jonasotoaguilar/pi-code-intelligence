@@ -1356,11 +1356,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // stable prefix, so a search excerpt of the same file would only duplicate it.
     const resolvedRulePaths = new Set(resolved.rules.map((r) => r.path));
     const docHits = (
-      taskText === undefined || taskText === "" ? [] : searchProjectDocIndex(index, taskText, { limit: 5 })
+      taskText === undefined || taskText === "" ? [] : searchProjectDocIndex(index, taskText, { limit: 3 })
     ).filter((hit) => !resolvedRulePaths.has(hit.path));
     const body = renderProjectAndChangeAdditions(
       { ...(docHits.length > 0 ? { docHits } : {}), change },
-      { maxBytes: 1536 },
+      { maxBytes: 640 },
     );
     const hierarchy =
       resolved.rules.length === 0
@@ -1384,8 +1384,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         ...(discovered.status === "partial" || discovered.status === "truncated" ? discovered.limits : []),
         ...index.limits,
       ]),
-    ].slice(0, 4);
-    const limitsLine = limits.length > 0 ? `\nProject docs discovery limits: ${limits.join("; ")}` : "";
+    ].slice(0, 2);
+    const limitsLine = limits.length > 0 ? `\nDiscovery limits: ${limits.join("; ")}` : "";
     const noQueryLine =
       taskText === undefined || taskText === ""
         ? "\nProject docs search: skipped \u2014 no user task text was available this turn (no query was fabricated)."
@@ -1440,7 +1440,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // authoritative project rules/instructions.
           return "Project rules: unavailable — workspace is not trusted; repository docs were not injected as instructions.";
         }
-        const rulesText = renderStablePrefixRules(outcome.value.items, fingerprint === undefined ? {} : { fingerprint });
+        // The stable prefix is for project rules/instructions only; generic README/docs
+        // excerpts remain discoverable on demand through the docs search below and never
+        // consume the per-turn stable prefix. Project-rule files keep their full excerpt.
+        const stableRuleDocs = outcome.value.items.filter((doc) => doc.kind === "project-rules");
+        const rulesText = renderStablePrefixRules(stableRuleDocs, fingerprint === undefined ? {} : { fingerprint });
         // Slice 2 production delivery of ecosystem discovery + changed-file
         // diff (honest textual fallback in the prompt path: no CIE facts are
         // built for a prompt turn, so no symbol identity is ever claimed).
@@ -1539,7 +1543,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
               ctx,
               ...(fingerprint === undefined ? {} : { fingerprint }),
               changedFiles,
-              stableRulePaths: new Set(outcome.value.items.map((d) => d.relativePath)),
+              stableRulePaths: new Set(stableRuleDocs.map((d) => d.relativePath)),
               ...(input.taskText === undefined ? {} : { taskText: input.taskText }),
             });
             extra += `\n${additions}`;
