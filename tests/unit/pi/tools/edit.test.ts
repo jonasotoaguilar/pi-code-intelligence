@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -858,5 +858,23 @@ describe("legacy prepare compatibility regressions", () => {
       assert.match(await rejection(tool, tool.prepareArguments!(args), root), /replace_all/);
       assert.equal(digest(root, path), before);
     }
+  });
+});
+
+
+describe("owned atomic write symlink preservation", () => {
+  test("owned edit keeps the symlink and updates its referent", async () => {
+    const root = scratchRoot();
+    const tool = harness();
+    write(root, "real.txt", "old\n");
+    symlinkSync("real.txt", join(root, "link.txt"));
+    await call(
+      tool,
+      { path: "link.txt", edits: [{ range: { startLine: 1, endLine: 1 }, content: "new" }] },
+      root,
+    );
+    assert.equal(lstatSync(join(root, "link.txt")).isSymbolicLink(), true);
+    assert.equal(readlinkSync(join(root, "link.txt")), "real.txt");
+    assert.equal(read(root, "real.txt"), "new\n");
   });
 });

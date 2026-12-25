@@ -43,6 +43,7 @@ import {
   chmod as fsChmod,
   open as fsOpen,
   readFile as fsReadFile,
+  realpath as fsRealpath,
   rename as fsRename,
   stat as fsStat,
   unlink as fsUnlink,
@@ -839,15 +840,22 @@ function applySpans(original: string, spans: readonly Span[]): string {
 }
 
 async function writeFileAtomically(target: string, content: string): Promise<void> {
+  let resolved = target;
+  try {
+    // Follow symlinks so the referent is replaced and the symlink itself stays in place.
+    resolved = await fsRealpath(target);
+  } catch {
+    resolved = target;
+  }
   let mode: number | undefined;
   try {
-    mode = (await fsStat(target)).mode & 0o7777;
+    mode = (await fsStat(resolved)).mode & 0o7777;
   } catch {
     mode = undefined;
   }
   const temporary = join(
-    dirname(target),
-    `.${basename(target)}.edit-${String(process.pid)}-${randomUUID()}.tmp`,
+    dirname(resolved),
+    `.${basename(resolved)}.edit-${String(process.pid)}-${randomUUID()}.tmp`,
   );
   try {
     await fsWriteFile(temporary, content, {
@@ -856,7 +864,7 @@ async function writeFileAtomically(target: string, content: string): Promise<voi
       ...(mode === undefined ? {} : { mode }),
     });
     if (mode !== undefined) await fsChmod(temporary, mode);
-    await fsRename(temporary, target);
+    await fsRename(temporary, resolved);
   } catch (error) {
     await fsUnlink(temporary).catch(() => undefined);
     throw error;
