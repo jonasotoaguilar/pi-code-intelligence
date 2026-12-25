@@ -86,7 +86,7 @@ export const BASH_PURPOSE_CLAUSE =
  * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "Use bash for builds, tests, Git; use read, search, edit for files, not cat, sed, rg, python.",
+  "For files use read, search, edit — not bash cat, sed, rg, python.",
   "Use bash to inspect PI_* variables.",
   "Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:\"npm test\",workdir:\"app\"})`.",
 ];

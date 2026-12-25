@@ -226,7 +226,7 @@ describe("the plain read is the host's own contract", () => {
     const readsProperty = tool.parameters.properties?.["reads"] as Record<string, unknown>;
     assert.equal(readsProperty["minItems"], 1);
     assert.equal(readsProperty["maxItems"], 10);
-    assert.match(String(readsProperty["description"]), /omit `reads` for the whole file/);
+    assert.equal(String(readsProperty["description"]), "Same-file `reads` items (omit for whole file): range, `outline:true`, `symbol`, `key` or `section` — one nonempty form per item; forms/examples in guidelines.");
     const hostPath = native.parameters.properties?.["path"] as { type?: unknown; description?: string };
     const ourPath = tool.parameters.properties?.["path"] as { type?: unknown; description?: string };
     assert.equal(ourPath.type, hostPath.type, "path keeps the host's type");
@@ -342,11 +342,15 @@ describe("the plain read is the host's own contract", () => {
       "`key` (JSON Pointer)",
       "one form per item",
       "repeat items for several selectors",
-      "automatic tail-outline footer",
+      "parallel separate `read({path,...})` calls (one per file)",
+      "one Codemode script",
+      "never cross-file `reads[]`",
     ]) {
       assert.ok(joined.includes(example), `guideline carries: ${example}`);
     }
+    assert.equal(joined.includes("automatic tail-outline footer"), false, "low-value tail-outline footer sentence removed from guideline");
     assert.ok(Buffer.byteLength(joined, "utf8") <= 600, "guidelines stay inside the 600-byte budget");
+    assert.equal(Buffer.byteLength(joined, "utf8"), 581, "exact joined guideline bytes after multi-file trim");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;

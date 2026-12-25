@@ -11,6 +11,12 @@ import {
   WRITE_DESCRIPTION_LINE,
   loadoutDescriptionChanges,
 } from "../../../contracts/tools.ts";
+import {
+  SEARCH_PROMPT_GUIDELINES,
+  SEARCH_PROMPT_SNIPPET,
+  SEARCH_TOOL_DESCRIPTION,
+  SearchInputSchema,
+} from "../../../lib/pi/tools/search.ts";
 
 /**
  * The one line the loadout seam adds per native tool (T4, S2, S10, S12): `bash`, `find` and `ls`.
@@ -131,15 +137,30 @@ describe("the loadout description text", () => {
 
 describe("the search multi-intent contract text", () => {
   test("the contract carries the combined example, header form and exact prompt budgets", () => {
+    const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
+    const parameterBytes = Object.values((SearchInputSchema as unknown as { properties: Record<string, { description?: string }> }).properties)
+      .map((property) => property.description ?? "")
+      .join("\n");
+    const computed = [
+      `description ${String(bytes(SEARCH_TOOL_DESCRIPTION))} (cap 2300)`,
+      `snippet ${String(bytes(SEARCH_PROMPT_SNIPPET))} (cap 160)`,
+      `guidelines joined by a newline ${String(bytes(SEARCH_PROMPT_GUIDELINES.join("\n")))} (cap 900)`,
+      `parameter descriptions joined by a newline ${String(bytes(parameterBytes))} (cap 1200)`,
+      `total ${String(bytes(SEARCH_TOOL_DESCRIPTION) + bytes(SEARCH_PROMPT_SNIPPET) + bytes(SEARCH_PROMPT_GUIDELINES.join("\n")) + bytes(parameterBytes))} (cap 4300)`,
+    ];
+    for (const text of computed) {
+      assert.ok(CONTRACT.includes(text), `the contract states the shipped byte count: ${text}`);
+    }
+    assert.ok(CONTRACT.includes(SEARCH_PROMPT_GUIDELINES[0] ?? ""), "the contract quotes the shipped search guideline");
     for (const text of [
       'search({query:"which tests and calls cover refreshSession?"})',
       "[search: mode=tests intents=tests+callers]",
       "Search with search: task evidence",
-      "description 1772 (cap 2300)",
+      "description 1442 (cap 2300)",
       "snippet 80 (cap 160)",
-      "guidelines joined by a newline 386 (cap 900)",
+      "guidelines joined by a newline 397 (cap 900)",
       "parameter descriptions joined by a newline 939 (cap 1200)",
-      "total 3177 (cap 4300)",
+      "total 2858 (cap 4300)",
       "integer 1–1000; units are per route — text matches (default 100), path files/entries (default 1000), structural presentation items",
       "Filter precedence (ADR-0017): `workdir` resolves the workspace (default call cwd) → `scope` restricts inside it → `include`/`exclude` intersect",
       "`context` 0..5 has two documented roles: text lines around matches, and structural bounded excerpts around non-primary items, with omitted/`0` unchanged",

@@ -1160,10 +1160,7 @@ export function createEditReplacementTool(
 
   const definition = {
     ...nativeEdit,
-    description:
-      `${nativeEdit.description} One file per call: required path plus required non-empty edits[] of text {oldText,newText,replace_all?}, ` +
-      `lines {range:{startLine,endLine},content}, or symbol {symbol,part,content} items, all resolved against the original file in one write. ` +
-      `Use rewrite for multi-file changes.`,
+    description: `${nativeEdit.description} One file per call (path + edits[]); use rewrite for multi-file changes.`,
     promptSnippet: EDIT_PROMPT_SNIPPET,
     promptGuidelines: [...EDIT_PROMPT_GUIDELINES],
     prepareArguments: prepareEditReplacementArguments,

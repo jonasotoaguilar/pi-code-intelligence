@@ -77,7 +77,9 @@ export type ArmId =
   | "CFQ"
   | "CFTG"
   | "CN"
-  | "CO";
+  | "CO"
+  | "SCG"
+  | "COG";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

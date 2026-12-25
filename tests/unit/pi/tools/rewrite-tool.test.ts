@@ -619,7 +619,11 @@ describe("rewrite tool: declarations", () => {
     assert.match(description, /python\/sed/);
     assert.match(description, /edit/);
     assert.match(String(handle.definition.promptSnippet ?? ""), /rewrite/);
-    assert.ok((handle.definition.promptGuidelines ?? []).some((line) => /python\/sed loop/.test(line)));
+    assert.deepEqual(handle.definition.promptGuidelines, [
+      "One/few known files: use edit({path,edits:[...]}); many/unknown files: rewrite.",
+    ]);
+    const contract = readFileSync(new URL("../../../../contracts/TOOL_CONTRACTS.md", import.meta.url), "utf8");
+    assert.ok(contract.includes("One/few known files: use edit({path,edits:[...]}); many/unknown files: rewrite."), "the contract quotes the shipped rewrite guideline");
   });
 });
 

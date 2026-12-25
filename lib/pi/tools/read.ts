@@ -97,9 +97,7 @@ export const READ_KEY_PARAMETER_DESCRIPTION = 'JSON Pointer (`""` = whole docume
 export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range to return.";
 
 export const READ_READS_PARAMETER_DESCRIPTION =
-  "Operations on the one file named by `path` (omit `reads` for the whole file): `{offset?,limit?}` native range " +
-  "(offset 1-based start, limit a line count), `{outline:true}` symbol outline only (with offset/limit, symbols intersecting that window), " +
-  "`{symbol}`, `{key}` or `{section}` — one nonempty form per item.";
+  "Same-file `reads` items (omit for whole file): range, `outline:true`, `symbol`, `key` or `section` — one nonempty form per item; forms/examples in guidelines.";
 
 export const READ_OUTLINE_PARAMETER_DESCRIPTION =
   "List this file's symbols without reading its contents; single-file only.";
@@ -114,14 +112,15 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `
  * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
  * bullet carries the concrete forms (T2): the explicit outline-first workflow, a direct range, the
  * `reads` batch (several symbols or ranges of one file in one call), one selector per item, and the
- * automatic tail-outline footer. This text ships only with the owned replacement, so the selector
+ * multi-file guidance (parallel separate calls or one Codemode script; never cross-file `reads[]`).
+ * This text ships only with the owned replacement, so the selector
  * forms it names exist exactly where it is declared.
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
   "Read only missing ranges; shown lines count as read. Whole file: `read({path})`; big/unknown file: `read({path:\"big.ts\",reads:[{outline:true}]})` first; " +
     "several parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
-    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat items for several selectors. A truncated plain read may add an automatic tail-outline footer.",
+    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat items for several selectors. Different files: parallel separate `read({path,...})` calls (one per file) or one Codemode script; never cross-file `reads[]`.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */

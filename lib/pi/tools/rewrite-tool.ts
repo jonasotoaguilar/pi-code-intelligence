@@ -197,7 +197,7 @@ export type RewriteToolAppliedOutput = Extract<RewriteToolOutput, { outcome: "ap
 export const REWRITE_PROMPT_SNIPPET = "Rewrite with rewrite: preview a scope, then apply {planRef}";
 
 export const REWRITE_PROMPT_GUIDELINES: readonly string[] = [
-  "For a multi-file rename/AST change across unknown or many files (a python/sed loop): rewrite preview then {planRef} apply; for one/few known files use edit({path,edits:[...]}).",
+  "One/few known files: use edit({path,edits:[...]}); many/unknown files: rewrite.",
 ];
 
 export const REWRITE_TOOL_MAX_INELIGIBLE = 100;

@@ -231,12 +231,10 @@ describe("search tool surface", () => {
     assert.match(description, /routes automatically/i, "the query shape selects the route");
     assert.match(description, /whole question/i, "the workflow asks the whole question first");
     assert.match(description, /quotes/i, "exact word text is quoted");
-    assert.match(description, /not proof of absence/i, "empty is not proof of absence");
     assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
     assert.match(description, /start from the task/i, "the description teaches task-first evidence planning");
-    assert.match(description, /combine[^.]*text\/path\/count\/files\/context[^.]*read/i, "description teaches combining plain text/path/count/files/context with focused reads");
-    assert.match(description, /Structural results end with a Stop line/, "the Stop promise is scoped to structural results");
-    assert.doesNotMatch(description, /(^| )Results end with a Stop line:/, "no unqualified Stop promise the text/path routes do not keep");
+    assert.doesNotMatch(description, /Structural results end with a Stop line/, "Stop semantics live in the guideline, not duplicated in the description");
+    assert.doesNotMatch(description, /combine[^.]*text\/path\/count\/files\/context[^.]*read/i, "the combine-with-read bridge lives in the guideline, not duplicated in the description");
     assert.match(description, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor evidence is asked together in one query");
     assert.match(description, /parallel independent search calls/, "distinct anchors use parallel independent search calls");
 
@@ -249,6 +247,10 @@ describe("search tool surface", () => {
     for (const guideline of guidelines) {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
     }
+    const joinedGuidelines = guidelines.join("\n");
+    assert.match(joinedGuidelines, /Combine text\/path\/count\/files\/context hits with reads:\[\{outline:true\}\]/, "guideline carries the combine-with-read bridge");
+    assert.match(joinedGuidelines, /follow the Stop line: complete-within-scope = stop; partial = named limit once, never re-grep/, "guideline carries the Stop semantics");
+    assert.match(joinedGuidelines, /empty\/partial is not proof of absence/, "guideline keeps the honesty invariant");
     const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
     const properties = (
       JSON.parse(JSON.stringify(tool.parameters)) as {
@@ -559,16 +561,14 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the payload diet: concise task-first description and single compact
-    // guideline, keeping per-variable Bash equivalents in schema descriptions:
-    // description 1783 + snippet 80 + guidelines 397 + parameters 939 = 3199 <= 3300
-    // (caps 2300/160/900/1200/4300; description/guidelines teach task-first combinations and
-    // structural extras while schema fields own the per-variable Bash equivalents).
-    assert.equal(bytes(tool.description), 1783);
+    // Exact arithmetic after the prompt-surface trim: Stop/combine semantics moved to the guideline,
+    // description keeps routing/combined phrases only:
+    // description 1442 + snippet 80 + guidelines 397 + parameters 939 = 2858 <= 3300
+    assert.equal(bytes(tool.description), 1442);
     assert.equal(bytes(snippet), 80);
     assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 397);
     assert.equal(bytes(parameterBytes), 939);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 3199);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 2858);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
