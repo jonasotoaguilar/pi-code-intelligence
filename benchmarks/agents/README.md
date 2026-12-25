@@ -320,6 +320,20 @@ That prints `8 tasks x 7 arms = 56 cells, one run per cell` (the earlier six-arm
 `SC` prints 48 cells, the five-arm screen without `SI` prints 40). The live form drops `--dry-run` and
 needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
+### Context Engine gate matrix (`GPB`, `GPC`, `GSA`, `GCR`, `GFL`, `GRA`, `GTI`, `GVC`, `GSI`, `CPR`, `CTE`, `CCE`)
+
+`CONTEXT_GATE_MATRIX_ARMS` is a separate bench-only list selectable on `workflow`, never
+appended to recorded default plans. Each single-gate arm is stock arm `S` (HEAD shipped defaults)
+plus exactly one default-off gate: `GPB` plannerBudgets, `GPC` projectContext, `GSA`
+staticAnalysis, `GCR` contextReuse, `GFL` fieldedLexical, `GRA` repositoryActivity (also selects
+`activity_search`/`activity_get`), `GTI` testIntelligence, `GVC` verificationContext, `GSI`
+semanticIntelligence. Selected combinations: `CPR` (contextReuse+fieldedLexical), `CTE`
+(testIntelligence+verificationContext+semanticIntelligence), `CCE`
+(plannerBudgets+projectContext+staticAnalysis+contextReuse+fieldedLexical); existing `CE` and
+`CF` remain the three-gate prompt/static combo and the all-nine full combo. `memoryContext` and
+`handoffContext` are explicitly false in every matrix layer (no runner seam), and all
+non-listed gates keep stock defaults.
+
 ### Context Engine comparison (`S0`, `S`, `CE`, `CF`)
 
 `CONTEXT_ENGINE_ARMS` (`S0`, `CE`, `CF`) is a separate list, never appended to any recorded arm
