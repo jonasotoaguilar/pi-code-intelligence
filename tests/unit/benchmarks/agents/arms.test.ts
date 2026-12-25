@@ -128,7 +128,7 @@ test("the product arm loads the real package defaults and proves ownership of ba
   const native = armById("A");
   const product = armById("S");
   assert.deepEqual(featureLayerForArm(product), {});
-  assert.deepEqual(product.tools, [...native.tools, "search"]);
+  assert.deepEqual(product.tools, [...native.tools, "search", "rewrite"]);
   assert.deepEqual(product.backendTools, ["search"]);
   assert.deepEqual(product.integration, { mode: "replacement", replaceTools: ["bash"] });
   assert.deepEqual(armExtensionPaths(product, PACKAGE_ROOT, {}), [

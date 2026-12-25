@@ -69,7 +69,12 @@ export type ArmId =
   | "GSI"
   | "CPR"
   | "CTE"
-  | "CCE";
+  | "CCE"
+  | "QB"
+  | "TG"
+  | "CFB"
+  | "CFQ"
+  | "CFTG";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

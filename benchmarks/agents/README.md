@@ -320,6 +320,19 @@ That prints `8 tasks x 7 arms = 56 cells, one run per cell` (the earlier six-arm
 `SC` prints 48 cells, the five-arm screen without `SI` prints 40). The live form drops `--dry-run` and
 needs the owner's approval env var, attempt cap and budget (parent-owned; not launched here).
 
+### Tool guidance and rewrite surface (`QB`, `TG`, `CFB`, `CFQ`, `CFTG`)
+
+The product package surface (`S` and derived comparison/gate arms) now selects `rewrite` alongside
+`search`, so rewrite preview/apply is available and measured. `TOOL_GUIDANCE_MATRIX_ARMS` adds
+bench-only guidance arms on the workflow suite only: `QB` (search-only + strict rule), `TG`
+(search-only + general Context Engine routing guidance), `CFB` (all gates + strict rule), `CFQ`
+(all gates + search-only), and `CFTG` (all gates + search-only + general routing guidance).
+`benchmarks/agents/extensions/tool-routing.ts` emits one compact `tool_routing_guidance` section
+only while `search` is selected; it is general (not project-specific) and maps exploration to
+Context Engine search/read, implementation to edit/rewrite, verification to focused/full test
+commands, and Bash to builds/tests/git/scripts. Default suites and recorded arm lists are
+unchanged.
+
 ### Context Engine gate matrix (`GPB`, `GPC`, `GSA`, `GCR`, `GFL`, `GRA`, `GTI`, `GVC`, `GSI`, `CPR`, `CTE`, `CCE`)
 
 `CONTEXT_GATE_MATRIX_ARMS` is a separate bench-only list selectable on `workflow`, never
