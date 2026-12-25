@@ -24,6 +24,7 @@ import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
+import { TOOLING_TASKS } from "./corpus/tooling/tasks.ts";
 import { WORKFLOW_TASKS } from "./corpus/workflow/tasks.ts";
 import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
@@ -141,6 +142,22 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // changing the default A/S plan.
     selectableArms: [PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS],
   },
+  tooling: {
+    name: "tooling",
+    planLabel: "Tooling pilot plan (rewrite, read selectors and git history)",
+    tasks: TOOLING_TASKS,
+    // Bare Pi against the shipped product surface, the comparison the rewrite/read-selector
+    // scenarios exist for; adoption/guidance/gate arms stay selectable through --arms.
+    arms: [armById("A"), armById("S")],
+    selectableArms: [
+      PRODUCT_SEARCH_ONLY,
+      ...SEARCH_ADOPTION_ARMS,
+      ...SEARCH_CIE_ARMS,
+      ...CONTEXT_ENGINE_ARMS,
+      ...CONTEXT_GATE_MATRIX_ARMS,
+      ...TOOL_GUIDANCE_MATRIX_ARMS,
+    ],
+  },
 };
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
@@ -156,6 +173,7 @@ export const SUITE_NAMES = [
   "autotest",
   "autotest-tdd",
   "workflow",
+  "tooling",
 ] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */

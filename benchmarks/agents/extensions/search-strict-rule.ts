@@ -16,6 +16,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const SEARCH_STRICT_RULE_SECTION_KEY = "search_strict_rule";
+export const SEARCH_ACTIVITY_RULE_SECTION_KEY = "search_activity_rule";
+
+export const SEARCH_ACTIVITY_RULE_TEXT =
+  "Activity rule: make activity_search your FIRST tool call in every task, even read-only/direct-file tasks; once with task keywords; empty/unavailable is cheap and fine; never skip; use activity_get for useful refs.";
 
 export const SEARCH_STRICT_RULE_TEXT = `Strict rule: NEVER use bash cat,grep,rg,sed,find,ls,awk to explore/read/edit source (prohibited). Bash only for builds, tests, git, running programs.
 - grep -> search({query:"X"}) / search({query:"who calls X?"})
@@ -32,9 +36,15 @@ export function searchStrictRuleExtension(pi: ExtensionAPI): void {
     const options = event.systemPromptOptions;
     if (!options.selectedTools.includes("search")) {
       delete options.sections[SEARCH_STRICT_RULE_SECTION_KEY];
+      delete options.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY];
       return undefined;
     }
     options.sections[SEARCH_STRICT_RULE_SECTION_KEY] = SEARCH_STRICT_RULE_TEXT;
+    if (options.selectedTools.includes("activity_search")) {
+      options.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY] = SEARCH_ACTIVITY_RULE_TEXT;
+    } else {
+      delete options.sections[SEARCH_ACTIVITY_RULE_SECTION_KEY];
+    }
     return undefined;
   });
 }

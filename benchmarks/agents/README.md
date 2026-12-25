@@ -37,7 +37,7 @@ PI_CI_PILOT_APPROVED=1 node benchmarks/agents/runner.ts \
 
 ## Suites
 
-One runner serves ten suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
+One runner serves eleven suites. `--suite` picks one from the registry in `plan.ts` — a map from suite
 name to tasks and arms, not a branch inside `main` — and an unknown name is refused (exit 2, nothing
 launched) with the names that exist.
 
@@ -53,6 +53,25 @@ launched) with the names that exist.
 | `autotest` | `corpus/autotest/tasks.ts`, 3 | A, R, `AUTOTEST_ARMS` AT | 9 | `corpus/autotest/fixture` |
 | `autotest-tdd` | `corpus/autotest-tdd/tasks.ts`, 6 | A, R, AT, ATG; selectable ATD, ATC | 24 | `corpus/autotest-tdd/fixture` |
 | `workflow` | `corpus/workflow/tasks.ts`, 4 | A, S; selectable SB, SG, SX, SI, SC | 8 | pinned Express and Hono clones, `corpus/autotest-tdd/fixture` |
+| `tooling` | `corpus/tooling/tasks.ts`, 3 | A, S | 6 | default agents fixture (git-history) and `corpus/tooling/fixture` |
+
+### The tooling suite (`tooling`)
+
+Three scenarios where a specific shipped tool is expected to beat the generic path, on default
+arms `A, S` (other arms stay selectable through `--arms` on their home suites):
+
+| Task | Source and grading |
+|---|---|
+| `git-history` (verbatim from `agents`) | which commit reduced a retry cap, on the default agents fixture with scripted history; the agents probe grades `answer.json` |
+| `tooling-rewrite-bulk` | rename `legacyFee` to `serviceFee` in the 19 files under `src/` that mention it (18 files in `src/modules/mod-*.mjs` plus `src/shared.mjs`) — more than one 8-file batch `edit` call, so a scoped `rewrite` preview+apply (2 calls) is competitive; the probe checks no old identifier remains, every file uses the new name, and behaviour by importing each module |
+| `tooling-read-large` | exact `answer.json` facts from `src/ledger.ts` (>150 lines: `computeInvoiceTotal` definition line range), `config/service.json` (`/service/retry/limit`) and `docs/operations.md` (`Retry Policy` heading), where `read` symbol/key/section selectors beat dumping whole files |
+
+```bash
+node benchmarks/agents/runner.ts --dry-run --suite tooling --arms S --model example/model
+```
+
+That prints `3 tasks x 1 arms = 3 cells`; the default plan is 3 tasks x 2 arms = 6 cells, and
+existing suites keep their recorded counts.
 
 A suite keeps its own counts, heading and rotation, so adding one cannot change what a recorded
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
