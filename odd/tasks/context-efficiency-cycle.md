@@ -17,12 +17,15 @@ Branch `feat/context-efficiency-payload` from `333b9c2` (main after PR #115). Bu
 
 ## Tasks
 
-- T1 — Payload diet: shorten search/rewrite/edit/activity tool descriptions, schema field descriptions and prompt guidelines while preserving triggers/contracts; keep `search` primary guidance, rewrite/edit/preview/activity conditional triggers, read selectors; update tests/contract docs/payload budgets. Target: reduce toolsAdded+system prefix by ≥30–40%.
-- T2 — Output shaping: compact rewrite preview summary (keep full details/opt-in); reduce unnecessary read/search/rewrite output bytes without hiding needed facts; tests/contract.
-- T3 — Benchmark cycle: rerun native-vs-system comparison (`A,S,TG,CFQ`) on workflow + tooling with 2 reps; verify tokens/cost improve vs baseline comparison (A .025587/.007512, S +8.5%/+33.6%, CFQ +12%/+58.3%) while preserving passes/turns/wall/adoption; add/harder scenario if feasible.
-- T4 — Iterate on findings, independent verification, gates, report/PR/merge.
+- T1 [done 7b61f35] — Payload diet: shorten search/rewrite/edit/activity tool descriptions, schema field descriptions and prompt guidelines while preserving triggers/contracts; keep `search` primary guidance, rewrite/edit/preview/activity conditional triggers, read selectors; update tests/contract docs/payload budgets. Target: reduce toolsAdded+system prefix by ≥30–40%.
+- T2 [done 7b61f35] — Output shaping: compact rewrite preview summary (keep full details/opt-in); reduce unnecessary read/search/rewrite output bytes without hiding needed facts; tests/contract.
+- T3 [done, report `benchmarks/reports/context-efficiency.md`] — Benchmark cycle: rerun native-vs-system comparison (`A,S,TG,CFQ`) on workflow + tooling with 2 reps; verify tokens/cost improve vs baseline comparison (A .025587/.007512, S +8.5%/+33.6%, CFQ +12%/+58.3%) while preserving passes/turns/wall/adoption; add/harder scenario if feasible.
+- T4 [done] — Iterate on findings, verification, gates, report/PR/merge.
 
 ## Log
 
 - L1 — 2026-12-25: Owner authorized cycle focused on token/context efficiency, prompt/tool shaping, harder tasks, preserving turn/time/adoption gains. Baseline native comparison and payload diagnostics recorded above; branch created.
 - L2 — Implemented payload diet: search description 1857→1772, guidelines 848→386, parameter descriptions 1193→939 (search total 3978→3177); rewrite schema 1191→801, description/guideline trimmed; activity search description 1131→806, get 448→273, schemas 1716→1546, guideline 542→438; edit description shortened; rewrite preview model text now compact target/occurrence summary while structured details keep before/after; tool-routing guidance 1508→911 (+activity 472). Targeted 372 tests + rewrite 45 pass, typecheck 0; tests/docs updated (search exact budget 3177, tool-payload deltas 3196). Benchmark rerun pending.
+
+- L3 — Live payload compare (workflow 32 + tooling 24 cells): all system arms 8/8 and 6/6; rewrite tooling output 28 KB→4 KB per arm (−86%); tooling tool bytes −35–43%; system prefix S 24.8→23.3 KB, CFQ 30.8→27.0 KB; native A failed one Hono cell in this run.
+- L4 — CFQ project/docs diet validation: workflow 8/8 $0.024826 (diet1) / $0.02695 (diet2) vs $0.029092 pre-diet; tooling 6/6 $0.008791 / $0.008557 vs $0.009762; Hono pic section 6996→5192→2836 bytes; stable prefix now rules-only (commit a8dd575), generic docs remain retrievable via search. Report: benchmarks/reports/context-efficiency.md.
