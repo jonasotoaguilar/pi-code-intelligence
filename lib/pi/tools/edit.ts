@@ -10,9 +10,8 @@
  *   complete selected lines, `\n` separates content lines, one optional trailing `\n` is the
  *   final line terminator and does not create an extra blank line, an extra trailing newline
  *   means an extra blank line, `content:""` deletes the lines);
- * - symbol `{symbol, part:"definition"|"before"|"after"|"interior", content}` (`part` required;
- *   `definition` replaces signature+body, `before`/`after` insert anchored content, `interior`
- *   is refused honestly until a distinct body span can be resolved).
+ * - symbol `{symbol, part:"definition"|"before"|"after", content}` (`part` required;
+ *   `definition` replaces signature+body, `before`/`after` insert anchored content).
  *
  * Legacy single-call shapes (`{path,oldText,newText}`, top-level `range`+`newText`,
  * `symbol`+`newText`, top-level `replace_all`) are normalized in `prepareArguments` (and, when a
@@ -135,13 +134,7 @@ export function editRangeUnknownFieldMessage(index: number, field: string): stri
 export function editSymbolShapeMessage(index: number): string {
   return (
     `edit: edits[${String(index)}] symbol edit requires a non-empty string "symbol", a required "part" of ` +
-    `"definition", "before", "after" or "interior", and a string "content"; nothing was changed.`
-  );
-}
-export function editSymbolInteriorMessage(index: number, symbol: string): string {
-  return (
-    `edit: edits[${String(index)}] symbol "${symbol}" part "interior" is not supported yet; use a lines ` +
-    `{range,content} edit or a text {oldText,newText} edit for the symbol interior; nothing was changed.`
+    `"definition", "before" or "after", and a string "content"; nothing was changed.`
   );
 }
 export function editContentAmbiguousMessage(index: number): string {
@@ -213,7 +206,7 @@ export interface EditLineRange {
 
 export type EditTextItem = { readonly oldText: string; readonly newText: string; readonly replace_all?: boolean };
 export type EditLinesItem = { readonly range: EditLineRange; readonly content: string };
-export type EditSymbolPart = "definition" | "before" | "after" | "interior";
+export type EditSymbolPart = "definition" | "before" | "after";
 export type EditSymbolItem = { readonly symbol: string; readonly part: EditSymbolPart; readonly content: string };
 export type EditItem = EditTextItem | EditLinesItem | EditSymbolItem;
 
@@ -268,7 +261,7 @@ const editItemSchema = Type.Object(
     symbol: Type.Optional(Type.String({ minLength: 1, description: "Symbol item: symbol name." })),
     part: Type.Optional(
       Type.String({
-        description: 'Symbol item (required with symbol): "definition", "before", "after" or "interior".',
+        description: 'Symbol item (required with symbol): "definition", "before" or "after".',
       }),
     ),
   },
@@ -496,7 +489,7 @@ type ValidatedItem =
     };
 
 const ITEM_FIELDS = new Set(["oldText", "newText", "replace_all", "range", "content", "symbol", "part"]);
-const SYMBOL_PARTS = new Set(["definition", "before", "after", "interior"]);
+const SYMBOL_PARTS = new Set(["definition", "before", "after"]);
 
 function validateItem(raw: unknown, index: number): ValidatedItem {
   if (!isRecord(raw)) throw new Error(editItemNotObjectMessage(index));
@@ -527,7 +520,6 @@ function validateItem(raw: unknown, index: number): ValidatedItem {
     }
     if (!content.isWellFormed()) throw new Error(EDIT_MALFORMED_MESSAGE_EDIT);
     const symbolPart = part as EditSymbolPart;
-    if (symbolPart === "interior") throw new Error(editSymbolInteriorMessage(index, symbol));
     return { kind: "symbol", index, symbol, part: symbolPart, content };
   }
   if (linesFields) {

@@ -10,7 +10,6 @@ import {
   editNoChangeMessage,
   editOverlapMessage,
   editSymbolAmbiguousMessage,
-  editSymbolInteriorMessage,
   editTextAmbiguousMessage,
 } from "../../../lib/pi/tools/edit.ts";
 import { createEditReplacementTool } from "../../../lib/pi/tools/edit.ts";
@@ -44,7 +43,7 @@ describe("edit contract", () => {
     assert.match(section, /type EditItem =/);
     assert.match(section, /\{ oldText: string; newText: string; replace_all\?: boolean \}/);
     assert.match(section, /\{ range: \{ startLine: number; endLine: number \}; content: string \}/);
-    assert.match(section, /\{ symbol: string; part: "definition" \| "before" \| "after" \| "interior"; content: string \}/);
+    assert.match(section, /\{ symbol: string; part: "definition" \| "before" \| "after"; content: string \}/);
   });
 
   test("prompt metadata names the unified forms and never the retired batch", () => {
@@ -65,8 +64,7 @@ describe("edit contract", () => {
       'edit: "edits" must be a non-empty array; nothing was changed.',
       'edit: "files" is not supported by "edit"; use "rewrite" for multi-file changes or one "edit" call per file; nothing was changed.',
       'edit: unknown field "<field>"; pass only "path" and "edits"; nothing was changed.',
-      'edit: edits[<i>] symbol edit requires a non-empty string "symbol", a required "part" of "definition", "before", "after" or "interior", and a string "content"; nothing was changed.',
-      editSymbolInteriorMessage(0, "x").replace("edits[0]", "edits[<i>]").replace('symbol "x"', 'symbol "<name>"'),
+      'edit: edits[<i>] symbol edit requires a non-empty string "symbol", a required "part" of "definition", "before" or "after", and a string "content"; nothing was changed.',
       editOverlapMessage("<path>", 0).replace("edits[0]", "edits[<i>]"),
       editTextAmbiguousMessage("<path>", 0, 0).replace("edits[0]", "edits[<i>]").replace("matched 0 times", "matched <n> times"),
       editInvalidUtf8Message("<path>"),
@@ -88,12 +86,12 @@ describe("edit contract", () => {
     assert.match(section, /Successfully edited lines <start>-<end> in <path>\./);
   });
 
-  test("symbol parts are documented, interior refused, ambiguous refuses by name", () => {
+  test("symbol parts are documented without unsupported interior, ambiguous refuses by name", () => {
     const section = editSection();
     assert.match(section, /`part` is REQUIRED/);
     assert.match(section, /`part: "definition"` replaces the whole definition lines \(signature \+ body\)/);
     assert.match(section, /`part: "before"` inserts `content` immediately before the definition and `part: "after"` immediately after it/);
-    assert.match(section, /never silently mapped to the whole definition/);
+    assert.equal(section.includes("interior"), false, "unsupported interior is not advertised");
     assert.ok(section.includes(editSymbolAmbiguousMessage("x", "<path>", ["<ranges>"]).replace("values", "values")) || section.includes("is ambiguous in <path>"));
     assert.match(section, /pass a lines \{range,content\} edit with explicit lines instead; nothing was changed\./);
     assert.ok(section.includes('Successfully edited symbol "<name>" lines <start>-<end> in <path>.'));

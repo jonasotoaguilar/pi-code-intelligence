@@ -152,7 +152,7 @@ describe("the exposed schema is only path + edits", () => {
     }
   });
 
-  test("symbol interior is refused honestly before any resolution or write", async () => {
+  test("unsupported symbol parts are refused as invalid before any resolution or write", async () => {
     const root = scratchRoot();
     write(root, "sample.txt", SAMPLE);
     const tool = harness();
@@ -161,7 +161,7 @@ describe("the exposed schema is only path + edits", () => {
       { path: "sample.txt", edits: [{ symbol: "f", part: "interior", content: "x" }] },
       root,
     );
-    assert.match(message, /part "interior" is not supported yet; use a lines \{range,content\} edit or a text \{oldText,newText\} edit/);
+    assert.match(message, /required "part" of "definition", "before" or "after"/);
     assert.equal(read(root, "sample.txt"), SAMPLE);
   });
 });

@@ -77,18 +77,18 @@ function payloadBytes(surface: Surface): number {
  * The unified edit contract (S12) replaced the top-level form soup (`files`, top-level
  * `replace_all`/`range`/`symbol`/`newText`) with required `path` + flat typed `edits[]` items
  * and shorter guidance: edit delta 1538 -> 1166 (ours 2616 vs native 1450).
- * read 1144 + grep 54 + edit 1166 + bash 460 = 2824; budget lowered to 2840.
+ * read 1144 + grep 54 + edit 1166 + bash 460 = 2824; budget lowered to 2840. Removing unsupported symbol interior from the schema/description lowers edit to 1152.
  *
  * The single-file read contract (S13) removed the duplicated top-level
  * `offset`/`limit`/`section`/`key`/`symbol`/`outline` properties: the exposed schema is
  * required `path` plus optional `reads` (1-10 same-file operations), with legacy top-level
  * forms normalized in `prepareArguments`. read delta 1144 -> 871.
- * read 871 + grep 54 + edit 1166 + bash 460 = 2551; budget lowered to 2567.
+ * read 871 + grep 54 + edit 1152 + bash 460 = 2537; budget lowered to 2553.
  */
-const TOTAL_BUDGET_BYTES = 2567;
-const EXPECTED_TOTAL_BYTES = 2551;
+const TOTAL_BUDGET_BYTES = 2553;
+const EXPECTED_TOTAL_BYTES = 2537;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 871, grep: 54, edit: 1166, bash: 460 } as const;
+const EXPECTED_DELTAS = { read: 871, grep: 54, edit: 1152, bash: 460 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -135,7 +135,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "871 + 54 + 1166 + 460 = 2551");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "871 + 54 + 1152 + 460 = 2537");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,
