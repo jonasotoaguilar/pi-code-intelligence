@@ -67,6 +67,7 @@ const UNIFIED_SEARCH_ROUTING_EXTENSION = "benchmarks/agents/extensions/unified-s
 const WORKFLOW_CONTRACT_EXTENSION = "benchmarks/agents/extensions/workflow-contract.ts";
 const SEARCH_STRICT_RULE_EXTENSION = "benchmarks/agents/extensions/search-strict-rule.ts";
 const TOOL_ROUTING_EXTENSION = "benchmarks/agents/extensions/tool-routing.ts";
+const TASK_ROUTING_EXTENSION = "benchmarks/agents/extensions/task-routing.ts";
 const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
@@ -901,6 +902,34 @@ export const TOOL_GUIDANCE_MATRIX_ARMS: readonly ArmDefinition[] = [
   FULL_GATES_GUIDANCE,
 ];
 
+/** Task-intent routing guidance without the Bash guard, on the search-only and all-gates surfaces. */
+const TASK_ROUTING_SEARCH: ArmDefinition = {
+  id: "TGI",
+  label: "product-search-only-task-routing",
+  summary: "Search-only surface plus task-intent routing guidance (no Bash guard).",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, TASK_ROUTING_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const TASK_ROUTING_FULL: ArmDefinition = {
+  id: "CFQI",
+  label: "product-full-search-only-task-routing",
+  summary: "Arm CFQ (all nine gates, activity tools, search-only surface) plus task-intent routing guidance.",
+  features: gateArmFeatures(ALL_CONTEXT_GATE_KEYS),
+  contextGates: [...ALL_CONTEXT_GATE_KEYS],
+  extensions: [PACKAGE_EXTENSION, TASK_ROUTING_EXTENSION],
+  tools: [...SEARCH_ONLY_SURFACE_TOOLS, ...ACTIVITY_TOOLS],
+  backendTools: ["search", ...ACTIVITY_TOOLS],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+export const TASK_ROUTING_ARMS: readonly ArmDefinition[] = [TASK_ROUTING_SEARCH, TASK_ROUTING_FULL];
+
 function gateLayerFeatures(gates: readonly ContextGateKey[]): NonNullable<ConfigLayer["features"]> {
   const has = (gate: ContextGateKey): boolean => gates.includes(gate);
   return {
@@ -1046,6 +1075,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...CONTEXT_ENGINE_ARMS,
     ...CONTEXT_GATE_MATRIX_ARMS,
     ...TOOL_GUIDANCE_MATRIX_ARMS,
+    ...TASK_ROUTING_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -1109,6 +1139,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     arm.id === PRODUCT_SEARCH_ONLY.id ||
     arm.id === "QB" ||
     arm.id === "TG" ||
+    arm.id === TASK_ROUTING_SEARCH.id ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};
