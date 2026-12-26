@@ -111,11 +111,34 @@ export interface MaterializedFixture {
 }
 
 /**
+ * Make a copied repository's history end at its pinned commit (S16).
+ *
+ * The cached clone carries every ref and object the remote ever published, including commits made
+ * after the pinned parent — a cell could read the solution with `git show <later-commit>`. The
+ * cell keeps its detached HEAD at the pinned commit and every ancestor of it, but loses the
+ * remote, every branch/tag/other ref, all reflogs, and every object unreachable from HEAD, so no
+ * later commit (in particular the change a task is graded against) exists inside the cell.
+ */
+async function isolateHistoryAtPinnedCommit(root: string): Promise<void> {
+  const remotes = (await gitOrThrow(root, ["remote"])).trim().split("\n").filter(Boolean);
+  for (const remote of remotes) {
+    await gitOrThrow(root, ["remote", "remove", remote]);
+  }
+  const refs = (await gitOrThrow(root, ["for-each-ref", "--format=%(refname)"])).trim().split("\n").filter(Boolean);
+  for (const ref of refs) {
+    await gitOrThrow(root, ["update-ref", "-d", ref]);
+  }
+  await gitOrThrow(root, ["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"]);
+  await gitOrThrow(root, ["gc", "--prune=now", "--quiet"]);
+}
+
+/**
  * A cloned repository as a cell workspace.
  *
  * The cache is copied, never handed to a cell: a cell mutates its tree (edits, commits, even a
  * `git clean`), and the cache must survive that unchanged for the next cell. `.git` comes along,
- * because several tasks ask about history.
+ * because several tasks ask about history — but only up to the pinned commit: see
+ * {@link isolateHistoryAtPinnedCommit} (S16, no solution reachable from later commits).
  */
 export async function materializeRepository(repo: RepositorySource): Promise<MaterializedFixture> {
   const cached = ensureRepository(repo);
@@ -128,6 +151,7 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
   // real fresh clone does not, so never seed a cell with another path's (possibly stale) index.
   // Only the repository-root directory is skipped: a tracked nested `.codegraph` belongs to the tree.
   copyTree(cached.path, root, new Set([".codegraph"]));
+  await isolateHistoryAtPinnedCommit(root);
   const fixtureCommit = (await gitOrThrow(root, ["rev-parse", "HEAD"])).trim();
   let cleaned = false;
   return {

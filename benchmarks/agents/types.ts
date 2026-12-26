@@ -22,7 +22,8 @@ export type SuiteName =
   | "autotest-tdd"
   | "workflow"
   | "tooling"
-  | "choice-v1";
+  | "choice-v1"
+  | "large-v1";
 
 export type ArmId =
   | "A"
@@ -419,6 +420,14 @@ export interface AgentTask {
   readonly change?: {
     readonly files: number;
     readonly netLines: number;
+    /** Gross inserted+deleted lines across the reference change's source files (large-v1). */
+    readonly grossLines?: number;
+    /** Source lines of code of the pinned repository at its parent commit (large-v1). */
+    readonly repoLoc?: number;
+    /** Full SHA of the reference change commit this task re-derives; provenance only, never in a cell. */
+    readonly changeCommit?: string;
+    /** Test command the independent verifier runs inside the worktree (large-v1). */
+    readonly testCommand?: string;
   };
   readonly search?: {
     readonly directory: string;

@@ -35,6 +35,7 @@ import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
 import { CHOICE_V1_TASKS } from "./corpus/choice-v1/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
+import { LARGE_V1_TASKS } from "./corpus/large-v1/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
@@ -529,6 +530,15 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     selectableArms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
     firstBatch: true,
   },
+  "large-v1": {
+    name: "large-v1",
+    planLabel: "Large-v1 plan (real multi-file changes on pinned repositories)",
+    tasks: LARGE_V1_TASKS,
+    // Bare Pi against the shipped product surface by default; the discovery L1S/LPR arms are
+    // selectable with --arms, exactly as on workflow/tooling, without changing the default plan.
+    arms: [armById("A"), armById("S")],
+    selectableArms: [armById("L1S"), armById("LPR")],
+  },
   tooling: {
     name: "tooling",
     planLabel: "Tooling pilot plan (rewrite, read selectors and git history)",
@@ -569,6 +579,7 @@ export const SUITE_NAMES = [
   "workflow",
   "tooling",
   "choice-v1",
+  "large-v1",
 ] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
